@@ -1280,7 +1280,7 @@ actual class UpdateManager private constructor(private val context: Context) {
         private const val MAX_DELTA_APK_BYTES = 32L * 1024 * 1024
         private const val MAX_APK_BYTES = 512L * 1024 * 1024
         private const val JOB_ID = 84217
-        private const val CHANNEL = "app_updates"
+        internal const val CHANNEL = "app_updates"
         private val ALLOWED_HOSTS = setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com")
         @Volatile private var instance: UpdateManager? = null
 

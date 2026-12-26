@@ -182,13 +182,13 @@ internal fun PhoneShelfProgress(progress: ReadingProgress, width: Dp, fontScale:
 }
 
 @Composable
-internal fun PhoneHistoryDate(label: String, count: Int) {
+internal fun PhoneHistoryDate(label: String, count: Int, unit: String = "部") {
     val ink = MaterialTheme.colorScheme.onSurfaceVariant
     Row(Modifier.fillMaxWidth().padding(top = 13.dp, bottom = 4.dp).semantics(mergeDescendants = true) { heading() },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(mangaNumberText(label), style = MaterialTheme.typography.titleSmall, maxLines = 1)
         Spacer(Modifier.weight(1f).height(1.dp).background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = .56f)))
-        Text(mangaNumberText("$count 部"), style = MaterialTheme.typography.labelMedium, color = ink)
+        Text(mangaNumberText("$count $unit"), style = MaterialTheme.typography.labelMedium, color = ink)
     }
 }
 

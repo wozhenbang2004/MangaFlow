@@ -8,9 +8,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +27,12 @@ import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
+import dev.mangaflow.platform.formatInstantMillis
+import dev.mangaflow.ui.platform.minusDays
+import dev.mangaflow.ui.platform.plusDays
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.atStartOfDayIn
 import dev.mangaflow.ui.platform.releasePickedDocuments
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import dev.mangaflow.ui.platform.rememberTextDocumentSaver
@@ -56,13 +65,59 @@ internal fun GalGame.showsRequest(scope: GalRecentScope): Boolean =
     requestedRunner != null && lastRequestAt > 0L &&
         (scope == GalRecentScope.REQUESTS || scope == GalRecentScope.ALL && lastRequestAt > lastOpenedAt)
 
+internal enum class GalLibraryActivity(val title: String) {
+    ALL("全部游玩情况"), PLAYED("已玩过"), UNSTARTED("本机待启动"), REQUEST_ONLY("仅发起启动"),
+}
+
+internal data class GalLibraryOrigin(val source: GalSource?) {
+    val title get() = source?.title ?: "无在线来源"
+}
+
+internal enum class GalHistoryPeriod(val title: String) {
+    ALL("全部时间"), TODAY("今天"), WEEK("近 7 天"), EARLIER("更早");
+
+    // Derive local calendar boundaries once per selection, including daylight-saving transitions.
+    fun range(today: LocalDate, zone: TimeZone): LongRange {
+        if (this == ALL) return 1L..Long.MAX_VALUE
+        val start = (if (this == TODAY) today else today.minusDays(6)).atStartOfDayIn(zone).toEpochMilliseconds()
+        if (this == EARLIER) return 1L until start
+        val end = today.plusDays(1).atStartOfDayIn(zone).toEpochMilliseconds()
+        return start until end
+    }
+}
+
+internal fun GalLibrarySort.label(view: GalView, scope: GalRecentScope) = when {
+    view != GalView.RECENT || this != GalLibrarySort.DEFAULT -> title
+    scope == GalRecentScope.OPENED -> "最近打开"
+    scope == GalRecentScope.REQUESTS -> "最近请求"
+    else -> "最近活动"
+}
+
+internal fun galLibrarySorts(view: GalView) =
+    GalLibrarySort.entries.filterNot { view == GalView.RECENT && it == GalLibrarySort.RECENT }
+
 internal data class GalLibraryFilter(
     val visibility: GalLibraryVisibility = GalLibraryVisibility.VISIBLE,
     val status: GalPlayStatus? = null,
     val tag: String? = null,
     val engine: GalEngine? = null,
     val sort: GalLibrarySort = GalLibrarySort.DEFAULT,
-)
+    val activity: GalLibraryActivity = GalLibraryActivity.ALL,
+    val origin: GalLibraryOrigin? = null,
+    val period: GalHistoryPeriod = GalHistoryPeriod.ALL,
+) {
+    fun paneKey(view: GalView, scope: GalRecentScope): String = when {
+        view == GalView.RECENT -> "${view.name}:${scope.name}:${period.name}"
+        status != null -> "${view.name}:${status.name}"
+        else -> view.name
+    }
+
+    fun hasRefinements(view: GalView) = visibility != GalLibraryVisibility.VISIBLE || origin != null ||
+        tag != null || engine != null || activity != GalLibraryActivity.ALL || view == GalView.RECENT && status != null
+
+    fun withVisibility(value: GalLibraryVisibility) =
+        if (value == visibility) this else copy(visibility = value, tag = null, engine = null, origin = null)
+}
 
 private val galLibrarySearchSpace = Regex("\\s+")
 private val galTagSeparators = Regex("[,，、;；\\n]")
@@ -79,7 +134,18 @@ private fun GalGame.matchesLibraryFilter(view: GalView, filter: GalLibraryFilter
         GalLibraryVisibility.HIDDEN -> hidden
         GalLibraryVisibility.ALL -> true
     }
-    return inView && visible && (filter.status == null || playStatus == filter.status) &&
+    if (!inView || !visible) return false
+    val played = lastOpenedAt > 0 || playtimeMillis > 0
+    val requested = activityAt(GalRecentScope.REQUESTS) > 0
+    val matchesActivity = when (filter.activity) {
+        GalLibraryActivity.ALL -> true
+        GalLibraryActivity.PLAYED -> played
+        GalLibraryActivity.UNSTARTED -> !played && !requested &&
+            (folderUri != null || androidPackageName != null || pspDocumentUri != null)
+        GalLibraryActivity.REQUEST_ONLY -> requested && !played
+    }
+    return matchesActivity && (filter.status == null || playStatus == filter.status) &&
+        (filter.origin == null || filter.origin.source == onlineSource) &&
         (currentGalDownloadPlatform != GalDownloadPlatform.ANDROID || filter.engine == null || engine == filter.engine) &&
         (filter.tag == null || customTags.any { it.equals(filter.tag, ignoreCase = true) })
 }
@@ -129,14 +195,25 @@ internal fun List<GalGame>.filterGalLibraryQuery(query: String): List<GalGame> {
     return filter { it.matchesLibraryTerms(terms) }
 }
 
+internal fun GalGame.libraryBuildLabel(): String? = listOfNotNull(
+    androidVersionCode?.let { "版本号 $it" },
+    executable?.substringAfterLast('/'),
+    onlineSource?.title,
+    androidPackageName,
+).joinToString(" · ").takeIf(String::isNotBlank)
+
 private fun GalGame.matchesLibraryTerms(terms: List<String>): Boolean {
     if (terms.isEmpty()) return true
     val bangumi = bangumiId?.let { "bgm:$it Bangumi:$it" }
+    val version = androidVersionCode?.toString()
+    val launcher = executable?.substringAfterLast('/')
     return terms.all { term ->
         title.contains(term, true) || engine.title.contains(term, true) || notes.contains(term, true) ||
             requestedRunner?.title?.contains(term, true) == true || playStatus.title.contains(term, true) ||
             vndbId?.contains(term, true) == true || bangumi?.contains(term, true) == true ||
-            onlineSource?.title?.contains(term, true) == true || aliases.any { it.contains(term, true) } ||
+            onlineSource?.title?.contains(term, true) == true || catalogReference?.source?.title?.contains(term, true) == true ||
+            launcher?.contains(term, true) == true || androidPackageName?.contains(term, true) == true ||
+            version?.contains(term) == true || runner.title.contains(term, true) || aliases.any { it.contains(term, true) } ||
             customTags.any { it.contains(term, true) }
     }
 }
@@ -156,26 +233,51 @@ internal fun galTrackedTime(millis: Long): String {
 internal fun GalLibraryTools(
     library: GalGameLibrary,
     filter: GalLibraryFilter,
+    view: GalView,
+    recentScope: GalRecentScope,
+    onRecentScope: (GalRecentScope) -> Unit,
+    results: List<GalGame>,
     onFilterChange: (GalLibraryFilter) -> Unit,
     enabled: Boolean = true,
 ) {
-    val games = library.items.orEmpty()
+    val games = remember(library.items, view, filter.visibility) {
+        val visible = GalLibraryFilter(visibility = filter.visibility)
+        library.items.orEmpty().filter { it.matchesLibraryFilter(view, visible) }
+    }
+    val origins = remember(games, filter.origin) {
+        (games.map { it.onlineSource }.distinct().map(::GalLibraryOrigin) + listOfNotNull(filter.origin))
+            .distinct().sortedBy { it.title }
+    }
     val tags = remember(games, filter.tag) { (games.flatMap(GalGame::customTags) + listOfNotNull(filter.tag))
         .distinctBy { it.lowercase() }.sortedBy { it.lowercase() } }
     val engines = remember(games, filter.engine) { (games.map(GalGame::engine) + listOfNotNull(filter.engine))
         .distinct().sortedBy(GalEngine::ordinal) }
-    val visible = remember(games) { games.filterNot(GalGame::hidden) }
-    val totalTime = remember(visible) { visible.fold(0L) { total, game ->
+    val totalTime = remember(results) { results.fold(0L) { total, game ->
         total + game.playtimeMillis.coerceAtMost(Long.MAX_VALUE - total)
     } }
-    Text("${visible.size} 部游戏 · ${visible.count { it.playStatus == GalPlayStatus.PLAYING }} 部游玩中 · " +
-        "${visible.count { it.playStatus == GalPlayStatus.COMPLETED }} 部通关", style = MaterialTheme.typography.bodyMedium)
-    Text("已记录游玩 ${galTrackedTime(totalTime)}" +
-        if (visible.size < games.size) " · ${games.size - visible.size} 部隐藏" else "", style = MaterialTheme.typography.bodySmall)
+    val scope = if (view == GalView.RECENT) recentScope.title else view.title
+    Text("$scope · ${results.size} 部", style = MaterialTheme.typography.titleSmall)
+    Text("所选作品累计游玩 ${galTrackedTime(totalTime)}", style = MaterialTheme.typography.bodySmall)
 
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         GalLibraryMenu(filter.visibility, GalLibraryVisibility.entries, { it.title }, enabled) {
-            onFilterChange(filter.copy(visibility = it))
+            onFilterChange(filter.withVisibility(it))
+        }
+        if (view == GalView.RECENT) {
+            // In short windows and while typing the inline history tabs may be collapsed.
+            GalLibraryMenu(recentScope, GalRecentScope.entries, { it.title }, enabled, onRecentScope)
+            GalLibraryMenu(filter.period, GalHistoryPeriod.entries, { it.title }, enabled) {
+                onFilterChange(filter.copy(period = it))
+            }
+        } else {
+            GalLibraryMenu(filter.activity, GalLibraryActivity.entries, { it.title }, enabled) {
+                onFilterChange(filter.copy(activity = it))
+            }
+        }
+        if (origins.size > 1 || filter.origin != null) {
+            GalLibraryMenu(filter.origin, listOf<GalLibraryOrigin?>(null) + origins, { it?.title ?: "所有来源" }, enabled) {
+                onFilterChange(filter.copy(origin = it))
+            }
         }
         GalLibraryMenu(filter.status, listOf<GalPlayStatus?>(null) + GalPlayStatus.entries, { it?.title ?: "所有游玩状态" }, enabled) {
             onFilterChange(filter.copy(status = it))
@@ -188,13 +290,25 @@ internal fun GalLibraryTools(
                 onFilterChange(filter.copy(engine = it))
             }
         }
-        GalLibraryMenu(filter.sort, GalLibrarySort.entries, { "排序 · ${it.title}" }, enabled) {
+        GalLibraryMenu(filter.sort, galLibrarySorts(view), { "排序 · ${it.label(view, recentScope)}" }, enabled) {
             onFilterChange(filter.copy(sort = it))
         }
-        if (filter != GalLibraryFilter()) MotionTextButton(onClick = { onFilterChange(GalLibraryFilter()) }, enabled = enabled) {
-            Text("重置筛选")
+        if (filter != GalLibraryFilter() || view == GalView.RECENT && recentScope != GalRecentScope.ALL) {
+            MotionTextButton(onClick = {
+                if (view == GalView.RECENT) onRecentScope(GalRecentScope.ALL)
+                onFilterChange(GalLibraryFilter())
+            }, enabled = enabled) { Text("重置筛选") }
         }
     }
+    val explanation = when {
+        view == GalView.RECENT -> "每部作品按最近一次记录统计。启动请求与确认打开分别按各自的时间筛选。"
+        filter.activity == GalLibraryActivity.UNSTARTED -> "已关联本机入口，尚无启动或时长记录。启动时会检查入口。"
+        filter.activity == GalLibraryActivity.REQUEST_ONLY -> "已发起启动，尚无确认打开或游玩时长。"
+        filter.activity == GalLibraryActivity.PLAYED -> "有确认打开记录或已记录游玩时长，含导入与手动补记。"
+        else -> null
+    }
+    if (explanation != null) Text(explanation, style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
     GalLibraryTransferTools(library, enabled && library.loaded && !library.unreadable)
 }
 
@@ -277,11 +391,20 @@ internal class GalRecordDraft(private val original: GalGame) {
     var score by mutableStateOf(original.personalScore)
     var hidden by mutableStateOf(original.hidden)
     var locks by mutableStateOf(original.lockedMetadata)
+    val request = original.manualRequestRunner
+    val requestTime = original.lastRequestAt
+    private val originalMinutes = original.requestMinutes.takeIf { it > 0 }?.toString().orEmpty()
+    var minutes by mutableStateOf(originalMinutes)
+    fun matchesRequest(game: GalGame) = game.sameManualRequest(original)
+    fun undoTimeEdit() { minutes = originalMinutes }
+    val parsedMinutes: Int? get() = if (minutes.isBlank()) 0 else minutes.trim().toIntOrNull()?.takeIf { it >= 0 }
+    val timeChanged get() = request != null && parsedMinutes != original.requestMinutes
+    val adjustment get() = if (timeChanged) GalManualAdjustment(original, checkNotNull(parsedMinutes)) else null
     var saving by mutableStateOf(false)
     val normalizedTags by derivedStateOf { normalizedGalTags(tags.split(galTagSeparators)) }
     val changed by derivedStateOf {
         status != original.playStatus || normalizedTags != original.customTags || notes != original.notes ||
-            score != original.personalScore || hidden != original.hidden || locks != original.lockedMetadata
+            score != original.personalScore || hidden != original.hidden || locks != original.lockedMetadata || timeChanged
     }
 }
 
@@ -304,10 +427,38 @@ internal fun GalLibraryRecordControls(
         if (changed) discard = true else record.draft = if (form == null) GalRecordDraft(game) else null
     }, enabled = allowed) {
         Text(if (form != null) "收起游玩记录" else "游玩记录 · ${game.playStatus.title}" +
-            (game.personalScore?.let { " · $it/10" } ?: "") + if (game.hidden) " · 已隐藏" else "")
+            (game.personalScore?.let { " · $it/10" } ?: "") + (if (game.hidden) " · 已隐藏" else "") +
+            if (game.manualRequestRunner == null) "" else if (game.requestMinutes > 0) " · 修改时长" else " · 补记时长")
     }
     if (form == null || form.gameId != game.id) return
+    val stale = !form.matchesRequest(game)
+    if (stale && !changed && !form.saving) {
+        LaunchedEffect(form, game) {
+            if (record.draft === form && !form.changed && !form.saving) record.draft = GalRecordDraft(game)
+        }
+    }
     with(form) {
+        if (game.manualPlaytimeMillis > 0L) {
+            Text("累计 ${galTrackedTime(game.playtimeMillis)}，含手动补记 ${galTrackedTime(game.manualPlaytimeMillis)}",
+                style = MaterialTheme.typography.bodySmall)
+        }
+        if (stale && (request != null || game.manualRequestRunner != null)) {
+            Text("启动记录或版本已变化。保存其他编辑后，重新打开游玩记录可补记最新一次。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (timeChanged) MotionTextButton(onClick = { undoTimeEdit() }, enabled = allowed) {
+                Text("放弃旧时长修改，保留其他编辑")
+            }
+        } else request?.let { route ->
+            Text("${formatInstantMillis(requestTime, "yyyy/M/d HH:mm")} · 已请求 ${route.title} 打开",
+                style = MaterialTheme.typography.bodySmall)
+            MangaFormField(minutes, { minutes = it }, label = { Text("本次外部游玩时长（分钟）") },
+                singleLine = true, isError = parsedMinutes == null, enabled = allowed,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+            Text(if (parsedMinutes == null) "请填写整分钟，或留空。"
+                else "下次启动前可修改这次补记。清空后保存可撤销，累计时长会同步更新。",
+                color = if (parsedMinutes == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
+        }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
             GalLibraryMenu(status, GalPlayStatus.entries, { "状态 · ${it.title}" }, allowed) { status = it }
             GalLibraryMenu(score, listOf<Int?>(null) + (1..10).toList(), { it?.let { value -> "评分 · $value/10" } ?: "未评分" }, allowed) {
@@ -329,10 +480,10 @@ internal fun GalLibraryRecordControls(
         }
         MotionButton(onClick = {
             scope.launch {
-                if (saving || record.draft !== form) return@launch
+                if (saving || record.draft !== form || parsedMinutes == null || stale && timeChanged) return@launch
                 saving = true
                 try {
-                    library.updatePlayRecord(game.id, status, normalizedTags, notes, score, hidden, locks)
+                    library.updatePlayRecord(game.id, status, normalizedTags, notes, score, hidden, locks, adjustment)
                     if (record.draft === form) record.draft = null
                     PlatformNotices.show("游玩记录已保存。")
                 } catch (cancelled: CancellationException) {
@@ -343,7 +494,7 @@ internal fun GalLibraryRecordControls(
                     saving = false
                 }
             }
-        }, enabled = allowed && changed) { Text("保存游玩记录") }
+        }, enabled = allowed && changed && parsedMinutes != null && !(stale && timeChanged)) { Text("保存游玩记录") }
     }
 }
 

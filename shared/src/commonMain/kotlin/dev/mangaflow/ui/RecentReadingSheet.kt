@@ -30,6 +30,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
@@ -118,31 +119,23 @@ private data class RecentChapterPane(val work: Manga, val position: LazyListStat
 @Composable
 internal fun RecentReadingSheet(
     history: List<ReadingProgress>, repository: MangaRepository, library: LibraryStore,
-    onDismiss: () -> Unit, onContinue: (ReadingProgress) -> Unit, onRemoveHistory: (String) -> Unit,
+    onDismiss: () -> Unit, onContinue: (ReadingProgress) -> Unit, onRemoveHistory: (LibraryStore.HistoryRemoval) -> Boolean,
     backdrop: HazeState? = null, ordinaryCovers: Boolean, initialBook: String? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val chapterPositions = rememberHistoryChapterPositions(library)
     val snackbar = remember { SnackbarHostState() }
-    val removals = rememberHistoryRemoval(snackbar)
-    val records = remember(history, removals.pending) { history.filterNot { it.manga.id in removals.pending } }
-    val today = localToday()
-    val slices = remember(records, today) {
-        val first = today.minusDays(6)
-        val week = mutableListOf<ReadingProgress>()
-        val older = mutableListOf<ReadingProgress>()
-        for ((date, titles) in readingHistoryByDay(records)) {
-            if (date == null || date > today) continue
-            if (date >= first) week.addAll(titles) else older.addAll(titles)
-        }
-        listOf(records, week, older)
-    }
+    val removals = rememberHistoryRemoval(library, snackbar)
+    val records = remember(history, removals.pending) { history.filterNot { removals.pending[it.manga.id] == it } }
+    val localBooks by library.favorites.collectAsStateWithLifecycle()
+    val savedKeys = remember(localBooks) { localBooks.mapTo(hashSetOf()) { it.sourceId to it.id } }
+    val slices = rememberReadingRanges(records, savedKeys)
     var range by rememberSaveable { mutableIntStateOf(0) }
     // Keep the active slice under the pointer when its last row is removed; Undo may refill it.
-    val hasRanges = range != 0 || slices[1].isNotEmpty() && slices[2].isNotEmpty()
+    val hasRanges = range != 0 || slices.useful
     val appliedRange = if (hasRanges) range else 0
-    val scoped = slices[appliedRange]
-    val selectedKeys = List(3) { index ->
+    val scoped = slices.rows[appliedRange]
+    val selectedKeys = List(ReadingRange.entries.size) { index ->
         key(index) { rememberSaveable { mutableStateOf(initialBook.takeIf { index == 0 }) } }
     }
     var selection by selectedKeys[appliedRange]
@@ -152,7 +145,7 @@ internal fun RecentReadingSheet(
     var focusHeader by remember { mutableStateOf(false) }
     var resumeAfterClose by remember { mutableStateOf<ReadingProgress?>(null) }
     var browseHeightPx by remember { mutableIntStateOf(0) }
-    val positions = List(3) { index -> key(index) { rememberLazyListState() } }
+    val positions = List(ReadingRange.entries.size) { index -> key(index) { rememberLazyListState() } }
     val terms = remember(query) { readingTerms(query) }
     val results = if (searching) rememberHistoryMatches(scoped, terms) else scoped
     val matches = results.orEmpty()
@@ -214,13 +207,13 @@ internal fun RecentReadingSheet(
                     focusHeader, onFocusHandled = { focusHeader = false },
                     onQuery = { query = it }, onSearch = ::openSearch, onBack = ::closeSearch, onClose = dismiss)
                 if (chapter == null && hasRanges) {
-                    CollectionTabs(listOf("全部", "近 7 天", "更早"), appliedRange, { index ->
+                    ReadingRangeTabs(slices, appliedRange, resumeAfterClose == null,
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp)) { index ->
                         if (index != appliedRange) {
                             showChapters = false
                             range = index
                         }
-                    }, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                        enabled = resumeAfterClose == null, counts = slices.map { it.size })
+                    }
                 }
                 val select: (String) -> Unit = { selection = it; showChapters = true; keyboard?.hide() }
                 val warmCovers = ordinaryCovers && resumeAfterClose == null && !searching && chapter == null
@@ -301,7 +294,7 @@ private fun RecentReadingHeader(
 private fun RecentReadingList(
     history: List<ReadingProgress>, filtered: Boolean, range: Int, position: LazyListState, repository: MangaRepository,
     warmCovers: Boolean, onContinue: (ReadingProgress) -> Unit, onClear: () -> Unit,
-    onSelect: (ReadingProgress) -> Unit, onRemove: (String) -> Unit,
+    onSelect: (ReadingProgress) -> Unit, onRemove: (ReadingProgress) -> Unit,
 ) {
     val today = localToday()
     val groups = remember(history) { readingHistoryByDay(history) }
@@ -312,12 +305,7 @@ private fun RecentReadingList(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
         if (history.isEmpty()) item(key = "empty") {
             Column(Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(when {
-                    filtered -> "没有匹配的阅读记录"
-                    range == 1 -> "近 7 天没有阅读记录"
-                    range == 2 -> "没有更早的阅读记录"
-                    else -> "还没有阅读记录"
-                },
+                Text(if (filtered) "没有匹配的阅读记录" else ReadingRange.entries[range].empty,
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (filtered || range != 0) MotionTextButton(onClick = onClear, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text(if (filtered) "清除搜索" else "查看全部记录")
@@ -331,7 +319,7 @@ private fun RecentReadingList(
                     style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(books, key = { "work:" + it.historyBookKey() }, contentType = { "book" }) { record ->
-                SwipeToRemove(onRemove = { onRemove(record.manga.id) }, label = "删除阅读记录", transparentBackground = true,
+                SwipeToRemove(onRemove = { onRemove(record) }, label = "删除阅读记录", transparentBackground = true,
                     modifier = Modifier.animateItem(fadeInSpec = if (motion) tween(MangaMotion.Content) else null,
                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
                         fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)) {

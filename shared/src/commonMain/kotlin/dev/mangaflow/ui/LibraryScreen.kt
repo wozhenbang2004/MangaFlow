@@ -166,7 +166,7 @@ import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.ui.glass.mangaHazeSource
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -205,7 +205,7 @@ fun LibraryScreen(
     onRetryOpen: () -> Unit, onCancelOpen: () -> Unit,
     onOpenCopyShelfBook: (Manga) -> Unit, onRetryCopyShelfBook: (LibraryOpenState) -> Unit,
     onDismissCopyShelfBook: (LibraryOpenState) -> Unit,
-    onRemoveFavorite: (Manga) -> Unit, onRemoveHistory: (String) -> Unit,
+    onRemoveFavorite: (LibraryStore.FavoriteRemoval) -> Boolean, onRemoveHistory: (LibraryStore.HistoryRemoval) -> Boolean,
     backdrop: HazeState, navigation: @Composable () -> Unit, toolbar: @Composable (@Composable () -> Unit) -> Unit,
     wallpaper: @Composable () -> Unit = {},
     backgroundInParent: Boolean = false,
@@ -353,6 +353,7 @@ fun LibraryScreen(
         }
     }
     // The same saveable page owns search and its result position when returning from a book.
+    var historyRange by rememberSaveable(adultProfile) { mutableIntStateOf(ReadingRange.ALL.ordinal) }
     var finding by rememberSaveable(adultProfile, scopeName, showHistory) { mutableStateOf(false) }
     var managing by remember(active, adultProfile, scopeName, showHistory, finding) { mutableStateOf(false) }
     var query by rememberSaveable(adultProfile, scopeName, showHistory) { mutableStateOf("") }
@@ -369,6 +370,7 @@ fun LibraryScreen(
     }
     fun openFind() {
         onCancelOpen()
+        if (showHistory && !finding) filter = historyRange
         finding = true
         focusFind = true
     }
@@ -388,7 +390,10 @@ fun LibraryScreen(
         UnifiedShelfScope.COPY -> copyBooksPosition
         UnifiedShelfScope.SITE -> siteBooksPosition ?: localBooksPosition
     }
-    val readingPosition = rememberLazyListState()
+    val readingPositions = List(ReadingRange.entries.size) { index ->
+        key(adultProfile, index) { rememberLazyListState() }
+    }
+    val readingPosition = readingPositions[historyRange]
     val favoritesPosition = if (finding && !showHistory) key(terms, filter) { rememberLazyGridState() }
         else browsePosition
     val historyPosition = if (finding && showHistory) key(terms, filter) { rememberLazyListState() }
@@ -404,7 +409,9 @@ fun LibraryScreen(
     val scene = rememberSceneArrival(adultProfile, active && libraryReady && !finding && freshShelf &&
         initialHistory == showHistory && initialShelf == scopeName)
     val headerClock = if (remember(adultProfile) { libraryReady }) scene else null
-    val selectedHistoryBook = rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
+    val selectedHistoryBook = List(ReadingRange.entries.size) { index ->
+        key(adultProfile, index) { rememberSaveable { mutableStateOf<String?>(null) } }
+    }[historyRange]
     var desktopHistoryBook by if (finding && showHistory) key(terms, filter) {
         rememberSaveable { mutableStateOf<String?>(null) }
     } else selectedHistoryBook
@@ -418,7 +425,7 @@ fun LibraryScreen(
         for (position in siteBookPositions.values) {
             stopIfHidden(position, !showHistory && favoritesPosition === position)
         }
-        stopIfHidden(readingPosition, showHistory && historyPosition === readingPosition)
+        for (position in readingPositions) stopIfHidden(position, showHistory && historyPosition === position)
         if (finding) {
             stopIfHidden(favoritesPosition, !showHistory)
             stopIfHidden(historyPosition, showHistory)
@@ -441,7 +448,7 @@ fun LibraryScreen(
         }
     }
     var pendingFavorites by remember { mutableStateOf<Set<String>>(emptySet()) }
-    val historyRemoval = rememberHistoryRemoval(snackbar)
+    val historyRemoval = rememberHistoryRemoval(libraryStore, snackbar)
     // Projection, not an import: cloud-only titles remain remote and never gain local delete authority.
     // Same title is not proof of the same work. Only identical source-qualified IDs collapse.
     val localBooks = remember(scopedFavorites, pendingFavorites) {
@@ -489,7 +496,7 @@ fun LibraryScreen(
         }
     } else emptyMap()
     val suggestions = if (localOrder == LocalShelfOrder.PICKS && shelfScope == UnifiedShelfScope.LOCAL) {
-        val pending = historyRemoval.pending.toSet()
+        val pending = historyRemoval.pending.keys
         val result = remember(localBooks, scopedHistory, preferredResumeTargets, pending) {
             mutableStateOf<Map<String, Pair<Int, String>>>(emptyMap())
         }
@@ -548,7 +555,7 @@ fun LibraryScreen(
         UnifiedShelfScope.SITE -> siteShelf?.books.orEmpty()
     }
     val records = remember(scopedHistory, historyRemoval.pending) {
-        scopedHistory.filterNot { it.manga.id in historyRemoval.pending }
+        scopedHistory.filterNot { historyRemoval.pending[it.manga.id] == it }
     }
     val findAvailable = if (showHistory) records.isNotEmpty() else books.isNotEmpty()
     val findActive = active && libraryReady && !showCollections && !showStats && !libraryActionsOpen &&
@@ -630,11 +637,9 @@ fun LibraryScreen(
         }
     }
     val matchingHistory = if (findHistory) rememberHistoryMatches(records, terms) else records
-    val visibleHistory = remember(matchingHistory, findHistory, filter, localKeys) {
-        if (!findHistory || filter == 0) matchingHistory.orEmpty() else matchingHistory.orEmpty().filter {
-            (it.manga.sourceId to it.manga.id) in localKeys
-        }
-    }
+    val historyRanges = if (showHistory) rememberReadingRanges(matchingHistory.orEmpty(), localKeys) else null
+    val visibleHistory = historyRanges?.rows?.get(if (findHistory) filter else historyRange) ?: records
+    val historyFilters = showHistory && !finding && (historyRange != 0 || historyRanges?.useful == true)
     val preparingMatches = matchingBooks == null || matchingHistory == null
     val partial = !showHistory && (siteShelf?.nextPage != null ||
         shelfScope == UnifiedShelfScope.COPY && !cloudComplete)
@@ -645,10 +650,16 @@ fun LibraryScreen(
     fun removeFavoriteWithUndo(manga: Manga): Boolean {
         if (!active || !sourceIncluded(manga.sourceId) || (manga.sourceId to manga.id) !in localKeys ||
             manga.id in pendingFavorites) return false
+        val displayed = scopedFavorites.singleOrNull { it.id == manga.id && it.sourceId == manga.sourceId } ?: return false
+        val removal = libraryStore.prepareFavoriteRemoval(displayed, addedAt.value[manga.id])
+        if (removal == null) {
+            removalScope.launch { snackbar.showSnackbar("收藏已更新，请重新选择") }
+            return false
+        }
         pendingFavorites = pendingFavorites + manga.id
         haptics.perform(FeelEvent.Confirm)
         snackbar.currentSnackbarData?.dismiss()
-        removalScope.launch {
+        removalScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var undone = false
             try {
                 undone = snackbar.showSnackbar(
@@ -657,14 +668,19 @@ fun LibraryScreen(
                     withDismissAction = true, duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed
                 if (undone) haptics.perform(dev.mangaflow.ui.motion.FeelEvent.Undo)
             } finally {
-                if (!undone) withContext(NonCancellable) { onRemoveFavorite(manga) }
-                pendingFavorites = pendingFavorites - manga.id
+                try {
+                    if (!undone && !onRemoveFavorite(removal)) {
+                        removalScope.launch { snackbar.showSnackbar("收藏已更新，已保留新记录") }
+                    }
+                } finally {
+                    pendingFavorites = pendingFavorites - manga.id
+                }
             }
         }
         return true
     }
-    fun removeHistoryWithUndo(mangaId: String) {
-        if (scopedHistory.any { it.manga.id == mangaId }) historyRemoval.request(mangaId, onRemoveHistory)
+    fun removeHistoryWithUndo(record: ReadingProgress) {
+        if (active && showHistory && record in scopedHistory) historyRemoval.request(record, onRemoveHistory)
     }
     LaunchedEffect(active, showHistory, shelfScope) {
         if (!active) { libraryActionsOpen = false; pendingLibraryTool = null; focusFind = false }
@@ -707,8 +723,10 @@ fun LibraryScreen(
         if (adultProfile) 284.dp else 196.dp)
     val historyInset = 16.dp + ((maxWidth - if (desktop) 1040.dp else MangaLayout.ListWidth) / 2f).coerceAtLeast(0.dp)
     // A resize must not attach the sheet's chapter list state to a second viewport underneath it.
+    val pinHistoryFilters = historyFilters && maxHeight - headerPadding - bottomInset > 330.dp
+    val rangeHeight = if (pinHistoryFilters) 50.dp else 0.dp
     val splitHistory = desktop && chapterHistoryManga == null && maxWidth >= 720.dp * density.fontScale.coerceAtLeast(1f) &&
-        maxHeight - headerPadding > 300.dp && visibleHistory.isNotEmpty()
+        maxHeight - headerPadding - rangeHeight - bottomInset > 300.dp && visibleHistory.isNotEmpty()
     managedBook?.let { owner ->
         LaunchedEffect(owner, showHistory, splitHistory, visibleHistory, visibleFavorites) {
             val hasAnchor = if (showHistory) !splitHistory && visibleHistory.any {
@@ -719,6 +737,16 @@ fun LibraryScreen(
     }
     val collectionActive = active && libraryReady && !showCollections && !showStats && !libraryActionsOpen &&
         chapterHistoryManga == null && managedBook == null && opening?.loading != true
+    val historyTabs: @Composable () -> Unit = {
+        if (historyFilters && historyRanges != null) {
+            ReadingRangeTabs(historyRanges, historyRange, collectionActive, Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                if (collectionActive && historyRange != it) {
+                    onCancelOpen()
+                    historyRange = it
+                }
+            }
+        }
+    }
     val warmCovers = collectionActive && ordinaryCovers && draggedFavorite == null
     val localizeCopyFirstChapter = androidManga || windowsPlatform && !adultProfile
     val copyFirstChapter = opening?.takeIf { localizeCopyFirstChapter && !showHistory &&
@@ -763,7 +791,7 @@ fun LibraryScreen(
                     val selectionAtRender = desktopHistoryBook
                     DesktopReadingHistory(visibleHistory, repository, libraryStore, historyPosition, collectionActive && showHistory,
                         onContinue, ::removeHistoryWithUndo, Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp,
-                            top = headerPadding + 8.dp, bottom = 16.dp + bottomInset).sceneArrival(scene, 1, 8.dp), desktopHistoryBook,
+                            top = headerPadding + rangeHeight + 8.dp, bottom = 16.dp + bottomInset).sceneArrival(scene, 1, 8.dp), desktopHistoryBook,
                         { desktopHistoryBook = it }, onDetails, warmCovers = warmCovers && showHistory,
                         chapterPositions = chapterPositions,
                         onSelectedDetails = if (adultProfile || findHistory) null else { manga ->
@@ -778,8 +806,12 @@ fun LibraryScreen(
                             }
                             onDetails(manga)
                         },
-                        header = if (copyNotice != null && importCopy != null) ({
-                            CopyShelfImportHint(copyNotice, active && showHistory, importCopy)
+                        header = if (historyFilters && !pinHistoryFilters || copyNotice != null && importCopy != null) ({
+                            Column(Modifier.fillMaxWidth()) {
+                                if (!pinHistoryFilters) historyTabs()
+                                if (copyNotice != null && importCopy != null)
+                                    CopyShelfImportHint(copyNotice, active && showHistory, importCopy)
+                            }
                         }) else null)
                 } else if (tab == 1) {
                     val today = localToday()
@@ -790,16 +822,21 @@ fun LibraryScreen(
                     HistoryCoverWarmup(dates, repository, warmCovers && showHistory, historyPosition) { "history-${it.id}" }
                     LazyColumn(
                         state = historyPosition,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = historyInset, end = historyInset, top = headerPadding + 4.dp, bottom = 24.dp + bottomInset),
+                        modifier = Modifier.fillMaxSize().then(if (pinHistoryFilters)
+                            Modifier.padding(top = headerPadding + rangeHeight) else Modifier),
+                        contentPadding = PaddingValues(start = historyInset, end = historyInset,
+                            top = if (pinHistoryFilters) 4.dp else headerPadding + 4.dp, bottom = 24.dp + bottomInset),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        if (historyFilters && !pinHistoryFilters) item(key = "history-ranges") { historyTabs() }
                         if (copyNotice != null && importCopy != null) item(key = "copy-differences") {
                             CopyShelfImportHint(copyNotice, active, importCopy)
                         }
                         if (visibleHistory.isEmpty()) item(key = "empty-history") {
                             if (findHistory && records.isNotEmpty()) EmptyMessage("没有符合条件的阅读记录",
                                 "换个关键词，或查看全部记录。", "清除筛选", ::clearFilters)
+                            else if (historyRange != 0) EmptyMessage(ReadingRange.entries[historyRange].empty,
+                                "换一个范围，或查看所有记录。", "查看全部记录", { historyRange = 0 })
                             else if (desktop) CatalogueState("还没有阅读记录", "读过的作品和上次停下的页码会显示在这里。") {
                                 TextButton(onClick = onDiscover) { Text("去发现") }
                             } else EmptyMessage("从第一页开始", "读过的章节会留在这里，下次接着看。", "去发现", onDiscover)
@@ -817,10 +854,10 @@ fun LibraryScreen(
                                     DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories) { onContinue(progress) },
                                     DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { onDetails(progress.manga) },
                                     DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { chapterHistoryManga = progress.manga },
-                                    DesktopMenuAction("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true) { removeHistoryWithUndo(progress.manga.id) })
+                                    DesktopMenuAction("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true) { removeHistoryWithUndo(progress) })
                                 DesktopContextMenuArea(historyActions, backdrop) {
                                 Box(Modifier.mangaRowArrival(scene, leadingRows.indexOf(progress.manga.id), 1, 1)) {
-                                SwipeToRemove(enabled = !desktop, onRemove = { removeHistoryWithUndo(progress.manga.id) }, label = "删除阅读记录",
+                                SwipeToRemove(enabled = !desktop, onRemove = { removeHistoryWithUndo(progress) }, label = "删除阅读记录",
                                     modifier = Modifier.animateItem(
                                         fadeInSpec = if (motion && scene == null) tween(MangaMotion.Content) else null,
                                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
@@ -1387,8 +1424,13 @@ fun LibraryScreen(
                 }
             }
             }
+            if (pinHistoryFilters && libraryReady && !preparingMatches) {
+                Box(Modifier.align(Alignment.TopStart).padding(top = headerPadding)
+                    .padding(horizontal = if (splitHistory) 20.dp else historyInset)
+                    .widthIn(max = 620.dp).fillMaxWidth().height(rangeHeight)) { historyTabs() }
+            }
             if (desktop && libraryReady && !preparingMatches && (!showHistory || !splitHistory)) {
-                val track = Modifier.align(Alignment.CenterEnd).padding(top = headerPadding, bottom = bottomInset)
+                val track = Modifier.align(Alignment.CenterEnd).padding(top = headerPadding + rangeHeight, bottom = bottomInset)
                 if (showHistory) DesktopVerticalScrollbar(historyPosition, track)
                 else DesktopVerticalScrollbar(favoritesPosition, track)
             }

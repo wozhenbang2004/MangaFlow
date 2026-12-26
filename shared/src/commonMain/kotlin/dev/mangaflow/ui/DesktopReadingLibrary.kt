@@ -313,7 +313,7 @@ private data class HistorySelection(val key: String, val positions: Map<String, 
 @Composable
 internal fun DesktopReadingHistory(
     history: List<ReadingProgress>, repository: MangaRepository, library: LibraryStore, listState: LazyListState,
-    active: Boolean, onContinue: (ReadingProgress) -> Unit, onRemove: (String) -> Unit,
+    active: Boolean, onContinue: (ReadingProgress) -> Unit, onRemove: (ReadingProgress) -> Unit,
     modifier: Modifier, selection: String?, onSelect: (String) -> Unit,
     onDetails: ((Manga) -> Unit)? = null, warmCovers: Boolean = false, header: (@Composable () -> Unit)? = null,
     workbench: Boolean = false, emptyActions: (@Composable () -> Unit)? = null,
@@ -445,7 +445,7 @@ internal fun DesktopReadingHistory(
                             val actions = if (!active) emptyList() else buildList {
                                 add(DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories) { onContinue(record) })
                                 onDetails?.let { showDetails -> add(DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { showDetails(record.manga) }) }
-                                add(DesktopMenuAction("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true) { onRemove(record.manga.id) })
+                                add(DesktopMenuAction("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true) { onRemove(record) })
                             }
                             Box(Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)) {
                                 DesktopContextMenuArea(actions) {

@@ -136,11 +136,37 @@ actual fun showPlatformMessage(context: PlatformContext, text: String) { Toast.m
 actual fun notificationsEnabled(context: PlatformContext): Boolean =
     context.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true
 actual suspend fun queryNotificationsEnabled(context: PlatformContext): Boolean = notificationsEnabled(context)
-actual fun openNotificationSettings(context: PlatformContext): Boolean = runCatching {
-    context.startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); true
-}.getOrDefault(false)
+private fun NotificationManager.updateChannel() =
+    getNotificationChannel(dev.mangaflow.update.UpdateManager.CHANNEL)
+
+internal actual suspend fun queryUpdateReminderAccess(context: PlatformContext): UpdateReminderAccess =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        when {
+            manager == null -> UpdateReminderAccess.UNAVAILABLE
+            Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED -> UpdateReminderAccess.PERMISSION
+            !manager.areNotificationsEnabled() -> UpdateReminderAccess.APP_MUTED
+            manager.updateChannel()?.importance == NotificationManager.IMPORTANCE_NONE -> UpdateReminderAccess.CHANNEL_MUTED
+            else -> UpdateReminderAccess.ENABLED
+        }
+    }
+
+actual fun openNotificationSettings(context: PlatformContext): Boolean {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    val channel = manager?.takeIf { it.areNotificationsEnabled() }?.updateChannel()
+    if (channel != null && runCatching {
+        context.startActivity(Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, channel.id)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.isSuccess) return true
+    return runCatching {
+        context.startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.isSuccess
+}
 actual fun openUrl(context: PlatformContext, url: String): Boolean = runCatching {
     val parsed = Uri.parse(url)
     require(parsed.scheme == "https" || parsed.scheme == "http")

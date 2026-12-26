@@ -85,6 +85,8 @@ import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
+import dev.mangaflow.ui.platform.localToday
+import kotlinx.datetime.TimeZone
 import dev.mangaflow.ui.platform.rememberFolderPicker
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import kotlinx.coroutines.CancellationException
@@ -171,7 +173,9 @@ internal class GalNavigationState {
 internal class GalWorkspaceSession(val library: GalGameLibrary) {
     val editor = mutableStateOf<GalEditor?>(null)
     val history = mutableStateOf<List<GalDetailVisit>>(emptyList())
-    val filter = mutableStateOf(GalLibraryFilter())
+    val filters = GalView.entries.associateWith { mutableStateOf(GalLibraryFilter()) }
+    // Keep just one refined selection per fixed pane. Tags and visibility never enter the saved-state registry.
+    val refinedSelections = mutableStateMapOf<String, Pair<GalLibraryFilter, String>>()
     val sourcePicker = mutableStateOf(false)
     val libraryTools = mutableStateOf(false)
     val discoveryTool = mutableStateOf<GalDiscoveryTool?>(null)
@@ -325,7 +329,7 @@ internal fun GalgameWorkspace(
         website = GalWebsitePage(url, title)
         return true
     }
-    var libraryFilter by session.filter
+    var libraryFilter by session.filters.getValue(view)
     var recentScopeName by rememberSaveable { mutableStateOf(GalRecentScope.ALL.name) }
     val recentScope = GalRecentScope.entries.firstOrNull { it.name == recentScopeName } ?: GalRecentScope.ALL
     var detailHistory by session.history
@@ -379,9 +383,14 @@ internal fun GalgameWorkspace(
     }
     val librarySelections = rememberSaveable(saver = galSelectionSaver) { mutableStateMapOf<String, String>() }
     val localSearch = view != GalView.DISCOVER && query.isNotBlank()
-    val localKey = if (view == GalView.RECENT) "${view.name}:${recentScope.name}" else view.name
-    var searchSelection by rememberSaveable(localKey, query.trim()) { mutableStateOf<String?>(null) }
-    val selectedId = if (localSearch) searchSelection else librarySelections[localKey]
+    val localKey = libraryFilter.paneKey(view, recentScope)
+    val refined = libraryFilter.hasRefinements(view)
+    var searchSelection by rememberSaveable(localKey, libraryFilter, query.trim()) { mutableStateOf<String?>(null) }
+    val selectedId = when {
+        localSearch -> searchSelection
+        refined -> session.refinedSelections[localKey]?.takeIf { it.first == libraryFilter }?.second
+        else -> librarySelections[localKey]
+    }
     var importing by rememberSaveable { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var editor by session.editor
@@ -495,7 +504,7 @@ internal fun GalgameWorkspace(
             previousViews = arrayListOf()
             viewName = GalView.STAGE.name
             query = ""
-            libraryFilter = GalLibraryFilter()
+            session.filters.getValue(GalView.STAGE).value = GalLibraryFilter()
             librarySelections[GalView.STAGE.name] = id
         }
         consumeHomeGame()
@@ -697,7 +706,7 @@ internal fun GalgameWorkspace(
                     notify("已导入 ${games.size} 部游戏。")
                     importing = false
                     selectView(GalView.LIBRARY)
-                    libraryFilter = GalLibraryFilter()
+                    session.filters.getValue(GalView.LIBRARY).value = GalLibraryFilter()
                     query = ""
                     librarySelections[GalView.LIBRARY.name] = games.first().id
                 }
@@ -740,7 +749,7 @@ internal fun GalgameWorkspace(
                 appPickerOpen = false
                 importing = false
                 selectView(GalView.LIBRARY)
-                libraryFilter = GalLibraryFilter()
+                session.filters.getValue(GalView.LIBRARY).value = GalLibraryFilter()
                 query = ""
                 librarySelections[GalView.LIBRARY.name] = game.id
             } catch (cancelled: CancellationException) {
@@ -789,24 +798,34 @@ internal fun GalgameWorkspace(
         return installed.id
     }
 
-    val baseFilter = libraryFilter.copy(status = null)
-    val sortedLibrary = remember(items, view, baseFilter, recentScope) {
-        galLibraryResults(items, view, "", baseFilter, recentScope)
-    }
-    val statusCounts = remember(sortedLibrary) { sortedLibrary.groupingBy { it.playStatus }.eachCount() }
-    val selectedLibrary = remember(sortedLibrary, libraryFilter.status) {
-        if (libraryFilter.status == null) sortedLibrary else sortedLibrary.filter { it.playStatus == libraryFilter.status }
-    }
-    val recentCounts = remember(view, selectedLibrary) {
-        if (view == GalView.RECENT) GalRecentScope.entries.map { tab -> selectedLibrary.count { it.activityAt(tab) > 0L } }
-        else emptyList()
-    }
-    val timeline = remember(selectedLibrary, view, recentScope) {
-        if (view != GalView.RECENT || recentScope == GalRecentScope.ALL) selectedLibrary
-        else selectedLibrary.filter { it.activityAt(recentScope) > 0L }
+    // Sorting is independent of typing, the status tabs and the history date range.
+    val baseFilter = libraryFilter.copy(status = null, period = GalHistoryPeriod.ALL)
+    val order = if (view == GalView.RECENT && baseFilter.sort == GalLibrarySort.DEFAULT) recentScope else GalRecentScope.ALL
+    val sortedLibrary = remember(items, view, baseFilter, order) {
+        galLibraryResults(items, view, "", baseFilter, order)
     }
     val localTerm = query.trim()
-    val filtered = remember(timeline, localTerm) { timeline.filterGalLibraryQuery(localTerm) }
+    val matches = remember(sortedLibrary, localTerm) { sortedLibrary.filterGalLibraryQuery(localTerm) }
+    val statusCounts = remember(matches, view) {
+        if (view == GalView.RECENT) emptyMap() else matches.groupingBy { it.playStatus }.eachCount()
+    }
+    val selectedLibrary = remember(matches, libraryFilter.status) {
+        if (libraryFilter.status == null) matches else matches.filter { it.playStatus == libraryFilter.status }
+    }
+    val period = libraryFilter.period
+    val dates = if (view == GalView.RECENT && period != GalHistoryPeriod.ALL) {
+        val today = localToday()
+        val zone = TimeZone.currentSystemDefault()
+        remember(period, today, zone) { period.range(today, zone) }
+    } else 1L..Long.MAX_VALUE
+    val recentCounts = remember(view, selectedLibrary, dates) {
+        if (view == GalView.RECENT) GalRecentScope.entries.map { tab -> selectedLibrary.count { it.activityAt(tab) in dates } }
+        else emptyList()
+    }
+    val filtered = remember(selectedLibrary, view, recentScope, dates) {
+        if (view != GalView.RECENT || recentScope == GalRecentScope.ALL && period == GalHistoryPeriod.ALL) selectedLibrary
+        else selectedLibrary.filter { it.activityAt(recentScope) in dates }
+    }
     val sourceHighlights = remember { galSourceHighlights }
     val highlightsBySource = remember(sourceHighlights) { sourceHighlights.groupBy(GalOnlineGame::source) }
     val highlightsByPage = remember(sourceHighlights) {
@@ -829,9 +848,9 @@ internal fun GalgameWorkspace(
     }
     val discover = view == GalView.DISCOVER
     val clearFilter = GalLibraryFilter(sort = libraryFilter.sort)
-    val resetTimeline = remember(view, recentScope, filtered, selectedLibrary, localTerm) {
-        view == GalView.RECENT && recentScope != GalRecentScope.ALL &&
-            filtered.isEmpty() && selectedLibrary.hasGalLibraryMatch(localTerm, view)
+    val resetTimeline = view == GalView.RECENT && filtered.isEmpty() && selectedLibrary.isNotEmpty()
+    val resetPeriod = remember(resetTimeline, period, selectedLibrary, recentScope) {
+        resetTimeline && period != GalHistoryPeriod.ALL && selectedLibrary.any { it.activityAt(recentScope) > 0L }
     }
     val filtersHideResults = remember(view, items, localTerm, libraryFilter, filtered, resetTimeline) {
         !discover && !resetTimeline && libraryFilter != clearFilter && filtered.isEmpty() && items.isNotEmpty() &&
@@ -1038,6 +1057,7 @@ internal fun GalgameWorkspace(
             },
             onSelect = { id ->
                 if (localSearch) searchSelection = id
+                else if (!discover && refined) session.refinedSelections[localKey] = libraryFilter to id
                 else if (!discover) librarySelections[localKey] = id
                 else if (queryText.isEmpty()) selectedDiscoverId = onlineById[id]?.main?.stageId
                 else selectedSearchId = onlineById[id]?.main?.stageId
@@ -1065,8 +1085,17 @@ internal fun GalgameWorkspace(
             desktopProfileNavigation = desktopProfileNavigation,
             onStageBackChange = { stageBack = it },
             onControllerBack = { if (previousViews.isEmpty()) onExitToParent() else previousView() },
+            clearFiltersLabel = when {
+                resetPeriod -> "查看全部时间"
+                resetTimeline -> "查看最近活动"
+                else -> "清除筛选"
+            },
             onClearFilters = when {
-                resetTimeline -> ({ recentScopeName = GalRecentScope.ALL.name })
+                resetTimeline -> ({
+                    if (!resetPeriod) recentScopeName = GalRecentScope.ALL.name
+                    if (resetPeriod || recentCounts[GalRecentScope.ALL.ordinal] == 0)
+                        libraryFilter = libraryFilter.copy(period = GalHistoryPeriod.ALL)
+                })
                 filtersHideResults && library.loaded && !library.unreadable -> ({
                     libraryFilter = clearFilter
                     if (view == GalView.RECENT) recentScopeName = GalRecentScope.ALL.name
@@ -1106,6 +1135,7 @@ internal fun GalgameWorkspace(
             emptyMessage = if (!discover) {
                 when {
                     library.unreadable -> "暂时无法读取本机游戏库，已有数据未改动。"
+                    resetPeriod -> "${period.title}没有匹配的记录"
                     resetTimeline && recentScope == GalRecentScope.OPENED -> "暂无确认打开的游戏，启动请求可在最近活动中查看"
                     resetTimeline -> "暂无匹配的启动请求"
                     filtersHideResults -> "当前筛选下没有匹配的游戏"
@@ -1321,7 +1351,8 @@ internal fun GalgameWorkspace(
 
     if (libraryToolsOpen && !downloadQueueOpen && visit == null) GalPanel("游戏库", { libraryToolsOpen = false }) {
         MotionTextButton(onClick = { downloadQueueOpen = true }) { Text("下载记录") }
-        GalLibraryTools(library, libraryFilter, { libraryFilter = it }, enabled = library.loaded && !library.unreadable && !working)
+        GalLibraryTools(library, libraryFilter, view, recentScope, { recentScopeName = it.name },
+            filtered, { libraryFilter = it }, enabled = library.loaded && !library.unreadable && !working)
     }
 
     if (importing) GalPanel("添加游戏", { importing = false }, dismissEnabled = !working) {
@@ -1455,6 +1486,7 @@ internal fun GalgameWorkspace(
                             if (save { library.save(game) } && editor?.inputs === draft.inputs) {
                                 if (!stored) {
                                     selectView(GalView.STAGE)
+                                    session.filters.getValue(GalView.STAGE).value = GalLibraryFilter()
                                     query = ""
                                     librarySelections[GalView.STAGE.name] = game.id
                                 }
@@ -1489,6 +1521,9 @@ internal fun GalgameWorkspace(
                         try {
                             if (save { library.remove(current.game.id) } && editor?.inputs === current.inputs) {
                                 librarySelections.filterValues { it == current.game.id }.keys.forEach { librarySelections.remove(it) }
+                                session.refinedSelections.filterValues { it.second == current.game.id }.keys.forEach {
+                                    session.refinedSelections.remove(it)
+                                }
                                 editor = null
                             }
                         } finally {

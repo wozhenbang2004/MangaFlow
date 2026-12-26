@@ -36,6 +36,7 @@ import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.paneChange
 import dev.mangaflow.ui.rememberReadingMatches
 import dev.mangaflow.ui.searchMatchText
@@ -50,6 +51,7 @@ internal fun NovelShelf(
     following: Map<NovelBookKey, NovelFollowResult>, localId: String, sourceLabel: (String) -> String,
     terms: List<String>, inset: Dp, backdrop: HazeState, active: Boolean,
     clear: () -> Unit, onImport: () -> Unit, onOpen: (NovelBook) -> Unit, onResume: (NovelCheckpoint) -> Unit,
+    onRetryFollowing: (Map<NovelBookKey, NovelFollowResult>) -> Unit,
 ) {
     var filter by rememberSaveable { mutableIntStateOf(0) }
     var sort by rememberSaveable { mutableStateOf(NovelShelfOrder.RECENT.name) }
@@ -61,32 +63,45 @@ internal fun NovelShelf(
     val matches = rememberReadingMatches(library.saved, terms, positions, keepPrevious = false) {
         it.searchFields(sourceLabel(it.sourceId), positions[it.key]?.chapter)
     }
-    val filters = remember { listOf("全部", "续读", "追更", "离线", "有更新") }
-    val counts = remember(matches, positions, library.following, offline, following, localId) {
+    // Per-book checks publish several intermediate states. Only a change to the
+    // relevant membership set should move a tile or re-sort a large collection.
+    val owners = remember(library.saved) { library.saved.associateBy { it.key } }
+    val checks = remember(following, owners, library.following) {
+        following.filter { (key, result) -> key in library.following && owners[key] === result.observed }
+    }
+    val updated = remember(checks) { checks.filterValues { it.updated }.keys }
+    val failed = remember(checks) { checks.filterValues { it.problem != null && !it.checking } }
+    val filters = remember { listOf("全部", "续读", "追更", "离线", "有更新", "检查失败") }
+    val counts = remember(matches, positions, library.following, offline, updated, failed.keys, localId) {
         matches?.let { books ->
             var reading = 0
             var tracked = 0
             var available = 0
-            var updated = 0
+            var updates = 0
+            var failures = 0
             for (book in books) {
                 val key = book.key
                 if (key in positions) reading++
                 if (key in library.following) {
                     tracked++
-                    if (following[key]?.updated == true) updated++
+                    if (key in updated) updates++
+                    if (key in failed) failures++
                 }
                 if (book.sourceId == localId || key in offline) available++
             }
-            listOf(books.size, reading, tracked, available, updated)
+            listOf(books.size, reading, tracked, available, updates, failures)
         }
     }
-    val visible = remember(matches, filter, positions, library.following, offline, order, following, localId) {
+    val visible = remember(matches, filter, order, positions.takeIf { filter == 1 || order == NovelShelfOrder.RECENT },
+        library.following.takeIf { filter == 2 }, offline.takeIf { filter == 3 }, localId,
+        updated.takeIf { filter == 4 || order == NovelShelfOrder.UPDATED }, failed.keys.takeIf { filter == 5 }) {
         val books = if (filter == 0) matches.orEmpty() else matches.orEmpty().filter { book ->
             when (filter) {
                 1 -> book.key in positions
                 2 -> book.key in library.following
                 3 -> book.sourceId == localId || book.key in offline
-                4 -> book.key in library.following && following[book.key]?.updated == true
+                4 -> book.key in updated
+                5 -> book.key in failed
                 else -> true
             }
         }
@@ -94,9 +109,7 @@ internal fun NovelShelf(
             NovelShelfOrder.RECENT -> books.sortedByDescending { positions[it.key]?.updatedAt ?: Long.MIN_VALUE }
             NovelShelfOrder.ADDED -> books
             NovelShelfOrder.TITLE -> books.sortedWith { a, b -> a.title.compareTo(b.title, ignoreCase = true) }
-            NovelShelfOrder.UPDATED -> books.sortedByDescending {
-                it.key in library.following && following[it.key]?.updated == true
-            }
+            NovelShelfOrder.UPDATED -> books.sortedByDescending { it.key in updated }
         }
     }
     if (library.saved.isEmpty()) {
@@ -104,7 +117,17 @@ internal fun NovelShelf(
         return
     }
     Column(Modifier.fillMaxSize()) {
-        NovelCollectionBar(filters, filter, { filter = it }, inset, counts, active) {
+        val showFailed = filter == 5 || library.following.isNotEmpty()
+        NovelCollectionBar(if (showFailed) filters else filters.dropLast(1), filter, { filter = it }, inset, counts, active) {
+            if (filter == 5) {
+                val targets = remember(visible, failed) {
+                    visible.mapNotNull { book -> failed[book.key]?.let { book.key to it } }.toMap()
+                }
+                MotionTextButton({ onRetryFollowing(targets) }, modifier = Modifier.heightIn(min = 44.dp),
+                    enabled = active && targets.isNotEmpty(), contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    Text(if (targets.isEmpty()) "重试失败项" else "重试 ${targets.size} 部", maxLines = 1)
+                }
+            }
             val label = if (list) "切换到封面墙" else "切换到图文列表"
             MotionIconButton({ list = !list }, Modifier.size(44.dp), enabled = active, tooltip = label) {
                 Icon(if (list) Icons.Outlined.GridView else Icons.Outlined.ViewList, label, Modifier.size(20.dp))
@@ -130,13 +153,15 @@ internal fun NovelShelf(
                     1 -> "暂无可续读的作品"
                     2 -> "暂无追更作品"
                     4 -> "暂无已检测到更新的作品"
+                    5 -> "当前没有检查失败的作品"
                     else -> "暂无离线作品"
                 }, when (filter) {
                     1 -> "阅读后可从这里回到上次的位置。"
                     2 -> "在作品详情里开启追更。"
                     4 -> "在作品详情里开启追更后，点击书架上方的刷新按钮检查更新。"
+                    5 -> "重试中的作品可在追更里查看。"
                     else -> "导入本地文件，或在目录中下载章节。"
-                }, "查看全部") { filter = 0 }
+                }, if (filter == 5) "查看追更" else "查看全部") { filter = if (filter == 5) 2 else 0 }
                 else -> {
                     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                     val room = maxWidth - inset * 2
@@ -154,7 +179,7 @@ internal fun NovelShelf(
                         items(visible, key = { it.key.homeResumeKey() }, contentType = { list }) { book ->
                             val position = positions[book.key]
                             val followed = book.key in library.following
-                            val check = following[book.key].takeIf { followed }
+                            val check = checks[book.key]
                             val count = offline[book.key] ?: 0
                             val note = when {
                                 check?.checking == true -> "检查更新中"

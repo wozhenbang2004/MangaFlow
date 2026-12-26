@@ -98,6 +98,31 @@ private data class OfflineVolume(
     val id: String, val title: String?, val entries: List<NovelDownload>,
 )
 
+// Choose from the visible, installed editions only. The recent branch selected by
+// sync can legitimately differ from the position saved separately for that chapter.
+private class OfflineReading(
+    saved: List<NovelDownload>, recent: Map<NovelBookKey, NovelCheckpoint>,
+    chapters: Map<NovelReadingLocation, NovelCheckpoint>,
+) {
+    val resume = mutableMapOf<NovelBookKey, NovelDownload>()
+    private val points = mutableMapOf<NovelReadingLocation, NovelCheckpoint>()
+    fun position(entry: NovelDownload) = points[entry.location]
+
+    init {
+        for (entry in saved) {
+            val key = entry.book.key
+            val id = entry.location
+            val last = recent[key]
+            val point = last?.takeIf { it.location == id } ?: chapters[id] ?: continue
+            points[id] = point
+            val current = resume[key]?.let(::position)
+            if (current == null || point === last || current !== last && point.updatedAt > current.updatedAt) {
+                resume[key] = entry
+            }
+        }
+    }
+}
+
 private data class OfflineWork(
     val book: NovelBook, val jobs: List<NovelDownloadJob>, val volumes: List<OfflineVolume>,
     val saved: Int, val failures: Int, val active: Int,
@@ -114,9 +139,9 @@ private data class OfflineWork(
 // Sorting archives is independent of a pause, retry or other task-state transition.
 private fun offlineArchiveIndex(saved: List<NovelDownload>): Map<NovelBookKey, List<OfflineVolume>> =
     saved.groupBy { it.book.key }.mapValues { (_, chapters) ->
-        val byId = chapters.associateBy { it.chapter.id }
+        val byId = chapters.associateBy { it.volumeId to it.chapter.id }
         chapters.offlineVolumes().map { volume ->
-            val entries = volume.chapters.map { byId.getValue(it.id) }
+            val entries = volume.chapters.map { byId.getValue(volume.id to it.id) }
             val title = entries.firstNotNullOfOrNull { it.order?.volumeTitle?.takeIf(String::isNotBlank) }
             OfflineVolume(volume.id, title, entries)
         }
@@ -143,12 +168,13 @@ internal fun NovelOfflinePane(
     loading: Boolean,
     notice: String?,
     positions: Map<NovelBookKey, NovelCheckpoint>,
+    chapterProgress: List<NovelCheckpoint>,
     sourceLabel: (String) -> String,
     terms: List<String>,
     inset: Dp,
     clear: () -> Unit,
     onOpenBook: (NovelBook) -> Unit,
-    onOpenDownload: (NovelDownload) -> Unit,
+    onOpenDownload: (NovelDownload, NovelCheckpoint?) -> Unit,
     onRemoveDownload: (NovelDownload) -> Unit,
     onChangeDownloads: NovelDownloadAction,
     onRestartDownloads: () -> Unit,
@@ -198,10 +224,17 @@ internal fun NovelOfflinePane(
         }
     }
     val visibleSaved = if (filter == OfflineFilter.ALL || filter == OfflineFilter.SAVED) matchingSaved else emptyList()
-    val archives = remember(matchingSaved) { offlineArchiveIndex(matchingSaved) }
+    // Entering a queue-only filter never needs an archive or history index.
+    // Keep the built indexes on a round trip between active and saved.
+    val archives = remember(matchingSaved) { lazy { offlineArchiveIndex(matchingSaved) } }
     val works = remember(jobs, archives, visibleSaved.isEmpty()) {
-        offlineWorks(jobs, if (visibleSaved.isEmpty()) emptyMap() else archives)
+        offlineWorks(jobs, if (visibleSaved.isEmpty()) emptyMap() else archives.value)
     }
+    val chapters = remember(chapterProgress) { lazy { chapterProgress.associateBy { it.location } } }
+    val cursors = remember(matchingSaved, positions, chapters) {
+        lazy { OfflineReading(matchingSaved, positions, chapters.value) }
+    }
+    val reading = if (visibleSaved.isEmpty()) null else cursors.value
     val desktop = platformKind == PlatformKind.DESKTOP
     Column(Modifier.fillMaxSize()) {
         NovelCollectionBar(labels, index, { index = it }, inset,
@@ -264,15 +297,13 @@ internal fun NovelOfflinePane(
                             for (work in works) {
                                 val id = "${work.key.length}:${work.key}"
                                 val expanded = work.key !in folded
-                                val point = positions[work.book.key]
+                                val resume = reading?.resume?.get(work.book.key)
+                                val point = resume?.let { reading?.position(it) }
                                 item("book/$id", contentType = "book") {
-                                    val resume = point?.let { last ->
-                                        work.volumes.firstOrNull { it.id == last.volumeId }?.entries
-                                            ?.firstOrNull { it.chapter.id == last.chapter.id }
-                                    }
                                     OfflineWorkHeader(work, sourceLabel(work.book.sourceId), expanded, wide, tight,
+                                        point = point,
                                         onBook = { onOpenBook(work.book) },
-                                        onResume = resume?.let { entry -> { onOpenDownload(entry) } },
+                                        onResume = resume?.let { entry -> { onOpenDownload(entry, point) } },
                                         onToggle = { collapsed = if (expanded) collapsed + work.key else collapsed - work.key })
                                 }
                                 if (!expanded) continue
@@ -285,8 +316,7 @@ internal fun NovelOfflinePane(
                                     val closed = title != null && volumeKey in foldedVolumes
                                     if (title != null) item(volumeKey, contentType = "volume") {
                                         val label = if (closed) "展开分卷" else "收起分卷"
-                                        val containsPoint = point != null && point.volumeId == volume.id &&
-                                            volume.entries.any { it.chapter.id == point.chapter.id }
+                                        val containsPoint = point?.volumeId == volume.id
                                         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                             .novelAction(label) {
                                                 closedVolumes = if (closed) closedVolumes - volumeKey else closedVolumes + volumeKey
@@ -308,19 +338,24 @@ internal fun NovelOfflinePane(
                                         }
                                     }
                                     if (closed) continue
-                                    items(volume.entries, key = { "saved/$id/" + it.chapter.id }, contentType = { "saved" }) { entry ->
-                                        val resume = point?.takeIf { it.volumeId == entry.volumeId && it.chapter.id == entry.chapter.id }
+                                    items(volume.entries, key = { "saved/$id/${volume.id.length}:${volume.id}${it.chapter.id}" },
+                                        contentType = { "saved" }) { entry ->
+                                        val cursor = reading?.position(entry)
+                                        val primary = resume === entry
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                            val label = if (resume != null) "继续阅读" else "阅读离线章节"
+                                            val label = if (cursor != null) "从章内位置 ${cursor.blockIndex + 1L} 继续阅读" else "阅读离线章节"
                                             Column(Modifier.weight(1f).heightIn(min = 48.dp).novelAction(label) {
-                                                onOpenDownload(entry)
+                                                onOpenDownload(entry, cursor)
                                             }.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.Center) {
                                                 Text(searchMatchText(entry.chapter.title, highlight, colors.primary),
                                                     style = MaterialTheme.typography.bodyMedium, maxLines = 3,
-                                                    color = if (resume != null) colors.primary else colors.onSurface,
+                                                    color = if (primary) colors.primary else colors.onSurface,
                                                     overflow = TextOverflow.Ellipsis)
-                                                Text(if (resume == null) "已下载" else "续读 · 章内位置 ${resume.blockIndex + 1L}",
-                                                    color = if (resume == null) colors.onSurfaceVariant else colors.primary,
+                                                Text(when {
+                                                    cursor == null -> "已下载"
+                                                    primary -> "离线续读 · 章内位置 ${cursor.blockIndex + 1L}"
+                                                    else -> "上次读至 · 章内位置 ${cursor.blockIndex + 1L}"
+                                                }, color = if (primary) colors.primary else colors.onSurfaceVariant,
                                                     style = MaterialTheme.typography.labelSmall)
                                             }
                                             OfflineAction(Icons.Outlined.DeleteOutline, "删除离线章节") { onRemoveDownload(entry) }
@@ -391,6 +426,7 @@ private fun OfflineCommands(
 @Composable
 private fun OfflineWorkHeader(
     work: OfflineWork, source: String, expanded: Boolean, wide: Boolean, tight: Boolean,
+    point: NovelCheckpoint?,
     onBook: () -> Unit, onResume: (() -> Unit)?, onToggle: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -409,6 +445,9 @@ private fun OfflineWorkHeader(
                     overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
                 Text(work.summary, style = MaterialTheme.typography.labelMedium,
                     color = if (work.failures > 0) colors.error else colors.primary)
+                if (point != null) Text("离线续读 · " + novelChapterLocation(point.chapter, point.blockIndex),
+                    style = MaterialTheme.typography.bodySmall, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
             }
         }
         if (onResume != null) {

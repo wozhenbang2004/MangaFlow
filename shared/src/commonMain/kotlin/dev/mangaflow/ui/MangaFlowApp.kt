@@ -538,6 +538,25 @@ private val SidebarDestination.isAppShortcut: Boolean
     get() = module == null && anime == null && !experience && section == Section.SETTINGS
 
 @Composable
+private fun UpdateDrawerLink(version: String, ready: Boolean, enabled: Boolean, onOpen: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val ink = MaterialTheme.colorScheme.primary
+    val label = if (ready) "已下载" else "发现新版本"
+    Row(Modifier.fillMaxWidth().padding(top = 6.dp)
+        .clip(RoundedCornerShape(14.dp)).background(ink.copy(alpha = .09f))
+        .clickable(interactionSource = interaction, indication = null, enabled = enabled,
+            role = Role.Button, onClickLabel = "查看软件更新", onClick = onOpen)
+        .motionPress(interaction, enabled = enabled, pressedScale = .985f)
+        .padding(horizontal = 14.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Icon(Icons.Outlined.FileDownload, null, Modifier.size(18.dp), tint = ink)
+        Text("$label $version", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(if (ready) "去安装" else "查看", color = ink, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+@Composable
 private fun DrawerDestinationLink(
     destination: SidebarDestination, profile: ContentProfile, selected: Boolean, enabled: Boolean,
     modifier: Modifier, compact: Boolean = false, dense: Boolean = false, command: Boolean = false,
@@ -753,6 +772,7 @@ private class DrawerAction(val target: DrawerValue, val destination: Section? = 
     val profile: ContentProfile? = null, val animeDestination: AnimeWorkspaceDestination? = null,
     val openExperience: Boolean = false, val startBranch: Boolean = false,
     val novelDestination: NovelTab? = null) {
+    var revealUpdates = false
     var rootCommitted by mutableStateOf(false)
     var pickedRow: SidebarDestination? = null
 }
@@ -1017,7 +1037,19 @@ private fun MangaFlowContent(
         model.copyShelfSync.check()
     }
     LaunchedEffect(account.profile?.username) { copySyncOpen = false; copySyncFocus = null }
-    val update by model.updates.state.collectAsStateWithLifecycle()
+    // A changing byte counter belongs to the transfer meter, never to the whole navigation shell.
+    val updateSample = model.updates.state.collectAsStateWithLifecycle()
+    val updateOffer by remember(updateSample) {
+        derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy<Pair<String, Boolean>?>()) {
+            val state = updateSample.value
+            when (state.phase) {
+                UpdatePhase.AVAILABLE, UpdatePhase.READY, UpdatePhase.CHECKING ->
+                    state.release?.let { it.versionName to (state.phase == UpdatePhase.READY) }
+                else -> null
+            }
+        }
+    }
+    var openUpdateSettings by rememberSaveable { mutableStateOf(false) }
     var profileName by rememberSaveable { mutableStateOf(ContentProfile.ORDINARY.name) }
     val contentProfile = ContentProfile.entries.firstOrNull {
         it.name == profileName && (it != ContentProfile.GALGAME || galPlatformAvailable)
@@ -1172,6 +1204,10 @@ private fun MangaFlowContent(
         model.cancelLibraryReading()
         // Root pages share one shell, so every entry must use its interruptible handoff.
         drawerAction = DrawerAction(DrawerValue.Closed, target, targetProfile, animeTarget)
+    }
+    fun showUpdates() {
+        changeSection(Section.SETTINGS)
+        drawerAction?.revealUpdates = true
     }
     val navigateAnime: (AnimeWorkspaceDestination) -> Unit = { destination ->
         copyExploreOpen = false
@@ -1380,7 +1416,7 @@ private fun MangaFlowContent(
             val destinationSection = (destination ?: restoredSection)?.takeIf { it.availableIn(destinationProfile) }
                 ?: destinationProfile.homeSection()
             // Closing a manga detail updates the model before the collected frame changes.
-            fun rootAvailable() = if (desktop && destinationSection == Section.NOVEL)
+            fun rootAvailable() = if (action.revealUpdates || (desktop && destinationSection == Section.NOVEL))
                 model.reading.value == null && model.detail.value == null
             else reading == null && detail == null
             val changesRoot = (destinationProfile != contentProfile || destinationSection != section) && rootAvailable()
@@ -1403,6 +1439,9 @@ private fun MangaFlowContent(
                 val bookTab = if (desktop && destinationSection == Section.NOVEL)
                     action.novelDestination ?: novelDestination else null
                 rootTrail.start(RootPage(destinationProfile, destinationSection, page, bookTab))
+            }
+            if (action.destination != null && rootAvailable()) {
+                openUpdateSettings = action.revealUpdates && destinationSection == Section.SETTINGS
             }
             if (destinationSection != Section.NOVEL) requestedNovelName = null
             action.novelDestination?.let(::requestNovelTab)
@@ -1454,7 +1493,7 @@ private fun MangaFlowContent(
             }
             model.closeReader()
             model.closeDetail()
-            changeSection(Section.SETTINGS)
+            showUpdates()
         }
     }
     LaunchedEffect(openDownloadsRequest) {
@@ -2350,6 +2389,14 @@ private fun MangaFlowContent(
                                 }
                             }
                             val toolsRow: @Composable () -> Unit = {
+                                if (!desktop) updateOffer?.let { (version, ready) ->
+                                    UpdateDrawerLink(version, ready, drawerCanSelect && !rootHandoff) {
+                                        if (canSelectDrawer()) {
+                                            rootTrail.cancelReplay()
+                                            showUpdates()
+                                        }
+                                    }
+                                }
                                 if (tools.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 6.dp),
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     tools.forEach { destination ->
@@ -2950,10 +2997,10 @@ private fun MangaFlowContent(
                                 if (rankingExpanded) maxOf(discoveryChromeBase, with(chromeDensity) { chromeHeightPx.toDp() })
                                 else discoveryChromeBase
                             } else with(chromeDensity) { chromeHeightPx.toDp() }) + HeaderContentGap
-                            val hasUpdate = update.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)
+                            val hasUpdate = updateOffer != null
                             val navigation: @Composable () -> Unit = {
                                 if (!desktopNavigationVisible && exteriorNavigationHost == null) Box {
-                                    val showUpdate = hasUpdate && current.section == Section.DISCOVER
+                                    val showUpdate = hasUpdate && current.section != Section.SETTINGS
                                     val description = if (showUpdate) "打开导航，有新版本" else "打开导航"
                                     MotionIconButton(modifier = Modifier.size(44.dp).focusRequester(toolsFocus),
                                         tooltip = description, onClick = openNavigation) {
@@ -3301,6 +3348,8 @@ private fun MangaFlowContent(
                                             ordinaryHistory.firstOrNull { it.manga.coverUrl.isNotBlank() }?.manga
                                                 ?: ordinaryFavorites.firstOrNull { it.coverUrl.isNotBlank() }
                                         } else null,
+                                        openUpdates = openUpdateSettings,
+                                        onUpdatesOpened = { openUpdateSettings = false },
                                         openWebDavSettings = openWebDavSettings,
                                         onWebDavSettingsOpened = { openWebDavSettings = false },
                                         onWebDavSettingsClosed = {

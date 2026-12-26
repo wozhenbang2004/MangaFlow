@@ -108,6 +108,8 @@ class LibraryStore(context: Context) {
     private val _resumeTargets = MutableStateFlow<Map<String, SavedResumeTarget>>(emptyMap())
     private val _history = MutableStateFlow<List<ReadingProgress>>(emptyList())
     private val _chapterHistoryRevision = MutableStateFlow(0L)
+    // Only books with a visible or just-dismissed Undo action need invalidation.
+    private val historyRemovals = mutableMapOf<String, HistoryRemoval>()
     private val _backupRestored = MutableStateFlow(0L)
     private val _lanReadingRevision = MutableStateFlow(0L)
     internal val lanReadingRevision: StateFlow<Long> = _lanReadingRevision.asStateFlow()
@@ -125,6 +127,7 @@ class LibraryStore(context: Context) {
     private val progressScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pendingChapterPositions = mutableMapOf<String, ChapterProgress>()
     private val decodedChapterPositions = linkedMapOf<String, ChapterProgress>()
+    private val chapterIndexes = linkedMapOf<String, MutableMap<String, ChapterProgress>>()
     private val pendingLongImagePositions = mutableMapOf<String, Float>()
     private val pendingLibraryValues = mutableMapOf<String, String?>()
     private val pendingProgressRemovals = mutableMapOf<String, Long>()
@@ -270,11 +273,35 @@ class LibraryStore(context: Context) {
         !removing
     }
 
+    class FavoriteRemoval internal constructor(
+        val manga: Manga, internal val addedAt: Long?, internal val backupRevision: Long,
+        internal val target: SavedResumeTarget?,
+    )
+
+    internal fun prepareFavoriteRemoval(manga: Manga, addedAt: Long?): FavoriteRemoval? = synchronized(lock) {
+        if (!_ready.value || _favorites.value.singleOrNull { it.id == manga.id } != manga ||
+            _favoriteAddedTimes.value[manga.id] != addedAt) return@synchronized null
+        FavoriteRemoval(manga, addedAt, _backupRestored.value, _resumeTargets.value[manga.id])
+    }
+
+    internal fun removeFavoriteIfCurrent(removal: FavoriteRemoval): Boolean = synchronized(lock) {
+        val id = removal.manga.id
+        if (!_ready.value || removal.backupRevision != _backupRestored.value ||
+            removal.addedAt != _favoriteAddedTimes.value[id] || removal.target != _resumeTargets.value[id] ||
+            _favorites.value.singleOrNull { it.id == id } != removal.manga) return@synchronized false
+        removeFavoriteLocked(id)
+        true
+    }
+
     /** Idempotent removal: a stale item menu can never add the manga back. */
     fun removeFavorite(mangaId: String): Unit = synchronized(lock) {
         if (deferUntilReady { removeFavorite(mangaId) }) return@synchronized
+        removeFavoriteLocked(mangaId)
+    }
+
+    private fun removeFavoriteLocked(mangaId: String) {
         val next = _favorites.value.filterNot { it.id == mangaId }
-        if (next.size == _favorites.value.size) return@synchronized
+        if (next.size == _favorites.value.size) return
         _favorites.value = next
         val times = _favoriteAddedTimes.value - mangaId
         _favoriteAddedTimes.value = times
@@ -480,6 +507,8 @@ class LibraryStore(context: Context) {
                     _favoriteAddedTimes.value = readFavoriteAddedTimes(_favorites.value)
                     _resumeTargets.value = emptyMap()
                     _history.value = readArray("history", ::readProgress).distinctBy { it.manga.id }
+                    historyRemovals.clear()
+                    chapterIndexes.clear()
                     _chapterHistoryRevision.value++
                     _shelfStates.value = readShelfStates()
                     _pageCollections.value = readArray(PAGE_COLLECTIONS_KEY, ::readPageCollection).distinctBy(PageCollection::key)
@@ -774,6 +803,8 @@ class LibraryStore(context: Context) {
                     val value = next[itemKey]
                     if (value?.sameContent(previous) == true || value == null && previous == null) return@forEach
                     positionsChanged = true
+                    historyRemovals.remove(identity.mangaId)
+                    chapterIndexes.remove(identity.mangaId)
                     val key = chapterProgressKey(identity.mangaId, identity.chapterId)
                     if (value == null) {
                         pendingChapterPositions.remove(key)
@@ -813,6 +844,7 @@ class LibraryStore(context: Context) {
                 }).sortedByDescending { it.updatedAt }
                 if (history != _history.value) {
                     positionsChanged = true
+                    historyRemovals.keys.removeAll { id -> localRecent[id] != history.firstOrNull { it.manga.id == id } }
                     _history.value = history
                     write.history = history
                 }
@@ -892,6 +924,8 @@ class LibraryStore(context: Context) {
                 val write = pendingWrite()
                 val recent = _history.value.associateBy { it.manga.id }.toMutableMap()
                 changes.forEach { (id, work) ->
+                    historyRemovals.remove(id)
+                    chapterIndexes.remove(id)
                     val manga = live[id]?.manga ?: work.manga
                     work.chapters.forEach { (chapterId, position) ->
                         // Comparison with the wire record must not erase local width metadata in an unchanged chapter.
@@ -1008,37 +1042,81 @@ class LibraryStore(context: Context) {
         stored ?: progressFor(mangaId)?.takeIf { it.chapterId == chapterId }?.chapterProgress()
     }
 
-    /** Read compact per-chapter keys on IO; manga metadata is shared, never copied to each key. */
-    suspend fun chapterHistoryFor(manga: Manga): List<ReadingProgress> = withContext(Dispatchers.IO) {
+    private class ChapterSnapshot(
+        val revision: Long,
+        val recent: ReadingProgress?,
+        val positions: MutableMap<String, ChapterProgress>,
+        val stored: Map<String, Any?>? = null,
+        val shadowed: Set<String> = emptySet(),
+    )
+
+    /** A hot book needs neither a preferences scan nor a JSON parse. Cold reads snapshot the
+     * journal and preferences together, then select this book's keys outside the writer lock. */
+    private fun chapterSnapshot(id: String, prefix: String): ChapterSnapshot = synchronized(lock) {
+        val revision = _chapterHistoryRevision.value
+        val recent = progressFor(id)
+        val cached = chapterIndexes.remove(id)
+        if (cached != null) {
+            chapterIndexes[id] = cached
+            return@synchronized ChapterSnapshot(revision, recent, cached.toMutableMap())
+        }
+        val stored = if (ignoreStoredProgress || id in pendingProgressRemovals) emptyMap() else disk.all
+        val pending = mutableMapOf<String, ChapterProgress>()
+        for ((key, value) in pendingChapterPositions) {
+            if (key.length > prefix.length && key.startsWith(prefix)) pending[key.removePrefix(prefix)] = value
+        }
+        ChapterSnapshot(revision, recent, pending, stored, pendingLibraryValues.keys.toSet())
+    }
+
+    /** The chapter directory consumes an index directly. Only a history list needs date order. */
+    internal suspend fun chapterPositionsFor(manga: Manga): Map<String, ReadingProgress> = withContext(Dispatchers.IO) {
         awaitReady()
         val prefix = "$CHAPTER_PROGRESS_PREFIX${manga.id.length}:${manga.id}"
-        val (encoded, pending, recent) = synchronized(lock) {
-            val stored = if (ignoreStoredProgress || manga.id in pendingProgressRemovals) emptyMap() else
-                disk.all.mapNotNull { (key, value) ->
-                    // A LAN chapter deletion is visible at its revision, before its disk commit.
-                    if (key.startsWith(prefix) && key.length > prefix.length && value is String &&
-                        key !in pendingLibraryValues) key.removePrefix(prefix) to value else null
-                }.toMap()
-            Triple(stored, pendingChapterPositions.filterKeys { it.startsWith(prefix) && it.length > prefix.length }
-                .mapKeys { it.key.removePrefix(prefix) }, progressFor(manga.id))
+        val snapshot = chapterSnapshot(manga.id, prefix)
+        val positions = snapshot.positions
+        val recent = snapshot.recent
+        val context = currentCoroutineContext()
+        snapshot.stored?.let { stored ->
+            for ((index, entry) in stored.entries.withIndex()) {
+                if (index % 128 == 0) context.ensureActive()
+                val key = entry.key
+                val value = entry.value
+                if (value !is String || key.length <= prefix.length || !key.startsWith(prefix) ||
+                    key in snapshot.shadowed) continue
+                val chapter = key.removePrefix(prefix)
+                if (chapter !in positions) readChapterPosition(value)?.let { positions[chapter] = it }
+            }
+            if (positions.size <= MAX_INDEXED_CHAPTERS) {
+                val copy = positions.toMutableMap()
+                synchronized(lock) {
+                    // A save or sync during decoding owns the newer index.
+                    if (_chapterHistoryRevision.value == snapshot.revision) {
+                        chapterIndexes[manga.id] = copy
+                        while (chapterIndexes.size > MAX_INDEXED_BOOKS) chapterIndexes.remove(chapterIndexes.keys.first())
+                    }
+                }
+            }
         }
-        // Parse away from the reader's lock. The UI owns cancellation via the revision above.
-        val positions = linkedMapOf<String, ChapterProgress>()
-        encoded.forEach { (chapterId, value) ->
-            readChapterPosition(value)?.let { positions[chapterId] = it }
-        }
-        positions.putAll(pending)
         recent?.let {
             val saved = positions[it.chapterId]
             if (saved == null) positions[it.chapterId] = it.chapterProgress()
             else if (saved.chapterTitle.isBlank()) positions[it.chapterId] = saved.copy(
                 chapterTitle = it.chapterTitle, updatedAt = maxOf(saved.updatedAt, it.updatedAt))
         }
-        positions.mapNotNull { (chapterId, position) ->
-            if (position.pageCount <= 0) null else ReadingProgress(manga, chapterId, position.chapterTitle,
-                position.pageIndex.coerceIn(0, position.pageCount - 1), position.pageCount,
-                position.scrollOffset, position.updatedAt, position.panelIndex, position.panelLayout)
-        }.sortedWith(compareByDescending<ReadingProgress> { it.updatedAt }.thenBy { it.chapterTitle }.thenBy { it.chapterId })
+        buildMap<String, ReadingProgress>(positions.size) {
+            for ((index, entry) in positions.entries.withIndex()) {
+                if (index % 128 == 0) context.ensureActive()
+                val (chapterId, position) = entry
+                if (position.pageCount > 0) put(chapterId, ReadingProgress(manga, chapterId, position.chapterTitle,
+                    position.pageIndex.coerceIn(0, position.pageCount - 1), position.pageCount,
+                    position.scrollOffset, position.updatedAt, position.panelIndex, position.panelLayout))
+            }
+        }
+    }
+
+    suspend fun chapterHistoryFor(manga: Manga): List<ReadingProgress> = withContext(Dispatchers.Default) {
+        chapterPositionsFor(manga).values.sortedWith(compareByDescending<ReadingProgress> { it.updatedAt }
+            .thenBy { it.chapterTitle }.thenBy { it.chapterId })
     }
 
     fun longImagePositionFor(mangaId: String, chapterId: String, pageIndex: Int): Float? = synchronized(lock) {
@@ -1092,12 +1170,18 @@ class LibraryStore(context: Context) {
                     saved == null || saved.chapterTitle.isBlank() || saved.updatedAt <= 0L) {
                     val position = (saved ?: previous.chapterProgress()).copy(
                         chapterTitle = previous.chapterTitle.take(160), updatedAt = previous.updatedAt)
+                    chapterIndexes[manga.id]?.set(previous.chapterId, position)
                     pendingChapterPositions[previousKey] = position
                     write.chapters[previousKey] = position
                 }
             }
             val key = chapterProgressKey(manga.id, chapter.id)
             val position = progress.chapterProgress(scrollViewportWidth)
+            historyRemovals.remove(manga.id)
+            chapterIndexes[manga.id]?.let { index ->
+                index[chapter.id] = position
+                if (index.size > MAX_INDEXED_CHAPTERS) chapterIndexes.remove(manga.id)
+            }
             pendingChapterPositions[key] = position
             write.chapters[key] = position
             if (consumeLegacy) {
@@ -1121,6 +1205,8 @@ class LibraryStore(context: Context) {
 
     fun clearHistory(): Unit = synchronized(lock) {
         if (deferUntilReady { clearHistory() }) return@synchronized
+        historyRemovals.clear()
+        chapterIndexes.clear()
         _history.value = emptyList()
         clearResumeTargets()
         _chapterHistoryRevision.value++
@@ -1137,9 +1223,39 @@ class LibraryStore(context: Context) {
         startProgressWriter()
     }
 
+    class HistoryRemoval internal constructor(val record: ReadingProgress, internal val target: SavedResumeTarget?)
+
+    /** An older chapter can change without replacing the book's most recent row. */
+    internal fun prepareHistoryRemoval(record: ReadingProgress): HistoryRemoval? = synchronized(lock) {
+        val id = record.manga.id
+        if (!_ready.value || progressFor(id) != record || id in historyRemovals) return@synchronized null
+        HistoryRemoval(record, _resumeTargets.value[id]).also { historyRemovals[id] = it }
+    }
+
+    internal fun cancelHistoryRemoval(removal: HistoryRemoval): Unit = synchronized(lock) {
+        val id = removal.record.manga.id
+        if (historyRemovals[id] === removal) historyRemovals.remove(id)
+    }
+
+    internal fun removeHistoryIfCurrent(removal: HistoryRemoval): Boolean = synchronized(lock) {
+        val id = removal.record.manga.id
+        if (historyRemovals[id] !== removal) return@synchronized false
+        historyRemovals.remove(id)
+        if (!_ready.value || progressFor(id) != removal.record || _resumeTargets.value[id] != removal.target)
+            return@synchronized false
+        removeHistoryLocked(id)
+        true
+    }
+
     /** Queue deletion after older writes so an in-flight save cannot restore a removed record. */
     fun removeHistory(mangaId: String): Unit = synchronized(lock) {
         if (deferUntilReady { removeHistory(mangaId) }) return@synchronized
+        removeHistoryLocked(mangaId)
+    }
+
+    private fun removeHistoryLocked(mangaId: String) {
+        historyRemovals.remove(mangaId)
+        chapterIndexes.remove(mangaId)
         val next = _history.value.filterNot { it.manga.id == mangaId }
         _history.value = next
         clearResumeTarget(mangaId)
@@ -1589,6 +1705,8 @@ class LibraryStore(context: Context) {
         const val BACKUP_VERSION = 1
         const val MAX_BACKUP_BYTES = 8 * 1024 * 1024
         const val MAX_DECODED_CHAPTER_POSITIONS = 512
+        const val MAX_INDEXED_BOOKS = 4
+        const val MAX_INDEXED_CHAPTERS = 2048
         const val MAX_BACKUP_SOURCE_PACKAGES = 64
         const val SHELF_STATES_KEY = "shelf_states"
         const val FAVORITE_ADDED_TIMES_KEY = "favorite_added_times_v1"

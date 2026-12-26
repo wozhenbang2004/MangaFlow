@@ -4489,20 +4489,18 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         onChanged(saved)
     }
 
-    fun removeFavorite(manga: Manga) {
-        if (!library.ready.value) {
-            viewModelScope.launch { library.awaitReady(); removeFavorite(manga) }
-            return
-        }
+    fun removeFavorite(removal: LibraryStore.FavoriteRemoval): Boolean {
+        if (!library.removeFavoriteIfCurrent(removal)) return false
+        val manga = removal.manga
         if (_libraryOpening.value?.manga?.id == manga.id) cancelLibraryReading()
-        if (!library.isFavorite(manga.id)) return
-        library.removeFavorite(manga.id)
         copyShelfSync.onLocalFavoriteChanged(manga, false)
+        return true
     }
 
-    fun removeHistory(mangaId: String) {
-        if (_libraryOpening.value?.manga?.id == mangaId) cancelLibraryReading()
-        library.removeHistory(mangaId)
+    fun removeHistory(removal: LibraryStore.HistoryRemoval): Boolean {
+        if (!library.removeHistoryIfCurrent(removal)) return false
+        if (_libraryOpening.value?.manga?.id == removal.record.manga.id) cancelLibraryReading()
+        return true
     }
 
     /** Compatibility entry: membership changes stay local until the explicit collection preview. */

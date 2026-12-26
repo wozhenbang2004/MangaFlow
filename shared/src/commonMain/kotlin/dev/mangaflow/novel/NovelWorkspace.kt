@@ -124,14 +124,14 @@ private fun NovelServices.readableCheckpoints(
     if (snapshot.readUnavailable) return emptyList()
     val sources = (online + local).mapTo(mutableSetOf(), NovelSource::id)
     // A single resume tap normally needs no archive index. The full shelf shares one index.
-    val offline = if (records.size > 1) snapshot.downloads.associate {
-        NovelChapterKey(it.book.key, it.chapter.id) to it.volumeId
-    } else null
+    val offline by lazy {
+        snapshot.downloads.mapTo(mutableSetOf()) { it.location }
+    }
     return records.filter { point ->
         point.book.sourceId.isNotBlank() && point.book.id.isNotBlank() && point.volumeId.isNotBlank() &&
             point.chapter.id.isNotBlank() && point.blockIndex >= 0 &&
             (!point.chapter.locked && point.book.sourceId in sources ||
-                if (offline != null) offline[NovelChapterKey(point.book.key, point.chapter.id)] == point.volumeId
+                if (records.size > 1) point.location in offline
                 else snapshot.downloads.any {
                     it.book.key == point.book.key && it.chapter.id == point.chapter.id && it.volumeId == point.volumeId
                 })
@@ -201,10 +201,18 @@ internal fun NovelWorkspace(
     // A repeat tap exits the current layer without restarting the same feed.
     val tabVisible = active && (!pendingDestination || requestedDestination == tab)
     var query by rememberSaveable { mutableStateOf("") }
-    var personalQuery by rememberSaveable(tab) { mutableStateOf<String?>(null) }
+    var collectionQuery by rememberSaveable(tab) { mutableStateOf<String?>(null) }
+    var historyBook by rememberSaveable(tab) { mutableStateOf<String?>(null) }
+    var bookQuery by rememberSaveable(historyBook) { mutableStateOf<String?>(null) }
+    val queryOwner = historyBook
+    val personalQuery = if (queryOwner == null) collectionQuery else bookQuery
+    fun editPersonalQuery(value: String?) {
+        if (historyBook != queryOwner || tabName != tab.name) return
+        if (queryOwner == null) collectionQuery = value else bookQuery = value
+    }
     var personalFocus by rememberSaveable { mutableIntStateOf(0) }
     fun showPersonalSearch() {
-        if (personalQuery == null) personalQuery = ""
+        if (personalQuery == null) editPersonalQuery("")
         personalFocus++
     }
     var pendingBrowseSearch by remember { mutableIntStateOf(0) }
@@ -229,7 +237,7 @@ internal fun NovelWorkspace(
     var problem by remember { mutableStateOf<String?>(null) }
     var importing by remember { mutableStateOf(false) }
     var saveConfirmation by remember { mutableStateOf<NovelDownload?>(null) }
-    var historyConfirmation by remember { mutableStateOf<NovelBook?>(null) }
+    var historyConfirmation by remember { mutableStateOf<NovelHistorySelection?>(null) }
     var detailRetry by remember { mutableIntStateOf(0) }
     var chapterRetry by remember { mutableIntStateOf(0) }
     var readerRetry by remember { mutableIntStateOf(0) }
@@ -278,15 +286,20 @@ internal fun NovelWorkspace(
     }
     val readingTarget = reading
     val offlineReader = readingTarget?.origin == NovelReaderOrigin.OFFLINE
+    val personalLibrary = if (libraryReady && readingTarget == null && selection == null && tab.feed == null) {
+        val initial = remember(services) { services.readingSnapshot() }
+        val snapshot by services.displayLibrary.collectAsState(initial)
+        snapshot
+    } else library
     val recent = if (readingTarget == null && (selection != null || tab.feed != null)) {
         val initial = remember(services) { services.currentProgress() }
         val progress by services.displayProgress.collectAsState(initial)
         progress
-    } else library.progress
+    } else personalLibrary.progress
     val resumableBooks: Map<NovelBookKey, NovelCheckpoint> =
         if (readingTarget != null || recent.isEmpty()) emptyMap()
-        else remember(services, recent, library.downloads, library.readUnavailable) {
-            services.readableCheckpoints(library, recent).associateBy { it.book.key }
+        else remember(services, recent, personalLibrary.downloads, personalLibrary.readUnavailable) {
+            services.readableCheckpoints(personalLibrary, recent).associateBy { it.book.key }
         }
     val recentShelf = if (readingShelf && selection == null) remember(recent, resumableBooks) {
         // Each exact edition owns one tile. No title-based joining or substitute source.
@@ -561,7 +574,8 @@ internal fun NovelWorkspace(
             }
             selection != null -> leaveBook()
             browseBack != null -> browseBack?.invoke()
-            personalQuery != null -> personalQuery = null
+            personalQuery != null -> editPersonalQuery(null)
+            historyBook != null -> historyBook = null
             query.isNotEmpty() -> query = ""
             navigationVisible && tab != NovelTab.DISCOVER -> tabName = NovelTab.DISCOVER.name
         }
@@ -579,7 +593,8 @@ internal fun NovelWorkspace(
     val bookOpen = reading != null || selection != null
     val dialogOpen = historyConfirmation != null || saveConfirmation != null || problem != null || discussion != null ||
         trackingBook != null || personalSheet != null || sourceSheetOwner != null
-    val localSurface = bookOpen || browseBack != null || dialogOpen || query.isNotEmpty() || personalQuery != null
+    val localSurface = bookOpen || browseBack != null || dialogOpen || query.isNotEmpty() ||
+        personalQuery != null || historyBook != null
     val nestedBack = localSurface || (navigationVisible && tab != NovelTab.DISCOVER)
     // These pages swap inside one live root. A completed outer route preview would
     // gate that same root before it could handle the return to the directory.
@@ -688,7 +703,8 @@ internal fun NovelWorkspace(
         pendingBrowseSearch = 0
         query = ""
         committedQuery = ""
-        personalQuery = null
+        collectionQuery = null
+        historyBook = null
         tabName = target.name
     }
     LaunchedEffect(destinationRequest, requestedDestination, active) {
@@ -1002,9 +1018,14 @@ internal fun NovelWorkspace(
         } else saveable.SaveableStateProvider("personal/" + tab.name) {
             NovelPersonalPane(
                 navigationVisible = navigationVisible,
-                tab = tab, onTab = selectTab, navigation = navigation, library = library, downloads = transfers,
+                tab = tab, onTab = selectTab, navigation = navigation, library = personalLibrary, downloads = transfers,
                 libraryReady = libraryReady,
-                query = personalQuery, onQuery = { personalQuery = it }, onFind = ::showPersonalSearch,
+                query = personalQuery, onQuery = ::editPersonalQuery, onFind = ::showPersonalSearch,
+                historyBook = historyBook, collectionQuery = collectionQuery,
+                onHistoryBook = { next ->
+                    if (historyBook == queryOwner && tabName == NovelTab.HISTORY.name &&
+                        reading == null && selection == null) historyBook = next
+                },
                 focusRequest = personalFocus, active = pageActive && !dialogOpen,
                 resumableBooks = resumableBooks,
                 transfersLoading = transfersLoading, transferNotice = transferNotice,
@@ -1015,22 +1036,39 @@ internal fun NovelWorkspace(
                 },
                 importing = importing, onOpenBook = { openBook(it) },
                 following = followedUpdates, onCheckFollowing = { services.refreshFollowing(force = true) },
-                onOpenBookmark = { read(it.book, it.volumeId, it.chapter, it.blockIndex) },
+                onRetryFollowing = { services.refreshFollowing(retry = it) },
+                onOpenBookmark = { bookmark ->
+                    val latest = services.library.state.value
+                    val point = NovelCheckpoint(bookmark.book, bookmark.volumeId, bookmark.chapter,
+                        bookmark.blockIndex, bookmark.savedAt)
+                    if (bookmark !in latest.bookmarks || services.readableCheckpoints(latest, listOf(point)).isEmpty()) {
+                        problem = "这枚书签已变化或章节暂不可读，请从作品目录重新选择。"
+                    } else read(point.book, point.volumeId, point.chapter, point.blockIndex)
+                },
+                onRemoveBookmark = { bookmark ->
+                    novelResult { services.library.removeBookmark(bookmark) }.exceptionOrNull()?.let {
+                        problem = it.novelMessage("无法移除书签")
+                    }
+                },
                 onOpenChapterHistory = { entry ->
                     val latest = services.readingSnapshot()
                     val point = latest.chapterProgress.firstOrNull {
                         it.book.key == entry.book.key && it.volumeId == entry.volumeId && it.chapter.id == entry.chapter.id
                     }
-                    if (point == null || services.readableCheckpoints(latest, listOf(point)).isEmpty()) {
+                    if (point == null || point != entry || services.readableCheckpoints(latest, listOf(point)).isEmpty()) {
                         problem = "该章节的阅读位置已不可用，可从作品目录重新选择。"
                     } else read(point.book, point.volumeId, point.chapter, point.blockIndex)
                 },
                 onResume = { resumeBook(it.book.key, it) },
-                onOpenDownload = { entry ->
+                onOpenDownload = { entry, position ->
+                    val latest = services.readingSnapshot()
+                    val location = entry.location
+                    val cursor = latest.progress.firstOrNull { it.location == location }
+                        ?: latest.chapterProgress.firstOrNull { it.location == location }
                     if (NovelChapterKey(entry.book.key, entry.chapter.id) in services.downloads.value ||
-                        services.library.state.value.downloads.none { it === entry }) {
-                        problem = "离线章节已变化，请重新选择。"
-                    } else read(entry.book, entry.volumeId, entry.chapter, origin = NovelReaderOrigin.OFFLINE)
+                        latest.downloads.none { it === entry } || latest.readUnavailable || cursor != position) {
+                        problem = "离线章节或阅读位置已变化，请重新选择。"
+                    } else read(entry.book, entry.volumeId, entry.chapter, cursor?.blockIndex ?: 0, NovelReaderOrigin.OFFLINE)
                 },
                 onRemoveDownload = { saveConfirmation = it },
                 onRemoveHistory = { historyConfirmation = it },
@@ -1105,8 +1143,10 @@ internal fun NovelWorkspace(
     val message = problem
     val prompt = when {
         !active -> null
-        history != null -> ActionPrompt("删除阅读历史？", "清除这本书和各章节的阅读进度，保留书签和离线内容。",
-            subject = "${history.title} · ${services.label(history.sourceId)}")
+        history != null -> ActionPrompt("删除阅读历史？",
+            "清除这本书的最近阅读和 ${history.chapters.size} 条章节进度，保留书签和离线内容。",
+            subject = "${history.book.title} · ${services.label(history.book.sourceId)}\n" +
+                novelChapterLocation(history.recent.chapter, history.recent.blockIndex))
         offline != null -> ActionPrompt("删除离线章节？", "仅删除本章的离线文件，保留阅读进度。",
             subject = "${offline.book.title} · ${services.label(offline.book.sourceId)}\n${offline.chapter.title}")
         else -> message?.let { ActionPrompt("轻小说", it) }
@@ -1121,7 +1161,7 @@ internal fun NovelWorkspace(
         history != null -> ({
             if (historyConfirmation === history) {
                 historyConfirmation = null
-                runWork("无法删除阅读历史") { services.removeProgress(history.key) }
+                runWork("无法删除阅读历史") { services.removeProgress(history) }
             }
         })
         offline != null -> ({

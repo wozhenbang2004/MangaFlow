@@ -61,7 +61,27 @@ internal data class AnimeLibraryState(
     val readUnavailable: Boolean = false,
     val confirmedCloudMappings: Map<String, Map<String, String>> = emptyMap(),
     val cloudPreference: CloudPreference = CloudPreference(),
+    /** In-flight handoff writes can arrive after a swipe. Restoring a backup starts a new epoch. */
+    val clearedEpisodes: Map<Pair<String, String>, Long> = emptyMap(),
 ) {
+    // Build the legacy claims once per snapshot, including ambiguous claims. Never choose a
+    // work by the order of its entry or remove a shared legacy key on behalf of one work.
+    val unassignedEpisodes by lazy { progress.filterValues { it.subjectId.isBlank() }.keys }
+    val legacyProgressOwners: Map<String, String?> by lazy {
+        val keys = unassignedEpisodes
+        if (keys.isEmpty()) return@lazy emptyMap()
+        val owners = mutableMapOf<String, String?>()
+        for ((id, entry) in entries) {
+            fun claim(episode: String) {
+                if (episode in keys) owners[episode] = if (episode in owners && owners[episode] != id) null else id
+            }
+            entry.resume?.episodeId?.let(::claim)
+            entry.completedEpisodeIds.forEach(::claim)
+            entry.catalogDetail?.episodes?.forEach { if (it.subjectId == id) claim(it.id) }
+        }
+        owners
+    }
+
     val bindingsBySubject by lazy { bindings.groupBy { it.subjectId } }
 
     // Derived from this immutable snapshot only; never serialize it as an episode checkpoint.
@@ -188,7 +208,9 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         return writer.withLock {
             if (!isCurrent()) return@withLock false
             val before = mutableState.value
-            if (progress.updatedAt <= (before.clearedHistoryAt[subject.id] ?: -1L)) return@withLock false
+            val key = subject.id to progress.episodeId
+            if (progress.updatedAt <= (before.clearedHistoryAt[subject.id] ?: -1L) ||
+                progress.updatedAt <= (before.clearedEpisodes[key] ?: -1L)) return@withLock false
             val entry = before.entries[subject.id] ?: AnimeLibraryEntry(subject)
             val previous = before.progress[progress.episodeId]
             if (previous != null && previous.updatedAt > progress.updatedAt) return@withLock false
@@ -203,7 +225,8 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                 revision = entry.revision + if (completed != entry.completedEpisodeIds) 1L else 0L,
             )
             persist(before.copy(entries = before.entries + (subject.id to changed),
-                progress = before.progress + (progress.episodeId to progress)))
+                progress = before.progress + (progress.episodeId to progress),
+                clearedEpisodes = if (key in before.clearedEpisodes) before.clearedEpisodes - key else before.clearedEpisodes))
             true
         }
     }
@@ -330,18 +353,42 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             before.copy(dismissedResume = dismissed)
         }
 
+    /** One checkpoint owns no share of the work's cumulative visible time or watched flags. */
+    suspend fun clearEpisodeHistory(subjectId: String, episode: AnimeWatchProgress, isCurrent: () -> Boolean) = update { before ->
+        val entry = before.entries[subjectId]
+        val id = episode.episodeId
+        val raw = before.progress[id]
+        val sameCheckpoint = if (raw == null) entry?.resume == episode else
+            raw.copy(subjectId = subjectId) == episode.copy(subjectId = subjectId) &&
+                (raw.subjectId == subjectId || raw.subjectId.isBlank() && before.legacyProgressOwners[id] == subjectId)
+        check(entry != null && isCurrent() && sameCheckpoint) { "这集的记录已变化，原记录已保留。" }
+        val progress = if (raw == null) before.progress else before.progress - id
+        val latest = entry.resume?.episodeId == id
+        val resume = if (!latest) entry.resume else progress.values.asSequence()
+            .filter { (it.subjectId == subjectId || it.subjectId.isBlank() && before.legacyProgressOwners[it.episodeId] == subjectId) &&
+                it.updatedAt > (before.clearedHistoryAt[subjectId] ?: -1L) }
+            .maxWithOrNull(compareBy<AnimeWatchProgress> { it.updatedAt }.thenByDescending { it.episodeId })
+        before.copy(
+            entries = before.entries + (subjectId to entry.copy(resume = resume)),
+            progress = progress,
+            dismissedResume = if (latest) before.dismissedResume - subjectId else before.dismissedResume,
+            clearedEpisodes = before.clearedEpisodes + ((subjectId to id) to wallTimeMillis()),
+            undo = before.undo?.takeUnless { it.subjectId == subjectId },
+        )
+    }
+
     suspend fun clearWatchHistory(subjectId: String, removeEntry: Boolean = false,
         isCurrent: () -> Boolean = { true }) = update { before ->
         check(isCurrent()) { "观看记录已变化，新的观看记录已保留。" }
         val entry = before.entries[subjectId] ?: return@update before
-        val knownEpisodes = entry.completedEpisodeIds + listOfNotNull(entry.resume?.episodeId)
         val previousClear = before.clearedHistoryAt[subjectId] ?: -1L
         val now = wallTimeMillis()
         val clearedAt = if (previousClear == Long.MAX_VALUE) now else maxOf(now, previousClear + 1L)
         before.copy(entries = if (removeEntry) before.entries - subjectId else before.entries +
             (subjectId to entry.copy(resume = null, visibleWatchMillis = 0L, revision = entry.revision + 1, updatedAt = now)),
             progress = before.progress.filterValues { it.subjectId != subjectId &&
-                !(it.subjectId.isEmpty() && it.episodeId in knownEpisodes) },
+                !(it.subjectId.isBlank() && before.legacyProgressOwners[it.episodeId] == subjectId) },
+            clearedEpisodes = before.clearedEpisodes.filterKeys { it.first != subjectId },
             bindings = if (removeEntry) before.bindings.filterNot { it.subjectId == subjectId } else before.bindings,
             trackingTargets = if (removeEntry) before.trackingTargets.filterKeys {
                 JSONObject(it).optString("subject") != subjectId
@@ -384,11 +431,12 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         }
     }
 
-    suspend fun undo(): Boolean {
+    suspend fun undo(expected: AnimeUndo? = null): Boolean {
         awaitReady()
         return writer.withLock {
             val before = mutableState.value
             val undo = before.undo ?: return@withLock false
+            if (expected != null && undo !== expected) return@withLock false
             val current = before.entries[undo.subjectId] ?: return@withLock false
             if (current.revision != undo.expectedRevision) return@withLock false
             // Position and viewing time belong to playback, not to the reviewed field/mapping edit.

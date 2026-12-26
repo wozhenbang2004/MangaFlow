@@ -183,10 +183,10 @@ internal fun LibraryFindToolbar(
     val desktop = platformKind == PlatformKind.DESKTOP
     BoxWithConstraints(modifier.widthIn(max = 920.dp).fillMaxWidth().semantics { paneTitle = "查找$scope" }) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val inline = maxWidth >= 640.dp * scale
+        val inline = maxWidth >= (if (history) 824.dp else 640.dp) * scale
         val countWidth = maxWidth * if (inline) .22f else .32f
-        val besideFilters = phone && !inline && maxWidth >= (if (history) 216.dp else 264.dp) * scale
-        val options = if (history) listOf("全部", "本机收藏") else listOf("全部", "可续读", "从头读")
+        val besideFilters = phone && !history && !inline && maxWidth >= 264.dp * scale
+        val options = if (history) ReadingRange.entries.map { it.label } else listOf("全部", "可续读", "从头读")
         val resultCount: @Composable () -> Unit = {
             if (count != null) {
                 val label = when {

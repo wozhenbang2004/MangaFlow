@@ -201,6 +201,9 @@ actual fun copyText(context: PlatformContext, label: String, text: String): Bool
 actual fun showPlatformMessage(context: PlatformContext, text: String) { PlatformNotices.show(text) }
 actual fun notificationsEnabled(context: PlatformContext): Boolean = SystemTray.isSupported()
 actual suspend fun queryNotificationsEnabled(context: PlatformContext): Boolean = notificationsEnabled(context)
+internal actual suspend fun queryUpdateReminderAccess(context: PlatformContext): UpdateReminderAccess =
+    if (queryNotificationsEnabled(context)) UpdateReminderAccess.ENABLED else UpdateReminderAccess.UNAVAILABLE
+
 actual fun openNotificationSettings(context: PlatformContext): Boolean = runCatching {
     ProcessBuilder("cmd", "/c", "start", "", "ms-settings:notifications").start()
     true

@@ -961,6 +961,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 var previousBindings: List<AnimeSourceBinding>? = null
                 var previousEntries: Map<String, AnimeLibraryEntry>? = null
                 var previousDismissedResume: Map<String, Long>? = null
+                var previousProgress: Map<String, AnimeWatchProgress>? = null
+                var previousClears: Map<String, Long>? = null
                 var orderedEntries = emptyList<AnimeLibraryEntry>()
                 var resumeEntry: AnimeLibraryEntry? = null
                 library.state.collect { stored ->
@@ -1025,6 +1027,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                 progress.updatedAt > (stored.dismissedResume[entry.subject.id] ?: -1L)
                         } == true }.maxByOrNull { entry -> entry.resume?.updatedAt ?: 0L }
                     }
+                    val refreshProgress = entriesChanged || previousProgress !== stored.progress ||
+                        previousClears !== stored.clearedHistoryAt || mutableState.value.libraryReadUnavailable != stored.readUnavailable ||
+                        mutableState.value.libraryRestoreEpoch != stored.restoreEpoch
+                    previousProgress = stored.progress
+                    previousClears = stored.clearedHistoryAt
                     previousEntries = stored.entries
                     previousDismissedResume = stored.dismissedResume
                     mutableState.update { it.copy(
@@ -1032,7 +1039,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         dismissedResume = stored.dismissedResume,
                         libraryRestoreEpoch = stored.restoreEpoch,
                         library = orderedEntries,
-                        episodeProgress = projectEpisodeProgress(stored, it.detail),
+                        episodeProgress = if (refreshProgress) projectEpisodeProgress(stored, it.detail) else it.episodeProgress,
                         settings = stored.settings,
                         searchHistory = stored.searchHistory,
                         discoveryColumns = stored.discoveryColumns,
@@ -1547,6 +1554,35 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
+    internal fun historyDownloadGeneration(subjectId: String, row: AnimeWatchProgress): String? {
+        val downloadId = row.localDownloadId ?: return null
+        return downloads.state.value.entries.firstOrNull { it.id == downloadId &&
+            it.status == AnimeDownloadStatus.COMPLETED && it.subject.id == subjectId &&
+            it.episode.subjectId == subjectId && it.episode.id == row.episodeId &&
+            it.assetId == row.assetId && it.sourceId == row.sourceId }?.completedGeneration
+    }
+
+    internal fun historyChoiceCurrent(subjectId: String, row: AnimeWatchProgress, epoch: Long,
+        latest: Boolean = false): Boolean {
+        val stored = library.loadedReadableSnapshot() ?: return false
+        if (epoch != stored.restoreEpoch || row.subjectId.isNotBlank() && row.subjectId != subjectId) return false
+        val entry = stored.entries[subjectId] ?: return false
+        if (latest) return row == entry.resume
+        val exact = projectEpisodePosition(stored, mutableState.value.detail, row.episodeId)
+        return if (exact == null) row == entry.resume && row.episodeId !in stored.progress
+            else exact == row || row.subjectId.isBlank() && exact == row.copy(subjectId = subjectId)
+    }
+
+    private fun openHistoryDownload(entry: AnimeLibraryEntry, row: AnimeWatchProgress) {
+        val generation = historyDownloadGeneration(entry.subject.id, row)
+        if (generation == null) {
+            openDetail(entry.subject, null)
+            notice("原离线文件暂不可用，请核对下载或重新选集。")
+            return
+        }
+        openDownload(row.localDownloadId ?: return, entry.copy(resume = row), expectedOriginal = generation)
+    }
+
     fun resume(subjectId: String) {
         val entry = library.state.value.entries[subjectId] ?: return
         val progress = entry.resume
@@ -1556,7 +1592,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (target != null && completed) {
             resumeEpisode(subjectId, target.id)
         } else if (!completed && progress.localDownloadId != null) {
-            openDownload(progress.localDownloadId, entry)
+            openHistoryDownload(entry, progress)
         } else if (!completed) {
             resumeEpisode(subjectId, progress.episodeId)
         } else {
@@ -1608,8 +1644,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val catalogue = resumeCatalogue(entry, current, episodeId)
         val known = catalogue?.ownsResumeEpisode(subjectId, episodeId) == true
         val progress = projectEpisodePosition(stored, current, episodeId)?.takeIf { it.subjectId == subjectId }
-        if (progress?.localDownloadId != null) {
-            openDownload(progress.localDownloadId, entry.copy(resume = progress))
+        val offline = progress ?: entry.resume?.takeIf { it.episodeId == episodeId && it.completed &&
+            it.subjectId == subjectId && episodeId !in stored.progress }
+        if (offline?.localDownloadId != null) {
+            openHistoryDownload(entry, offline)
             return
         }
         if (savedResumeInput(subjectId, episodeId) != null) {
@@ -1877,24 +1915,34 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         row: AnimeWatchProgress? = stored.progress[id]): AnimeWatchProgress? {
         // A legacy resume offset only exists for an episode missing from the explicit progress map.
         if (row == null) return stored.legacyResumeOffsets[id]?.takeIf { catalogueOwnsLegacyOffset(stored, detail, it) }
-        val owner = row.subjectId.takeIf { it.isNotBlank() } ?: stored.entries.values.filter { entry ->
-            entry.resume?.episodeId == id || id in entry.completedEpisodeIds ||
-                entry.catalogDetail?.episodes?.any { it.id == id && it.subjectId == entry.subject.id } == true ||
-                detail?.takeIf { it.subject.id == entry.subject.id }?.episodes?.any {
-                    it.id == id && it.subjectId == entry.subject.id
-                } == true
-        }.singleOrNull()?.subject?.id
+        val owner = row.subjectId.takeIf { it.isNotBlank() } ?: run {
+            val owners = stored.legacyProgressOwners
+            val known = owners[id]
+            val live = detail?.let { shown ->
+                shown.subject.id.takeIf { subject -> subject in stored.entries &&
+                    shown.episodes.any { it.id == id && it.subjectId == subject } }
+            }
+            when {
+                id !in owners -> live
+                live == null || known == live -> known
+                else -> null
+            }
+        }
         if (owner == null || owner !in stored.entries ||
             row.updatedAt <= (stored.clearedHistoryAt[owner] ?: -1L)) return null
         return if (row.subjectId == owner) row else row.copy(subjectId = owner)
     }
 
     private fun projectEpisodeProgress(stored: AnimeLibraryState, detail: AnimeDetail?): Map<String, AnimeWatchProgress> {
-        val explicit = stored.progress.mapNotNull { (id, row) ->
-            projectEpisodePosition(stored, detail, id, row)?.let { id to it }
-        }.toMap()
-        if (stored.legacyResumeOffsets.isEmpty()) return explicit
-        return explicit + catalogueLegacyOffsets(stored, detail)
+        val direct = stored.progress.values.all { row -> row.subjectId.isNotBlank() &&
+            row.subjectId in stored.entries && row.updatedAt > (stored.clearedHistoryAt[row.subjectId] ?: -1L) }
+        if (direct && stored.legacyResumeOffsets.isEmpty()) return stored.progress
+        return buildMap {
+            if (direct) putAll(stored.progress) else stored.progress.forEach { (id, row) ->
+                projectEpisodePosition(stored, detail, id, row)?.let { put(id, it) }
+            }
+            if (stored.legacyResumeOffsets.isNotEmpty()) putAll(catalogueLegacyOffsets(stored, detail))
+        }
     }
 
     /** History/Detail may offer a recovered offset only while an exact catalogue proves ownership. */
@@ -1907,9 +1955,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private fun catalogueLegacyOffsets(stored: AnimeLibraryState, detail: AnimeDetail?): Map<String, AnimeWatchProgress> =
         stored.legacyResumeOffsets.filterValues { catalogueOwnsLegacyOffset(stored, detail, it) }
 
-    /** Scope catalogue replacement to its read-only legacy projection, not explicit checkpoints. */
+    /** An old ownerless checkpoint also needs its ownership proof refreshed with the catalogue. */
     private fun refreshCatalogueLegacyOffsets(state: AnimeScreenState, next: AnimeDetail?): Map<String, AnimeWatchProgress> {
         val stored = library.state.value
+        if (stored.unassignedEpisodes.isNotEmpty()) return projectEpisodeProgress(stored, next)
         if (stored.legacyResumeOffsets.isEmpty()) return state.episodeProgress
         return state.episodeProgress.filterKeys { it !in stored.legacyResumeOffsets } + catalogueLegacyOffsets(stored, next)
     }
@@ -8844,6 +8893,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun openDownload(id: String, fallback: AnimeLibraryEntry?, versionId: String? = null, useOriginal: Boolean = false,
         continuation: PlaybackReceipt? = null, expectedOriginal: String? = null) {
+        val epoch = libraryRestoreEpoch
+        fun currentRecord() = fallback == null || fallback.resume?.let {
+            historyChoiceCurrent(fallback.subject.id, it, epoch) && historyDownloadGeneration(fallback.subject.id, it) == expectedOriginal
+        } == true
         cancelPlaybackResolution()
         clearPreparation()
         val request = resolveGeneration
@@ -8851,6 +8904,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         resolveJob = scope.launch {
             try {
                 library.awaitLoaded()
+                check(currentRecord()) { "观看记录已变化，请重新选择。" }
                 val openedFile = openedLocalVideo?.takeIf { expectedOriginal == null && it.localMedia.downloadId == id }
                 val original = openedFile ?: downloads.playback(id)
                 check(expectedOriginal == null || original.localMedia.matchesManualOriginal(expectedOriginal)) {
@@ -8900,6 +8954,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 check(expectedOriginal == null || downloads.state.value.entries.any {
                     it.id == id && it.status == AnimeDownloadStatus.COMPLETED && it.completedGeneration == expectedOriginal
                 }) { "离线文件已变化，请重新选择剧集。" }
+                check(currentRecord()) { "观看记录已变化，请重新选择。" }
                 val detail = cached?.takeIf { it.episodes.any { episode -> episode.id == offline.episode.id } }
                     ?: AnimeDetail(offline.subject, listOf(offline.episode))
                 val catalog = AnimeSourceTitle(offline.asset.sourceId, id, offline.subject.title, "",
@@ -8937,8 +8992,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             catch (failure: Exception) {
                 if (request == resolveGeneration) {
                     if (fallback != null) {
-                        openDetail(fallback.subject, fallback.resume?.episodeId)
-                        notice("原离线文件不可用，已打开该集的关联来源。")
+                        // Losing a lease is never permission to start a different stream.
+                        if (fallback.resume?.let { historyChoiceCurrent(fallback.subject.id, it, epoch) } == true) {
+                            openDetail(fallback.subject, null)
+                            notice("离线文件已变化或不可用，请核对下载或重新选集。")
+                        } else {
+                            mutableState.update { it.copy(resolving = false) }
+                            notice("观看记录已变化，请重新选择。")
+                        }
                     } else {
                         if (continuation != null && active === continuation.playback) playerInstance?.pause()
                         if (expectedOriginal != null) notice(failure.message ?: "离线文件已变化，请重新选择剧集。")
@@ -8958,6 +9019,19 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         notice(if (followed) "已加入追番。" else "已取消追番，观看记录仍保留。")
     }
 
+    internal fun editShownLibraryEntry(entry: AnimeLibraryEntry, epoch: Long, followed: Boolean? = null,
+        pinned: Boolean? = null, folder: String? = null) = mutate {
+        library.edit(entry.subject, expectedRevision = entry.revision) { current ->
+            val stored = library.state.value
+            check(stored.restoreEpoch == epoch && current.subject == entry.subject && entry.subject.id in stored.entries) {
+                "片单已变化，请重新选择。"
+            }
+            current.copy(followed = followed ?: current.followed, pinned = pinned ?: current.pinned,
+                folder = folder?.trim() ?: current.folder)
+        }
+        if (followed != null) notice(if (followed) "已加入追番。" else "已取消追番，观看记录仍保留。")
+    }
+
     fun setWatchStatus(subjectId: String, status: AnimeWatchStatus) {
         val subject = subject(subjectId) ?: return
         mutate { library.edit(subject) { it.copy(status = status, followed = true) } }
@@ -8975,6 +9049,74 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     internal val libraryRestoreEpoch: Long get() = library.state.value.restoreEpoch
 
+    /** Captured before the sheet confirmation or undo delay. Check again under the library writer. */
+    internal class HistoryRemoval(
+        val entry: AnimeLibraryEntry,
+        val episode: AnimeWatchProgress?,
+        val removeEntry: Boolean,
+        val snapshot: AnimeLibraryState,
+        val playbackEpoch: Long?,
+    ) {
+        fun matches(stored: AnimeLibraryState): Boolean {
+            val id = entry.subject.id
+            if (stored.readUnavailable || snapshot.restoreEpoch != stored.restoreEpoch ||
+                stored.clearedHistoryAt[id] != snapshot.clearedHistoryAt[id]) return false
+            val current = stored.entries[id] ?: return false
+            if (episode != null) {
+                val raw = snapshot.progress[episode.episodeId]
+                val key = id to episode.episodeId
+                return raw == stored.progress[episode.episodeId] && snapshot.clearedEpisodes[key] == stored.clearedEpisodes[key] &&
+                    (raw != null || current.resume == episode) &&
+                    (current.resume?.episodeId != episode.episodeId || current.resume == entry.resume ||
+                        current.resume == raw || current.resume == episode)
+            }
+            if (current != entry || stored.dismissedResume[id] != snapshot.dismissedResume[id]) return false
+            if (removeEntry && (stored.bindingsBySubject[id] != snapshot.bindingsBySubject[id] ||
+                stored.confirmedCloudMappings[id] != snapshot.confirmedCloudMappings[id] ||
+                stored.trackingTargets != snapshot.trackingTargets)) return false
+            if (stored.progress === snapshot.progress && stored.entries === snapshot.entries) return true
+            fun AnimeLibraryState.records() = progress.filterValues { it.subjectId == id ||
+                it.subjectId.isBlank() && legacyProgressOwners[it.episodeId] == id }
+            return stored.records() == snapshot.records()
+        }
+    }
+
+    internal fun prepareHistoryRemoval(entry: AnimeLibraryEntry, epoch: Long,
+        episode: AnimeWatchProgress? = null, removeEntry: Boolean = false): HistoryRemoval? {
+        val stored = library.loadedReadableSnapshot()
+        val id = entry.subject.id
+        val current = stored?.entries?.get(id)
+        if (stored == null || epoch != stored.restoreEpoch || current != entry ||
+            episode != null && !historyChoiceCurrent(id, episode, epoch)) {
+            notice("观看记录已变化，请重新选择。")
+            return null
+        }
+        if (active?.detail?.subject?.id == id && (episode == null || episode.episodeId == active?.episode?.id)) {
+            notice("请先结束这集的播放，再移除记录。")
+            return null
+        }
+        return HistoryRemoval(entry, episode, removeEntry, stored, playbackEpochs[id])
+    }
+
+    internal fun removeShownHistory(ticket: HistoryRemoval): Job = scope.launch {
+        val id = ticket.entry.subject.id
+        fun current() = playbackEpochs[id] == ticket.playbackEpoch && ticket.matches(library.state.value) &&
+            resumeRequest?.first != id &&
+            !(mutableState.value.resolving && mutableState.value.detail?.subject?.id == id)
+        try {
+            val episode = ticket.episode
+            if (episode == null) {
+                library.clearWatchHistory(id, ticket.removeEntry, ::current)
+                if (ticket.removeEntry && mutableState.value.detail?.subject?.id == id) {
+                    mutableState.update { it.copy(sourceCatalogs = emptyList()) }
+                    rebuildOptions()
+                }
+                notice(if (ticket.removeEntry) "已移除这部番的本机记录。" else "观看记录已清除，追番和已看标记保留。")
+            } else library.clearEpisodeHistory(id, episode, ::current)
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (failure: Exception) { notice(failure.message ?: "记录未移除，请重试。") }
+    }
+
     fun clearWatchHistory(subjectId: String, expectedResume: AnimeWatchProgress? = null,
         expectedRevision: Long? = null, expectedRestoreEpoch: Long? = null, expectedVisibleWatchMillis: Long? = null) =
         clearEntryHistory(subjectId, removeEntry = false) {
@@ -8990,24 +9132,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun clearEntryHistory(subjectId: String, removeEntry: Boolean, isCurrent: () -> Boolean = { true }): Job? {
         if (!isCurrent()) { notice("观看记录已变化，新的观看记录已保留。"); return null }
-        if (active?.detail?.subject?.id == subjectId) stopPlayback(discardCheckpoint = true)
-        else playbackEpochs[subjectId] = (playbackEpochs[subjectId] ?: 0L) + 1
-        if (mutableState.value.detail?.subject?.id == subjectId) cancelPlaybackResolution()
-        if (resumeRequest?.first == subjectId) cancelPendingResume()
-        return scope.launch {
-            try {
-                library.awaitReady()
-                check(isCurrent()) { "观看记录已变化，新的观看记录已保留。" }
-                library.clearWatchHistory(subjectId, removeEntry, isCurrent)
-                if (mutableState.value.detail?.subject?.id == subjectId && removeEntry) {
-                    mutableState.update { it.copy(sourceCatalogs = emptyList()) }
-                    rebuildOptions()
-                }
-                notice(if (removeEntry) "已移除这部番的本机记录。" else "已清除观看位置和时长；追番状态与已看标记保留。")
-            }
-            catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { notice(failure.message ?: "操作尚未保存，请重试。") }
-        }
+        val stored = library.loadedReadableSnapshot() ?: return null
+        val entry = stored.entries[subjectId] ?: return null
+        val ticket = prepareHistoryRemoval(entry, stored.restoreEpoch, removeEntry = removeEntry) ?: return null
+        return removeShownHistory(ticket)
     }
 
     fun retryAutomaticSources() = sourceOperation("automatic-sources") { sources.extensions.retryAutomaticSources() }
@@ -9308,8 +9436,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
-    fun undo() = mutate {
-        if (!library.undo()) notice("记录已有后续变化，未覆盖新的操作。")
+    fun undo() = undoShown(library.state.value.undo)
+
+    private fun undoShown(expected: AnimeUndo?) = mutate {
+        if (expected == null || !library.undo(expected)) notice("记录已有后续变化，未覆盖新的操作。")
         else {
             val detail = mutableState.value.detail
             if (detail != null) {

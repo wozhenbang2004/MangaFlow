@@ -114,16 +114,23 @@ private class ChapterHistorySnapshot(val rows: List<ChapterHistoryRow>) {
 
 /** The shelf and recent-reading sheet hide the exact row until undo or commit. */
 internal class ReadingHistoryRemoval(
+    private val library: LibraryStore,
     private val snackbar: SnackbarHostState,
     private val scope: CoroutineScope,
     private val feedback: FeelFeedback,
 ) {
-    var pending by mutableStateOf(emptySet<String>())
+    var pending by mutableStateOf(emptyMap<String, ReadingProgress>())
         private set
 
-    fun request(id: String, commit: (String) -> Unit) {
+    private fun changed() {
+        scope.launch { snackbar.showSnackbar("阅读记录已更新，已保留最新进度") }
+    }
+
+    fun request(record: ReadingProgress, commit: (LibraryStore.HistoryRemoval) -> Boolean) {
+        val id = record.manga.id
         if (id in pending) return
-        pending += id
+        val removal = library.prepareHistoryRemoval(record) ?: return changed()
+        pending += id to record
         snackbar.currentSnackbarData?.dismiss()
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var undone = false
@@ -133,8 +140,9 @@ internal class ReadingHistoryRemoval(
                 if (undone) feedback.perform(FeelEvent.Undo)
             } finally {
                 try {
-                    if (!undone) commit(id)
+                    if (!undone && !commit(removal)) changed()
                 } finally {
+                    library.cancelHistoryRemoval(removal)
                     pending -= id
                 }
             }
@@ -143,10 +151,10 @@ internal class ReadingHistoryRemoval(
 }
 
 @Composable
-internal fun rememberHistoryRemoval(snackbar: SnackbarHostState): ReadingHistoryRemoval {
+internal fun rememberHistoryRemoval(library: LibraryStore, snackbar: SnackbarHostState): ReadingHistoryRemoval {
     val scope = rememberCoroutineScope()
     val feedback = rememberFeelFeedback()
-    return remember(snackbar, scope, feedback) { ReadingHistoryRemoval(snackbar, scope, feedback) }
+    return remember(library, snackbar, scope, feedback) { ReadingHistoryRemoval(library, snackbar, scope, feedback) }
 }
 
 /** Exact native identity only: titles and page counts never establish equivalent records. */

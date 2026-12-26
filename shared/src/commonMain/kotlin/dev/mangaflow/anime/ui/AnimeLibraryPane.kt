@@ -73,11 +73,14 @@ import dev.mangaflow.anime.*
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.*
+import dev.mangaflow.ui.platform.localToday
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Instant
 
 @Stable
 internal class AnimeLibraryViewState internal constructor(
@@ -86,13 +89,43 @@ internal class AnimeLibraryViewState internal constructor(
     orderState: MutableIntState,
     previewState: MutableState<String?>,
     searchState: MutableState<String?>,
+    historyQueryState: MutableState<String?>,
+    historyModeState: MutableIntState,
+    historyRangeState: MutableIntState,
+    historyUnfinishedState: MutableState<Boolean>,
+    historyFollowedState: MutableState<Boolean>,
+    previewEpisodeState: MutableState<String?>,
+    libraryTabState: MutableIntState,
     val positions: SaveableStateHolder,
 ) {
-    var filter by filterState
+    private var currentTab by filterState
+    var libraryTab by libraryTabState
+        private set
+    var filter: Int
+        get() = currentTab
+        set(value) {
+            if (value != 2) libraryTab = value
+            currentTab = value
+        }
     var folder by folderState
     var order by orderState
     var previewId by previewState
-    var searchQuery by searchState
+    var historyMode by historyModeState
+    var historyRange by historyRangeState
+    var historyUnfinished by historyUnfinishedState
+    var historyFollowed by historyFollowedState
+    var previewEpisode by previewEpisodeState
+    private var libraryQuery by searchState
+    private var historyQuery by historyQueryState
+    var searchQuery: String?
+        get() = if (filter == 2) historyQuery else libraryQuery
+        set(value) { if (filter == 2) historyQuery = value else libraryQuery = value }
+
+    fun resetHistoryFilters() {
+        historyRange = 0
+        historyUnfinished = false
+        historyFollowed = false
+    }
 }
 
 /** Keep view choices above the retained route so details and sibling columns cannot reset them. */
@@ -103,9 +136,17 @@ internal fun rememberAnimeLibraryViewState(): AnimeLibraryViewState {
     val order = rememberSaveable { mutableIntStateOf(0) }
     val preview = rememberSaveable { mutableStateOf<String?>(null) }
     val search = rememberSaveable { mutableStateOf<String?>(null) }
+    val historyQuery = rememberSaveable { mutableStateOf<String?>(null) }
+    val historyMode = rememberSaveable { mutableIntStateOf(0) }
+    val range = rememberSaveable { mutableIntStateOf(0) }
+    val unfinished = rememberSaveable { mutableStateOf(false) }
+    val followed = rememberSaveable { mutableStateOf(false) }
+    val episode = rememberSaveable { mutableStateOf<String?>(null) }
+    val libraryTab = rememberSaveable { mutableIntStateOf(1) }
     val positions = rememberSaveableStateHolder()
-    return remember(filter, folder, order, preview, search, positions) {
-        AnimeLibraryViewState(filter, folder, order, preview, search, positions)
+    return remember(positions) {
+        AnimeLibraryViewState(filter, folder, order, preview, search, historyQuery, historyMode, range, unfinished,
+            followed, episode, libraryTab, positions)
     }
 }
 
@@ -127,46 +168,51 @@ internal fun AnimeLibrary(
 ) {
     var optionsOpen by remember { mutableStateOf(false) }
     var optionsPresent by remember { mutableStateOf(false) }
-    var selectedId by remember { mutableStateOf<String?>(null) }
+    var selectedId by remember(state.libraryRestoreEpoch) { mutableStateOf<String?>(null) }
+    var selectedEpisode by remember(state.libraryRestoreEpoch) { mutableStateOf<AnimeWatchProgress?>(null) }
     var entryPresent by remember { mutableStateOf(false) }
     var historyId by remember(state.libraryRestoreEpoch) { mutableStateOf<String?>(null) }
-    var pendingEntryAction by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var pendingEntryAction by remember(state.libraryRestoreEpoch) { mutableStateOf<Pair<String, Boolean>?>(null) }
     val positions = viewState.positions
-    val snackbar = remember { SnackbarHostState() }
-    val removalScope = rememberCoroutineScope()
-    var pendingHistory by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val snackbar = remember(state.libraryRestoreEpoch) { SnackbarHostState() }
+    val removalScope = key(state.libraryRestoreEpoch, active) { rememberCoroutineScope() }
+    var pendingHistory by remember(state.libraryRestoreEpoch) { mutableStateOf<List<AnimeController.HistoryRemoval>>(emptyList()) }
     val latestState by rememberUpdatedState(state)
     val contentActive = active && !optionsOpen && !optionsPresent && !entryPresent && historyId == null
     val motion = LocalMotionEnabled.current
-    fun removeHistory(entry: AnimeLibraryEntry) {
-        val original = entry.resume ?: return
-        val originalEpoch = controller.libraryRestoreEpoch
-        if (entry.subject.id in pendingHistory) return
-        pendingHistory = pendingHistory + entry.subject.id
-        snackbar.currentSnackbarData?.dismiss()
-        removalScope.launch {
-            var undone = false
-            try {
-                undone = snackbar.showSnackbar("已移除观看记录", actionLabel = "撤销",
-                    withDismissAction = true, duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed
-            } finally {
-                // A newer watch or restored record must not be erased by an older swipe.
-                val current = controller.state.value.library.firstOrNull { it.subject.id == entry.subject.id }
-                if (!undone && current != null && current.resume == original && current.revision == entry.revision &&
-                    current.catalogDetail == entry.catalogDetail && current.visibleWatchMillis == entry.visibleWatchMillis
-                ) withContext(NonCancellable) {
-                    controller.clearWatchHistory(entry.subject.id, expectedResume = original,
-                        expectedRevision = entry.revision, expectedRestoreEpoch = originalEpoch,
-                        expectedVisibleWatchMillis = entry.visibleWatchMillis)?.join()
-                }
-                pendingHistory = pendingHistory - entry.subject.id
-            }
-        }
-    }
     val filterLabels = listOf("全部", "已追", "历史")
     val orderLabels = listOf("最近观看", "作品名称", "年份")
     val filter = viewState.filter.coerceIn(filterLabels.indices)
     val showingHistory = filter == 2
+    val historyMode = viewState.historyMode.takeIf { showingHistory } ?: 0
+    val perEpisode = historyMode != 0
+    val rangeLabels = listOf("全部时间", "近 7 天", "近 30 天", "7 天以前")
+    val historyFiltered = showingHistory && (viewState.historyRange != 0 || viewState.historyUnfinished || viewState.historyFollowed)
+    val singleRemoval = perEpisode || historyFiltered || !viewState.searchQuery.isNullOrBlank()
+    val history = rememberAnimeHistoryIndex(state, pendingHistory)
+    val queue = if (history.hasOffline) rememberAnimeHistoryQueue(controller) else AnimeHistoryQueue()
+
+    fun removeHistory(entry: AnimeLibraryEntry, single: Boolean = singleRemoval) {
+        val id = entry.subject.id
+        val owner = history.owners[id] ?: return
+        val record = entry.resume ?: return
+        if (pendingHistory.any { it.entry.subject.id == id && (!single || it.episode == null || it.episode == record) }) return
+        val ticket = controller.prepareHistoryRemoval(owner, state.libraryRestoreEpoch, record.takeIf { single }) ?: return
+        pendingHistory = pendingHistory + ticket
+        val message = if (single) "已移除本集记录 · ${animeWatchedEpisodeName(entry, record)}"
+            else "已移除整部观看记录 · ${entry.subject.title}"
+        removalScope.launch {
+            try {
+                // Each queued removal keeps its own undo window. A cancelled host retracts its unconfirmed requests.
+                val result = snackbar.showSnackbar(message, actionLabel = "撤销", withDismissAction = true,
+                    duration = SnackbarDuration.Short)
+                if (result == SnackbarResult.Dismissed && ticket.snapshot.restoreEpoch == controller.libraryRestoreEpoch)
+                    controller.removeShownHistory(ticket).join()
+            } finally {
+                pendingHistory = pendingHistory - ticket
+            }
+        }
+    }
     val searching = viewState.searchQuery != null
     val term = viewState.searchQuery.orEmpty().trim()
     val focus = LocalFocusManager.current
@@ -195,15 +241,15 @@ internal fun AnimeLibrary(
     val folder = viewState.folder.takeUnless { showingHistory }
     val order = if (showingHistory) 0 else viewState.order.coerceIn(orderLabels.indices)
     LaunchedEffect(active, showingHistory) {
-        if (!active || showingHistory) optionsOpen = false
+        optionsOpen = false
         if (!active) {
             selectedId = null
             historyId = null
             pendingEntryAction = null
         }
     }
-    val historyEntry = historyId?.takeIf { active && !state.libraryReadUnavailable && it !in pendingHistory }
-        ?.let { id -> state.library.firstOrNull { it.subject.id == id && it.resume?.belongsToWatchHistory(id) == true } }
+    val historyEntry = historyId?.takeIf { active && !state.libraryReadUnavailable }
+        ?.let { id -> history.owners[id]?.takeIf { !history.bySubject[id].isNullOrEmpty() } }
     LaunchedEffect(historyId, historyEntry) {
         if (historyId != null && historyEntry == null) historyId = null
     }
@@ -212,41 +258,44 @@ internal fun AnimeLibrary(
     }
     // History always covers all folders. Switching back restores the collection's folder.
     val collectionFolder = viewState.folder
-    val counts = remember(state.library, pendingHistory, collectionFolder, state.libraryReadUnavailable) {
+    val visibleLibrary = remember(history, pendingHistory) {
+        if (pendingHistory.isEmpty()) state.library else state.library.map { entry ->
+            val id = entry.subject.id
+            if (entry.resume == null || history.bySubject[id]?.any { it.episodeId == entry.resume.episodeId } == true) entry
+            else entry.copy(resume = null)
+        }
+    }
+    val counts = remember(visibleLibrary, history, collectionFolder, state.libraryReadUnavailable) {
         if (state.libraryReadUnavailable) null else {
             var all = 0
             var followed = 0
-            var history = 0
-            for (entry in state.library) {
-                val resume = entry.resume?.takeUnless { entry.subject.id in pendingHistory }
-                if (resume?.belongsToWatchHistory(entry.subject.id) == true) history++
+            for (entry in visibleLibrary) {
                 if (collectionFolder != null && collectionFolder != entry.folder) continue
-                if (entry.followed || resume != null) all++
+                if (entry.followed || entry.resume != null) all++
                 if (entry.followed) followed++
             }
-            listOf(all, followed, history)
+            listOf(all, followed, history.bySubject.size)
         }
     }
-    val sortedEntries = remember(state.library, pendingHistory, filter, folder, order, state.libraryReadUnavailable) {
-        if (showingHistory) return@remember if (state.libraryReadUnavailable) emptyList() else
-            state.library.filter { it.subject.id !in pendingHistory && it.resume?.belongsToWatchHistory(it.subject.id) == true }
-                .sortedWith(compareByDescending<AnimeLibraryEntry> { it.resume?.updatedAt ?: 0L }
-                    .thenBy { it.subject.id })
+    val sortedEntries = if (showingHistory) {
+        if (state.libraryReadUnavailable) emptyList() else rememberHistoryScope(history, viewState.historyRange,
+            viewState.historyUnfinished, viewState.historyFollowed)
+    } else remember(visibleLibrary, filter, folder, order) {
         val sorted = compareByDescending<AnimeLibraryEntry> { it.pinned }
         val byPreference = when (order) {
             1 -> sorted.thenBy { it.subject.title }
             2 -> sorted.thenByDescending { it.subject.year ?: 0 }.thenBy { it.subject.title }
             else -> sorted.thenByDescending { it.resume?.updatedAt ?: it.updatedAt }
         }
-        state.library.asSequence().filter { folder == null || it.folder == folder }
-            .map { entry -> if (entry.subject.id in pendingHistory) entry.copy(resume = null) else entry }
+        visibleLibrary.asSequence().filter { folder == null || it.folder == folder }
             .filter { when (filter) {
                 1 -> it.followed
                 else -> it.followed || it.resume != null
             } }.sortedWith(byPreference).toList()
     }
     val terms = remember(term) { readingTerms(term) }
-    val matches = rememberReadingMatches(sortedEntries, terms, keepPrevious = false) { entry ->
+    val matches = rememberReadingMatches(sortedEntries, terms, showingHistory, queue, state.sourceExtensions,
+        state.sourceResults, keepPrevious = false) { entry ->
         val subject = entry.subject
         buildString {
             appendLine(subject.title)
@@ -254,9 +303,21 @@ internal fun AnimeLibrary(
             appendLine(entry.folder)
             subject.year?.let { appendLine(it.toString()) }
             subject.aliases.forEach { appendLine(it) }
+            if (showingHistory) entry.resume?.let { row ->
+                appendLine(row.episodeTitle)
+                appendLine(animeWatchedEpisodeName(entry, row, history.catalogue[subject.id]?.get(row.episodeId)))
+                appendLine(queue.source(entry.subject.id, row, state))
+            }
         }
     }
-    val entries = matches.orEmpty()
+    val entries = remember(matches, showingHistory, historyMode) {
+        val rows = matches.orEmpty()
+        when {
+            !showingHistory || historyMode == 1 -> rows
+            historyMode == 2 -> rows.filter { it.resume?.localDownloadId != null }
+            else -> rows.distinctBy { it.subject.id }
+        }
+    }
     val showContinuation = term.isEmpty() && filter == 0 && folder == null && order == 0 && !state.libraryReadUnavailable
     val continuation = remember(entries, showContinuation, controller, state.detail, state.dismissedResume) {
         if (!showContinuation) return@remember null
@@ -271,15 +332,28 @@ internal fun AnimeLibrary(
     val works = remember(entries, continuation) {
         if (continuation == null) entries else entries.filterNot { it.subject.id == continuation.subject.id }
     }
-    val recordedWatchMillis = remember(showingHistory, entries) {
-        if (!showingHistory) 0L else entries.fold(0L) { total, entry ->
+    val zone = TimeZone.currentSystemDefault()
+    val today = localToday()
+    val days: Map<LocalDate?, List<AnimeLibraryEntry>> = remember(works, showingHistory, zone) {
+        if (!showingHistory) mapOf<LocalDate?, List<AnimeLibraryEntry>>(null to works) else works.groupBy { entry ->
+            val time = entry.resume?.updatedAt ?: 0L
+            if (time > 0L) Instant.fromEpochMilliseconds(time).toLocalDateTime(zone).date else null
+        }
+    }
+    val showWatchTime = showingHistory && !historyFiltered && !perEpisode && term.isEmpty()
+    val recordedWatchMillis = remember(showWatchTime, entries) {
+        if (!showWatchTime) 0L else entries.fold(0L) { total, entry ->
             total + minOf(entry.visibleWatchMillis, Long.MAX_VALUE - total)
         }
     }
     fun playHistoryEpisode(entry: AnimeLibraryEntry, choice: AnimeWatchProgress) {
-        if (!active || entry.subject.id in pendingHistory) return
-        // A modal may finish closing after a record was removed or the library changed.
-        controller.state.value.playCurrentHistoryEpisode(entry.subject.id, choice, state.libraryRestoreEpoch, onResumeEpisode)
+        val id = entry.subject.id
+        if (!active || pendingHistory.any { it.entry.subject.id == id && (it.episode == null || it.episode == choice) }) return
+        if (choice.localDownloadId != null && queue.generation(id, choice) != controller.historyDownloadGeneration(id, choice)) {
+            dev.mangaflow.ui.platform.PlatformNotices.show("离线文件已变化，请重新选择。")
+            return
+        }
+        controller.state.value.playCurrentHistoryEpisode(id, choice, state.libraryRestoreEpoch, onResumeEpisode)
     }
     val surface = MaterialTheme.colorScheme.surface
     val listBackground = remember(surface) {
@@ -287,13 +361,13 @@ internal fun AnimeLibrary(
     }
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val split = platformKind == PlatformKind.DESKTOP && !state.libraryReadUnavailable &&
-            maxWidth >= 825.dp * scale && maxHeight >= 385.dp * scale
+        val split = !state.libraryReadUnavailable && maxWidth >= 825.dp * scale && maxHeight >= 385.dp * scale
         val previewWidth = (minOf(maxWidth, 1400.dp) * .43f).coerceIn(330.dp, 516.dp * scale)
-        val preview = if (split) entries.firstOrNull { it.subject.id == viewState.previewId } ?: continuation ?: entries.firstOrNull() else null
-        val historyByWork = if (preview == null) emptyMap() else remember(state.episodeProgress) {
-            state.episodeProgress.values.groupBy { it.subjectId }
-        }
+        val compactFilters = (if (split) maxWidth - previewWidth - 20.dp else maxWidth) < 440.dp * scale
+        val preview = if (split) remember(entries, viewState.previewId, viewState.previewEpisode, perEpisode, continuation) {
+            entries.firstOrNull { it.subject.id == viewState.previewId &&
+                (!perEpisode || it.resume?.episodeId == viewState.previewEpisode) } ?: continuation ?: entries.firstOrNull()
+        } else null
         Row(Modifier.widthIn(max = if (split) 1400.dp else MangaLayout.ListWidth).fillMaxSize()
             .animeLocalFind(contentActive, searching, !state.libraryReadUnavailable, ::startSearch, ::finishSearch),
             horizontalArrangement = Arrangement.spacedBy(if (split) 20.dp else 0.dp)) {
@@ -303,9 +377,9 @@ internal fun AnimeLibrary(
                 if (searching) {
                     ReadingQueryField(viewState.searchQuery.orEmpty(), {
                         if (contentActive && viewState.searchQuery != null) viewState.searchQuery = it
-                    }, if (showingHistory) "查找观看历史" else "片名、别名、年份或拼音",
+                    }, if (showingHistory) "片名、集数、来源或版本" else "片名、别名、年份或拼音",
                         searchFocus, Modifier.weight(1f), contentActive)
-                    AnimeQuietLabel(if (matches == null) "查找中" else "${entries.size} 部")
+                    AnimeQuietLabel(if (matches == null) "查找中" else if (perEpisode) "${entries.size} 集" else "${entries.size} 部")
                     MotionIconButton(onClick = ::finishSearch, enabled = contentActive,
                         modifier = Modifier.size(44.dp), tooltip = "关闭查找") {
                         Icon(Icons.Outlined.Close, "关闭查找", Modifier.size(20.dp))
@@ -319,15 +393,32 @@ internal fun AnimeLibrary(
                         modifier = Modifier.size(44.dp), tooltip = searchLabel) {
                         Icon(Icons.Outlined.Search, searchLabel, Modifier.size(20.dp))
                     }
-                    if (!showingHistory || optionsPresent) Box {
-                        MotionIconButton(onClick = { optionsOpen = true }, enabled = contentActive,
-                            modifier = Modifier.size(44.dp), tooltip = "片单选项") {
+                    Box {
+                        val optionLabel = if (showingHistory) "筛选观看历史" else "片单选项"
+                        MotionIconButton(onClick = { optionsOpen = true }, enabled = contentActive && !state.libraryReadUnavailable,
+                            modifier = Modifier.size(44.dp), tooltip = optionLabel) {
                             Icon(if (folder == null) Icons.Outlined.FilterList else Icons.Outlined.Folder,
-                                "片单选项", Modifier.size(20.dp))
+                                optionLabel, Modifier.size(20.dp),
+                                tint = if (historyFiltered) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
                         }
-                        CompactGlassPopover(optionsOpen && active && !showingHistory, backdrop, onDismiss = { optionsOpen = false },
+                        CompactGlassPopover(optionsOpen && active, backdrop, onDismiss = { optionsOpen = false },
                             sizeToContent = platformKind == PlatformKind.DESKTOP, actionNavigation = true,
                             onPresenceChange = { optionsPresent = it }) {
+                            if (showingHistory) {
+                                AnimeQuietLabel("观看时间", Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                rangeLabels.forEachIndexed { index, label ->
+                                    CompactMenuAction(if (index == viewState.historyRange) Icons.Outlined.Check else Icons.Outlined.History,
+                                        label, onClick = { viewState.historyRange = index; optionsOpen = false })
+                                }
+                                AnimeQuietLabel("观看状态", Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                CompactMenuAction(if (viewState.historyUnfinished) Icons.Outlined.Check else Icons.Outlined.PlayArrow,
+                                    "仅未看完", onClick = { viewState.historyUnfinished = !viewState.historyUnfinished; optionsOpen = false })
+                                CompactMenuAction(if (viewState.historyFollowed) Icons.Outlined.Check else Icons.Outlined.BookmarkBorder,
+                                    "仅已追番", onClick = { viewState.historyFollowed = !viewState.historyFollowed; optionsOpen = false })
+                                if (historyFiltered) CompactMenuAction(Icons.Outlined.Refresh, "清除筛选",
+                                    onClick = { viewState.resetHistoryFilters(); optionsOpen = false })
+                                return@CompactGlassPopover
+                            }
                             if (state.canUndo) CompactMenuAction(Icons.Outlined.Undo, "撤销上次修改",
                                 onClick = { optionsOpen = false; controller.undo() })
                             AnimeQuietLabel("文件夹", Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
@@ -348,6 +439,29 @@ internal fun AnimeLibrary(
                     }
                 }
             }
+            if (showingHistory) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                CollectionTabs(listOf("按番剧", "逐集", "离线"), historyMode, { viewState.historyMode = it },
+                    Modifier.weight(1f), enabled = contentActive, descriptions = listOf("每部最近观看", "全部分集记录", "离线观看记录"))
+                if (historyFiltered) {
+                    val filters = listOfNotNull(rangeLabels[viewState.historyRange].takeIf { viewState.historyRange != 0 },
+                        "未看完".takeIf { viewState.historyUnfinished }, "已追番".takeIf { viewState.historyFollowed })
+                    val description = "清除筛选，" + filters.joinToString("，")
+                    MotionTextButton(onClick = viewState::resetHistoryFilters, enabled = contentActive,
+                        modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = description },
+                        contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(if (compactFilters && filters.size > 1) "筛选 ${filters.size}" else filters.joinToString(" · "),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Outlined.Close, null, Modifier.size(15.dp))
+                    }
+                } else if (!searching && !state.libraryReadUnavailable && matches != null) AnimeQuietLabel(
+                    when {
+                        perEpisode -> "${entries.size} 集"
+                        !compactFilters && recordedWatchMillis > 0L -> "${entries.size} 部 · ${animeWatchElapsed(recordedWatchMillis)}"
+                        else -> "${entries.size} 部"
+                    }, Modifier.padding(end = 10.dp))
+            }
             if (folder != null || order != 0) Row(
                 Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, bottom = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -358,10 +472,13 @@ internal fun AnimeLibrary(
                     enabled = contentActive, modifier = Modifier.size(44.dp),
                     tooltip = "重置筛选和排序") { Icon(Icons.Outlined.Close, "重置筛选和排序", Modifier.size(16.dp)) }
             }
-            val positionKey = "$filter:${folder?.length ?: -1}:$folder:$order"
+            val positionKey = if (showingHistory)
+                "history:$historyMode:${viewState.historyRange}:${viewState.historyUnfinished}:${viewState.historyFollowed}"
+                else "$filter:${folder?.length ?: -1}:$folder:$order"
             Box(Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop).background(listBackground)) {
-                positions.SaveableStateProvider(if (term.isEmpty()) positionKey else "find:$filter") {
-                    val savedPosition = if (term.isEmpty() && filter != 1 && folder == null && order == 0) scroll
+                positions.SaveableStateProvider(if (term.isEmpty()) positionKey else "find:$positionKey") {
+                    val savedPosition = if (term.isEmpty() && filter != 1 && folder == null && order == 0 &&
+                        !perEpisode && !historyFiltered) scroll
                         else rememberLazyListState()
                     // A one-row loading state must not clamp the restored result position.
                     val position = if (matches == null) remember { LazyListState() } else savedPosition
@@ -391,7 +508,7 @@ internal fun AnimeLibrary(
                                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null),
                                     featured = !split, active = contentActive,
                                     previewSelected = if (split) preview?.subject?.id == continuation.subject.id else null,
-                                    onManage = { entryPresent = true; selectedId = continuation.subject.id })
+                                    onManage = { selectedEpisode = null; entryPresent = true; selectedId = continuation.subject.id })
                             }
                         }
                         if (!searching && !showingHistory && state.reviews.isNotEmpty()) item(key = "reviews") {
@@ -403,74 +520,104 @@ internal fun AnimeLibrary(
                             val canClear = !showingHistory && (folder != null || (filter != 0 && state.library.any {
                                 it.followed || it.resume != null
                             }))
+                            val resetHistory = showingHistory && (historyFiltered || perEpisode)
                             AnimeMessage(when {
                                 term.isNotEmpty() -> "没有匹配的番剧"
+                                historyFiltered -> "没有符合筛选条件的记录"
+                                historyMode == 2 -> "还没有离线观看记录"
                                 folder != null -> "这个文件夹里暂时没有番剧"
                                 filter == 2 -> "还没有观看记录"
                                 filter == 1 -> "还没有追番"
                                 else -> "片单还是空的"
                             }, when {
+                                showingHistory && term.isNotEmpty() -> "试试片名、集数、来源或离线版本。"
                                 term.isNotEmpty() -> "可以组合输入片名、拼音、文件夹或年份。"
+                                historyFiltered -> "试试更长的时间范围，或清除观看状态筛选。"
+                                historyMode == 2 -> "这里显示从已下载视频播放过的剧集。"
                                 folder != null -> null
                                 filter == 2 -> "看过的番剧和进度会出现在这里。"
                                 else -> "在番剧详情页点追番，把想看的作品收进来。"
-                            }, action = if (searching) "关闭查找" else if (canClear) "查看片单" else "去发现", onAction = {
-                                if (searching) finishSearch() else if (canClear) {
+                            }, action = if (searching) "关闭查找" else if (resetHistory) "全部历史" else if (canClear) "查看片单" else "去发现", onAction = {
+                                if (searching) finishSearch() else if (resetHistory) {
+                                    viewState.historyMode = 0
+                                    viewState.resetHistoryFilters()
+                                } else if (canClear) {
                                     viewState.filter = 0
                                     viewState.folder = null
                                 } else onDiscover()
                             })
                         }
-                        if (works.isNotEmpty()) item(key = "list-title") {
+                        if (works.isNotEmpty() && !showingHistory) item(key = "list-title") {
                             AnimeLibrarySection(when (filter) {
                                 1 -> "已追番"
-                                2 -> "最近观看"
                                 else -> if (continuation == null) "我的番剧" else "其他番剧"
-                            }, count = works.size.takeUnless { showingHistory || state.libraryReadUnavailable },
-                                detail = recordedWatchMillis.takeIf { it > 0L }?.let { "已记录 ${animeWatchElapsed(it)}" })
+                            }, count = works.size.takeUnless { state.libraryReadUnavailable })
                         }
-                        items(works, key = { it.subject.id }, contentType = { "library-work" }) { entry ->
-                            val record = entry.resume
-                            val historyRecord = record?.takeIf { showingHistory }
-                            val historyPlayback = historyRecord?.let {
-                                animeHistoryPlayback(entry, it, state.episodeProgress, state.detail)
+                        days.forEach { (date, records) ->
+                            if (showingHistory) item(key = "date:$date", contentType = "date") {
+                                PhoneHistoryDate(readingHistoryDay(date, today), records.size, if (perEpisode) "集" else "部")
                             }
-                            val action = when (historyPlayback) {
-                                AnimeHistoryPlayback.UNAVAILABLE -> "查看详情"
-                                null -> remember(controller, entry, state.detail, state.dismissedResume[entry.subject.id]) {
-                                    animeContinuationLabel(entry, controller)
+                            items(records, key = { entry ->
+                                val id = entry.subject.id
+                                if (perEpisode) "episode:${id.length}:$id:${entry.resume?.episodeId}" else "work:$id"
+                            }, contentType = { "library-work" }) { entry ->
+                                val record = entry.resume
+                                val historyRecord = record?.takeIf { showingHistory }
+                                val historyPlayback = historyRecord?.let {
+                                    animeHistoryPlayback(entry, it, state.episodeProgress, state.detail, queue)
                                 }
-                                else -> historyPlayback.label
-                            }
-                            val activate = {
-                                if (historyRecord != null && historyPlayback != AnimeHistoryPlayback.UNAVAILABLE)
-                                    playHistoryEpisode(entry, historyRecord)
-                                else if (record == null || showingHistory) onOpen(entry.subject)
-                                else onResume(entry)
-                            }
-                            SwipeToRemove(onRemove = {
-                                if (showingHistory) removeHistory(entry)
-                                else controller.setFollowed(entry.subject, false)
-                            }, modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
-                                placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null),
-                                enabled = contentActive && !state.libraryReadUnavailable && filter != 0,
-                                label = if (showingHistory) "移除观看记录" else "取消追番", transparentBackground = true) {
-                                AnimeLibraryWorkRow(entry, action,
-                                    onOpen = { if (split) viewState.previewId = entry.subject.id else activate() },
-                                    onActivate = activate.takeIf { split },
-                                    onHistory = if (historyRecord != null) {
-                                        { historyId = entry.subject.id }
-                                    } else null,
-                                    onManage = { entryPresent = true; selectedId = entry.subject.id },
-                                    showRatings = !showingHistory && !split, active = contentActive, historyPlayback = historyPlayback,
-                                    hiddenResume = historyRecord != null && historyRecord.updatedAt <=
-                                        (state.dismissedResume[entry.subject.id] ?: -1L),
-                                    previewSelected = if (split) preview?.subject?.id == entry.subject.id else null)
+                                val action = when (historyPlayback) {
+                                    AnimeHistoryPlayback.UNAVAILABLE -> "查看详情"
+                                    null -> remember(controller, entry, state.detail, state.dismissedResume[entry.subject.id]) {
+                                        animeContinuationLabel(entry, controller)
+                                    }
+                                    else -> historyPlayback.label
+                                }
+                                val activate = {
+                                    viewState.previewId = entry.subject.id
+                                    viewState.previewEpisode = record?.episodeId
+                                    if (historyRecord != null && historyPlayback != AnimeHistoryPlayback.UNAVAILABLE)
+                                        playHistoryEpisode(entry, historyRecord)
+                                    else if (record == null || showingHistory) onOpen(entry.subject)
+                                    else onResume(entry)
+                                }
+                                SwipeToRemove(onRemove = {
+                                    if (showingHistory) removeHistory(entry)
+                                    else controller.editShownLibraryEntry(entry, state.libraryRestoreEpoch, followed = false)
+                                }, modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
+                                    placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null),
+                                    enabled = contentActive && !state.libraryReadUnavailable && filter != 0,
+                                    label = if (!showingHistory) "取消追番" else if (singleRemoval) "移除本集记录" else "移除整部观看记录",
+                                    transparentBackground = true) {
+                                    AnimeLibraryWorkRow(entry, action,
+                                        onOpen = {
+                                            if (split) {
+                                                viewState.previewId = entry.subject.id
+                                                viewState.previewEpisode = record?.episodeId
+                                            } else activate()
+                                        },
+                                        onActivate = activate.takeIf { split },
+                                        onHistory = if (historyRecord != null) {
+                                            { historyId = entry.subject.id }
+                                        } else null,
+                                        onManage = {
+                                            selectedEpisode = historyRecord
+                                            entryPresent = true
+                                            selectedId = entry.subject.id
+                                        },
+                                        showRatings = !showingHistory && !split, active = contentActive, historyPlayback = historyPlayback,
+                                        historySource = historyRecord?.let { queue.source(entry.subject.id, it, state) },
+                                        hiddenResume = historyRecord != null && history.owners[entry.subject.id]?.resume == historyRecord &&
+                                            historyRecord.updatedAt <=
+                                            (state.dismissedResume[entry.subject.id] ?: -1L),
+                                        previewSelected = if (split) preview?.subject?.id == entry.subject.id &&
+                                            (!perEpisode || preview?.resume?.episodeId == record?.episodeId) else null)
+                                }
                             }
                         }
-                        if (showingHistory && works.isNotEmpty()) item(key = "visible-watch-time") {
+                        if (showWatchTime && works.isNotEmpty()) item(key = "visible-watch-time") {
                             AnimeQuietLabel(when {
-                                recordedWatchMillis > 0L -> "时长仅计新版 Android 可见播放，旧记录不补算"
+                                recordedWatchMillis > 0L -> "已记录 ${animeWatchElapsed(recordedWatchMillis)} · 仅计新版 Android 可见播放"
                                 platformKind == PlatformKind.ANDROID -> "尚无计时记录 · 旧观看进度不补算"
                                 else -> "观看计时暂仅支持 Android"
                             }, Modifier.padding(start = 4.dp, end = 4.dp, top = 6.dp))
@@ -481,14 +628,14 @@ internal fun AnimeLibrary(
                 }
             }
         }
-        if (preview != null) key(preview.subject.id) {
+        if (preview != null) key(preview.subject.id, preview.resume?.episodeId) {
             val record = preview.resume
             val playback = record?.takeIf { showingHistory }?.let {
-                animeHistoryPlayback(preview, it, state.episodeProgress, state.detail)
+                animeHistoryPlayback(preview, it, state.episodeProgress, state.detail, queue)
             }
             val canResume = record != null && playback != AnimeHistoryPlayback.UNAVAILABLE
-            val records = historyByWork[preview.subject.id].takeUnless { preview.subject.id in pendingHistory }.orEmpty()
-            AnimeDesktopLibraryPreview(preview, records, state.episodeProgress, state.detail, contentActive,
+            val records = history.bySubject[preview.subject.id].orEmpty()
+            AnimeDesktopLibraryPreview(preview, records, state, queue, contentActive,
                 actionLabel = if (canResume) playback?.label ?: animeContinuationLabel(preview, controller) else null,
                 onPlay = {
                     if (contentActive && record != null) {
@@ -505,7 +652,11 @@ internal fun AnimeLibrary(
     }
 
     AnimeLibraryEntryPanel(selectedId?.takeIf { active }?.let { id -> state.library.firstOrNull { it.subject.id == id } },
-        controller, backdrop, folders,
+        controller, backdrop, folders, state.libraryRestoreEpoch, selectedEpisode,
+        onRemoveEpisode = { owner, record ->
+            removeHistory(owner.copy(resume = record), single = true)
+            selectedId = null
+        },
         onOpen = { pendingEntryAction = it.subject.id to false; selectedId = null },
         onHistory = { pendingEntryAction = it.subject.id to true; selectedId = null },
         onDismiss = { selectedId = null }, onClosed = {
@@ -518,20 +669,20 @@ internal fun AnimeLibrary(
         })
     historyEntry?.let { entry ->
         AnimeEpisodeHistorySheet(entry, state, controller, backdrop,
-            onDismiss = { historyId = null },
+            shownRecords = history.bySubject[entry.subject.id], shownQueue = queue, onDismiss = { historyId = null },
             onContinue = { progress -> playHistoryEpisode(entry, progress) })
     }
 }
 
 @Composable
-private fun AnimeLibrarySection(title: String, count: Int? = null, detail: String? = null) {
+private fun AnimeLibrarySection(title: String, count: Int? = null) {
     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 14.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-        val subtitle = detail ?: count?.let { "$it 部" }
+        val subtitle = count?.let { "$it 部" }
         if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.End, modifier = if (detail == null) Modifier else Modifier.weight(.9f))
+            textAlign = TextAlign.End)
     }
 }
 
@@ -551,6 +702,7 @@ internal fun AnimeLibraryWorkRow(
     previewSelected: Boolean? = null,
     onActivate: (() -> Unit)? = null,
     hiddenResume: Boolean = false,
+    historySource: String? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val resume = entry.resume
@@ -623,7 +775,8 @@ internal fun AnimeLibraryWorkRow(
                     }
                 }
                 if (historyPlayback != null && resume != null)
-                    AnimeHistoryActionLine(historyPlayback, resume.updatedAt)
+                    AnimeHistoryActionLine(historyPlayback, resume.updatedAt, historySource)
+                else if (!historySource.isNullOrBlank()) AnimeQuietLabel(historySource)
                 if (extra.isNotBlank() && !featured && historyPlayback == null) Text(extra, style = MaterialTheme.typography.labelSmall,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (showRatings) AnimeSubjectRatings(entry.subject, enabled = active)
@@ -672,12 +825,14 @@ internal fun AnimeProgressTrack(fraction: Float, modifier: Modifier = Modifier) 
 
 @Composable
 private fun AnimeLibraryEntryPanel(entry: AnimeLibraryEntry?, controller: AnimeController,
-    backdrop: HazeState, folders: List<String>, onOpen: (AnimeLibraryEntry) -> Unit,
+    backdrop: HazeState, folders: List<String>, epoch: Long, selectedEpisode: AnimeWatchProgress?,
+    onRemoveEpisode: (AnimeLibraryEntry, AnimeWatchProgress) -> Unit, onOpen: (AnimeLibraryEntry) -> Unit,
     onHistory: (AnimeLibraryEntry) -> Unit, onDismiss: () -> Unit, onClosed: () -> Unit) {
     var retained by remember { mutableStateOf<AnimeLibraryEntry?>(null) }
     SideEffect { if (entry != null) retained = entry }
     val shown = entry ?: retained
-    var section by remember(shown?.subject?.id) { mutableIntStateOf(0) }
+    var section by remember(shown?.subject?.id, epoch) { mutableIntStateOf(0) }
+    var confirmation by remember(shown?.subject?.id, epoch) { mutableStateOf<AnimeController.HistoryRemoval?>(null) }
     var folderDraft by remember(shown?.subject?.id) { mutableStateOf(shown?.folder.orEmpty()) }
     val motion = LocalMotionEnabled.current
     MotionDialog(entry != null, onDismiss, maximumWidth = 480.dp, onClosed = { retained = null; onClosed() }) {
@@ -719,22 +874,32 @@ private fun AnimeLibraryEntryPanel(entry: AnimeLibraryEntry?, controller: AnimeC
                                 if (shown.resume != null) CompactMenuAction(Icons.Outlined.History, "逐集观看记录",
                                     onClick = { onHistory(shown) })
                                 CompactMenuAction(Icons.Outlined.PushPin, if (shown.pinned) "取消置顶" else "置顶", onClick = {
-                                    controller.setPinned(shown.subject.id, !shown.pinned); onDismiss()
+                                    controller.editShownLibraryEntry(shown, epoch, pinned = !shown.pinned); onDismiss()
                                 })
                                 CompactMenuAction(Icons.Outlined.Folder, shown.folder.ifBlank { "移动到文件夹" }, onClick = { section = 1 })
                                 CompactMenuAction(Icons.Outlined.BookmarkBorder, if (shown.followed) "取消追番" else "加入追番", onClick = {
-                                    controller.setFollowed(shown.subject, !shown.followed); onDismiss()
+                                    controller.editShownLibraryEntry(shown, epoch, followed = !shown.followed); onDismiss()
                                 })
-                                CompactMenuAction(Icons.Outlined.History, "清除观看记录", enabled = shown.resume != null,
-                                    onClick = { section = 2 })
+                                if (selectedEpisode != null) CompactMenuAction(Icons.Outlined.DeleteOutline,
+                                    "移除本集记录 · ${animeWatchedEpisodeName(shown, selectedEpisode)}",
+                                    onClick = { onRemoveEpisode(shown, selectedEpisode) })
+                                CompactMenuAction(Icons.Outlined.History, "清除整部观看记录",
+                                    enabled = shown.resume != null || selectedEpisode != null || shown.visibleWatchMillis > 0L,
+                                    onClick = {
+                                        confirmation = controller.prepareHistoryRemoval(shown, epoch)
+                                        if (confirmation != null) section = 2
+                                    })
                                 CompactMenuAction(Icons.Outlined.DeleteOutline, "移除这部番剧", destructive = true,
-                                    onClick = { section = 3 })
+                                    onClick = {
+                                        confirmation = controller.prepareHistoryRemoval(shown, epoch, removeEntry = true)
+                                        if (confirmation != null) section = 3
+                                    })
                             }
                             1 -> {
                                 AnimeTextField(folderDraft, { folderDraft = it }, "文件夹名称，留空放入未分组", Modifier.padding(vertical = 10.dp))
                                 folders.forEach { name -> AnimeSelection(name, selected = folderDraft == name,
                                     onClick = { folderDraft = name }) }
-                                MotionButton(onClick = { controller.setFolder(shown.subject.id, folderDraft.trim()); onDismiss() },
+                                MotionButton(onClick = { controller.editShownLibraryEntry(shown, epoch, folder = folderDraft); onDismiss() },
                                     modifier = Modifier.fillMaxWidth().padding(top = 10.dp).heightIn(min = 48.dp)) { Text("保存文件夹") }
                             }
                             else -> {
@@ -742,9 +907,12 @@ private fun AnimeLibraryEntryPanel(entry: AnimeLibraryEntry?, controller: AnimeC
                                     else "移除这部番的本地追番、观看记录与来源关联。此操作不会删除追番平台的数据。",
                                     Modifier.padding(vertical = 16.dp), style = MaterialTheme.typography.bodyMedium)
                                 MotionButton(onClick = {
-                                    if (page == 2) controller.clearWatchHistory(shown.subject.id)
-                                    else controller.removeLibraryEntry(shown.subject.id)
-                                    onDismiss()
+                                    val ticket = confirmation
+                                    if (ticket != null && (page == 3) == ticket.removeEntry) {
+                                        confirmation = null
+                                        controller.removeShownHistory(ticket)
+                                        onDismiss()
+                                    }
                                 }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                                     Text(if (page == 2) "确认清除观看记录" else "确认移除本地记录")
                                 }

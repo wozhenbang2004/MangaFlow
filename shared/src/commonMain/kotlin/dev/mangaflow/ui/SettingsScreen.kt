@@ -108,12 +108,10 @@ import androidx.compose.material3.TextFieldColors
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -164,7 +162,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
@@ -200,7 +197,6 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.update.UpdateManager
 import dev.mangaflow.update.UpdatePhase
 import dev.mangaflow.update.UpdateState
-import kotlinx.coroutines.launch
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -219,6 +215,8 @@ fun SettingsScreen(
     onOpenDownloads: () -> Unit = {},
     animeController: AnimeController? = null,
     onBrowseAnime: (dev.mangaflow.anime.AnimeDiscoveryProvider) -> Unit = {},
+    openUpdates: Boolean = false,
+    onUpdatesOpened: () -> Unit = {},
     openWebDavSettings: Boolean = false,
     onWebDavSettingsOpened: () -> Unit = {},
     onWebDavSettingsClosed: () -> Unit = {},
@@ -252,7 +250,7 @@ fun SettingsScreen(
         }
     }
     var automatic by remember(updateManager) { mutableStateOf(updateManager.automatic) }
-    var notifications by remember { mutableStateOf(notificationsEnabled(context)) }
+    var reminders by remember(context) { mutableStateOf<UpdateReminderAccess?>(null) }
     var expandedNotes by remember(update.release?.versionCode, update.release?.sha256) { mutableStateOf(false) }
     val routeStore = remember(context) { DownloadRoutingStore.get(context) }
     val routes by routeStore.state.collectAsStateWithLifecycle()
@@ -275,7 +273,6 @@ fun SettingsScreen(
     }
     val categoryScrolls = List(4) { rememberLazyListState() }
     val visibleScroll = categoryScrolls[settingsCategory]
-    val cacheScope = rememberCoroutineScope()
     var showStorage by remember { mutableStateOf(false) }
     var showStorageModels by remember { mutableStateOf(false) }
     var storageDestination by remember { mutableStateOf<String?>(null) }
@@ -333,6 +330,13 @@ fun SettingsScreen(
         categoryExpandedSettings[settingsCategory].value = key
         foundSetting = key
         findRequest++
+    }
+    LaunchedEffect(openUpdates, screenActive) {
+        if (openUpdates && screenActive) {
+            selectSettingsCategory(3)
+            openSetting("updates")
+            onUpdatesOpened()
+        }
     }
     // Keep the first visit's entrance. Real category changes already animate the retained body.
     val settingsScene = if (settingsCategoryChanged) null else rememberSceneArrival(settingsCategory, screenActive)
@@ -498,16 +502,11 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(context) { notifications = queryNotificationsEnabled(context) }
-    DisposableEffect(lifecycleOwner, context) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                cacheScope.launch { notifications = queryNotificationsEnabled(context) }
-                automatic = updateManager.automatic
-            }
+    LaunchedEffect(context, screenActive, updateManager) {
+        if (screenActive) {
+            automatic = updateManager.automatic
+            reminders = queryUpdateReminderAccess(context)
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val backupFeedback = when {
@@ -795,19 +794,27 @@ fun SettingsScreen(
                                 updateManager.setAutomatic(it)
                             }
                             if (android && automatic) Text(
-                                "升级后首次启动或距上次检查满 1 小时会自动检查。后台约每 6 小时检查一次。",
+                                "升级后首次启动会检查。距上次检查满 ${dev.mangaflow.update.UPDATE_FOREGROUND_INTERVAL / 60_000L} 分钟后，打开或返回应用时会再检查。后台约每 6 小时检查一次，实际时间由系统安排。",
                                 style = MaterialTheme.typography.bodySmall, color = secondary,
                                 modifier = Modifier.padding(start = 32.dp, end = 12.dp, bottom = 6.dp))
+                            val access = reminders
+                            fun openReminders() {
+                                if (!openNotificationSettings(context)) showPlatformMessage(context, "暂时无法打开通知设置")
+                            }
                             SettingsLinkRow(
-                                title = "更新提醒", detail = if (notifications) "已开启" else "未开启",
+                                title = "更新提醒", detail = access?.label ?: "正在读取",
                                 icon = Icons.Outlined.NotificationsNone,
                                 inlineDetail = true, compact = true,
+                                enabled = access != null,
                                 onClick = {
-                                    if (notifications) {
-                                        if (!openNotificationSettings(context)) showPlatformMessage(context, "暂时无法打开通知设置")
-                                    } else onRequestNotifications()
+                                    if (access == UpdateReminderAccess.PERMISSION) onRequestNotifications()
+                                    else openReminders()
                                 },
                             )
+                            if (android && access == UpdateReminderAccess.PERMISSION) {
+                                SettingsLinkRow("系统通知设置", "手动开启", Icons.Outlined.NotificationsNone,
+                                    external = true, inlineDetail = true, compact = true, onClick = ::openReminders)
+                            }
                             if (android) SettingsLinkRow("发布记录", "GitHub Releases", Icons.Outlined.Info,
                                 external = true, inlineDetail = true, compact = true) {
                                 if (!openUrl(context, "https://github.com/${UpdateManager.REPOSITORY}/releases")) {

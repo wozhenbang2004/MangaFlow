@@ -49,6 +49,9 @@ internal fun NovelPersonalPane(
     tab: NovelTab,
     onTab: (NovelTab) -> Unit,
     query: String?,
+    historyBook: String?,
+    collectionQuery: String?,
+    onHistoryBook: (String?) -> Unit,
     onQuery: (String?) -> Unit,
     onFind: () -> Unit,
     focusRequest: Int,
@@ -67,20 +70,22 @@ internal fun NovelPersonalPane(
     importing: Boolean,
     following: Map<NovelBookKey, NovelFollowResult>,
     onCheckFollowing: () -> Unit,
+    onRetryFollowing: (Map<NovelBookKey, NovelFollowResult>) -> Unit,
     onOpenBookmark: (NovelBookmark) -> Unit,
+    onRemoveBookmark: suspend (NovelBookmark) -> Unit,
     onOpenChapterHistory: (NovelCheckpoint) -> Unit,
     onOpenBook: (NovelBook) -> Unit,
     onResume: (NovelCheckpoint) -> Unit,
-    onOpenDownload: (NovelDownload) -> Unit,
+    onOpenDownload: (NovelDownload, NovelCheckpoint?) -> Unit,
     onRemoveDownload: (NovelDownload) -> Unit,
-    onRemoveHistory: (NovelBook) -> Unit,
+    onRemoveHistory: (NovelHistorySelection) -> Unit,
     onChangeDownloads: NovelDownloadAction,
     onRestartDownloads: () -> Unit,
 ) {
     val contentLimit = when (tab) {
         NovelTab.SHELF -> MangaLayout.DesktopWorkspaceWidth
         NovelTab.DOWNLOADS -> MangaLayout.DetailWidth
-        else -> MangaLayout.ListWidth
+        else -> if (historyBook != null) MangaLayout.BrowseWidth else MangaLayout.ListWidth
     }
     val inset = MangaLayout.sidePadding(LocalMangaWindow.current.width)
     val backdrop = rememberHazeState()
@@ -103,8 +108,8 @@ internal fun NovelPersonalPane(
                     Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
                 }
                 if (library.following.isNotEmpty()) MotionIconButton(onClick = onCheckFollowing,
-                    modifier = Modifier.size(44.dp), tooltip = "检查追更", glyphMotion = GlyphMotion.Rotate) {
-                    Icon(Icons.Outlined.Refresh, "检查追更")
+                    modifier = Modifier.size(44.dp), tooltip = "检查全部追更", glyphMotion = GlyphMotion.Rotate) {
+                    Icon(Icons.Outlined.Refresh, "检查全部追更")
                 }
                 MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp), tooltip = "轻小说书架工具") {
                     Icon(Icons.Outlined.MoreVert, "轻小说书架工具")
@@ -117,9 +122,11 @@ internal fun NovelPersonalPane(
                     Icon(if (query == null) Icons.Outlined.Search else Icons.Outlined.Close, searchLabel)
                 }
             })
-        if (query != null) {
+        // The field can leave composition while a single book owns search. A
+        // restored collection query must not replay its original focus request.
+        var appliedFocus by rememberSaveable { mutableIntStateOf(0) }
+        if (query != null) key(historyBook) {
             val requester = remember { FocusRequester() }
-            var appliedFocus by rememberSaveable { mutableIntStateOf(0) }
             val canFocus by rememberUpdatedState(active)
             LaunchedEffect(focusRequest) {
                 if (focusRequest == 0 || appliedFocus == focusRequest) return@LaunchedEffect
@@ -128,8 +135,11 @@ internal fun NovelPersonalPane(
                 withFrameNanos { }
                 if (canFocus) requester.requestFocus()
             }
-            ReadingQueryField(query, { onQuery(it) },
-                if (tab == NovelTab.SHELF) "查找书名、作者、来源或续读章节" else "查找书名、作者、来源或章节",
+            ReadingQueryField(query, { onQuery(it) }, when {
+                tab == NovelTab.SHELF -> "查找书名、作者、来源或续读章节"
+                historyBook != null -> "查找本书的章节或书签"
+                else -> "查找书名、作者、来源或章节"
+            },
                 requester, Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset), active)
         }
         Box(Modifier.weight(1f).widthIn(max = contentLimit).fillMaxWidth().mangaHazeSource(backdrop)
@@ -139,11 +149,12 @@ internal fun NovelPersonalPane(
                 library.readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
                 importing && tab == NovelTab.SHELF -> QuietLoading("正在导入轻小说")
                 tab == NovelTab.SHELF -> NovelShelf(library, resumableBooks, following, localSourceId,
-                    sourceLabel, terms, inset, backdrop, active, clear, onImport, onOpenBook, onResume)
+                    sourceLabel, terms, inset, backdrop, active, clear, onImport, onOpenBook, onResume, onRetryFollowing)
                 tab == NovelTab.HISTORY -> NovelHistory(library, resumableBooks, sourceLabel, terms, inset,
-                    clear, onOpenBook, onOpenBookmark, onOpenChapterHistory, onResume, onRemoveHistory)
+                    clear, onOpenBook, onOpenBookmark, onOpenChapterHistory, onResume, onRemoveHistory,
+                    onRemoveBookmark, historyBook, onHistoryBook, collectionQuery, active, backdrop)
                 tab == NovelTab.DOWNLOADS -> NovelOfflinePane(library.downloads, downloads, transfersLoading,
-                    transferNotice, resumableBooks, sourceLabel, terms, inset, clear, onOpenBook,
+                    transferNotice, resumableBooks, library.chapterProgress, sourceLabel, terms, inset, clear, onOpenBook,
                     onOpenDownload, onRemoveDownload, onChangeDownloads, onRestartDownloads, backdrop, active)
             }
         }

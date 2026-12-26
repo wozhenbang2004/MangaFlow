@@ -61,7 +61,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     private class Save(val point: NovelCheckpoint) : ProgressAction {
         val key = NovelChapterKey(point.book.key, point.chapter.id)
     }
-    private class Remove(val key: NovelBookKey, val done: CompletableDeferred<Unit>) : ProgressAction
+    private class Remove(val target: NovelHistorySelection, val done: CompletableDeferred<Unit>) : ProgressAction
 
     private val positions = Channel<ProgressAction>(Channel.UNLIMITED, onUndeliveredElement = { action ->
         if (action is Remove) action.done.cancel()
@@ -76,8 +76,9 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
                         // A newer position in this chapter already superseded the queued one.
                         if (action !in pending.value) continue
                         try {
-                            val point = action.point
-                            library.saveProgress(point.book, point.volumeId, point.chapter, point.blockIndex)
+                            // Use the timestamp shown while this write was pending, including
+                            // when a removal for that exact history is already in the channel.
+                            library.saveProgress(action.point)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
@@ -87,7 +88,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
                         }
                     }
                     is Remove -> try {
-                        library.removeProgress(action.key)
+                        library.removeProgress(action.target)
                         action.done.complete(Unit)
                     } catch (cancelled: CancellationException) {
                         action.done.cancel(cancelled)
@@ -105,8 +106,9 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     }
 
     // The reader can close before its final position reaches disk. Keep the same in-flight
-    // cursor on the discovery surface and the book page, without changing history or exports.
+    // cursor on all reading surfaces. Only mounted personal views need per-chapter previews.
     val displayProgress = combine(library.state, pending) { _, _ -> currentProgress() }.distinctUntilChanged()
+    val displayLibrary = combine(library.state, pending) { _, _ -> readingSnapshot() }.distinctUntilChanged()
 
     fun currentProgress(): List<NovelCheckpoint> {
         val saves = pending.value
@@ -172,10 +174,10 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         if (positions.trySend(save).isFailure) pending.update { it - save }
     }
 
-    suspend fun removeProgress(key: NovelBookKey) {
+    suspend fun removeProgress(target: NovelHistorySelection) {
         // Do not let a delayed exit checkpoint recreate a deleted history entry.
         val done = CompletableDeferred<Unit>()
-        positions.send(Remove(key, done))
+        positions.send(Remove(target, done))
         done.await()
     }
 
@@ -197,23 +199,35 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     internal suspend fun runDownloadWorker(onChapter: suspend (NovelDownloadJob) -> Unit) =
         downloadQueue.runPending(onChapter)
 
-    fun refreshFollowing(force: Boolean = false) {
+    fun refreshFollowing(force: Boolean = false, retry: Map<NovelBookKey, NovelFollowResult>? = null) {
         val snapshot = library.state.value
-        mutableFollowing.update { rows -> rows.filterKeys { it in snapshot.following } }
-        val followed = snapshot.saved.filter { it.key in snapshot.following && it.sourceId != local.id }
+        val requests = snapshot.saved.mapNotNull { book ->
+            if (book.key !in snapshot.following || book.sourceId == local.id) return@mapNotNull null
+            val failed = retry?.get(book.key)
+            if (retry != null && (failed?.problem == null || failed.observed !== book)) return@mapNotNull null
+            book to Any()
+        }
         val now = monotonicTimeMillis()
         val policy = cachePolicy()
         val successTtl = minOf(5 * 60_000L, policy.freshMillis(ContentCacheKind.DETAILS))
         val failureTtl = minOf(30_000L, policy.freshMillis(ContentCacheKind.DETAILS, failure = true))
-        followed.forEach { book ->
-            val owner = Any()
-            mutableFollowing.update { rows ->
-                val old = rows[book.key]
-                val lifetime = if (old?.problem == null) successTtl else failureTtl
-                val recent = old?.checkedAt?.let { now - it in 0L until lifetime } == true
-                if (old?.checking == true || !force && old?.observed === book && recent) rows
-                else rows + (book.key to NovelFollowResult(updated = old?.updated == true, observed = book, request = owner))
+        // Claim the batch in a single state publication instead of copying the
+        // entire shelf map for every queued title. Each request still finishes
+        // independently and a stale retry can never acquire a newer failure.
+        mutableFollowing.update { rows ->
+            buildMap {
+                for ((key, result) in rows) if (key in snapshot.following) put(key, result)
+                for ((book, owner) in requests) {
+                    val old = rows[book.key]
+                    if (old?.checking == true || retry != null && old !== retry[book.key]) continue
+                    val lifetime = if (old?.problem == null) successTtl else failureTtl
+                    val recent = old?.checkedAt?.let { now - it in 0L until lifetime } == true
+                    if (!force && retry == null && old?.observed === book && recent) continue
+                    put(book.key, NovelFollowResult(updated = old?.updated == true, observed = book, request = owner))
+                }
             }
+        }
+        requests.forEach { (book, owner) ->
             if (mutableFollowing.value[book.key]?.request !== owner) return@forEach
             fun stillFollowing(): Boolean {
                 val current = library.state.value

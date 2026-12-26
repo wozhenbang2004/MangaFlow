@@ -31,8 +31,6 @@ import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.MotionSwap
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /** One local IO snapshot for the catalog, rather than parsing stored JSON in every tile. */
@@ -50,9 +48,7 @@ internal fun rememberChapterPositions(
         val revision by library.chapterHistoryRevision.collectAsStateWithLifecycle()
         LaunchedEffect(manga.id, library, revision) {
             try {
-                val rows = library.chapterHistoryFor(manga)
-                positions = if (rows.size < 256) rows.associateBy(ReadingProgress::chapterId)
-                    else withContext(Dispatchers.Default) { rows.associateBy(ReadingProgress::chapterId) }
+                positions = library.chapterPositionsFor(manga)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
                 // Unknown is distinct from an empty, successfully loaded history.

@@ -40,6 +40,13 @@ expect fun showPlatformMessage(context: PlatformContext, text: String)
 expect fun notificationsEnabled(context: PlatformContext): Boolean
 expect suspend fun queryNotificationsEnabled(context: PlatformContext): Boolean
 expect fun openNotificationSettings(context: PlatformContext): Boolean
+
+internal enum class UpdateReminderAccess(val label: String) {
+    ENABLED("已开启"), PERMISSION("未授权"), APP_MUTED("应用通知已关闭"),
+    CHANNEL_MUTED("更新频道已关闭"), UNAVAILABLE("暂不可用"),
+}
+
+internal expect suspend fun queryUpdateReminderAccess(context: PlatformContext): UpdateReminderAccess
 expect fun openUrl(context: PlatformContext, url: String): Boolean
 expect val modernPlatformBlur: Boolean
 expect fun ImageRequest.Builder.softwareBitmap(): ImageRequest.Builder

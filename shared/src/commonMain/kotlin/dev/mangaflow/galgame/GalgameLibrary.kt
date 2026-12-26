@@ -111,7 +111,40 @@ internal data class GalGame(
     val lastHostMillis: Long = 0L,
     val hostCounters: Map<String, Long> = emptyMap(),
     val preferEmbeddedWindow: Boolean = true,
+    // Included in playtimeMillis. The latest hand-off remains editable until the next launch.
+    val manualPlaytimeMillis: Long = 0L,
+    val requestMinutes: Int = 0,
+    val requestToken: String? = null,
 )
+
+internal val GalGame.manualRequestRunner: GalRunner?
+    get() = if (lastRequestAt <= lastOpenedAt || lastRequestAt <= 0L) null else when (requestedRunner) {
+        GalRunner.ANDROID_APP, GalRunner.PPSSPP, GalRunner.ENGINEHOST, GalRunner.WINLATOR,
+        GalRunner.WINDOWS_JAPANESE -> requestedRunner
+        else -> null
+    }
+
+internal data class GalManualAdjustment(val original: GalGame, val minutes: Int)
+
+internal fun GalGame.sameManualRequest(prior: GalGame): Boolean =
+    id == prior.id && requestToken == prior.requestToken && lastRequestAt == prior.lastRequestAt &&
+        manualRequestRunner == prior.manualRequestRunner && requestMinutes == prior.requestMinutes &&
+        folderUri == prior.folderUri && executable == prior.executable && localeLauncherUri == prior.localeLauncherUri &&
+        androidPackageName == prior.androidPackageName && androidVersionCode == prior.androidVersionCode &&
+        androidSigningKey == prior.androidSigningKey && pspDocumentUri == prior.pspDocumentUri
+
+private fun GalGame.adjustRequestTime(change: GalManualAdjustment?): GalGame {
+    if (change == null) return this
+    check(manualRequestRunner != null && sameManualRequest(change.original)) {
+        "启动记录或版本已变化，请重新打开游玩记录再补记。"
+    }
+    val previous = requestMinutes * 60_000L
+    val added = change.minutes * 60_000L
+    check(change.minutes >= 0 && previous in 0L..manualPlaytimeMillis && manualPlaytimeMillis <= playtimeMillis &&
+        playtimeMillis - previous <= Long.MAX_VALUE - added) { "请检查补记时长。" }
+    return copy(requestMinutes = change.minutes, manualPlaytimeMillis = manualPlaytimeMillis - previous + added,
+        playtimeMillis = playtimeMillis - previous + added)
+}
 
 internal data class GalFolder(
     val uri: String,
@@ -344,6 +377,11 @@ internal fun encodeGalGame(game: GalGame): JSONObject = JSONObject()
     .put("kirikiriWebCompatible", game.kirikiriWebCompatible)
     .put("androidEdition", game.androidEdition?.toJson()).put("androidVersionCode", game.androidVersionCode)
     .put("lastRequestAt", game.lastRequestAt).put("requestedRunner", game.requestedRunner?.name)
+    .apply {
+        if (game.manualPlaytimeMillis > 0) put("manualPlaytime", game.manualPlaytimeMillis)
+        if (game.requestMinutes > 0) put("requestMinutes", game.requestMinutes)
+        if (game.requestToken != null) put("requestToken", game.requestToken)
+    }
     .put("lastHostSession", game.lastHostSession).put("lastHostMillis", game.lastHostMillis)
     .put("hostCounters", JSONObject(game.hostCounters))
     .put("lockedMetadata", JSONArray(game.lockedMetadata.map { it.name }))
@@ -381,6 +419,11 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
     androidVersionCode = entry.optLong("androidVersionCode").takeIf { it > 0L },
     lastRequestAt = entry.optLong("lastRequestAt").coerceAtLeast(0),
     requestedRunner = GalRunner.entries.firstOrNull { it.name == entry.optString("requestedRunner") },
+    manualPlaytimeMillis = entry.manualTime(),
+    requestMinutes = entry.optLong("requestMinutes").takeIf {
+        it in 0L..Int.MAX_VALUE.toLong() && it <= entry.manualTime() / 60_000L
+    }?.toInt() ?: 0,
+    requestToken = entry.optString("requestToken", null)?.takeIf { it.length in 1..80 },
     lastHostSession = entry.optString("lastHostSession", null), lastHostMillis = entry.optLong("lastHostMillis").coerceAtLeast(0),
     hostCounters = entry.optJSONObject("hostCounters")?.let { counters ->
         counters.keys().asSequence().filter { it.length in 1..80 }.associateWith { counters.optLong(it).coerceAtLeast(0) }
@@ -393,6 +436,9 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
         source?.let { galProviderPage(it, reference.optString("page"))?.let { page -> GalCatalogReference(source, page) } }
     },
 )
+
+private fun JSONObject.manualTime(): Long =
+    optLong("manualPlaytime").coerceIn(0L, optLong("playtime").coerceAtLeast(0L))
 
 private fun GalGame.portableGame(): GalGame {
     fun portableArt(value: String?): String? = value?.takeIf { it.length <= 2048 }?.let {
@@ -411,6 +457,7 @@ private fun GalGame.portableGame(): GalGame {
         saveFolderUri = null, localeLauncherUri = null, androidPackageName = null, androidSigningKey = null, pspDocumentUri = null,
         kirikiriWebCompatible = null, androidEdition = null, androidVersionCode = null,
         lastHostSession = null, lastHostMillis = 0, hostCounters = emptyMap(), lastRequestAt = 0, requestedRunner = null,
+        requestToken = null, requestMinutes = 0,
         autoSnapshotOnExit = false,
         catalogReference = catalogReference?.takeIf { it.page.toHttpUrlOrNull()?.query == null },
     )
@@ -491,6 +538,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 lastOpenedAt = maxOf(game.lastOpenedAt, entry.lastOpenedAt),
                 playtimeMillis = entry.playtimeMillis,
                 lastRequestAt = entry.lastRequestAt, requestedRunner = entry.requestedRunner,
+                manualPlaytimeMillis = entry.manualPlaytimeMillis, requestMinutes = entry.requestMinutes,
+                requestToken = entry.requestToken,
                 lastHostSession = entry.lastHostSession, lastHostMillis = entry.lastHostMillis, hostCounters = entry.hostCounters,
                 saveFolderUri = entry.saveFolderUri,
                 autoSnapshotOnExit = entry.autoSnapshotOnExit,
@@ -656,11 +705,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     }
 
     suspend fun updatePlayRecord(id: String, status: GalPlayStatus, tags: List<String>, notes: String, score: Int?,
-        hidden: Boolean, locks: Set<GalMetadataField>) =
+        hidden: Boolean, locks: Set<GalMetadataField>, adjustment: GalManualAdjustment? = null) =
         mutate { current ->
             check(current.any { it.id == id }) { "找不到此游戏。" }
             current.map { entry ->
-                if (entry.id != id) entry else entry.copy(playStatus = status, customTags = normalizedGalTags(tags),
+                if (entry.id != id) entry else entry.adjustRequestTime(adjustment).copy(
+                    playStatus = status, customTags = normalizedGalTags(tags),
                     notes = notes.take(GAL_MAX_NOTES_LENGTH), personalScore = score?.takeIf { it in 1..10 }, hidden = hidden,
                     lockedMetadata = locks.toSet())
             }
@@ -718,7 +768,10 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     }
 
     suspend fun noteLaunchRequest(id: String, runner: GalRunner) = mutate { current ->
-        current.map { entry -> if (entry.id == id) entry.copy(lastRequestAt = wallTimeMillis(), requestedRunner = runner) else entry }
+        current.map { entry ->
+            if (entry.id != id) entry else entry.copy(lastRequestAt = wallTimeMillis(), requestedRunner = runner,
+                requestMinutes = 0, requestToken = if (runner.inKayo) null else randomUuid())
+        }
     }
 
     suspend fun recordHosts(samples: List<GalHostReceipt>, pending: Set<String>) {

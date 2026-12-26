@@ -180,7 +180,8 @@ private fun AnimeDiscoveryTab.isBroadcastTab(): Boolean =
     this == AnimeDiscoveryTab.CALENDAR || this == AnimeDiscoveryTab.SEASON
 
 private sealed interface AnimeRecentChoice {
-    data class Resume(val subjectId: String, val progress: AnimeWatchProgress, val restoreEpoch: Long) : AnimeRecentChoice
+    data class Resume(val subjectId: String, val progress: AnimeWatchProgress, val restoreEpoch: Long,
+        val downloadGeneration: String?) : AnimeRecentChoice
     data object FullHistory : AnimeRecentChoice
 }
 
@@ -735,6 +736,11 @@ private fun AnimeWorkspaceContent(
         }
     }
     fun resume(entry: AnimeLibraryEntry) {
+        val record = entry.resume
+        if (record != null && !controller.historyChoiceCurrent(entry.subject.id, record, state.libraryRestoreEpoch, latest = true)) {
+            PlatformNotices.show("观看记录已变化，请重新选择。")
+            return
+        }
         pendingAssociation = null
         browseCandidate = null
         beginDetailNavigation(subjectId = entry.subject.id)
@@ -742,6 +748,10 @@ private fun AnimeWorkspaceContent(
         controller.resume(entry.subject.id)
     }
     fun resumeEpisode(entry: AnimeLibraryEntry, progress: AnimeWatchProgress) {
+        if (!controller.historyChoiceCurrent(entry.subject.id, progress, state.libraryRestoreEpoch)) {
+            PlatformNotices.show("观看记录已变化，请重新选择。")
+            return
+        }
         pendingAssociation = null
         browseCandidate = null
         beginDetailNavigation()
@@ -954,7 +964,6 @@ private fun AnimeWorkspaceContent(
         selectDiscovery(selected)
     }
     fun selectLibrary(history: Boolean = false) {
-        libraryViewState.searchQuery = null
         directoryOpen = false
         tab = 1
         if (history) libraryViewState.filter = 2
@@ -1035,10 +1044,9 @@ private fun AnimeWorkspaceContent(
                 openDirectory()
             }
             AnimeWorkspaceDestination.LIBRARY, AnimeWorkspaceDestination.HISTORY -> {
-                libraryViewState.searchQuery = null
                 directoryOpen = false
                 tab = 1
-                libraryViewState.filter = if (destination == AnimeWorkspaceDestination.HISTORY) 2 else 1
+                libraryViewState.filter = if (destination == AnimeWorkspaceDestination.HISTORY) 2 else libraryViewState.libraryTab
             }
             AnimeWorkspaceDestination.HOME -> selectDiscovery(AnimeDiscoveryTab.HOME)
             AnimeWorkspaceDestination.CALENDAR -> selectBroadcast()
@@ -1530,12 +1538,12 @@ private fun AnimeWorkspaceContent(
                     controller.state.value.playCurrentHistoryEpisode(entry.subject.id, choice, expectedEpoch, ::resumeEpisode)
             })
     }
-    if (recentWatchingOpen) AnimeRecentWatchingSheet(state.library, state.libraryReadUnavailable, backdrop,
+    if (recentWatchingOpen) AnimeRecentWatchingSheet(state, controller, backdrop,
         continuationLabel = { entry -> animeContinuationLabel(entry, controller) },
-        onChoose = { entry ->
+        onChoose = { entry, generation ->
             val progress = entry.resume
             if (pendingRecentChoice == null && progress != null && progress.belongsToWatchHistory(entry.subject.id))
-                pendingRecentChoice = AnimeRecentChoice.Resume(entry.subject.id, progress, state.libraryRestoreEpoch)
+                pendingRecentChoice = AnimeRecentChoice.Resume(entry.subject.id, progress, state.libraryRestoreEpoch, generation)
         },
         onOpenHistory = { if (pendingRecentChoice == null) pendingRecentChoice = AnimeRecentChoice.FullHistory },
         onDismiss = {
@@ -1549,11 +1557,17 @@ private fun AnimeWorkspaceContent(
                     val progress = current?.resume
                     if (!live.libraryReadUnavailable && current != null && progress != null &&
                         live.libraryRestoreEpoch == choice.restoreEpoch && progress == choice.progress &&
-                        progress.belongsToWatchHistory(choice.subjectId)) {
+                        progress.belongsToWatchHistory(choice.subjectId) &&
+                        choice.downloadGeneration == controller.historyDownloadGeneration(choice.subjectId, progress)) {
                         resume(current)
                     } else PlatformNotices.show("观看记录已变化，请重新选择。")
                 }
-                AnimeRecentChoice.FullHistory -> selectLibrary(history = true)
+                AnimeRecentChoice.FullHistory -> {
+                    selectLibrary(history = true)
+                    libraryViewState.searchQuery = null
+                    libraryViewState.historyMode = 0
+                    libraryViewState.resetHistoryFilters()
+                }
                 null -> Unit
             }
         })

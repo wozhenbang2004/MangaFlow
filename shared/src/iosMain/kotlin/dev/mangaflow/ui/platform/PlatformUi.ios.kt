@@ -323,6 +323,9 @@ actual suspend fun queryNotificationsEnabled(context: PlatformContext): Boolean 
         if (continuation.isActive) continuation.resume(allowed)
     }
 }
+internal actual suspend fun queryUpdateReminderAccess(context: PlatformContext): UpdateReminderAccess =
+    if (queryNotificationsEnabled(context)) UpdateReminderAccess.ENABLED else UpdateReminderAccess.PERMISSION
+
 actual fun openNotificationSettings(context: PlatformContext): Boolean = runCatching {
     val url = NSURL(string = UIApplicationOpenSettingsURLString) ?: return false
     UIApplication.sharedApplication.openURL(url, options = emptyMap<Any?, Any>(), completionHandler = null); true

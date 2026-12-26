@@ -50,6 +50,12 @@ internal data class NovelDownload(
     val order: NovelOfflineOrder? = null,
 )
 
+// A selected recent cursor and an independently merged chapter cursor can
+// refer to different volumes. View lookups must include the volume as well.
+internal data class NovelReadingLocation(val owner: NovelBookKey, val volumeId: String, val chapterId: String)
+internal val NovelDownload.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
+internal val NovelCheckpoint.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
+
 /** The source catalogue owns reading order. Retries and single chapter downloads can finish out of order. */
 internal data class NovelOfflineOrder(val volume: Int, val chapter: Int, val volumeTitle: String) {
     fun encode(): JSONObject = JSONObject().put("volume", volume).put("chapter", chapter).put("title", volumeTitle)
@@ -95,6 +101,12 @@ internal data class NovelLibraryState(
 )
 
 internal data class NovelLibraryBackupCounts(val saved: Int, val history: Int, val bookmarks: Int)
+
+// A LAN merge can change a chapter without changing the separately chosen recent branch.
+// A removal is scoped to both projections as they were shown to the reader.
+internal class NovelHistorySelection(val recent: NovelCheckpoint, val chapters: List<NovelCheckpoint>) {
+    val book get() = recent.book
+}
 
 /** One process-owned library. An offline chapter becomes visible only after its entire generation is saved. */
 internal class NovelLibraryStore private constructor(context: PlatformContext) {
@@ -237,20 +249,29 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         return accepted
     }
 
-    suspend fun saveProgress(book: NovelBook, volumeId: String, chapter: NovelChapter, blockIndex: Int) =
-        change { before ->
-            require(blockIndex >= 0)
-            val point = NovelCheckpoint(book, volumeId, chapter, blockIndex, wallTimeMillis())
-            val chapters = listOf(point) + before.chapterProgress.filterNot {
-                it.book.key == book.key && it.chapter.id == chapter.id
-            }
-            before.copy(progress = listOf(point) + before.progress.filterNot { it.book.key == book.key },
-                chapterProgress = chapters)
+    suspend fun saveProgress(point: NovelCheckpoint) = change { before ->
+        require(point.blockIndex >= 0)
+        val chapters = listOf(point) + before.chapterProgress.filterNot {
+            it.book.key == point.book.key && it.chapter.id == point.chapter.id
         }
+        before.copy(progress = listOf(point) + before.progress.filterNot { it.book.key == point.book.key },
+            chapterProgress = chapters)
+    }
 
-    suspend fun removeProgress(key: NovelBookKey) = change { before ->
+    suspend fun removeProgress(expected: NovelHistorySelection) = change { before ->
+        val key = expected.book.key
+        check(before.progress.firstOrNull { it.book.key == key } == expected.recent &&
+            before.chapterProgress.filter { it.book.key == key } == expected.chapters) {
+            "本书的阅读记录已变化，请重新选择。"
+        }
         before.copy(progress = before.progress.filterNot { it.book.key == key },
             chapterProgress = before.chapterProgress.filterNot { it.book.key == key })
+    }
+
+    suspend fun removeBookmark(expected: NovelBookmark) = change { before ->
+        // A bookmark re-created at the same block has a different savedAt.
+        check(expected in before.bookmarks) { "书签已变化，请重新选择。" }
+        before.copy(bookmarks = before.bookmarks - expected)
     }
 
     suspend fun setBookmark(
