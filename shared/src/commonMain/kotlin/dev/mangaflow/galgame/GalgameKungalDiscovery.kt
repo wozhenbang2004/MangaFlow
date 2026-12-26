@@ -2,6 +2,10 @@ package dev.mangaflow.galgame
 
 import dev.mangaflow.ui.motion.MotionCheckOption
 import dev.mangaflow.ui.MangaFormField
+import dev.mangaflow.ui.DiscoveryHeading
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -163,7 +167,10 @@ private val kungalBrowseSaver = Saver<KungalBrowseFilters, String>(
     },
 )
 
-private data class KungalBrowsePage(val works: List<GalOnlineGame>, val total: Long, val exact: Boolean)
+private data class KungalBrowsePage(val works: List<GalOnlineGame>, val total: Long, val exact: Boolean, val rawCount: Int)
+private data class KungalBrowseSnapshot(
+    val device: GalDownloadPlatform, val filters: KungalBrowseFilters, val page: Int, val result: KungalBrowsePage,
+) : GalToolPage
 
 // Forum browse and Catalog keyword search are distinct API populations. Only the
 // published server filters are used here; the total is independent of row hydration.
@@ -201,13 +208,13 @@ private suspend fun readKungalBrowsePage(
             .filter { it.optString("object") == "work" && it.hasKungalBrowsePlatform(device) }
             .mapNotNull(::kungalOnlineGame)
             .filter { galKungalWorkPageId(it.pageUrl) != null }.distinctBy { it.stageId }.toList()
-        KungalBrowsePage(games, total, relation == "eq")
+        KungalBrowsePage(games, total, relation == "eq", rows.length())
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -> Unit) {
+internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -> Unit, memory: GalToolMemory) {
     val device = currentGalDownloadPlatform
     if (device == null) {
         GalPanel("鲲 Galgame 资源筛选", onDismiss) { Text("当前系统没有可浏览的发行平台。") }
@@ -220,10 +227,17 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     var more by rememberSaveable { mutableStateOf(false) }
     var page by rememberSaveable { mutableStateOf(1) }
     var retry by remember { mutableStateOf(0) }
-    var result by remember(context, device, filters, page, retry) { mutableStateOf<KungalBrowsePage?>(null) }
+    var result by remember(context, device, filters, page, retry) {
+        val prior = (memory.page as? KungalBrowseSnapshot)?.takeIf {
+            it.device == device && it.filters == filters && it.page == page
+        }
+        mutableStateOf(prior?.result)
+    }
+    val rows = androidx.compose.runtime.key(device, filters, page) { rememberLazyListState() }
     var failure by remember(context, device, filters, page, retry) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(context, device, filters, page, retry) {
+        if (result != null) return@LaunchedEffect
         try {
             result = readKungalBrowsePage(context, device, filters, page)
         } catch (cancelled: CancellationException) {
@@ -240,8 +254,8 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     val validation = draft.error()
     val shown = result
     val next = shown != null && page < KUNGAL_DISCOVERY_MAX_PAGE &&
-        (page.toLong() * KUNGAL_DISCOVERY_LIMIT < shown.total || (!shown.exact && shown.works.size == KUNGAL_DISCOVERY_LIMIT))
-    GalPanel("鲲 Galgame · ${device.title} 资源筛选", onDismiss, footer = {
+        (page.toLong() * KUNGAL_DISCOVERY_LIMIT < shown.total || (!shown.exact && shown.rawCount >= KUNGAL_DISCOVERY_LIMIT))
+    GalPanel("鲲 Galgame · ${device.title}", onDismiss, scrollContent = editing, maximumWidth = 780.dp, footer = {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (editing) {
                 MotionButton(onClick = { filters = draft; page = 1; editing = false }, enabled = validation == null) { Text("应用筛选") }
@@ -259,23 +273,38 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
             validation?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         } else {
             val filterSummary = remember(filters) { filters.summary() }
-            MotionTextButton(onClick = { draft = filters; editing = true }) {
-                Text(if (filterSummary.isEmpty()) "筛选条件" else "筛选 · $filterSummary", maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            when {
-                failure != null -> {
-                    Text(failure.orEmpty(), color = MaterialTheme.colorScheme.error)
-                    MotionTextButton(onClick = { retry++ }) { Text("重试这一页") }
-                }
-                shown == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                else -> {
-                    Text((if (shown.exact) "源站共 " else "源站至少 ") + "${shown.total} 部", style = MaterialTheme.typography.bodySmall)
-                    if (shown.works.isEmpty()) {
-                        Text(if (shown.total == 0L) "没有符合条件的作品。" else "这一页没有可显示的作品。")
+            LazyColumn(Modifier.fillMaxWidth(), state = rows, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                item(key = "filters") {
+                    val count = shown?.let { (if (it.exact) "共 " else "至少 ") + "${it.total} 部" }
+                    DiscoveryHeading("资源筛选", detail = count) {
+                        MotionTextButton(onClick = { draft = filters; editing = true }) { Text("筛选条件") }
                     }
-                    for (game in shown.works) KungalBrowseResult(game) { onWork(game) }
-                    if (page == KUNGAL_DISCOVERY_MAX_PAGE && shown.total > page.toLong() * KUNGAL_DISCOVERY_LIMIT) {
-                        Text("已到鲲站分页上限，缩小筛选范围可查看其余匹配作品。", style = MaterialTheme.typography.bodySmall)
+                    if (filterSummary.isNotEmpty()) Text(filterSummary, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                when {
+                    failure != null -> item {
+                        Text(failure.orEmpty(), color = MaterialTheme.colorScheme.error)
+                        MotionTextButton(onClick = { retry++ }) { Text("重试这一页") }
+                    }
+                    shown == null -> item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    else -> {
+                        if (shown.works.isEmpty()) item {
+                            Text(when {
+                                next -> "本页没有符合设备条件的作品，可继续查看下一页。"
+                                shown.total == 0L -> "没有符合条件的作品。"
+                                else -> "这一页没有可显示的作品。"
+                            })
+                        }
+                        items(shown.works, key = { it.stageId }) { game ->
+                            KungalBrowseResult(game) {
+                                memory.page = KungalBrowseSnapshot(device, filters, page, shown)
+                                onWork(game)
+                            }
+                        }
+                        if (page == KUNGAL_DISCOVERY_MAX_PAGE && shown.total > page.toLong() * KUNGAL_DISCOVERY_LIMIT) item {
+                            Text("已到鲲站分页上限，缩小筛选范围可查看其余匹配作品。", style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
             }

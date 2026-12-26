@@ -34,7 +34,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -42,8 +41,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,6 +61,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -71,6 +69,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -80,10 +79,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
@@ -93,6 +91,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.ScaleFactor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
@@ -127,6 +126,9 @@ import dev.mangaflow.ui.DesktopPageHeading
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DiscoveryCoverPlaceholder
 import dev.mangaflow.ui.DiscoveryLayoutControl
+import dev.mangaflow.ui.DiscoveryFrame
+import dev.mangaflow.ui.DiscoveryHeading
+import dev.mangaflow.ui.discoveryFrame
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.ExpandingSearchBar
 import dev.mangaflow.ui.LocalMangaWindow
@@ -164,6 +166,7 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 
 /** An edition owns its own cursor, even when its neighbours share a title and author. */
 internal class NovelBrowseReading(
@@ -354,9 +357,13 @@ internal fun NovelBrowsePane(
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     var chosenSearchBook by key(navigationRequest, query.trim(), searchSources) { rememberSaveable { mutableStateOf<String?>(null) } }
-    var savedResultFocus by key(navigationRequest) { rememberSaveable { mutableStateOf<String?>(null) } }
-    var returnFocus by remember(navigationRequest) { mutableStateOf(savedResultFocus) }
-    LaunchedEffect(navigationRequest) { savedResultFocus = null }
+    var savedResultFocus by key(navigationRequest, tab, readingShelf, query.trim(), selectedSources) {
+        rememberSaveable { mutableStateOf<String?>(null) }
+    }
+    var returnFocus by remember(navigationRequest, tab, readingShelf, query.trim(), selectedSources) {
+        mutableStateOf(savedResultFocus)
+    }
+    LaunchedEffect(navigationRequest, tab, readingShelf, query.trim(), selectedSources) { savedResultFocus = null }
     val positions = rememberSaveableStateHolder()
     var resultFocusRequest by remember { mutableIntStateOf(0) }
     var handledResultFocus by remember { mutableIntStateOf(0) }
@@ -378,9 +385,9 @@ internal fun NovelBrowsePane(
     val selectedUnavailable = selectedSources.isNotEmpty() &&
         sourceOptions.none { it.available && it.id in selectedSources }
     val desktop = platformKind == PlatformKind.DESKTOP
-    var discoveryLayout by rememberSaveable { mutableStateOf(if (desktop) 0 else 3) }
-    var updatesLayout by rememberSaveable { mutableStateOf(if (desktop) 0 else 3) }
-    val layout = if (tab == NovelTab.LATEST) updatesLayout else discoveryLayout
+    var discoveryLayout by rememberSaveable { mutableIntStateOf(0) }
+    var updatesLayout by rememberSaveable { mutableIntStateOf(0) }
+    var readingLayout by rememberSaveable { mutableIntStateOf(1) }
     LaunchedEffect(searchRequest, active, navigationRequest) {
         if (active && searchRequest > 0) {
             editionOwner = null
@@ -450,7 +457,7 @@ internal fun NovelBrowsePane(
     }
     val acceptsResult = active && !blocked && term == resultQuery.trim()
     val chooseEdition: (NovelBook) -> Unit = { book ->
-        if (acceptsResult && searchActive) {
+        if (acceptsResult && (searchActive || tab == NovelTab.POPULAR)) {
             if (!desktop) releaseInput()
             editionOwner = book.key
         }
@@ -495,6 +502,12 @@ internal fun NovelBrowsePane(
         }) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val width = maxWidth
+        val preferred = when {
+            scene.readingShelf -> readingLayout
+            tab == NovelTab.LATEST -> updatesLayout
+            else -> discoveryLayout
+        }
+        val layout = if (desktop || preferred > 0) preferred else if (width >= 600.dp * scale) 4 else 3
         val columns = novelGridColumns(width, layout, scale)
         val headerPadding = if (navigationVisible) NovelHeaderInset else novelGridPadding(width)
         val browseActive = active && chromeReady && !blocked
@@ -519,7 +532,14 @@ internal fun NovelBrowsePane(
                     if (showLayout) DiscoveryLayoutControl(
                         columns = layout, actualColumns = columns, backdrop = backdrop,
                         enabled = browseActive && !searchActive,
-                        onChange = { if (tab == NovelTab.LATEST) updatesLayout = it else discoveryLayout = it },
+                        onChange = {
+                            returnFocus = null
+                            when {
+                                scene.readingShelf -> readingLayout = it
+                                tab == NovelTab.LATEST -> updatesLayout = it
+                                else -> discoveryLayout = it
+                            }
+                        },
                         onPresenceChange = {},
                     )
                     if (!scene.readingShelf) MotionIconButton(onRefresh, Modifier.size(44.dp), tooltip = "刷新") {
@@ -528,8 +548,11 @@ internal fun NovelBrowsePane(
                 },
             )
             if (hasShelves) {
-                val side = if (columns == 1) maxOf(MangaLayout.sidePadding(width), (width - MangaLayout.DetailWidth) / 2)
-                    else novelGridInset(width, columns, scale)
+                val side = if (columns == 1) {
+                    val paired = scene.readingShelf && scene.state.groups.size > 1 && width >= 860.dp * scale
+                    val limit = if (paired) MangaLayout.BrowseWidth else MangaLayout.DetailWidth
+                    maxOf(MangaLayout.sidePadding(width), (width - limit) / 2)
+                } else novelGridInset(width, columns, scale)
                 Box(Modifier.fillMaxWidth().graphicsLayer {
                     alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f)
                 }.motionInputGate(browseActive)) {
@@ -580,7 +603,8 @@ internal fun NovelBrowsePane(
                                 searchTerm = scene.term, latest = !scene.searching && tab == NovelTab.LATEST,
                                 selectedResult = scene.selected.takeIf { scene.searching },
                                 onResetSources = onResetSources, arrival = arrival,
-                                discoveryStage = tab == NovelTab.DISCOVER && !scene.searching && (desktop || platformKind == PlatformKind.ANDROID),
+                                discoveryStage = tab == NovelTab.DISCOVER && !scene.searching && !scene.readingShelf &&
+                                    (desktop || platformKind == PlatformKind.ANDROID),
                                 focusRequest = resultFocusRequest.takeIf { browseActive && it != handledResultFocus } ?: 0,
                                 onFocusHandled = { handledResultFocus = it },
                                 returnFocus = returnFocus.takeIf { browseActive },
@@ -675,8 +699,9 @@ internal fun NovelBrowsePane(
             progress = resumeFrom.positions,
             onDismiss = {
                 editionOwner = null
-                chosenSearchBook = novelResultKey(primary)
-                returnFocus = chosenSearchBook
+                val key = novelResultKey(primary)
+                if (searchActive) chosenSearchBook = key
+                returnFocus = key
             },
             onSource = { choice -> rememberResult(primary); onOpen(choice, editionGroup) },
             onResumeEdition = { point -> rememberResult(primary); resumeFrom.resume(primary.key, point) },
@@ -794,6 +819,95 @@ private fun novelGridColumns(width: Dp, layout: Int, scale: Float): Int {
     return MangaLayout.columns(width, layout, minimum * scale, gap, padding)
 }
 
+// Crop only near the edges of similarly proportioned portraits. Full-width
+// lettering and landscape source jackets keep their original aspect ratio.
+private object BrowseJacketScale : ContentScale {
+    override fun computeScaleFactor(srcSize: Size, dstSize: Size): ScaleFactor {
+        if (srcSize.width <= 0f || srcSize.height <= 0f) return ScaleFactor(1f, 1f)
+        val fit = ContentScale.Fit.computeScaleFactor(srcSize, dstSize)
+        val crop = ContentScale.Crop.computeScaleFactor(srcSize, dstSize)
+        return if (crop.scaleX <= fit.scaleX * 1.08f) crop else fit
+    }
+}
+
+private const val StageKey = "novel-discover-artwork"
+
+// Saved inside a single catalogue visit; never hold a book, a requester or a
+// composition while the reader is open.
+private class NovelReturnPosition(var edition: String = "", var top: Int = 0, var keyboard: Boolean = false) {
+    fun capture(grid: LazyGridState, id: String, withKeyboard: Boolean, itemKey: String = id) {
+        edition = id
+        top = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.key == itemKey }?.offset?.y ?: 0
+        keyboard = withKeyboard
+    }
+
+    companion object {
+        val saver = listSaver<NovelReturnPosition, Any>(
+            save = { listOf(it.edition, it.top, it.keyboard) },
+            restore = { NovelReturnPosition(it[0] as String, it[1] as Int, it[2] as Boolean) },
+        )
+    }
+}
+
+/** An active reader gesture owns the viewport even if the requested site replies much later. */
+@Composable
+private fun RestoreNovelPosition(
+    grid: LazyGridState, saved: NovelReturnPosition, edition: String?, itemKey: String?,
+    itemIndex: Int, waiting: Boolean, focused: Boolean, onHandled: () -> Unit, onKeyboard: () -> Unit,
+) {
+    if (edition == null) return
+    val finish by rememberUpdatedState(onHandled)
+    val requestKeyboard by rememberUpdatedState(onKeyboard)
+    val minimumVisible = with(LocalDensity.current) { 44.dp.roundToPx() }
+    var userMoved by remember(grid, edition) { mutableStateOf(false) }
+    LaunchedEffect(grid, edition) {
+        snapshotFlow { grid.isScrollInProgress }.first { it }
+        userMoved = true
+        finish()
+    }
+    LaunchedEffect(grid, edition, itemKey, itemIndex, waiting, focused) {
+        if (!focused || itemIndex < 0 && waiting) return@LaunchedEffect
+        withFrameNanos {}
+        if (userMoved || grid.isScrollInProgress) return@LaunchedEffect
+        val viewport = grid.layoutInfo
+        val visible = viewport.visibleItemsInfo.firstOrNull { it.key == itemKey }?.let { item ->
+            val start = maxOf(item.offset.y, viewport.viewportStartOffset)
+            val end = minOf(item.offset.y + item.size.height, viewport.viewportEndOffset)
+            end - start >= minOf(item.size.height, minimumVisible)
+        } == true
+        if (itemIndex >= 0 && !visible) {
+            val top = saved.top.takeIf {
+                saved.edition == edition && it <= viewport.viewportEndOffset - minimumVisible &&
+                    it >= viewport.viewportStartOffset
+            } ?: 0
+            grid.requestScrollToItem(itemIndex, -top)
+            withFrameNanos {}
+        }
+        if (!userMoved && !grid.isScrollInProgress) {
+            if (saved.edition == edition && saved.keyboard) requestKeyboard()
+            finish()
+        }
+    }
+}
+
+@Composable
+private fun NovelFeedHeading(
+    title: String, state: NovelBrowseState, names: Map<String, String>, ranked: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val detail = remember(state.sourceCounts, state.groups.size, ranked, names) {
+        val count = state.groups.size
+        val sources = state.sourceCounts.filterValues { it > 0 }.keys
+        when {
+            count == 0 -> null
+            ranked && sources.size > 1 -> "${sources.size} 站汇集 · $count 本"
+            ranked && sources.size == 1 -> "${names[sources.first()] ?: sources.first()} · $count 本"
+            else -> "$count 本"
+        }
+    }
+    DiscoveryHeading(title, modifier, detail)
+}
+
 @Composable
 private fun NovelBrowseResults(
     state: NovelBrowseState,
@@ -835,6 +949,7 @@ private fun NovelBrowseResults(
     val savedGrid = rememberLazyGridState()
     var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
     var pinnedStage by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    val returned = rememberSaveable(saver = NovelReturnPosition.saver) { NovelReturnPosition() }
     if (groups.isEmpty() && !initialLoad) {
         LaunchedEffect(returnFocus) { if (returnFocus != null) onReturnFocusHandled() }
         val failed = state.errors.isNotEmpty()
@@ -868,6 +983,13 @@ private fun NovelBrowseResults(
     if (searching || ranked || columns == 1) {
         val list = if (initialLoad) remember { LazyGridState() } else savedList
         val phoneSearch = searching && platformKind == PlatformKind.ANDROID
+        val heading = when {
+            searching || readingShelf -> null
+            ranked -> "人气榜"
+            latest -> "最近更新"
+            else -> null
+        }
+        val leading = if (heading == null) 0 else 1
         if (searching) {
             // Follow newly inserted exact hits until a user scroll or a return target owns the list.
             var followStart by rememberSaveable {
@@ -901,20 +1023,15 @@ private fun NovelBrowseResults(
             }
         }
         NovelLoadNearEnd(groups.size, state.canLoadOnScroll && panelActive && returnFocus == null, { onLoadMore(false) }, { list.isScrollInProgress }) {
-            list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) - leading
         }
         val rowTargets = remember(list) { mutableMapOf<String, FocusRequester>() }
         val searchFocus = if (compact && (desktop || phoneSearch) && panelActive) LocalDesktopSearchFocus.current else null
-        LaunchedEffect(returnFocus, groups, state.pending.isEmpty(), windowFocused, searchFocus) {
-            if (returnFocus == null || !windowFocused) return@LaunchedEffect
-            val index = groups.indexOfFirst { novelResultKey(it.first()) == returnFocus }
-            if (index < 0 && state.pending.isNotEmpty()) return@LaunchedEffect
-            if (index >= 0 && list.layoutInfo.visibleItemsInfo.isEmpty()) withFrameNanos {}
-            if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.key == returnFocus }) list.scrollToItem(index)
-            withFrameNanos {}
-            if (keyboardInput() && searchFocus?.editing != true && rowTargets[returnFocus]?.requestFocus() != true && desktop)
-                searchFocus?.field?.requestFocus()
-            onReturnFocusHandled()
+        val returnIndex = if (returnFocus == null) -1 else groups.indexOfFirst { novelResultKey(it.first()) == returnFocus }
+        RestoreNovelPosition(list, returned, returnFocus, returnFocus,
+            if (returnIndex < 0) -1 else returnIndex + leading, state.pending.isNotEmpty(), windowFocused, onReturnFocusHandled) {
+            if (returnFocus != null && keyboardInput() && searchFocus?.editing != true &&
+                rowTargets[returnFocus]?.requestFocus() != true && desktop) searchFocus?.field?.requestFocus()
         }
         val chosen by rememberUpdatedState(selectedResult)
         fun focusVisible(): Boolean {
@@ -941,11 +1058,13 @@ private fun NovelBrowseResults(
         }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val paired = searching && mediaSearchFitsTwoColumns(maxWidth, maxHeight, scale)
+            val paired = if (searching) mediaSearchFitsTwoColumns(maxWidth, maxHeight, scale)
+                else (ranked || readingShelf) && groups.size > 1 && maxWidth >= 860.dp * scale
             val roomy = !compact && !paired && maxWidth >= 660.dp * scale
             val gutter = when {
                 compact -> 12.dp
-                paired -> novelGridPadding(maxWidth)
+                paired && searching -> novelGridPadding(maxWidth)
+                paired -> maxOf(MangaLayout.sidePadding(maxWidth), (maxWidth - MangaLayout.BrowseWidth) / 2)
                 else -> maxOf(MangaLayout.sidePadding(maxWidth), (maxWidth - MangaLayout.DetailWidth) / 2)
             }
             val contentWidth = if (paired) (maxWidth - gutter * 2 - 16.dp).coerceAtLeast(0.dp) / 2
@@ -971,11 +1090,22 @@ private fun NovelBrowseResults(
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(if (roomy) 14.dp else 8.dp),
             ) {
+                if (heading != null) item(key = "novel-heading", span = { GridItemSpan(maxLineSpan) }) {
+                    NovelFeedHeading(heading, state, names, ranked)
+                }
                 if (initialLoad) item(span = { GridItemSpan(maxLineSpan) }) { QuietLoading("正在查询小说来源") }
                 gridItemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }, contentType = { _, _ -> "novel-result" }) { index, group ->
                     val book = group.first()
                     val rowKey = novelResultKey(book)
-                    val choose: (() -> Unit)? = if (searching && group.size > 1) ({ onChooseEdition(book) }) else null
+                    fun retain() = returned.capture(list, rowKey, keyboardInput())
+                    val choose: (() -> Unit)? = if ((searching || ranked) && group.size > 1) ({
+                        retain()
+                        onChooseEdition(book)
+                    }) else null
+                    val resumeRow = {
+                        retain()
+                        onResume(book)
+                    }
                     val resume = positions[book.key]
                     val interaction = remember { MutableInteractionSource() }
                     val focused = if (desktop || phoneSearch) interaction.collectIsFocusedAsState().value else false
@@ -998,12 +1128,15 @@ private fun NovelBrowseResults(
                                 else -> Color.Transparent
                             }, RoundedCornerShape(8.dp))
                             .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-                                onClickLabel = "查看${book.title}", onClick = { onOpen(group) })
+                                onClickLabel = "查看${book.title}", onClick = {
+                                    retain()
+                                    onOpen(group)
+                                })
                             .motionPress(interaction).padding(vertical = 4.dp)
                     val details = book.latest.isNotBlank() || resume != null || latest && book.updated.isNotBlank()
                     val cover: @Composable () -> Unit = {
                         NovelCover(book, Modifier.size(coverWidth, coverWidth * 1.45f).mangaCoverCard(8.dp, 4.dp),
-                            contentScale = ContentScale.Fit, miniature = !roomy)
+                            contentScale = BrowseJacketScale, miniature = !roomy)
                     }
                     if (indexed) {
                         Row(bounds, horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -1012,19 +1145,19 @@ private fun NovelBrowseResults(
                             Column(Modifier.weight(1.2f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 NovelRowIdentity(book, roomy, resume, searchTerm, ranked)
                             }
-                            if (details) NovelChapterDetails(book, resume, Modifier.weight(1f), latest = latest)
+                            if (details) NovelChapterDetails(book, resume, Modifier.weight(1f), latest = latest, readingShelf = readingShelf)
                             Column(Modifier.width(148.dp * scale), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 NovelSourceMarks(group, names, ranked, choose)
-                                if (resume != null) NovelResumeButton(resume) { onResume(book) }
+                                if (resume != null) NovelResumeButton(resume, resumeRow)
                             }
                         }
                     } else CompactSearchWorkLayout(
                         modifier = bounds, cover = cover,
                         identity = { NovelRowIdentity(book, roomy, resume, searchTerm, ranked) },
-                        details = { if (details) NovelChapterDetails(book, resume, latest = latest) },
+                        details = { if (details) NovelChapterDetails(book, resume, latest = latest, readingShelf = readingShelf) },
                         actions = {
                             NovelBrowseActions(group, names, resume, stack = stackActions, ranked = ranked, choose = choose,
-                                onResume = { onResume(book) })
+                                onResume = resumeRow)
                         },
                         hasContinuation = resume != null, manyActions = group.size > 2,
                     )
@@ -1045,95 +1178,112 @@ private fun NovelBrowseResults(
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val padding = novelGridInset(maxWidth, columns, scale)
         val contentWidth = maxWidth - padding * 2
-        val compactStage = contentWidth < 640.dp * scale
-        val withIndex = contentWidth >= 944.dp * scale && groups.size > 1
-        val showStage = discoveryStage && groups.size >= (if (readingShelf) 1 else 6) &&
-            contentWidth >= 266.dp * scale && maxHeight >= 396.dp * scale
-        // A user-selected preview must survive late replies and appended pages. Only pin IDs,
-        // so refresh can replace metadata or withdraw an edition. Every other group stays in order.
-        val stageIndices = remember(groups, showStage, pinnedStage, readingShelf) {
-            if (!showStage) emptyList()
-            else if (readingShelf) groups.indices.take(4)
-            else {
-                val retained = pinnedStage.mapNotNull { id ->
-                    groups.indexOfFirst { novelResultKey(it.first()) == id }.takeIf { it >= 0 }
-                }
-                val candidates = groups.indices.take(12)
-                val illustrated = candidates.filter { groups[it].first().cover.isNotBlank() }
-                    .distinctBy { groups[it].first().cover }
-                (retained + illustrated + candidates).distinct().take(4)
+        val frame = discoveryFrame(contentWidth, maxHeight, scale)
+        val capacity = minOf(if (frame.compact && contentWidth < 340.dp) 3 else 4, groups.size - columns)
+        val atStart by remember(savedGrid) {
+            derivedStateOf {
+                savedGrid.firstVisibleItemIndex == 0 && savedGrid.firstVisibleItemScrollOffset == 0 &&
+                    !savedGrid.isScrollInProgress
             }
+        }
+        // Do not pull a row into a new stage underneath a user who has already
+        // scrolled the first short response. Commit the stage when they return.
+        val canFeature = discoveryStage && (pinnedStage.isNotEmpty() || atStart) &&
+            capacity >= 2 && contentWidth >= 266.dp * scale &&
+            maxHeight >= 366.dp * scale && (frame.sideIndex || contentWidth < 944.dp * scale)
+        // Keep only edition IDs between visits; source responses may update all other fields.
+        val featured = remember(groups, canFeature, pinnedStage) {
+            if (canFeature) novelStageCandidates(groups, pinnedStage) else emptyList()
+        }
+        val stageIds = remember(groups, featured) {
+            featured.mapTo(arrayListOf()) { novelResultKey(groups[it].first()) }
+        }
+        val stageIndices = remember(featured, stageIds, selectedKey, capacity) {
+            if (featured.size < 2) emptyList() else {
+                // Resizing or selecting a different column count must keep the user's preview.
+                val selected = selectedKey?.let(stageIds::indexOf) ?: -1
+                if (selected >= capacity) featured.take(capacity - 1) + featured[selected]
+                else featured.take(capacity)
+            }
+        }
+        val showStage = stageIndices.isNotEmpty()
+        if (showStage && stageIds != pinnedStage && (pinnedStage.isEmpty() || state.pending.isEmpty())) {
+            SideEffect { pinnedStage = stageIds }
         }
         val stageGroups = remember(groups, stageIndices) { stageIndices.map { groups[it] } }
         val wall = remember(groups, stageIndices) {
-            // Most catalogues have artwork for the first four books. Reuse their entire tail.
             when {
                 stageIndices.isEmpty() -> groups
                 stageIndices.max() == stageIndices.lastIndex -> groups.subList(stageIndices.size, groups.size)
                 else -> groups.filterIndexed { index, _ -> index !in stageIndices }
             }
         }
-        val stageArtHeight = when {
-            compactStage -> minOf(contentWidth * .49f, (maxHeight * .31f).coerceIn(132.dp, 194.dp))
-            withIndex -> (maxHeight * .32f).coerceIn(216.dp, 262.dp)
-            else -> (maxHeight * .30f).coerceIn(176.dp, 224.dp)
+        val heading = when {
+            latest -> "最近更新"
+            showStage -> "继续浏览"
+            else -> null
         }
+        val leading = (if (showStage) 1 else 0) + (if (heading != null) 1 else 0)
         val stageFocus = remember { FocusRequester() }
         val liveGroups by rememberUpdatedState(groups)
         val grid = if (initialLoad) remember { LazyGridState() } else savedGrid
         val gridTargets = remember(grid) { mutableMapOf<String, FocusRequester>() }
-        LaunchedEffect(returnFocus, groups, stageIndices, windowFocused, state.pending.isEmpty()) {
-            if (returnFocus == null || !windowFocused) return@LaunchedEffect
-            if (!initialLoad && grid.layoutInfo.visibleItemsInfo.isEmpty()) withFrameNanos {}
-            val featured = stageGroups.any { novelResultKey(it.first()) == returnFocus }
-            if (featured) {
-                selectedKey = returnFocus
-                if (grid.layoutInfo.visibleItemsInfo.none { it.key == "novel-discover-artwork" }) grid.scrollToItem(0)
-            } else if (grid.layoutInfo.visibleItemsInfo.none { it.key == returnFocus }) {
-                val index = wall.indexOfFirst { novelResultKey(it.first()) == returnFocus }
-                if (index < 0 && state.pending.isNotEmpty()) return@LaunchedEffect
-                if (index >= 0) grid.scrollToItem(index + (if (showStage) 1 else 0))
+        val onStage = returnFocus != null && stageGroups.any { novelResultKey(it.first()) == returnFocus }
+        if (onStage && selectedKey != returnFocus) SideEffect { selectedKey = returnFocus }
+        val index = when {
+            returnFocus == null -> -1
+            onStage -> 0
+            else -> wall.indexOfFirst { novelResultKey(it.first()) == returnFocus }.let {
+                if (it < 0) -1 else it + leading
             }
-            withFrameNanos {}
-            if (keyboardInput()) {
-                if (featured && grid.layoutInfo.visibleItemsInfo.any { it.key == "novel-discover-artwork" }) {
-                    stageFocus.requestFocus()
-                } else gridTargets[returnFocus]?.requestFocus()
+        }
+        RestoreNovelPosition(grid, returned, returnFocus, if (onStage) StageKey else returnFocus, index,
+            state.pending.isNotEmpty(), windowFocused, onReturnFocusHandled) {
+            if (keyboardInput() && returnFocus != null) {
+                if (onStage && grid.layoutInfo.visibleItemsInfo.any { it.key == StageKey }) stageFocus.requestFocus()
+                else gridTargets[returnFocus]?.requestFocus()
             }
-            onReturnFocusHandled()
         }
         NovelLoadNearEnd(wall.size, state.canLoadOnScroll && panelActive && returnFocus == null, { onLoadMore(false) }, { grid.isScrollInProgress }) {
-            val index = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            (index - (if (showStage) 1 else 0)).coerceAtLeast(-1)
+            val last = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            (last - leading).coerceAtLeast(-1)
+        }
+        val afterCard = when {
+            desktop -> 18.dp
+            columns >= 4 -> 10.dp
+            else -> 12.dp
         }
         LazyVerticalGrid(
             columns = GridCells.Fixed(columns), state = grid, userScrollEnabled = panelActive,
-            contentPadding = PaddingValues(horizontal = padding, vertical = 10.dp),
+            contentPadding = PaddingValues(horizontal = padding, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(gap),
-            verticalArrangement = Arrangement.spacedBy(when {
-                desktop -> 20.dp
-                columns >= 4 -> 12.dp
-                else -> 14.dp
-            }),
         ) {
-            if (showStage) item(key = "novel-discover-artwork", span = { GridItemSpan(maxLineSpan) }) {
+            if (showStage) item(key = StageKey, span = { GridItemSpan(maxLineSpan) }) {
                 fun rememberStage(id: String) {
+                    onReturnFocusHandled()
                     selectedKey = id
-                    if (!readingShelf) pinnedStage = stageGroups.mapTo(arrayListOf()) { novelResultKey(it.first()) }
+                    pinnedStage = stageIds
                 }
-                NovelDiscoverArtwork(stageGroups, stageArtHeight, names, compactStage, withIndex, positions, arrival,
+                NovelDiscoverArtwork(stageGroups, frame, names, positions, arrival,
                     stageFocus, selectedKey, onSelect = ::rememberStage, onResume = { book ->
-                        rememberStage(novelResultKey(book))
+                        val id = novelResultKey(book)
+                        rememberStage(id)
+                        returned.capture(grid, id, keyboardInput(), StageKey)
                         onResume(book)
                     }, onOpen = { selected ->
                         liveGroups.firstOrNull { novelResultKey(it.first()) == selected }?.let {
                             rememberStage(selected)
+                            returned.capture(grid, selected, keyboardInput(), StageKey)
                             onOpen(it)
                         }
                     })
             }
+            if (heading != null) item(key = "novel-heading", span = { GridItemSpan(maxLineSpan) }) {
+                DiscoveryHeading(heading, Modifier.padding(top = if (showStage) 6.dp else 0.dp, bottom = 6.dp),
+                    detail = if (wall.isEmpty()) null else "${wall.size} 本")
+            }
             if (initialLoad) items(columns * 3) { index ->
-                Box(Modifier.sceneArrival(arrival, 3 + index / columns, 8.dp)) {
+                Box(Modifier.padding(bottom = afterCard).sceneArrival(arrival, 3 + index / columns, 8.dp)) {
                     DiscoveryCoverPlaceholder(columns > 3, showMetrics = false, showSource = true, showChapter = true,
                         desktopCatalogue = desktop)
                 }
@@ -1153,7 +1303,7 @@ private fun NovelBrowseResults(
                     Modifier.focusRequester(target)
                 } else Modifier
                 Column(
-                    Modifier.fillMaxWidth().then(targetModifier)
+                    Modifier.fillMaxWidth().padding(bottom = afterCard).then(targetModifier)
                         .sceneArrival(if (index < columns * 3) arrival else null, (if (showStage) 5 else 3) + index / columns)
                         .background(when {
                             focused -> colors.primary.copy(alpha = .12f)
@@ -1161,20 +1311,31 @@ private fun NovelBrowseResults(
                             else -> Color.Transparent
                         }, RoundedCornerShape(10.dp))
                         .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-                            onClickLabel = "查看${book.title}", onClick = { onOpen(group) })
+                            onClickLabel = "查看${book.title}", onClick = {
+                                returned.capture(grid, rowKey, keyboardInput())
+                                onOpen(group)
+                            })
                         .motionPress(interaction),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    NovelCover(book, Modifier.fillMaxWidth().aspectRatio(2f / 3f).mangaCoverCard(8.dp, 6.dp))
+                    NovelCover(book, Modifier.fillMaxWidth().aspectRatio(2f / 3f).mangaCoverCard(9.dp, 5.dp),
+                        contentScale = BrowseJacketScale)
                     Text(book.title, Modifier.padding(top = 4.dp), style = if (desktop) browseTitleStyle(16.sp, 22.sp)
                         else browseTitleStyle(14.sp, 19.sp, FontWeight.SemiBold),
                         minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, color = colors.onSurface)
-                    Text(novelByline(group, names, readingShelf), color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val point = positions[book.key]
-                    if (latest && book.updated.isNotBlank() || (latest || point == null) && book.latest.isNotBlank())
-                        NovelChapterDetails(book, null, maxLines = if (latest) 2 else 1, latest = latest)
-                    if (point != null) NovelGridContinue(point) { onResume(book) }
+                    val stamp = if (latest) book.updated.trim().takeIf { it.isNotEmpty() && it != book.latest.trim() } else null
+                    Text(novelByline(group, names, readingShelf || latest, stamp), color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (book.latest.isNotBlank() && (latest || point == null)) {
+                        Text("最新 · ${book.latest}", color = if (latest) colors.primary else colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium, maxLines = if (point == null) 2 else 1,
+                            overflow = TextOverflow.Ellipsis)
+                    }
+                    if (point != null) NovelGridContinue(point) {
+                        returned.capture(grid, rowKey, keyboardInput())
+                        onResume(book)
+                    }
                 }
             }
             if (!initialLoad && (state.hasMore || state.pending.isNotEmpty())) item(span = { GridItemSpan(maxLineSpan) }) {
@@ -1183,6 +1344,32 @@ private fun NovelBrowseResults(
         }
         if (desktop) DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
     }
+}
+
+// Bound URL validation to saved picks and the first screen of candidates. Do
+// not promote a synthetic jacket or repeat the same artwork to fill a quota.
+private fun novelStageCandidates(groups: List<List<NovelBook>>, pinned: List<String>): List<Int> {
+    val choices = mutableListOf<Int>()
+    val covers = mutableSetOf<String>()
+    fun offer(index: Int) {
+        if (index in choices) return
+        val url = novelCoverUrl(groups[index].first()) ?: return
+        if (covers.add(url)) choices += index
+    }
+    if (pinned.isNotEmpty()) {
+        val retained = mutableMapOf<String, Int>()
+        for ((index, group) in groups.withIndex()) {
+            val id = novelResultKey(group.first())
+            if (id in pinned) retained[id] = index
+            if (retained.size == pinned.size) break
+        }
+        for (id in pinned) retained[id]?.let(::offer)
+    }
+    for (index in 0 until minOf(16, groups.size)) {
+        if (choices.size == 4) break
+        offer(index)
+    }
+    return choices
 }
 
 private fun NovelCheckpoint.browseLocation(): String =
@@ -1215,10 +1402,8 @@ private fun NovelGridContinue(point: NovelCheckpoint, onResume: () -> Unit) {
 @Composable
 private fun NovelDiscoverArtwork(
     groups: List<List<NovelBook>>,
-    artworkHeight: Dp,
+    frame: DiscoveryFrame,
     names: Map<String, String>,
-    compact: Boolean,
-    withIndex: Boolean,
     positions: Map<NovelBookKey, NovelCheckpoint>,
     arrival: State<Float>?,
     focus: FocusRequester,
@@ -1238,11 +1423,6 @@ private fun NovelDiscoverArtwork(
     val titleTouch = remember(selectedKey) { MutableInteractionSource() }
     val titleHovered by titleTouch.collectIsHoveredAsState()
     val titleFocused by titleTouch.collectIsFocusedAsState()
-    val surface = colors.surface.copy(alpha = 1f)
-    val wash = remember(surface, colors.primary, colors.secondary) {
-        Brush.horizontalGradient(listOf(lerp(surface, colors.primary, .16f),
-            lerp(surface, colors.primary, .055f), lerp(surface, colors.secondary, .09f)))
-    }
     val choose: (String) -> Unit = { target ->
         if (target == selectedKey) onOpen(target)
         else {
@@ -1274,88 +1454,102 @@ private fun NovelDiscoverArtwork(
                 },
             )
         }
-    val inset = if (compact) 14.dp else 24.dp
-    Column(Modifier.fillMaxWidth().sceneArrival(arrival, 2, 10.dp)
-        .background(wash, RoundedCornerShape(if (compact) 16.dp else 22.dp))
-        .padding(start = inset, end = inset, top = inset, bottom = if (withIndex) inset else 8.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 14.dp else 24.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            MotionSwap(book, Modifier.size(artworkHeight * (2f / 3f), artworkHeight)
-                .then(coverGesture)
-                .focusRequester(focus)
-                .clickable(touch, indication = null, role = Role.Button, onClickLabel = "查看${book.title}详情") { onOpen(selectedKey) }
-                .semantics {
-                    contentDescription = book.title
-                    stateDescription = "第 ${index + 1} 本，共 ${groups.size} 本"
-                    customActions = buildList {
-                        if (index > 0) add(CustomAccessibilityAction("预览上一本") { step(-1) })
-                        if (index < groups.lastIndex) add(CustomAccessibilityAction("预览下一本") { step(1) })
-                    }
+    val compact = frame.compact
+    val artworkHeight = frame.jacketHeight
+    val byline = novelByline(current, names, point != null)
+    val status = when {
+        point != null -> "读至 · ${point.browseLocation()}"
+        book.latest.isNotBlank() -> "最新 · ${book.latest}"
+        else -> null
+    }
+    val leading = if (compact) 5.dp else 8.dp
+    Row(Modifier.fillMaxWidth().heightIn(min = frame.height).sceneArrival(arrival, 2, 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(frame.gap), verticalAlignment = Alignment.CenterVertically) {
+        MotionSwap(book, Modifier.size(artworkHeight * (2f / 3f), artworkHeight)
+            .then(coverGesture)
+            .focusRequester(focus)
+            .clickable(touch, indication = null, role = Role.Button, onClickLabel = "查看${book.title}详情") { onOpen(selectedKey) }
+            .semantics {
+                contentDescription = book.title
+                stateDescription = "第 ${index + 1} 本，共 ${groups.size} 本"
+                customActions = buildList {
+                    if (index > 0) add(CustomAccessibilityAction("预览上一本") { step(-1) })
+                    if (index < groups.lastIndex) add(CustomAccessibilityAction("预览下一本") { step(1) })
                 }
-                .motionPress(touch).mangaCoverCard(9.dp, 12.dp), scaleContent = false) { artwork ->
-                NovelCover(artwork, Modifier.fillMaxSize(), containerColor = surface)
             }
-            Column(Modifier.weight(1f).heightIn(min = artworkHeight).then(coverGesture)
+            .motionPress(touch).mangaCoverCard(9.dp, 12.dp), scaleContent = false) { artwork ->
+            NovelCover(artwork, Modifier.fillMaxSize(), contentScale = BrowseJacketScale)
+        }
+        Column(Modifier.weight(1f).then(coverGesture), verticalArrangement = Arrangement.Center) {
+            Column(Modifier.fillMaxWidth()
                 .clickable(interactionSource = titleTouch, indication = null, role = Role.Button,
                     onClickLabel = "查看${book.title}详情") { onOpen(selectedKey) }
                 .motionPress(titleTouch, pressedScale = .99f),
-                verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp, Alignment.CenterVertically)) {
-                Text(novelByline(current, names, point != null), color = colors.primary, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
-                Text(book.title, Modifier.semantics { heading() }, style = when {
-                    compact -> browseTitleStyle(19.sp, 25.sp)
-                    withIndex -> browseTitleStyle(29.sp, 37.sp)
-                    else -> browseTitleStyle(24.sp, 32.sp)
-                }, color = if (titleHovered || titleFocused) colors.primary else colors.onSurface,
-                    maxLines = if (compact) 3 else 2, overflow = TextOverflow.Ellipsis)
-                if (!compact && book.summary.isNotBlank()) Text(book.summary.trim(), Modifier.widthIn(max = 580.dp),
-                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                verticalArrangement = Arrangement.spacedBy(leading)) {
+                Text(byline, color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium)
+                Text(book.title, Modifier.semantics { heading() },
+                    style = browseTitleStyle(frame.titleSize, (frame.titleSize.value * 1.26f).sp),
+                    color = if (titleHovered || titleFocused) colors.primary else colors.onSurface,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (point != null || book.latest.isNotBlank()) Text(
-                    if (point != null) "读至 · ${point.browseLocation()}" else "最新 · ${book.latest}",
-                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    key(selectedKey, point?.chapter?.id) {
-                        MotionButton(onClick = { if (point != null) onResume(book) else onOpen(selectedKey) },
-                            modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp),
-                            contentPadding = PaddingValues(horizontal = if (compact) 10.dp else 20.dp, vertical = 8.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary)) {
-                            Text(if (point == null) "查看详情" else if (compact) "续读" else "继续阅读", maxLines = 1)
-                        }
-                        if (point != null && !compact) MotionTextButton({ onOpen(selectedKey) },
-                            contentPadding = PaddingValues(horizontal = 4.dp)) { Text("详情", maxLines = 1) }
+                if (!compact && book.summary.isNotBlank() && (frame.sideIndex || status == null || frame.height >= 272.dp)) {
+                    Text(book.summary.trim(), Modifier.widthIn(max = 540.dp), color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                if (status != null) Text(status, style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant, maxLines = if (frame.sideIndex) 2 else 1, overflow = TextOverflow.Ellipsis)
+            }
+            Row(Modifier.fillMaxWidth().padding(top = leading), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                key(selectedKey, point?.chapter?.id) {
+                    MotionButton(onClick = { if (point == null) onOpen(selectedKey) else onResume(book) },
+                        modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = if (compact) 14.dp else 20.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary)) {
+                        Text(if (point == null) "查看详情" else if (compact) "续读" else "继续阅读", maxLines = 1)
                     }
+                    if (point != null && !compact) MotionTextButton({ onOpen(selectedKey) },
+                        contentPadding = PaddingValues(horizontal = 6.dp)) { Text("详情", maxLines = 1) }
                 }
             }
-            if (withIndex) {
-                Spacer(Modifier.width(1.dp).height(artworkHeight * .86f).background(colors.outlineVariant))
-                Column(Modifier.weight(.6f).focusGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    groups.forEachIndexed { i, group ->
+            if (!frame.sideIndex) NovelPreviewPager(groups, index, choose)
+        }
+        if (frame.sideIndex) {
+            Column(Modifier.width(frame.indexWidth).focusGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                groups.forEachIndexed { i, group ->
+                    key(group.first().key) {
                         NovelDiscoverChoice(group.first(), i, i == index, names, positions, choose)
                     }
                 }
             }
         }
-        if (!withIndex && groups.size > 1) BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 12.dp)) {
-            val list = rememberLazyListState()
-            val motion = LocalMotionEnabled.current
-            val width = minOf(maxWidth * .72f, 206.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
-            LaunchedEffect(index, selectedKey, width) {
-                val layout = list.layoutInfo
-                val selected = layout.visibleItemsInfo.firstOrNull { it.index == index }
-                if (selected == null || selected.offset < layout.viewportStartOffset ||
-                    selected.offset + selected.size > layout.viewportEndOffset) {
-                    if (motion && selected != null) list.animateScrollToItem(index) else list.scrollToItem(index)
-                }
+    }
+}
+
+/** Give each recommendation a full touch target without repeating the current book's text or artwork. */
+@Composable
+private fun NovelPreviewPager(groups: List<List<NovelBook>>, index: Int, choose: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.widthIn(max = 208.dp).fillMaxWidth().focusGroup()) {
+        groups.forEachIndexed { i, group ->
+            val book = group.first()
+            val current = i == index
+            val input = remember(book.key) { MutableInteractionSource() }
+            val focused by input.collectIsFocusedAsState()
+            val hovered by input.collectIsHoveredAsState()
+            val ink = when {
+                current || focused -> colors.primary
+                hovered -> colors.onSurfaceVariant
+                else -> colors.onSurface.copy(alpha = .28f)
             }
-            LazyRow(Modifier.fillMaxWidth().focusGroup(), state = list,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                itemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }) { i, group ->
-                    Box(Modifier.width(width)) {
-                        NovelDiscoverChoice(group.first(), i, i == index, names, positions, choose)
-                    }
-                }
+            Box(Modifier.weight(1f).height(44.dp).clickable(input, indication = null, role = Role.Button,
+                onClickLabel = if (current) "查看详情" else "预览") { choose(novelResultKey(book)) }
+                .semantics {
+                    contentDescription = "第 ${i + 1} 本，${book.title}"
+                    selected = current
+                }.motionPress(input), contentAlignment = Alignment.Center) {
+                Spacer(Modifier.fillMaxWidth(.78f).height(if (current || focused) 4.dp else 3.dp)
+                    .background(ink, RoundedCornerShape(50)))
             }
         }
     }
@@ -1399,13 +1593,14 @@ private fun NovelDiscoverChoice(
 }
 
 @Composable
-private fun novelByline(group: List<NovelBook>, names: Map<String, String>, sourceFirst: Boolean): String =
-    remember(group, names, sourceFirst) {
-        val book = group.first()
-        val origin = if (group.size > 1) "${group.size} 个来源" else names[book.sourceId] ?: book.sourceId
-        val parts = if (sourceFirst) listOf(origin, book.author.trim()) else listOf(book.author.trim(), origin)
-        parts.filter(String::isNotBlank).joinToString("  ·  ")
-    }
+private fun novelByline(
+    group: List<NovelBook>, names: Map<String, String>, sourceFirst: Boolean, stamp: String? = null,
+): String = remember(group, names, sourceFirst, stamp) {
+    val book = group.first()
+    val origin = if (group.size > 1) "${group.size} 个来源" else names[book.sourceId] ?: book.sourceId
+    val parts = if (sourceFirst) listOf(origin, stamp ?: book.author.trim()) else listOf(book.author.trim(), origin)
+    parts.filter(String::isNotBlank).joinToString("  ·  ")
+}
 
 @Composable
 private fun NovelLoadNearEnd(
@@ -1440,22 +1635,23 @@ private fun NovelRowIdentity(book: NovelBook, roomy: Boolean, resume: NovelCheck
     if (book.author.isNotBlank()) Text(searchMatchText(book.author, term, colors.primary),
         color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
         maxLines = 1, overflow = TextOverflow.Ellipsis)
-    if ((roomy || ranked) && resume == null && book.summary.isNotBlank()) Text(book.summary,
+    if ((roomy || ranked) && resume == null && book.summary.isNotBlank()) Text(book.summary.trim(),
         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-        maxLines = 2, overflow = TextOverflow.Ellipsis)
+        maxLines = if (ranked && book.latest.isNotBlank()) 1 else 2, overflow = TextOverflow.Ellipsis)
 }
 
 /** The native latest chapter and this edition's saved cursor describe different things. */
 @Composable
 private fun NovelChapterDetails(
     book: NovelBook, resume: NovelCheckpoint?, modifier: Modifier = Modifier, maxLines: Int = 2, latest: Boolean = false,
+    readingShelf: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (latest && book.updated.isNotBlank() && book.updated.trim() != book.latest.trim())
             Text(book.updated.trim(), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (book.latest.isNotBlank()) Text("最新 · ${book.latest}",
+        if (!readingShelf && book.latest.isNotBlank()) Text("最新 · ${book.latest}",
             color = if (latest) colors.primary else colors.onSurfaceVariant,
             style = if (latest) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelSmall,
             maxLines = maxLines, overflow = TextOverflow.Ellipsis)
@@ -1495,14 +1691,14 @@ private fun NovelSourceMarks(
         val hint = if (other == null) label else "${names[other.sourceId] ?: other.sourceId} 可续读"
         Column(Modifier.fillMaxWidth().heightIn(min = 44.dp).novelAction("选择阅读版本", choose),
             verticalArrangement = Arrangement.Center) {
-            Text("选择版本 · ${books.size}", style = MaterialTheme.typography.labelMedium, color = colors.primary,
+            Text(if (ranked) "${books.size} 站上榜 · 选版本" else "选择版本 · ${books.size}", style = MaterialTheme.typography.labelMedium, color = colors.primary,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(hint, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     } else if (ranked) {
         // Provider lists have independent order. Show their attribution, never a synthetic rank.
-        Text(if (sources.size == 1) "$label · 人气榜" else "${sources.size} 站上榜 · $label",
+        Text(if (sources.size == 1) label else "${sources.size} 站上榜 · $label",
             style = MaterialTheme.typography.labelMedium, color = colors.primary,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
     } else Text(if (sources.size == 1) label else "${sources.size} 个来源 · $label",

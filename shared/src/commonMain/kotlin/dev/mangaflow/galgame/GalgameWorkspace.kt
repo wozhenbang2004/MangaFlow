@@ -106,6 +106,12 @@ import kotlinx.coroutines.launch
 internal enum class ArtTarget { COVER, BACKDROP }
 internal enum class GalDiscoveryTool { CALENDAR, KUNGAL_BROWSER, NEXTMOE_RANKINGS }
 
+// Only the open tool's results survive its child detail. Never save network payloads to the bundle.
+internal sealed interface GalToolPage
+internal class GalToolMemory {
+    var page: GalToolPage? = null
+}
+
 internal enum class GalEditorPage { OVERVIEW, EDIT_FROM_OVERVIEW, EDIT }
 internal class GalEditorInputs {
     val cover = mutableStateOf("")
@@ -179,6 +185,8 @@ internal class GalWorkspaceSession(val library: GalGameLibrary) {
     val sourcePicker = mutableStateOf(false)
     val libraryTools = mutableStateOf(false)
     val discoveryTool = mutableStateOf<GalDiscoveryTool?>(null)
+    val toolMemory = GalToolMemory()
+    val catalogueOrigins = mutableStateMapOf<String, String>()
     val queueOpen = mutableStateOf(false)
     val recents = mutableStateOf<List<String>>(emptyList())
     var positions by mutableStateOf(GalSearchPositions())
@@ -367,7 +375,8 @@ internal fun GalgameWorkspace(
     }
     var accountRevision by remember { mutableStateOf(0) }
     val catalogueScope = remember(context, hiddenSources, accountRevision, touchGalConfigured) { Any() }
-    var selectedDiscoverId by rememberSaveable { mutableStateOf<String?>(null) }
+    val catalogueName = sourceName ?: "all"
+    val selectedDiscoverId = session.catalogueOrigins[catalogueName]
     // Confirmed searches stay in memory across source toggles, but never across accounts.
     var recents by session.recents
     fun recordQuery(text: String) {
@@ -515,7 +524,6 @@ internal fun GalgameWorkspace(
     fun setCatalogue(name: String) {
         if (sourceName == name) return
         sourceName = name
-        selectedDiscoverId = null
         scope.launch {
             sourceWrites.withLock {
                 if (sourceName != name) return@withLock
@@ -529,6 +537,7 @@ internal fun GalgameWorkspace(
         else searchSource = name
     }
     fun clearDisabledSource(option: GalSource) {
+        session.catalogueOrigins.remove(option.name)
         if (sourceName == option.name) setCatalogue("all")
         // Keep an unavailable search scope explicit. Only a user choice may widen the search.
     }
@@ -874,7 +883,11 @@ internal fun GalgameWorkspace(
     }
     val activeSelection = if (discover) discoverySelection?.let(groupsByOrigin::get)?.id else selectedId
     val stageById = remember(stageItems) { stageItems.associateBy(GalGame::id) }
-    val selected = activeSelection?.let(stageById::get) ?: stageItems.firstOrNull()
+    val initial = remember(stageItems, discover, searching) {
+        if (discover && !searching) stageItems.firstOrNull { it.hasDiscoveryArt } ?: stageItems.firstOrNull()
+        else stageItems.firstOrNull()
+    }
+    val selected = activeSelection?.let(stageById::get) ?: initial
     val selectedGroup = if (discover) selected?.let { onlineById[it.id] } else null
     val installed = remember(lookup, selectedGroup) {
         selectedGroup?.origins.orEmpty().flatMap(lookup::exactEditions).distinctBy(GalGame::id).filter {
@@ -939,7 +952,7 @@ internal fun GalgameWorkspace(
     val canExpandSearch = discover && queryText.isNotEmpty() && sourceList.isNotEmpty() && sourceList.size < enabledSources.size &&
         pending.isEmpty() && feeds.size == sourceList.size
     val catalogue = GalCatalogControls(
-        range = range, catalogueName = sourceName ?: "all", searching = searching, position = searchPosition,
+        range = range, catalogueName = catalogueName, searching = searching, position = searchPosition,
         failed = failedCount, waiting = pending.size,
         selectedOrigin = discoverySelection.takeIf { activeSelection != null }, onChoose = ::chooseScope,
         onSearch = { visible ->
@@ -1059,7 +1072,7 @@ internal fun GalgameWorkspace(
                 if (localSearch) searchSelection = id
                 else if (!discover && refined) session.refinedSelections[localKey] = libraryFilter to id
                 else if (!discover) librarySelections[localKey] = id
-                else if (queryText.isEmpty()) selectedDiscoverId = onlineById[id]?.main?.stageId
+                else if (queryText.isEmpty()) onlineById[id]?.main?.let { session.catalogueOrigins[catalogueName] = it.stageId }
                 else selectedSearchId = onlineById[id]?.main?.stageId
             },
             runningActions = runningActions,
@@ -1329,6 +1342,8 @@ internal fun GalgameWorkspace(
                         accountRevision++
                         recents = emptyList()
                         session.positions = GalSearchPositions()
+                        session.catalogueOrigins.clear()
+                        session.toolMemory.page = null
                         touchGalConfigured = configured
                         if (!configured) clearDisabledSource(GalSource.TOUCHGAL)
                     }
@@ -1339,12 +1354,19 @@ internal fun GalgameWorkspace(
 
     if (selectedOnlineDetail == null) discoveryTool?.let { tool ->
         discoveryToolState.SaveableStateProvider(tool.name) {
-            val openWork: (GalOnlineGame) -> Unit = { openDetail(it) }
-            val dismissTool = { discoveryTool = null }
+            val openWork: (GalOnlineGame) -> Unit = { work ->
+                if (discoveryTool == tool && detailHistory.isEmpty()) openDetail(work)
+            }
+            val dismissTool = {
+                if (discoveryTool == tool && detailHistory.isEmpty()) {
+                    session.toolMemory.page = null
+                    discoveryTool = null
+                }
+            }
             when (tool) {
-                GalDiscoveryTool.CALENDAR -> GalKungalReleaseCalendar(openWork, dismissTool)
-                GalDiscoveryTool.KUNGAL_BROWSER -> GalKungalDiscovery(openWork, dismissTool)
-                GalDiscoveryTool.NEXTMOE_RANKINGS -> GalNextMoeRankings(openWork, dismissTool)
+                GalDiscoveryTool.CALENDAR -> GalKungalReleaseCalendar(openWork, dismissTool, session.toolMemory)
+                GalDiscoveryTool.KUNGAL_BROWSER -> GalKungalDiscovery(openWork, dismissTool, session.toolMemory)
+                GalDiscoveryTool.NEXTMOE_RANKINGS -> GalNextMoeRankings(openWork, dismissTool, session.toolMemory)
             }
         }
     }

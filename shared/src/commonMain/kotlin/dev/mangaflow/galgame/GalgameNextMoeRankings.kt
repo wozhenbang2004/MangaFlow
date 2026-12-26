@@ -3,20 +3,29 @@ package dev.mangaflow.galgame
 import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.CollectionTabs
+import dev.mangaflow.ui.DiscoveryHeading
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Icon
+import dev.mangaflow.ui.motion.MotionIconButton
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -86,6 +95,8 @@ private data class GalRankPage(
     val usedCursors: Set<String> = emptySet(),
 )
 
+private data class GalRankSnapshot(val query: GalRankQuery, val page: GalRankPage) : GalToolPage
+
 // https://developer.nextmoe.dev/docs/v2/listCatalogRankings
 private suspend fun loadGalNextMoeRankPage(context: PlatformContext, query: GalRankQuery, cursor: String?): GalRankPage {
     val order = if (query.ascending) "asc" else "desc"
@@ -150,7 +161,7 @@ private fun rankWork(row: JSONObject, scales: Map<String, Double>): GalRankWork?
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -> Unit) {
+internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -> Unit, memory: GalToolMemory) {
     val context = LocalMangaContext.current
     var source by rememberSaveable { mutableStateOf("consensus") }
     var metricToken by rememberSaveable { mutableStateOf(GalRankMetric.LOWER.token) }
@@ -159,12 +170,17 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     var savedYear by rememberSaveable { mutableStateOf("") }
     var minVotes by rememberSaveable { mutableStateOf(0) }
     var showSort by rememberSaveable { mutableStateOf(false) }
-    val metrics = rankMetrics(source)
+    var showBreakdown by rememberSaveable { mutableStateOf(false) }
+    var draftMetric by rememberSaveable { mutableStateOf(metricToken) }
+    var draftAscending by rememberSaveable { mutableStateOf(ascending) }
+    var draftVotes by rememberSaveable { mutableStateOf(minVotes) }
+    val metrics = remember(source) { rankMetrics(source) }
     val metric = metrics.firstOrNull { it.token == metricToken } ?: metrics.first()
     val query = GalRankQuery(source, metric, ascending, savedYear, minVotes)
     var request by remember(query) { mutableStateOf(GalRankRequest()) }
-    var ranks by remember(query) { mutableStateOf<GalRankPage?>(null) }
-    var loading by remember(query) { mutableStateOf(true) }
+    var ranks by remember(query) { mutableStateOf((memory.page as? GalRankSnapshot)?.takeIf { it.query == query }?.page) }
+    var loading by remember(query) { mutableStateOf(ranks == null) }
+    val list = key(query) { rememberLazyListState() }
     var failure by remember(query) { mutableStateOf<String?>(null) }
     var restart by remember(query) { mutableStateOf(false) }
 
@@ -176,6 +192,7 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
 
     val fetching = request
     LaunchedEffect(query, fetching) {
+        if (fetching.revision == 0 && ranks != null) return@LaunchedEffect
         loading = true
         failure = null
         restart = false
@@ -183,6 +200,7 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
             delay(140)
             val cursor = fetching.cursor
             val ready = loadGalNextMoeRankPage(context, query, cursor)
+            currentCoroutineContext().ensureActive()
             val previous = ranks.takeIf { cursor != null }
             val lastRank = previous?.rows?.lastOrNull()?.rank
             val firstRank = ready.rows.firstOrNull()?.rank
@@ -194,6 +212,7 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
                 val used = previous?.usedCursors.orEmpty() + listOfNotNull(cursor)
                 check(ready.nextCursor == null || ready.nextCursor !in used) { "未萌返回了重复的榜单续页。" }
                 ranks = ready.copy(rows = (previous?.rows.orEmpty() + ready.rows).distinctBy { it.game.stageId }, usedCursors = used)
+                if (cursor == null && fetching.revision > 0) list.requestScrollToItem(0)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -204,62 +223,113 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
         }
     }
 
-    GalPanel("视觉小说评分榜", onDismiss) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            rankSourceKeys.forEach { option ->
-                val label = if (option == "consensus") "共识" else nextMoeSourceLabel(option)
-                if (source == option) MotionButton(onClick = { showSort = !showSort }) { Text(label) }
-                else MotionTextButton(onClick = {
+    val labels = remember { rankSourceKeys.map { if (it == "consensus") "共识" else nextMoeSourceLabel(it) } }
+    val page = ranks
+    val sourceIndex = rankSourceKeys.indexOf(source).coerceAtLeast(0)
+    val breakdownAvailable = remember(page) { page?.rows?.any { it.sources.isNotEmpty() } == true }
+    GalPanel(if (showSort) "筛选与排序" else "视觉小说评分榜", onDismiss = {
+        if (showSort) showSort = false else onDismiss()
+    }, maximumWidth = 824.dp, scrollContent = showSort) {
+        if (showSort) {
+            val sorting = metrics.firstOrNull { it.token == draftMetric } ?: metric
+            val validYear = validRankYear(year.trim())
+            Text(labels[sourceIndex], style = MaterialTheme.typography.titleSmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                GalChoiceMenu(sorting.title) {
+                    for (option in metrics) add(ActionMenuEntry(option.title, selected = option == sorting) {
+                        draftMetric = option.token
+                    })
+                }
+                GalChoiceMenu(if (draftAscending) "升序" else "降序") {
+                    add(ActionMenuEntry("降序", selected = !draftAscending) { draftAscending = false })
+                    add(ActionMenuEntry("升序", selected = draftAscending) { draftAscending = true })
+                }
+                fun label(limit: Int) = if (limit == 0) "票数不限" else "至少 $limit 票"
+                GalChoiceMenu(label(draftVotes)) {
+                    for (limit in listOf(0, 10, 50, 100, 500)) {
+                        add(ActionMenuEntry(label(limit), selected = limit == draftVotes) { draftVotes = limit })
+                    }
+                }
+            }
+            MangaFormField(year, { year = it }, label = { Text("发行年份或区间") },
+                placeholder = { Text("如 2015-2020") }, singleLine = true, modifier = Modifier.fillMaxWidth(), isError = !validYear)
+            if (!validYear) Text("请填写四位年份，或按先后顺序填写年份区间。", color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MotionButton(onClick = {
+                    metricToken = sorting.token
+                    ascending = draftAscending
+                    minVotes = draftVotes
+                    savedYear = year.trim()
+                    showSort = false
+                }, enabled = validYear) { Text("应用筛选") }
+                MotionTextButton(onClick = {
+                    draftMetric = metrics.first().token
+                    draftAscending = false
+                    draftVotes = 0
+                    year = ""
+                }) { Text("恢复默认") }
+                MotionTextButton(onClick = { showSort = false }) { Text("取消") }
+            }
+            return@GalPanel
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            CollectionTabs(labels, sourceIndex, { index ->
+                val option = rankSourceKeys[index]
+                if (source != option) {
                     source = option
                     metricToken = rankMetrics(option).first().token
-                }) { Text(label) }
-            }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            MotionTextButton(onClick = { showSort = !showSort }) { Text("${metric.title} · ${if (ascending) "升序" else "降序"}") }
-            if (savedYear.isNotEmpty()) MotionTextButton(onClick = { savedYear = ""; year = "" }) { Text("$savedYear · 清除") }
-            if (minVotes > 0) MotionTextButton(onClick = { minVotes = 0 }) { Text("至少 $minVotes 票 · 清除") }
-        }
-        if (showSort) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                metrics.forEach { option ->
-                    if (option == metric) MotionButton(onClick = { showSort = false }) { Text(option.title) }
-                    else MotionTextButton(onClick = { metricToken = option.token }) { Text(option.title) }
                 }
-                MotionTextButton(onClick = { ascending = !ascending }) { Text(if (ascending) "改为降序" else "改为升序") }
+            }, Modifier.weight(1f))
+            MotionIconButton(onClick = {
+                draftMetric = metric.token
+                draftAscending = ascending
+                draftVotes = minVotes
+                year = savedYear
+                showSort = true
+            }, tooltip = "筛选与排序") {
+                Icon(Icons.Outlined.Tune, "筛选与排序", tint = MaterialTheme.colorScheme.primary)
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MangaFormField(year, { value -> year = value.take(9) }, label = { Text("发行年份或区间") },
-                    placeholder = { Text("如 2015-2020") }, singleLine = true, modifier = Modifier.weight(1f))
-                MotionTextButton(onClick = { savedYear = year.trim() }, enabled = validRankYear(year.trim()) && year.trim() != savedYear) { Text("应用") }
+        }
+        LazyColumn(Modifier.fillMaxWidth(), state = list, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            item("summary") {
+                DiscoveryHeading(metric.title, detail = if (ascending) "升序" else "降序")
+                val summary = listOfNotNull(savedYear.takeIf { it.isNotEmpty() }?.let { "$it 年" },
+                    "至少 $minVotes 票".takeIf { minVotes > 0 }, page?.let { "已载入 ${it.rows.size} 部" })
+                if (summary.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(summary.joinToString(" · "), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (breakdownAvailable) MotionTextButton(onClick = { showBreakdown = !showBreakdown }) {
+                            Text(if (showBreakdown) "收起分站评分" else "分站评分")
+                        }
+                    }
+                }
+                if (source == "consensus") Text("共识采用未萌模型偏差值，50 代表典型作品。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                listOf(0, 10, 50, 100, 500).forEach { limit ->
-                    val label = if (limit == 0) "票数不限" else "至少 $limit 票"
-                    if (limit == minVotes) MotionButton(onClick = { showSort = false }) { Text(label) }
-                    else MotionTextButton(onClick = { minVotes = limit }) { Text(label) }
+            if (page != null && page.rows.isNotEmpty()) {
+                items(page.rows, key = { it.game.stageId }) { row ->
+                    GalRankRow(row, query, page, showBreakdown) { game ->
+                        memory.page = GalRankSnapshot(query, page)
+                        onWork(game)
+                    }
+                }
+            } else if (page != null && !loading && failure == null) item {
+                Text("这页暂无可显示的作品。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            item("footer") {
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                failure?.let { problem ->
+                    Text(problem, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    MotionTextButton(onClick = { fetch(if (restart) null else request.cursor) }, enabled = !loading) {
+                        Text(if (restart) "更新榜单" else "重试")
+                    }
+                }
+                if (!loading && failure == null) page?.nextCursor?.let { next ->
+                    MotionTextButton(onClick = { fetch(next) }, modifier = Modifier.fillMaxWidth()) { Text("加载更多") }
                 }
             }
-        }
-        if (source == "consensus") Text("共识为未萌模型偏差值，50 代表典型作品。",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        val page = ranks
-        if (page != null && page.rows.isNotEmpty()) key(query) {
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 468.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                items(page.rows, key = { it.game.stageId }) { row -> GalRankRow(row, query, page, onWork) }
-            }
-        } else if (page != null && !loading && failure == null) {
-            Text("这页暂无可显示的作品。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        failure?.let { problem ->
-            Text(problem, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            MotionTextButton(onClick = { fetch(if (restart) null else request.cursor) }, enabled = !loading) {
-                Text(if (restart) "更新榜单" else "重试")
-            }
-        }
-        if (!loading && failure == null) page?.nextCursor?.let { next ->
-            MotionTextButton(onClick = { fetch(next) }) { Text("加载更多") }
         }
     }
 }
@@ -274,21 +344,36 @@ private fun validRankYear(value: String): Boolean {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GalRankRow(row: GalRankWork, query: GalRankQuery, page: GalRankPage, onWork: (GalOnlineGame) -> Unit) {
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button) { onWork(row.game) }
-        .padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("#${row.rank}", modifier = Modifier.width(44.dp), style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary)
-        AsyncImage(row.game.cover, null, Modifier.size(44.dp, 61.dp).clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant), contentScale = ContentScale.Crop)
+private fun GalRankRow(row: GalRankWork, query: GalRankQuery, page: GalRankPage, showBreakdown: Boolean,
+    onWork: (GalOnlineGame) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val top = row.rank <= 3
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+        .clickable(role = Role.Button, onClickLabel = "查看作品详情") { onWork(row.game) }
+        .padding(vertical = 7.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(66.dp, 90.dp).clip(RoundedCornerShape(9.dp)).background(colors.surfaceVariant)) {
+            val cover = row.game.cover?.takeIf(String::isNotBlank)
+            var failed by remember(cover) { mutableStateOf(false) }
+            val art = if (failed || cover == null) row.game.artwork?.takeUnless { it == cover } else cover
+            if (art != null) AsyncImage(art, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit,
+                onError = { failed = true })
+            Text("#${row.rank}", modifier = Modifier.background(if (top) colors.primary else colors.surface,
+                RoundedCornerShape(bottomEnd = 9.dp)).padding(horizontal = 7.dp, vertical = 3.dp),
+                style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold,
+                color = if (top) colors.onPrimary else colors.onSurface)
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(row.game.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text("${query.metric.title} ${rankValue(row.value, page)}", style = MaterialTheme.typography.bodySmall)
+            val release = listOfNotNull(row.game.info.developer, row.game.released).joinToString(" · ")
+            if (release.isNotBlank()) Text(release, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${query.metric.title} · ${rankValue(row.value, page)}", style = MaterialTheme.typography.labelLarge,
+                color = colors.primary, fontWeight = FontWeight.SemiBold)
             if (query.source == "consensus") row.consensus?.let { estimate ->
                 Text("共识 ${formatDecimal(estimate.score, 2)} · ${estimate.sources} 源 · ${estimate.votes} 票",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (row.sources.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (showBreakdown && row.sources.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 row.sources.forEach { vote ->
                     val scale = vote.scale?.let { "/${formatDecimal(it, if (it == it.toLong().toDouble()) 0 else 2)}" }.orEmpty()
                     Text("${nextMoeSourceLabel(vote.source)} ${formatDecimal(vote.score, 2)}$scale · ${vote.votes} 票",

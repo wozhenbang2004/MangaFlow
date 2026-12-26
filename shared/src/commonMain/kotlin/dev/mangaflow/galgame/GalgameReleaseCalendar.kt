@@ -102,6 +102,8 @@ private data class GalCalendarData(
     val nextMonth: String? = null,
 )
 
+private data class GalCalendarSnapshot(val request: GalCalendarRequest, val data: GalCalendarData) : GalToolPage
+
 private sealed interface GalCalendarResult {
     data class Ready(val data: GalCalendarData) : GalCalendarResult
     data object Failed : GalCalendarResult
@@ -206,7 +208,7 @@ private fun galCalendarDate(value: String): LocalDate? = value.takeIf(galCalenda
 private fun galCalendarMonthLabel(month: String): String = "${month.take(4).trimStart('0')} 年 ${month.takeLast(2).toInt()} 月"
 
 @Composable
-internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss: () -> Unit) {
+internal fun GalKungalReleaseCalendar(onOpen: (GalOnlineGame) -> Unit, onDismiss: () -> Unit, memory: GalToolMemory) {
     val context = LocalMangaContext.current
     var view by rememberSaveable { mutableStateOf(GalCalendarView.MONTH) }
     var month by rememberSaveable { mutableStateOf<String?>(null) }
@@ -219,7 +221,11 @@ internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss
         else -> null
     }
     val request = GalCalendarRequest(view, window, doujin)
-    val results = remember(context) { mutableStateMapOf<GalCalendarRequest, GalCalendarResult>() }
+    val results = remember(context, memory) {
+        mutableStateMapOf<GalCalendarRequest, GalCalendarResult>().apply {
+            (memory.page as? GalCalendarSnapshot)?.let { put(it.request, GalCalendarResult.Ready(it.data)) }
+        }
+    }
     var refresh by remember(request) { mutableIntStateOf(0) }
     LaunchedEffect(context, request, refresh) {
         if (request in results) return@LaunchedEffect
@@ -236,6 +242,12 @@ internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss
     }
     val result = results[request]
     val ready = (result as? GalCalendarResult.Ready)?.data
+    val onWork: (GalOnlineGame) -> Unit = { game ->
+        if (ready != null) {
+            memory.page = GalCalendarSnapshot(request, ready)
+            onOpen(game)
+        }
+    }
 
     val monthWindow = ready?.window?.takeIf { view == GalCalendarView.MONTH }
     val monthWorks = ready?.groups?.firstOrNull()?.works.orEmpty()

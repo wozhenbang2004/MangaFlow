@@ -44,7 +44,7 @@ import dev.mangaflow.typography.MangaFontScene
 import kotlinx.coroutines.flow.collect
 import kotlin.math.roundToInt
 
-internal class AnimeDiscoveryReturn(val itemKey: String, val keyboard: Boolean)
+internal class AnimeDiscoveryReturn(val itemKey: String, val keyboard: Boolean, val offset: Int = 0)
 
 /** Root-retained positions belong to the visible feed, never to an unrelated search request. */
 internal class AnimeDiscoveryScrolls {
@@ -177,8 +177,8 @@ private fun animeDecimal(value: Double): String {
     return if (tenths % 10 == 0) (tenths / 10).toString() else "${tenths / 10}.${tenths % 10}"
 }
 
-internal fun animeDiscoveryMetric(item: AnimeDiscoveryItem, query: AnimeDiscoveryQuery): String? = when {
-    (query.calendar || query.season != null) && item.nextAiringAt != null && item.nextAiringAt > 0L -> {
+internal fun animeDiscoveryMetric(item: AnimeDiscoveryItem, query: AnimeDiscoveryQuery, ranking: Boolean = false): String? = when {
+    !ranking && (query.calendar || query.season != null) && item.nextAiringAt != null && item.nextAiringAt > 0L -> {
         val episode = item.nextEpisode?.takeIf { it > 0 }?.let { "第 ${it} 集 · " }.orEmpty()
         episode + formatInstantMillis(item.nextAiringAt, "M月d日 HH:mm") + " 计划放送"
     }
@@ -188,14 +188,14 @@ internal fun animeDiscoveryMetric(item: AnimeDiscoveryItem, query: AnimeDiscover
         listOfNotNull(source, "人气 " + animeCompactCount(it)).joinToString(" ")
     }
     query.order == AnimeDiscoveryOrder.TRENDING -> item.trending?.let { "趋势 " + animeCompactCount(it) }
-    query.order == AnimeDiscoveryOrder.RANK -> item.rank?.let { "评分榜 #$it" }
+    query.order == AnimeDiscoveryOrder.RANK -> item.rank?.takeIf { it > 0 }?.let { "评分榜 #$it" }
     else -> null
 }
 
 /** Cards use their catalogued value; the rating sheet resolves other providers when opened. */
 @Composable
 internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQuery,
-    modifier: Modifier = Modifier, list: Boolean = false, showPoster: Boolean = true,
+    modifier: Modifier = Modifier, list: Boolean = false, showPoster: Boolean = true, ranking: Boolean = false,
     onScores: ((AnimeDiscoveryItem) -> Unit)? = null,
     workActions: AnimeWorkActions? = null,
     onOpen: () -> Unit) {
@@ -204,13 +204,16 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
     val scores = observedAnimeRatingSnapshot(item.subject, seeds,
         enabled = list && onScores != null).scores
     val primaryScore = scores.firstOrNull { it.provider == provider } ?: scores.firstOrNull()
-    val schedule = animeDiscoveryMetric(item, query)
+    val schedule = if (ranking && query.order == AnimeDiscoveryOrder.SCORE)
+        primaryScore?.takeIf { it.provider == query.provider }?.ratingCount?.takeIf { it > 0 }
+            ?.let { "${animeCompactCount(it.toLong())} 人评分" }
+    else animeDiscoveryMetric(item, query, ranking)
     val length = "电影".takeIf { item.format == AnimeDiscoveryFormat.MOVIE }
         ?: item.episodeCount?.takeIf { it > 0 }?.let { "${it} 集" }
     val rank = item.rank?.takeIf { it > 0 && (list || showPoster) && query.order == AnimeDiscoveryOrder.RANK }
     val caption = when {
         query.calendar -> schedule ?: length.orEmpty()
-        query.season != null && schedule != null -> schedule
+        !ranking && query.season != null && schedule != null -> schedule
         rank != null -> listOfNotNull(item.year?.toString(), length).joinToString(" · ")
         else -> listOfNotNull(schedule, item.year?.toString(), length).take(2).joinToString(" · ")
     }
@@ -227,7 +230,7 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
         }
     } else null
     val artworkProvider = item.coverProvider ?: provider
-    val gridCaption = if (platformKind != PlatformKind.DESKTOP && !list && primaryScore != null && schedule == null &&
+    val gridCaption = if (!ranking && platformKind != PlatformKind.DESKTOP && !list && primaryScore != null && schedule == null &&
         !query.calendar && query.season == null) "" else caption
     AnimeCompactCoverCard(item.key, item.title, item.coverUrl, gridCaption, animeDiscoverySourceId(artworkProvider),
         fallbackCover = item.subject?.coverUrl?.takeIf { artworkProvider == AnimeDiscoveryProvider.BANGUMI },

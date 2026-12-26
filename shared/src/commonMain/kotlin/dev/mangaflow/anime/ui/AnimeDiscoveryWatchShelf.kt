@@ -39,7 +39,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -120,7 +119,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
             else -> (maxWidth - 64.dp).coerceAtLeast(targetWidth).coerceAtMost(344.dp * scale).coerceAtMost(maxWidth)
         }
         val paged = platformKind == PlatformKind.DESKTOP && entries.size > across
-        val separateControls = paged && maxWidth < 200.dp * scale
+        val separateControls = paged && maxWidth < 244.dp * scale
         val useHistoryIcon = maxWidth < 160.dp * scale || paged && maxWidth < 250.dp * scale
         val pageControls: @Composable () -> Unit = {
             MotionIconButton({ turn(-1) }, Modifier.size(40.dp), enabled = active && scroll.canScrollBackward,
@@ -133,17 +132,16 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
             }
         }
         Column {
-            Row(Modifier.fillMaxWidth().heightIn(min = 46.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("继续观看", Modifier.weight(1f).semantics { heading() },
-                    style = if (phone) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (paged && !separateControls) pageControls()
-                if (useHistoryIcon) {
-                    MotionIconButton(onOpenHistory, Modifier.size(44.dp), enabled = active, tooltip = "全部观看历史") {
-                        Icon(Icons.Outlined.History, "全部观看历史", Modifier.size(20.dp))
+            dev.mangaflow.ui.DiscoveryHeading("继续观看") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (paged && !separateControls) pageControls()
+                    if (useHistoryIcon) {
+                        MotionIconButton(onOpenHistory, Modifier.size(44.dp), enabled = active, tooltip = "全部观看历史") {
+                            Icon(Icons.Outlined.History, "全部观看历史", Modifier.size(20.dp))
+                        }
+                    } else MotionTextButton(onOpenHistory, enabled = active, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text("全部历史", style = MaterialTheme.typography.labelLarge)
                     }
-                } else MotionTextButton(onOpenHistory, enabled = active, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Text("全部历史", style = MaterialTheme.typography.labelLarge)
                 }
             }
             if (separateControls) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

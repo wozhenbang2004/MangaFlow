@@ -93,10 +93,10 @@ internal fun BrowseGridPagination(grid: LazyGridState, owner: String, refreshedA
 
 @Composable
 internal fun PrepareDiscoveryPage(state: BrowseState, grid: LazyGridState, active: Boolean,
-    prepare: suspend (BrowseState) -> Unit) {
+    prepare: suspend (BrowseState) -> Unit, visibleBooks: List<Manga> = state.items) {
     val context = LocalMangaContext.current
     val policy = remember(context) { ExperiencePolicyStore.get(context) }
-    val tail = remember(state.items) { browsePageTail(state.items, Manga::id) }
+    val tail = remember(visibleBooks) { browsePageTail(visibleBooks, Manga::id) }
     val eligible = active && !state.isSearch && state.hasMore && !state.loading && !state.refreshing &&
         !state.loadingMore && state.error == null && state.failedPage == null && tail.isNotEmpty()
     var attempted by remember(state.cacheKey, state.updatedAt, state.page, grid) { mutableStateOf(false) }

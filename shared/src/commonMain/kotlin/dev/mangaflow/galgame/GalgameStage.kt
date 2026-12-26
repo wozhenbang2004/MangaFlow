@@ -38,6 +38,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import dev.mangaflow.ui.DiscoveryHeading
+import dev.mangaflow.ui.discoveryFrame
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -221,6 +224,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
+
+internal val GalGame.hasDiscoveryArt get() = !artwork.isNullOrBlank() || !cover.isNullOrBlank()
 
 private val GalNight = Color(0xFF10141C)
 private val GalInk = Color(0xFFFDFBF6)
@@ -425,21 +430,29 @@ internal fun GalgameStage(
     val currentIndex = selected?.id?.let(positions::get) ?: if (games.isEmpty()) -1 else 0
     val current = games.getOrNull(currentIndex)
     val discoveryFeature = discover && scenic && current != null
-    val unillustratedSelection = current?.takeIf { it.artwork.isNullOrBlank() && it.cover.isNullOrBlank() }?.id
-    val featuredGames = remember(games, discoveryFeature, unillustratedSelection) {
-        if (!discoveryFeature) games else games.filter { game ->
-            game.id == unillustratedSelection || !game.artwork.isNullOrBlank() || !game.cover.isNullOrBlank()
+    // Bound the picker even when several providers finish at once. Keep an explicit catalogue
+    // choice in the picker and preserve the original interleaved order in the continuation.
+    val picks = remember(games, discoveryFeature) {
+        if (discoveryFeature) games.asSequence().filter { it.hasDiscoveryArt }.take(5).toList() else emptyList()
+    }
+    val featuredGames = remember(picks, games, discoveryFeature, current?.id) {
+        if (!discoveryFeature || current == null) games
+        else if (picks.any { it.id == current.id }) picks
+        else picks.take(4) + current
+    }
+    val remaining = remember(games, featuredGames, discoveryFeature) {
+        if (!discoveryFeature) emptyList() else {
+            val ids = featuredGames.mapTo(mutableSetOf(), GalGame::id)
+            games.filterNot { it.id in ids }
         }
     }
     val featurePositions = if (discoveryFeature) remember(featuredGames) {
         buildMap<String, Int> { featuredGames.forEachIndexed { index, game -> put(game.id, index) } }
     } else positions
     val featuredIndex = current?.id?.let(featurePositions::get) ?: currentIndex
-    // The catalogue stays mounted behind a search. Its exact pixel offset and selected origin
-    // belong to the catalogue preference, independent of each transient search range.
+    // Each source has two lightweight scroll positions, independent from local panes and searches.
     val localPanes = rememberSaveableStateHolder()
-    val catalogueGrid = key(catalogue.catalogueName) { rememberLazyGridState() }
-    val catalogueSelection = rememberSaveable(catalogue.catalogueName) { mutableStateOf<String?>(null) }
+    var homeFeed by remember { mutableStateOf<LazyGridState?>(null) }
     val feedback = rememberFeelFeedback()
     val primaryFocus = remember { FocusRequester() }
     var focusedPrimary by rememberSaveable { mutableStateOf(false) }
@@ -466,7 +479,6 @@ internal fun GalgameStage(
     fun setDiscoveryCatalogue(show: Boolean) {
         if (discoveryCatalogue == show || !discover) return
         if (show && keyboardNavigation()) {
-            catalogueSelection.value = null
             current?.id?.let(onSelect)
         }
         targetAfterLayout = current?.id?.takeIf { show && keyboardNavigation() }
@@ -499,14 +511,15 @@ internal fun GalgameStage(
         if (pending != null && pending !in positions) pendingGameId = null
     }
     var covered by remember { mutableStateOf(false) }
-    val returningToGame = covered && focusedView == view.name && focusedGameId == current?.id && current != null &&
-        keyboardNavigation()
+    val returningToTail = discoveryFeature && focusedGameId?.let { it in positions && it !in featurePositions } == true
+    val returningToGame = covered && focusedView == view.name && (focusedGameId == current?.id || returningToTail) &&
+        current != null && keyboardNavigation()
     LaunchedEffect(view, active, current?.id, tileInput) {
         if (!active) {
             covered = true
             return@LaunchedEffect
         }
-        val id = current?.id
+        val id = if (returningToTail) focusedGameId else current?.id
         covered = false
         if (returningToGame && id != null) {
             withFrameNanos { }
@@ -590,6 +603,7 @@ internal fun GalgameStage(
             availableWidth >= 680.dp -> 24.dp
             else -> 16.dp
         }
+        val featureFrame = discoveryFrame((availableWidth - side * 2).coerceAtLeast(1.dp), availableHeight, typeScale)
         val landscapeDock = wideStage && availableWidth >= 540.dp + 120.dp * (typeScale - 1f) &&
             availableHeight >= 202.dp * typeScale.coerceAtMost(1.5f)
         val desktopPreview = desktopLibrary && !scenic && current != null &&
@@ -643,7 +657,7 @@ internal fun GalgameStage(
         val gridColumns = ((gridWidth - gridGutter * 2 + gridGap) / (gridMinWidth + gridGap)).toInt().coerceAtLeast(1)
         val safeBottom = contentInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
         // Keep the search controls in one row configuration as the IME changes viewport height.
-        val scopeRail = discover && (showSearch || galleryOpen && availableHeight >= 286.dp + 52.dp * (typeScale - 1f))
+        val scopeRail = discover && (showSearch || availableHeight >= 286.dp + 52.dp * (typeScale - 1f))
 
         val stride = if (scenic || showList) 1 else gridColumns
         val forward = if (direction == LayoutDirection.Rtl) -1 else 1
@@ -653,6 +667,13 @@ internal fun GalgameStage(
                     if (imeVisible) keyboard?.hide() else closeSearch()
                 }
                 return@ObserveGalController
+            }
+            if (discoveryFeature && action != GalControllerAction.BACK) {
+                val feed = homeFeed
+                if (feed != null && (feed.firstVisibleItemIndex > 0 || feed.firstVisibleItemScrollOffset > 0)) {
+                    feed.requestScrollToItem(0)
+                    return@ObserveGalController
+                }
             }
             when (action) {
                 GalControllerAction.BACK -> if (galleryOpen) setDiscoveryCatalogue(false) else onControllerBack()
@@ -699,6 +720,7 @@ internal fun GalgameStage(
             val focused = tileInput.focusedId
             if (!enabled || draggingShelf || event.galShortcut || focused == null || featuredGames.isEmpty())
                 return@onPreviewKeyEvent false
+            if (discoveryFeature && focused !in featurePositions) return@onPreviewKeyEvent false
             val advance = when (event.key) {
                 Key.MoveHome -> -featuredGames.size
                 Key.MoveEnd -> featuredGames.size
@@ -776,16 +798,6 @@ internal fun GalgameStage(
                         Modifier.fillMaxWidth().windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal))
                             .padding(horizontal = side))
                 }
-            } else if (discover && scenic && availableHeight >= 476.dp * typeScale && !compactLandscape) {
-                GalDiscoveryRail(
-                    count = games.size, failures = catalogue.failed,
-                    status = if (catalogue.waiting == 0 && catalogue.failed == 0 && catalogue.range.sources.isNotEmpty())
-                        catalogue.range.provider?.title ?: sourceStatus else sourceStatus,
-                    onStatus = onSourceTools, onRefresh = onRefreshSources, onCalendar = onCalendar,
-                    onRankings = onRankings, onDownloads = onDownloads, enabled = enabled,
-                    modifier = Modifier.fillMaxWidth().windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal))
-                        .padding(horizontal = side).sceneArrival(stageScene, 1),
-                )
             }
             // Recent activity has an independent scope outside the library filters.
             val recentSearchRail = recent && availableHeight >= 460.dp * typeScale.coerceAtMost(1.4f)
@@ -835,19 +847,20 @@ internal fun GalgameStage(
                             focusedGameId = current.id
                         }
                     },
-                    inlineActions = !landscapeDock && wideStage && short && !desktopPreview && availableWidth >= 450.dp * typeScale,
-                    short = short,
+                    inlineActions = !discoveryFeature && !landscapeDock && wideStage && short && !desktopPreview &&
+                        availableWidth >= 450.dp * typeScale,
+                    short = short && !discoveryFeature,
                     compactTitleSize = when {
+                        discoveryFeature -> featureFrame.titleSize
                         dock -> 18.sp
                         compactLandscape -> if (landscapeDock) 25.sp else 19.sp
                         desktopPreview && availableWidth < 1060.dp -> 27.sp
                         else -> null
                     },
-                    titleLines = if (!dock && (!short || landscapeDock && availableHeight >= 288.dp && typeScale <= 1.4f)) 2 else 1,
-                    showMetadata = !short || !discover && availableHeight >= 310.dp && typeScale <= 1.4f,
-                    showSynopsis = !dock && if (landscapeDock) {
-                        availableHeight >= (if (desktopPreview) 680.dp else 460.dp) * typeScale
-                    } else discoveryFeature && availableHeight >= 760.dp * typeScale && availableWidth >= 360.dp * typeScale,
+                    titleLines = if (!dock && (discoveryFeature || !short || landscapeDock && availableHeight >= 288.dp && typeScale <= 1.4f)) 2 else 1,
+                    showMetadata = discoveryFeature || !short || !discover && availableHeight >= 310.dp && typeScale <= 1.4f,
+                    showSynopsis = if (discoveryFeature) !featureFrame.compact && featureFrame.height >= 254.dp * typeScale
+                        else !dock && landscapeDock && availableHeight >= (if (desktopPreview) 680.dp else 460.dp) * typeScale,
                     busy = !enabled || draggingShelf || pendingGameId?.let { it != current.id } == true,
                     discover = discover,
                     primaryAction = primaryAction(current),
@@ -864,71 +877,94 @@ internal fun GalgameStage(
             }
 
             if (discoveryFeature) {
-                Column(Modifier.weight(1f).fillMaxWidth().then(browseArrival).windowInsetsPadding(safeBottom)
-                    .padding(horizontal = side).padding(top = 4.dp, bottom = if (short) 4.dp else 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (short) 4.dp else 10.dp)) {
-                    val hero = Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(if (short) 14.dp else 20.dp))
-                    val padding = when {
-                        short -> 12.dp
-                        availableWidth < 420.dp * typeScale -> 14.dp
-                        else -> 22.dp
+                val frame = featureFrame
+                // The selected recommendation and the catalogue tail share one scrolling surface.
+                // Opening a lower card leaves the recommendation stable, even for same-name releases.
+                localPanes.SaveableStateProvider("discover:${catalogue.catalogueName}") {
+                    val feed = rememberLazyGridState()
+                    val last = rememberSaveable { mutableStateOf<String?>(null) }
+                    val indexAtSide = frame.sideIndex && featuredGames.size >= 3
+                    val hasArt = current.hasDiscoveryArt
+                    val heroHeight = when {
+                        indexAtSide -> maxOf(frame.height, 52.dp * typeScale * featuredGames.size)
+                        !hasArt -> 0.dp
+                        else -> frame.height
                     }
-                    val artInteraction = remember(current.id) { MutableInteractionSource() }
-                    val openArt = Modifier.clickable(
-                        enabled = enabled && !draggingShelf && pendingGameId == null,
-                        interactionSource = artInteraction, indication = null, role = Role.Button,
-                        onClickLabel = "查看《${current.title}》详情",
-                    ) { selectedAction(onDetails) }.motionPress(artInteraction,
-                        enabled = enabled && !draggingShelf, pressedScale = .993f)
-                    if (landscapeDock) {
-                        val captionShare = when {
-                            availableWidth < 760.dp * typeScale -> .45f
-                            availableWidth < 1000.dp * typeScale -> .40f
-                            else -> .36f
-                        }
-                        Row(hero.background(GalPanel), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.weight(captionShare).fillMaxHeight().background(
-                                Brush.verticalGradient(listOf(Color(0xFF273141), GalPanel))),
-                                contentAlignment = Alignment.CenterStart) {
-                                Caption(Modifier.fillMaxWidth().verticalScroll(rememberScrollState(), reverseScrolling = true)
-                                    .padding(horizontal = padding, vertical = 12.dp))
-                            }
-                            GalStageBackdrop(current, tileInput, wide = true, compactLandscape = compactLandscape,
-                                collectionPreview = true, highContrast = highContrast,
-                                modifier = Modifier.weight(1f - captionShare).fillMaxHeight().then(openArt).drawWithCache {
-                                    val seam = Brush.horizontalGradient(
-                                        if (layoutDirection == LayoutDirection.Ltr) listOf(GalPanel, Color.Transparent)
-                                        else listOf(Color.Transparent, GalPanel),
-                                        startX = if (layoutDirection == LayoutDirection.Ltr) 0f else size.width * .86f,
-                                        endX = if (layoutDirection == LayoutDirection.Ltr) size.width * .14f else size.width)
-                                    onDrawWithContent { drawContent(); drawRect(seam) }
-                                })
-                        }
-                    } else {
-                        Box(hero.background(GalPanel), contentAlignment = Alignment.BottomStart) {
-                            GalStageBackdrop(current, tileInput, wide = wideStage, compactLandscape = compactLandscape,
-                                collectionPreview = false, highContrast = highContrast, modifier = Modifier.matchParentSize().then(openArt))
-                            Caption(Modifier.fillMaxWidth().galStageFooterShade(0.dp, wideStage, highContrast)
-                                .verticalScroll(rememberScrollState(), reverseScrolling = true)
-                                .padding(horizontal = padding, vertical = 10.dp))
-                        }
+                    val coverStrip = (frame.jacketHeight * .34f).coerceIn(52.dp, 84.dp)
+                    DisposableEffect(feed) {
+                        homeFeed = feed
+                        onDispose { if (homeFeed === feed) homeFeed = null }
                     }
-                    if (shelfHeight > 0.dp) {
-                        val steps = platformKind == PlatformKind.DESKTOP && availableWidth >= 620.dp
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            if (steps) GalStageStep(previous = true, rtl = direction == LayoutDirection.Rtl,
-                                enabled = enabled && !draggingShelf && featuredIndex > 0) {
-                                selectGame(featuredGames[featuredIndex - 1].id)
+                    GalGameGrid(remaining, current.id, 0, side, gridMinWidth, gridGap, null, feed, last, enabled,
+                        tileInput, onSelect = {}, onKeyboardFocus = { id ->
+                            focusedGameId = id
+                            focusedView = view.name
+                            focusedPrimary = false
+                        }, onDetails = openDetails, previewFirst = false, local = false, selectedOrigin = null,
+                        pictureLimit = if (gridColumns == 1) 226.dp else null,
+                        modifier = Modifier.weight(1f).fillMaxWidth().then(browseArrival).windowInsetsPadding(safeBottom),
+                    ) {
+                        val artInteraction = remember(current.id) { MutableInteractionSource() }
+                        val openArt = Modifier.clickable(
+                            enabled = enabled && !draggingShelf && pendingGameId == null,
+                            interactionSource = artInteraction, indication = null, role = Role.Button,
+                            onClickLabel = "查看《${current.title}》详情",
+                        ) { selectedAction(openDetails) }.motionPress(artInteraction,
+                            enabled = enabled && !draggingShelf, pressedScale = .993f)
+                        val compactCard = frame.compact
+                        val padding = if (compactCard) 14.dp else 22.dp
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(frame.gap * .6f)) {
+                            val card = Modifier.weight(1f).clip(RoundedCornerShape(if (compactCard) 14.dp else 18.dp))
+                                .background(Brush.verticalGradient(listOf(Color(0xFF273141), GalPanel)))
+                            if (availableWidth - side * 2 < 306.dp * typeScale && hasArt) {
+                                Column(card) {
+                                    GalStageBackdrop(current, tileInput, wide = true, compactLandscape = false,
+                                        collectionPreview = true, highContrast = highContrast, modifier = Modifier.fillMaxWidth()
+                                            .height(frame.jacketHeight.coerceIn(112.dp, 182.dp)).then(openArt))
+                                    Caption(Modifier.fillMaxWidth().padding(padding))
+                                }
+                            } else {
+                                Box(card.heightIn(min = heroHeight), contentAlignment = Alignment.CenterStart) {
+                                    if (hasArt) Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+                                        val imageShare = if (compactCard) .46f else .61f
+                                        GalStageBackdrop(current, tileInput, wide = true, compactLandscape = false,
+                                            collectionPreview = true, highContrast = highContrast,
+                                            modifier = Modifier.fillMaxWidth(imageShare).fillMaxHeight().then(openArt).drawWithCache {
+                                                val fade = if (highContrast) .34f else .24f
+                                                val seam = Brush.horizontalGradient(
+                                                    if (layoutDirection == LayoutDirection.Ltr) listOf(GalPanel, Color.Transparent)
+                                                    else listOf(Color.Transparent, GalPanel),
+                                                    startX = if (layoutDirection == LayoutDirection.Ltr) 0f else size.width * (1f - fade),
+                                                    endX = if (layoutDirection == LayoutDirection.Ltr) size.width * fade else size.width)
+                                                onDrawWithContent { drawContent(); drawRect(seam) }
+                                            })
+                                    }
+                                    Caption(Modifier.fillMaxWidth(if (!hasArt) 1f else if (compactCard) .60f else .46f)
+                                        .padding(start = padding, end = 4.dp, top = 12.dp, bottom = 12.dp))
+                                }
                             }
-                            GalCoverShelf(featuredGames, current.id, featuredIndex, cardHeight, 0.dp, short, compactLandscape,
-                                wideTiles = landscapeDock, enabled = enabled, tileInput = tileInput, onSelect = selectGame,
-                                onKeyboardFocus = recordFocus, onDragChanged = { draggingShelf = it },
-                                onActivate = stagePrimary, onDetails = onDetails, modifier = Modifier.weight(1f))
-                            if (steps) GalStageStep(previous = false, rtl = direction == LayoutDirection.Rtl,
-                                enabled = enabled && !draggingShelf && featuredIndex in 0 until featuredGames.lastIndex) {
-                                selectGame(featuredGames[featuredIndex + 1].id)
+                            if (indexAtSide) GalDiscoveryIndex(featuredGames, current.id, enabled, tileInput, selectGame,
+                                recordFocus, openDetails, Modifier.width(frame.indexWidth).height(heroHeight))
+                        }
+                        if (featuredGames.size > 1 && !indexAtSide) {
+                            val steps = platformKind == PlatformKind.DESKTOP && availableWidth >= 620.dp
+                            Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (steps) GalStageStep(previous = true, rtl = direction == LayoutDirection.Rtl,
+                                    enabled = enabled && !draggingShelf && featuredIndex > 0) {
+                                    selectGame(featuredGames[featuredIndex - 1].id)
+                                }
+                                GalCoverShelf(featuredGames, current.id, featuredIndex, coverStrip, 0.dp, short = true,
+                                    compactLandscape = true, wideTiles = true, enabled = enabled,
+                                    tileInput = tileInput, onSelect = selectGame, onKeyboardFocus = recordFocus,
+                                    onDragChanged = { draggingShelf = it }, onActivate = stagePrimary,
+                                    onDetails = openDetails, modifier = Modifier.weight(1f))
+                                if (steps) GalStageStep(previous = false, rtl = direction == LayoutDirection.Rtl,
+                                    enabled = enabled && !draggingShelf && featuredIndex in 0 until featuredGames.lastIndex) {
+                                    selectGame(featuredGames[featuredIndex + 1].id)
+                                }
                             }
                         }
+                        GalDiscoveryHeading(remaining.size, enabled, onCalendar, onRankings)
                     }
                 }
             } else if (!scenic) {
@@ -941,10 +977,10 @@ internal fun GalgameStage(
                                 recentScope = recentScope.takeIf { recent }, libraryActions = desktopLibrary || selectionDock)
                         } else {
                             val position = catalogue.position.takeIf { discover && showSearch }
-                            val state = if (galleryOpen) catalogueGrid else rememberSaveable(position, saver = LazyGridState.Saver) {
+                            val state = rememberSaveable(position, saver = LazyGridState.Saver) {
                                 LazyGridState(position?.index ?: currentIndex, position?.offset ?: 0)
                             }
-                            val last = if (galleryOpen) catalogueSelection else rememberSaveable(position) {
+                            val last = rememberSaveable(position) {
                                 mutableStateOf(position?.lastSelection)
                             }
                             if (position != null) DisposableEffect(position, state) {
@@ -963,13 +999,14 @@ internal fun GalgameStage(
                                     compactLandscape -> (availableHeight * .40f).coerceIn(88.dp, 156.dp)
                                     gridColumns == 1 -> 226.dp
                                     else -> null
-                                }, modifier = frame)
+                                }, modifier = frame, revealSelected = galleryOpen && targetAfterLayout == current.id)
                         }
                     }
                     val pane = "${libraryFilter.paneKey(view, recentScope)}:$showList"
                     // Fixed tabs and dates keep separate anchors. One temporary position per pane
                     // avoids overwriting those anchors or saving an unbounded set of sources and tags.
                     when {
+                        galleryOpen -> localPanes.SaveableStateProvider("catalogue:${catalogue.catalogueName}") { Browser() }
                         discover -> Browser()
                         query.isNotBlank() -> key(pane, libraryFilter, query.trim()) { Browser() }
                         libraryFilter.hasRefinements(view) -> localPanes.SaveableStateProvider("$pane:filtered") {
@@ -1165,42 +1202,89 @@ private fun GalCollectionRail(
 }
 
 @Composable
-private fun GalDiscoveryRail(
-    count: Int, status: String?, failures: Int, enabled: Boolean,
-    onStatus: () -> Unit, onRefresh: (() -> Unit)?, onCalendar: () -> Unit,
-    onRankings: () -> Unit, onDownloads: () -> Unit, modifier: Modifier,
-) {
-    Row(modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (count > 0) Text("${count} 部作品", color = GalInk,
-            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(end = 8.dp).semantics { heading() })
-        if (!status.isNullOrBlank()) MotionTextButton(onClick = onStatus, enabled = enabled,
-            modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
-            Text(status, color = GalMuted, style = MaterialTheme.typography.labelMedium)
-            Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = GalMuted)
-        }
-        if (onRefresh != null) {
-            val label = if (failures > 0) "重试异常来源" else "刷新所选来源"
-            GalStageIcon(label, onRefresh, enabled, Modifier.size(44.dp)) {
-                Icon(Icons.Outlined.Refresh, label, Modifier.size(18.dp), tint = GalMuted)
-            }
-        }
-        if (count > 0) {
+private fun GalDiscoveryHeading(count: Int, enabled: Boolean, onCalendar: () -> Unit, onRankings: () -> Unit) {
+    MaterialTheme(colorScheme = GalCatalogColors) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val roomy = maxWidth >= 470.dp * scale
+            val title = if (count > 0) "继续浏览" else "更多发现"
+            val detail = if (count > 0) "$count 部" else null
             @Composable
-            fun Shortcut(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, open: () -> Unit) {
-                MotionTextButton(onClick = open, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp),
-                    colors = ButtonDefaults.textButtonColors(containerColor = GalInk.copy(alpha = .07f),
-                        contentColor = GalInk)) {
-                    Icon(icon, null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(label, style = MaterialTheme.typography.labelLarge)
+            fun Shortcuts() {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    @Composable
+                    fun Shortcut(label: String, short: String, icon: androidx.compose.ui.graphics.vector.ImageVector,
+                        click: () -> Unit) {
+                        MotionTextButton(onClick = click, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)
+                            .semantics { contentDescription = label }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            if (roomy) {
+                                Icon(icon, null, Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(if (roomy) label else short, style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                    Shortcut("发行日历", "日历", Icons.Outlined.CalendarMonth, onCalendar)
+                    Shortcut("NextMoe 榜单", "榜单", Icons.Outlined.Leaderboard, onRankings)
                 }
             }
-            Shortcut("发行日历", Icons.Outlined.CalendarMonth, onCalendar)
-            Shortcut("NextMoe 榜单", Icons.Outlined.Leaderboard, onRankings)
-            Shortcut("下载记录", Icons.Outlined.Download, onDownloads)
+            if (maxWidth >= 274.dp * scale) DiscoveryHeading(title, detail = detail) { Shortcuts() }
+            else Column {
+                DiscoveryHeading(title, detail = detail)
+                Shortcuts()
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalDiscoveryIndex(
+    games: List<GalGame>, selectedId: String, enabled: Boolean, tileInput: GalTileInput,
+    onSelect: (String) -> Unit, onFocus: (String) -> Unit, onOpen: (GalGame) -> Unit, modifier: Modifier,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        games.forEachIndexed { index, game ->
+            key(game.id) {
+                val selected = game.id == selectedId
+                val interaction = remember { MutableInteractionSource() }
+                val hovered by interaction.collectIsHoveredAsState()
+                var focused by remember { mutableStateOf(false) }
+                Row(Modifier.fillMaxWidth().weight(1f)
+                    .galGameTarget(game.id, selected, enabled, tileInput, interaction, shape, { focused = it },
+                        { onFocus(game.id) }, { if (selected) onOpen(game) else onSelect(game.id) }, { onOpen(game) })
+                    .background(when {
+                        selected -> GalAccent.copy(alpha = .15f)
+                        hovered -> GalInk.copy(alpha = .08f)
+                        else -> Color.Transparent
+                    })
+                    .then(if (focused) Modifier.border(2.dp, GalAccent, shape) else Modifier)
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text((index + 1).toString().padStart(2, '0'), color = if (selected) GalAccent else GalMuted,
+                        style = MaterialTheme.typography.labelMedium)
+                    val cover = game.cover?.takeIf(String::isNotBlank)
+                    var failed by remember(cover) { mutableStateOf(false) }
+                    val source = if (!failed && cover != null) cover else game.artwork?.takeUnless { it == cover }
+                    var preview by remember(source) { mutableStateOf<GalPreviewArt?>(null) }
+                    GalPreviewRegistration(tileInput, game.id, preview)
+                    if (source != null) AsyncImage(source, null, Modifier.size(36.dp, 44.dp)
+                        .clip(RoundedCornerShape(6.dp)).background(GalPanel), contentScale = ContentScale.Fit,
+                        onSuccess = {
+                            val image = it.result.image
+                            if (image.width > 0 && image.height > 0)
+                                preview = GalPreviewArt(source, it.painter, image.width.toFloat() / image.height)
+                        }, onError = { failed = true })
+                    Column(Modifier.weight(1f)) {
+                        Text(game.title, style = MaterialTheme.typography.titleSmall, color = GalInk,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+                        game.onlineSource?.title?.let {
+                            Text(it, color = GalMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2097,6 +2181,8 @@ private fun GalGameGrid(
     selectedOrigin: String?,
     pictureLimit: Dp?,
     modifier: Modifier,
+    revealSelected: Boolean = false,
+    intro: (@Composable () -> Unit)? = null,
 ) {
     val compact = cardHeight != null
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
@@ -2117,8 +2203,8 @@ private fun GalGameGrid(
     // Merging a late provider may change a work ID or which tile is first. Only a new
     // user-selected origin is allowed to pull the viewport away from the current row.
     val anchor = if (local) selectedId else selectedOrigin
-    LaunchedEffect(state, anchor, selectedId, selectedIndex, motion) {
-        if (anchor != null && lastSelection.value != anchor) {
+    LaunchedEffect(state, anchor, selectedId, selectedIndex, motion, revealSelected) {
+        if (revealSelected || anchor != null && lastSelection.value != anchor) {
             withFrameNanos { }
             val layout = state.layoutInfo
             if (layout.visibleItemsInfo.none {
@@ -2141,6 +2227,9 @@ private fun GalGameGrid(
             horizontalArrangement = Arrangement.spacedBy(gap),
             verticalArrangement = Arrangement.spacedBy(if (compact) gap else 14.dp),
         ) {
+            if (intro != null) item(key = "discover:feature", span = { GridItemSpan(maxLineSpan) }) {
+                Column(Modifier.fillMaxWidth()) { intro() }
+            }
             items(games, key = { it.id }) { game ->
                 val open = {
                     onSelect(game.id)
