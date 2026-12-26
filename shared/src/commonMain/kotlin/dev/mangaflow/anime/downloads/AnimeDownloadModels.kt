@@ -4,6 +4,7 @@ import dev.mangaflow.anime.AnimeEpisode
 import dev.mangaflow.anime.AnimePlaybackAsset
 import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.anime.player.AnimeLocalMedia
+import dev.mangaflow.anime.cloud.CLOUD_SHARE_SOURCE
 import dev.mangaflow.platform.PlatformContext
 
 enum class AnimeDownloadStatus { QUEUED, DOWNLOADING, WAITING, PAUSED, COMPLETED, FAILED }
@@ -46,7 +47,55 @@ data class AnimeDownloadEntry(
     internal val completedGeneration: String? = null,
     /** Current transfer owner for UI commands, including incomplete files. Never persisted separately. */
     internal val taskGeneration: String? = null,
+    /** The original manifest is intact. Its files may be available again after a storage remount. */
+    internal val canRecheck: Boolean = false,
 )
+
+/** A local playback session is tied to the exact downloaded original, even when
+ * the native engine is displaying an enhanced derivative of that original. */
+internal class AnimeOfflineSeries(val original: AnimeDownloadEntry, val filesOnly: Boolean) {
+    fun choices(rows: List<AnimeDownloadEntry>): Map<String, AnimeDownloadEntry> {
+        val choices = mutableMapOf<String, AnimeDownloadEntry>()
+        val ambiguous = mutableSetOf<String>()
+        for (row in rows) {
+            if (row.status != AnimeDownloadStatus.COMPLETED || row.completedGeneration == null ||
+                row.subject.id != original.subject.id || row.episode.subjectId != original.subject.id ||
+                row.sourceId != original.sourceId || row.sourceRevision != original.sourceRevision ||
+                row.sourceId == CLOUD_SHARE_SOURCE && row.sourceName != original.sourceName ||
+                row.sessionEpoch != original.sessionEpoch || row.edition != original.edition) continue
+            val episode = row.episode.id
+            if (episode == original.episode.id) {
+                if (row.id == original.id && row.completedGeneration == original.completedGeneration) choices[episode] = row
+            } else if (episode !in ambiguous && choices.put(episode, row) != null) {
+                // More than one asset matches this edition. Never let arrival order choose one.
+                choices.remove(episode)
+                ambiguous += episode
+            }
+        }
+        return choices
+    }
+
+    fun canAdvance(next: AnimeEpisode, catalogue: List<AnimeEpisode>): Boolean {
+        val current = original.episode
+        // A generic share lacks a stable series/account binding. A directory made
+        // only of files can omit intervening episodes or include duplicate numbers.
+        if (original.sourceId == CLOUD_SHARE_SOURCE || current.subjectId != next.subjectId ||
+            current.kind != next.kind || current.id == next.id) return false
+        if (current.kind == AnimeEpisodeKind.MAIN && next.number > current.number + 1.0) return false
+        if (!filesOnly) return true
+        return current.kind == AnimeEpisodeKind.MAIN && current.number > 0 && current.number % 1.0 == 0.0 &&
+            next.number == current.number + 1.0 && catalogue.count { it.kind == current.kind &&
+                (it.number == current.number || it.number == next.number) } == 2
+    }
+
+    fun localEpisodes(rows: List<AnimeDownloadEntry>): List<AnimeEpisode> =
+        choices(rows).values.map { it.episode }.sortedWith(compareBy<AnimeEpisode> { it.kind.ordinal }
+            .thenBy { it.number }.thenBy { it.id })
+}
+
+internal fun AnimeDownloadEntry.represents(episode: AnimeEpisode): Boolean =
+    subject.id == episode.subjectId && this.episode.subjectId == episode.subjectId &&
+        this.episode.id == episode.id && this.episode.kind == episode.kind && this.episode.number == episode.number
 
 sealed interface AnimeDownloadReadIssue {
     data object Partial : AnimeDownloadReadIssue

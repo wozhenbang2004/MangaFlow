@@ -8,18 +8,30 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.security.MessageDigest
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /** Backups are published only after the complete payload and its metadata are on disk. */
 internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
-    private val directory = dataDirectory.resolve("galgame-saves-v1")
-        .resolve(MessageDigest.getInstance("SHA-256").digest(gameId.encodeToByteArray())
-            .joinToString("") { byte -> "%02x".format(byte.toInt() and 255) })
+    private val directory = dataDirectory.resolve("galgame-saves-v1").resolve(galBackupDirectoryName(gameId))
 
-    fun list(): List<GalSaveBackup> {
-        if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) return emptyList()
-        return Files.newDirectoryStream(directory).use { entries ->
-            entries.mapNotNull { read(it) }.sortedByDescending { it.createdAt }
+    suspend fun list(): GalSaveInventory {
+        val job = currentCoroutineContext()
+        if (Files.notExists(directory, NOFOLLOW_LINKS)) return GalSaveInventory(emptyList(), 0)
+        check(Files.isDirectory(directory, NOFOLLOW_LINKS) && directory.toRealPath() == directory) { "存档备份目录不可用。" }
+        val visible = mutableListOf<GalSaveBackup>()
+        var unreadable = 0
+        Files.newDirectoryStream(directory).use { entries ->
+            for (path in entries) {
+                job.ensureActive()
+                // Unpublished .pending-* directories never represent a recoverable snapshot.
+                if (!galBackupId.matches(path.fileName.toString())) continue
+                val backup = read(path)
+                if (backup == null) unreadable++ else visible += backup
+            }
         }
+        return GalSaveInventory(visible.sortedWith(compareByDescending<GalSaveBackup> { it.addedAt }
+            .thenByDescending { it.createdAt }.thenBy { it.id }), unreadable)
     }
 
     fun payload(backupId: String): Pair<GalSaveBackup, Path> {
@@ -33,7 +45,7 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
         preRestore: Boolean,
         sourceTitle: String? = null,
         sourceCreatedAt: Long? = null,
-        copy: suspend (Path) -> Int,
+        copy: suspend (Path) -> GalSaveCopyLimit,
     ): GalSaveBackup {
         Files.createDirectories(directory)
         check(directory.toRealPath() == directory) { "应用存档备份目录不可用。" }
@@ -41,11 +53,13 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
         val pending = Files.createTempDirectory(directory, ".pending-")
         try {
             val payload = Files.createDirectory(pending.resolve("files"))
-            val count = copy(payload)
-            check(count > 0 || preRestore) { "该存档目录还没有文件。" }
-            val backup = GalSaveBackup(id, sourceCreatedAt ?: wallTimeMillis(), count, preRestore, sourceTitle)
-            val metadata = JSONObject().put("createdAt", backup.createdAt).put("fileCount", count)
+            val copied = copy(payload)
+            check(copied.files > 0 || preRestore) { "该存档目录还没有文件。" }
+            val now = wallTimeMillis()
+            val backup = GalSaveBackup(id, sourceCreatedAt ?: now, copied.files, preRestore, sourceTitle, copied.bytes, now)
+            val metadata = JSONObject().put("createdAt", backup.createdAt).put("fileCount", copied.files)
                 .put("preRestore", preRestore).put("sourceTitle", sourceTitle)
+                .put("payloadBytes", copied.bytes).put("addedAt", now)
             Files.write(pending.resolve("version-1"), metadata.toString().encodeToByteArray())
             Files.move(pending, directory.resolve(id), ATOMIC_MOVE)
             return backup
@@ -66,11 +80,18 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
             val stored = JSONObject(Files.readAllBytes(metadata).decodeToString())
             val createdAt = stored.optLong("createdAt")
             val fileCount = stored.optInt("fileCount", -1)
-            check(createdAt > 0 && fileCount in 0..20_000)
-            GalSaveBackup(id, createdAt, fileCount, stored.optBoolean("preRestore"), stored.optString("sourceTitle", null))
+            val preRestore = stored.optBoolean("preRestore")
+            val bytes = if (!stored.has("payloadBytes")) null else stored.optLong("payloadBytes", -1L)
+            val addedAt = stored.optLong("addedAt", createdAt)
+            check(createdAt > 0 && addedAt > 0 && fileCount in 0..20_000 && (fileCount > 0 || preRestore))
+            check(bytes == null || bytes in 0L..(2L * 1024 * 1024 * 1024) && (fileCount > 0 || bytes == 0L))
+            GalSaveBackup(id, createdAt, fileCount, preRestore, stored.optString("sourceTitle", null), bytes, addedAt)
         }.getOrNull()
     }
 }
+
+internal fun galBackupDirectoryName(gameId: String): String =
+    MessageDigest.getInstance("SHA-256").digest(gameId.encodeToByteArray()).galCloudHex()
 
 private val galBackupId = Regex("[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 
@@ -78,7 +99,11 @@ internal class GalSaveCopyLimit {
     var files: Int = 0
         private set
     private var entries = 0
-    private var bytes = 0L
+    var bytes = 0L
+        private set
+
+    fun matches(backup: GalSaveBackup) =
+        files == backup.fileCount && (backup.payloadBytes == null || bytes == backup.payloadBytes)
 
     fun visit() {
         check(++entries <= 20_000) { "存档目录内容过多，请选择该游戏的专用存档目录。" }

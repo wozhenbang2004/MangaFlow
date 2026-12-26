@@ -38,6 +38,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.cloud.IndexState
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
+import dev.mangaflow.anime.downloads.represents
 import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.platform.LocalMangaContext
@@ -378,6 +379,7 @@ private fun AnimeWorkspaceContent(
     }
     var pendingAssociation by remember { mutableStateOf<AnimeSourceAssociation?>(null) }
     var sourceEpisode by remember { mutableStateOf<AnimeEpisode?>(null) }
+    var downloadSources by remember { mutableStateOf<AnimeDownloadSelection.Sources?>(null) }
     var trackingVisible by remember { mutableStateOf(false) }
     var reviewsVisible by remember { mutableStateOf(false) }
     var recentWatchingOpen by remember { mutableStateOf(false) }
@@ -794,6 +796,25 @@ private fun AnimeWorkspaceContent(
     }
     fun playDownload(selection: AnimeDownloadSelection) {
         downloadsVisible = false
+        if (!active) return
+        if (selection is AnimeDownloadSelection.Sources) {
+            val failed = selection.failed
+            val live = controller.state.value
+            val current = live.detail?.takeIf { it.subject.id == failed.subject.id }
+            if (!selection.current(controller) || live.resolving || live.playbackTarget != null ||
+                live.selectedEpisodeId != null && current?.episodesById?.get(failed.episode.id)?.let(failed::represents) != true) {
+                PlatformNotices.show("下载任务或播放剧集已变化，请重新选择。")
+                return
+            }
+            if (current == null) {
+                pendingAssociation = null
+                browseCandidate = null
+                open(failed.subject)
+            }
+            downloadSources = selection.copy(visit = controller.relatedSourceVisit)
+            return
+        }
+        if (selection !is AnimeDownloadSelection.Play) return
         // A retained settings dialog hands off after its exit animation. A replacement
         // should not take over the active player or even enter the detail back stack.
         val selected = controller.downloads.state.value.entries.firstOrNull {
@@ -919,6 +940,26 @@ private fun AnimeWorkspaceContent(
         sourceEpisode = episode
         sourcesOverVideo = playing
         sourcesVisible = true
+    }
+    // The exit animation, the detail load and source aggregation can finish in
+    // different orders. Open a picker only for the same failed attempt and exact episode.
+    LaunchedEffect(downloadSources, active, state.detail, state.detailLoading, state.sourceAggregationRunning,
+        state.episodeOptionsLoading, controller.relatedSourceVisit, overlayVisible) {
+        val request = downloadSources ?: return@LaunchedEffect
+        val failed = request.failed
+        val live = controller.state.value
+        val detail = live.detail?.takeIf { it.subject.id == failed.subject.id }
+        if (!active || overlayVisible || !request.current(controller) || detail == null || live.resolving ||
+            live.playbackTarget != null) {
+            downloadSources = null
+            return@LaunchedEffect
+        }
+        val episode = detail.episodes.singleOrNull { it.id == failed.episode.id }?.takeIf(failed::represents)
+        if (live.detailLoading || episode == null && (live.episodeOptionsLoading || live.sourceAggregationRunning))
+            return@LaunchedEffect
+        downloadSources = null
+        if (episode == null) PlatformNotices.show("当前目录中找不到原下载的剧集，请核对来源。")
+        else showSources(episode)
     }
     fun showCloudSources(episode: AnimeEpisode?) {
         showSources(episode)

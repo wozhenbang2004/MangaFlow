@@ -24,6 +24,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+internal actual suspend fun UpdateManager.backgroundSchedule(): UpdateSchedule = UpdateSchedule.DISABLED
+internal actual fun UpdateManager.openBackgroundSettings(): Boolean = false
+
 /** Desktop installs verified native assets; iOS hands updates to its signed distribution channel. */
 actual class UpdateManager private constructor(private val context: PlatformContext) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)

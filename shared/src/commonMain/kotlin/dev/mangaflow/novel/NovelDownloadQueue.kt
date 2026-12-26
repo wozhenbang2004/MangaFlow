@@ -144,10 +144,9 @@ internal class NovelDownloadQueue(
         val changed = writer.withLock {
             val before = mutableEntries.value
             val after = before.toMutableMap()
-            val identity = book.copy(cover = queueUrl(book.cover), url = queueUrl(book.url))
+            val identity = queuedBook(book)
             eligible.forEach { chapter ->
-                val locator = chapter.locator.substringBefore('?').substringBefore('#').ifBlank { chapter.id }
-                val item = NovelDownloadJob(identity, volumeId, chapter.copy(locator = locator), order = order[chapter.id])
+                val item = queuedChapter(identity, volumeId, chapter, order[chapter.id])
                 if (item.key !in after) after[item.key] = item
             }
             if (after == before) false else {
@@ -156,6 +155,50 @@ internal class NovelDownloadQueue(
             }
         }
         if (changed) requestExecution()
+    }
+
+    private fun queuedBook(book: NovelBook) = book.copy(cover = queueUrl(book.cover), url = queueUrl(book.url))
+
+    private fun queuedChapter(book: NovelBook, volumeId: String, chapter: NovelChapter, order: NovelOfflineOrder?): NovelDownloadJob {
+        val locator = chapter.locator.substringBefore('?').substringBefore('#').ifBlank { chapter.id }
+        return NovelDownloadJob(book, volumeId, chapter.copy(locator = locator), order = order)
+    }
+
+    // A replacement is published by installDownload only after its text and images
+    // have been saved. Never remove the last copy just to retry an interrupted repair.
+    fun repair(targets: List<NovelDownload>) = action {
+        val changed = writer.withLock {
+            val damaged = library.state.value.damaged
+            val before = mutableEntries.value
+            val after = before.toMutableMap()
+            for (entry in targets) {
+                if (entry !in damaged || entry.book.sourceId == "local_novel" || entry.chapter.locked) continue
+                val item = queuedChapter(queuedBook(entry.book), entry.volumeId, entry.chapter, entry.order)
+                if (item.key !in after) after[item.key] = item
+            }
+            if (after.size == before.size) return@withLock false
+            persist(after)
+            true
+        }
+        if (changed) requestExecution()
+    }
+
+    suspend fun removeArchives(removal: NovelOfflineRemoval) = withContext(Dispatchers.IO) {
+        check(ready.await()) { "下载队列暂不可用，离线文件已保留。" }
+        val folders = writer.withLock {
+            val tasks = mutableEntries.value
+            check(removal.entries.none {
+                val key = NovelChapterKey(it.book.key, it.chapter.id)
+                key in tasks || active?.first == key
+            }) { "有章节正在处理，请稍后重新选择。" }
+            library.detachDownloads(removal)
+        }
+        // The index is already durable. Retiring immutable generations cannot
+        // affect later downloads, so release both writers before deleting files.
+        withContext(NonCancellable) {
+            val failures = folders.count { !it.retireNovelGeneration() }
+            check(failures == 0) { "记录已移除，仍有 $failures 章的文件待清理，重启后将再试。" }
+        }
     }
 
     /** A filtered batch is one durable write and at most one worker request. */

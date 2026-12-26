@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -72,6 +73,38 @@ private val GalDownloadState.queueGroup: GalQueueGroup
         else -> GalQueueGroup.WORKING
     }
 
+private data class GalQueueFiles(val keys: List<String>, val summary: String)
+
+private fun summarizeGalPackages(entries: List<Map.Entry<String, GalDownloadState>>): GalQueueFiles {
+    val keys = mutableListOf<String>()
+    val seen = mutableSetOf<String>()
+    var bytes = 0L
+    var measured = 0
+    var unavailable = 0
+    var unknown = 0
+    for ((key, state) in entries) {
+        if (state.phase != GalDownloadPhase.READY) continue
+        val file = state.file ?: continue
+        keys += key
+        if (!seen.add(file.location)) continue
+        val length = state.fileBytes
+        when {
+            state.fileIssue != null -> unavailable++
+            length == null || length > Long.MAX_VALUE - bytes -> unknown++
+            else -> {
+                measured++
+                bytes += length
+            }
+        }
+    }
+    val summary = listOfNotNull(
+        if (measured > 0) "$measured 个下载包 · ${galTransferAmount(bytes)}" else null,
+        if (unknown > 0) "$unknown 个大小未知" else null,
+        if (unavailable > 0) "$unavailable 个暂不可用" else null,
+    ).joinToString(" · ")
+    return GalQueueFiles(keys, summary)
+}
+
 @Composable
 internal fun GalDownloadQueue(
     library: GalGameLibrary,
@@ -98,7 +131,7 @@ internal fun GalDownloadQueue(
     val matched = remember(states, term) {
         if (term.isBlank()) states else states.filter { (_, state) ->
             state.label?.contains(term, true) == true || state.work?.title?.contains(term, true) == true ||
-                state.file?.fileName?.contains(term, true) == true
+                state.file?.fileName?.contains(term, true) == true || state.work?.source?.title?.contains(term, true) == true
         }
     }
     val labels = remember { GalQueueGroup.entries.map { it.label } }
@@ -109,7 +142,11 @@ internal fun GalDownloadQueue(
     val filtered = remember(group, matched) {
         if (group == GalQueueGroup.ALL) matched else matched.filter { it.value.queueGroup == group }
     }
-    val list = rememberSaveable(group, term, saver = LazyListState.Saver) { LazyListState() }
+    val files = remember(filtered) { summarizeGalPackages(filtered) }
+    var refreshing by remember { mutableStateOf(false) }
+    val positions = GalQueueGroup.entries.map { rememberLazyListState() }
+    val searchList = rememberSaveable(group, term, saver = LazyListState.Saver) { LazyListState() }
+    val list = if (term.isEmpty()) positions[group.ordinal] else searchList
     GalPanel(device?.let { "${it.title} 游戏下载" } ?: "游戏下载", onDismiss, maximumWidth = 700.dp,
         scrollContent = false) {
         if (downloads.restoreFailed || downloads.saveFailed) {
@@ -142,12 +179,39 @@ internal fun GalDownloadQueue(
                 }, counts = counts, unit = "项")
             }
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                CatalogueKeywordField(query, { query = it.take(160) }, "查找作品或文件名", true)
+                CatalogueKeywordField(query, { query = it.take(160) }, "查找作品、来源或文件名", true)
                 if (!tight) Filters()
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     LazyColumn(Modifier.fillMaxWidth().padding(end = if (desktop) 12.dp else 0.dp),
                         state = list, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (tight) item { Filters() }
+                        if (files.keys.isNotEmpty()) item {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(files.summary, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                MotionTextButton(onClick = {
+                                    if (!refreshing) {
+                                        refreshing = true
+                                        scope.launch {
+                                            try {
+                                                val checked = downloads.refreshGameFiles(files.keys)
+                                                PlatformNotices.show(if (checked > 0) "已检查 $checked 条下载记录。"
+                                                    else "下载记录已变化或正在使用，请稍后重试。")
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (_: Exception) {
+                                                PlatformNotices.show("检查文件失败，请稍后重试。")
+                                            } finally {
+                                                refreshing = false
+                                            }
+                                        }
+                                    }
+                                }, enabled = !refreshing, modifier = Modifier.semantics {
+                                    contentDescription = "重新检查当前筛选结果的下载包"
+                                }) { Text(if (refreshing) "检查中…" else "检查文件") }
+                            }
+                        }
                         if (filtered.isEmpty()) item {
                             val hasOtherMatches = matched.isNotEmpty()
                             MotionTextButton(onClick = {
@@ -205,6 +269,15 @@ private fun GalQueueItem(
         file?.fileName?.takeIf { it != title && it != state.label }?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (file != null) {
+            val destination = when {
+                device == GalDownloadPlatform.WINDOWS -> "应用内下载目录"
+                file.location.startsWith("content://media/") -> "系统下载目录"
+                else -> "应用外部下载目录"
+            }
+            Text(listOfNotNull(owner?.source?.title, destination).joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         val phase = if (state.cancelling) "正在取消…" else if (state.registering) "正在入库…" else when (state.phase) {
             GalDownloadPhase.WAITING -> if (file == null) "等待下载" else "已下载 · 等待解压"
@@ -288,6 +361,7 @@ private fun GalQueueProgress(title: String, phase: String, state: GalDownloadSta
     val total = state.total?.takeIf { state.phase == GalDownloadPhase.TRANSFERRING }
     val amount = when {
         total != null -> "${measuredTransferPercent(state.received, total)}%"
+        state.phase == GalDownloadPhase.READY && state.fileIssue == null -> state.fileBytes?.let(::galTransferAmount)
         state.received > 0 -> galTransferAmount(state.received)
         else -> null
     }

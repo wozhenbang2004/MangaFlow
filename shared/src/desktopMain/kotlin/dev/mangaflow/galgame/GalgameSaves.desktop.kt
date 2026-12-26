@@ -20,7 +20,12 @@ internal actual val galSaveBackupsAvailable: Boolean get() = galPlatformAvailabl
 internal actual suspend fun prepareGalSaveFolder(context: PlatformContext, game: GalGame, uri: String): String =
     withContext(Dispatchers.IO) { desktopGalSaveFolder(context, game, uri).toUri().toString() }
 
-internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): List<GalSaveBackup> =
+internal actual suspend fun galManagedFiles(context: PlatformContext, visibleGameIds: List<String>): GalManagedFiles? =
+    readGalManagedFiles(visibleGameIds) {
+        Path.of(context.dataRoot) to null
+    }
+
+internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory =
     withContext(Dispatchers.IO) { desktopGalSnapshots(context, gameId).list() }
 
 internal actual suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup =
@@ -32,17 +37,18 @@ internal actual suspend fun createGalSaveBackup(context: PlatformContext, game: 
 internal actual suspend fun restoreGalSaveBackup(
     context: PlatformContext,
     game: GalGame,
-    backupId: String,
-): GalSaveBackup? = withContext(Dispatchers.IO) {
+    confirmed: GalSaveBackup,
+): GalSaveBackup = withContext(Dispatchers.IO) {
     val target = desktopGalSaveFolder(context, game)
     val snapshots = desktopGalSnapshots(context, game.id)
-    val (backup, payload) = snapshots.payload(backupId)
+    val (backup, payload) = snapshots.payload(confirmed.id)
+    check(backup == confirmed) { "备份记录已变化，请刷新并重新确认。" }
     val staging = Files.createTempDirectory(target.parent, ".kayo-save-restore-")
     val oldFolder = staging.resolve("previous")
     var keepStaging = false
     try {
         val restored = Files.createDirectory(staging.resolve("restored"))
-        check(copyDesktopSave(payload, restored) == backup.fileCount) { "备份中的文件缺失，未更改当前存档。" }
+        check(copyDesktopSave(payload, restored).matches(backup)) { "备份中的文件数量或大小已变化，未更改当前存档。" }
         val protection = snapshots.create(preRestore = true) { copyDesktopSave(target, it) }
         currentCoroutineContext().ensureActive()
         Files.move(target, oldFolder, ATOMIC_MOVE)
@@ -85,7 +91,7 @@ private fun desktopGalSaveFolder(context: PlatformContext, game: GalGame, value:
     return selected
 }
 
-private suspend fun copyDesktopSave(source: Path, destination: Path): Int {
+private suspend fun copyDesktopSave(source: Path, destination: Path): GalSaveCopyLimit {
     val job = currentCoroutineContext()
     val limit = GalSaveCopyLimit()
     Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
@@ -121,5 +127,5 @@ private suspend fun copyDesktopSave(source: Path, destination: Path): Int {
             return FileVisitResult.CONTINUE
         }
     })
-    return limit.files
+    return limit
 }

@@ -42,18 +42,50 @@ class ReaderCatalogStore(private val context: Context) {
                         if (file.length() !in 1..MAX_FILE_BYTES) return@runCatching null
                         JSONObject(input.readText())
                     }
-                    val metadata = json.getJSONObject("manga")
-                    val manga = readManga(metadata).copy(sourceUuid = metadata.optString("sourceUuid"))
-                    if (manga.id != mangaId) return@runCatching null
-                    val array = json.getJSONArray("chapters")
-                    val chapters = (0 until array.length()).map { readChapter(array.getJSONObject(it)) }
-                        .distinctBy { it.id }.sortedBy { it.index }
-                    if (chapters.isEmpty()) null else MangaDetail(manga, chapters).also {
+                    decodeDirectory(mangaId, json)?.also {
                         remember(it, file.length(), generation, file.lastModified())
                     }
                 }.getOrNull()
                 loaded.takeIf { generation == state.epoch.get() && reusable(mangaId, fileFor(mangaId).lastModified()) }
                     ?.also { StorageCacheStore.get(context).noteCatalog(mangaId) }
+            }
+        }
+    }
+
+    private fun decodeDirectory(mangaId: String, json: JSONObject): MangaDetail? {
+        val metadata = json.getJSONObject("manga")
+        val manga = readManga(metadata).copy(sourceUuid = metadata.optString("sourceUuid"))
+        if (manga.id != mangaId) return null
+        val array = json.getJSONArray("chapters")
+        val chapters = (0 until array.length()).map { readChapter(array.getJSONObject(it)) }
+            .distinctBy { it.id }.sortedBy { it.index }
+        return if (chapters.isEmpty()) null else MangaDetail(manga, chapters)
+    }
+
+    /** Inspection must not renew reading recency, change LRU order, or restore a pending write. */
+    internal suspend fun inspect(mangaId: String): MangaDetail? = withContext(Dispatchers.IO) {
+        state.files.withLock {
+            synchronized(state.memoryLock) { state.memory[mangaId]?.detail }?.let { return@withLock it }
+            val file = fileFor(mangaId)
+            if (!canStoreOnDisk(mangaId) || catalogOwner(file) != mangaId ||
+                !reusable(mangaId, file.lastModified())) return@withLock null
+            runCatching { decodeDirectory(mangaId, JSONObject(file.readText())) }.getOrNull()
+        }
+    }
+
+    /** Ownership was resolved by the cache scan. Only copy labels for the sampled files. */
+    internal suspend fun storageTitles(items: List<StoredCacheItem>): Map<String, String> = withContext(Dispatchers.IO) {
+        state.files.withLock {
+            buildMap {
+                for (item in items) {
+                    if (item.resource.backend != CacheBackend.CATALOG) continue
+                    val id = item.resource.mangaId
+                    val owner = state.diskOwners[fileFor(id).path] ?: continue
+                    if (owner.id == id && owner.title.isNotBlank()) put(id, owner.title)
+                }
+                synchronized(state.memoryLock) {
+                    state.memory.forEach { (id, saved) -> put(id, saved.detail.manga.title) }
+                }
             }
         }
     }
@@ -97,6 +129,7 @@ class ReaderCatalogStore(private val context: Context) {
                             }
                             file.finishWrite(stream)
                             state.cacheFiles.changed(file.baseFile.name)
+                            state.diskOwners.remove(file.baseFile.path)
                             remember(detail, bytes.size.toLong(), generation)
                         } catch (failure: Exception) {
                             file.failWrite(stream)
@@ -211,9 +244,10 @@ class ReaderCatalogStore(private val context: Context) {
             File(file.path + ".new").exists() || File(file.path + ".bak").exists()) return@runCatching null
         val bytes = file.length()
         val modified = file.lastModified()
-        state.diskOwners[file.path]?.takeIf { it.first == bytes && it.second == modified }?.let { return@runCatching it.third }
-        JSONObject(file.readText()).getJSONObject("manga").getString("id").takeIf { it.isNotBlank() }?.also {
-            state.diskOwners[file.path] = Triple(bytes, modified, it)
+        state.diskOwners[file.path]?.takeIf { it.bytes == bytes && it.modified == modified }?.let { return@runCatching it.id }
+        val metadata = JSONObject(file.readText()).getJSONObject("manga")
+        metadata.getString("id").takeIf { it.isNotBlank() }?.also {
+            state.diskOwners[file.path] = DiskOwner(bytes, modified, it, metadata.optString("title").take(240))
         }
     }.getOrNull()
 
@@ -266,6 +300,7 @@ class ReaderCatalogStore(private val context: Context) {
         StorageCacheStore.get(context).protectedCatalog(mangaId) || contentCachePreferences(context).storeOnDisk
 
     private data class CachedCatalog(val detail: MangaDetail, val bytes: Long, val storedAt: Long)
+    private data class DiskOwner(val bytes: Long, val modified: Long, val id: String, val title: String)
     private class CatalogState(root: File) {
         val cacheFiles = AuxiliaryCacheFiles(root) { it.matches(Regex("[a-f0-9]{64}\\.json")) }
         val files = Mutex()
@@ -275,7 +310,7 @@ class ReaderCatalogStore(private val context: Context) {
         val memory = LinkedHashMap<String, CachedCatalog>()
         val writes = mutableMapOf<String, Long>()
         val memoryRevisions = mutableMapOf<String, Long>()
-        val diskOwners = mutableMapOf<String, Triple<Long, Long, String>>()
+        val diskOwners = mutableMapOf<String, DiskOwner>()
     }
 
     private companion object {

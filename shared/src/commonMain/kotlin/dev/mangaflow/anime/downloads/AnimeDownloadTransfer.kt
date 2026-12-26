@@ -118,6 +118,17 @@ internal suspend fun downloadAnimeResource(
         var expectedBytes: Long? = null
         var total: Long? = saved?.total
         var output: StorageOutput? = null
+        var replacingCheckpoint = false
+        // A 200 to a Range request may be an expired sign-in page, empty response or
+        // a full file we cannot store. Keep the previous validated checkpoint until a
+        // replacement actually passes the prefix and capacity checks.
+        fun beginWrite(append: Boolean) {
+            guard()
+            if (!append) check(!resumeFile.exists() || resumeFile.delete()) { "无法更新离线断点" }
+            output = partial.outputStream(append)
+            resume?.let { value -> writeAnimeJson(resumeFile, JSONObject().put("identity", value.identity)
+                .put("target", value.target).put("etag", value.etag).put("total", value.total ?: -1L)) }
+        }
         val prefix = Buffer()
         var checkedPrefix = offset > 0
         val request = Request.Builder().url(target).apply {
@@ -143,6 +154,7 @@ internal suspend fun downloadAnimeResource(
                         require(contentType !in setOf("text/html", "application/xhtml+xml", "application/dash+xml")) {
                             "来源返回了网页或不支持离线保存的 DASH 清单，请更换线路"
                         }
+                        replacingCheckpoint = response.code == 200 && resume != null
                         val rawLength = response.header("Content-Length")
                         val length = rawLength?.toLongOrNull()
                         if (rawLength != null && (length == null || length < 0)) throw InvalidAnimeRange("媒体长度无效")
@@ -159,24 +171,30 @@ internal suspend fun downloadAnimeResource(
                             expectedBytes = range.end - range.start + 1
                             total = range.total
                             resume = previous.copy(total = total)
-                            output = partial.outputStream(append = true)
                         } else {
                             if (response.header("Content-Range") != null) throw InvalidAnimeRange("完整媒体响应包含异常范围")
                             retained = 0
                             checkedPrefix = false
                             expectedBytes = length
                             total = length
-                            check(!resumeFile.exists() || resumeFile.delete()) { "无法更新离线断点" }
-                            output = partial.outputStream()
                             resume = response.header("ETag")?.trim()?.takeIf(::strongEtag)?.let {
                                 Resume(identity, animeDigest(target.toString()), it, total)
                             }
                         }
+                        val knownSize = asset.driveFile?.size
+                        check(knownSize == null || total == null || knownSize == total) {
+                            "网盘文件长度已变化，请刷新目录后重试"
+                        }
                         val space = directory.usableSpace
-                        check(space <= 0 || total == null || total!! - retained <= space) { "剩余空间不足以保存这集，请清理后继续" }
-                        resume?.let { value -> writeAnimeJson(resumeFile, JSONObject().put("identity", value.identity)
-                            .put("target", value.target).put("etag", value.etag).put("total", value.total ?: -1L)) }
-                        onProgress(retained, total)
+                        val reclaimable = if (response.code == 200) partial.length() else retained
+                        val expectedSize = total ?: knownSize
+                        check(space <= 0 || expectedSize == null || expectedSize - reclaimable <= space) {
+                            "剩余空间不足以保存这集，请清理后继续"
+                        }
+                        if (response.code == 206) {
+                            beginWrite(append = true)
+                            onProgress(retained, total)
+                        }
                         true
                     }
                 }, onChunk = { bytes, count ->
@@ -189,18 +207,21 @@ internal suspend fun downloadAnimeResource(
                             val buffered = prefix.readByteArray()
                             rejectRemotePlaylist(buffered, validateVideo)
                             sniffAnimeBytes(buffered, fragment = !validateVideo)
+                            beginWrite(append = false)
                             requireNotNull(output).write(buffered)
                             checkedPrefix = true
                         }
                     } else requireNotNull(output).write(bytes, 0, count)
                     received += count
-                    onProgress(retained + received, total)
+                    if (output != null) onProgress(retained + received, total)
                 }).also {
-                    if (prefix.size > 0 && output != null) {
+                    if (prefix.size > 0 && (expectedBytes == null || expectedBytes == received)) {
                         val buffered = prefix.readByteArray()
                         rejectRemotePlaylist(buffered, validateVideo)
                         sniffAnimeBytes(buffered, fragment = !validateVideo)
+                        beginWrite(append = false)
                         requireNotNull(output).write(buffered)
+                        onProgress(received, total)
                     }
                 }
             } finally {
@@ -211,6 +232,7 @@ internal suspend fun downloadAnimeResource(
             discard()
             throw hls
         } catch (invalid: InvalidAnimeRange) {
+            if (replacingCheckpoint && output == null) throw invalid
             discard(); resume = null
             if (restarted) throw invalid
             restarted = true
@@ -231,7 +253,7 @@ internal suspend fun downloadAnimeResource(
             else -> "媒体下载失败（HTTP ${response.code}），可稍后继续"
         } }
         check(expectedBytes == null || expectedBytes == received) { "媒体尚未传输完整，可继续下载；来源不支持续传时会重新下载" }
-        check(partial.length() > 0) { "来源返回了空媒体文件" }
+        check(output != null && partial.length() > 0) { "来源返回了空媒体文件" }
         val originalSize = asset.driveFile?.size
         if (originalSize != null && (total ?: partial.length()) != originalSize) {
             discard()

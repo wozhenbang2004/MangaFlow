@@ -1015,17 +1015,19 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         PlatformNotices.show("《${game.title.take(40)}》自动备份失败。$reason")
     }
 
-    suspend fun saveBackups(gameId: String): List<GalSaveBackup> = saveLock.withLock {
+    suspend fun saveBackups(gameId: String): GalSaveInventory = saveLock.withLock {
         readGalSaveBackups(context, gameId)
     }
 
     suspend fun createSaveBackup(gameId: String): GalSaveBackup =
         withSaveOperation(gameId) { createGalSaveBackup(context, it) }
 
-    suspend fun restoreSaveBackup(gameId: String, backupId: String, confirmedFolder: String): GalSaveBackup? =
-        withSaveOperation(gameId) {
-            check(it.saveFolderUri == confirmedFolder) { "存档目录已变化，请重新确认恢复位置。" }
-            restoreGalSaveBackup(context, it, backupId)
+    suspend fun restoreSaveBackup(confirmedGame: GalGame, confirmed: GalSaveBackup): GalSaveBackup =
+        withSaveOperation(confirmedGame.id) { current ->
+            check(current.saveFolderUri != null && current == confirmedGame) {
+                "游戏版本或存档目录已变化，请重新确认恢复位置。"
+            }
+            restoreGalSaveBackup(context, current, confirmed)
         }
 
     suspend fun exportSaveBackup(gameId: String, backupId: String, uri: String) =

@@ -773,6 +773,7 @@ private class DrawerAction(val target: DrawerValue, val destination: Section? = 
     val openExperience: Boolean = false, val startBranch: Boolean = false,
     val novelDestination: NovelTab? = null) {
     var revealUpdates = false
+    var revealGalStorage = false
     var rootCommitted by mutableStateOf(false)
     var pickedRow: SidebarDestination? = null
 }
@@ -1445,6 +1446,9 @@ private fun MangaFlowContent(
             }
             if (destinationSection != Section.NOVEL) requestedNovelName = null
             action.novelDestination?.let(::requestNovelTab)
+            if (action.revealGalStorage && destinationSection == Section.GALGAME && galPlatformAvailable && rootAvailable()) {
+                galNavigation.requestStorage()
+            }
             action.animeDestination?.let {
                 animeRequestedDestinationName = it.name
                 animeNavigationRequest++
@@ -3387,7 +3391,15 @@ private fun MangaFlowContent(
                                             model.services.mangaTracking.openWork(null)
                                             mangaTrackingOpen = true
                                         }) else null,
-                                        onOpenAnimeDownloads = { navigateAnime(AnimeWorkspaceDestination.DOWNLOADS) })
+                                        onOpenAnimeDownloads = { navigateAnime(AnimeWorkspaceDestination.DOWNLOADS) },
+                                        onOpenNovelDownloads = if (platformKind == PlatformKind.IOS) null else ({
+                                            drawerAction = DrawerAction(DrawerValue.Closed, Section.NOVEL, ContentProfile.ORDINARY,
+                                                novelDestination = NovelTab.DOWNLOADS)
+                                        }),
+                                        onOpenGalStorage = if (!galPlatformAvailable) null else ({
+                                            drawerAction = DrawerAction(DrawerValue.Closed, Section.GALGAME,
+                                                ContentProfile.GALGAME).apply { revealGalStorage = true }
+                                        }))
                                 }
                                 }
                                 }

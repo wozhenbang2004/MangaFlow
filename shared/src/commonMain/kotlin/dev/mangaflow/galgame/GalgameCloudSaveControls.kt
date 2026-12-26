@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -36,9 +37,12 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalCloudSaveControls(game: GalGame, library: GalGameLibrary, enabled: Boolean, refreshLocal: suspend () -> Unit) {
-    var open by remember(game.id) { mutableStateOf(false) }
-    MotionTextButton(onClick = { open = !open }) { Text(if (open) "收起云存档" else "WebDAV 云存档") }
-    if (!open) return
+    var expanded by remember(game.id) { mutableStateOf(false) }
+    var busy by remember(game.id) { mutableStateOf<String?>(null) }
+    MotionTextButton(onClick = { expanded = !expanded }, enabled = busy == null) {
+        Text(if (expanded) "收起云存档" else "WebDAV 云存档")
+    }
+    if (!expanded) return
 
     val context = LocalMangaContext.current
     val webdav = remember(context) { WebDavBackupStore.get(context) }
@@ -58,14 +62,13 @@ internal fun GalCloudSaveControls(game: GalGame, library: GalGameLibrary, enable
     val pairing = storedCode ?: defaultCode
     var showPairing by remember(key) { mutableStateOf(false) }
     var input by remember(key) { mutableStateOf("") }
-    var busy by remember(key) { mutableStateOf<String?>(null) }
     var job by remember(key) { mutableStateOf<Job?>(null) }
     var status by remember(key) { mutableStateOf("") }
     var failed by remember(key) { mutableStateOf(false) }
     var listing by remember(key, pairing, config.endpoint, config.remotePath, config.username) {
         mutableStateOf<GalCloudSaveListing?>(null)
     }
-    var showAll by remember(listing) { mutableStateOf(false) }
+    var page by remember(listing) { mutableStateOf(0) }
 
     LaunchedEffect(prefs, key) {
         try {
@@ -186,12 +189,15 @@ internal fun GalCloudSaveControls(game: GalGame, library: GalGameLibrary, enable
         style = MaterialTheme.typography.bodySmall)
 
     listing?.let { current ->
-        val visible = if (showAll) current.versions else current.versions.take(8)
+        val size = current.versions.size
+        val pages = ((size + 7) / 8).coerceAtLeast(1)
+        val index = page.coerceIn(0, pages - 1)
+        val visible = current.versions.subList(index * 8, minOf(size, (index + 1) * 8))
         for (version in visible) {
             val time = formatInstantMillis(version.uploadedAt, "yyyy-MM-dd HH:mm:ss")
-            val size = version.size?.let { " · ${galCloudSaveSize(it)}" }.orEmpty()
+            val amount = version.size?.let { " · ${galTransferAmount(it)}" }.orEmpty()
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("$time$size", style = MaterialTheme.typography.bodySmall)
+                Text("$time$amount", style = MaterialTheme.typography.bodySmall)
                 MotionTextButton(onClick = {
                     runCloud("正在下载并校验云存档…") {
                         library.withSaveOperation(game.id) { entry -> importGalCloudSave(context, entry, current, version, pairing) }
@@ -201,14 +207,11 @@ internal fun GalCloudSaveControls(game: GalGame, library: GalGameLibrary, enable
                 }, enabled = canAct) { Text("导入到本机") }
             }
         }
-        if (current.versions.size > 8 && !showAll) {
-            MotionTextButton(onClick = { showAll = true }) { Text("显示最近 ${current.versions.size} 个版本") }
+        if (pages > 1) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            MotionTextButton(onClick = { page = index - 1 }, enabled = busy == null && index > 0) { Text("上一页") }
+            Text("${index + 1} / $pages · $size 份", style = MaterialTheme.typography.labelLarge)
+            MotionTextButton(onClick = { page = index + 1 }, enabled = busy == null && index + 1 < pages) { Text("下一页") }
         }
     }
-}
-
-private fun galCloudSaveSize(bytes: Long): String = when {
-    bytes >= 1024L * 1024 -> "${bytes / (1024 * 1024)} MiB"
-    bytes >= 1024 -> "${bytes / 1024} KiB"
-    else -> "$bytes B"
 }

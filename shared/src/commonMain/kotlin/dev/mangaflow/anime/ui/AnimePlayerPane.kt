@@ -94,6 +94,9 @@ import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.player.*
+import dev.mangaflow.anime.downloads.AnimeDownloadEntry
+import dev.mangaflow.anime.downloads.AnimeOfflineSeries
+import dev.mangaflow.anime.downloads.represents
 import dev.mangaflow.enhancement.ui.AnimeEnhancementDock
 import dev.mangaflow.enhancement.ui.AndroidAnimeEnhancementButton
 import dev.mangaflow.platform.LocalMangaContext
@@ -254,6 +257,16 @@ internal fun AnimePlayerPane(
         ?: detail?.let { controller.currentPlaybackEpisode(it.subject.id, state.selectedEpisodeId) }
     val target = state.playbackTarget
     val episode = target?.episode ?: activeEpisode
+    val series = controller.offlineSeries(state)
+    // Keep progress samples from unrelated downloads out of the player composition.
+    val local = if (series == null || detail == null) null else {
+        val originals by controller.downloads.playable.collectAsStateWithLifecycle()
+        remember(series, detail, originals) {
+            series.choices(originals).filter { (id, row) ->
+                detail.episodesById[id]?.let(row::represents) == true
+            }
+        }
+    }
     val offeredPosition by controller.resumeOffer.collectAsStateWithLifecycle()
     val resumeOffer = offeredPosition?.takeIf { offer ->
         target == null && !state.resolving && detail?.subject?.id == offer.subjectId &&
@@ -307,12 +320,14 @@ internal fun AnimePlayerPane(
     val previous = ordered.getOrNull(index - 1).takeIf { index > 0 }
     val next = ordered.getOrNull(index + 1).takeIf { index >= 0 }
     fun upcoming(candidate: AnimeEpisode?): Boolean = candidate != null && !candidate.airDate.isNullOrBlank() &&
-        controller.episodeAvailability(candidate.id, state) == AnimeEpisodeAvailability.UPCOMING
-    val nextUpcoming = remember(next, state, playback.ended) { upcoming(next) }
-    val previousUpcoming = remember(previous, state) { upcoming(previous) }
+        local?.containsKey(candidate.id) != true && controller.episodeAvailability(candidate.id, state) == AnimeEpisodeAvailability.UPCOMING
+    val nextUpcoming = remember(next, state, local, playback.ended) { upcoming(next) }
+    val previousUpcoming = remember(previous, state, local) { upcoming(previous) }
     val playerFailure = playback.error ?: if (playback.phase == AnimePlayerPhase.ERROR)
         "播放器未能准备视频，请重试或选择其他来源。" else null
-    val playbackSource = currentOption?.sourceName ?: "离线播放".takeIf { showingCurrentPlayback }
+    val playbackSource = currentOption?.sourceName ?: if (!showingCurrentPlayback) null else
+        series?.original?.let { row -> listOf("离线", row.sourceName, row.edition)
+            .filter { it.isNotBlank() }.distinct().joinToString(" · ") } ?: "本机视频"
     val incident = target?.failure ?: playerFailure?.let { message -> currentOption?.let {
         AnimePlaybackFailure(it.sourceId, it.sourceName, "播放视频", message)
     } }
@@ -357,14 +372,22 @@ internal fun AnimePlayerPane(
     var locked by rememberSaveable { mutableStateOf(false) }
     var episodesVisible by rememberSaveable { mutableStateOf(true) }
     var watchingTab by rememberSaveable(detail?.subject?.id) { mutableIntStateOf(0) }
-    LaunchedEffect(controller, detail?.subject?.id, controller.relatedSourceVisit, active, watchingTab, state.libraryReadUnavailable) {
-        if (active && detail != null && !state.libraryReadUnavailable) controller.ensureDetailInformation(detail.subject.id)
-    }
     val episodeListState = key(detail?.subject?.id) { rememberSaveableStateHolder() }
     var watchPanelOpen by remember { mutableStateOf(false) }
     var watchPanelPresent by remember { mutableStateOf(false) }
     val episodeOwner = controller.relatedSourceVisit
     var queuedEpisode by remember(episodeOwner) { mutableStateOf<AnimeEpisode?>(null) }
+    var queuedSeries by remember(episodeOwner) { mutableStateOf<AnimeOfflineSeries?>(null) }
+    var queuedOriginal by remember(episodeOwner) { mutableStateOf<AnimeDownloadEntry?>(null) }
+    fun selectEpisode(candidate: AnimeEpisode, owner: AnimeOfflineSeries?, original: AnimeDownloadEntry?) {
+        if (controller.offlineSeries(controller.state.value) !== owner) return
+        when {
+            owner == null -> onEpisode(candidate)
+            original == null -> onSources(candidate)
+            else -> controller.playOfflineEpisode(owner, candidate, original)
+        }
+    }
+    fun selectShown(candidate: AnimeEpisode) = selectEpisode(candidate, series, local?.get(candidate.id))
     var queuedLine by remember(episodeOwner) { mutableStateOf<AnimeEpisode?>(null) }
     var readingsVisible by rememberSaveable { mutableStateOf(false) }
     var holdingFast by remember { mutableStateOf(false) }
@@ -657,7 +680,7 @@ internal fun AnimePlayerPane(
         }
         if (neighbor == null || neighbor.id != candidate.id) return false
         interact()
-        onEpisode(neighbor)
+        selectShown(neighbor)
         return true
     }
     fun seek(delta: Long, keyRepeat: Boolean = false) {
@@ -913,6 +936,13 @@ internal fun AnimePlayerPane(
                 else (maxWidth * .29f).coerceIn(234.dp, 340.dp)
             val videoWidth = if (fillVideo || !sideBySide) maxWidth else maxWidth - railWidth
             val inlineWatching = !browsing && !fillVideo && episodesVisible && (sideBySide || !desktop && room >= 380.dp)
+            // A local episode list is self-contained. Fetch optional comments and
+            // related information only when the viewer actually opens those tabs.
+            val wantsInformation = series == null || watchingTab != 0 && (inlineWatching || watchPanelOpen)
+            LaunchedEffect(controller, detail?.subject?.id, episodeOwner, active, wantsInformation, state.libraryReadUnavailable) {
+                if (active && detail != null && wantsInformation && !state.libraryReadUnavailable)
+                    controller.ensureDetailInformation(detail.subject.id)
+            }
             LaunchedEffect(active, showChrome, focusChromeOnReveal, chromeMounted, panelPresent, obscured, windowInfo.isWindowFocused,
                 playback.inPictureInPicture, inlineWatching, detail == null) {
                 val destination = focusChromeOnReveal ?: return@LaunchedEffect
@@ -1064,7 +1094,8 @@ internal fun AnimePlayerPane(
                             hasAudioAlternative = hasAudioAlternative,
                             canChooseSource = episode != null && !compactStage, canRetry = canRetry,
                             compact = videoHeight - statusTop - statusBottom < 196.dp,
-                            next = next, nextUpcoming = nextUpcoming, onRetry = onRetry, onSources = ::showSources, onEpisode = { chooseAdjacent(it) },
+                            next = next, nextUpcoming = nextUpcoming, nextLocal = next?.let { local?.containsKey(it.id) },
+                            onRetry = onRetry, onSources = ::showSources, onEpisode = { chooseAdjacent(it) },
                             onKeepPlayback = onKeepPlayback,
                             canKeepPlayback = playback.phase == AnimePlayerPhase.READY && (state.resolving || resolutionError != null),
                             onRestorePlayback = onRestorePlayback, canRestorePlayback = state.canRestorePlayback,
@@ -1410,7 +1441,7 @@ internal fun AnimePlayerPane(
                         .padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 9.dp), cornerRadius = 19.dp,
                         inWorkspace = windowGlass) {
                         AnimeWatchingPane(state, episode, delivery, playbackSource, controller, backdrop, watchingTab,
-                            { watchingTab = it }, episodeListState, onEpisode, { onSources(it) },
+                            { watchingTab = it }, episodeListState, local?.keys, ::selectShown, { onSources(it) },
                             active && inlineWatching && !obscured && !settingsPresent, true, Modifier.fillMaxSize())
                     }
                 }
@@ -1422,10 +1453,10 @@ internal fun AnimePlayerPane(
                 if (desktop) DesktopGradientPanel(episodePanel.padding(horizontal = 9.dp, vertical = 5.dp), cornerRadius = 19.dp,
                     inWorkspace = windowGlass) {
                     AnimeWatchingPane(state, episode, delivery, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
-                        episodeListState, onEpisode, { onSources(it) }, active && !obscured && !settingsPresent,
+                        episodeListState, local?.keys, ::selectShown, { onSources(it) }, active && !obscured && !settingsPresent,
                         sideBySide, Modifier.fillMaxSize())
                 } else AnimeWatchingPane(state, episode, delivery, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
-                    episodeListState, onEpisode, { onSources(it) }, active && !obscured && !settingsPresent,
+                    episodeListState, local?.keys, ::selectShown, { onSources(it) }, active && !obscured && !settingsPresent,
                     false, episodePanel.background(colors.surface))
             }
             if (locked && !playback.inPictureInPicture) AnimePlaybackSurface(artwork, Modifier.align(Alignment.CenterStart)
@@ -1458,16 +1489,23 @@ internal fun AnimePlayerPane(
                 }
                 val requestedLine = queuedLine?.let(::resolve)
                 val requestedEpisode = queuedEpisode?.let(::resolve)
+                val selectedSeries = queuedSeries
+                val selectedOriginal = queuedOriginal
+                queuedSeries = null
+                queuedOriginal = null
                 queuedLine = null
                 queuedEpisode = null
                 if (active && !obscured && !playback.inPictureInPicture) {
                     if (requestedLine != null) onSources(requestedLine)
-                    else if (requestedEpisode != null) onEpisode(requestedEpisode)
+                    else if (requestedEpisode != null) selectEpisode(requestedEpisode, selectedSeries, selectedOriginal)
                     else if (wasPresent) interact()
                 }
             }, maximumWidth = 456.dp, onWindowBack = { watchPanelOpen = false; interact() }, inlineDesktop = desktop) {
-            AnimeWatchingPane(state, episode, delivery, playbackSource, controller, backdrop, watchingTab, { watchingTab = it }, episodeListState,
+            AnimeWatchingPane(state, episode, delivery, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
+                episodeListState, local?.keys,
                 onEpisode = { if (watchPanelOpen && controller.relatedSourceVisit == episodeOwner) {
+                    queuedSeries = series
+                    queuedOriginal = local?.get(it.id)
                     queuedEpisode = it
                     watchPanelOpen = false
                 } },
@@ -1581,7 +1619,7 @@ private fun AnimePlaybackCaption(episode: AnimeEpisode, delivery: AnimeEpisodeDe
 private fun AnimeWatchingPane(
     state: AnimeScreenState, episode: AnimeEpisode?, delivery: AnimeEpisodeDelivery?,
     sourceName: String?, controller: AnimeController, backdrop: HazeState,
-    tab: Int, onTabChange: (Int) -> Unit, episodeListState: SaveableStateHolder,
+    tab: Int, onTabChange: (Int) -> Unit, episodeListState: SaveableStateHolder, localEpisodes: Set<String>?,
     onEpisode: (AnimeEpisode) -> Unit, onSources: (AnimeEpisode) -> Unit, active: Boolean,
     rail: Boolean, modifier: Modifier = Modifier, queuedEpisode: AnimeEpisode? = null, onClose: (() -> Unit)? = null,
 ) {
@@ -1640,7 +1678,7 @@ private fun AnimeWatchingPane(
                 val queued = queuedEpisode?.takeIf { it.subjectId == detail?.subject?.id }
                 if (item == 0) AnimePlayerEpisodes(detail?.episodes.orEmpty(), queued?.id ?: episode?.id,
                     if (queued != null) AnimeEpisodeDelivery.REQUESTED else delivery,
-                    entry?.completedEpisodeIds.orEmpty(), onEpisode, episodeProgress = state.episodeProgress,
+                    entry?.completedEpisodeIds.orEmpty(), onEpisode, episodeProgress = state.episodeProgress, localEpisodes = localEpisodes,
                     episodeAvailability = { controller.episodeAvailability(it, state) },
                     onSources = onSources, active = paneActive, desktopRail = rail, modifier = Modifier.fillMaxSize())
                 else if (item == 2) AnimeWatchingSynopsis(state, episode, entry, controller, paneActive)
@@ -1720,7 +1758,7 @@ private fun AnimeVideoStatus(
     resolving: Boolean, recoveringHere: Boolean, autoMatching: Boolean, sourceName: String?, failure: String?,
     incident: AnimePlaybackFailure?,
     playback: AnimePlaybackChrome, hasAudioAlternative: Boolean, canChooseSource: Boolean, canRetry: Boolean,
-    compact: Boolean, next: AnimeEpisode?, nextUpcoming: Boolean,
+    compact: Boolean, next: AnimeEpisode?, nextUpcoming: Boolean, nextLocal: Boolean?,
     onRetry: () -> Unit, onSources: () -> Unit, onEpisode: (AnimeEpisode) -> Unit,
     onKeepPlayback: () -> Unit, canKeepPlayback: Boolean, onRestorePlayback: () -> Unit, canRestorePlayback: Boolean,
 ) {
@@ -1835,8 +1873,12 @@ private fun AnimeVideoStatus(
                     modifier = Modifier.heightIn(min = 44.dp)) {
                     Icon(Icons.Outlined.SkipNext, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text(if (nextUpcoming) "查看${animeEpisodeLabel(next)} · 尚未放送" else "播放${animeEpisodeLabel(next)}",
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(when {
+                        nextUpcoming -> "查看${animeEpisodeLabel(next)} · 尚未放送"
+                        nextLocal == false -> "为${animeEpisodeLabel(next)}选择来源"
+                        nextLocal == true -> "离线播放${animeEpisodeLabel(next)}"
+                        else -> "播放${animeEpisodeLabel(next)}"
+                    }, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -2344,7 +2386,7 @@ internal fun animeBytes(bytes: Long): String = when {
 @Composable
 private fun AnimePlayerEpisodes(
     episodes: List<AnimeEpisode>, currentId: String?, delivery: AnimeEpisodeDelivery?, completed: Set<String>,
-    onEpisode: (AnimeEpisode) -> Unit, episodeProgress: Map<String, AnimeWatchProgress>,
+    onEpisode: (AnimeEpisode) -> Unit, episodeProgress: Map<String, AnimeWatchProgress>, localEpisodes: Set<String>?,
     episodeAvailability: (String) -> AnimeEpisodeAvailability,
     onSources: (AnimeEpisode) -> Unit,
     active: Boolean, desktopRail: Boolean, modifier: Modifier = Modifier,
@@ -2558,7 +2600,9 @@ private fun AnimePlayerEpisodes(
                             action = if (term.isNotBlank()) "清除查找" else null, onAction = { query = "" })
                     }
                     items(shown, key = { it.id }, contentType = { "episode" }) { episode ->
-                        AnimeEpisodeTile(episode, availability = episodeAvailability(episode.id),
+                        val saved = localEpisodes?.contains(episode.id)
+                        AnimeEpisodeTile(episode, availability = if (saved == true) AnimeEpisodeAvailability.MATCHED
+                            else episodeAvailability(episode.id), localAvailable = saved,
                             progress = episodeProgress[episode.id]?.takeIf { it.subjectId == episode.subjectId },
                             watched = episode.id in completed,
                             selectionLabel = (delivery?.label ?: "当前集").takeIf { episode.id == currentId },

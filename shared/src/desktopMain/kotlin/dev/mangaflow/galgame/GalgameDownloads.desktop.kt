@@ -142,8 +142,11 @@ internal actual suspend fun downloadGalPackage(
     }
 }
 
-internal actual suspend fun galDownloadedFileAvailable(context: PlatformContext, file: GalDownloadedFile): Boolean =
-    withContext(Dispatchers.IO) { readableGalPackage(context, file) != null }
+internal actual suspend fun inspectGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): GalPackageInfo? =
+    withContext(Dispatchers.IO) {
+        val path = readableGalPackage(context, file) ?: return@withContext null
+        runCatching { Files.size(path) }.getOrNull()?.takeIf { it > 0L }?.let { GalPackageInfo(it) }
+    }
 
 internal actual fun openGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): Boolean = runCatching {
     if (galBinaryPlatform(file.fileName) != GalDownloadPlatform.WINDOWS ||

@@ -25,6 +25,8 @@ import dev.mangaflow.anime.downloads.AnimeDownloadEnqueueResult
 import dev.mangaflow.anime.downloads.AnimeDownloadPostAction
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.anime.downloads.AnimeDownloadEntry
+import dev.mangaflow.anime.downloads.AnimeOfflineSeries
+import dev.mangaflow.anime.downloads.represents
 import dev.mangaflow.anime.downloads.AnimeEpisodeDownloadChoice
 import dev.mangaflow.anime.downloads.AnimeEpisodeDownloadTarget
 import dev.mangaflow.anime.downloads.animeOfflineDownloadChoices
@@ -494,6 +496,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val intent: PlaybackIntentTiming? = null,
         val sourceRevision: String? = null,
         val localMedia: AnimeLocalMedia? = null,
+        val offlineSeries: AnimeOfflineSeries? = null,
         val resumeLineKey: String? = null,
         var endedSaved: Boolean = false,
         var endActionHandled: Boolean = false,
@@ -558,6 +561,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val preservedTimeline: ResumeTimeline? = null,
         val savedResumeInput: SavedResumeInput? = null,
         val pendingRecoverySeek: RecoveryPoint? = null,
+        val offlineSeries: AnimeOfflineSeries? = null,
     )
     private data class StalledStartup(val owner: ActivePlayback, val timeline: Long,
         val resolveGeneration: Long, val originResponded: Boolean)
@@ -1554,12 +1558,37 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
-    internal fun historyDownloadGeneration(subjectId: String, row: AnimeWatchProgress): String? {
-        val downloadId = row.localDownloadId ?: return null
-        return downloads.state.value.entries.firstOrNull { it.id == downloadId &&
+    private fun historyOriginal(subjectId: String, row: AnimeWatchProgress, rows: List<AnimeDownloadEntry>) =
+        rows.firstOrNull { it.id == row.localDownloadId && it.completedGeneration != null &&
             it.status == AnimeDownloadStatus.COMPLETED && it.subject.id == subjectId &&
             it.episode.subjectId == subjectId && it.episode.id == row.episodeId &&
-            it.assetId == row.assetId && it.sourceId == row.sourceId }?.completedGeneration
+            it.assetId == row.assetId && it.sourceId == row.sourceId }
+
+    internal fun historyDownloadGeneration(subjectId: String, row: AnimeWatchProgress): String? =
+        if (row.localDownloadId == null) null else historyOriginal(subjectId, row, downloads.state.value.entries)?.completedGeneration
+
+    internal data class OfflineContinuation(val previous: AnimeWatchProgress, val previousGeneration: String,
+        val next: AnimeDownloadEntry)
+
+    /** A fresh next episode has no watch position yet. A completed local predecessor
+     * can authorize only the unique successor in the same edition, never a stream. */
+    internal fun offlineContinuation(subjectId: String, previous: AnimeWatchProgress,
+        rows: List<AnimeDownloadEntry>): OfflineContinuation? {
+        if (!previous.completed || previous.localDownloadId == null ||
+            previous.subjectId.isNotBlank() && previous.subjectId != subjectId) return null
+        val stored = library.loadedReadableSnapshot() ?: return null
+        val entry = stored.entries[subjectId]?.takeIf { it.resume == previous } ?: return null
+        val original = historyOriginal(subjectId, previous, rows) ?: return null
+        val catalogue = mutableState.value.detail?.takeIf { it.subject.id == subjectId && it.episodes.isNotEmpty() }
+            ?: entry.catalogDetail?.takeIf { it.episodes.isNotEmpty() }
+        val target = continuationTarget(subjectId, previous)?.takeIf { it.followsCompleted }?.episode ?: return null
+        if (target.id in stored.progress || target.id in stored.legacyResumeOffsets || target.id in entry.completedEpisodeIds) return null
+        if (catalogue != null && (catalogue.episodes.singleOrNull { it.id == previous.episodeId }?.let(original::represents) != true ||
+                !catalogue.ownsResumeEpisode(subjectId, target.id))) return null
+        val series = AnimeOfflineSeries(original, filesOnly = catalogue == null)
+        if (!series.canAdvance(target, catalogue?.episodes ?: series.localEpisodes(rows))) return null
+        val next = series.choices(rows)[target.id]?.takeIf { it.represents(target) } ?: return null
+        return OfflineContinuation(previous, original.completedGeneration ?: return null, next)
     }
 
     internal fun historyChoiceCurrent(subjectId: String, row: AnimeWatchProgress, epoch: Long,
@@ -1587,10 +1616,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val entry = library.state.value.entries[subjectId] ?: return
         val progress = entry.resume
         if (progress == null) { openDetail(entry.subject, null); return }
-        val target = continuationEpisode(subjectId)
+        val continuation = continuationTarget(subjectId, progress)
+        val target = continuation?.episode
         val completed = progress.completed
-        if (target != null && completed) {
+        if (completed && progress.localDownloadId != null && continuation?.followsCompleted == false) {
+            openHistoryDownload(entry, progress)
+        } else if (target != null && completed) {
             resumeEpisode(subjectId, target.id)
+        } else if (completed && progress.localDownloadId != null) {
+            openDetail(entry.subject, null)
+            notice("暂未找到同一版本的下一集离线文件，请核对下载或手动选集。")
         } else if (!completed && progress.localDownloadId != null) {
             openHistoryDownload(entry, progress)
         } else if (!completed) {
@@ -1612,9 +1647,19 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal fun continuationTarget(subjectId: String, expectedResume: AnimeWatchProgress? = null): ContinuationTarget? {
         val stored = library.state.value
         val entry = stored.entries[subjectId]
-        val detail = mutableState.value.detail?.takeIf { it.subject.id == subjectId } ?: entry?.catalogDetail
-            ?: return null
+        val detail = mutableState.value.detail?.takeIf { it.subject.id == subjectId && it.episodes.isNotEmpty() }
+            ?: entry?.catalogDetail?.takeIf { it.episodes.isNotEmpty() }
         val resume = entry?.resume
+        if (detail == null) {
+            if (resume == null || !resume.completed || resume.localDownloadId == null ||
+                resume.subjectId != subjectId || expectedResume != null && expectedResume != resume) return null
+            val rows = downloads.state.value.entries
+            val origin = historyOriginal(subjectId, resume, rows) ?: return null
+            val series = AnimeOfflineSeries(origin, filesOnly = true)
+            val local = series.localEpisodes(rows)
+            val next = local.singleOrNull { it.kind == origin.episode.kind && it.number == origin.episode.number + 1.0 }
+            return next?.takeIf { series.canAdvance(it, local) }?.let { ContinuationTarget(it, followsCompleted = true) }
+        }
         if (detail.subject.id != subjectId || (expectedResume != null && resume != expectedResume)) return null
         if (resume == null) return (detail.episodes.firstOrNull { it.kind == AnimeEpisodeKind.MAIN &&
             it.id !in entry?.completedEpisodeIds.orEmpty() } ?: detail.episodes.firstOrNull())?.let { ContinuationTarget(it) }
@@ -1650,6 +1695,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             openHistoryDownload(entry, offline)
             return
         }
+        val previous = entry.resume
+        if (progress == null && previous?.completed == true && previous.localDownloadId != null &&
+            continuationTarget(subjectId, previous)?.let { it.followsCompleted && it.episode.id == episodeId } == true) {
+            val target = offlineContinuation(subjectId, previous, downloads.state.value.entries)
+            if (target == null || target.next.episode.id != episodeId) {
+                if (current == null) openDetail(entry.subject, null, visitedDetail = catalogue)
+                notice("未找到同一版本的下一集离线文件，请核对下载或另选来源。")
+            } else resumeOfflineContinuation(target)
+            return
+        }
         if (savedResumeInput(subjectId, episodeId) != null) {
             if (current == null) openDetail(entry.subject, null, visitedDetail = catalogue)
             if (startSavedResume(subjectId, episodeId)) return
@@ -1660,6 +1715,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (liveEpisode != null) playEpisode(liveEpisode.id, exactSavedPosition = true,
             resumeCheckpoint = progress?.takeIf { it.episodeId != liveEpisode.id })
         else openDetail(entry.subject, episodeId, visitedDetail = catalogue)
+    }
+
+    internal fun resumeOfflineContinuation(target: OfflineContinuation) {
+        val expected = target.next.completedGeneration ?: return
+        openDownload(target.next.id, null, expectedOriginal = expected, following = target)
     }
 
     /** A visible catalogue without this exact episode must not mask the last saved one. */
@@ -5762,6 +5822,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val generation = autoPlayGeneration
         ++resolveGeneration
         resolveJob?.cancel()
+        if (downloadsOwner.isInitialized()) downloads.protectPlayback(active?.localMedia?.downloadId)
         pending = null
         cancelPendingResume()
         val exactSavedPosition = hasExactSavedPosition(episode)
@@ -5945,6 +6006,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         addresses?.expiry = null
         val generation = ++resolveGeneration
         resolveJob?.cancel()
+        if (downloadsOwner.isInitialized()) downloads.protectPlayback(active?.localMedia?.downloadId)
         val retainedLines = if (canTryAlternatives) options + selected else listOf(selected)
         val candidateKeys = retainedLines.mapNotNull { playbackHistoryKey(detail.subject.id, episodeId, it) }.toSet()
         addresses?.requests?.entries?.removeAll { (key, request) ->
@@ -6506,6 +6568,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         ++resolveGeneration
         resolveJob?.cancel()
         resolveJob = null
+        if (downloadsOwner.isInitialized()) downloads.protectPlayback(active?.localMedia?.downloadId)
         if (keepOpening == null || openingAddresses !== keepOpening) releaseOpeningAddresses()
         if (keepSavedResume == null || savedResumeOpening !== keepSavedResume) releaseSavedResume()
         resolvingSourceId = null
@@ -6817,9 +6880,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         return true
     }
 
-    private fun validCandidate(choice: PendingPlayback, respectFixedSource: Boolean = true): Boolean =
-        choice.localMedia != null ||
-            (choice.option.sourceId == CLOUD_SHARE_SOURCE && choice.asset.sourceId == CLOUD_SHARE_SOURCE &&
+    private fun validCandidate(choice: PendingPlayback, respectFixedSource: Boolean = true): Boolean {
+        if (choice.localMedia != null) {
+            val original = choice.offlineSeries?.original ?: return true
+            return downloads.state.value.entries.any {
+                it.id == original.id && it.status == AnimeDownloadStatus.COMPLETED &&
+                    it.completedGeneration == original.completedGeneration
+            }
+        }
+        return (choice.option.sourceId == CLOUD_SHARE_SOURCE && choice.asset.sourceId == CLOUD_SHARE_SOURCE &&
                 choice.option.episode.id == choice.asset.sourceEpisodeId && choice.asset.episodeId == choice.episode.id &&
                 choice.asset.route == cloud?.route() &&
                 mutableState.value.detail?.ownsResumeEpisode(choice.detail.subject.id, choice.episode.id) == true) ||
@@ -6841,6 +6910,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 input.checkpoint.episodeId == choice.episode.id && input.checkpoint.assetId == choice.asset.id &&
                 input.checkpoint.sourceId == choice.option.sourceId }
                 ?: (currentPlaybackLine(choice.episode.id, choice.option) != null))
+    }
 
     private fun playbackResumeLineKey(choice: PendingPlayback): String? {
         if (choice.localMedia != null || choice.option.sourceId != choice.asset.sourceId ||
@@ -6918,7 +6988,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 libraryState.clearedHistoryAt[choice.detail.subject.id]),
             intent = playbackIntent?.takeIf { it.subjectId == choice.detail.subject.id && it.episodeId == choice.episode.id }
                 ?: recovering?.takeUnless { it.playbackStarted }?.intent?.takeIf { it.fromBeginning },
-            sourceRevision = choice.sourceRevision, localMedia = choice.localMedia,
+            sourceRevision = choice.sourceRevision, localMedia = choice.localMedia, offlineSeries = choice.offlineSeries,
             openingSkipped = position > 0L || choice.preservedTimeline != null,
             resumeLineKey = playbackResumeLineKey(choice),
             automaticIntent = choice.automaticIntent, explicitResolutionId = choice.resolutionId,
@@ -6932,6 +7002,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }.orEmpty(),
             healthNetwork = healthNetwork,
             healthPreferredHeight = choice.preferredHeight ?: mutableState.value.settings.preferredSourceHeight)
+        if (downloadsOwner.isInitialized()) downloads.protectPlayback(active?.localMedia?.downloadId)
         active?.let { owner ->
             if (explicitOriginalFallback) owner.originalFallbackRequest = choice.generation
             val session = "anime:${owner.asset.id}:${owner.playerGeneration}"
@@ -6997,7 +7068,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val choice = PendingPlayback(previous.detail, previous.episode, previous.option, previous.asset,
             receipt.positionMs, resolveGeneration, previous.sourceRevision, receipt.playWhenReady,
             resolutionId = previous.explicitResolutionId, localMedia = previous.localMedia, useSourceStart = false,
-            automaticIntent = previous.automaticIntent, preservedTimeline = previous.preservedTimeline)
+            automaticIntent = previous.automaticIntent, preservedTimeline = previous.preservedTimeline,
+            offlineSeries = previous.offlineSeries)
         if (previous.detail.subject.id != mutableState.value.detail?.subject?.id ||
             previous.libraryEpoch != library.state.value.restoreEpoch ||
             !validCandidate(choice, respectFixedSource = false)) return false
@@ -7155,7 +7227,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         mutableResumeOffer.value = null
         danmaku.setContext(null)
         playerInstance?.stop()
-        if (downloadsOwner.isInitialized()) downloads.setPlaybackBusy(false)
+        if (downloadsOwner.isInitialized()) {
+            downloads.protectPlayback(null)
+            downloads.setPlaybackBusy(false)
+        }
         mutableState.update { it.copy(selectedEpisodeId = null, playbackResolutions = emptyList(),
             selectedResolutionId = null, canRestorePlayback = false, sourceDanmakuAvailable = false,
             selectedPlaybackOption = null, playbackFirstFrameMs = null, playbackIntentFirstFrameMs = null,
@@ -7428,8 +7503,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 if (snapshot.phase == AnimePlayerPhase.ERROR) {
                     if (owner.localMedia?.enhancedVersion == true && !owner.recoveryHandled) {
                         owner.recoveryHandled = true
-                        openDownload(owner.localMedia.downloadId, fallback = null, useOriginal = true)
-                        notice("增强版本播放失败，已切回保留的原始视频")
+                        openDownload(owner.localMedia.downloadId, fallback = null, useOriginal = true,
+                            expectedOriginal = owner.offlineSeries?.original?.completedGeneration)
+                        notice("增强版本播放失败，正在打开原始视频")
                         return@collect
                     }
                     val historyKey = playbackHistoryKey(owner.detail.subject.id, owner.episode.id, owner.option)
@@ -7520,7 +7596,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     else if (mutableState.value.settings.autoPlayNext && mutableState.value.playbackTarget == null &&
                         !mutableState.value.resolving && pending == null && maySavePlaybackPosition(owner, snapshot) &&
                         (foreground || mutableState.value.settings.backgroundAudio || snapshot.inPictureInPicture)) {
-                        nextEpisode(owner)?.let { next -> playEpisode(next.id) }
+                        nextEpisode(owner)?.let { next ->
+                            if (owner.localMedia == null) playEpisode(next.id)
+                            else playNextOffline(owner, next)
+                        }
                     }
                 }
             }
@@ -7570,13 +7649,42 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
+    internal fun offlineSeries(screen: AnimeScreenState): AnimeOfflineSeries? = active?.takeIf {
+        it.localMedia != null && it.detail.subject.id == screen.detail?.subject?.id &&
+            it.episode.id == screen.selectedEpisodeId && screen.playbackTarget == null
+    }?.offlineSeries
+
+    private fun playNextOffline(owner: ActivePlayback, next: AnimeEpisode) {
+        val series = owner.offlineSeries ?: return
+        if (!series.canAdvance(next, owner.detail.episodes)) return
+        val row = series.choices(downloads.state.value.entries)[next.id] ?: return
+        playOfflineEpisode(series, next, row)
+    }
+
+    internal fun playOfflineEpisode(series: AnimeOfflineSeries, episode: AnimeEpisode, selected: AnimeDownloadEntry) {
+        val screen = mutableState.value
+        val owner = active ?: return
+        if (offlineSeries(screen) !== series || screen.resolving || screen.pendingPlayback != null ||
+            owner.libraryEpoch != library.state.value.restoreEpoch ||
+            screen.detail?.episodes?.singleOrNull { it.id == episode.id } != episode) return
+        val current = series.choices(downloads.state.value.entries)[episode.id]
+        if (current == null || !current.represents(episode) || current.id != selected.id ||
+            current.completedGeneration != selected.completedGeneration || current.completedGeneration == null) {
+            notice("本集离线版本已变化，请从下载列表重新选择。")
+            return
+        }
+        openDownload(current.id, fallback = null, expectedOriginal = current.completedGeneration, fromEpisode = owner)
+    }
+
     private fun nextEpisode(owner: ActivePlayback): AnimeEpisode? {
         val detail = mutableState.value.detail?.takeIf { it.subject.id == owner.detail.subject.id } ?: return null
-        // Use catalogue order, including duplicates; never jump past an upcoming successor.
+        // Never skip a successor. An offline handoff proves the exact local file
+        // separately, even if the catalogue still lists a future airing date.
         var foundCurrent = false
         for (episode in detail.episodes) {
             if (episode.kind != owner.episode.kind) continue
-            if (foundCurrent) return episode.takeUnless { episodeAvailability(it.id) == AnimeEpisodeAvailability.UPCOMING }
+            if (foundCurrent) return episode.takeUnless { owner.offlineSeries == null &&
+                episodeAvailability(it.id) == AnimeEpisodeAvailability.UPCOMING }
             if (episode.id == owner.episode.id) foundCurrent = true
         }
         return null
@@ -8805,13 +8913,19 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     fun pauseDownload(id: String) = mutate { downloads.pause(id) }
     fun resumeDownload(id: String) = mutate { downloads.resume(id) }
-    fun removeDownload(id: String) = mutate { downloads.remove(id) }
+    fun removeDownload(id: String) = requestDownloadRemoval(id, null)
+
+    private fun requestDownloadRemoval(id: String, expected: AnimeDownloadEntry?) = mutate {
+        if (active?.localMedia?.downloadId == id || id in downloads.protectedPlayback.value) {
+            notice("本集正在播放或打开，请先关闭播放器再移除下载。")
+        } else downloads.remove(id, expected)
+    }
 
     // A stable media ID can outlive several attempts. Preserve the displayed owner
     // through library startup and the store's asynchronous command queue.
     internal fun pauseShownDownload(row: AnimeDownloadEntry) = mutate { downloads.pause(row.id, row) }
     internal fun resumeShownDownloads(rows: List<AnimeDownloadEntry>) = mutate { downloads.resumeShown(rows) }
-    internal fun removeShownDownload(row: AnimeDownloadEntry) = mutate { downloads.remove(row.id, row) }
+    internal fun removeShownDownload(row: AnimeDownloadEntry) = requestDownloadRemoval(row.id, row)
 
     internal fun enhanceShownDownloads(rows: List<AnimeDownloadEntry>) {
         val policy = enhancementCenter.settings.policy(EnhancementContent.ANIME)
@@ -8892,14 +9006,30 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     private fun openDownload(id: String, fallback: AnimeLibraryEntry?, versionId: String? = null, useOriginal: Boolean = false,
-        continuation: PlaybackReceipt? = null, expectedOriginal: String? = null) {
+        continuation: PlaybackReceipt? = null,
+        expectedOriginal: String? = continuation?.playback?.offlineSeries?.original?.completedGeneration,
+        fromEpisode: ActivePlayback? = null, following: OfflineContinuation? = null) {
         val epoch = libraryRestoreEpoch
-        fun currentRecord() = fallback == null || fallback.resume?.let {
-            historyChoiceCurrent(fallback.subject.id, it, epoch) && historyDownloadGeneration(fallback.subject.id, it) == expectedOriginal
-        } == true
+        val openingTimeline = fromEpisode?.let { playerInstance?.state?.value?.timelineGeneration }
+        fun stillSwitchingEpisode(): Boolean {
+            if (fromEpisode == null) return true
+            val snapshot = playerInstance?.state?.value ?: return false
+            return active === fromEpisode && belongsTo(fromEpisode, snapshot) &&
+                snapshot.timelineGeneration == openingTimeline && fromEpisode.libraryEpoch == library.state.value.restoreEpoch
+        }
+        fun currentRecord(): Boolean {
+            if (following != null) return epoch == libraryRestoreEpoch &&
+                offlineContinuation(following.next.subject.id, following.previous, downloads.state.value.entries) == following
+            return fallback == null || fallback.resume?.let {
+                historyChoiceCurrent(fallback.subject.id, it, epoch) &&
+                    historyDownloadGeneration(fallback.subject.id, it) == expectedOriginal
+            } == true
+        }
         cancelPlaybackResolution()
         clearPreparation()
         val request = resolveGeneration
+        if (downloadsOwner.isInitialized() || openedLocalVideo?.localMedia?.downloadId != id)
+            downloads.protectPlayback(active?.localMedia?.downloadId, id)
         mutableState.update { it.copy(resolving = true, sourceError = null) }
         resolveJob = scope.launch {
             try {
@@ -8935,8 +9065,33 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         return@launch
                     }
                 }
+                val cached = continuation?.playback?.detail ?: fromEpisode?.takeIf {
+                    it.offlineSeries?.filesOnly == false
+                }?.detail ?: try { metadata.cachedDetail(offline.subject) }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (_: Exception) { null }
+                if (request != resolveGeneration || continuation != null && active !== continuation.playback) return@launch
+                if (!stillSwitchingEpisode()) {
+                    mutableState.update { it.copy(resolving = false) }
+                    return@launch
+                }
+                // Enhancement lookup and metadata can suspend independently of the original lease.
+                val rows = if (openedFile != null) emptyList() else downloads.state.value.entries
+                val saved = if (openedFile != null) null else checkNotNull(rows.singleOrNull { row ->
+                    row.id == id && row.status == AnimeDownloadStatus.COMPLETED && row.represents(offline.episode) &&
+                        row.subject.id == offline.subject.id && row.assetId == original.asset.id &&
+                        row.completedGeneration?.let(original.localMedia::matchesManualOriginal) == true
+                }) { "离线文件已变化，请重新选择剧集。" }
+                check(currentRecord()) { "观看记录已变化，请重新选择。" }
+                val catalogue = cached?.takeIf { it.subject.id == offline.subject.id &&
+                    it.episodes.singleOrNull { episode -> episode.id == offline.episode.id }?.let { episode ->
+                        saved?.represents(episode) ?: (episode.subjectId == offline.subject.id)
+                    } == true }
+                val series = saved?.let { AnimeOfflineSeries(it, catalogue == null ||
+                    continuation?.playback?.offlineSeries?.filesOnly == true) }
+                val detail = catalogue ?: AnimeDetail(offline.subject, series?.localEpisodes(rows) ?: listOf(offline.episode))
                 ++detailGeneration
-                detailOpenedAt = null
+                cancelSourceAggregation()
                 ++searchGeneration
                 ++previewGeneration
                 detailJob?.cancel(); cancelDetailScores(); boundCatalogJob?.cancel(); cancelDetailRelated(); previewJob?.cancel()
@@ -8948,15 +9103,6 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 sourceSearchJobs.values.forEach { it.cancel() }
                 sourceSearchJobs.clear()
                 cancelPendingResume()
-                val cached = continuation?.playback?.detail ?: metadata.cachedDetail(offline.subject)
-                if (request != resolveGeneration || continuation != null && active !== continuation.playback) return@launch
-                // Enhancement lookup and metadata can suspend independently of the original lease.
-                check(expectedOriginal == null || downloads.state.value.entries.any {
-                    it.id == id && it.status == AnimeDownloadStatus.COMPLETED && it.completedGeneration == expectedOriginal
-                }) { "离线文件已变化，请重新选择剧集。" }
-                check(currentRecord()) { "观看记录已变化，请重新选择。" }
-                val detail = cached?.takeIf { it.episodes.any { episode -> episode.id == offline.episode.id } }
-                    ?: AnimeDetail(offline.subject, listOf(offline.episode))
                 val catalog = AnimeSourceTitle(offline.asset.sourceId, id, offline.subject.title, "",
                     offline.subject.coverUrl, offline.subject.year)
                 val native = AnimeSourceEpisode(offline.asset.sourceEpisodeId, offline.episode.title, "",
@@ -8967,7 +9113,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 val continuingSnapshot = if (continuation != null) playerInstance?.state?.value
                     ?.takeIf { belongsTo(continuation.playback, it) } else null
                 val position = continuingSnapshot?.positionMs ?: continuation?.positionMs
-                    ?: previous?.takeIf { !it.completed && it.assetId == offline.asset.id }?.positionMs ?: 0L
+                    ?: previous?.takeIf { !it.completed && it.assetId == offline.asset.id &&
+                        it.sourceId == offline.asset.sourceId && (it.localDownloadId == null || it.localDownloadId == id)
+                    }?.positionMs ?: 0L
                 discussion.open(null)
                 mutableState.update { it.copy(detail = detail, detailLoading = false, detailError = null,
                     detailInformationLoading = false,
@@ -8975,13 +9123,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     nativeMetadataSearch = null, nativeMetadataError = null,
                     detailScores = emptyList(), detailScoreChecks = emptyMap(),
                     groupSourceCandidates = emptyList(), associationChoices = emptyMap(),
-                    detailFromCache = cached != null, related = AnimeRelatedState(), sourceSearchTerm = "", sourceResults = emptyList(),
+                    detailFromCache = catalogue != null && series?.filesOnly != true, related = AnimeRelatedState(),
+                    sourceSearchTerm = "", sourceResults = emptyList(),
                     sourceCatalogs = emptyList(), sourceBindings = emptyList(), sourceCatalogErrors = emptyMap(),
                     episodeOptions = emptyMap(), previewCatalog = null, previewLoading = false,
                     preferredSourceId = null, sourceGroups = emptyMap()) }
                 startPlayback(PendingPlayback(detail, offline.episode, option, offline.asset, position, request,
                     playWhenReady = continuingSnapshot?.playWhenReady ?: continuation?.playWhenReady ?: true,
-                    localMedia = offline.localMedia, useSourceStart = continuation == null && previous?.completed != true),
+                    localMedia = offline.localMedia, offlineSeries = series,
+                    useSourceStart = continuation == null && previous?.completed != true),
                     rememberPrevious = continuation == null,
                     inheritEnhancementSession = continuationSession,
                     explicitEnhancementPolicy = if (versionId != null && offline.localMedia.enhancedVersion)
@@ -9010,6 +9160,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                 else failure.message ?: "离线文件未能打开，请检查下载列表。") }
                     }
                 }
+            } finally {
+                if (request == resolveGeneration && downloadsOwner.isInitialized())
+                    downloads.protectPlayback(active?.localMedia?.downloadId)
             }
         }
     }

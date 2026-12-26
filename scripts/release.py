@@ -81,12 +81,14 @@ class ReleaseSuperseded(RuntimeError):
     """A skipped revision must never replace a newer public release."""
 
 
-def is_ancestor(source, head):
+def forward_changes(source, head, limit=1):
     if source == head:
-        return True
-    comparison = request(f"{API}/compare/{source}...{head}?per_page=1")
-    return (comparison["status"] == "ahead" and comparison["behind_by"] == 0
-            and comparison["merge_base_commit"]["sha"] == source)
+        return []
+    comparison = request(f"{API}/compare/{source}...{head}?per_page={limit}")
+    if (comparison["status"] != "ahead" or comparison["behind_by"] != 0
+            or comparison["merge_base_commit"]["sha"] != source):
+        return None
+    return comparison["commits"]
 
 
 def require_main_revision(sha, *, publishing=False):
@@ -105,7 +107,7 @@ def require_main_revision(sha, *, publishing=False):
     if publishing and os.environ.get("GITHUB_EVENT_NAME") == "push":
         # Pin both endpoints. A branch reset or an unrelated history must stop
         # publication, even when the release number is still unused.
-        if is_ancestor(sha, head):
+        if forward_changes(sha, head) is not None:
             return
     raise ReleaseSuperseded(f"Skipping {sha} with main at {head}. No release was published.")
 
@@ -119,8 +121,26 @@ def require_version_advance(number, *, check_lineage=False):
         raise RuntimeError("Release numbering would not advance; preserve the workflow's run counter.")
     if check_lineage:
         previous = ref_commit(latest["tag_name"])
-        if previous is None or not is_ancestor(previous, os.environ["GITHUB_SHA"]):
+        changes = forward_changes(previous, os.environ["GITHUB_SHA"], 12) if previous else None
+        if changes is None:
             raise RuntimeError("The candidate does not include the previous public release")
+        return changes
+
+
+def release_notes(sha, subject, changes):
+    # A queued main push can be superseded before it gets its own APK. Include those
+    # changes in the next signed update, without adding a second comparison request.
+    lead = subject.strip() or "阅读体验与稳定性改进"
+    lines = [lead]
+    for item in reversed(changes or []):
+        if item["sha"] == sha or len(item["parents"]) > 1:
+            continue
+        title = item["commit"]["message"].partition("\n")[0].strip()
+        if title and title not in lines:
+            lines.append(title)
+    if len(lines) == 1:
+        return lead[:2000]
+    return "\n".join("• " + title[:150] for title in lines)[:2000]
 
 
 def ref_commit(tag):
@@ -197,10 +217,10 @@ def plan():
     if existing and existing["target_commitish"] != sha:
         raise RuntimeError("Existing draft belongs to a different source revision")
     require_main_revision(sha)
-    require_version_advance(number, check_lineage=True)
+    changes = require_version_advance(number, check_lineage=True)
     message = subprocess.check_output(["git", "show", "-s", "--format=%s", sha], cwd=ROOT, text=True).strip()
     timestamp = int(subprocess.check_output(["git", "show", "-s", "--format=%ct", sha], cwd=ROOT, text=True).strip())
-    notes = message[:2000] if message else "阅读体验与稳定性改进"
+    notes = release_notes(sha, message, changes)
     value = {
         "tag": tag, "versionCode": code, "versionName": name,
         "sourceCommit": sha, "notes": notes,
@@ -457,7 +477,10 @@ def main():
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a", encoding="utf-8") as file:
-                file.write(f"## Release skipped\n\n{error}\n\nThis run did not publish a release.\n")
+                number = int(os.environ["GITHUB_RUN_NUMBER"])
+                file.write(f"## 0.1.{number} 已跳过 · 未发布新包\n\n{error}\n\n"
+                           "请以最新公开版为准。主线构建完成后，手机才能发现已签名的更新。\n\n"
+                           f"[查看已发布版本](https://github.com/{REPOSITORY}/releases/latest)\n")
 
 
 if __name__ == "__main__":

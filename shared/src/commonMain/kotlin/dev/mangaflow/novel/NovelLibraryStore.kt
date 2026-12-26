@@ -7,6 +7,8 @@ import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.applicationContext
 import dev.mangaflow.platform.randomUuid
+import dev.mangaflow.platform.sha256
+import dev.mangaflow.platform.sha256File
 import dev.mangaflow.platform.storage.StorageAtomicFile
 import dev.mangaflow.platform.storage.StorageFile
 import dev.mangaflow.platform.storage.StorageLock
@@ -33,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okio.ByteString.Companion.toByteString
 
 internal data class NovelCheckpoint(
     val book: NovelBook,
@@ -47,8 +50,11 @@ internal data class NovelDownload(
     val volumeId: String,
     val chapter: NovelChapter,
     val savedAt: Long,
+    val generation: String,
     val order: NovelOfflineOrder? = null,
 )
+
+internal data class NovelArchiveCheck(val checked: Int, val damaged: Int)
 
 // A selected recent cursor and an independently merged chapter cursor can
 // refer to different volumes. View lookups must include the volume as well.
@@ -98,6 +104,9 @@ internal data class NovelLibraryState(
     val readUnavailable: Boolean = false,
     val chapterProgress: List<NovelCheckpoint> = emptyList(),
     val bookmarks: List<NovelBookmark> = emptyList(),
+    // Keep unreadable entries available for repair without advertising
+    // them as readable in the shelf, history, catalogue or adjacent turns.
+    val damaged: Set<NovelDownload> = emptySet(),
 )
 
 internal data class NovelLibraryBackupCounts(val saved: Int, val history: Int, val bookmarks: Int)
@@ -115,6 +124,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     private val offlineRoot = StorageFile(application.filesDir, "novel-offline")
     private val ready = CompletableDeferred<Unit>()
     private val writer = Mutex()
+    private val inspection = Mutex()
     private val mutableState = MutableStateFlow(NovelLibraryState())
     val state: StateFlow<NovelLibraryState> = mutableState.asStateFlow()
     private val mutableLanReadingRevision = MutableStateFlow(0L)
@@ -123,7 +133,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     private var lanLedger: String? = null
 
     private data class ChapterKey(val book: NovelBookKey, val chapter: String)
-    private data class Archive(val entry: NovelDownload, val generation: String) {
+    private data class Archive(val entry: NovelDownload, val digest: String? = null) {
+        val generation get() = entry.generation
         val key get() = ChapterKey(entry.book.key, entry.chapter.id)
     }
 
@@ -135,18 +146,29 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             try {
                 withContext(Dispatchers.IO) {
                     val base = file.baseFile
+                    val storageReady = novelResult { offlineRoot.novelDirectoryExists() }.getOrDefault(false)
                     if (base.exists() || StorageFile(base.path + ".bak").exists()) {
                         val document = file.openRead().use { JSONObject(it.bufferedReader().readText()) }
                         val loaded = decode(document)
-                        archives = loaded.second.filterValues { archiveManifest(it).isFile }
+                        archives = loaded.second
+                        val missing = archives.values.filterNot {
+                            storageReady && novelResult { directory(it).novelDirectoryExists() && archiveManifest(it).isFile }
+                                .getOrDefault(false)
+                        }.mapTo(loaded.first.damaged.toMutableSet()) { it.entry }
                         lanLedger = document.optString("lanReading", null)
-                        mutableState.value = loaded.first.copy(downloads = downloadEntries(archives))
+                        mutableState.value = loaded.first.copy(downloads = downloadEntries(archives, missing), damaged = missing)
                     }
                     // A process can stop after staging the body or before retiring a replaced generation.
                     val committed = archives.values.mapTo(mutableSetOf()) { it.generation }
-                    offlineRoot.listFiles()?.forEach { directory ->
-                        if (directory.isDirectory && GENERATION.matches(directory.name) &&
-                            directory.name !in committed) directory.deleteRecursively()
+                    val orphans = if (storageReady) offlineRoot.listFiles().orEmpty().filter {
+                        GENERATION.matches(it.name) && it.name !in committed
+                    } else emptyList()
+                    // Capture old generations before the queue may publish a new one.
+                    // A large cleanup must not block the first offline read.
+                    ready.complete(Unit)
+                    for (folder in orphans) {
+                        currentCoroutineContext().ensureActive()
+                        folder.retireNovelGeneration()
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -155,7 +177,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                 // Preserve the unreadable file so a failed read cannot replace the user's library.
                 mutableState.value = NovelLibraryState(readUnavailable = true)
             } finally {
-                ready.complete(Unit)
+                if (!ready.isCompleted) ready.complete(Unit)
             }
         }
     }
@@ -299,7 +321,9 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val generation = randomUuid()
         val reserved = writer.withLock {
             requireReadable()
-            if (archives[key]?.let { runCatching { readArchive(it) }.isSuccess } == true) false
+            val previous = archives[key]
+            if (previous != null && previous.entry !in mutableState.value.damaged &&
+                novelResult { readArchive(previous, null) }.isSuccess) false
             else {
                 check(key !in activeInstalls) { "这一章正在下载。" }
                 activeInstalls[key] = generation
@@ -307,12 +331,15 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             }
         }
         if (!reserved) return@withContext
-        val archive = Archive(NovelDownload(book, volumeId, chapter, wallTimeMillis(), order), generation)
+        val archive = Archive(NovelDownload(book, volumeId, chapter, wallTimeMillis(), generation, order))
         val folder = directory(archive)
+        var created = false
         var published = false
         try {
-            check(offlineRoot.isDirectory || offlineRoot.mkdirs()) { "无法创建小说下载目录。" }
+            check(offlineRoot.novelDirectoryExists() ||
+                offlineRoot.mkdirs() && offlineRoot.novelDirectoryExists()) { "无法创建小说下载目录。" }
             check(folder.mkdir()) { "无法建立章节下载文件。" }
+            created = true
             val blocks = JSONArray()
             document.blocks.forEachIndexed { index, block ->
                 currentCoroutineContext().ensureActive()
@@ -325,52 +352,126 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                         val image = StorageFile(folder, filename)
                         image.writeBytes(bytes)
                         syncStorageFile(image)
-                        blocks.put(JSONObject().put("image", filename).put("bytes", bytes.size))
+                        blocks.put(JSONObject().put("image", filename).put("bytes", bytes.size)
+                            .put("sha256", sha256(bytes).toByteString().hex()))
                     }
                 }
             }
-            writeAtomic(StorageAtomicFile(archiveManifest(archive)),
+            val manifest = writeAtomic(StorageAtomicFile(archiveManifest(archive)),
                 JSONObject().put("format", FORMAT).put("blocks", blocks))
-            writer.withLock {
+            val complete = archive.copy(digest = sha256(manifest).toByteString().hex())
+            val retired = writer.withLock {
                 currentCoroutineContext().ensureActive()
                 if (activeInstalls[key] != generation) throw CancellationException("章节下载已移除。")
                 val previous = archives[key]
-                persist(mutableState.value, archives + (key to archive))
+                persist(mutableState.value, archives + (key to complete))
                 published = true
-                previous?.let { directory(it).deleteRecursively() }
+                previous
             }
+            retired?.let { directory(it).retireNovelGeneration() }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
                 writer.withLock {
                     if (activeInstalls[key] == generation) activeInstalls.remove(key)
                 }
-                if (!published) folder.deleteRecursively()
+                if (created && !published) folder.retireNovelGeneration()
             }
         }
     }
 
     suspend fun downloaded(
-        key: NovelBookKey, chapterId: String, volumeId: String? = null,
+        key: NovelBookKey, chapterId: String, volumeId: String? = null, expected: NovelDownload? = null,
     ): NovelDocument? = withContext(Dispatchers.IO) {
         awaitLoaded()
         writer.withLock {
-            val archive = archives[ChapterKey(key, chapterId)] ?: return@withLock null
+            val archive = archives[ChapterKey(key, chapterId)]
+            check(expected == null || archive?.entry === expected) { "离线版本已变化，请返回下载页重新选择。" }
+            if (archive == null) return@withLock null
             if (volumeId != null && archive.entry.volumeId != volumeId) return@withLock null
-            runCatching { readArchive(archive) }.getOrNull()
+            val before = mutableState.value.damaged
+            // A quick open validates sizes only for images. It must not clear
+            // a digest mismatch found by the user's full check.
+            if (archive.entry in before) return@withLock null
+            val result = novelResult {
+                val blocks = mutableListOf<NovelBlock>()
+                readArchive(archive, blocks)
+                NovelDocument(blocks)
+            }
+            if (result.isFailure) updateDamaged(before + archive.entry)
+            result.getOrNull()
         }
     }
 
-    suspend fun removeDownload(entry: NovelDownload): Unit = withContext(Dispatchers.IO) {
-        awaitLoaded()
-        writer.withLock {
-            requireReadable()
-            val chapter = ChapterKey(entry.book.key, entry.chapter.id)
-            val removed = archives[chapter] ?: return@withLock
-            check(removed.entry === entry) { "离线章节已更新，请重新选择。" }
-            activeInstalls.remove(chapter)
-            persist(mutableState.value, archives - chapter)
-            directory(removed).deleteRecursively()
+    private fun updateDamaged(damaged: Set<NovelDownload>) {
+        val before = mutableState.value
+        if (before.damaged != damaged) {
+            mutableState.value = before.copy(downloads = downloadEntries(archives, damaged), damaged = damaged)
         }
+    }
+
+    /** Explicit verification only. Never retain documents or hold the writer during the scan. */
+    suspend fun inspectDownloads(targets: List<NovelDownload>): NovelArchiveCheck = inspection.withLock {
+        withContext(Dispatchers.IO) { checkCopies(targets) }
+    }
+
+    private suspend fun checkCopies(targets: List<NovelDownload>): NovelArchiveCheck {
+        awaitRestoreReady()
+        val (candidates, observedDamage) = writer.withLock {
+            targets.mapNotNull { entry ->
+                archives[ChapterKey(entry.book.key, entry.chapter.id)]?.takeIf {
+                    it.entry === entry && it.key !in activeInstalls
+                }
+            } to mutableState.value.damaged
+        }
+        val unreadable = mutableSetOf<NovelDownload>()
+        for (archive in candidates) {
+            currentCoroutineContext().ensureActive()
+            if (novelResult { readArchive(archive, null, verifyImages = true) }.isFailure) unreadable.add(archive.entry)
+        }
+        return writer.withLock {
+            currentCoroutineContext().ensureActive()
+            val damaged = mutableState.value.damaged.toMutableSet()
+            var checked = 0
+            var broken = 0
+            for (archive in candidates) {
+                if (archives[archive.key] !== archive || archive.key in activeInstalls) continue
+                if ((archive.entry in observedDamage) != (archive.entry in damaged)) continue
+                if (archive.entry in unreadable) {
+                    damaged.add(archive.entry)
+                    broken++
+                } else damaged.remove(archive.entry)
+                checked++
+            }
+            // A queued repair must survive restart even when the damaged
+            // image has the right byte count. Persist once per explicit check.
+            if (damaged != mutableState.value.damaged) {
+                persist(mutableState.value, archives, knownDamaged = damaged)
+            }
+            NovelArchiveCheck(checked, broken)
+        }
+    }
+
+    /** Called under the transfer writer. One atomic index write precedes all file removal. */
+    internal suspend fun detachDownloads(removal: NovelOfflineRemoval): List<StorageFile> = writer.withLock {
+        requireReadable()
+        offlineRoot.novelDirectoryExists()
+        val entries = removal.entries
+        val damaged = mutableState.value.damaged
+        val selected = entries.map { entry ->
+            val chapter = ChapterKey(entry.book.key, entry.chapter.id)
+            val archive = checkNotNull(archives[chapter]) { "离线章节已移除，请重新选择。" }
+            check(archive.entry === entry && chapter !in activeInstalls &&
+                entry.book.key == removal.first.book.key && entry.volumeId == removal.first.volumeId &&
+                entry.book.sourceId != "local_novel" && (entry in damaged) == (entry in removal.damagedEntries)) {
+                "离线章节已更新，请重新选择。"
+            }
+            directory(archive).novelDirectoryExists()
+            archive
+        }
+        val keys = selected.mapTo(mutableSetOf()) { it.key }
+        check(keys.isNotEmpty() && keys.size == entries.size) { "离线章节已变化，请重新选择。" }
+        persist(mutableState.value, archives - keys)
+        selected.map(::directory)
     }
 
     private suspend fun change(transform: (NovelLibraryState) -> NovelLibraryState): Unit =
@@ -391,19 +492,28 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     private fun persist(
         next: NovelLibraryState, nextArchives: Map<ChapterKey, Archive>,
         nextLanLedger: String? = lanLedger, notifyLan: Boolean = true,
+        knownDamaged: Set<NovelDownload> = mutableState.value.damaged,
     ) {
         val before = mutableState.value
-        val document = encodeReading(next).put("downloads", JSONArray(nextArchives.values.map {
-            val item = it.entry
+        val damaged = if (archives === nextArchives) knownDamaged else knownDamaged.filterTo(mutableSetOf()) {
+            nextArchives[ChapterKey(it.book.key, it.chapter.id)]?.entry === it
+        }
+        val document = encodeReading(next).put("downloads", JSONArray(nextArchives.values.map { archive ->
+            val item = archive.entry
             chapterRow(item.book, item.volumeId, item.chapter).put("at", item.savedAt)
-                .put("generation", it.generation).put("order", item.order?.encode())
+                .put("generation", archive.generation).put("order", item.order?.encode())
+                .apply {
+                    if (archive.digest != null) put("sha256", archive.digest)
+                    if (item in damaged) put("damaged", true)
+                }
         })).put("lanReading", nextLanLedger)
         writeAtomic(file, document)
-        val downloads = if (archives === nextArchives) before.downloads else downloadEntries(nextArchives)
+        val downloads = if (archives === nextArchives && damaged == before.damaged) before.downloads
+            else downloadEntries(nextArchives, damaged)
         archives = nextArchives
         lanLedger = nextLanLedger
-        mutableState.value = next.copy(downloads = downloads)
-        if (before.copy(downloads = emptyList()) != next.copy(downloads = emptyList())) {
+        mutableState.value = next.copy(downloads = downloads, damaged = damaged)
+        if (before.copy(downloads = emptyList(), damaged = emptySet()) != next.copy(downloads = emptyList(), damaged = emptySet())) {
             lanRevision++
             if (notifyLan) mutableLanReadingRevision.value = lanRevision
         }
@@ -450,42 +560,63 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
 
     private fun decode(document: JSONObject): Pair<NovelLibraryState, Map<ChapterKey, Archive>> {
         val reading = decodeReading(document)
-        val stored = rows(document, "downloads").map {
+        val damaged = mutableSetOf<NovelDownload>()
+        val listed = rows(document, "downloads").map {
             val generation = it.getString("generation")
             check(GENERATION.matches(generation)) { "离线章节归档编号异常。" }
-            Archive(NovelDownload(decodeBook(it.getJSONObject("book")), it.getString("volume"),
+            val entry = NovelDownload(decodeBook(it.getJSONObject("book")), it.getString("volume"),
                 decodeChapter(it.getJSONObject("chapter")), it.getLong("at"),
-                NovelOfflineOrder.decode(it.optJSONObject("order"))), generation)
-        }.associateBy(Archive::key)
-        check(stored.values.map(Archive::generation).distinct().size == stored.size) { "离线章节归档重复。" }
-        return reading to stored
+                generation, NovelOfflineOrder.decode(it.optJSONObject("order")))
+            if (it.optBoolean("damaged")) damaged.add(entry)
+            Archive(entry, it.optString("sha256", null))
+        }
+        val stored = listed.associateBy(Archive::key)
+        check(listed.size == stored.size && listed.map(Archive::generation).distinct().size == stored.size) {
+            "离线章节归档重复。"
+        }
+        return reading.copy(damaged = damaged) to stored
     }
 
     private fun directory(archive: Archive) = StorageFile(offlineRoot, archive.generation)
     private fun archiveManifest(archive: Archive) = StorageFile(directory(archive), "chapter.json")
 
-    private fun readArchive(archive: Archive): NovelDocument {
-        val document = JSONObject(archiveManifest(archive).readText())
-        check(document.getInt("format") == FORMAT) { "离线章节版本不支持。" }
+    private suspend fun readArchive(
+        archive: Archive, output: MutableList<NovelBlock>?, verifyImages: Boolean = false,
+    ) {
         val folder = directory(archive)
-        val blocks = rows(document, "blocks").map { block ->
-            if (block.has("text")) NovelBlock.Text(block.getString("text"))
-            else {
+        check(offlineRoot.novelDirectoryExists() && folder.novelDirectoryExists()) { "离线章节已缺失。" }
+        val bytes = archiveManifest(archive).readBytes()
+        if (archive.digest != null) check(sha256(bytes).toByteString().hex() == archive.digest) { "离线正文已损坏。" }
+        val document = JSONObject(bytes.decodeToString())
+        check(document.getInt("format") == FORMAT) { "离线章节版本不支持。" }
+        val blocks = document.getJSONArray("blocks")
+        check(blocks.length() > 0) { "离线章节没有正文。" }
+        for (index in 0 until blocks.length()) {
+            if (index % 128 == 0) currentCoroutineContext().ensureActive()
+            val block = blocks.getJSONObject(index)
+            if (block.has("text")) {
+                val text = block.getString("text")
+                output?.add(NovelBlock.Text(text))
+            } else {
+                currentCoroutineContext().ensureActive()
                 val filename = block.getString("image")
                 check(IMAGE_FILENAME.matches(filename)) { "离线插图文件名异常。" }
                 val image = StorageFile(folder, filename)
-                check(image.isFile && image.length() == block.getLong("bytes") && image.length() > 0) {
+                val expected = block.getLong("bytes")
+                check(expected > 0L && image.isFile && image.length() == expected) {
                     "离线插图文件不完整。"
                 }
-                NovelBlock.Image(image.toURI())
+                if (verifyImages && block.has("sha256")) {
+                    check(sha256File(image.path) == block.getString("sha256")) { "离线插图已损坏。" }
+                }
+                output?.add(NovelBlock.Image(image.toURI()))
             }
         }
-        check(blocks.isNotEmpty()) { "离线章节没有正文。" }
-        return NovelDocument(blocks)
     }
 
-    private fun downloadEntries(stored: Map<ChapterKey, Archive>): List<NovelDownload> =
-        stored.values.map(Archive::entry).sortedByDescending(NovelDownload::savedAt)
+    private fun downloadEntries(stored: Map<ChapterKey, Archive>, damaged: Set<NovelDownload>): List<NovelDownload> =
+        stored.values.asSequence().map(Archive::entry).filterNot { it in damaged }
+            .sortedByDescending(NovelDownload::savedAt).toList()
 
     private fun rows(document: JSONObject, name: String): List<JSONObject> {
         val array = document.getJSONArray(name)
@@ -527,12 +658,13 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         return locator.substringBefore('?').substringBefore('#').ifBlank { id }
     }
 
-    private fun writeAtomic(target: StorageAtomicFile, document: JSONObject) {
+    private fun writeAtomic(target: StorageAtomicFile, document: JSONObject): ByteArray {
         val bytes = document.toString().encodeToByteArray()
         val output = target.startWrite()
         try {
             output.write(bytes)
             target.finishWrite(output)
+            return bytes
         } catch (failure: Exception) {
             target.failWrite(output)
             throw failure

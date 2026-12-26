@@ -49,6 +49,7 @@ import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.reader.NovelReaderPane
 import dev.mangaflow.ui.ActionPrompt
 import dev.mangaflow.ui.ActionPromptDialog
+import dev.mangaflow.ui.storageBytes
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.PageTitleHeader
 import dev.mangaflow.ui.QuietLoading
@@ -74,6 +75,7 @@ private class NovelReadingTarget(
     val position: Int?,
     val origin: NovelReaderOrigin,
     val opened: NovelOpenedChapter? = null,
+    val archive: NovelDownload? = null,
 )
 private class NovelChapterTurn(val directory: NovelReadingDirectory, val direction: Int)
 private class NovelTurnDirectory(val volumeId: String, val chapters: List<NovelChapter>)
@@ -236,7 +238,7 @@ internal fun NovelWorkspace(
     var reading by remember { mutableStateOf<NovelReadingTarget?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     var importing by remember { mutableStateOf(false) }
-    var saveConfirmation by remember { mutableStateOf<NovelDownload?>(null) }
+    var saveConfirmation by remember { mutableStateOf<NovelOfflineRemoval?>(null) }
     var historyConfirmation by remember { mutableStateOf<NovelHistorySelection?>(null) }
     var detailRetry by remember { mutableIntStateOf(0) }
     var chapterRetry by remember { mutableIntStateOf(0) }
@@ -379,7 +381,8 @@ internal fun NovelWorkspace(
     val directoryToken = remember(volumeVisit, chapters, offlineDirectory) { Any() }
     val liveDirectory by rememberUpdatedState(directoryToken)
     // A non-empty online catalogue can still have withdrawn this exact volume or chapter.
-    val readingDirectory = remember(readingTarget, currentKey, onlineDetail, volume?.id, onlineChapters, offlineVolumes) {
+    val readingDirectory = remember(readingTarget, currentKey, onlineDetail, volume?.id, onlineChapters, offlineVolumes,
+        if (offlineReader) library.downloads else null) {
         val target = readingTarget ?: return@remember null
         if (currentKey != target.book.key) return@remember null
         val online = onlineDetail?.takeIf { it.book.key == target.book.key }?.volumes.orEmpty()
@@ -495,12 +498,15 @@ internal fun NovelWorkspace(
             readingActivity.add(monotonicTimeMillis() - since)
         }
     }
-    suspend fun loadChapter(book: NovelBook, volume: String, chapter: NovelChapter, position: Int?): NovelOpenedChapter {
+    suspend fun loadChapter(
+        book: NovelBook, volume: String, chapter: NovelChapter, position: Int?, archive: NovelDownload?,
+    ): NovelOpenedChapter {
         // Reading already waits for the offline index. Resolve implicit resumes against that
         // loaded snapshot too, including when an online catalogue won the cold-start race.
         val body = if (offlineReader) {
-            services.library.downloaded(book.key, chapter.id, volume)
-                ?: error("本章离线文件已缺失或损坏，可返回下载页移除后重新下载。")
+            checkNotNull(archive) { "离线版本已变化，请返回下载页重新选择。" }
+            services.library.downloaded(book.key, chapter.id, volume, expected = archive)
+                ?: error("本章的离线正文或插图不完整。可联网补下，阅读位置会保留。")
         } else services.read(book, chapter, volume)
         val entry = position ?: services.readingSnapshot().chapterProgress.firstOrNull {
             it.book.key == book.key && it.volumeId == volume && it.chapter.id == chapter.id
@@ -511,7 +517,7 @@ internal fun NovelWorkspace(
         val requested = readingTarget ?: return@LaunchedEffect
         // Returning from another workspace must not replace the open text or reset its scroll position.
         if (active && documentResult?.isSuccess != true) documentResult = novelResult {
-            loadChapter(requested.book, requested.volumeId, requested.chapter, requested.position)
+            loadChapter(requested.book, requested.volumeId, requested.chapter, requested.position, requested.archive)
         }
     }
 
@@ -529,13 +535,13 @@ internal fun NovelWorkspace(
     }
 
     fun read(book: NovelBook, volumeKey: String, chapter: NovelChapter, position: Int? = null,
-             origin: NovelReaderOrigin? = null) {
+             origin: NovelReaderOrigin? = null, archive: NovelDownload? = null) {
         val source = origin ?: reading?.takeIf { it.book.key == book.key }?.origin
             ?: if (selection?.book?.key == book.key) NovelReaderOrigin.DIRECTORY else NovelReaderOrigin.LIST
         if (selection?.book?.key != book.key) openBook(book)
         chosenVolume = volumeKey
         directoryTarget = null
-        reading = NovelReadingTarget(book, volumeKey, chapter, position, source)
+        reading = NovelReadingTarget(book, volumeKey, chapter, position, source, archive = archive)
     }
 
     fun resumeBook(key: NovelBookKey, offered: NovelCheckpoint?) {
@@ -754,8 +760,11 @@ internal fun NovelWorkspace(
                 (if (turn.direction > 0) chapters.firstOrNull() else chapters.lastOrNull())
                     ?: error("这一卷没有可阅读的章节。")
             }
-            val ready = loadChapter(target.book, nextVolume, chapter, null)
-            NovelReadingTarget(target.book, nextVolume, chapter, ready.position, target.origin, ready)
+            val archive = if (offlineReader) library.downloads.firstOrNull {
+                it.book.key == target.book.key && it.volumeId == nextVolume && it.chapter === chapter
+            } else null
+            val ready = loadChapter(target.book, nextVolume, chapter, null, archive)
+            NovelReadingTarget(target.book, nextVolume, chapter, ready.position, target.origin, ready, archive)
         }
         ensureActive()
         if (reading !== target || pendingTurn !== turn) return@LaunchedEffect
@@ -787,8 +796,22 @@ internal fun NovelWorkspace(
         if (readingTarget != null) {
             val target = readingTarget
             if (opened == null) {
+                val damaged = if (offlineReader && documentResult?.isFailure == true) library.damaged.firstOrNull {
+                    it === target.archive && !it.chapter.locked && it.book.sourceId != services.local.id &&
+                        NovelChapterKey(it.book.key, it.chapter.id) !in transfers
+                } else null
                 NovelWorkStatus(target.chapter.title, documentResult?.exceptionOrNull()?.novelMessage("正文加载失败"),
-                    onBack = ::goBack, onRetry = { readerRetry++ })
+                    onBack = ::goBack, onRetry = {
+                        if (!offlineReader) readerRetry++
+                        else if (activeNow && reading === target) {
+                            if (damaged != null) services.repairDownloads(listOf(damaged))
+                            goBack()
+                        }
+                    }, actionLabel = when {
+                        damaged != null -> "补下本章并返回下载"
+                        offlineReader -> "返回下载"
+                        else -> "重试"
+                    })
             } else if (needsRestart) {
                 NovelWorkStatus(target.chapter.title, "这一章的正文已变化，原来的段落不在当前版本中。",
                     onBack = ::goBack, onRetry = { restartChapter = true }, actionLabel = "从本章开头读")
@@ -845,6 +868,10 @@ internal fun NovelWorkspace(
                 val offline = remember(library.downloads, detail.book.key, volumeId) {
                     library.downloads.asSequence().filter { it.book.key == detail.book.key && it.volumeId == volumeId }
                         .mapTo(mutableSetOf()) { it.chapter.id }
+                }
+                val damaged = remember(library.damaged, detail.book.key, volumeId) {
+                    library.damaged.asSequence().filter { it.book.key == detail.book.key && it.volumeId == volumeId }
+                        .associate { it.chapter.id to "离线文件不完整" }
                 }
                 val chapterPositions = remember(detail.book.key, volumeId, library.chapterProgress, recent, library.readUnavailable) {
                     if (volumeId == null || library.readUnavailable) emptyMap() else services.readingSnapshot().chapterProgress
@@ -944,7 +971,7 @@ internal fun NovelWorkspace(
                             if (detailError != null || detail.volumes.isEmpty()) detailRetry++ else chapterRetry++
                         }
                     },
-                    downloadErrors = workTransfers.mapNotNull { (key, job) ->
+                    downloadErrors = damaged + workTransfers.mapNotNull { (key, job) ->
                         (job.error ?: "下载已暂停".takeIf { job.status == NovelDownloadStatus.PAUSED })?.let { key.chapterId to it }
                     }.toMap(),
                     onDownloadVolume = if (local) null else ({ requested ->
@@ -1068,9 +1095,17 @@ internal fun NovelWorkspace(
                     if (NovelChapterKey(entry.book.key, entry.chapter.id) in services.downloads.value ||
                         latest.downloads.none { it === entry } || latest.readUnavailable || cursor != position) {
                         problem = "离线章节或阅读位置已变化，请重新选择。"
-                    } else read(entry.book, entry.volumeId, entry.chapter, cursor?.blockIndex ?: 0, NovelReaderOrigin.OFFLINE)
+                    } else read(entry.book, entry.volumeId, entry.chapter, cursor?.blockIndex ?: 0, NovelReaderOrigin.OFFLINE, entry)
                 },
-                onRemoveDownload = { saveConfirmation = it },
+                onRemoveDownload = {
+                    if (activeNow && tabName == NovelTab.DOWNLOADS.name && reading == null && selection == null &&
+                        saveConfirmation == null) saveConfirmation = it
+                },
+                onInspectDownloads = services.library::inspectDownloads,
+                onRepairDownloads = {
+                    if (activeNow && tabName == NovelTab.DOWNLOADS.name && reading == null && selection == null &&
+                        saveConfirmation == null) services.repairDownloads(it)
+                },
                 onRemoveHistory = { historyConfirmation = it },
                 onChangeDownloads = services::changeDownloads,
                 onRestartDownloads = services::retryDownloadSchedule,
@@ -1147,8 +1182,18 @@ internal fun NovelWorkspace(
             "清除这本书的最近阅读和 ${history.chapters.size} 条章节进度，保留书签和离线内容。",
             subject = "${history.book.title} · ${services.label(history.book.sourceId)}\n" +
                 novelChapterLocation(history.recent.chapter, history.recent.blockIndex))
-        offline != null -> ActionPrompt("删除离线章节？", "仅删除本章的离线文件，保留阅读进度。",
-            subject = "${offline.book.title} · ${services.label(offline.book.sourceId)}\n${offline.chapter.title}")
+        offline != null -> {
+            val book = offline.first.book
+            val count = offline.entries.size
+            val area = if (count == 1) "本章" else if (offline.filtered) "本卷匹配的 $count 章" else "本卷的 $count 章"
+            val size = offline.bytes?.let { "，预计释放 ${storageBytes(it)}" }.orEmpty()
+            val point = resumableBooks[book.key]
+            val resume = if (point != null && offline.entries.any { it.location == point.location })
+                "包含上次读到的章节，续读可能需要联网。" else ""
+            ActionPrompt("删除离线章节？", "仅删除${area}的下载文件$size。\n${resume}保留进度、书签和本地导入副本。",
+                subject = "${book.title} · ${services.label(book.sourceId)}\n${offline.scope}",
+                removeLabel = if (count == 1) "删除" else "删除 $count 章")
+        }
         else -> message?.let { ActionPrompt("轻小说", it) }
     }
     ActionPromptDialog(prompt, onDismiss = {
@@ -1167,19 +1212,11 @@ internal fun NovelWorkspace(
         offline != null -> ({
             if (saveConfirmation === offline) {
                 saveConfirmation = null
-                runWork("无法删除离线章节") { services.library.removeDownload(offline) }
+                runWork("无法删除离线章节") { services.removeDownloads(offline) }
             }
         })
         else -> null
     })
-}
-
-internal suspend fun <T> novelResult(task: suspend () -> T): Result<T> = try {
-    Result.success(task())
-} catch (cancelled: CancellationException) {
-    throw cancelled
-} catch (failure: Exception) {
-    Result.failure(failure)
 }
 
 @Composable

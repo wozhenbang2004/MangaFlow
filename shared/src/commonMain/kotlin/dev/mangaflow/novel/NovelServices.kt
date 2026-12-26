@@ -194,6 +194,10 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
 
     fun retryDownloadSchedule() = downloadQueue.retrySchedule()
 
+    fun repairDownloads(entries: List<NovelDownload>) = downloadQueue.repair(entries)
+
+    suspend fun removeDownloads(removal: NovelOfflineRemoval) = downloadQueue.removeArchives(removal)
+
     internal suspend fun hasPendingDownloads(): Boolean = downloadQueue.hasPendingWork()
 
     internal suspend fun runDownloadWorker(onChapter: suspend (NovelDownloadJob) -> Unit) =
@@ -289,6 +293,14 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     }
 
     private fun source(id: String) = registered[id] ?: error("这个书源已不可用。")
+}
+
+internal suspend fun <T> novelResult(task: suspend () -> T): Result<T> = try {
+    Result.success(task())
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    Result.failure(failure)
 }
 
 internal fun Throwable.novelMessage(fallback: String) =

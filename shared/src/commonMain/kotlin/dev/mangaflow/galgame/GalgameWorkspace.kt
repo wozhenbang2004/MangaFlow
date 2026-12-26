@@ -174,6 +174,11 @@ private fun GalDetailVisit.forReentry(): GalDetailVisit {
 internal class GalNavigationState {
     var workspace by mutableStateOf<GalWorkspaceSession?>(null)
     var canSearch by mutableStateOf(false)
+    var storageRequested by mutableStateOf(false)
+        private set
+
+    fun requestStorage() { storageRequested = true }
+    fun dismissStorage() { storageRequested = false }
 }
 
 internal class GalWorkspaceSession(val library: GalGameLibrary) {
@@ -468,9 +473,17 @@ internal fun GalgameWorkspace(
             playingId = null
         }
     }
-    val stageVisible = gameSurface == null && !importing && editor == null && launchIssue == null && windowsEntryChoice == null &&
+    val storageOpen = rootNavigation.storageRequested
+    val baseAvailable = gameSurface == null && !importing && editor == null && launchIssue == null && windowsEntryChoice == null &&
         !sourcePickerOpen && discoveryTool == null && !runtimePanelOpen && !appPickerOpen && !libraryToolsOpen &&
         !downloadQueueOpen && website == null && selectedOnlineDetail == null
+    val stageVisible = baseAvailable && !storageOpen
+    LaunchedEffect(storageOpen, active, gameSurface != null) {
+        if (storageOpen && active && gameSurface != null) {
+            rootNavigation.dismissStorage()
+            PlatformNotices.show("请先退出正在运行的游戏，再管理游戏空间。")
+        }
+    }
     val acceptsStageInput = active && stageVisible
     SideEffect {
         rootNavigation.workspace = session
@@ -1192,7 +1205,7 @@ internal fun GalgameWorkspace(
                 CompositionLocalProvider(websiteOpener) {
                     GalOnlinePanel(online, visit.openingTab, catalogOrigins, enabledSources, library, library.loaded && !library.unreadable,
                         checks = installationChecks, preferredGameId = visit.preferredGameId,
-                        active = active && gameSurface == null && editor == null && launchIssue == null && website == null &&
+                        active = active && !storageOpen && gameSurface == null && editor == null && launchIssue == null && website == null &&
                             !downloadQueueOpen && !runtimePanelOpen && !appPickerOpen && windowsEntryChoice == null && !working,
                         state = tabUiState, visitState = visit.state, modifier = routeArrival,
                         onDismiss = { closeDetail(visit) }, onOpen = ::openSourcePage,
@@ -1372,7 +1385,13 @@ internal fun GalgameWorkspace(
     }
 
     if (libraryToolsOpen && !downloadQueueOpen && visit == null) GalPanel("游戏库", { libraryToolsOpen = false }) {
-        MotionTextButton(onClick = { downloadQueueOpen = true }) { Text("下载记录") }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MotionTextButton(onClick = { downloadQueueOpen = true }) { Text("下载记录") }
+            MotionTextButton(onClick = {
+                libraryToolsOpen = false
+                rootNavigation.requestStorage()
+            }) { Text("游戏与存档空间") }
+        }
         GalLibraryTools(library, libraryFilter, view, recentScope, { recentScopeName = it.name },
             filtered, { libraryFilter = it }, enabled = library.loaded && !library.unreadable && !working)
     }
@@ -1419,7 +1438,8 @@ internal fun GalgameWorkspace(
         if (current.page == GalEditorPage.OVERVIEW && storedGame != null) {
             val mode = galEntryMode(storedGame, library, installationChecks)
             CompositionLocalProvider(LocalGalWebsiteOpener provides ::openWebsite) {
-                GalLocalOverview(storedGame, library, mode, working, current.inputs.record,
+                GalLocalOverview(storedGame, library, mode, working || library.activeSaveGame == storedGame.id,
+                    current.inputs.record,
                     onDismiss = { editor = null },
                     onEdit = { editor = GalEditor(storedGame, steamOnly = current.steamOnly, page = GalEditorPage.EDIT_FROM_OVERVIEW) },
                     onPlay = {
@@ -1632,6 +1652,16 @@ internal fun GalgameWorkspace(
                     downloadQueueOpen = true
                 })
         }
+    }
+    if (storageOpen && active && gameSurface == null) {
+        GalStoragePanel(library, canManage = baseAvailable && !working,
+            onDismiss = rootNavigation::dismissStorage,
+            onDownloads = {
+                if (baseAvailable && !working) {
+                    rootNavigation.dismissStorage()
+                    downloadQueueOpen = true
+                }
+            })
     }
 }
 

@@ -51,6 +51,18 @@ internal class ForegroundUpdateCheck {
             monotonicTimeMillis() - lastAttempt !in 0L until 5L * 60_000L
 }
 
+internal enum class UpdateSchedule(val label: String) {
+    DISABLED("自动检查已关闭"),
+    REGISTERED("系统已登记 · 约每 6 小时"),
+    RESTRICTED("系统限制后台活动"),
+    REJECTED("任务未登记 · 点按重试"),
+    UNAVAILABLE("暂时无法读取 · 点按重试"),
+}
+
+/** Read the actual periodic job, independently of permission to post notifications. */
+internal expect suspend fun UpdateManager.backgroundSchedule(): UpdateSchedule
+internal expect fun UpdateManager.openBackgroundSettings(): Boolean
+
 expect class UpdateManager {
     val state: StateFlow<UpdateState>
     val automatic: Boolean

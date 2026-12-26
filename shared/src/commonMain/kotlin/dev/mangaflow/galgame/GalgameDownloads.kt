@@ -101,6 +101,7 @@ internal data class GalDownloadState(
     val cancelling: Boolean = false,
     val registering: Boolean = false,
     val progress: GalTransferProgress = GalTransferProgress(),
+    val fileBytes: Long? = null,
 ) {
     val received: Long get() = progress.received
     val total: Long? get() = progress.total
@@ -125,7 +126,13 @@ internal expect suspend fun downloadGalPackage(
 ): GalDownloadedFile
 
 internal expect fun openGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): Boolean
-internal expect suspend fun galDownloadedFileAvailable(context: PlatformContext, file: GalDownloadedFile): Boolean
+// A readable descriptor may have no length. Keep that case distinct from an unavailable file.
+internal data class GalPackageInfo(val bytes: Long?)
+
+internal expect suspend fun inspectGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): GalPackageInfo?
+
+internal suspend fun galDownloadedFileAvailable(context: PlatformContext, file: GalDownloadedFile): Boolean =
+    inspectGalDownloadedFile(context, file) != null
 
 /** Lives with the game library, so changing tabs does not cancel the downloads the user started. */
 internal class GalDownloadCenter(context: PlatformContext) {
@@ -179,7 +186,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
             val file = GalDownloadedFile(row.getString("location"), row.getString("name"),
                 row.optLong("nativeId").takeIf { it > 0 })
             require(key.isNotBlank() && key !in valid && file.location.isNotBlank() && file.fileName.isNotBlank())
-            val available = galDownloadedFileAvailable(application, file)
+            val info = inspectGalDownloadedFile(application, file)
             val owner = row.optJSONObject("work")
             val work = owner?.let { game ->
                 val source = GalSource.entries.firstOrNull { it.name == game.optString("source") } ?: return@let null
@@ -190,7 +197,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
                     bangumiId = game.optInt("bangumi").takeIf { it > 0 })
             }
             valid[key] = GalDownloadState(GalDownloadPhase.READY, file = file,
-                fileIssue = if (available) null else UNAVAILABLE_FILE,
+                fileIssue = if (info != null) null else UNAVAILABLE_FILE, fileBytes = info?.bytes,
                 originalReceipt = row.toString(),
                 installedGameId = row.optString("game").takeIf(String::isNotBlank),
                 label = row.optString("label").take(180).takeIf(String::isNotBlank), work = work,
@@ -394,12 +401,41 @@ internal class GalDownloadCenter(context: PlatformContext) {
     suspend fun recheck(key: String, expected: GalDownloadState, verify: (suspend (GalDownloadedFile) -> Boolean)?): Boolean {
         val file = expected.file ?: return false
         if (states[key] !== expected || expected.fileIssue == null) return false
-        val available = verify?.invoke(file) ?: galDownloadedFileAvailable(application, file)
-        if (available && states[key] === expected) {
-            set(key, expected.copy(fileIssue = null))
+        val info = if (verify == null) inspectGalDownloadedFile(application, file)
+            else if (verify(file)) GalPackageInfo(null) else null
+        if (info != null && states[key] === expected) {
+            set(key, expected.copy(fileIssue = null, fileBytes = info.bytes))
             return true
         }
         return false
+    }
+
+    // Refresh the exact filtered selection, in a single state change. Never clear a runtime's
+    // verification failure, overwrite an active install or rewrite the original receipt.
+    suspend fun refreshGameFiles(keys: List<String>): Int {
+        val targets = keys.mapNotNull { key ->
+            val state = gameState(key) ?: return@mapNotNull null
+            if (state.phase != GalDownloadPhase.READY || state.file == null || key in jobs || key in opening ||
+                (state.fileIssue != null && state.fileIssue != UNAVAILABLE_FILE)) return@mapNotNull null
+            key to state
+        }
+        val updates = withContext(Dispatchers.IO) {
+            targets.map { (key, state) ->
+                currentCoroutineContext().ensureActive()
+                val info = inspectGalDownloadedFile(application, checkNotNull(state.file))
+                val changed = state.copy(fileBytes = info?.bytes, fileIssue = if (info == null) UNAVAILABLE_FILE else null)
+                Triple(key, state, changed)
+            }
+        }
+        val next = states.toMutableMap()
+        var checked = 0
+        for ((key, expected, changed) in updates) {
+            if (next[key] !== expected || key in jobs || key in opening) continue
+            checked++
+            if (expected != changed) next[key] = changed
+        }
+        states = next
+        return checked
     }
 
     fun forgetUnavailable(key: String, expected: GalDownloadState) {
@@ -410,8 +446,17 @@ internal class GalDownloadCenter(context: PlatformContext) {
 
     private fun set(key: String, state: GalDownloadState): GalDownloadState {
         val old = states[key]
+        // Both platforms publish only after reporting the final byte count. Extraction progress
+        // describes the expanded data, so retain the original package size across those phases.
+        val bytes = when {
+            state.file == null || state.fileIssue != null -> null
+            state.fileBytes != null -> state.fileBytes
+            old != null && old.file == state.file -> old.fileBytes
+            old?.phase == GalDownloadPhase.TRANSFERRING && !old.cancelling -> old.received.takeIf { it > 0L }
+            else -> null
+        }
         val next = state.copy(label = state.label ?: old?.label, work = state.work ?: old?.work,
-            platform = state.platform ?: old?.platform)
+            platform = state.platform ?: old?.platform, fileBytes = bytes)
         states = states + (key to next)
         return next
     }

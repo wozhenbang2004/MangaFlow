@@ -26,7 +26,11 @@ internal data class GalSaveBackup(
     val fileCount: Int,
     val preRestore: Boolean,
     val sourceTitle: String? = null,
+    val payloadBytes: Long? = null,
+    val addedAt: Long = createdAt,
 )
+
+internal data class GalSaveInventory(val backups: List<GalSaveBackup>, val unreadable: Int)
 
 internal expect val galSaveBackupsAvailable: Boolean
 
@@ -41,8 +45,8 @@ internal expect fun rememberGalBackupExportPicker(onResult: (String?) -> Unit): 
 internal expect fun rememberGalBackupImportPicker(onResult: (String?) -> Unit): GalBackupExportLauncher
 
 internal expect suspend fun prepareGalSaveFolder(context: PlatformContext, game: GalGame, uri: String): String
-internal expect suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): List<GalSaveBackup>
+internal expect suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory
 internal expect suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup
-internal expect suspend fun restoreGalSaveBackup(context: PlatformContext, game: GalGame, backupId: String): GalSaveBackup?
+internal expect suspend fun restoreGalSaveBackup(context: PlatformContext, game: GalGame, confirmed: GalSaveBackup): GalSaveBackup
 internal expect suspend fun exportGalSaveBackup(context: PlatformContext, game: GalGame, backupId: String, uri: String)
 internal expect suspend fun importGalSaveBackup(context: PlatformContext, game: GalGame, uri: String): GalSaveBackup

@@ -251,14 +251,17 @@ private suspend fun copyAndCheckGamePackage(
     onProgress(received, total ?: received)
 }
 
-internal actual suspend fun galDownloadedFileAvailable(
+internal actual suspend fun inspectGalDownloadedFile(
     context: PlatformContext,
     file: GalDownloadedFile,
-): Boolean = withContext(Dispatchers.IO) {
-    val uri = storedGameUri(context, file) ?: return@withContext false
+): GalPackageInfo? = withContext(Dispatchers.IO) {
+    val uri = storedGameUri(context, file) ?: return@withContext null
     runCatching {
-        context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length != 0L } == true
-    }.getOrDefault(false)
+        context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { descriptor ->
+            val length = descriptor.length
+            if (length == 0L) null else GalPackageInfo(length.takeIf { it > 0L })
+        }
+    }.getOrNull()
 }
 
 internal actual fun openGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): Boolean {

@@ -13,11 +13,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -40,6 +42,7 @@ import dev.mangaflow.data.MangaDetail
 import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.storage.LocalDesktopStorageLocation
@@ -50,21 +53,20 @@ import dev.mangaflow.storage.*
 import dev.mangaflow.ui.motion.*
 import dev.mangaflow.ui.platform.rememberFolderPicker
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private data class StorageClearPlan(val items: List<StoredCacheItem>, val legacy: Boolean, val legacyBytes: Long,
     val protectedCount: Int, val protectedBytes: Long, val estimatedBytes: Long, val label: String,
-    val legacyRevision: Long?, val legacyStamp: String?)
+    val legacyRevision: Long?, val legacyStamp: String?, val excluded: Int)
 private data class StoragePane(val area: CacheArea?, val book: String?, val source: String?, val review: StorageClearPlan?,
-    val snapshot: StorageCacheSnapshot?, val items: List<StoredCacheItem>)
+    val snapshot: StorageCacheSnapshot?, val items: List<StoredCacheItem>, val groups: List<StorageGroup>)
 
 private class StorageGroup(val key: String, val value: List<StoredCacheItem>) {
     val bytes = value.sumOf { it.bytes }
+    val held = value.filter { it.protected }.sumOf { it.bytes }
+    val anime = value.any { it.isAnimeStorage() }
 }
 
 private fun List<StoredCacheItem>.bySize(key: (StoredCacheItem) -> String) =
@@ -77,7 +79,13 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
     active: Boolean = true,
     onDismiss: () -> Unit, onClosed: () -> Unit, onDownloads: () -> Unit, onModels: () -> Unit,
     onAnimeDownloads: (() -> Unit)? = null,
+    onNovelDownloads: (() -> Unit)? = null,
+    onGalStorage: (() -> Unit)? = null,
 ) {
+    // Retain the exit transition but unsubscribe from high-frequency transfers once dismissed.
+    var mounted by remember { mutableStateOf(visible) }
+    if (!visible && !mounted) return
+    if (visible && !mounted) SideEffect { mounted = true }
     val context = LocalMangaContext.current
     val location = LocalDesktopStorageLocation.current
     val store = remember(context) { StorageCacheStore.get(context) }
@@ -115,8 +123,17 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
     var area by remember { mutableStateOf<CacheArea?>(null) }
     var book by remember { mutableStateOf<String?>(null) }
     var source by remember { mutableStateOf<String?>(null) }
-    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var details by remember { mutableStateOf<Map<String, MangaDetail>>(emptyMap()) }
+    var selected by remember { mutableStateOf(StorageSelection.Empty) }
+    var search by remember(area) { mutableStateOf("") }
+    var ageDays by remember(area) { mutableIntStateOf(0) }
+    val showAge = area == CacheArea.READING || area == CacheArea.ARTWORK
+    val cutoff = remember(ageDays, snapshot) { wallTimeMillis() - ageDays * 86_400_000L }
+    val term = search.trim()
+    val filtered = ageDays > 0 || term.isNotEmpty()
+    val routes = remember { linkedMapOf<List<String?>, LazyListState>() }
+    val catalogs = remember(context) { ReaderCatalogStore(context) }
+    var catalogTitles by remember(catalogs) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var currentDetail by remember(catalogs) { mutableStateOf<MangaDetail?>(null) }
     var plan by remember { mutableStateOf<StorageClearPlan?>(null) }
     val busy = clearOperation?.active == true
     var loading by remember { mutableStateOf(false) }
@@ -124,96 +141,128 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
     var notice by remember(store) { mutableStateOf<ManagementNotice?>(null) }
     var rejectedClearId by remember(store) { mutableStateOf<String?>(null) }
     var reviewedClear by remember(store) { mutableStateOf<Pair<String, String>?>(null) }
-    var offlineBytes by remember { mutableStateOf<Long?>(null) }
-    var animeOfflineBytes by remember { mutableStateOf<Long?>(null) }
     var revision by remember { mutableIntStateOf(0) }
     val imageLoader = remember(context) { SingletonImageLoader.get(imagePlatformContext(context)) }
-    val known = remember(favorites, history, entries, details) {
-        (details.values.map { it.manga } + history.map { it.manga } + entries.map { it.manga } + favorites)
+    val known = remember(favorites, history, entries) {
+        (history.map { it.manga } + entries.map { it.manga } + favorites)
             .associateBy { it.id }
     }
-    LaunchedEffect(visible, active, revision, clearOperation?.id, clearOperation?.phase, animeLoading) {
+    LaunchedEffect(visible, active, revision, clearOperation?.id, clearOperation?.phase) {
         if (!visible || !active || busy) return@LaunchedEffect
         loading = true
         try {
             val observed = store.snapshot()
-            details = withContext(Dispatchers.IO) {
-                val catalogs = ReaderCatalogStore(context)
-                val ids = observed.items.asSequence().map { it.resource.mangaId }.filter { it.isNotBlank() }.distinct()
-                buildMap<String, MangaDetail> {
-                    for (id in ids) {
-                        currentCoroutineContext().ensureActive()
-                        catalogs.read(id)?.let { put(id, it) }
-                    }
-                }
-            }
-            // Title reads can restore owner memory; issue the review after those reads settle.
-            snapshot = store.snapshot()
+            catalogTitles = catalogs.storageTitles(observed.items)
+            snapshot = observed
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { notice = ManagementNotice("用量读取未完成，点按刷新重试", ManagementSignal.ATTENTION) }
         finally { loading = false }
     }
-    LaunchedEffect(visible, active, revision, statuses, animeStatuses, animeLoading) {
-        if (!visible || !active) return@LaunchedEffect
-        try { offlineBytes = withContext(Dispatchers.IO) { downloads.storageBytes() } }
-        catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { offlineBytes = null; notice = ManagementNotice("漫画离线用量未能读取，点按刷新重试", ManagementSignal.ATTENTION) }
-        try { animeOfflineBytes = animeDownloads.storageBytes() }
-        catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { animeOfflineBytes = null; notice = ManagementNotice("番剧离线用量未能读取，点按刷新重试", ManagementSignal.ATTENTION) }
+    LaunchedEffect(visible, active, book, snapshot, catalogs) {
+        currentDetail = null
+        val id = book ?: return@LaunchedEffect
+        if (!visible || !active || id == UNCLASSIFIED || id.startsWith(ANIME_BOOK_PREFIX)) return@LaunchedEffect
+        currentDetail = catalogs.inspect(id)
     }
+    val readUsage = visible && active
+    val offline = storageReading(readUsage, revision, downloads, statuses) { downloads.storageBytes() }
+    val animeOffline = storageReading(readUsage && !animeLoading, revision, animeDownloads, animeStatuses) {
+        animeDownloads.storageBytes()
+    }
+    val novelOffline = if (onNovelDownloads != null) storageReading(readUsage, revision, context) {
+        dev.mangaflow.novel.novelOfflineBytes(context)
+    } else null
+    val galStorage = if (onGalStorage != null) storageReading(readUsage, revision, context) {
+        dev.mangaflow.galgame.galManagedBytes(context)
+    } else null
+    val owned = listOfNotNull(offline, animeOffline, novelOffline, galStorage)
+    val independentBytes = owned.sumOf { it.bytes ?: 0L } + modelStates.values.sumOf { it.bytes } +
+        runtimeStates.values.sumOf { it.bytes }
     fun back() {
         when {
             plan != null -> plan = null
             source != null -> { source = null }
             book != null -> { book = null }
-            area != null -> { area = null; selected = emptySet() }
+            filtered -> { search = ""; ageDays = 0 }
+            area != null -> { area = null; selected = StorageSelection.Empty }
             else -> onDismiss()
         }
     }
-    val scoped = remember(snapshot, area, book, source) {
+    val areaItems = remember(snapshot, area, ageDays, cutoff) {
         val all = snapshot?.items.orEmpty()
-        if (area == null && book == null && source == null) all else all.filter { item ->
-            (area == null || item.resource.area == area) && (book == null || item.storageBookId() == book) &&
-                (source == null || item.resource.sourceId == source)
+        if (area == null) all else all.filter { item ->
+            item.resource.area == area && (!showAge || ageDays == 0 ||
+                (item.resource.accessedAt.takeIf { it > 0L } ?: item.modifiedAt) in 1L..cutoff)
         }
     }
-    val selectedInScope = remember(scoped, selected) {
-        if (selected.isEmpty()) emptyList() else scoped.filter { it.resource.id in selected }
+    val libraryGroups = remember(areaItems, area) {
+        if (area == null || area == CacheArea.DATA) emptyList()
+        else areaItems.bySize { it.storageBookId() }
     }
-    val chosen = selectedInScope.ifEmpty { scoped }
-    val reclaimable = remember(chosen) { chosen.filterNot { it.protected } }
-    val includeLegacy = area == null && book == null && selected.isEmpty() && snapshot?.legacyReclaimable == true
-    val scopeBytes = reclaimable.sumOf { it.bytes } +
-        (if (includeLegacy) snapshot?.coilUnclassifiedBytes ?: 0L else 0L)
-    val hasSelection = selectedInScope.isNotEmpty()
-    val bookTitle = book?.let { storageBookTitle(it, area, scoped, known) }
+    val sourceNames = remember(repository, repository?.sources) {
+        repository?.sources.orEmpty().associate { it.id to it.name }
+    }
+    val filteredGroups = remember(libraryGroups, term, known, catalogTitles, animeSources, area, sourceNames) {
+        if (term.isBlank()) libraryGroups else libraryGroups.mapNotNull { group ->
+            val identityMatch = storageBookTitle(group.key, area, group.value, known, catalogTitles).contains(term, ignoreCase = true) ||
+                known[group.key]?.authors?.any { it.contains(term, ignoreCase = true) } == true
+            if (identityMatch) group else {
+                val matches = group.value.filter { item ->
+                    val id = item.resource.sourceId
+                    val label = if (item.isAnimeStorage()) animeSources[id] else sourceNames[id]
+                    id.contains(term, ignoreCase = true) || label?.contains(term, ignoreCase = true) == true
+                }
+                if (matches.isEmpty()) null else StorageGroup(group.key, matches)
+            }
+        }.sortedByDescending { it.bytes }
+    }
+    // The same rows back navigation, selection, totals and the exact confirmation token.
+    val scoped = remember(areaItems, book, source, filteredGroups, term) {
+        when {
+            book != null -> {
+                val rows = filteredGroups.firstOrNull { it.key == book }?.value.orEmpty()
+                if (source == null) rows else rows.filter { it.resource.sourceId == source }
+            }
+            term.isNotBlank() -> filteredGroups.flatMap { it.value }
+            else -> areaItems
+        }
+    }
+    val reviewedScope = remember(scoped, selected) { StorageReviewScope(scoped, selected) }
+    val chosen = reviewedScope.chosen
+    val reclaimable = reviewedScope.reclaimable
+    val hasSelection = selected.active
+    val includeLegacy = area == null && book == null && !hasSelection && snapshot?.legacyReclaimable == true
+    val scopeBytes = reviewedScope.reclaimableBytes + (if (includeLegacy) snapshot?.coilUnclassifiedBytes ?: 0L else 0L)
+    val bookTitle = book?.let { storageBookTitle(it, area, scoped, known, catalogTitles) }
     val sourceTitle = source?.let { id -> animeSources[id]?.takeIf { it.isNotBlank() } ?: id.ifBlank { "未归类来源" } }
-    val scopeLabel = if (hasSelection) "已选 ${selectedInScope.size} 项"
-        else if (sourceTitle != null) "$bookTitle · $sourceTitle" else bookTitle ?: area?.label ?: "全部缓存"
+    val scopeLabel = listOfNotNull(
+        if (sourceTitle != null) "$bookTitle · $sourceTitle" else bookTitle ?: area?.label ?: "全部缓存",
+        if (ageDays > 0) "闲置 ${ageDays} 天以上" else null,
+        if (term.isNotBlank()) "匹配“${term.take(28)}”" else null,
+        if (hasSelection) "选中 ${chosen.size} 项" else null,
+    ).joinToString(" · ")
     val scopedArea = area
     val occupiedBytes = snapshot?.let { inventory ->
         when {
-            hasSelection -> selectedInScope.sumOf { it.bytes }
-            book != null -> scoped.sumOf { it.bytes }
+            hasSelection || book != null || filtered -> reviewedScope.bytes
             scopedArea != null -> inventory.areaBytes(scopedArea)
-            offlineBytes != null && animeOfflineBytes != null -> inventory.totalBytes + offlineBytes!! + animeOfflineBytes!! +
-                modelStates.values.sumOf { it.bytes } + runtimeStates.values.sumOf { it.bytes }
-            else -> null
+            else -> inventory.totalBytes + independentBytes
         }
     }
     fun previewClear() {
-        if (busy || loading || scopeBytes <= 0L) return
+        if (!visible || !active || busy || loading || plan != null || scopeBytes <= 0L) return
         val protected = chosen.filter { it.protected }
         plan = StorageClearPlan(reclaimable.toList(), includeLegacy, if (includeLegacy) snapshot?.coilUnclassifiedBytes ?: 0L else 0L,
-            protected.size, protected.sumOf { it.bytes }, scopeBytes, scopeLabel, snapshot?.legacyRevision, snapshot?.legacyStamp)
+            protected.size, protected.sumOf { it.bytes }, scopeBytes, scopeLabel, snapshot?.legacyRevision, snapshot?.legacyStamp,
+            reviewedScope.excluded)
     }
     fun applyClear(reviewed: StorageClearPlan) {
+        if (plan !== reviewed || busy || !active || !visible || loading) return
         val handle = operations.clearStorageCache(store, imageLoader, reviewed.items,
             reviewed.legacy, reviewed.legacyRevision, reviewed.legacyStamp)
         if (handle.accepted) {
             plan = null
-            selected = emptySet()
+            selected = selected.without(reviewed.items)
             reviewedClear = handle.id to reviewed.label
             rejectedClearId = null
             notice = null
@@ -272,7 +321,11 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
         // operation or the registry's bounded terminal retention releases it.
     }
     MotionDialog(visible, onDismissRequest = ::back,
-        properties = DialogProperties(usePlatformDefaultWidth = false), maximumWidth = if (platformKind == PlatformKind.DESKTOP) 940.dp else 560.dp, onClosed = onClosed) {
+        properties = DialogProperties(usePlatformDefaultWidth = false), maximumWidth = if (platformKind == PlatformKind.DESKTOP) 940.dp else 560.dp,
+        onClosed = {
+            mounted = false
+            onClosed()
+        }) {
         BoxWithConstraints(Modifier.padding(horizontal = 12.dp)) {
             val desktop = platformKind == PlatformKind.DESKTOP
             val font = LocalMangaWindow.current.fontScale.coerceAtLeast(1f)
@@ -291,7 +344,7 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                     val canNavigate = visible && active && plan == null
                     fun navigate(kind: CacheArea?) {
                         if (kind == area && book == null) return
-                        selected = emptySet()
+                        selected = StorageSelection.Empty
                         source = null
                         book = null
                         area = kind
@@ -362,8 +415,11 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                     if (!short) feedback()
                     val usage: @Composable () -> Unit = {
                         val scopeName = when {
-                            hasSelection -> scopeLabel
-                            area == null && book == null -> "本机已用"
+                            hasSelection -> "本页已选 ${chosen.size} 项"
+                            filtered -> "筛选结果"
+                            area == null && owned.any { it.loading } -> "已统计 · 其余读取中"
+                            area == null && owned.any { it.bytes == null } -> "已统计 · 部分读取失败"
+                            area == null -> "已管理空间"
                             else -> "已用"
                         }
                         val free = if (snapshot != null) storageBytes(scopeBytes) else if (loading) "正在统计…" else "用量未就绪"
@@ -384,23 +440,23 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                     Text(free, style = if (snapshot == null) MaterialTheme.typography.bodyMedium else mangaMetricValueStyle(28.sp, 40.sp),
                                         color = colors.onSurface)
                                 }
-                                MotionButton(::previewClear, enabled = !busy && !loading && scopeBytes > 0L) {
-                                    Text(if (hasSelection) "预览所选" else "预览清理")
+                                MotionButton(::previewClear, enabled = active && visible && !busy && !loading && scopeBytes > 0L) {
+                                    Text(if (hasSelection) "预览所选" else if (filtered) "预览筛选项" else "预览清理")
                                 }
                             }
-                            if (occupiedBytes != null && occupiedBytes > 0L) {
-                                val share = (scopeBytes.toDouble() / occupiedBytes).coerceIn(0.0, 1.0).toFloat()
-                                Spacer(Modifier.height(8.dp))
-                                Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape)
-                                    .background(colors.onSurface.copy(alpha = .12f))) {
-                                    if (share > 0f) Spacer(Modifier.fillMaxWidth(share).fillMaxHeight()
-                                        .background(colors.primary, CircleShape))
-                                }
+                            if (occupiedBytes != null) StorageUsageBar(occupiedBytes, scopeBytes, independentBytes,
+                                overview = area == null && !hasSelection)
+                            if (hasSelection) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                val excluded = reviewedScope.excluded
+                                Text(if (excluded > 0) "另有 ${excluded} 项在其他页面或已变化，本次保留" else "仅清理本页选中项",
+                                    Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                MotionTextButton(onClick = { selected = StorageSelection.Empty },
+                                    enabled = active && visible && !busy && plan == null) { Text("清空选择") }
                             }
                         }
                     }
                     if (review == null && !short) usage()
-                    MotionTabContent(StoragePane(area, book, source, plan, snapshot, scoped),
+                    MotionTabContent(StoragePane(area, book, source, plan, snapshot, scoped, filteredGroups),
                         modifier = Modifier.weight(1f, fill = false).fillMaxWidth(),
                         contentKey = { listOf(it.area, it.book, it.source, it.review != null) },
                         order = { if (it.review != null) 4 else if (it.source != null) 3 else if (it.book != null) 2 else if (it.area != null) 1 else 0 },
@@ -413,14 +469,17 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                     // A selection changes checkmarks and totals, never chapter order or the rows in the outgoing pane.
                     val paneItems = shown.items
                     val listing = paneReview == null && paneArea != null && paneArea != CacheArea.DATA
-                    val books = remember(paneItems, listing, paneBook) {
-                        if (listing && paneBook == null) paneItems.bySize { it.storageBookId() } else emptyList()
+                    val dataGroups = remember(paneItems, paneArea, paneReview == null) {
+                        if (paneArea == CacheArea.DATA && paneReview == null) paneItems.bySize {
+                            dataCacheLabel(it.resource.auxiliaryOwnerId)
+                        } else emptyList()
                     }
+                    val books = shown.groups
                     val sourcesBySize = remember(paneItems, listing, paneBook, paneSource) {
                         if (listing && paneBook != null && paneSource == null && paneItems.any { it.isAnimeStorage() })
                             paneItems.bySize { it.resource.sourceId } else emptyList()
                     }
-                    val directory = if (listing && paneBook != null) details[paneBook]?.chapters else null
+                    val directory = if (listing && paneBook != null) currentDetail?.takeIf { it.manga.id == paneBook }?.chapters else null
                     val chaptersById = remember(directory) {
                         buildMap<String, Chapter> {
                             for (chapter in directory.orEmpty()) {
@@ -434,12 +493,52 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                             paneItems.groupBy { it.storagePartId() to it.resource.sourceId }.entries
                                 .sortedBy { chaptersById[it.key.first]?.index ?: Int.MAX_VALUE }
                     }
-                    val list = rememberLazyListState()
+                    val hasEligible = remember(paneItems) { paneItems.any { !it.protected } }
+                    val list = remember(paneArea, paneBook, paneSource, paneReview) {
+                        if (paneReview != null) LazyListState() else {
+                            val route = listOf(paneArea?.name, paneBook, paneSource)
+                            val saved = routes.remove(route) ?: LazyListState()
+                            routes[route] = saved
+                            while (routes.size > 16) routes.remove(routes.keys.first())
+                            saved
+                        }
+                    }
                     Box(Modifier.fillMaxWidth()) {
                     LazyColumn(Modifier.fillMaxWidth().padding(end = if (desktop) 12.dp else 0.dp),
                         state = list, contentPadding = PaddingValues(bottom = 8.dp)) {
                         if (paneReview == null && short) item("usage") { usage() }
                         if (short && status != null) item("notice") { feedback() }
+                        if (listing && paneBook == null && (libraryGroups.isNotEmpty() || filtered || showAge)) {
+                            item("find-work") {
+                                val editable = active && visible && !busy && !loading && paneArea == area && book == null && plan == null
+                                Column(Modifier.fillMaxWidth()) {
+                                    if (showAge) CollectionTabs(listOf("全部", "闲置 7 天", "闲置 30 天"),
+                                        when (ageDays) { 7 -> 1; 30 -> 2; else -> 0 }, { position ->
+                                            if (editable) ageDays = when (position) { 1 -> 7; 2 -> 30; else -> 0 }
+                                        }, Modifier.fillMaxWidth(), enabled = editable)
+                                    if (search.isNotEmpty() || libraryGroups.size >= 3) ChapterSearchField(
+                                        query = search, onQuery = { if (editable) search = it }, focusRequest = 0,
+                                        active = editable, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                        placeholder = "查作品、作者或来源", subject = "缓存作品")
+                                }
+                            }
+                        }
+                        if (paneReview == null && paneArea != null && hasEligible) {
+                            item("manage-current") {
+                                val every = selected.covers(paneItems)
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (paneBook == null) "按占用由大到小" else "仅选择可清理的项目",
+                                        Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+                                        color = colors.onSurfaceVariant)
+                                    MotionTextButton(onClick = {
+                                        if (active && visible && !busy && plan == null && paneArea == area && paneBook == book && paneSource == source)
+                                            selected = selected.toggle(paneItems)
+                                    }, enabled = visible && active && !busy && !loading && plan == null) {
+                                        Text(if (every) "取消本页选择" else "全选本页")
+                                    }
+                                }
+                            }
+                        }
                         if (paneReview != null) {
                             item("review") {
                                 Column(Modifier.padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -455,13 +554,21 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                         val count = "${paneReview.items.size} 项缓存" + if (paneReview.legacy) " · 含旧版图片缓存" else ""
                                         Text(count, style = MaterialTheme.typography.bodySmall)
                                     }
+                                    if (paneReview.excluded > 0) Text("保留其他页面或已变化的 ${paneReview.excluded} 项选择",
+                                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                                     if (paneReview.protectedCount > 0) StorageLine("正在使用 · 保留",
                                         "${paneReview.protectedCount} 项受保护", storageBytes(paneReview.protectedBytes))
-                                    paneReview.items.groupBy { it.resource.area }.entries.sortedByDescending { entry -> entry.value.sumOf { it.bytes } }.forEach { (kind, items) ->
-                                        StorageLine(kind.label, "${items.size} 项", storageBytes(items.sumOf { it.bytes }))
+                                    val groups = remember(paneReview) {
+                                        paneReview.items.bySize {
+                                            if (it.resource.area == CacheArea.DATA) dataCacheLabel(it.resource.auxiliaryOwnerId)
+                                            else it.resource.area.label
+                                        }
+                                    }
+                                    groups.forEach { group ->
+                                        StorageLine(group.key, "${group.value.size} 项", storageBytes(group.bytes))
                                     }
                                     if (paneReview.legacy) StorageLine("旧版图片缓存", "无可靠作品归属，空闲时清理", storageBytes(paneReview.legacyBytes))
-                                    Text("当前阅读、正在播放或准备的番剧片段、使用中的增强结果与处理文件会保留。漫画与番剧离线原片、下载断点和模型由各自入口管理。",
+                                    Text("当前阅读、正在播放或准备的番剧片段、使用中的增强结果与处理文件会保留。已下载内容、本地导入、游戏存档与模型独立保留。",
                                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                                 }
                             }
@@ -490,7 +597,7 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                     CacheArea.PANELS -> "识别坐标，可重新生成"
                                     CacheArea.ENHANCEMENT -> "增强衍生内容 · 原始下载独立保留"
                                 }, paneSnapshot?.let { storageBytes(it.areaBytes(kind)) } ?: "—", areaIcon(kind), true) {
-                                    area = kind; selected = emptySet()
+                                    area = kind; selected = StorageSelection.Empty
                                 }
                             }
                             if ((paneSnapshot?.coilUnclassifiedBytes ?: 0L) > 0L) item("legacy") {
@@ -500,10 +607,18 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                             if (split) item("offline-heading") { Text("独立存储", Modifier.padding(top = 8.dp, bottom = 3.dp),
                                 style = MaterialTheme.typography.titleSmall) }
                             item("offline") { StorageNavigationRow("漫画离线下载", "独立保存 · 不自动回收",
-                                offlineBytes?.let(::storageBytes) ?: "—", Icons.Outlined.Download, !busy, onDownloads) }
+                                offline.label, Icons.Outlined.Download, !busy, onDownloads) }
                             item("anime-offline") { StorageNavigationRow("番剧离线下载", "原视频与下载中内容 · 不自动回收",
-                                animeOfflineBytes?.let(::storageBytes) ?: "—", Icons.Outlined.Download,
+                                animeOffline.label, Icons.Outlined.Download,
                                 !busy && onAnimeDownloads != null, { onAnimeDownloads?.invoke() }) }
+                            if (novelOffline != null && onNovelDownloads != null) item("novel-offline") {
+                                StorageNavigationRow("轻小说离线下载", "已存章节与本地导入副本", novelOffline.label,
+                                    Icons.AutoMirrored.Outlined.MenuBook, !busy, onNovelDownloads)
+                            }
+                            if (galStorage != null && onGalStorage != null) item("game-storage") {
+                                StorageNavigationRow("Galgame 管理", "应用内受管文件与存档 · 外部目录除外", galStorage.label,
+                                    Icons.Outlined.SportsEsports, !busy, onGalStorage)
+                            }
                             if (PanelReadingAvailable) item("models") { StorageNavigationRow("模型与组件", "按需下载", storageBytes(modelStates.values.sumOf { it.bytes } +
                                 runtimeStates.values.sumOf { it.bytes }), Icons.Outlined.Extension, !busy, onModels) }
                             item("backend-census") {
@@ -575,11 +690,25 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                 }
                             }
                         } else if (paneArea == CacheArea.DATA) {
-                            item("data") { StorageLine("资料与列表", "离线目录受保护", paneSnapshot?.let { storageBytes(it.areaBytes(CacheArea.DATA)) } ?: "—") }
+                            items(dataGroups, key = { "data:" + it.key }) { group ->
+                                val held = group.value.count { it.protected }
+                                val detail = "${group.value.size} 项" + if (held > 0) " · $held 项受保护" else ""
+                                StorageSelectionRow(group.key, detail, storageBytes(group.bytes),
+                                    selected.covers(group.value), held == group.value.size) {
+                                    if (active && visible && !busy && plan == null) selected = selected.toggle(group.value)
+                                }
+                            }
+                            val unowned = (paneSnapshot?.areaBytes(CacheArea.DATA) ?: 0L) - dataGroups.sumOf { it.bytes }
+                            if (unowned > 0L) item("held") {
+                                StorageLine("其余文件", "正在写入或暂未归类 · 保留", storageBytes(unowned))
+                            } else if (dataGroups.isEmpty()) item("empty") { StorageEmpty(loading) }
                         } else if (paneBook == null) {
-                            if (books.isEmpty()) item("empty") { StorageEmpty(loading) }
-                            items(books, key = { it.key }) { group ->
-                                val anime = group.value.any { it.isAnimeStorage() }
+                            if (books.isEmpty()) item("empty") {
+                                if (filtered && !loading) StorageLine("没有匹配的缓存", "可更换关键词或清除筛选", "")
+                                else StorageEmpty(loading)
+                            }
+                            items(books, key = { "book:" + it.key }) { group ->
+                                val anime = group.anime
                                 val manga = if (anime) null else known[group.key]
                                 val chapters = group.value.map { it.storagePartId() }.filter { it.isNotBlank() }.distinct().size
                                 val sources = group.value.map { it.resource.sourceId }.filter { it.isNotBlank() }.distinct().size
@@ -590,27 +719,25 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                     chapters > 0 -> "$chapters 章 · ${group.value.size} 张"
                                     else -> "${group.value.size} 项"
                                 }
-                                val held = group.value.filter { it.protected }.sumOf { it.bytes }
-                                StorageBookRow(manga, repository, storageBookTitle(group.key, paneArea, group.value, known),
+                                val held = group.held
+                                StorageBookRow(manga, repository, storageBookTitle(group.key, paneArea, group.value, known, catalogTitles),
                                     detail + if (held > 0L) " · 保留 ${storageBytes(held)}" else "",
-                                    storageBytes(group.bytes), group.value.filterNot { it.protected }.let { rows -> rows.isNotEmpty() && rows.all { it.resource.id in selected } },
+                                    storageBytes(group.bytes), selected.covers(group.value),
                                     group.value.all { it.protected }, onSelect = {
-                                        val ids = group.value.filterNot { it.protected }.map { it.resource.id }.toSet()
-                                        selected = if (ids.all { it in selected }) selected - ids else selected + ids
+                                        if (visible && active && !busy && plan == null) selected = selected.toggle(group.value)
                                     }, onOpen = { book = group.key; source = null })
                             }
                         } else if (sourcesBySize.size > 1) {
-                            items(sourcesBySize, key = { it.key }) { group ->
+                            items(sourcesBySize, key = { "source:" + it.key }) { group ->
                                 val title = animeSources[group.key]?.takeIf { it.isNotBlank() } ?: group.key.ifBlank { "未归类来源" }
                                 val episodes = group.value.map { it.storagePartId() }.filter { it.isNotBlank() }.distinct().size
                                 val held = group.value.filter { it.protected }.sumOf { it.bytes }
                                 val detail = (if (episodes > 0) "$episodes 集" else "未归类片段") +
                                     if (held > 0L) " · 保留 ${storageBytes(held)}" else ""
                                 StorageBookRow(null, null, title, detail, storageBytes(group.bytes),
-                                    group.value.filterNot { it.protected }.let { rows -> rows.isNotEmpty() && rows.all { it.resource.id in selected } },
+                                    selected.covers(group.value),
                                     group.value.all { it.protected }, onSelect = {
-                                        val ids = group.value.filterNot { it.protected }.map { it.resource.id }.toSet()
-                                        selected = if (ids.all { it in selected }) selected - ids else selected + ids
+                                        if (visible && active && !busy && plan == null) selected = selected.toggle(group.value)
                                     }, onOpen = { source = group.key })
                             }
                         } else {
@@ -635,10 +762,9 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                     (if (temporary > 0L) " · 临时 ${storageBytes(temporary)}" else "") +
                                     (if (held > 0L && group.value.any { !it.protected }) " · 保留 ${storageBytes(held)}" else "")
                                 StorageSelectionRow(title, detail, storageBytes(group.value.sumOf { it.bytes }),
-                                    group.value.filterNot { it.protected }.let { rows -> rows.isNotEmpty() && rows.all { it.resource.id in selected } },
+                                    selected.covers(group.value),
                                     group.value.all { it.protected }) {
-                                    val ids = group.value.filterNot { it.protected }.map { it.resource.id }.toSet()
-                                    selected = if (ids.all { it in selected }) selected - ids else selected + ids
+                                    if (visible && active && !busy && plan == null) selected = selected.toggle(group.value)
                                 }
                             }
                         }
@@ -649,7 +775,7 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                     if (review != null) Row(Modifier.fillMaxWidth().padding(vertical = 5.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
                         if (split) MotionTextButton(onClick = ::back, enabled = !busy) { Text("返回选择") }
-                        MotionButton({ applyClear(review) }, enabled = visible && active && !busy,
+                        MotionButton({ applyClear(review) }, enabled = visible && active && !busy && !loading,
                             modifier = if (split) Modifier else Modifier.fillMaxWidth()) {
                             if (busy) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
                             else Text("确认释放 ${storageBytes(review.estimatedBytes)}")
@@ -734,7 +860,7 @@ private fun StorageLine(title: String, detail: String, size: String) {
 @Composable
 private fun StorageBookRow(manga: Manga?, repository: dev.mangaflow.data.UnifiedMangaRepository?, title: String, detail: String, size: String, selected: Boolean, protected: Boolean,
     onSelect: () -> Unit, onOpen: () -> Unit) {
-    Row(Modifier.fillMaxWidth().then(if (selected && platformKind == PlatformKind.DESKTOP)
+    Row(Modifier.fillMaxWidth().then(if (selected && !protected)
         Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = .09f), RoundedCornerShape(8.dp)) else Modifier),
         verticalAlignment = Alignment.CenterVertically) {
         StorageSelect(selected, protected, onSelect)
@@ -756,11 +882,13 @@ private fun StorageBookRow(manga: Manga?, repository: dev.mangaflow.data.Unified
 
 @Composable
 private fun StorageSelectionRow(title: String, detail: String, size: String, selected: Boolean, protected: Boolean, onSelect: () -> Unit) {
-    Row(Modifier.fillMaxWidth().then(if (selected && platformKind == PlatformKind.DESKTOP)
+    Row(Modifier.fillMaxWidth().then(if (selected && !protected)
         Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = .09f), RoundedCornerShape(8.dp)) else Modifier),
         verticalAlignment = Alignment.CenterVertically) {
         StorageSelect(selected, protected, onSelect)
-        Box(Modifier.weight(1f)) { StorageLine(title, if (protected) "$detail · 受保护" else detail, size) }
+        Box(Modifier.weight(1f).clickable(enabled = !protected, onClick = onSelect)) {
+            StorageLine(title, detail, size)
+        }
     }
 }
 
@@ -786,14 +914,25 @@ private fun StoredCacheItem.storageBookId(): String = if (isAnimeStorage())
 private fun StoredCacheItem.storagePartId(): String = animeEntry?.episodeId?.takeIf { it.isNotBlank() }
     ?: auxiliaryEntry?.partId?.takeIf { it.isNotBlank() } ?: resource.chapterId
 
-private fun storageBookTitle(id: String, area: CacheArea?, rows: List<StoredCacheItem>, known: Map<String, Manga>): String {
+private fun storageBookTitle(id: String, area: CacheArea?, rows: List<StoredCacheItem>, known: Map<String, Manga>,
+    catalogTitles: Map<String, String>): String {
     if (id.startsWith(ANIME_BOOK_PREFIX) || rows.any { it.isAnimeStorage() }) return rows.firstNotNullOfOrNull { row ->
         row.animeEntry?.subjectTitle?.takeIf { it.isNotBlank() }
             ?: row.auxiliaryEntry?.workTitle?.takeIf { it.isNotBlank() }
     } ?: if (id == ANIME_BOOK_PREFIX) "未归类番剧" else "已缓存番剧"
-    return known[id]?.title ?: if (id == UNCLASSIFIED) {
+    return known[id]?.title ?: catalogTitles[id] ?: if (id == UNCLASSIFIED) {
         if (area == CacheArea.ENHANCEMENT) "未归类增强内容" else "未归类图片"
     } else "已缓存作品"
+}
+
+private fun dataCacheLabel(owner: String) = when (owner) {
+    "catalog" -> "漫画章节目录"
+    "browse" -> "推荐与搜索列表"
+    "metadata" -> "作品资料与评论"
+    "rankings" -> "站点榜单"
+    "copy-shelf-display" -> "拷贝书架列表"
+    "anime-metadata" -> "番剧资料"
+    else -> "其他可重建资料"
 }
 
 private fun areaIcon(area: CacheArea) = when (area) {

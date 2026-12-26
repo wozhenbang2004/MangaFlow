@@ -84,6 +84,7 @@ import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.ViewDay
@@ -197,6 +198,9 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.update.UpdateManager
 import dev.mangaflow.update.UpdatePhase
 import dev.mangaflow.update.UpdateState
+import dev.mangaflow.update.UpdateSchedule
+import dev.mangaflow.update.backgroundSchedule
+import dev.mangaflow.update.openBackgroundSettings
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -221,6 +225,8 @@ fun SettingsScreen(
     onWebDavSettingsOpened: () -> Unit = {},
     onWebDavSettingsClosed: () -> Unit = {},
     onOpenAnimeDownloads: () -> Unit = {},
+    onOpenNovelDownloads: (() -> Unit)? = null,
+    onOpenGalStorage: (() -> Unit)? = null,
     onOpenLanReadingSync: (() -> Unit)? = null,
     onOpenMangaTracking: (() -> Unit)? = null,
     lanReadingConflictCount: Int = 0,
@@ -251,7 +257,10 @@ fun SettingsScreen(
     }
     var automatic by remember(updateManager) { mutableStateOf(updateManager.automatic) }
     var reminders by remember(context) { mutableStateOf<UpdateReminderAccess?>(null) }
+    var scheduled by remember(updateManager) { mutableStateOf<UpdateSchedule?>(null) }
+    var scheduleRequest by remember(updateManager) { androidx.compose.runtime.mutableIntStateOf(0) }
     var expandedNotes by remember(update.release?.versionCode, update.release?.sha256) { mutableStateOf(false) }
+    var releaseHelp by rememberSaveable { mutableStateOf(false) }
     val routeStore = remember(context) { DownloadRoutingStore.get(context) }
     val routes by routeStore.state.collectAsStateWithLifecycle()
     val experienceStore = remember(context) { ExperiencePolicyStore.get(context) }
@@ -318,7 +327,7 @@ fun SettingsScreen(
     val foundHeaderFocus = remember { FocusRequester() }
     val inputMode = LocalInputModeManager.current
     val focusableSearchHeaders = remember {
-        setOf("mode", "page-turn", "paper", "gradient", "fonts", "wallpaper", "backup")
+        setOf("mode", "page-turn", "paper", "gradient", "fonts", "wallpaper", "backup", "release-help")
     }
     var foundSetting by remember { mutableStateOf<String?>(null) }
     var findRequest by remember { androidx.compose.runtime.mutableIntStateOf(0) }
@@ -509,6 +518,12 @@ fun SettingsScreen(
         }
     }
 
+    LaunchedEffect(updateManager, screenActive, automatic, scheduleRequest) {
+        if (!android || !screenActive) return@LaunchedEffect
+        scheduled = null
+        if (automatic) scheduled = updateManager.backgroundSchedule()
+    }
+
     val backupFeedback = when {
         exportSaving -> PreferenceNotice("等待选择保存位置", PreferenceNoticeKind.INFO)
         backupOperation?.active == true -> PreferenceNotice(backupOperation.message ?: backupOperation.title, PreferenceNoticeKind.WORKING)
@@ -677,7 +692,7 @@ fun SettingsScreen(
                         Text("备份不包含账号、密码、缓存与漫画文件。恢复前会再次确认。",
                             style = MaterialTheme.typography.bodySmall, color = secondary)
                     }
-                    SettingsLinkRow("存储管理", "阅读缓存、离线下载与模型", Icons.Outlined.Storage,
+                    SettingsLinkRow("存储管理", "缓存、离线文件与组件", Icons.Outlined.Storage,
                         inlineDetail = true) { showStorage = true }
                     if (sourceRegistry != null || animeController != null) {
                         SettingsGroup("内容来源", startsNewGroup = true)
@@ -793,10 +808,30 @@ fun SettingsScreen(
                                 automatic = it
                                 updateManager.setAutomatic(it)
                             }
-                            if (android && automatic) Text(
-                                "升级后首次启动会检查。距上次检查满 ${dev.mangaflow.update.UPDATE_FOREGROUND_INTERVAL / 60_000L} 分钟后，打开或返回应用时会再检查。后台约每 6 小时检查一次，实际时间由系统安排。",
-                                style = MaterialTheme.typography.bodySmall, color = secondary,
-                                modifier = Modifier.padding(start = 32.dp, end = 12.dp, bottom = 6.dp))
+                            if (android && automatic) {
+                                val background = scheduled
+                                val minutes = dev.mangaflow.update.UPDATE_FOREGROUND_INTERVAL / 60_000L
+                                Text("升级后首次打开会检查。距离上次检查满 $minutes 分钟，打开或返回应用时会再检查。",
+                                    style = MaterialTheme.typography.bodySmall, color = secondary,
+                                    modifier = Modifier.padding(start = 32.dp, end = 12.dp, bottom = 6.dp))
+                                if (background == null || background == UpdateSchedule.REGISTERED) {
+                                    Text(if (background == null) "正在核对后台任务…" else "后台任务已登记，约每 6 小时检查，具体由系统安排。",
+                                        style = MaterialTheme.typography.bodySmall, color = secondary,
+                                        modifier = Modifier.padding(start = 32.dp, end = 12.dp, bottom = 6.dp))
+                                } else {
+                                    val restricted = background == UpdateSchedule.RESTRICTED
+                                    SettingsLinkRow("后台检查", background.label, Icons.Outlined.Schedule,
+                                        external = restricted, compact = true, enabled = screenActive) {
+                                        if (restricted) {
+                                            if (!updateManager.openBackgroundSettings())
+                                                showPlatformMessage(context, "暂时无法打开应用设置")
+                                        } else {
+                                            scheduled = null
+                                            scheduleRequest++
+                                        }
+                                    }
+                                }
+                            }
                             val access = reminders
                             fun openReminders() {
                                 if (!openNotificationSettings(context)) showPlatformMessage(context, "暂时无法打开通知设置")
@@ -815,10 +850,34 @@ fun SettingsScreen(
                                 SettingsLinkRow("系统通知设置", "手动开启", Icons.Outlined.NotificationsNone,
                                     external = true, inlineDetail = true, compact = true, onClick = ::openReminders)
                             }
-                            if (android) SettingsLinkRow("发布记录", "GitHub Releases", Icons.Outlined.Info,
-                                external = true, inlineDetail = true, compact = true) {
-                                if (!openUrl(context, "https://github.com/${UpdateManager.REPOSITORY}/releases")) {
-                                    showPlatformMessage(context, "暂时无法打开发布记录")
+                            if (android) {
+                                val project = "https://github.com/${UpdateManager.REPOSITORY}"
+                                val detail = when {
+                                    update.phase == UpdatePhase.ERROR -> "检查异常"
+                                    update.phase == UpdatePhase.CHECKING -> "正在检查"
+                                    update.release != null -> "v${update.release?.versionName}"
+                                    update.phase == UpdatePhase.CURRENT -> "已核对"
+                                    else -> "查看进度"
+                                }
+                                SettingsDisclosure("发布记录与排查", detail, Icons.Outlined.Info, releaseHelp,
+                                    { releaseHelp = !releaseHelp }, compact = true, headerModifier = searchTarget("release-help")) {
+                                    Text("手机从公开的签名安装包检查更新。排队、构建失败或被跳过的版本不会出现在这里。",
+                                        style = MaterialTheme.typography.bodySmall, color = secondary)
+                                    SettingsLinkRow("最新公开版", "查看版本与下载", Icons.Outlined.SystemUpdate,
+                                        external = true, compact = true) {
+                                        if (!openUrl(context, "$project/releases/latest"))
+                                            showPlatformMessage(context, "暂时无法打开最新公开版")
+                                    }
+                                    SettingsLinkRow("安卓构建进度", "查看打包与发布状态", Icons.Outlined.Schedule,
+                                        external = true, compact = true) {
+                                        if (!openUrl(context, "$project/actions/workflows/android-release.yml"))
+                                            showPlatformMessage(context, "暂时无法打开构建记录")
+                                    }
+                                    SettingsLinkRow("全部发布记录", "GitHub Releases", Icons.Outlined.Info,
+                                        external = true, compact = true) {
+                                        if (!openUrl(context, "$project/releases"))
+                                            showPlatformMessage(context, "暂时无法打开发布记录")
+                                    }
                                 }
                             }
                         }
@@ -850,7 +909,7 @@ fun SettingsScreen(
         add(DesktopSettingsLink(1, "字体", "字形 排版 导入") { openSetting("fonts") })
         add(DesktopSettingsLink(1, "壁纸", "图片 桌面 轮换 背景", Icons.Outlined.Image) { openSetting("wallpaper") })
         add(DesktopSettingsLink(2, "备份与同步", "恢复 导出 WebDAV 进度", Icons.Outlined.CloudSync) { openSetting("backup") })
-        add(DesktopSettingsLink(2, "存储管理", "缓存 清理 离线 下载 模型", Icons.Outlined.Storage) { showStorage = true })
+        add(DesktopSettingsLink(2, "存储管理", "空间 用量 占用 缓存 清理 离线 下载 模型 漫画 番剧 轻小说 游戏 存档 导入", Icons.Outlined.Storage) { showStorage = true })
         onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 邀请 配对 书签 进度 冲突 WiFi LAN", open = it)) }
         onOpenMangaTracking?.let { add(DesktopSettingsLink(2, "漫画账号同步", "Bangumi AniList 追踪", open = it)) }
         if (sourceRegistry != null) add(DesktopSettingsLink(2, "漫画源", "来源 站点 插件", open = openBodySources))
@@ -861,7 +920,11 @@ fun SettingsScreen(
         add(DesktopSettingsLink(3, "体验策略", "画质 增强 模型 补帧 超分 缓冲 预读 自动 节能 流畅") { showExperience = true })
         add(DesktopSettingsLink(3, "网络与下载", "线路 代理 网络 下载") { showNetworkDownloads = true })
         add(DesktopSettingsLink(3, "软件更新", "版本 安装 检查 下载 升级 发布 重新检查") { openSetting("updates") })
-        add(DesktopSettingsLink(3, "自动检查与更新提醒", "通知 提醒 开关 发布记录 更新历史 Releases") { openSetting("update-options") })
+        add(DesktopSettingsLink(3, "自动检查与更新提醒", "通知 提醒 开关 后台检查 任务 限制 权限") { openSetting("update-options") })
+        if (android) add(DesktopSettingsLink(3, "发布记录与排查", "更新历史 版本 构建 进度 没有更新 最新版 失败 Releases APK") {
+            releaseHelp = true
+            openSetting("release-help")
+        })
         add(DesktopSettingsLink(3, "项目主页", "GitHub 仓库 源代码") { openSetting("project") })
     }
     if (desktop) {
@@ -930,12 +993,16 @@ fun SettingsScreen(
         onDismiss = { showStorage = false },
         onDownloads = { storageDestination = "downloads"; showStorage = false },
         onAnimeDownloads = { storageDestination = "anime-downloads"; showStorage = false },
+        onNovelDownloads = onOpenNovelDownloads?.let { { storageDestination = "novel-downloads"; showStorage = false } },
+        onGalStorage = onOpenGalStorage?.let { { storageDestination = "game-storage"; showStorage = false } },
         onModels = { storageDestination = "models"; showStorage = false },
         onClosed = {
             val target = storageDestination
             storageDestination = null
             if (target == "downloads") onOpenDownloads()
             if (target == "anime-downloads") onOpenAnimeDownloads()
+            if (target == "novel-downloads") onOpenNovelDownloads?.invoke()
+            if (target == "game-storage") onOpenGalStorage?.invoke()
             if (target == "models") showStorageModels = true
         })
     dev.mangaflow.reader.panels.PanelModelsDialog(showStorageModels, storageBackdrop) { showStorageModels = false }

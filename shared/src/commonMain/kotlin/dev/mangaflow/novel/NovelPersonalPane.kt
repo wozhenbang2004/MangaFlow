@@ -77,7 +77,9 @@ internal fun NovelPersonalPane(
     onOpenBook: (NovelBook) -> Unit,
     onResume: (NovelCheckpoint) -> Unit,
     onOpenDownload: (NovelDownload, NovelCheckpoint?) -> Unit,
-    onRemoveDownload: (NovelDownload) -> Unit,
+    onRemoveDownload: (NovelOfflineRemoval) -> Unit,
+    onInspectDownloads: suspend (List<NovelDownload>) -> NovelArchiveCheck,
+    onRepairDownloads: (List<NovelDownload>) -> Unit,
     onRemoveHistory: (NovelHistorySelection) -> Unit,
     onChangeDownloads: NovelDownloadAction,
     onRestartDownloads: () -> Unit,
@@ -153,9 +155,10 @@ internal fun NovelPersonalPane(
                 tab == NovelTab.HISTORY -> NovelHistory(library, resumableBooks, sourceLabel, terms, inset,
                     clear, onOpenBook, onOpenBookmark, onOpenChapterHistory, onResume, onRemoveHistory,
                     onRemoveBookmark, historyBook, onHistoryBook, collectionQuery, active, backdrop)
-                tab == NovelTab.DOWNLOADS -> NovelOfflinePane(library.downloads, downloads, transfersLoading,
+                tab == NovelTab.DOWNLOADS -> NovelOfflinePane(library.downloads, library.damaged, downloads, transfersLoading,
                     transferNotice, resumableBooks, library.chapterProgress, sourceLabel, terms, inset, clear, onOpenBook,
-                    onOpenDownload, onRemoveDownload, onChangeDownloads, onRestartDownloads, backdrop, active)
+                    onResume, onOpenDownload, onRemoveDownload, onInspectDownloads, onRepairDownloads,
+                    onChangeDownloads, onRestartDownloads, backdrop, active)
             }
         }
     }

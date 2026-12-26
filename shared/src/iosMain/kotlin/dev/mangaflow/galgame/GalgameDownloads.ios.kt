@@ -9,7 +9,7 @@ internal actual suspend fun downloadGalPackage(
     onProgress: suspend (received: Long, total: Long?) -> Unit,
 ): GalDownloadedFile = throw UnsupportedOperationException("当前平台不支持 Galgame 安装包下载。")
 
-internal actual suspend fun galDownloadedFileAvailable(context: PlatformContext, file: GalDownloadedFile): Boolean = false
+internal actual suspend fun inspectGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): GalPackageInfo? = null
 
 internal actual fun openGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): Boolean = false
 

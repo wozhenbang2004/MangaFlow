@@ -2,6 +2,7 @@ package dev.mangaflow.update
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -65,6 +66,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+internal actual suspend fun UpdateManager.backgroundSchedule(): UpdateSchedule =
+    withContext(Dispatchers.IO) { schedule() }
+
+internal actual fun UpdateManager.openBackgroundSettings(): Boolean = showSystemSettings()
+
 /** An APK release is trusted by the certificate that signed the installed app. */
 actual class UpdateManager private constructor(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -95,7 +101,7 @@ actual class UpdateManager private constructor(private val context: Context) {
         scope.launch {
             // JobScheduler may reject registration. Existing transfers and a foreground
             // version check must still be recoverable on this launch.
-            runCatching { schedule() }
+            schedule()
             recover()
             runCatching { AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk") }
                 .getOrNull()?.takeIf { it.resumable }?.let { enqueueUpdate(it) }
@@ -114,12 +120,16 @@ actual class UpdateManager private constructor(private val context: Context) {
     }
 
     actual fun onForeground() {
-        if (started.get() && automatic && foregroundCheck.due(_state.value)) check(manual = false)
+        if (!started.get() || !automatic) return
+        // Some devices drop pending jobs when background activity is restricted. Repair
+        // the existing ID, leaving the independent network cooldown intact.
+        scope.launch { schedule() }
+        if (foregroundCheck.due(_state.value)) check(manual = false)
     }
 
     actual fun setAutomatic(enabled: Boolean) {
         preferences.edit().putBoolean("automatic", enabled).apply()
-        scope.launch { runCatching { schedule() } }
+        scope.launch { schedule() }
         if (enabled) check(manual = false)
     }
 
@@ -1227,22 +1237,42 @@ actual class UpdateManager private constructor(private val context: Context) {
     }
 
     @Synchronized
-    private fun schedule() {
-        val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
-        if (!automatic) {
-            scheduler.cancel(JOB_ID)
-            return
+    internal fun schedule(): UpdateSchedule {
+        return try {
+            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return UpdateSchedule.UNAVAILABLE
+            if (!automatic) {
+                scheduler.cancel(JOB_ID)
+                return UpdateSchedule.DISABLED
+            }
+            val restricted = Build.VERSION.SDK_INT >= 28 &&
+                context.getSystemService(ActivityManager::class.java)?.isBackgroundRestricted == true
+            val service = ComponentName(context, UpdateJobService::class.java)
+            val current = scheduler.getPendingJob(JOB_ID)
+            val registered = if (current != null && current.service == service && current.isPeriodic) true else {
+                val job = JobInfo.Builder(JOB_ID, service)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPeriodic(CHECK_INTERVAL)
+                    .setPersisted(true)
+                    .setRequiresBatteryNotLow(true)
+                    .build()
+                scheduler.schedule(job) == JobScheduler.RESULT_SUCCESS
+            }
+            when {
+                restricted -> UpdateSchedule.RESTRICTED
+                registered -> UpdateSchedule.REGISTERED
+                else -> UpdateSchedule.REJECTED
+            }
+        } catch (_: RuntimeException) {
+            UpdateSchedule.UNAVAILABLE
         }
-        if (scheduler.getPendingJob(JOB_ID) != null) return
-        scheduler.schedule(
-            JobInfo.Builder(JOB_ID, ComponentName(context, UpdateJobService::class.java))
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(CHECK_INTERVAL)
-                .setPersisted(true)
-                .setRequiresBatteryNotLow(true)
-                .build(),
-        )
     }
+
+    internal fun showSystemSettings(): Boolean = runCatching {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        true
+    }.getOrDefault(false)
 
     private fun notifyAvailable(release: AppRelease) {
         if (preferences.getLong("last_notified", 0) == release.versionCode) return

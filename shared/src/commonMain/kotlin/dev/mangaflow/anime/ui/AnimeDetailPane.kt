@@ -392,6 +392,12 @@ internal fun AnimeDetailPane(
     val savedEpisode = (savedLineEpisode?.id ?: savedProgress?.episodeId)?.let { id ->
         detail.episodesById[id]?.takeIf { it.subjectId == subject.id }
     }
+    val savedNext = if (savedProgress?.completed == true && savedProgress.localDownloadId != null) {
+        val originals by controller.downloads.playable.collectAsStateWithLifecycle()
+        remember(controller, originals, savedProgress, detail, state.episodeProgress, entry?.completedEpisodeIds) {
+            controller.offlineContinuation(subject.id, savedProgress, originals)
+        }
+    } else null
     val playTarget = detailPlayTarget(controller, state, detail, savedProgress)
     val stockFirst = playTarget?.episode
     val followsCompleted = playTarget?.followsCompleted == true
@@ -420,7 +426,12 @@ internal fun AnimeDetailPane(
     val sourceSearchInProgress = state.sourceAggregationRunning || state.episodeOptionsLoading
     val resumeCheckpoint = savedProgress?.let { detailResumeCheckpoint(state, subject.id, it) ?: it.takeIf { offeredSavedLine } }
     val offlineProgress = detailOfflineProgress(state, subject.id, first, savedProgress, followsCompleted)
-    val offline = if (offlineProgress != null) {
+    val offline = if (followsCompleted && savedNext != null && savedNext.next.episode.id == first?.id) {
+        AnimeDetailOffline.READY
+    } else if (followsCompleted && savedProgress?.localDownloadId != null && first != null &&
+        first.id !in state.episodeProgress) {
+        AnimeDetailOffline.MISSING
+    } else if (offlineProgress != null) {
         val downloads = controller.downloads.state
         val projection = remember(downloads, subject.id, offlineProgress.localDownloadId,
             offlineProgress.episodeId, offlineProgress.assetId, offlineProgress.sourceId) {
@@ -606,6 +617,13 @@ internal fun AnimeDetailPane(
                             AnimeDetailPlayMode.WAIT -> Unit
                             AnimeDetailPlayMode.SOURCES, AnimeDetailPlayMode.UPCOMING -> onSources(liveEpisode)
                             AnimeDetailPlayMode.PLAY, AnimeDetailPlayMode.FIND -> {
+                                if (followsCompleted && savedNext != null) {
+                                    if (savedNext.previous != liveProgress || savedNext.next.episode.id != liveEpisode?.id ||
+                                        offline != AnimeDetailOffline.READY) return@play
+                                    controller.dismissNotice()
+                                    controller.resumeOfflineContinuation(savedNext)
+                                    return@play
+                                }
                                 val liveOffline = detailOfflineProgress(latest, subject.id, liveEpisode, liveProgress, followsCompleted)
                                 if (liveOffline != null) {
                                     if (offline != AnimeDetailOffline.READY ||
@@ -1382,7 +1400,10 @@ private fun detailPlayTarget(controller: AnimeController, state: AnimeScreenStat
     val target = controller.continuationTarget(subjectId, progress) ?: return null
     val candidate = detail.episodesById[target.episode.id]?.takeIf { it.subjectId == subjectId } ?: return null
     if (progress != null && target.followsCompleted &&
-        controller.episodeAvailability(candidate.id, state) == AnimeEpisodeAvailability.UPCOMING) {
+        controller.episodeAvailability(candidate.id, state) == AnimeEpisodeAvailability.UPCOMING &&
+        state.episodeProgress[candidate.id]?.let { controller.historyDownloadGeneration(subjectId, it) } == null &&
+        (progress.localDownloadId == null ||
+            controller.offlineContinuation(subjectId, progress, controller.downloads.state.value.entries) == null)) {
         val saved = controller.savedResumeEpisode(detail, progress) ?: return null
         return detail.episodesById[saved.id]?.takeIf { it.subjectId == subjectId }
             ?.let { AnimeController.ContinuationTarget(it) }

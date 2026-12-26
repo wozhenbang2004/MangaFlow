@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
@@ -29,6 +30,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -42,6 +46,7 @@ import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.EmptyMessage
+import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -50,9 +55,11 @@ import dev.mangaflow.ui.motion.paneChange
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.rememberReadingMatches
 import dev.mangaflow.ui.searchMatchText
+import dev.mangaflow.ui.storageBytes
+import kotlinx.coroutines.delay
 
 private enum class OfflineFilter(val label: String) {
-    ALL("全部"), PENDING("未完成"), SAVED("已下载"), PAUSED("暂停"), FAILED("失败"), ACTIVE("进行中");
+    ALL("全部"), PENDING("未完成"), SAVED("已下载"), PAUSED("暂停"), FAILED("异常"), ACTIVE("进行中");
 
     fun includes(job: NovelDownloadJob): Boolean = when (this) {
         ALL, PENDING -> true
@@ -95,7 +102,7 @@ private fun rememberOfflineHits(
 }
 
 private data class OfflineVolume(
-    val id: String, val title: String?, val entries: List<NovelDownload>,
+    val id: String, val title: String?, val entries: List<NovelDownload>, val damaged: Int,
 )
 
 // Choose from the visible, installed editions only. The recent branch selected by
@@ -128,22 +135,26 @@ private data class OfflineWork(
     val saved: Int, val failures: Int, val active: Int,
 ) {
     val key = book.key.homeResumeKey()
+    val damaged = volumes.sumOf { it.damaged }
     val summary = listOfNotNull(
         "进行中 $active".takeIf { active > 0 },
         "暂停 ${jobs.size - failures - active}".takeIf { jobs.size > failures + active },
         "失败 $failures".takeIf { failures > 0 },
-        "已下载 $saved 章".takeIf { saved > 0 },
+        "文件异常 $damaged 章".takeIf { damaged > 0 },
+        "已下载 ${saved - damaged} 章".takeIf { saved > damaged },
     ).joinToString(" · ")
 }
 
 // Sorting archives is independent of a pause, retry or other task-state transition.
-private fun offlineArchiveIndex(saved: List<NovelDownload>): Map<NovelBookKey, List<OfflineVolume>> =
+private fun offlineArchiveIndex(
+    saved: List<NovelDownload>, damaged: Set<NovelDownload>,
+): Map<NovelBookKey, List<OfflineVolume>> =
     saved.groupBy { it.book.key }.mapValues { (_, chapters) ->
         val byId = chapters.associateBy { it.volumeId to it.chapter.id }
         chapters.offlineVolumes().map { volume ->
             val entries = volume.chapters.map { byId.getValue(volume.id to it.id) }
             val title = entries.firstNotNullOfOrNull { it.order?.volumeTitle?.takeIf(String::isNotBlank) }
-            OfflineVolume(volume.id, title, entries)
+            OfflineVolume(volume.id, title, entries, entries.count { it in damaged })
         }
     }
 
@@ -164,6 +175,7 @@ private fun offlineWorks(
 @Composable
 internal fun NovelOfflinePane(
     saved: List<NovelDownload>,
+    damaged: Set<NovelDownload>,
     downloads: Map<NovelChapterKey, NovelDownloadJob>,
     loading: Boolean,
     notice: String?,
@@ -174,8 +186,11 @@ internal fun NovelOfflinePane(
     inset: Dp,
     clear: () -> Unit,
     onOpenBook: (NovelBook) -> Unit,
+    onResume: (NovelCheckpoint) -> Unit,
     onOpenDownload: (NovelDownload, NovelCheckpoint?) -> Unit,
-    onRemoveDownload: (NovelDownload) -> Unit,
+    onRemoveDownload: (NovelOfflineRemoval) -> Unit,
+    onInspectDownloads: suspend (List<NovelDownload>) -> NovelArchiveCheck,
+    onRepairDownloads: (List<NovelDownload>) -> Unit,
     onChangeDownloads: NovelDownloadAction,
     onRestartDownloads: () -> Unit,
     backdrop: HazeState,
@@ -187,17 +202,23 @@ internal fun NovelOfflinePane(
     val highlight = remember(terms) { terms.joinToString(" ") }
     val listPositions = rememberSaveableStateHolder()
     val colors = MaterialTheme.colorScheme
+    val installed = remember(saved, damaged) { if (damaged.isEmpty()) saved else saved + damaged }
+    val inventory = rememberNovelOfflineInventory(installed, active)
+    val imports = rememberReadingMatches(inventory.imports.orEmpty(), terms, keepPrevious = false) {
+        it.book?.searchFields("本地导入") ?: it.id.take(8)
+    }
+    val local = if (filter == OfflineFilter.ALL) imports.orEmpty() else emptyList()
     // A queued repair may still have an old unreadable archive in the index.
     // Keep its transfer controls until the queue relinquishes this chapter.
     val queue = remember(downloads) { downloads.values.toList() }
-    val available = remember(saved, downloads.keys) {
-        if (downloads.isEmpty()) saved else saved.filterNot {
+    val available = remember(installed, downloads.keys) {
+        if (downloads.isEmpty()) installed else installed.filterNot {
             NovelChapterKey(it.book.key, it.chapter.id) in downloads
         }
     }
     val searching = terms.isNotEmpty()
     val hits = if (searching) rememberOfflineHits(queue, available, terms, sourceLabel) else null
-    val pending = searching && hits == null
+    val pending = searching && (hits == null || filter == OfflineFilter.ALL && imports == null)
     // Apply the search to all statuses before narrowing. Actions use these live
     // job objects, never the records captured by the asynchronous text index.
     val matchingJobs = remember(queue, hits, searching) {
@@ -206,11 +227,18 @@ internal fun NovelOfflinePane(
     val matchingSaved = remember(available, hits, searching) {
         if (searching) available.filter { hits?.contains(NovelChapterKey(it.book.key, it.chapter.id)) == true } else available
     }
-    val counts = remember(matchingJobs, matchingSaved.size) {
+    val broken = remember(matchingSaved, damaged) {
+        if (damaged.isEmpty()) emptyList() else matchingSaved.filter { it in damaged }
+    }
+    val readable = remember(matchingSaved, damaged) {
+        if (damaged.isEmpty()) matchingSaved else matchingSaved.filterNot { it in damaged }
+    }
+    val counts = remember(matchingJobs, matchingSaved.size, broken.size) {
         OfflineFilter.entries.map { status ->
             when (status) {
                 OfflineFilter.ALL -> matchingJobs.size + matchingSaved.size
-                OfflineFilter.SAVED -> matchingSaved.size
+                OfflineFilter.SAVED -> readable.size
+                OfflineFilter.FAILED -> matchingJobs.count(status::includes) + broken.size
                 OfflineFilter.PENDING -> matchingJobs.size
                 else -> matchingJobs.count(status::includes)
             }
@@ -223,22 +251,81 @@ internal fun NovelOfflinePane(
             else -> matchingJobs.filter(filter::includes)
         }
     }
-    val visibleSaved = if (filter == OfflineFilter.ALL || filter == OfflineFilter.SAVED) matchingSaved else emptyList()
+    val visibleSaved = when (filter) {
+        OfflineFilter.ALL -> matchingSaved
+        OfflineFilter.SAVED -> readable
+        OfflineFilter.FAILED -> broken
+        else -> emptyList()
+    }
+    val repairable = remember(broken, filter) {
+        if (filter == OfflineFilter.ALL || filter == OfflineFilter.FAILED)
+            broken.filterNot { it.chapter.locked || it.book.sourceId == "local_novel" }
+        else emptyList()
+    }
     // Entering a queue-only filter never needs an archive or history index.
-    // Keep the built indexes on a round trip between active and saved.
-    val archives = remember(matchingSaved) { lazy { offlineArchiveIndex(matchingSaved) } }
-    val works = remember(jobs, archives, visibleSaved.isEmpty()) {
-        offlineWorks(jobs, if (visibleSaved.isEmpty()) emptyMap() else archives.value)
-    }
+    val matchingArchives = remember(matchingSaved, damaged) { lazy { offlineArchiveIndex(matchingSaved, damaged) } }
+    val archives = if (visibleSaved === matchingSaved) matchingArchives.value
+        else remember(visibleSaved, damaged) { offlineArchiveIndex(visibleSaved, damaged) }
+    val works = remember(jobs, archives) { offlineWorks(jobs, archives) }
     val chapters = remember(chapterProgress) { lazy { chapterProgress.associateBy { it.location } } }
-    val cursors = remember(matchingSaved, positions, chapters) {
-        lazy { OfflineReading(matchingSaved, positions, chapters.value) }
+    val cursors = remember(readable, positions, chapters) {
+        lazy { OfflineReading(readable, positions, chapters.value) }
     }
-    val reading = if (visibleSaved.isEmpty()) null else cursors.value
+    val reading = if (visibleSaved.isEmpty() || filter == OfflineFilter.FAILED) null else cursors.value
+    val measured = if (filter == OfflineFilter.ALL && !searching) installed else visibleSaved
+    val visibleBytes = remember(measured, inventory.chapters) { measured.measuredBytes(inventory.chapters) }
+    var inspection by remember(terms, filter, active) { mutableStateOf<List<NovelDownload>?>(null) }
+    var report by remember(terms, filter) { mutableStateOf<String?>(null) }
+    LaunchedEffect(inspection) {
+        val requested = inspection ?: return@LaunchedEffect
+        report = novelResult { onInspectDownloads(requested) }.fold(
+            onSuccess = { result ->
+                inventory.refreshChapters()
+                when {
+                    result.checked == 0 -> "所选章节已变化，请重新检查"
+                    result.damaged > 0 -> "已检查 ${result.checked} 章 · ${result.damaged} 章文件异常"
+                    else -> "已检查 ${result.checked} 章，正文和插图未发现异常"
+                }
+            },
+            onFailure = { it.novelMessage("检查失败，请重试") },
+        )
+        inspection = null
+    }
+    LaunchedEffect(report) {
+        if (report != null) {
+            delay(4_000)
+            report = null
+        }
+    }
     val desktop = platformKind == PlatformKind.DESKTOP
+    val shortLabels = LocalMangaWindow.current.width - inset * 2 < 340.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
     Column(Modifier.fillMaxSize()) {
         NovelCollectionBar(labels, index, { index = it }, inset,
-            counts = if (pending || loading) emptyList() else counts, enabled = active, unit = "章")
+            counts = if (pending || loading) emptyList() else counts, enabled = active, unit = "章") {
+            if (visibleSaved.isNotEmpty() || inspection != null) {
+                MotionTextButton(
+                    onClick = { inspection = if (inspection == null) visibleSaved else null },
+                    enabled = active && !pending && !loading, contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.semantics {
+                        contentDescription = if (inspection == null) "检查当前结果中 ${visibleSaved.size} 章的正文和插图" else "停止检查"
+                    },
+                ) { Text(when {
+                    inspection != null -> if (shortLabels) "停止" else "停止检查"
+                    shortLabels -> "检查"
+                    else -> "检查文件"
+                }) }
+            }
+        }
+        val status = inventory.error ?: report
+        if (status != null) Row(Modifier.fillMaxWidth().padding(horizontal = inset),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text(status, Modifier.weight(1f).padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (inventory.error != null) colors.error else colors.onSurfaceVariant)
+            if (inventory.error != null) MotionTextButton(inventory.refresh, enabled = active) { Text("刷新") }
+            else if (broken.isNotEmpty() && filter == OfflineFilter.SAVED)
+                MotionTextButton({ index = OfflineFilter.FAILED.ordinal }, enabled = active) { Text("查看异常") }
+        }
         if (notice != null) Row(Modifier.fillMaxWidth().padding(horizontal = inset),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(notice, Modifier.weight(1f).padding(vertical = 6.dp),
@@ -259,6 +346,9 @@ internal fun NovelOfflinePane(
             var closedVolumes by if (searching) key(terms) { rememberSaveable { mutableStateOf(listOf<String>()) } } else originalVolumes
             val foldedVolumes = remember(closedVolumes) { closedVolumes.toSet() }
             val folded = remember(collapsed) { collapsed.toSet() }
+            var expandedImports by rememberSaveable(searching) { mutableStateOf<Boolean?>(null) }
+            val showImports = expandedImports ?: (searching || works.isEmpty())
+            val empty = works.isEmpty() && local.isEmpty()
             BoxWithConstraints(body.paneChange(index), contentAlignment = Alignment.Center) {
                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val compact = maxWidth - inset * 2 < 360.dp * scale
@@ -266,22 +356,25 @@ internal fun NovelOfflinePane(
                 val tight = maxWidth - inset * 2 < 285.dp * scale
                 when {
                     pending -> if (rememberDelayedBusy(true)) QuietLoading("正在查找下载记录") else Unit
-                    works.isEmpty() && loading -> QuietLoading("正在恢复下载队列")
-                    works.isEmpty() && searching && counts.first() > 0 -> EmptyMessage(
-                        "「${filter.label}」中没有匹配章节", "其他状态还有 ${counts.first()} 章匹配当前查找。",
+                    empty && loading -> QuietLoading("正在恢复下载队列")
+                    empty && filter == OfflineFilter.ALL && inventory.imports == null && inventory.error == null ->
+                        if (rememberDelayedBusy(true)) QuietLoading("正在读取本地导入") else Unit
+                    empty && searching && (counts.first() > 0 || !imports.isNullOrEmpty()) -> EmptyMessage(
+                        "「${filter.label}」中没有匹配章节", "其他下载或本地导入中还有匹配结果。",
                         "查看全部结果") { index = 0 }
-                    works.isEmpty() && searching -> NovelNoMatches(clear)
-                    works.isEmpty() && filter != OfflineFilter.ALL -> EmptyMessage(
+                    empty && searching -> NovelNoMatches(clear)
+                    empty && filter != OfflineFilter.ALL -> EmptyMessage(
                         "暂无${filter.label}的章节", "可在全部下载中查看其他状态。", "查看全部") { index = 0 }
-                    works.isEmpty() -> EmptyMessage("还没有离线章节", "在作品目录里选择章节下载，也可一次下载整卷。")
+                    empty -> EmptyMessage("还没有离线章节", "在作品目录里选择章节下载，或从书架导入 TXT 和 EPUB。")
                     else -> {
                         val allFolded = remember(works, folded) { works.all { it.key in folded } }
                         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(
                             start = inset, end = inset, bottom = 28.dp)) {
-                            item("overview", contentType = "overview") {
+                            if (works.isNotEmpty()) item("overview", contentType = "overview") {
                                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("${works.size} 部 · ${jobs.size + visibleSaved.size} 章", Modifier.weight(1f),
+                                    val size = visibleBytes?.takeIf { measured.isNotEmpty() }?.let { " · ${storageBytes(it)}" }.orEmpty()
+                                    Text("${works.size} 部 · ${jobs.size + visibleSaved.size} 章$size", Modifier.weight(1f),
                                         style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                                     if (jobs.size > 1) OfflineCommands(jobs, backdrop, active, onChangeDownloads)
                                     if (works.size > 1) {
@@ -294,6 +387,21 @@ internal fun NovelOfflinePane(
                                     }
                                 }
                             }
+                            if (repairable.isNotEmpty()) item("repair", contentType = "repair") {
+                                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (compact) "${repairable.size} 章文件异常" else "${repairable.size} 章的正文或插图不完整", Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall, color = colors.error)
+                                    MotionTextButton(onClick = { onRepairDownloads(repairable) },
+                                        modifier = Modifier.semantics { contentDescription = "联网补下匹配的 ${repairable.size} 章" },
+                                        enabled = active && !loading && inspection == null) {
+                                        Text(if (compact) "联网补下" else "联网补下 ${repairable.size} 章")
+                                    }
+                                }
+                            }
+                            novelImportRows(local, showImports, tight, highlight, positions,
+                                toggle = { expandedImports = !showImports }, onOpenBook = onOpenBook, onResume = onResume)
                             for (work in works) {
                                 val id = "${work.key.length}:${work.key}"
                                 val expanded = work.key !in folded
@@ -311,54 +419,54 @@ internal fun NovelOfflinePane(
                                     OfflineTask(job, compact, highlight, { onOpenBook(job.book) }, onChangeDownloads)
                                 }
                                 for (volume in work.volumes) {
-                                    val title = volume.title
+                                    val title = volume.title ?: "离线章节"
                                     val volumeKey = "volume/$id/" + volume.id
-                                    val closed = title != null && volumeKey in foldedVolumes
-                                    if (title != null) item(volumeKey, contentType = "volume") {
-                                        val label = if (closed) "展开分卷" else "收起分卷"
-                                        val containsPoint = point?.volumeId == volume.id
-                                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                            .novelAction(label) {
-                                                closedVolumes = if (closed) closedVolumes - volumeKey else closedVolumes + volumeKey
-                                            }.semantics {
-                                                heading()
-                                                stateDescription = if (closed) "已收起" else "已展开"
-                                            }.padding(horizontal = 10.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                            Icon(if (closed) Icons.Outlined.ExpandMore else Icons.Outlined.ExpandLess,
-                                                null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-                                            Text(searchMatchText(title, highlight, colors.primary), Modifier.weight(1f), maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge,
-                                                color = colors.primary)
-                                            if (containsPoint) Icon(Icons.AutoMirrored.Outlined.MenuBook, "读到这卷",
-                                                Modifier.size(16.dp), tint = colors.primary)
-                                            Text("${volume.entries.size} 章", style = MaterialTheme.typography.labelMedium,
-                                                color = colors.onSurfaceVariant)
-                                        }
+                                    val closed = volumeKey in foldedVolumes
+                                    item(volumeKey, contentType = "volume") {
+                                        val size = remember(volume, inventory.chapters) { volume.entries.measuredBytes(inventory.chapters) }
+                                        OfflineVolumeHeader(title, volume.entries.size, size, highlight, closed,
+                                            point?.volumeId == volume.id, compact,
+                                            toggle = { closedVolumes = if (closed) closedVolumes - volumeKey else closedVolumes + volumeKey },
+                                            remove = { onRemoveDownload(NovelOfflineRemoval(volume.entries, size, damaged,
+                                                filtered = searching || filter != OfflineFilter.ALL)) })
                                     }
                                     if (closed) continue
                                     items(volume.entries, key = { "saved/$id/${volume.id.length}:${volume.id}${it.chapter.id}" },
                                         contentType = { "saved" }) { entry ->
                                         val cursor = reading?.position(entry)
                                         val primary = resume === entry
+                                        val brokenFile = entry in damaged
+                                        val size = inventory.chapters[entry.generation]
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                            val label = if (cursor != null) "从章内位置 ${cursor.blockIndex + 1L} 继续阅读" else "阅读离线章节"
+                                            val label = when {
+                                                brokenFile -> "打开作品目录"
+                                                cursor != null -> "从章内位置 ${cursor.blockIndex + 1L} 继续阅读"
+                                                else -> "阅读离线章节"
+                                            }
                                             Column(Modifier.weight(1f).heightIn(min = 48.dp).novelAction(label) {
-                                                onOpenDownload(entry, cursor)
+                                                if (brokenFile) onOpenBook(entry.book) else onOpenDownload(entry, cursor)
                                             }.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.Center) {
                                                 Text(searchMatchText(entry.chapter.title, highlight, colors.primary),
                                                     style = MaterialTheme.typography.bodyMedium, maxLines = 3,
                                                     color = if (primary) colors.primary else colors.onSurface,
                                                     overflow = TextOverflow.Ellipsis)
-                                                Text(when {
+                                                val state = when {
+                                                    brokenFile -> "离线文件不完整"
                                                     cursor == null -> "已下载"
                                                     primary -> "离线续读 · 章内位置 ${cursor.blockIndex + 1L}"
                                                     else -> "上次读至 · 章内位置 ${cursor.blockIndex + 1L}"
-                                                }, color = if (primary) colors.primary else colors.onSurfaceVariant,
+                                                }
+                                                Text(state + size?.let { " · ${storageBytes(it)}" }.orEmpty(),
+                                                    color = if (brokenFile) colors.error else if (primary) colors.primary else colors.onSurfaceVariant,
                                                     style = MaterialTheme.typography.labelSmall)
                                             }
-                                            OfflineAction(Icons.Outlined.DeleteOutline, "删除离线章节") { onRemoveDownload(entry) }
+                                            if (brokenFile && !entry.chapter.locked && entry.book.sourceId != "local_novel")
+                                                OfflineAction(Icons.Outlined.Refresh, "联网补下本章", "联网补下${entry.chapter.title}",
+                                                    enabled = active && !loading && inspection == null) { onRepairDownloads(listOf(entry)) }
+                                            OfflineAction(Icons.Outlined.DeleteOutline, "删除离线章节", "删除${entry.chapter.title}的离线文件",
+                                                enabled = active && !loading) {
+                                                onRemoveDownload(NovelOfflineRemoval(listOf(entry), size, damaged))
+                                            }
                                         }
                                     }
                                 }
@@ -368,6 +476,44 @@ internal fun NovelOfflinePane(
                             Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfflineVolumeHeader(
+    title: String, count: Int, bytes: Long?, highlight: String, closed: Boolean,
+    containsPoint: Boolean, compact: Boolean, toggle: () -> Unit, remove: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).heightIn(min = 48.dp)
+            .novelAction(if (closed) "展开分卷" else "收起分卷", toggle)
+            .semantics {
+                heading()
+                stateDescription = if (closed) "已收起" else "已展开"
+            }.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(if (closed) Icons.Outlined.ExpandMore else Icons.Outlined.ExpandLess,
+                null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+            val summary = "$count 章" + bytes?.let { " · ${storageBytes(it)}" }.orEmpty()
+            Column(Modifier.weight(1f)) {
+                Text(searchMatchText(title, highlight, colors.primary), maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge,
+                    color = colors.primary)
+                if (compact) Text(summary, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            }
+            if (containsPoint) Icon(Icons.AutoMirrored.Outlined.MenuBook, "读到这卷", Modifier.size(16.dp), tint = colors.primary)
+            if (!compact) Text(summary, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+        }
+        if (count > 1) {
+            val label = "清理《$title》中的 $count 章"
+            if (compact) OfflineAction(Icons.Outlined.CleaningServices, "清理 $count 章", label, action = remove)
+            else MotionTextButton(onClick = remove, contentPadding = PaddingValues(horizontal = 8.dp),
+                modifier = Modifier.semantics { contentDescription = label }) {
+                Text("清理 $count 章")
             }
         }
     }
@@ -444,7 +590,7 @@ private fun OfflineWorkHeader(
                 Text(source, style = MaterialTheme.typography.labelSmall, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
                 Text(work.summary, style = MaterialTheme.typography.labelMedium,
-                    color = if (work.failures > 0) colors.error else colors.primary)
+                    color = if (work.failures + work.damaged > 0) colors.error else colors.primary)
                 if (point != null) Text("离线续读 · " + novelChapterLocation(point.chapter, point.blockIndex),
                     style = MaterialTheme.typography.bodySmall, maxLines = 2,
                     overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
@@ -452,7 +598,7 @@ private fun OfflineWorkHeader(
         }
         if (onResume != null) {
             if (wide) MotionTextButton(onResume) { Text("继续阅读") }
-            else OfflineAction(Icons.AutoMirrored.Outlined.MenuBook, "继续阅读${book.title}", onResume)
+            else OfflineAction(Icons.AutoMirrored.Outlined.MenuBook, "继续阅读${book.title}", action = onResume)
         }
         val state = if (expanded) "已展开" else "已收起"
         MotionIconButton(onClick = onToggle, modifier = Modifier.size(44.dp).semantics { stateDescription = state },
@@ -504,7 +650,7 @@ private fun OfflineTask(
             failed -> Icons.Outlined.Refresh
             job.isActive -> Icons.Outlined.Pause
             else -> Icons.Outlined.PlayArrow
-        }, label + "下载", operate)
+        }, label + "下载", action = operate)
         else MotionTextButton(operate, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(label) }
         OfflineAction(if (failed) Icons.Outlined.DeleteOutline else Icons.Outlined.Close,
             if (failed) "移除失败记录" else "取消下载") { change(NovelDownloadCommand.REMOVE, listOf(job)) }
@@ -512,8 +658,10 @@ private fun OfflineTask(
 }
 
 @Composable
-private fun OfflineAction(icon: ImageVector, label: String, action: () -> Unit) {
-    MotionIconButton(onClick = action, modifier = Modifier.size(44.dp), tooltip = label) {
-        Icon(icon, label, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun OfflineAction(
+    icon: ImageVector, label: String, description: String = label, enabled: Boolean = true, action: () -> Unit,
+) {
+    MotionIconButton(onClick = action, enabled = enabled, modifier = Modifier.size(44.dp), tooltip = label) {
+        Icon(icon, description, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

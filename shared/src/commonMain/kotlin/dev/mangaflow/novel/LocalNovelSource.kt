@@ -23,6 +23,8 @@ private val localBookId = Regex("[a-f0-9]{64}")
 private val localChapterId = Regex("c[1-9][0-9]{0,4}")
 private val localImageName = Regex("i[1-9][0-9]{0,4}\\.(?:png|jpg|gif|webp|avif|bmp)")
 
+internal data class LocalNovelCopy(val id: String, val bytes: Long, val book: NovelBook?)
+
 internal class LocalNovelSource(context: PlatformContext) : NovelSource {
     override val id = "local_novel"
     override val label = "本地小说"
@@ -92,8 +94,10 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
 
     override suspend fun read(bookId: String, chapter: NovelChapter): NovelDocument = withContext(Dispatchers.IO) {
         val folder = directory(bookId)
-        val indexed = readDetail(bookId, folder).volumes.single().chapters
-        require(localChapterId.matches(chapter.id) && indexed.any { it.id == chapter.id }) { "本地章节已不可用。" }
+        // Local IDs are a contiguous 1-based sequence. Turning one page does
+        // not need to allocate the whole chapter list again.
+        val count = readIndex(folder).getJSONArray("chapters").length()
+        require(localChapterId.matches(chapter.id) && chapter.id.drop(1).toInt() in 1..count) { "本地章节已不可用。" }
         val file = StorageFile(folder, "${chapter.id}.json")
         require(file.isFile && file.length() in 1L..(25L * 1024 * 1024)) { "本地章节已损坏或缺失。" }
         val content = JSONArray(file.readText())
@@ -117,20 +121,42 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
         return StorageFile(root, bookId)
     }
 
-    private fun readDetail(bookId: String, folder: StorageFile): NovelDetail {
+    // Only published, content-addressed copies belong to this inventory.
+    // A book can survive removal from the shelf, or a failed shelf write.
+    internal suspend fun copies(includeBooks: Boolean = true): List<LocalNovelCopy> = withContext(Dispatchers.IO) {
+        root.novelChildren().filter { localBookId.matches(it.name) }.map { path ->
+            currentCoroutineContext().ensureActive()
+            val folder = StorageFile(path)
+            val bytes = folder.novelDirectoryBytes()
+            val book = if (includeBooks) novelResult { readBook(folder.name, folder, readIndex(folder)) }.getOrNull() else null
+            LocalNovelCopy(folder.name, bytes, book)
+        }.sortedByDescending { it.bytes }
+    }
+
+    private fun readIndex(folder: StorageFile): JSONObject {
         val index = StorageFile(folder, "book.json")
         require(index.isFile && index.length() in 1L..(4L * 1024 * 1024)) { "本地小说导入记录不可用。" }
         val data = JSONObject(index.readText())
         require(data.getInt("version") == 1) { "本地小说记录版本不受支持。" }
         val titles = data.getJSONArray("chapters")
         require(titles.length() in 1..10_000) { "本地小说目录无效。" }
-        val chapters = List(titles.length()) { i -> NovelChapter("c${i + 1}", titles.getString(i)) }
+        return data
+    }
+
+    private fun readBook(bookId: String, folder: StorageFile, data: JSONObject): NovelBook {
+        val titles = data.getJSONArray("chapters")
         val coverName = data.optString("cover")
         val cover = coverName.takeIf(localImageName::matches)?.let { StorageFile(folder, it) }
             ?.takeIf { it.isFile && it.length() > 0 }?.toURI().orEmpty()
-        val book = NovelBook(id, bookId, data.getString("title"), data.optString("author"), cover,
-            data.optString("summary"), latest = chapters.last().title)
-        return NovelDetail(book, listOf(NovelVolume("local", "目录", chapters)))
+        return NovelBook(id, bookId, data.getString("title"), data.optString("author"), cover,
+            data.optString("summary"), latest = titles.getString(titles.length() - 1))
+    }
+
+    private fun readDetail(bookId: String, folder: StorageFile): NovelDetail {
+        val data = readIndex(folder)
+        val titles = data.getJSONArray("chapters")
+        val chapters = List(titles.length()) { i -> NovelChapter("c${i + 1}", titles.getString(i)) }
+        return NovelDetail(readBook(bookId, folder, data), listOf(NovelVolume("local", "目录", chapters)))
     }
 }
 

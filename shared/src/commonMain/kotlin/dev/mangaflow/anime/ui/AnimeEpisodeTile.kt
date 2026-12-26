@@ -1,6 +1,7 @@
 package dev.mangaflow.anime.ui
 
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
@@ -124,6 +125,7 @@ internal fun AnimeEpisodeTile(
     mobileDirectory: Boolean = false,
     numberGrid: Boolean = false,
     delivery: AnimeEpisodeDelivery? = null,
+    localAvailable: Boolean? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember(episode.id) { MutableInteractionSource() }
@@ -143,7 +145,8 @@ internal fun AnimeEpisodeTile(
     val ordinal = if ((desktopRow || mobileDirectory && listRow) && subtitle != null && episode.kind == AnimeEpisodeKind.MAIN &&
         !episode.subjectId.startsWith("native:") && episode.number.isFinite() && episode.number > 0)
         animeEpisodeNumber(episode.number) else null
-    val sourceState = when (availability) {
+    val sourceState = if (localAvailable == true) "可离线" else if (localAvailable == false &&
+        availability != AnimeEpisodeAvailability.UPCOMING) "选择来源" else when (availability) {
         AnimeEpisodeAvailability.UPCOMING -> "尚未放送"
         AnimeEpisodeAvailability.RECENTLY_FAILED -> "来源未就绪"
         AnimeEpisodeAvailability.CHECKING -> "正在查找来源"
@@ -170,7 +173,8 @@ internal fun AnimeEpisodeTile(
     }
     val menuLabel = if (onMore != null) "本集操作" else "选择本集来源"
     val menu = onMore ?: onSources
-    val actionLabel = when (availability) {
+    val actionLabel = if (localAvailable == true) "离线播放 $label" else if (localAvailable == false)
+        "选择 $label 的来源" else when (availability) {
         AnimeEpisodeAvailability.UPCOMING -> "查看 $label 的放送与来源"
         AnimeEpisodeAvailability.CHECKING, AnimeEpisodeAvailability.UNMATCHED -> "查找 $label 的片源并播放"
         AnimeEpisodeAvailability.RECENTLY_FAILED -> "尝试播放 $label"
@@ -252,6 +256,8 @@ internal fun AnimeEpisodeTile(
                                 fontWeight = if (selectedEpisode) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = if (titleFirst || ordinal != null || episode.subjectId.startsWith("native:")) 2 else 1,
                                 color = ink, overflow = TextOverflow.Ellipsis)
+                            if (localAvailable == true) Icon(Icons.Outlined.DownloadForOffline, null,
+                                Modifier.size(14.dp), tint = if (selectedEpisode && !desktopRow) colors.onPrimaryContainer else colors.primary)
                             if (listRow) playMark(12.dp)
                             if (listRow && hasProgress) AnimeWatchProgressMark(progress, watched,
                                 Modifier.clearAndSetSemantics { }, size = 12.dp)

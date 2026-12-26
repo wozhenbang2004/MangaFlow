@@ -17,12 +17,15 @@ internal actual fun rememberGalBackupImportPicker(onResult: (String?) -> Unit): 
 internal actual suspend fun prepareGalSaveFolder(context: PlatformContext, game: GalGame, uri: String): String =
     error("此平台暂不支持 Galgame 存档备份。")
 
-internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): List<GalSaveBackup> = emptyList()
+internal actual suspend fun galManagedFiles(context: PlatformContext, visibleGameIds: List<String>): GalManagedFiles? = null
+
+internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory =
+    GalSaveInventory(emptyList(), unreadable = 0)
 
 internal actual suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup =
     error("此平台暂不支持 Galgame 存档备份。")
 
-internal actual suspend fun restoreGalSaveBackup(context: PlatformContext, game: GalGame, backupId: String): GalSaveBackup? =
+internal actual suspend fun restoreGalSaveBackup(context: PlatformContext, game: GalGame, confirmed: GalSaveBackup): GalSaveBackup =
     error("此平台暂不支持 Galgame 存档恢复。")
 
 internal actual suspend fun exportGalSaveBackup(context: PlatformContext, game: GalGame, backupId: String, uri: String) {

@@ -69,7 +69,7 @@ internal suspend fun writeGalSaveArchive(
                 return FileVisitResult.CONTINUE
             }
         })
-        check(limit.files == backup.fileCount) { "备份中的文件缺失，无法导出。" }
+        check(limit.matches(backup)) { "备份中的文件数量或大小已变化，无法导出。" }
         zip.putNextEntry(ZipEntry(SaveComplete))
         zip.closeEntry()
     }
@@ -123,7 +123,7 @@ internal suspend fun readGalSaveArchive(
                 zip.closeEntry()
             }
             check(limit.files == expectedFiles) { "备份中的文件数量不符。" }
-            limit.files
+            limit
         }
     }
 }

@@ -211,9 +211,9 @@ class DownloadStore private constructor(context: Context) {
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
 
     /** Physical offline storage, including manifests and retained transfer parts; never a cache target. */
-    internal fun storageBytes(): Long {
-        fun size(file: File): Long = if (file.isDirectory) file.listFiles().orEmpty().sumOf(::size) else file.length()
-        return size(root)
+    internal suspend fun storageBytes(): Long {
+        awaitReady()
+        return measureOfflineBytes(root)
     }
 
     /** Native background budgets can expire; persisted unfinished work resumes on app activation. */

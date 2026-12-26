@@ -22,6 +22,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okio.FileSystem
+import okio.SYSTEM
 
 internal enum class CacheArea(val label: String) {
     ANIME("番剧缓冲"), READING("阅读图片"), ARTWORK("封面与头像"), DATA("资料与列表"), PANELS("分镜结果"), ENHANCEMENT("增强结果"),
