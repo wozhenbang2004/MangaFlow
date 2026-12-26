@@ -184,8 +184,7 @@ jobs:
     # both real builds, packaging and cache upload without a 60-minute cutoff.
     timeout-minutes: 180
     env:
-      # The standard Intel runner has 14 GB; Kotlin/Native release optimization exhausted 4 GB.
-      # Keep the single-worker build and leave 6 GB for Xcode and native allocations.
+      # The simulator does not run the whole-program release optimizer.
       MANGAFLOW_IOS_GRADLE_JVMARGS: '-Xmx8g -Dfile.encoding=UTF-8'
     defaults:
       run:
@@ -226,16 +225,22 @@ jobs:
           command -v xcodegen >/dev/null || brew install xcodegen
           (cd iosApp && xcodegen generate)
       - name: Archive the unsigned device application
+        env:
+          # Devirtualization in linkReleaseFrameworkIosArm64 exhausted the 8 GiB heap.
+          # Scope the extra space to the single-worker archive on the 14 GiB runner.
+          MANGAFLOW_IOS_GRADLE_JVMARGS: '-Xmx10g -Dfile.encoding=UTF-8'
         run: |
           set -euo pipefail
           xcodebuild -project iosApp/MangaFlow.xcodeproj -scheme MangaFlow -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
+            MANGAFLOW_IOS_GRADLE_JVMARGS="$MANGAFLOW_IOS_GRADLE_JVMARGS" \
             -archivePath "$RUNNER_TEMP/MangaFlow.xcarchive" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION="$MANGA_VERSION" CURRENT_PROJECT_VERSION="$MANGA_BUILD_NUMBER" archive
       - name: Compile the complete simulator application
         run: |
           set -euo pipefail
           xcodebuild -project iosApp/MangaFlow.xcodeproj -scheme MangaFlow -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            MANGAFLOW_IOS_GRADLE_JVMARGS="$MANGAFLOW_IOS_GRADLE_JVMARGS" \
             -derivedDataPath "$RUNNER_TEMP/MangaFlow-simulator" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION="$MANGA_VERSION" CURRENT_PROJECT_VERSION="$MANGA_BUILD_NUMBER" build
       - name: Preserve minimal JVM crash diagnostics
         if: failure()

@@ -60,15 +60,17 @@ import kotlinx.coroutines.launch
 
 private data class NovelSelection(val book: NovelBook, val alternatives: List<NovelBook>)
 private enum class NovelReaderOrigin { LIST, DIRECTORY, HOME }
-private data class NovelReadingTarget(
+private class NovelOpenedChapter(val document: NovelDocument, val position: Int)
+private class NovelReadingTarget(
     val book: NovelBook,
     val volumeId: String,
     val chapter: NovelChapter,
-    val position: Int,
-    val requireExactPosition: Boolean,
+    val position: Int?,
     val origin: NovelReaderOrigin,
+    val opened: NovelOpenedChapter? = null,
 )
-private data class NovelVolumeTurn(val volume: NovelVolume, val direction: Int, val offline: Boolean)
+private class NovelChapterTurn(val directory: NovelReadingDirectory, val direction: Int)
+private class NovelTurnDirectory(val volumeId: String, val chapters: List<NovelChapter>)
 private class NovelReadingDirectory(
     val volumes: List<NovelVolume>, val volumeIndex: Int,
     val chapters: List<NovelChapter>, val chapterIndex: Int, val offline: Boolean,
@@ -216,9 +218,11 @@ internal fun NovelWorkspace(
         else remember(services, library.progress, library.downloads, library.readUnavailable) {
             services.homeResumeCheckpoints(library).associateBy { it.book.key }
         }
-    var pendingVolumeTurn by remember(readingTarget) { mutableStateOf<NovelVolumeTurn?>(null) }
+    var pendingTurn by remember(readingTarget) { mutableStateOf<NovelChapterTurn?>(null) }
     val current = selection
     val currentKey = current?.book?.key
+    var directoryTarget by remember(currentKey) { mutableStateOf<Pair<String, String>?>(null) }
+    var turnDirectory by remember(currentKey, chapterRetry) { mutableStateOf<NovelTurnDirectory?>(null) }
     var detailResult by remember(currentKey, detailRetry) { mutableStateOf<Result<NovelDetail>?>(null) }
     val offlineVolumes = remember(library.downloads, currentKey) {
         if (currentKey == null) emptyList() else library.downloads.filter { it.book.key == currentKey }.offlineVolumes()
@@ -249,7 +253,9 @@ internal fun NovelWorkspace(
         val index = rows.indexOfFirst { it.id == target.chapter.id }
         if (index >= 0) NovelReadingDirectory(offlineVolumes, localIndex, rows, index, offline = true) else null
     }
-    var documentResult by remember(readingTarget, readerRetry) { mutableStateOf<Result<NovelDocument>?>(null) }
+    var documentResult by remember(readingTarget, readerRetry) {
+        mutableStateOf<Result<NovelOpenedChapter>?>(readingTarget?.opened?.let { Result.success(it) })
+    }
     var restartChapter by remember(readingTarget, readerRetry) { mutableStateOf(false) }
     var remoteFavorite by remember(currentKey, copyProfile?.username) { mutableStateOf<Boolean?>(null) }
     var remoteFavoriteLoading by remember(currentKey, copyProfile?.username) { mutableStateOf(false) }
@@ -287,12 +293,17 @@ internal fun NovelWorkspace(
     LaunchedEffect(active, currentKey, volume?.id, chapterRetry, usingOffline) {
         val work = detail?.book ?: return@LaunchedEffect
         val requested = volume ?: return@LaunchedEffect
-        if (active && !usingOffline) chapterResult = novelResult { services.chapters(work, requested) }
+        if (active && !usingOffline) {
+            // A cross-volume turn already fetched this exact catalogue. Consume it only once.
+            val handed = turnDirectory
+            turnDirectory = null
+            chapterResult = if (handed?.volumeId == requested.id) Result.success(handed.chapters)
+                else novelResult { services.chapters(work, requested) }
+        }
     }
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val document = documentResult?.getOrNull()
-    val needsRestart = readingTarget?.requireExactPosition == true && !restartChapter && document != null &&
-        readingTarget.position !in document.blocks.indices
+    val opened = documentResult?.getOrNull()
+    val needsRestart = !restartChapter && opened != null && opened.position !in opened.document.blocks.indices
     val trackingReadingTime = active && readingTarget != null && documentResult?.isSuccess == true &&
         !needsRestart && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     LaunchedEffect(readingTarget, trackingReadingTime) {
@@ -309,11 +320,20 @@ internal fun NovelWorkspace(
             readingActivity.add(monotonicTimeMillis() - since)
         }
     }
+    suspend fun loadChapter(book: NovelBook, volume: String, chapter: NovelChapter, position: Int?): NovelOpenedChapter {
+        // Reading already waits for the offline index. Resolve implicit resumes against that
+        // loaded snapshot too, including when an online catalogue won the cold-start race.
+        val body = services.read(book, chapter)
+        val entry = position ?: services.readingSnapshot().chapterProgress.firstOrNull {
+            it.book.key == book.key && it.volumeId == volume && it.chapter.id == chapter.id
+        }?.blockIndex ?: 0
+        return NovelOpenedChapter(body, entry)
+    }
     LaunchedEffect(active, readingTarget, readerRetry) {
         val requested = readingTarget ?: return@LaunchedEffect
         // Returning from another workspace must not replace the open text or reset its scroll position.
         if (active && documentResult?.isSuccess != true) documentResult = novelResult {
-            services.read(requested.book, requested.chapter)
+            loadChapter(requested.book, requested.volumeId, requested.chapter, requested.position)
         }
     }
 
@@ -329,20 +349,19 @@ internal fun NovelWorkspace(
     }
 
     fun read(book: NovelBook, volumeKey: String, chapter: NovelChapter, position: Int? = null,
-             requireExactPosition: Boolean = false, origin: NovelReaderOrigin? = null) {
-        val history = library.chapterProgress.firstOrNull { it.book.key == book.key && it.chapter.id == chapter.id }
+             origin: NovelReaderOrigin? = null) {
         val source = origin ?: reading?.takeIf { it.book.key == book.key }?.origin
             ?: if (selection?.book?.key == book.key) NovelReaderOrigin.DIRECTORY else NovelReaderOrigin.LIST
         if (selection?.book?.key != book.key) openBook(book)
         volumeId = volumeKey
-        reading = NovelReadingTarget(book, volumeKey, chapter, position ?: history?.blockIndex ?: 0,
-            requireExactPosition, source)
+        directoryTarget = null
+        reading = NovelReadingTarget(book, volumeKey, chapter, position, source)
     }
 
     fun resumeBook(key: NovelBookKey) {
-        val latest = services.homeResumeCheckpoints(services.library.state.value).firstOrNull { it.book.key == key }
+        val latest = services.homeResumeCheckpoints(services.readingSnapshot()).firstOrNull { it.book.key == key }
         if (latest == null) problem = "这部轻小说的上次阅读位置已不可用。"
-        else read(latest.book, latest.volumeId, latest.chapter, latest.blockIndex, requireExactPosition = true)
+        else read(latest.book, latest.volumeId, latest.chapter, latest.blockIndex)
     }
 
     fun leaveBook() {
@@ -361,6 +380,7 @@ internal fun NovelWorkspace(
             trackingBook != null -> trackingBook = null
             sourceSheetOwner != null -> sourceSheetOwner = null
             personalSheet != null -> personalSheet = personalSheet?.parent
+            pendingTurn != null -> pendingTurn = null
             bookBack != null -> bookBack?.invoke()
             reading != null -> {
                 val origin = reading?.origin
@@ -397,7 +417,7 @@ internal fun NovelWorkspace(
         state = null, onBack = ::goBack)
     val destinationReady = !pendingDestination && searchRequest == consumedSearch
     val findAvailable = when {
-        reading != null -> document != null && !needsRestart
+        reading != null -> opened != null && !needsRestart
         selection != null -> detail != null
         else -> tab.feed == null && personalSheet == null && !importing
     }
@@ -443,7 +463,7 @@ internal fun NovelWorkspace(
         if (!active || requested == handledHomeResume) return@LaunchedEffect
         services.library.awaitLoaded()
         if (!activeNow || homeResumeKeyNow != requested) return@LaunchedEffect
-        val snapshot = services.library.state.value
+        val snapshot = services.readingSnapshot()
         val point = services.homeResumeCheckpoints(snapshot).firstOrNull { it.book.key.homeResumeKey() == requested }
         handledHomeResume = requested
         if (point != null) {
@@ -453,8 +473,7 @@ internal fun NovelWorkspace(
             trackingBook = null
             sourceSheetOwner = null
             problem = null
-            read(point.book, point.volumeId, point.chapter, point.blockIndex,
-                requireExactPosition = true, origin = NovelReaderOrigin.HOME)
+            read(point.book, point.volumeId, point.chapter, point.blockIndex, origin = NovelReaderOrigin.HOME)
         } else {
             problem = if (snapshot.readUnavailable) "暂时无法读取轻小说的阅读记录。"
                 else "这部轻小说的上次阅读位置已不可用。"
@@ -518,34 +537,47 @@ internal fun NovelWorkspace(
     }
     val launchAdjacent: (Int) -> Unit = adjacent@ { direction ->
         val target = readingTarget ?: return@adjacent
-        if (reading !== target) return@adjacent
         val directory = readingDirectory ?: return@adjacent
-        val same = directory.chapters.getOrNull(directory.chapterIndex + direction)
-        if (same != null) {
-            pendingVolumeTurn = null
-            read(target.book, target.volumeId, same)
-        } else {
-            val nextVolume = directory.volumes.getOrNull(directory.volumeIndex + direction) ?: return@adjacent
-            pendingVolumeTurn = NovelVolumeTurn(nextVolume, direction, directory.offline)
+        if (reading === target && pendingTurn == null && directory.hasAdjacent(direction)) {
+            pendingTurn = NovelChapterTurn(directory, direction)
         }
     }
-    val volumeTurn = pendingVolumeTurn
-    LaunchedEffect(readingTarget, volumeTurn, active) {
+    val turn = pendingTurn
+    LaunchedEffect(readingTarget, turn, active) {
         val target = readingTarget ?: return@LaunchedEffect
-        val turn = volumeTurn ?: return@LaunchedEffect
+        if (turn == null) return@LaunchedEffect
         if (!active) {
-            pendingVolumeTurn = null
+            pendingTurn = null
             return@LaunchedEffect
         }
-        val result = novelResult { if (turn.offline) turn.volume.chapters else services.chapters(target.book, turn.volume) }
+        // Keep the old page and its scroll state intact until both the directory and text
+        // arrive. A missing grant, a failed connection or Back must leave it readable.
+        val directory = turn.directory
+        var nextVolume = target.volumeId
+        var fetched: NovelTurnDirectory? = null
+        val result = novelResult {
+            val chapter = directory.chapters.getOrNull(directory.chapterIndex + turn.direction) ?: run {
+                val neighbor = directory.volumes[directory.volumeIndex + turn.direction]
+                nextVolume = neighbor.id
+                val chapters = if (directory.offline) neighbor.chapters else services.chapters(target.book, neighbor).also {
+                    fetched = NovelTurnDirectory(neighbor.id, it)
+                }
+                ensureActive()
+                if (reading !== target || pendingTurn !== turn) throw CancellationException()
+                (if (turn.direction > 0) chapters.firstOrNull() else chapters.lastOrNull())
+                    ?: error("这一卷没有可阅读的章节。")
+            }
+            val ready = loadChapter(target.book, nextVolume, chapter, null)
+            NovelReadingTarget(target.book, nextVolume, chapter, ready.position, target.origin, ready)
+        }
         ensureActive()
-        if (reading !== target || pendingVolumeTurn != turn) return@LaunchedEffect
-        pendingVolumeTurn = null
-        result.onSuccess { neighbors ->
-            val chapter = if (turn.direction > 0) neighbors.firstOrNull() else neighbors.lastOrNull()
-            if (chapter != null) read(target.book, turn.volume.id, chapter)
-            else problem = "这一卷没有可阅读的章节。"
-        }.onFailure { problem = it.novelMessage("相邻卷目录加载失败") }
+        if (reading !== target || pendingTurn !== turn) return@LaunchedEffect
+        pendingTurn = null
+        result.onSuccess { next ->
+            turnDirectory = fetched
+            volumeId = next.volumeId
+            reading = next
+        }.onFailure { problem = it.novelMessage("相邻章节加载失败") }
     }
 
     fun queueChapters(book: NovelBook, fromVolume: String, selected: List<NovelChapter>) {
@@ -566,7 +598,7 @@ internal fun NovelWorkspace(
         Modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = 1f)) else Modifier)) {
         if (readingTarget != null) {
             val target = readingTarget
-            if (document == null) {
+            if (opened == null) {
                 NovelWorkStatus(target.chapter.title, documentResult?.exceptionOrNull()?.novelMessage("正文加载失败"),
                     onBack = ::goBack, onRetry = { readerRetry++ })
             } else if (needsRestart) {
@@ -578,17 +610,26 @@ internal fun NovelWorkspace(
                 val canComplete = remember(trackingState, target.book.key, target.volumeId, target.chapter.id) {
                     tracking.canAutoCompleteChapter(target.book.key, target.volumeId, target.chapter.id)
                 }
-                key(target.book.key, target.chapter.id) { NovelReaderPane(
-                    bookTitle = target.book.title, chapterTitle = target.chapter.title, document = document,
+                key(target) { NovelReaderPane(
+                    bookTitle = target.book.title, chapterTitle = target.chapter.title, document = opened.document,
                     sourceId = target.book.sourceId,
                     onChapterRead = if (canComplete) ({ tracking.completeChapter(target.book.key, target.volumeId, target.chapter.id) }) else null,
-                    position = if (restartChapter) 0 else target.position,
+                    position = if (restartChapter) 0 else opened.position,
                     onPosition = { services.saveProgress(target.book, target.volumeId, target.chapter, it) },
-                    onBack = ::goBack, onDirectory = { reading = null },
-                    onLayerBackChange = { bookBack = it },
+                    onBack = { if (reading === target) goBack() }, onDirectory = {
+                        if (reading === target) {
+                            directoryTarget = target.volumeId to target.chapter.id
+                            reading = null
+                        }
+                    },
+                    onLayerBackChange = {
+                        // Opening an inspector or illustration is a new reading intent.
+                        if (it != null) pendingTurn = null
+                        bookBack = it
+                    },
                     onPrevious = if (previous) ({ launchAdjacent(-1) }) else null,
                     onNext = if (next) ({ launchAdjacent(1) }) else null,
-                    loadingChapterDirection = volumeTurn?.direction ?: 0,
+                    loadingChapterDirection = turn?.direction ?: 0,
                     offlineDirectory = readingDirectory?.offline == true,
                     onDownload = { requestDownload(target.book, target.volumeId, target.chapter) },
                     canDownload = target.book.sourceId != services.local.id &&
@@ -622,6 +663,8 @@ internal fun NovelWorkspace(
                 NovelDetailPane(
                     detail = detail, sourceCount = current.alternatives.size, openVolume = volumeId, chapters = chapters,
                     chapterLoading = volume != null && !offlineDirectory && chapterResult == null,
+                    directoryRefreshPending = offlineDirectory &&
+                        (if (usingOffline) detailResult == null else chapterResult == null),
                     chapterError = chapterResult?.exceptionOrNull()?.novelMessage("目录加载失败")?.takeUnless { offlineDirectory },
                     offlineDirectory = offlineDirectory,
                     onRetryDirectory = when {
@@ -643,6 +686,9 @@ internal fun NovelWorkspace(
                     },
                     onRead = { chapter -> volumeId?.let { read(detail.book, it, chapter) } },
                     onResume = { resumeBook(detail.book.key) },
+                    onRestart = { chapter -> volumeId?.let { read(detail.book, it, chapter, position = 0) } },
+                    directoryChapter = directoryTarget?.takeIf { it.first == volumeId }?.second,
+                    onDirectoryLocated = { directoryTarget = null },
                     onDownload = { chapter -> volumeId?.let { requestDownload(detail.book, it, chapter) } },
                     onSave = { runWork("无法保存书架") {
                         services.library.setSaved(detail.book, library.saved.none { it.key == detail.book.key })
@@ -732,15 +778,15 @@ internal fun NovelWorkspace(
                 },
                 importing = importing, onOpenBook = { openBook(it) },
                 following = followedUpdates, onCheckFollowing = services::refreshFollowing,
-                onOpenBookmark = { read(it.book, it.volumeId, it.chapter, it.blockIndex, requireExactPosition = true) },
+                onOpenBookmark = { read(it.book, it.volumeId, it.chapter, it.blockIndex) },
                 onOpenChapterHistory = { entry ->
-                    val latest = services.library.state.value
+                    val latest = services.readingSnapshot()
                     val point = latest.chapterProgress.firstOrNull {
                         it.book.key == entry.book.key && it.volumeId == entry.volumeId && it.chapter.id == entry.chapter.id
                     }
                     if (point == null || services.readableCheckpoints(latest, listOf(point)).isEmpty()) {
                         problem = "该章节的阅读位置已不可用，可从作品目录重新选择。"
-                    } else read(point.book, point.volumeId, point.chapter, point.blockIndex, requireExactPosition = true)
+                    } else read(point.book, point.volumeId, point.chapter, point.blockIndex)
                 },
                 onResume = { resumeBook(it.book.key) },
                 onOpenDownload = { read(it.book, it.volumeId, it.chapter) },
@@ -836,7 +882,7 @@ internal fun NovelWorkspace(
         history != null -> ({
             if (historyConfirmation === history) {
                 historyConfirmation = null
-                runWork("无法删除阅读历史") { services.library.removeProgress(history.key) }
+                runWork("无法删除阅读历史") { services.removeProgress(history.key) }
             }
         })
         offline != null -> ({

@@ -3,7 +3,9 @@ package dev.mangaflow.novel
 import dev.mangaflow.account.CopyAccountRepository
 import dev.mangaflow.data.CopyAnonymousIdentityStore
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -39,22 +41,67 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     val downloadNotice = downloadQueue.notice
     private val mutableFollowing = MutableStateFlow<Map<NovelBookKey, NovelFollowResult>>(emptyMap())
     val following = mutableFollowing.asStateFlow()
-    private val positions = Channel<ProgressWrite>(Channel.UNLIMITED)
+    private sealed interface ProgressAction
+    private class Save(val point: NovelCheckpoint) : ProgressAction {
+        val key = NovelChapterKey(point.book.key, point.chapter.id)
+    }
+    private class Remove(val key: NovelBookKey, val done: CompletableDeferred<Unit>) : ProgressAction
 
-    private data class ProgressWrite(val book: NovelBook, val volume: String, val chapter: NovelChapter, val position: Int)
+    private val positions = Channel<ProgressAction>(Channel.UNLIMITED, onUndeliveredElement = { action ->
+        if (action is Remove) action.done.cancel()
+    })
+    private val pending = MutableStateFlow<List<Save>>(emptyList())
 
     init {
-        scope.launch {
-            for (write in positions) {
-                try {
-                    library.saveProgress(write.book, write.volume, write.chapter, write.position)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // Retain the last committed position when local storage is unavailable.
+        val writer = scope.launch {
+            for (action in positions) {
+                when (action) {
+                    is Save -> {
+                        // A newer position in this chapter already superseded the queued one.
+                        if (action !in pending.value) continue
+                        try {
+                            val point = action.point
+                            library.saveProgress(point.book, point.volumeId, point.chapter, point.blockIndex)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // A failed write falls back to the last durable position.
+                        } finally {
+                            pending.update { it - action }
+                        }
+                    }
+                    is Remove -> try {
+                        library.removeProgress(action.key)
+                        action.done.complete(Unit)
+                    } catch (cancelled: CancellationException) {
+                        action.done.cancel(cancelled)
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        action.done.completeExceptionally(failure)
+                    }
                 }
             }
         }
+        writer.invokeOnCompletion {
+            positions.cancel()
+            pending.value = emptyList()
+        }
+    }
+
+    // Immediate reopen can beat the IO writer. Overlay only when resolving a reader
+    // destination. Backup, sync and history still see committed data exclusively.
+    fun readingSnapshot(): NovelLibraryState {
+        val saves = pending.value
+        val stored = library.state.value
+        if (saves.isEmpty() || stored.readUnavailable) return stored
+        val chapters = saves.map { it.point }
+        val books = chapters.distinctBy { it.book.key }
+        return stored.copy(
+            progress = books + stored.progress.filterNot { old -> books.any { it.book.key == old.book.key } },
+            chapterProgress = chapters + stored.chapterProgress.filterNot { old ->
+                saves.any { it.key.book == old.book.key && it.key.chapterId == old.chapter.id }
+            },
+        )
     }
 
     fun label(id: String) = registered[id]?.label ?: id
@@ -78,7 +125,16 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         }
 
     fun saveProgress(book: NovelBook, volumeId: String, chapter: NovelChapter, position: Int) {
-        positions.trySend(ProgressWrite(book, volumeId, chapter, position))
+        val save = Save(NovelCheckpoint(book, volumeId, chapter, position, wallTimeMillis()))
+        pending.update { listOf(save) + it.filterNot { old -> old.key == save.key } }
+        if (positions.trySend(save).isFailure) pending.update { it - save }
+    }
+
+    suspend fun removeProgress(key: NovelBookKey) {
+        // Do not let a delayed exit checkpoint recreate a deleted history entry.
+        val done = CompletableDeferred<Unit>()
+        positions.send(Remove(key, done))
+        done.await()
     }
 
     fun download(book: NovelBook, volumeId: String, chapter: NovelChapter) =

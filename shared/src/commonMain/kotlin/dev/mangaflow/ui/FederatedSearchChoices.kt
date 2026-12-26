@@ -48,6 +48,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
@@ -69,6 +70,7 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberDelayedBusy
 
 /** The search hit's actual body sources, kept separate from rating-site marks. */
 @Composable
@@ -292,7 +294,7 @@ internal fun SearchProviderLine(
     Column(modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.weight(1f).heightIn(min = if (canExpand) 48.dp else 40.dp).then(toggle)
+            Row(Modifier.weight(1f).heightIn(min = 48.dp).then(toggle)
                 .semantics(mergeDescendants = true) { }.padding(vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 Box(Modifier.size(18.dp).clearAndSetSemantics { }, contentAlignment = Alignment.Center) { mark() }
@@ -385,7 +387,15 @@ internal fun SearchSourceProgress(
                 if (search.fromCache && search.items.isNotEmpty() && (busy || failed > 0))
                     Text("保留上次可用的结果。", Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                val ordered = remember(search.searchSources) { sources.sortedByDescending { !it.loading && it.error != null } }
+                // Prioritize existing failures once. A late failure must not swap the row
+                // under a press while the user is reading an expanded diagnostic.
+                val openingOrder = remember {
+                    sources.sortedByDescending { !it.loading && it.error != null }
+                        .mapIndexed { index, source -> source.sourceId to index }.toMap()
+                }
+                val ordered = remember(search.searchSources, openingOrder) {
+                    sources.sortedBy { openingOrder[it.sourceId] ?: Int.MAX_VALUE }
+                }
                 ordered.forEach { lane ->
                     key(lane.sourceId) {
                         val name = lane.sourceName.ifBlank { sourceDisplayName(lane.sourceId) }
@@ -423,7 +433,6 @@ internal fun FederatedSearchChoices(
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val maximumHeight = LocalMangaWindow.current.height * .72f
     LaunchedEffect(Unit) { focus.clearFocus(); keyboard?.hide() }
     val frozen = remember(matches) { matches.distinctBy(::federatedMangaIdentity) }
     val entries = remember(frozen) { searchEntryPresentations(frozen) }
@@ -431,7 +440,12 @@ internal fun FederatedSearchChoices(
     val title = frozen.firstOrNull()?.title.orEmpty()
     var query by remember(frozen) { mutableStateOf("") }
     val terms = remember(query) { readingTerms(query) }
-    val list = key(terms) { rememberLazyListState() }
+    val searchable = entries.size >= 5
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val maximumHeight = minOf(LocalMangaWindow.current.height * .72f,
+        if (searchable) (136.dp + 74.dp * entries.size.coerceAtMost(8)) * scale else Dp.Infinity)
+    val unfilteredList = key(frozen) { rememberLazyListState() }
+    val list = if (terms.isEmpty()) unfilteredList else key(frozen, terms) { rememberLazyListState() }
     val sites = remember(frozen) { frozen.map { it.sourceId }.distinct().size }
     val filtered = rememberReadingMatches(entries, terms, keepPrevious = false) { entry ->
         entry.manga.readingSearchText(listOf(entry.manga.latestChapter, entry.manga.status).joinToString("\n"))
@@ -443,86 +457,103 @@ internal fun FederatedSearchChoices(
         pendingOpen?.let(onOpen)
     }, backdrop = backdrop,
         containerColor = colors.surface.copy(alpha = .97f)) { dismiss ->
-        Column(Modifier.fillMaxWidth().heightIn(max = maximumHeight).navigationBarsPadding()) {
-            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp).heightIn(min = 44.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                    Text(title, Modifier.semantics { heading() }, style = browseTitleStyle(20.sp, 26.sp),
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    val counts = when {
-                        filtered == null -> "查找中…"
-                        terms.isNotEmpty() -> "找到 " + shown.size + " 个条目"
-                        else -> "$sites 个来源 · " + entries.size + " 个条目"
-                    }
-                    Text(counts, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                }
-                MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Outlined.Close, "关闭搜索结果选择", Modifier.size(20.dp))
-                }
-            }
-            if (entries.size >= 5) {
-                ReadingQueryField(query, { query = it }, "查找来源、书名、作者或章节", remember { FocusRequester() },
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
-            }
-            Box(Modifier.weight(1f, fill = false).fillMaxWidth()) {
-            LazyColumn(Modifier.fillMaxWidth(), state = list,
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (filtered != null && shown.isEmpty()) item {
-                    Text("没有符合关键词的来源条目", Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-                }
-                items(shown, key = { federatedMangaIdentity(it.manga) }, contentType = { "native-search-choice" }) { entry ->
-                    val manga = entry.manga
-                    var identityVisible by remember(federatedMangaIdentity(manga)) { mutableStateOf(false) }
-                    val interaction = remember(manga.sourceId, manga.id) { MutableInteractionSource() }
-                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
-                        .catalogueRowFeedback(interaction)
-                        .combinedClickable(enabled = pendingOpen == null, interactionSource = interaction, indication = null, role = Role.Button,
-                            onClickLabel = "打开${entry.sourceName}的${manga.title}",
-                            onLongClickLabel = if (identityVisible) "收起来源标识" else "查看来源标识",
-                            onLongClick = { identityVisible = !identityVisible },
-                            onClick = { if (pendingOpen == null) { pendingOpen = manga; dismiss() } })
-                        .motionPress(interaction, enabled = pendingOpen == null, pressedScale = .99f)
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.width(36.dp), contentAlignment = Alignment.Center) {
-                            if (entry.sameSourceCount > 1) MangaCover(manga, repository,
-                                Modifier.size(36.dp, 52.dp).mangaCoverCard(5.dp, shadowRadius = 3.dp))
-                            else ChapterSourceLogo(manga.sourceId, entry.sourceName, Modifier.size(19.dp))
+        // The sheet already applies system and IME insets. Keep the editor at the same Y
+        // across indexing, empty results and new matches, even with a single visible row.
+        BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = maximumHeight)) {
+            val tight = searchable && maxHeight < 144.dp + 86.dp * scale
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp).heightIn(min = 44.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                        if (!tight) Text(title, Modifier.semantics { heading() }, style = browseTitleStyle(20.sp, 26.sp),
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        val counts = when {
+                            filtered == null -> "查找中…"
+                            terms.isNotEmpty() -> "找到 " + shown.size + " 个条目"
+                            else -> "$sites 个来源 · " + entries.size + " 个条目"
                         }
-                        Column(Modifier.weight(1f).padding(start = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                if (entry.sameSourceCount > 1)
-                                    ChapterSourceLogo(manga.sourceId, entry.sourceName, Modifier.size(15.dp))
-                                Text(searchMatchText(entry.primary, query, colors.primary),
-                                    fontFamily = if (entry.primaryIsTitle) mangaFontFamily(MangaFontScene.WORK_TITLE) else null,
-                                    fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(counts, Modifier.semantics {
+                            liveRegion = LiveRegionMode.Polite
+                            if (tight) {
+                                heading()
+                                contentDescription = "$title，$counts"
                             }
-                            if (entry.secondary.isNotBlank()) Text(searchMatchText(entry.secondary, query, colors.primary),
-                                fontSize = 12.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            // Only genuinely indistinguishable metadata needs a native identifier up front.
-                            if (entry.ambiguous || identityVisible) Text(entry.identity,
-                                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
-                                maxLines = if (identityVisible) Int.MAX_VALUE else 1,
-                                overflow = if (identityVisible) TextOverflow.Ellipsis else TextOverflow.MiddleEllipsis)
-                        }
-                        if (desktop || entry.ambiguous || identityVisible) MotionIconButton(
-                            onClick = { identityVisible = !identityVisible }, enabled = pendingOpen == null,
-                            modifier = Modifier.size(if (desktop && !LocalTouchExplorationEnabled.current) 36.dp else 48.dp),
-                            tooltip = if (identityVisible) "收起来源标识" else "查看来源标识") {
-                            Icon(Icons.Outlined.Info, if (identityVisible) "收起来源标识" else "查看来源标识", Modifier.size(16.dp))
-                        }
+                        }, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Outlined.Close, "关闭搜索结果选择", Modifier.size(20.dp))
                     }
                 }
-            }
-            if (desktop) Box(Modifier.matchParentSize()) {
-                DesktopVerticalScrollbar(list, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
-            }
+                if (searchable) {
+                    ReadingQueryField(query, { query = it }, "查找来源、书名、作者或章节", remember { FocusRequester() },
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), active = pendingOpen == null)
+                }
+                Box(Modifier.weight(1f, fill = searchable).fillMaxWidth()) {
+                    LazyColumn(Modifier.fillMaxWidth().dismissSearchKeyboardOnScroll(searchable && pendingOpen == null),
+                        state = list,
+                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (filtered == null) item(key = "matching-sources") {
+                            Box(Modifier.fillMaxWidth().height(56.dp), contentAlignment = Alignment.Center) {
+                                if (rememberDelayedBusy(true))
+                                    MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 1.5.dp)
+                            }
+                        } else if (shown.isEmpty()) item {
+                            Text("没有符合关键词的来源条目", Modifier.padding(12.dp),
+                                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        }
+                        items(shown, key = { federatedMangaIdentity(it.manga) }, contentType = { "native-search-choice" }) { entry ->
+                            val manga = entry.manga
+                            var identityVisible by remember(federatedMangaIdentity(manga)) { mutableStateOf(false) }
+                            val interaction = remember(manga.sourceId, manga.id) { MutableInteractionSource() }
+                            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
+                                .catalogueRowFeedback(interaction)
+                                .combinedClickable(enabled = pendingOpen == null, interactionSource = interaction, indication = null, role = Role.Button,
+                                    onClickLabel = "打开${entry.sourceName}的${manga.title}",
+                                    onLongClickLabel = if (identityVisible) "收起来源标识" else "查看来源标识",
+                                    onLongClick = { identityVisible = !identityVisible },
+                                    onClick = { if (pendingOpen == null) { pendingOpen = manga; dismiss() } })
+                                .motionPress(interaction, enabled = pendingOpen == null, pressedScale = .99f)
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.width(36.dp), contentAlignment = Alignment.Center) {
+                                    if (entry.sameSourceCount > 1) MangaCover(manga, repository,
+                                        Modifier.size(36.dp, 52.dp).mangaCoverCard(5.dp, shadowRadius = 3.dp))
+                                    else ChapterSourceLogo(manga.sourceId, entry.sourceName, Modifier.size(19.dp))
+                                }
+                                Column(Modifier.weight(1f).padding(start = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        if (entry.sameSourceCount > 1)
+                                            ChapterSourceLogo(manga.sourceId, entry.sourceName, Modifier.size(15.dp))
+                                        Text(searchMatchText(entry.primary, query, colors.primary),
+                                            fontFamily = if (entry.primaryIsTitle) mangaFontFamily(MangaFontScene.WORK_TITLE) else null,
+                                            fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
+                                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    if (entry.secondary.isNotBlank()) Text(searchMatchText(entry.secondary, query, colors.primary),
+                                        fontSize = 12.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    // Only genuinely indistinguishable metadata needs a native identifier up front.
+                                    if (entry.ambiguous || identityVisible) Text(entry.identity,
+                                        style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+                                        maxLines = if (identityVisible) Int.MAX_VALUE else 1,
+                                        overflow = if (identityVisible) TextOverflow.Ellipsis else TextOverflow.MiddleEllipsis)
+                                }
+                                if (desktop || entry.ambiguous || identityVisible) MotionIconButton(
+                                    onClick = { identityVisible = !identityVisible }, enabled = pendingOpen == null,
+                                    modifier = Modifier.size(if (desktop && !LocalTouchExplorationEnabled.current) 36.dp else 48.dp),
+                                    tooltip = if (identityVisible) "收起来源标识" else "查看来源标识") {
+                                    Icon(Icons.Outlined.Info, if (identityVisible) "收起来源标识" else "查看来源标识", Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                    if (desktop) Box(Modifier.matchParentSize()) {
+                        DesktopVerticalScrollbar(list, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
+                    }
+                }
             }
         }
     }

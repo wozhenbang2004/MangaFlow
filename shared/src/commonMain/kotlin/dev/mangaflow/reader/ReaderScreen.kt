@@ -351,6 +351,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onStart
@@ -995,7 +997,7 @@ fun ReaderScreen(
     val chapterPageCount = pages.size
 
     val clock = rememberReaderClock(readerToolsVisible && readerForeground && !leavingReader)
-    val readingEligible = active && !leavingReader && !loading && error == null && imageVisible &&
+    val readingEligible = active && !leavingReader && !loading && error == null && imageVisible && pages.isNotEmpty() &&
         !panelBlocksReading && !showPanelModels && !showComments && !showSpreadAdjustment && !pageNavigatorBlocking &&
         !showReaderActions && !readerActionsPresent && !sourcePickerBlocking && !readerStatusInspecting &&
         repairState.selection == null
@@ -1003,11 +1005,16 @@ fun ReaderScreen(
         if (owner == manga.id && confirmedChapter == chapterId && readingEligible) {
             recentConfirmed = true
             if (preferences.mode == ReadingMode.VERTICAL && preferences.panelEngine == PanelEngine.OFF &&
-                cursor.stripManifest !== pages) return@RecordReaderActivity
+                (cursor.stripManifest !== pages || modeHandoff.settledPage?.invoke() != pageIndex))
+                return@RecordReaderActivity
             val paged = preferences.mode != ReadingMode.VERTICAL && preferences.panelEngine == PanelEngine.OFF
-            val savedPage = if (paged && preferences.doublePage)
-                modeHandoff.activeSpreadResume?.takeIf { modeHandoff.matches(pages, headers) }?.retainedPage()
-                    ?: cursor.spreadResume?.retainedPage() ?: pageIndex else pageIndex
+            // During a swipe the counter follows the nearest page. Only a measured,
+            // settled page may replace the resume position when the dwell timer fires.
+            val savedPage = if (paged) {
+                if (!modeHandoff.matches(pages, headers)) return@RecordReaderActivity
+                modeHandoff.settledPage?.invoke() ?: return@RecordReaderActivity
+            } else pageIndex
+            if (savedPage !in pages.indices) return@RecordReaderActivity
             libraryStore.saveProgress(manga, chapter, savedPage, chapterPageCount, if (paged) 0 else cursor.scrollOffset,
                 scrollViewportWidth = if (paged) 0 else cursor.viewportWidth,
                 panelIndex = if (preferences.panelEngine != PanelEngine.OFF) cursor.panelIndex else -1,
@@ -1034,8 +1041,8 @@ fun ReaderScreen(
         if (next.mode != preferences.mode || next.doublePage != preferences.doublePage) {
             val toStrip = next.mode == ReadingMode.VERTICAL
             val fromStrip = preferences.mode == ReadingMode.VERTICAL
-            val stripAndSpread = toStrip != fromStrip && (if (toStrip) preferences.doublePage else next.doublePage)
-            modeHandoff.landing = if (stripAndSpread && preferences.panelEngine == PanelEngine.OFF &&
+            val changesGrouping = toStrip != fromStrip || !toStrip && preferences.doublePage != next.doublePage
+            modeHandoff.landing = if (changesGrouping && preferences.panelEngine == PanelEngine.OFF &&
                 next.panelEngine == PanelEngine.OFF && presentedCollection == null && targetLocation == null &&
                 active && !leavingReader && !chapterChangeRequested && chapterId == chapter.id &&
                 latestReadingIdentity == (manga.id to sourceIdentity) && modeHandoff.matches(pages, headers)) {
@@ -1313,15 +1320,10 @@ fun ReaderScreen(
                 libraryStore.progressFor(requestedManga.id, requestedChapterId)
             }
             val collection = initialCollection?.takeIf { collectionPresentation && !collectionPositionApplied && it.chapter.id == chapterId }
-            pageIndex = (sourcePage ?: collection?.firstPage ?: saved?.pageIndex ?: 0).coerceIn(0, loaded.lastIndex)
+            val loadedPage = (sourcePage ?: collection?.firstPage ?: saved?.pageIndex ?: 0).coerceIn(0, loaded.lastIndex)
             // A shorter manifest can move a saved page onto its new last page.
             // The discarded page's within-page coordinates do not belong to that fallback.
-            val savedLocation = saved?.takeIf { sourcePage == null && collection == null && it.pageIndex == pageIndex }
-            cursor.scrollOffset = savedLocation?.scrollOffset ?: 0
-            cursor.viewportWidth = if (cursor.scrollOffset > 0) savedLocation?.scrollViewportWidth ?: 0 else 0
-            cursor.panelIndex = savedLocation?.takeIf { it.panelLayout == preferences.panelLayoutKey }
-                ?.panelIndex?.coerceAtLeast(0) ?: 0
-            if (collection != null) collectionPositionApplied = true
+            val savedLocation = saved?.takeIf { sourcePage == null && collection == null && it.pageIndex == loadedPage }
             val restartSaved = !restarting || withContext(Dispatchers.IO) {
                 try {
                     libraryStore.saveProgress(requestedManga, requestedChapter, 0, loaded.size,
@@ -1333,6 +1335,15 @@ fun ReaderScreen(
             currentCoroutineContext().ensureActive()
             if (chapterId != requestedChapterId || latestChapterLoadAttempt !== requestedAttempt ||
                 !requestedAttempt.acceptsResult) return@LaunchedEffect
+            // A retry, source switch or timeout can supersede a suspended progress read.
+            // Install the complete cursor only after the owning attempt has been rechecked.
+            pageIndex = loadedPage
+            cursor.stripManifest = null
+            cursor.scrollOffset = savedLocation?.scrollOffset ?: 0
+            cursor.viewportWidth = if (cursor.scrollOffset > 0) savedLocation?.scrollViewportWidth ?: 0 else 0
+            cursor.panelIndex = savedLocation?.takeIf { it.panelLayout == preferences.panelLayoutKey }
+                ?.panelIndex?.coerceAtLeast(0) ?: 0
+            if (collection != null) collectionPositionApplied = true
             cursor.spreadResume = savedLocation?.takeIf { initialCollection == null && it.pageCount > 0 && it.scrollOffset == 0 &&
                 preferences.mode != ReadingMode.VERTICAL && preferences.doublePage &&
                 preferences.panelEngine == PanelEngine.OFF }?.let { ReaderSpreadResume(it.pageIndex) }
@@ -2790,19 +2801,21 @@ private fun ChapterPages(
         val list = rememberLazyListState(initialFirstVisibleItemIndex = startPage)
         // The keys still keep the user's scroll anchor. The shared content type is reported by
         // the measured item, including when old keys and item count happen to be unchanged.
-        val stripContentType = remember(pages) { Any() }
+        val stripContentType = remember(pages, headers, sourceId) { ReaderStripLayout(pages) }
         val currentStripContentType by rememberUpdatedState(stripContentType)
-        val pageLayoutReady = remember(pages, headers, sourceId) { mutableStateMapOf<Int, Boolean>() }
         val endLayoutReady = {
-            pageLayoutReady[pages.lastIndex] == true && list.layoutInfo.visibleItemsInfo.all {
-                it.index !in pages.indices || pageLayoutReady[it.index] == true && failedLoads[it.index] != pages[it.index].url
-            }
+            val layout = list.layoutInfo
+            val width = layout.viewportSize.width
+            width > 0 && layout.viewportSize.height > 0 && stripContentType.sizes[pages.lastIndex]?.width == width &&
+                layout.visibleItemsInfo.all {
+                    it.index !in pages.indices || it.contentType === stripContentType &&
+                        stripContentType.sizes[it.index] == IntSize(width, it.size) && failedLoads[it.index] != pages[it.index].url
+                }
         }
         val legacyLongPosition = remember {
             if (modeLanding == null) longImagePosition(startPage)?.takeIf { it > 0f } else null
         }
         var restoring by remember { mutableStateOf(startLocation.scrollOffset > 0 || legacyLongPosition != null) }
-        var targetHeight by remember { mutableIntStateOf(0) }
         var verticalDirection by remember { mutableIntStateOf(1) }
         var verticalIntentAnchor by remember { mutableIntStateOf(startPage) }
         var verticalLayoutShift by remember { mutableStateOf(0L) }
@@ -2863,7 +2876,7 @@ private fun ChapterPages(
             enabled = active && !restoring && onNext != null,
             loading = false,
             // An unresolved long last image can make its placeholder look like the end.
-            canScrollForward = { list.canScrollForward || !endLayoutReady() },
+            canScrollForward = { list.canScrollForward || loadedPages[pages.lastIndex] != pages.last().url || !endLayoutReady() },
             onLoadMore = { onNext?.invoke() },
             actionLabel = "进入下一话",
         )
@@ -2871,7 +2884,8 @@ private fun ChapterPages(
             key = list,
             enabled = active && !restoring && onPrevious != null,
             loading = false,
-            canScrollForward = { list.canScrollBackward || pageLayoutReady[0] != true || loadedPages[0] != pages[0].url },
+            canScrollForward = { list.canScrollBackward || stripContentType.sizes[0]?.width != list.layoutInfo.viewportSize.width ||
+                loadedPages[0] != pages[0].url },
             onLoadMore = { onPrevious?.invoke() },
             actionLabel = "返回上一话",
             towardStart = true,
@@ -2895,17 +2909,37 @@ private fun ChapterPages(
         }
         LaunchedEffect(list, pages, headers, sourceId, waitingAtEnd) { onWaitingAtEnd(waitingAtEnd) }
         val dragging by list.interactionSource.collectIsDraggedAsState()
-        LaunchedEffect(restoring, targetHeight) {
-            if (restoring && targetHeight > 0) {
-                withFrameNanos { }
-                // Old vertical reading kept long-image pan separately from the list offset.
-                val width = list.layoutInfo.viewportSize.width
-                val offset = (startLocation.offsetAtWidth(width) + (legacyLongPosition ?: 0f) * targetHeight).roundToInt()
-                withoutScrollDirection { list.scrollToItem(startPage, offset.coerceIn(0, targetHeight - 1)) }
-                restoring = false
+        val manualScroll by remember(list) {
+            derivedStateOf {
+                // A wheel tick or scrollbar jump can start and finish between frames
+                // without a DragInteraction. Only the initial restore needs this fallback.
+                dragging || restoring && directionSuppression == 0 &&
+                    (list.isScrollInProgress || list.lastScrolledForward || list.lastScrolledBackward)
             }
         }
-        LaunchedEffect(dragging) { if (dragging) {
+        val restoreFailed = restoring && pages.getOrNull(startPage)?.let { failedLoads[startPage] == it.url } == true
+        LaunchedEffect(restoring, list, stripContentType, restoreFailed) {
+            // Retry can resume the original offset unless the user navigates first.
+            if (!restoring || restoreFailed || startPage !in pages.indices) return@LaunchedEffect
+            // Rotation or a split-pane resize can separate the image's measurement
+            // from the list's next layout. Never combine two different pixel scales.
+            val size = snapshotFlow {
+                val layout = list.layoutInfo
+                stripContentType.sizes[startPage]?.takeIf { measured ->
+                    layout.viewportSize.height > 0 && measured.width == layout.viewportSize.width &&
+                        layout.visibleItemsInfo.any { item ->
+                            item.index == startPage && item.contentType === stripContentType && item.size == measured.height
+                        }
+                }
+            }.filterNotNull().first()
+            if (!restoring || manualScroll || currentStripContentType !== stripContentType ||
+                failedLoads[startPage] == pages[startPage].url) return@LaunchedEffect
+            // Old vertical reading kept long-image pan separately from the list offset.
+            val offset = (startLocation.offsetAtWidth(size.width) + (legacyLongPosition ?: 0f) * size.height).roundToInt()
+            withoutScrollDirection { list.scrollToItem(startPage, offset.coerceIn(0, size.height - 1)) }
+            restoring = false
+        }
+        LaunchedEffect(manualScroll) { if (manualScroll) {
             navigationGeneration++
             if (restoring || directionSuppression > 0) rebaseDirection()
             restoring = false; readingNavigation()
@@ -2941,41 +2975,65 @@ private fun ChapterPages(
                 // the new item provider is measured, old coordinates cannot describe the new list.
                 val key = readerStripItemKey(first, page)
                 val contentType = currentStripContentType
-                if (layout.totalItemsCount != live.size ||
-                    layout.visibleItemsInfo.none { it.index == first && it.key == key && it.contentType === contentType })
+                if (layout.viewportSize.width <= 0 || layout.viewportSize.height <= 0 || layout.totalItemsCount != live.size ||
+                    layout.visibleItemsInfo.none { it.index == first && it.size > 0 && it.key == key && it.contentType === contentType })
                     return@derivedStateOf null
                 ReaderStripObservation(ReaderReturnLocation(first, list.firstVisibleItemScrollOffset,
                     layout.viewportSize.width), live, contentType)
             }
         }
+        val confirmedLocation by remember(list) {
+            derivedStateOf {
+                if (restoring) return@derivedStateOf null
+                val sample = measuredLocation ?: return@derivedStateOf null
+                val index = sample.location.pageIndex
+                val size = currentStripContentType.sizes[index] ?: return@derivedStateOf null
+                sample.takeIf { size.width == sample.location.viewportWidth &&
+                    list.layoutInfo.visibleItemsInfo.any { item -> item.index == index && item.size == size.height } }
+            }
+        }
         DisposableEffect(list, modeHandoff) {
             val release = modeHandoff.bind {
                 if (restoring || list.isScrollInProgress) null
-                else measuredLocation?.takeIf { it.manifest === modeHandoff.manifest }?.location?.pageIndex
+                else confirmedLocation?.takeIf { it.manifest === modeHandoff.manifest }?.location?.pageIndex
             }
             onDispose { release() }
         }
         LaunchedEffect(list) {
             var previous: ReaderStripObservation? = null
             var resizeOrigin: ReaderReturnLocation? = null
-            snapshotFlow { measuredLocation }.distinctUntilChanged().collect { sample ->
+            snapshotFlow { measuredLocation }.filterNotNull().distinctUntilChanged().collect { sample ->
                 val old = previous
                 previous = sample
-                val current = sample?.location
+                val current = sample.location
                 val oldLocation = old?.location
-                if (!restoring && old != null && oldLocation != null && sample != null && current != null &&
+                if (!restoring && old != null && oldLocation != null &&
                     oldLocation.viewportWidth > 0 && current.viewportWidth > 0 &&
                     oldLocation.viewportWidth != current.viewportWidth &&
                     old.contentType === currentStripContentType && sample.contentType === currentStripContentType &&
-                    (platformKind != PlatformKind.DESKTOP || !list.isScrollInProgress)) {
+                    !list.isScrollInProgress && directionSuppression == 0) {
                     // Keep the unrounded coordinate over a drag only while it names the same image.
                     val origin = resizeOrigin?.takeIf {
                         it.pageIndex == oldLocation.pageIndex && it.offsetAtWidth(oldLocation.viewportWidth) == oldLocation.scrollOffset
                     } ?: oldLocation
                     val offset = origin.offsetAtWidth(current.viewportWidth)
                     resizeOrigin = origin
-                    if (current.pageIndex != origin.pageIndex || current.scrollOffset != offset) withoutScrollDirection {
-                        list.scrollToItem(origin.pageIndex, offset)
+                    if (current.pageIndex != origin.pageIndex || current.scrollOffset != offset) {
+                        // A new gesture can cancel the adjustment without stopping the
+                        // observer that must also handle the next rotation.
+                        val generation = navigationGeneration
+                        val adjustment = launch {
+                            if (generation == navigationGeneration && currentStripContentType === sample.contentType &&
+                                list.layoutInfo.viewportSize.width == current.viewportWidth && !list.isScrollInProgress) {
+                                withoutScrollDirection { list.scrollToItem(origin.pageIndex, offset) }
+                            }
+                        }
+                        adjustment.join()
+                        if (adjustment.isCancelled || navigationGeneration != generation) {
+                            resizeOrigin = null
+                            previous = measuredLocation
+                            return@collect
+                        }
                     }
                     previous = old.copy(location = ReaderReturnLocation(origin.pageIndex, offset, current.viewportWidth))
                 } else if (old != sample) {
@@ -2988,9 +3046,11 @@ private fun ChapterPages(
                 .distinctUntilChanged().collect { if (it != null && it.manifest === currentPages) location(it.location, it.manifest) }
         }
         LaunchedEffect(list) {
-            snapshotFlow { if (restoring) null else measuredLocation?.forPersistence() }
+            snapshotFlow { confirmedLocation?.forPersistence() }
+                .onEach { sample -> if (sample != null) sample.contentType.lastConfirmed = sample.location }
                 .debounce(450).distinctUntilChanged().collect {
-                    if (it != null && it.manifest === currentPages) save(it.location, it.manifest)
+                    if (it != null && it.manifest === currentPages && it == confirmedLocation?.forPersistence())
+                        save(it.location, it.manifest)
                 }
         }
         LaunchedEffect(target) {
@@ -3031,7 +3091,7 @@ private fun ChapterPages(
                 }
             } finally { onTargetConsumed() }
         }
-        LaunchedEffect(keyboardRequest?.serial, active, restoring) {
+        LaunchedEffect(keyboardRequest?.serial, active) {
             val request = keyboardRequest ?: return@LaunchedEffect
             if (!active) return@LaunchedEffect
             if (waitingAtEnd && (request.action == ReaderKeyboardAction.NEXT_PAGE ||
@@ -3045,7 +3105,10 @@ private fun ChapterPages(
                 onKeyboardConsumed(request.serial, 1)
                 return@LaunchedEffect
             }
-            if (restoring) return@LaunchedEffect
+            if (restoring) {
+                rebaseDirection()
+                restoring = false
+            }
             try {
                 readingNavigation()
                 suspend fun moveTo(index: Int, jump: Boolean = false) {
@@ -3096,7 +3159,12 @@ private fun ChapterPages(
         DisposableEffect(list) {
             onDispose {
                 visibleImageChanged(false)
-                if (!restoring) measuredLocation?.forPersistence()?.let { save(it.location, it.manifest) }
+                // Rotation can dispose a temporarily empty viewport inside the debounce
+                // window. The fallback belongs to this exact measured manifest only.
+                val owner = currentStripContentType
+                val last = confirmedLocation?.forPersistence()?.location ?: owner.lastConfirmed
+                if (!restoring && last != null && owner.manifest === currentPages && last.pageIndex in currentPages.indices)
+                    save(last, owner.manifest)
             }
         }
         prefetchViewport = ReaderPrefetchViewport(
@@ -3150,7 +3218,6 @@ private fun ChapterPages(
                                 if (failed) failedLoads[index] = page.url else failedLoads.remove(index)
                             }
                         },
-                        onHeightMeasured = { if (index == startPage) targetHeight = it },
                         onComposed = { present -> if (present) composedPages[index] = true else composedPages.remove(index) },
                         prefetch = prefetchRequests[index],
                         knownDimensions = pageDimensions[index],
@@ -3171,7 +3238,11 @@ private fun ChapterPages(
                                 }
                             }
                         },
-                        onLayoutReady = { pageLayoutReady[index] = it },
+                        onLayoutReady = { size ->
+                            if (stripContentType.sizes[index] != size) {
+                                if (size == null) stripContentType.sizes.remove(index) else stripContentType.sizes[index] = size
+                            }
+                        },
                     )
                 }
             }
@@ -3194,14 +3265,21 @@ private fun ChapterPages(
                 pagerItems.itemAt(pager.settledPage, currentGroups)
             }
         }
+        fun measuredGroup(index: Int): Boolean {
+            val layout = pager.layoutInfo
+            return index in currentGroups.indices && layout.pageSize > 0 &&
+                layout.viewportSize.width > 0 && layout.viewportSize.height > 0 &&
+                layout.visiblePagesInfo.any { it.index == index && it.key == pagerItems.pageKey(index) }
+        }
         fun measuredSettledGroup(index: Int): Boolean = !pager.isScrollInProgress &&
-            pager.currentPage == index && pager.settledPage == index &&
-            pager.layoutInfo.visiblePagesInfo.any { it.index == index && it.key == pagerItems.pageKey(index) }
+            pager.currentPage == index && pager.settledPage == index && measuredGroup(index)
         val currentLegacySpread by rememberUpdatedState(legacySpread)
         DisposableEffect(pager, modeHandoff) {
             val release = modeHandoff.bind {
-                if (measuredSettledGroup(pager.settledPage))
-                    liveSpread.retainedPage() ?: currentLegacySpread?.retainedPage() else null
+                if (measuredSettledGroup(pager.settledPage)) {
+                    liveSpread.retainedPage() ?: currentLegacySpread?.retainedPage()
+                        ?: pagerItems.itemAt(pager.settledPage, currentGroups)?.first
+                } else null
             }
             onDispose { release() }
         }
@@ -3264,13 +3342,13 @@ private fun ChapterPages(
         val swipeRightNext = preferences.swipeRightForNext(desktop)
         val atEnd by remember(pager, groups, pages, headers, sourceId) {
             derivedStateOf {
-                pager.settledPage == groups.lastIndex && pager.currentPage == groups.lastIndex &&
+                pager.settledPage == groups.lastIndex && pager.currentPage == groups.lastIndex && measuredGroup(groups.lastIndex) &&
                     kotlin.math.abs(pager.currentPageOffsetFraction) < .01f && loadedPages[pages.lastIndex] == pages.last().url
             }
         }
         val atStart by remember(pager, groups, pages, headers, sourceId) {
             derivedStateOf {
-                pager.settledPage == 0 && pager.currentPage == 0 &&
+                pager.settledPage == 0 && pager.currentPage == 0 && measuredGroup(0) &&
                     kotlin.math.abs(pager.currentPageOffsetFraction) < .01f && loadedPages[0] == pages.first().url
             }
         }
@@ -3343,29 +3421,32 @@ private fun ChapterPages(
         } else Modifier
         LaunchedEffect(atEnd) { atEndChanged(atEnd) }
         LaunchedEffect(pager, groups) {
-            snapshotFlow { pagerItems.itemAt(pager.currentPage, groups)?.first }
-                .distinctUntilChanged().collect { index -> if (index != null) location(ReaderReturnLocation(index, 0), null) }
+            snapshotFlow {
+                val index = pager.currentPage
+                if (measuredGroup(index)) pagerItems.itemAt(index, groups)?.first else null
+            }.filterNotNull().distinctUntilChanged().collect { index -> location(ReaderReturnLocation(index, 0), null) }
         }
         fun saveSpread(spread: PageSpread) {
+            if (modeHandoff !== currentModeHandoff || currentPages !== modeHandoff.manifest) return
             val livePage = liveSpread.pageIn(spread)
             val savedPage = livePage ?: legacySpread?.savedPage(initialSpread, spread) ?: spread.first
-            if (livePage != null && modeHandoff !== currentModeHandoff) return
-            save(ReaderReturnLocation(savedPage, 0), if (livePage != null) modeHandoff.manifest else null)
+            if (savedPage in currentPages.indices) save(ReaderReturnLocation(savedPage, 0), modeHandoff.manifest)
         }
+        fun settledSpread(): PageSpread? = pager.settledPage.takeIf(::measuredSettledGroup)
+            ?.let { pagerItems.itemAt(it, groups) }
         LaunchedEffect(pager, groups, liveSpread, legacySpread) {
-            val settled = { pagerItems.itemAt(pager.settledPage, groups) }
-            snapshotFlow(settled).distinctUntilChanged().collect { spread ->
-                if (spread != null) {
-                    liveSpread.settled(spread)
-                    legacySpread?.settled(initialSpread, spread, preferences.doublePage)
-                    saveSpread(spread)
-                }
+            // Ignore the transient null between measurements. A cancelled drag or a
+            // narrow/wide resize on the same spread must not generate another save.
+            snapshotFlow { settledSpread() }.filterNotNull().distinctUntilChanged().collect { spread ->
+                liveSpread.settled(spread)
+                legacySpread?.settled(initialSpread, spread, preferences.doublePage)
+                saveSpread(spread)
             }
         }
         LaunchedEffect(pager, groups, pages, headers, sourceId, active, nextChapterTarget, nextChapterPages) {
             snapshotFlow {
                 fun loaded(index: Int) = loadedPages[index]?.let { it == pages.getOrNull(index)?.url } == true
-                pagerItems.itemAt(pager.currentPage, groups)?.let { group ->
+                pagerItems.itemAt(pager.currentPage, groups)?.takeIf { measuredGroup(pager.currentPage) }?.let { group ->
                     if (loaded(group.first) || group.second?.let(::loaded) == true) group.last
                     else -1
                 } ?: -1
@@ -3423,7 +3504,7 @@ private fun ChapterPages(
             }
             onDispose {
                 visibleImageChanged(false)
-                pagerItems.itemAt(pager.settledPage, groups)?.let(::saveSpread)
+                settledSpread()?.let(::saveSpread)
                 if (modeHandoff.activeSpreadResume === liveSpread)
                     modeHandoff.activeSpreadResume = null
             }
@@ -4305,7 +4386,8 @@ internal fun AdjacentPagePrefetch(
             } }) { window, _ -> window }.combine(retryWake) { window, _ -> window }
                 .combine(capacityWake) { window, _ -> window }.collectLatest { window ->
                 val now = monotonicTimeMillis()
-                if (previousLayout !== window.layoutKey || previousPreviewViewport != window.viewport) {
+                val hasViewport = window.viewport.width > 0 && window.viewport.height > 0
+                if (previousLayout !== window.layoutKey || hasViewport && previousPreviewViewport != window.viewport) {
                     previousLayout = window.layoutKey
                     previousPreviewViewport = window.viewport
                     val retiredChecks = checks.values.toList()
@@ -4316,7 +4398,9 @@ internal fun AdjacentPagePrefetch(
                         allTickets.remove(key)?.let { tracker?.finish(it) }
                     }
                     tracker?.invalidateLayoutPreviews(retiredCheckTickets)
-                    memoryKeys.clear(); inspected.clear(); previewChecks.clear(); deferredChecks.clear()
+                    // Header inspection belongs to an exact original epoch. A resized
+                    // preview does not require a new header scan of every distant page.
+                    memoryKeys.clear(); previewChecks.clear(); deferredChecks.clear()
                     rewarmedNextPreviews.clear()
                     previousPosition = Float.NaN; speed = 0f
                 }
@@ -4790,7 +4874,7 @@ internal fun AdjacentPagePrefetch(
                     val retainedPage = retainedPages[index] ?: continue
                     val resource = retainedPage.page
                     val epoch = originalEpochs[index] ?: 0
-                    val warmMemory = window.decodeEnabled && index in memoryWindow && window.viewport.width > 0
+                    val warmMemory = window.decodeEnabled && index in memoryWindow && hasViewport
                     if (index in checks || (!warmMemory && inspected[index] == epoch) ||
                         now < (deferredChecks[index] ?: 0L)) continue
                     val spread = groups?.let { it.getOrNull(it.indexOfReaderPage(index)) }
@@ -4798,6 +4882,7 @@ internal fun AdjacentPagePrefetch(
                         val right = (index == spread.first) == window.rightToLeft
                         window.viewport.spreadSlot(right).width
                     } else window.viewport.width
+                    if (warmMemory && width <= 0) continue
                     val size = readerPreviewSize(
                         width,
                         window.viewport.height, maxWidthPx = window.runtime.previewWidthPx,
@@ -4903,7 +4988,6 @@ private fun ReaderPage(
     onRepairPage: () -> Unit = {},
     externalRetrySerial: Int = 0,
     onLoadChanged: (Boolean) -> Unit,
-    onHeightMeasured: (Int) -> Unit = {},
     onComposed: (Boolean) -> Unit = {},
     prefetch: ReaderPagePrefetch? = null,
     knownDimensions: IntSize? = null,
@@ -4911,7 +4995,7 @@ private fun ReaderPage(
     deferResize: () -> Boolean = { false },
     visibleWindow: () -> VerticalPageWindow? = { null },
     isVisible: () -> Boolean,
-    onLayoutReady: (Boolean) -> Unit = {},
+    onLayoutReady: (IntSize?) -> Unit = {},
     onChapterSwipeReadyChanged: (Boolean) -> Unit = {},
     onLoadFailed: (Boolean) -> Unit = {},
 ) {
@@ -4957,7 +5041,7 @@ private fun ReaderPage(
                     }
                     onLoadChanged(ready)
                 },
-                onHeightMeasured = onHeightMeasured, onComposed = onComposed,
+                onComposed = onComposed,
                 prefetch = prefetch.takeIf { replacement == null },
                 knownDimensions = knownDimensions.takeIf { replacement == null },
                 onDimensionsKnown = { dimensions -> if (replacement == null) onDimensionsKnown(dimensions) },
@@ -5024,7 +5108,6 @@ private fun ReaderPageImage(
     externalRetrySerial: Int = 0,
     allowManualCacheRefresh: Boolean,
     onLoadChanged: (Boolean) -> Unit,
-    onHeightMeasured: (Int) -> Unit = {},
     onComposed: (Boolean) -> Unit = {},
     prefetch: ReaderPagePrefetch? = null,
     knownDimensions: IntSize? = null,
@@ -5032,7 +5115,7 @@ private fun ReaderPageImage(
     deferResize: () -> Boolean = { false },
     visibleWindow: () -> VerticalPageWindow? = { null },
     isVisible: () -> Boolean,
-    onLayoutReady: (Boolean) -> Unit = {},
+    onLayoutReady: (IntSize?) -> Unit = {},
     onChapterSwipeReadyChanged: (Boolean) -> Unit = {},
     logicalPageIndex: Int = page.index,
     spreadViewport: ReaderSpreadViewport? = null,
@@ -5052,14 +5135,13 @@ private fun ReaderPageImage(
     val imageRuntime by remember(experience) { experience.state.map { it.runtime }.distinctUntilChanged() }
         .collectAsStateWithLifecycle(initialValue = experience.state.value.runtime)
     val density = LocalDensity.current
-    val screenHeight = LocalMangaWindow.current.height.coerceAtLeast(1.dp)
+    val screenHeight = LocalMangaWindow.current.height
     // Request callbacks retain their own page/URL owner even if a later manifest replaces this slot.
     val loadChanged = onLoadChanged
     val loadFailed = onLoadFailed
     val resolve by rememberUpdatedState(resolvePage)
     val retrySource by rememberUpdatedState(retryPage)
     val composed by rememberUpdatedState(onComposed)
-    val heightMeasured by rememberUpdatedState(onHeightMeasured)
     val dimensionsMeasured by rememberUpdatedState(onDimensionsKnown)
     val resizeDeferred by rememberUpdatedState(deferResize)
     val layoutReady by rememberUpdatedState(onLayoutReady)
@@ -5079,7 +5161,7 @@ private fun ReaderPageImage(
         mutableStateOf(knownDimensions != null || cachedDimensions != null || (page.width > 0 && page.height > 0))
     }
     var observedDimensions by remember(originalCacheIdentity) { mutableStateOf<IntSize?>(null) }
-    var measuredHeight by remember { mutableIntStateOf(0) }
+    var measuredSize by remember { mutableStateOf(IntSize.Zero) }
     var reload by remember(originalCacheIdentity) { mutableIntStateOf(0) }
     var manualCacheRefreshReload by remember(originalCacheIdentity) { mutableIntStateOf(-1) }
     LaunchedEffect(enhancementPresentation?.controller, logicalPageIndex, reload) {
@@ -5402,7 +5484,8 @@ private fun ReaderPageImage(
                     enhancementSources?.remove(logicalPageIndex)
             }
         }
-        val request = rememberReaderPageRequest(resource, headers, attempt, previewSize,
+        val request = rememberReaderPageRequest(resource?.takeIf { decodeViewport.width > 0 && decodeViewport.height > 0 },
+            headers, attempt, previewSize,
             build = @DontMemoize { requested ->
                 val previousPixels = { loadedImage?.resizedPlaceholder(attempt, requested, previewSize) }
                 val rejected = bypassPrefetchCache != null && requested.isReaderRemoteImage() &&
@@ -5541,19 +5624,16 @@ private fun ReaderPageImage(
         val naturalHeight = maxWidth / aspect
         val naturalHeightPx = with(density) { naturalHeight.roundToPx() }
         val pendingAspect = layoutDimensions?.readerAspectRatio()
-        LaunchedEffect(paged, hasDimensions, pendingAspect, aspect, naturalHeightPx, measuredHeight) {
-            if (!paged) layoutReady(hasDimensions && (pendingAspect == null || pendingAspect == aspect) &&
-                measuredHeight == naturalHeightPx && measuredHeight > 0)
-        }
-        LaunchedEffect(paged, hasDimensions, naturalHeightPx, measuredHeight) {
-            // A successful image request can precede its new layout. Never restore from the placeholder height.
-            if (!paged && hasDimensions && measuredHeight == naturalHeightPx && measuredHeight > 0) {
-                heightMeasured(measuredHeight)
+        if (!paged) {
+            val readySize = measuredSize.takeIf {
+                hasDimensions && (pendingAspect == null || pendingAspect == aspect) &&
+                    it.width == viewportWidthPx && it.height == naturalHeightPx && it.width > 0 && it.height > 0
             }
+            SideEffect { layoutReady(readySize) }
         }
         // Vertical reading uses one continuous scroll surface for pages and long strips.
         val pageModifier = if (paged) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(naturalHeight)
-            .onSizeChanged { measuredHeight = it.height }
+            .onSizeChanged { measuredSize = it }
         val pageAssets = enhancementPresentation?.assets
         val preparedEnhancement by remember(pageAssets, logicalPageIndex) {
             derivedStateOf { pageAssets?.value?.get(logicalPageIndex) }
@@ -5759,7 +5839,13 @@ private data class ReaderDeferredStripJump(
 
 private fun readerStripItemKey(index: Int, page: Page) = "${page.index}:$index"
 
-private data class ReaderStripObservation(val location: ReaderReturnLocation, val manifest: List<Page>, val contentType: Any) {
+/** Identity is also the lazy item content type, isolating measurements from a previous source. */
+private class ReaderStripLayout(val manifest: List<Page>) {
+    val sizes = mutableStateMapOf<Int, IntSize>()
+    var lastConfirmed: ReaderReturnLocation? = null
+}
+
+private data class ReaderStripObservation(val location: ReaderReturnLocation, val manifest: List<Page>, val contentType: ReaderStripLayout) {
     // A width-only change at the top of an image is not new saved progress.
     fun forPersistence(): ReaderStripObservation = if (location.scrollOffset > 0 || location.viewportWidth == 0) this
         else copy(location = location.copy(viewportWidth = 0))
@@ -6545,8 +6631,12 @@ private fun ReaderProgressSlider(
     }
     // Keep the native slider mounted when only the window changes across the compact threshold.
     Column {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        ReaderProgressLane(leading = {
             if (desktop) pageControls(counter) else if (compactDock) counter() else sourceContent?.invoke()
+        }, trailing = {
+            if (desktop || compactDock) sourceContent?.invoke() else counter()
+            statusContent?.invoke(showWindowsAux)
+        }) {
             key(cancelRevision) { ReaderSeekBar(
                 value = shown,
                 onValueChange = { if (enabled) preview = it },
@@ -6563,7 +6653,7 @@ private fun ReaderProgressSlider(
                     preview = null
                 },
                 valueRange = 0f..lastPage.coerceAtLeast(1).toFloat(),
-                modifier = Modifier.weight(1f).padding(start = if (compactDock) 8.dp else if (desktop) 6.dp else 0.dp, end = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = if (compactDock) 8.dp else if (desktop) 6.dp else 0.dp, end = 4.dp),
                 enabled = enabled && pageCount > 1,
                 interactions = interactions,
                 pageCount = pageCount,
@@ -6571,8 +6661,6 @@ private fun ReaderProgressSlider(
                 collections = collections,
                 label = "阅读进度，$position",
             ) }
-            if (desktop || compactDock) sourceContent?.invoke() else counter()
-            statusContent?.invoke(showWindowsAux)
         }
         if (compactDock) AndroidCopyReaderDockDivider()
     }

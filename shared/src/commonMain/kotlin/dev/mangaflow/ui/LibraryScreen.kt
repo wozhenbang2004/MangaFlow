@@ -608,7 +608,8 @@ fun LibraryScreen(
         derivedStateOf { kotlin.math.abs(targetFilter - shelfMarker.value) > .001f }
     }
     val matchingBooks = if (findBooks) {
-        rememberReadingMatches(books, terms, progressById, preferredResumeTargets, cloudMetadata, liveCloudKeys) { book ->
+        rememberReadingMatches(books, terms, progressById, preferredResumeTargets, cloudMetadata, liveCloudKeys,
+            keepPrevious = false) { book ->
             val preferred = resumeTarget(book)
             val saved = if (preferred == null) savedProgress(book) else null
             val cloud = if (preferred == null && saved?.chapterId.isNullOrBlank())

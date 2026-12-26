@@ -11,6 +11,8 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Text
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.MutableState
+import dev.chrisbanes.haze.HazeState
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -49,7 +51,9 @@ internal fun DesktopLocalNavigation(
     destinations: List<DesktopDestination>,
     selectedIndex: Int,
     enabled: Boolean,
-    reserveCaption: Boolean,
+    zones: List<DesktopZone>,
+    backdrop: HazeState,
+    keyboardRequest: MutableState<Boolean>,
     onNavigate: (Int) -> Unit,
     onSearch: () -> Unit,
     searchLabel: String,
@@ -64,7 +68,7 @@ internal fun DesktopLocalNavigation(
     val minimum = desktopTabContentWidth(titles)
     val colors = MaterialTheme.colorScheme
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val captionVisible = reserveCaption && LocalDesktopWindowControlsPresent.current
+    val captionVisible = LocalDesktopWindowControlsPresent.current
     val density = LocalDensity.current
     val scale = density.fontScale.coerceAtLeast(1f)
     val line = with(density) { 20.sp.toDp() }
@@ -73,7 +77,13 @@ internal fun DesktopLocalNavigation(
     BoxWithConstraints(Modifier.fillMaxWidth().semantics { paneTitle = "专区导航" }) {
         val inset = if (maxWidth < 480.dp) 8.dp else MangaLayout.sidePadding(maxWidth)
         val end = if (captionVisible) maxOf(inset, 122.dp) else inset
-        val room = (maxWidth - inset - end).coerceAtLeast(0.dp)
+        val available = (maxWidth - inset - end).coerceAtLeast(0.dp)
+        val widePicker = exteriorTriggerWidth(scale).dp - 12.dp
+        val compact = available < widePicker + 288.dp * scale
+        val picker = if (zones.isEmpty()) 0.dp else (if (compact) 48.dp else widePicker) + 12.dp
+        // Reserve a real drag target even when the page tabs overflow the title bar.
+        val handle = (available - picker - 40.dp).coerceIn(0.dp, 32.dp)
+        val room = (available - picker - handle).coerceAtLeast(0.dp)
         val history = room >= minimum + 196.dp
         val historyWidth = if (history) 84.dp else 0.dp
         val hasSearch = room >= 142.dp
@@ -106,6 +116,10 @@ internal fun DesktopLocalNavigation(
         }
         Row(Modifier.fillMaxWidth().height(rowHeight).padding(start = inset, end = end)
             .motionInputGate(enabled), verticalAlignment = Alignment.CenterVertically) {
+            if (zones.isNotEmpty()) {
+                DesktopProfileNavigation(zones, backdrop, keyboardRequest, compact = compact, enabled = enabled)
+                Spacer(Modifier.width(12.dp))
+            }
             if (history) {
                 MotionIconButton({ onBack?.invoke() }, Modifier.size(36.dp), enabled && onBack != null,
                     tooltip = "后退 · Alt+←", glyphMotion = GlyphMotion.Back) {

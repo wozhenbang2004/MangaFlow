@@ -61,7 +61,7 @@ import dev.mangaflow.ui.motion.*
 
 /** A folded page forms the two strokes of the K. All paths are cached at display density. */
 @Composable
-private fun KayoMark(contrast: Boolean) {
+internal fun KayoMark(contrast: Boolean) {
     val colors = MaterialTheme.colorScheme
     val paper = colors.onSurface
     val accent = if (contrast) paper else colors.primary

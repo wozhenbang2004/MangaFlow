@@ -5,6 +5,7 @@ package dev.mangaflow.reader
 import androidx.compose.animation.core.snap
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,9 +36,15 @@ import kotlin.math.roundToInt
 @Composable
 internal fun readerDecodeViewport(width: Int, height: Int): IntSize {
     val measured = IntSize(width, height)
-    if (platformKind != PlatformKind.DESKTOP) return measured
-    val latest by rememberUpdatedState(measured)
     var settled by remember { mutableStateOf(measured) }
+    if (platformKind != PlatformKind.DESKTOP) {
+        // Folding or moving between split panes can supply an empty intermediate
+        // viewport. Keep the last request alive until the next real measurement.
+        if (width <= 0 || height <= 0) return settled
+        SideEffect { settled = measured }
+        return measured
+    }
+    val latest by rememberUpdatedState(measured)
     LaunchedEffect(Unit) {
         snapshotFlow { latest }.collectLatest { size ->
             if (size.width > 0 && size.height > 0 && size != settled) {

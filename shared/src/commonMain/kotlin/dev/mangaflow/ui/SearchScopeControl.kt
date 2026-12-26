@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,22 +91,25 @@ internal fun SearchScopeControl(
     val interaction = remember { MutableInteractionSource() }
     val transition = updateTransition(expanded && enabled, label = "search-scope")
     val reveal = transition.animateFloat(transitionSpec = {
-        if (motion) spring(MangaMotion.SearchDamping, MangaMotion.SearchStiffness) else snap()
+        if (motion) spring(maxOf(1f, MangaMotion.SearchDamping), MangaMotion.SearchStiffness) else snap()
     }, label = "search-scope-reveal") { if (it) 1f else 0f }
-    val progress = reveal.value.coerceIn(0f, 1f)
+    val progress = remember(reveal) { derivedStateOf { reveal.value.coerceIn(0f, 1f) } }
     val density = LocalDensity.current
     val style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
     val measurer = rememberTextMeasurer()
     val labelSlot = remember(style, labels, measurer, density) {
-        androidx.compose.runtime.derivedStateOf {
+        derivedStateOf {
             val widest = labels.maxOf { measurer.measure(it, style, maxLines = 1).size.width }
             with(density) { maxOf(48.dp, widest.toDp() + 14.dp) }
         }
     }
     val showWords = maxWidth >= labelSlot.value * targets.size && with(density) { style.lineHeight.toDp() <= 26.dp }
     val fullWidth = minOf((if (showWords) labelSlot.value else 44.dp) * targets.size, maxWidth.coerceAtLeast(44.dp))
-    val choicesReady = progress >= .55f
-    val visibleWidth = 44.dp + (fullWidth - 44.dp) * progress
+    // A clipped tab must not accept a press meant for the old scope icon.
+    val choicesReady by remember(fullWidth, progress) {
+        derivedStateOf { (fullWidth - 44.dp) * (1f - progress.value) <= 1.dp }
+    }
+    val triggerReady by remember(progress) { derivedStateOf { progress.value < .5f } }
     var preview by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(expanded, enabled, target) { preview = null }
     val choose: (Int) -> Unit = { index ->
@@ -113,7 +118,12 @@ internal fun SearchScopeControl(
         onExpandedChange(false)
     }
 
-    Box(modifier.width(visibleWidth).height(44.dp).clip(RoundedCornerShape(22.dp))
+    Box(modifier.layout { measurable, constraints ->
+        val width = (44.dp + (fullWidth - 44.dp) * progress.value).roundToPx()
+            .coerceIn(constraints.minWidth, constraints.maxWidth)
+        val content = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
+        layout(width, content.height) { content.place(0, 0) }
+    }.height(44.dp).clip(RoundedCornerShape(22.dp))
         .pointerInput(expanded, enabled, target, fullWidth, direction, choicesReady) {
             if (!expanded || !enabled || !choicesReady) return@pointerInput
             var lastPosition = Offset.Zero
@@ -146,9 +156,9 @@ internal fun SearchScopeControl(
             )
         }) {
         LiquidGlassSurface(state = backdrop,
-            modifier = Modifier.align(Alignment.Center).width(visibleWidth).height(36.dp),
+            modifier = Modifier.align(Alignment.Center).fillMaxWidth().height(36.dp),
             cornerRadius = 22.dp, role = GlassSurfaceRole.CONTROL,
-            interactionSource = interaction, materialExpansion = { progress }) {}
+            interactionSource = interaction, materialExpansion = { progress.value }) {}
 
         // Measure the fixed scope cells once; the moving clip never changes input/results geometry.
         Box(Modifier.fillMaxSize().layout { measurable, constraints ->
@@ -157,7 +167,7 @@ internal fun SearchScopeControl(
             layout(constraints.maxWidth, constraints.maxHeight) {
                 placeable.placeRelative(constraints.maxWidth - width, 0)
             }
-        }.motionInputGate(expanded && enabled && choicesReady).graphicsLayer { alpha = progress }) {
+        }.motionInputGate(expanded && enabled && choicesReady).graphicsLayer { alpha = progress.value }) {
             MotionTabs(preview ?: selected, labels, choose,
                 modifier = Modifier.align(Alignment.CenterEnd).width(fullWidth),
                 controlHeight = 36.dp, indicatorHeight = 28.dp, indicatorCornerRadius = 18.dp,
@@ -180,7 +190,7 @@ internal fun SearchScopeControl(
                     }, description, Modifier.size(17.dp), tint = color)
                 })
         }
-        val trigger = if (!expanded || !choicesReady) Modifier.clickable(enabled = enabled, role = Role.Button,
+        val trigger = if (triggerReady) Modifier.clickable(enabled = enabled, role = Role.Button,
             interactionSource = interaction, indication = null,
             onClickLabel = if (expanded) "收起搜索范围" else "展开搜索范围",
             onClick = { onExpandedChange(!expanded) })
@@ -188,6 +198,7 @@ internal fun SearchScopeControl(
             .semantics(mergeDescendants = true) {
                 contentDescription = "搜索范围：" + labels[selected]
                 stateDescription = when {
+                    expanded -> "已展开"
                     titleAndTagsOnly -> "已收起"
                     target == SearchTarget.TRANSLATION_GROUP -> "拷贝来源，已收起"
                     else -> "当前分区全部已启用来源，已收起"
@@ -195,7 +206,7 @@ internal fun SearchScopeControl(
             }
         else Modifier.clearAndSetSemantics { }
         Box(Modifier.align(Alignment.CenterEnd).size(44.dp).then(trigger)
-            .graphicsLayer { alpha = (1f - progress * 2f).coerceIn(0f, 1f) },
+            .graphicsLayer { alpha = (1f - progress.value * 2f).coerceIn(0f, 1f) },
             contentAlignment = Alignment.Center) {
             Box(Modifier.size(22.dp)) {
                 Icon(when (target) {

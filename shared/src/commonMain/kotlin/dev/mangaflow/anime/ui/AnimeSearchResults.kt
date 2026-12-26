@@ -275,44 +275,65 @@ internal fun LazyListScope.animeSearchResults(
             waiting -> queryCount
             else -> if (distinguishQueries) "$total 项查询" else "$total 个来源"
         }
-        Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Keep the title anchored when the last source finishes or grouping takes over.
-                Box(Modifier.size(16.dp).searchReceipt(receipt), contentAlignment = Alignment.Center) {
-                    when {
-                        showSpinner -> MotionBusyIndicator(Modifier.size(14.dp), colors.onSurfaceVariant, 1.5.dp)
-                        loading || waiting -> Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), colors.onSurfaceVariant)
-                        failureCount > 0 -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), colors.error)
-                        else -> Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), colors.primary)
-                    }
-                }
-                Text(label, Modifier.weight(1f).wrapContentWidth(Alignment.Start).searchReceipt(receipt).semantics {
-                    heading()
-                    if (!loading) liveRegion = LiveRegionMode.Polite
-                }, style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                    MotionTextButton(onClick = onShowSources, enabled = active,
-                        modifier = Modifier.heightIn(min = 48.dp).semantics {
-                            contentDescription = "查看搜索来源，已结束 $returned 项查询，共 $total 项，$failureCount 项需重试"
-                        },
-                        colors = ButtonDefaults.textButtonColors(contentColor = when {
-                            failureCount > 0 && !loading -> colors.error
-                            pending > 0 -> colors.primary
-                            else -> colors.onSurfaceVariant
-                        }),
-                        contentPadding = PaddingValues(horizontal = 4.dp)) {
-                        Text(progress, Modifier.weight(1f, fill = false),
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp))
-                    }
-                }
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            // Late responses must not add a line and move the first result under a finger.
+            val compact = maxWidth < 32.dp + 276.dp * scale
+            val headline = when {
+                !compact -> label
+                groups.isNotEmpty() -> "${groups.size} 部"
+                search.grouping && pending == 0 -> "整理中"
+                loading -> "查找中"
+                failureCount > 0 || waiting -> "未完成"
+                else -> "搜索结果"
             }
-            key(owner) {
-                AnimeSearchReceiptTrack(returned, total, failureCount, pending > 0 && !search.searchLoadingMore, motion,
-                    distinguishQueries)
+            val action = when {
+                !compact -> progress
+                pending > 0 || waiting && failureCount == 0 -> "$returned/$total"
+                failureCount > 0 -> "$failureCount 项失败"
+                distinguishQueries -> "$total 项查询"
+                else -> "$total 个来源"
+            }
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Keep the title anchored when the last source finishes or grouping takes over.
+                    Box(Modifier.size(16.dp).searchReceipt(receipt), contentAlignment = Alignment.Center) {
+                        when {
+                            showSpinner -> MotionBusyIndicator(Modifier.size(14.dp), colors.onSurfaceVariant, 1.5.dp)
+                            loading || waiting -> Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), colors.onSurfaceVariant)
+                            failureCount > 0 -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), colors.error)
+                            else -> Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), colors.primary)
+                        }
+                    }
+                    Text(headline, Modifier.weight(1f).wrapContentWidth(Alignment.Start).searchReceipt(receipt).semantics {
+                        heading()
+                        if (compact) contentDescription = label
+                        if (!loading) liveRegion = LiveRegionMode.Polite
+                    }, style = (if (compact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium)
+                        .copy(fontFeatureSettings = "tnum"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                        MotionTextButton(onClick = onShowSources, enabled = active,
+                            modifier = Modifier.widthIn(max = 164.dp * scale).fillMaxWidth().heightIn(min = 48.dp).semantics {
+                                contentDescription = "查看搜索来源，已结束 $returned 项查询，共 $total 项，$failureCount 项需重试"
+                            },
+                            colors = ButtonDefaults.textButtonColors(contentColor = when {
+                                failureCount > 0 && !loading -> colors.error
+                                pending > 0 -> colors.primary
+                                else -> colors.onSurfaceVariant
+                            }),
+                            contentPadding = PaddingValues(horizontal = 4.dp)) {
+                            Text(action, Modifier.weight(1f, fill = false),
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp))
+                        }
+                    }
+                }
+                key(owner) {
+                    AnimeSearchReceiptTrack(returned, total, failureCount, pending > 0 && !search.searchLoadingMore, motion,
+                        distinguishQueries)
+                }
             }
         }
     }
@@ -605,7 +626,7 @@ internal fun AnimeSearchProgressSheet(
             val showCatalogue = matches(index.loading, index.error)
             val sources = search.sources.filter { matches(it.loading || it.loadingMore || it.queued, it.error) }
             key(category) {
-                AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = false), state = positions[category],
+                AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = search.sources.size >= 4), state = positions[category],
                     contentPadding = PaddingValues(start = if (wide) 4.dp else 16.dp, end = 16.dp, bottom = 14.dp)) {
                     if (showCatalogue) {
                         item(key = "catalogue-heading") { AnimeQuietLabel("番剧资料", Modifier.padding(top = 5.dp)) }
@@ -710,7 +731,10 @@ internal fun AnimeSearchVersionSheet(
                             Row(Modifier.background(ink.copy(alpha = if (current) .11f else .045f), RoundedCornerShape(9.dp))
                                 .padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                if (current) Icon(Icons.Outlined.Check, null, Modifier.size(14.dp), tint = ink)
+                                // Reserve the check for every provider. Changing tabs keeps their hit areas fixed.
+                                Box(Modifier.size(14.dp)) {
+                                    if (current) Icon(Icons.Outlined.Check, null, Modifier.fillMaxSize(), tint = ink)
+                                }
                                 Text(name, style = MaterialTheme.typography.labelLarge, color = ink)
                                 Text(count.toString(), style = MaterialTheme.typography.labelMedium.copy(
                                     fontFeatureSettings = "tnum"), color = ink)
@@ -728,7 +752,7 @@ internal fun AnimeSearchVersionSheet(
             }) { wide ->
             val scope = activeSource.takeIf { wide || browseByProvider }
             key(scope) {
-                AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = false),
+                AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = browseByProvider && versions.size >= 4),
                     state = versionsScroll.getOrPut(scope) { LazyListState() },
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
                     if (versions.isEmpty()) item(key = "empty") { AnimeMessage("可用版本已更新，返回搜索重试") }

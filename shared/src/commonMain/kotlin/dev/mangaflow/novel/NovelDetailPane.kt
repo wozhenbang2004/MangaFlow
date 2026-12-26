@@ -171,7 +171,10 @@ internal fun NovelDetailPane(
     canRestoreFocus: Boolean,
     onVolume: (String) -> Unit,
     onRead: (NovelChapter) -> Unit,
+    onRestart: (NovelChapter) -> Unit,
     onResume: () -> Unit,
+    directoryChapter: String?,
+    onDirectoryLocated: () -> Unit,
     onDownload: (NovelChapter) -> Unit,
     onSave: () -> Unit,
     onFollow: () -> Unit,
@@ -186,6 +189,7 @@ internal fun NovelDetailPane(
     onOpenTracking: (() -> Unit)? = null,
     findRequest: Int = 0,
     offlineDirectory: Boolean = false,
+    directoryRefreshPending: Boolean = false,
     onRetryDirectory: (() -> Unit)? = null,
     onLayerBackChange: ((() -> Unit)?) -> Unit = {},
 ) {
@@ -254,14 +258,14 @@ internal fun NovelDetailPane(
         return "chapter:${volume.length}:$volume${chapter.id}"
     }
     var launchTarget by rememberSaveable(owner) { mutableStateOf<String?>(null) }
-    var returnTarget by remember(owner) { mutableStateOf(launchTarget) }
+    var returnTarget by remember(owner) { mutableStateOf(launchTarget.takeIf { directoryChapter == null }) }
     val returnFocus = remember(owner) { FocusRequester() }
-    LaunchedEffect(owner) { launchTarget = null }
     fun openChapter(chapter: NovelChapter, target: String) {
         launchTarget = target.takeIf { keyboardInput() }
         onRead(chapter)
     }
     val jumpToCatalogue: () -> Unit = {
+        jump = null
         scope.launch {
             if (motion) chapterList.animateScrollToItem(catalogueIndex)
             else chapterList.scrollToItem(catalogueIndex)
@@ -292,11 +296,21 @@ internal fun NovelDetailPane(
         query = ""
         jump = NovelDirectoryJump(id, chapterId, keyboardInput())
     }
-    LaunchedEffect(jump, openVolume, directory, visible, chapterLoading, chapterError) {
+    LaunchedEffect(owner) {
+        launchTarget = null
+        // Only the explicit directory button follows the reader across chapters and volumes.
+        // Ordinary Back keeps the search, filters, list position and keyboard return target.
+        if (directoryChapter != null && openVolume != null) enterVolume(openVolume, directoryChapter)
+        onDirectoryLocated()
+    }
+    LaunchedEffect(jump, openVolume, directory, visible, chapterLoading, chapterError, directoryRefreshPending) {
         val request = jump ?: return@LaunchedEffect
         if (request.volume != openVolume || chapterLoading) return@LaunchedEffect
         val anchor = positions[request.volume]
         val index = visible.indexOfFirst { it.id == (request.chapterId ?: anchor?.chapterId) }
+        // An interim offline list may omit the current online chapter. Keep it readable
+        // while the complete catalogue resolves, even if both lists end up identical.
+        if (index < 0 && request.chapterId != null && directoryRefreshPending) return@LaunchedEffect
         if (index < 0 || chapterError != null) directory.scrollToItem(catalogueIndex)
         else {
             val offset = if (request.chapterId == null) anchor?.offset ?: 0 else 0
@@ -310,6 +324,7 @@ internal fun NovelDetailPane(
         jump = null
     }
     val chooseSearch: () -> Unit = {
+        jump = null
         searchOpen = !searchOpen
         if (searchOpen) searchFocus++ else query = ""
     }
@@ -461,8 +476,8 @@ internal fun NovelDetailPane(
                 Text(activeVolume.title, Modifier.padding(vertical = 6.dp), color = DetailSecondary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
             }
-            if (checkpoint != null && checkpoint.volumeId == openVolume && !chapterLoading && chapterError == null &&
-                checkpoint.chapter.id !in ordinals) {
+            if (checkpoint != null && checkpoint.volumeId == openVolume && !chapterLoading && !directoryRefreshPending &&
+                chapterError == null && checkpoint.chapter.id !in ordinals) {
                 Text("本卷目录暂未收录上次阅读的章节", Modifier.padding(vertical = 4.dp),
                     color = DetailSecondary, style = MaterialTheme.typography.bodySmall)
             }
@@ -475,7 +490,7 @@ internal fun NovelDetailPane(
                     if (onRetryDirectory != null) MotionTextButton(onClick = onRetryDirectory) { Text("重试完整目录") }
                 }
             }
-            if (searchOpen) {
+            if (searchOpen && directoryChapter == null) {
                 val firstMatch = visible.firstOrNull { !it.locked || it.id in downloaded }
                 ChapterSearchField(query, { query = it }, searchFocus,
                     active = canRestoreFocus && sheet == null && !sourceSheetOpen,
@@ -492,8 +507,12 @@ internal fun NovelDetailPane(
                 val actionTitle = if (checkpoint != null) "继续阅读" else "开始阅读"
                 val destination = if (checkpoint != null) "章内位置 ${checkpoint.blockIndex + 1L} · ${readTarget.title}" else readTarget.title
                 val options = buildList {
-                    if (checkpoint != null && first != null && (openVolume != checkpoint.volumeId || first.id != checkpoint.chapter.id)) {
-                        add(DetailDockOption("从本卷第一章开始", desktopIcon = Icons.Outlined.RestartAlt) { openChapter(first, "read") })
+                    if (checkpoint != null && first != null) {
+                        val firstLabel = if (first.id == chapters.firstOrNull()?.id) "从本卷第一章开始" else "从本卷首个可读章节开始"
+                        add(DetailDockOption(firstLabel, desktopIcon = Icons.Outlined.RestartAlt) {
+                            launchTarget = "read".takeIf { keyboardInput() }
+                            onRestart(first)
+                        })
                     }
                     if (checkpoint != null && canLocate) {
                         add(DetailDockOption("定位到上次阅读", desktopIcon = Icons.Outlined.MyLocation) {

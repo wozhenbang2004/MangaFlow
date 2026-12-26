@@ -17,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -54,7 +55,9 @@ internal fun MediaSearchDraft(
     }
     if (query.isNotEmpty()) {
         Column(Modifier.fillMaxWidth()) {
-            SearchSuggestion(query, active, onSubmit, submit = true)
+            // In the anime draft the surrounding lazy item survives changes to the term.
+            // A press begun on a different term must retire with that term.
+            key(query) { SearchSuggestion(query, active, onSubmit, submit = true) }
             if (hints.isNotEmpty()) SearchSuggestions("相关搜索", hints, active, onSubmit, query)
         }
         return
@@ -64,22 +67,30 @@ internal fun MediaSearchDraft(
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
-    val history: @Composable () -> Unit = {
-        if (recent.isNotEmpty()) SearchRecents(recent, clearLabel, active, onSubmit, onClear, onRemove)
-    }
-    val discovery: @Composable () -> Unit = {
-        if (hints.isNotEmpty()) SearchSuggestions(discoverLabel, hints, active, onSubmit)
-    }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val wide = maxWidth >= 680.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-        if (wide && recent.isNotEmpty() && hints.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                Column(Modifier.weight(1f)) { history() }
-                Column(Modifier.weight(1f)) { discovery() }
-            }
-        } else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            history()
-            discovery()
+    // The discovery feed can finish after the user has started managing history. Move the
+    // same groups when the second column appears, so editing, confirmation and focus survive.
+    Layout(modifier = Modifier.fillMaxWidth(), content = {
+        Column {
+            if (recent.isNotEmpty()) SearchRecents(recent, clearLabel, active, onSubmit, onClear, onRemove)
+        }
+        Column {
+            if (hints.isNotEmpty()) SearchSuggestions(discoverLabel, hints, active, onSubmit)
+        }
+    }) { groups, constraints ->
+        val both = recent.isNotEmpty() && hints.isNotEmpty()
+        val paired = both && constraints.hasBoundedWidth &&
+            constraints.maxWidth >= (680.dp * fontScale.coerceAtLeast(1f)).roundToPx()
+        val gap = if (paired) 24.dp.roundToPx() else if (both) 6.dp.roundToPx() else 0
+        val slot = if (paired) (constraints.maxWidth - gap) / 2 else constraints.maxWidth
+        val loose = constraints.copy(minWidth = 0, maxWidth = slot, minHeight = 0)
+        val history = groups[0].measure(loose)
+        val discovery = groups[1].measure(loose)
+        val width = if (paired) constraints.maxWidth else maxOf(history.width, discovery.width, constraints.minWidth)
+        val height = if (paired) maxOf(history.height, discovery.height) else history.height + gap + discovery.height
+        layout(width, height.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+            history.placeRelative(0, 0)
+            if (paired) discovery.placeRelative(width - slot, 0)
+            else discovery.placeRelative(0, history.height + gap)
         }
     }
 }
@@ -102,7 +113,7 @@ private fun SearchSuggestion(
         Text(searchMatchText(if (submit) "搜索「$value」" else value, query, colors.primary),
             Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
             fontWeight = if (submit) FontWeight.SemiBold else FontWeight.Normal,
-            color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            color = colors.onSurface, maxLines = if (submit) 1 else 2, overflow = TextOverflow.Ellipsis)
         if (submit) Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = ink)
     }
 }
@@ -136,37 +147,56 @@ private fun SearchRecents(
     var confirm by remember(clearLabel, active, terms) { mutableStateOf(false) }
     var limit by remember(clearLabel) { mutableIntStateOf(RecentBatchSize) }
     val deleting = editing && onRemove != null
+    SearchLayerBackHandler(active && (confirm || deleting)) {
+        if (confirm) confirm = false else editing = false
+    }
     @Composable
     fun Command(text: String, description: String, destructive: Boolean, action: () -> Unit) {
         MotionTextButton(action, Modifier.heightIn(min = 44.dp).semantics { contentDescription = description },
             enabled = active, contentPadding = PaddingValues(horizontal = 8.dp),
             colors = ButtonDefaults.textButtonColors(contentColor = if (destructive) colors.error else colors.primary)) {
-            Text(text, style = MaterialTheme.typography.labelMedium)
+            Text(text, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+    val historyHeading: @Composable RowScope.() -> Unit = {
+        Icon(Icons.Outlined.History, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+        Text(if (confirm) "清空记录？" else "最近搜过", Modifier.weight(1f).padding(start = 6.dp).semantics { heading() },
+            style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    val commands: @Composable () -> Unit = {
+        if (confirm) {
+            Command("取消", "取消清空", false) { confirm = false }
+            Command("清空", "确认$clearLabel", true) {
+                confirm = false
+                editing = false
+                onClear()
+            }
+        } else {
+            if (deleting || onRemove == null) Command("清空", clearLabel, true) { confirm = true }
+            if (onRemove != null) Command(if (editing) "完成" else "管理",
+                if (editing) "结束管理搜索记录" else "管理搜索记录", false) { editing = !editing }
         }
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.History, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-            Text(if (confirm) "清空记录？" else "最近搜过", Modifier.weight(1f).padding(start = 6.dp).semantics { heading() },
-                style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
-            if (confirm) {
-                Command("取消", "取消清空", false) { confirm = false }
-                Command("清空", "确认$clearLabel", true) {
-                    confirm = false
-                    editing = false
-                    onClear()
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            // Reserve the same command lane in all three states, including confirmation.
+            if (maxWidth < 136.dp + 88.dp * scale) {
+                Column(Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically,
+                        content = historyHeading)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { commands() }
                 }
-            } else {
-                if (deleting || onRemove == null) Command("清空", clearLabel, true) { confirm = true }
-                if (onRemove != null) Command(if (editing) "完成" else "管理",
-                    if (editing) "结束管理搜索记录" else "管理搜索记录", false) { editing = !editing }
+            } else Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+                historyHeading()
+                commands()
             }
         }
         // Anime history is persistent and unbounded. Compose the first batch, then expand on request.
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 0.dp)) {
-            for (term in terms.take(limit)) key(term) {
+            for (term in terms.take(limit)) key(term, deleting) {
                 val interaction = remember { MutableInteractionSource() }
                 val target = Modifier.widthIn(min = if (compact) 38.dp else 48.dp, max = 240.dp * scale)
                     .heightIn(min = if (compact) 38.dp else 48.dp)

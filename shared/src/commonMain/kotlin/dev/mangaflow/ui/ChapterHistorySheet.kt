@@ -7,8 +7,6 @@ import kotlinx.coroutines.IO
 import dev.mangaflow.ui.platform.*
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import dev.mangaflow.ui.motion.motionPress
@@ -69,6 +67,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -85,12 +84,9 @@ import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.ReaderCatalogStore
 import dev.mangaflow.storage.ReadingProgress
-import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionSwap
-import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.FeelFeedback
 import dev.mangaflow.ui.motion.rememberFeelFeedback
@@ -288,7 +284,7 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
             true
         } else false
     }
-    BackHandler(enabled = active && finding, onBack = ::closeFind)
+    SearchLayerBackHandler(active && finding, ::closeFind)
     val header: @Composable () -> Unit = {
         BoxWithConstraints(Modifier.fillMaxWidth().padding(start = if (embedded) 0.dp else if (onBack == null) 16.dp else 8.dp,
             end = 16.dp, bottom = 8.dp)) {
@@ -343,32 +339,35 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
         browseHeight > 0 -> Modifier.heightIn(min = with(LocalDensity.current) { browseHeight.toDp() })
         else -> Modifier
     }
-    Column(Modifier.fillMaxWidth().then(panel).then(keys)) {
+    Column(Modifier.fillMaxWidth().then(panel).then(keys).dismissSearchKeyboardOnScroll(active && finding)) {
         if (finding) {
             val single = visible?.singleOrNull()?.progress?.takeIf { desktop && search.isNotEmpty() }
-            Row(Modifier.fillMaxWidth().padding(end = 12.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                MotionIconButton(onClick = ::closeFind, enabled = active, modifier = Modifier.size(48.dp),
-                    tooltip = "返回章节记录") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回章节记录", Modifier.size(20.dp))
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(end = 12.dp, bottom = 4.dp)) {
+                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                // Reserve the counter even while the index is working. Digits must not move the caret.
+                val beside = maxWidth >= 48.dp + 282.dp * scale
+                val count = if (visible != null && records != null) mangaNumberText("${visible.size} 条") else null
+                Row(Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    MotionIconButton(onClick = ::closeFind, enabled = active, modifier = Modifier.size(48.dp),
+                        tooltip = "返回章节记录") {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回章节记录", Modifier.size(20.dp))
+                    }
+                    ChapterSearchField(query.orEmpty(), { query = it }, focusRequest, active,
+                        Modifier.weight(1f).semantics { if (!beside && count != null) stateDescription = count },
+                        onOpenMatch = single?.let { progress -> { onContinue(progress) } },
+                        openMatchKey = single, showKeyboardOnOpen = !desktop, acceptNumpadEnter = desktop,
+                        showFindShortcut = shortcut,
+                        placeholder = "章名、来源或 12-20")
+                    if (beside) Box(Modifier.width(76.dp * scale), contentAlignment = Alignment.CenterEnd) {
+                        if (count != null) Text(count, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            color = secondary, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    }
                 }
-                ChapterSearchField(query.orEmpty(), { query = it }, focusRequest, active, Modifier.weight(1f),
-                    onOpenMatch = single?.let { progress -> { onContinue(progress) } },
-                    openMatchKey = single, showKeyboardOnOpen = !desktop, acceptNumpadEnter = desktop,
-                    showFindShortcut = shortcut,
-                    placeholder = "章名、来源或 12-20")
-                if (visible != null && records != null) Text(mangaNumberText("${visible.size} 条"),
-                    modifier = Modifier.padding(start = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                    color = secondary, style = MaterialTheme.typography.labelMedium)
             }
-            if (canNarrow) BoxWithConstraints(Modifier.fillMaxWidth()
-                .padding(horizontal = if (embedded) 0.dp else 12.dp, vertical = 4.dp)) {
-                val scroll = maxWidth < 268.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-                MotionTabs(view, listOf("全部记录", "未到末页", "余页最少"), { view = it },
-                    modifier = if (scroll) Modifier.horizontalScroll(rememberScrollState()) else Modifier.fillMaxWidth(),
-                    treatment = MotionTabTreatment.Soft, compact = scroll, controlHeight = 48.dp,
-                    enabled = active, role = Role.RadioButton)
-            }
+            if (canNarrow) CollectionTabs(listOf("全部记录", "未到末页", "余页最少"), view, { view = it },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = if (embedded) 0.dp else 12.dp, vertical = 4.dp),
+                enabled = active)
         } else if (lead == null) header()
         val rememberedList = chapterPosition ?: key(manga.sourceId, manga.id) { rememberLazyListState() }
         // A loading, failed or empty panel must not clamp the retained chapter position.

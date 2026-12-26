@@ -351,6 +351,39 @@ internal fun ReaderDockGroups(desktop: Boolean, modifier: Modifier, progress: @C
     }
 }
 
+/** A large counter, source picker and readiness button can leave less than a
+ * thumb's travel in split screen. Measure the actual controls, keeping one
+ * slider and one keyboard/gesture owner through width changes. */
+@Composable
+internal fun ReaderProgressLane(
+    leading: @Composable () -> Unit, trailing: @Composable () -> Unit, rail: @Composable () -> Unit,
+) {
+    Layout(modifier = Modifier.fillMaxWidth(), content = {
+        Box { leading() }
+        Box { rail() }
+        Row(verticalAlignment = Alignment.CenterVertically) { trailing() }
+    }) { cells, bounds ->
+        val width = bounds.maxWidth
+        val loose = bounds.copy(minWidth = 0, minHeight = 0)
+        val first = cells[0].measure(loose)
+        val last = cells[2].measure(loose.copy(maxWidth = (width - first.width).coerceAtLeast(0)))
+        val gap = (width - first.width - last.width).coerceAtLeast(0)
+        val toolsHeight = maxOf(first.height, last.height)
+        val separate = gap < 116.dp.roundToPx() &&
+            bounds.maxHeight >= toolsHeight + 48.dp.roundToPx() + ReaderDockActionSize.roundToPx()
+        val lane = if (separate) width else gap
+        val slider = cells[1].measure(loose.copy(minWidth = lane, maxWidth = lane))
+        val height = (if (separate) slider.height + toolsHeight else maxOf(slider.height, toolsHeight))
+            .coerceIn(bounds.minHeight, bounds.maxHeight)
+        layout(width, height) {
+            val middle = if (separate) slider.height + toolsHeight / 2 else height / 2
+            first.placeRelative(if (separate && last.width == 0) gap / 2 else 0, middle - first.height / 2)
+            slider.placeRelative(if (separate) 0 else first.width, if (separate) 0 else (height - slider.height) / 2)
+            last.placeRelative(if (separate && first.width == 0) gap / 2 else width - last.width, middle - last.height / 2)
+        }
+    }
+}
+
 private data class RulerOriginals(
     val ranges: List<IntRange> = emptyList(),
     val visible: IntRange = IntRange.EMPTY,
@@ -527,6 +560,7 @@ internal fun ReaderSeekBar(
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+            val trackWidth = size.width
             // One hit surface owns the whole desktop lane. Crossing the thumb or
             // exiting the rail must not hand the drag to the slider/window underneath.
             down.consume()
@@ -539,6 +573,7 @@ internal fun ReaderSeekBar(
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
                     pointer.consume()
+                    if (size.width != trackWidth || event.changes.size != 1) break
                     val up = !pointer.pressed || (down.type == PointerType.Mouse &&
                         event.type == PointerEventType.Release && !event.buttons.isPrimaryPressed)
                     if (up || pointer.position.x != pointer.previousPosition.x) seek(pointer.position.x)

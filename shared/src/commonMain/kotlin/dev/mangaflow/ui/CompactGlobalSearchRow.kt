@@ -14,7 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -31,23 +31,38 @@ internal fun CompactSearchWorkLayout(
     details: @Composable () -> Unit, actions: @Composable () -> Unit,
     hasContinuation: Boolean = false, manyActions: Boolean = false,
 ) {
-    BoxWithConstraints(modifier.fillMaxWidth()) {
-        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val available = maxWidth - 86.dp
-        val fullDetails = available < (if (hasContinuation) 244.dp else 172.dp) * scale
-        val fullActions = fullDetails || manyActions && available < 320.dp * scale
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                cover()
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    identity()
-                    if (!fullDetails) details()
-                    if (!fullActions) actions()
-                }
-            }
-            if (fullDetails) details()
-            if (fullActions) actions()
+    // Each group stays at a single composition site when a source arrives or a window
+    // crosses a breakpoint. This preserves focus and each source strip's scroll position.
+    Layout(modifier = modifier.fillMaxWidth(), content = {
+        Box { cover() }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { identity() }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { details() }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { actions() }
+    }) { slots, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val artwork = slots[0].measure(loose)
+        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else maxOf(constraints.minWidth, 440.dp.roundToPx())
+        val start = (artwork.width + 12.dp.roundToPx()).coerceAtMost(width)
+        val available = width - start
+        val scale = fontScale.coerceAtLeast(1f)
+        val fullDetails = available < ((if (hasContinuation) 244.dp else 172.dp) * scale).roundToPx()
+        val fullActions = fullDetails || manyActions && available < (320.dp * scale).roundToPx()
+        val side = loose.copy(maxWidth = available)
+        val full = loose.copy(maxWidth = width)
+        val title = slots[1].measure(side)
+        val info = slots[2].measure(if (fullDetails) full else side)
+        val buttons = slots[3].measure(if (fullActions) full else side)
+        val gap = 4.dp.roundToPx()
+        val infoTop = (if (fullDetails) maxOf(artwork.height, title.height) else title.height) + gap
+        val afterInfo = if (info.height == 0) title.height else infoTop + info.height
+        val buttonsTop = (if (fullActions) maxOf(artwork.height, afterInfo) else afterInfo) + gap
+        val afterButtons = if (buttons.height == 0) afterInfo else buttonsTop + buttons.height
+        val height = maxOf(artwork.height, afterButtons).coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(width, height) {
+            artwork.placeRelative(0, 0)
+            title.placeRelative(start, 0)
+            info.placeRelative(if (fullDetails) 0 else start, infoTop)
+            buttons.placeRelative(if (fullActions) 0 else start, buttonsTop)
         }
     }
 }
@@ -82,8 +97,9 @@ private fun SearchReadingPosition(
                     color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(mangaNumberText(location), style = MaterialTheme.typography.labelSmall.copy(
-                    fontFeatureSettings = "tnum"), color = colors.onSurfaceVariant)
+                Text(mangaNumberText(location), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = colors.onSurfaceVariant)
                 if (fraction != null) Box(Modifier.weight(1f).height(3.dp)
                     .background(colors.onSurface.copy(alpha = .10f), RoundedCornerShape(2.dp))) {
                     Box(Modifier.fillMaxWidth(fraction).fillMaxHeight()

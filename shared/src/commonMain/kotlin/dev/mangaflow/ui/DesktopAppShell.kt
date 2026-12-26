@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ViewSidebar
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -322,7 +323,8 @@ internal fun DesktopNavigationWorkspace(
             CompositionLocalProvider(LocalDesktopSearchFocus provides searchFocus,
                 LocalDesktopExteriorNavigationActive provides (exteriorNavigation != null)) {
                 Column(Modifier.fillMaxSize().padding(start = if (showRail) sidebarWidth else 0.dp).clipToBounds()) {
-                    if (visible && exteriorNavigation == null) topNavigation?.invoke()
+                    // A local bar already includes the zone picker when the exterior window is hidden.
+                    if (visible && exteriorNavigation == null && localNavigation == null) topNavigation?.invoke()
                     localNavigation?.invoke()
                     Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) { MangaAdaptiveLayout(content) }
                 }
@@ -339,91 +341,102 @@ internal fun DesktopNavigationWorkspace(
 }
 
 
-/** Hover can disclose the popup without taking focus from the work beneath it. */
+/** Same left anchor, artwork and keyboard menu for the main workspace and game library. */
 @Composable
-private fun DesktopHoverDisclosure(
-    trigger: @Composable (Modifier, Boolean, () -> Unit) -> Unit,
-    panel: @Composable (Boolean, Boolean, Modifier, () -> Unit) -> Unit,
+internal fun DesktopProfileNavigation(
+    zones: List<DesktopZone>,
+    backdrop: HazeState?,
+    keyboardRequest: MutableState<Boolean>,
+    compact: Boolean = false,
     dismissRequest: Int = 0,
+    enabled: Boolean = true,
 ) {
+    if (zones.isEmpty()) return
+    val colors = MaterialTheme.colorScheme
+    val access = LocalPlatformAccessibilityPreferences.current
+    val scale = LocalDensity.current.fontScale
+    val width = if (compact) 48.dp else exteriorTriggerWidth(scale).dp - 12.dp
+    val title = zones.firstOrNull { it.selected }?.title ?: "Kayo"
     val triggerSource = remember { MutableInteractionSource() }
     val panelSource = remember { MutableInteractionSource() }
+    val trigger = remember { FocusRequester() }
     val overTrigger by triggerSource.collectIsHoveredAsState()
     val overPanel by panelSource.collectIsHoveredAsState()
     var locked by remember { mutableStateOf(false) }
     var visible by remember { mutableStateOf(false) }
-    var dismissedWhileHovered by remember { mutableStateOf(false) }
-    val dismiss: () -> Unit = {
+    var suppressed by remember { mutableStateOf(false) }
+    var restore by remember { mutableStateOf(false) }
+    fun dismiss() {
         locked = false
         visible = false
-        dismissedWhileHovered = overTrigger || overPanel
+        suppressed = overTrigger || overPanel
     }
-    LaunchedEffect(dismissRequest) {
+    LaunchedEffect(dismissRequest, enabled) {
         if (visible) dismiss()
     }
-    LaunchedEffect(overTrigger, overPanel, locked) {
-        if (locked) return@LaunchedEffect
+    LaunchedEffect(keyboardRequest, keyboardRequest.value) {
+        if (keyboardRequest.value) {
+            keyboardRequest.value = false
+            if (enabled) {
+                locked = true
+                visible = true
+                suppressed = false
+            }
+        }
+    }
+    if (restore) LaunchedEffect(Unit) {
+        withFrameNanos { }
+        if (enabled && !visible) trigger.requestFocus()
+        restore = false
+    }
+    // Hover previews never move keyboard focus out of the current workspace.
+    LaunchedEffect(overTrigger, overPanel, locked, enabled, access.touchExploration) {
+        if (locked || !enabled || access.touchExploration) return@LaunchedEffect
         if (!overTrigger && !overPanel) {
-            dismissedWhileHovered = false
+            suppressed = false
             if (visible) {
                 delay(190)
                 visible = false
             }
-        } else if (!visible && !dismissedWhileHovered) {
-            delay(95)
+        } else if (!visible && !suppressed) {
+            delay(140)
             visible = true
         }
     }
+    val motion = LocalMotionEnabled.current && !access.touchExploration && !access.increaseContrast
+    val rotation = animateFloatAsState(if (visible) 180f else 0f,
+        if (motion) tween(MangaMotion.Quick) else snap(), label = "zone-picker-chevron")
     Box {
-        trigger(Modifier.hoverable(triggerSource), visible) {
+        MotionTextButton(onClick = {
             if (locked) dismiss() else {
-                dismissedWhileHovered = false
+                suppressed = false
                 locked = true
                 visible = true
             }
+        }, modifier = Modifier.width(width).height(42.dp).focusRequester(trigger)
+            .hoverable(triggerSource, enabled = enabled).semantics {
+                contentDescription = "Kayo，当前$title，切换专区 · Alt+N"
+                stateDescription = if (visible) "已展开" else "已收起"
+            }, enabled = enabled, shape = RoundedCornerShape(11.dp),
+            colors = ButtonDefaults.textButtonColors(
+                containerColor = if (visible) colors.primary.copy(alpha = .12f)
+                    else colors.onSurface.copy(alpha = if (overTrigger) .085f else .045f)),
+            contentPadding = PaddingValues(horizontal = if (compact) 3.dp else 9.dp)) {
+            KayoMark(access.increaseContrast)
+            if (!compact) {
+                Spacer(Modifier.width(8.dp))
+                Text(title, Modifier.weight(1f).clearAndSetSemantics { },
+                    color = colors.onSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Icon(Icons.Outlined.ExpandMore, null, Modifier.size(if (compact) 14.dp else 16.dp)
+                .graphicsLayer { rotationZ = rotation.value }, tint = colors.onSurfaceVariant)
         }
-        panel(visible, locked, Modifier.hoverable(panelSource), dismiss)
-    }
-}
-
-@Composable
-private fun DesktopKayoNavigationTrigger(modifier: Modifier, open: Boolean, toggle: () -> Unit,
-    compactLabel: Boolean = false) {
-    val colors = MaterialTheme.colorScheme
-    MotionTextButton(onClick = toggle, modifier = modifier.heightIn(min = 42.dp).semantics {
-        contentDescription = "Kayo，切换专区"
-        stateDescription = if (open) "已展开" else "已收起"
-    }, contentPadding = PaddingValues(horizontal = 4.dp)) {
-        Text(if (compactLabel) "K" else "Kayo", style = MaterialTheme.typography.titleLarge.copy(letterSpacing = (-.7f).sp),
-            fontWeight = FontWeight.Bold, color = colors.onSurface, maxLines = 1)
-        Icon(Icons.Outlined.ExpandMore, null, Modifier.padding(start = 3.dp).size(15.dp),
-            tint = colors.onSurfaceVariant)
-    }
-}
-
-/** The editorial desk and Galgame keep the same section selector and pointer behavior. */
-@Composable
-internal fun DesktopProfileNavigation(
-    zones: List<DesktopZone>,
-    backdrop: HazeState? = null,
-) {
-    val colors = MaterialTheme.colorScheme
-    val destinations = zones.map { zone ->
-        DesktopMenuAction(zone.title, icon = zone.icon, selected = zone.selected, onClick = zone.onOpen)
-    }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-        DesktopHoverDisclosure(
-            trigger = { hover, open, toggle -> DesktopKayoNavigationTrigger(hover, open, toggle) },
-            panel = { open, locked, hover, dismiss ->
-                AnchoredActionMenu(open, destinations, dismiss, backdrop = backdrop, alignToStart = true,
-                    takeFocus = locked, panelModifier = hover, glassRole = GlassSurfaceRole.NAVIGATION)
-            },
-        )
-        val currentZone = zones.firstOrNull { it.selected }
-        if (currentZone != null && (!LocalDesktopWindowControlsPresent.current || LocalMangaWindow.current.width >= 420.dp)) {
-            Text(currentZone.title, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelLarge,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
+        AnchoredActionMenu(visible && enabled, zones.map { zone ->
+            DesktopMenuAction(zone.title, icon = zone.icon, selected = zone.selected, onClick = zone.onOpen)
+        }, ::dismiss, backdrop = backdrop, alignToStart = true, takeFocus = locked,
+            panelModifier = Modifier.hoverable(panelSource), glassRole = GlassSurfaceRole.NAVIGATION,
+            onKeyboardDismiss = { dismiss(); restore = true })
     }
 }
 
@@ -433,14 +446,13 @@ internal fun DesktopEditorialNavigation(
     zones: List<DesktopZone>,
     onOpenSettings: () -> Unit,
     backdrop: HazeState,
+    keyboardRequest: MutableState<Boolean>,
+    enabled: Boolean,
 ) {
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val glass = LocalDesktopLiveGlass.current && !accessibility.increaseContrast && !accessibility.reduceTransparency
     val paper = if (glass) Color.Transparent else colors.background
-    val zoneTitles = zones.map { it.title }
-    val currentZone = zones.indexOfFirst { it.selected }
-    val zoneWidth = desktopTabContentWidth(zoneTitles)
     var dismissZones by remember { mutableIntStateOf(0) }
     val windowControlsPresent = LocalDesktopWindowControlsPresent.current
     BoxWithConstraints(Modifier.fillMaxWidth().background(paper).semantics { paneTitle = "工作区导航" }) {
@@ -452,32 +464,13 @@ internal fun DesktopEditorialNavigation(
         Row(Modifier.fillMaxWidth().heightIn(min = 53.dp).padding(start = inset, end = rightInset),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (usableWidth < 230.dp) 3.dp else 6.dp)) {
-            DesktopHoverDisclosure(
-                dismissRequest = dismissZones,
-                trigger = { hover, open, toggle ->
-                    DesktopKayoNavigationTrigger(hover, open, toggle, compactLabel = usableWidth < 190.dp * fontScale)
-                },
-                panel = { open, locked, hover, close ->
-                    CompactGlassPopover(open, backdrop, close,
-                        alignToStart = true, maximumWidth = 488.dp, focusable = locked,
-                        panelModifier = hover, glassRole = GlassSurfaceRole.NAVIGATION) {
-                        SectionTabViewport(currentZone, zoneTitles.size, zoneWidth,
-                            Modifier.fillMaxWidth().semantics { paneTitle = "五大专区" }) { width ->
-                            MotionTabs(currentZone.coerceAtLeast(0), zoneTitles, { index ->
-                                close()
-                                zones[index].onOpen()
-                            }, Modifier.width(width), fullWidthIndicator = true, selectionVisible = currentZone >= 0,
-                                treatment = MotionTabTreatment.Soft, controlHeight = 42.dp,
-                                indicator = colors.onSurface.copy(alpha = if (accessibility.increaseContrast) .26f else .16f))
-                        }
-                    }
-                },
-            )
+            DesktopProfileNavigation(zones, backdrop, keyboardRequest,
+                compact = usableWidth < 190.dp * fontScale, dismissRequest = dismissZones, enabled = enabled)
             DesktopWindowDragArea(Modifier.weight(1f).height(41.dp))
             MotionIconButton(onClick = {
                 dismissZones++
                 onOpenSettings()
-            }, modifier = Modifier.size(actionSize), tooltip = "设置") {
+            }, modifier = Modifier.size(actionSize), enabled = enabled, tooltip = "设置") {
                 Icon(Icons.Outlined.Settings, "设置", Modifier.size(19.dp))
             }
         }

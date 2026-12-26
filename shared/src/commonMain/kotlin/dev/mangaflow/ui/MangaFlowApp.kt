@@ -1494,7 +1494,6 @@ private fun MangaFlowContent(
         val viewport = window.value
         viewport.width > viewport.height * 1.10f
     } }
-    val canDock by remember(window) { derivedStateOf { window.value.canDockDesktopNavigation() } }
     val canExpand by remember(window) { derivedStateOf { window.value.canExpandDesktopNavigation() } }
     val galgameNavigation = section == Section.GALGAME
     val landscapeLauncher = galgameNavigation && landscapeWindow
@@ -1525,7 +1524,9 @@ private fun MangaFlowContent(
     val exteriorNavigationHost = LocalDesktopExteriorNavigationHost.current.takeIf {
         desktop && reading == null && !(section == Section.ANIME && animeImmersive)
     }
-    val desktopNavigationVisible = desktop && reading == null && (canDock || exteriorNavigationHost != null || desktopNovel) &&
+    // The single-row header has its own overflow menu. Even a narrow window needs the
+    // medium picker: the legacy profile drawer cannot distinguish novels from manga.
+    val desktopNavigationVisible = desktop && reading == null &&
         section != Section.GALGAME &&
         !(section == Section.ANIME && animeImmersive)
     val desktopWorkspaceBackdrop = if (desktop) rememberHazeState() else drawerBackdrop
@@ -1682,38 +1683,29 @@ private fun MangaFlowContent(
             .filter { (it != ContentModule.GALGAME || galPlatformAvailable) &&
                 (it != ContentModule.NOVEL || platformKind != PlatformKind.IOS) }
     }
-    val desktopZones = if (desktop) zones
-        .map { module ->
-            val label = if (module == ContentModule.ADULT) "成人漫画" else module.title
-            DesktopZone(label, module.icon, module == rootPage.module) {
-                when {
-                    module == rootPage.module && section == Section.ACCOUNT -> changeSection(Section.LIBRARY)
-                    module == rootPage.module -> Unit
-                    module == ContentModule.NOVEL && module.profile != contentProfile ->
-                        commitProfile(module.profile, Section.NOVEL)
-                    module.profile == contentProfile -> {
-                        if (module == ContentModule.NOVEL && model.detail.value != null) model.closeDetail()
-                        openContentModule(module)
-                    }
-                    else -> requestProfile(module.profile)
-                }
-            }
-        } else emptyList()
-    // The novel route shares storage with ordinary manga. A zone selection must still
-    // open the requested medium even if the other one was the last saved section.
-    val selectPhoneZone: (ContentModule) -> Unit = { target ->
+    // A zone selects a medium, not simply a storage profile. Both devices can restore
+    // a shelf in that medium, but must not reopen another medium or its settings.
+    fun selectZone(target: ContentModule) {
         rootTrail.cancelReplay()
         when {
-            target == rootPage.module -> drawerAction = DrawerAction(DrawerValue.Closed)
-            target.profile == contentProfile -> openContentModule(target)
+            desktop && target == rootPage.module && section == Section.ACCOUNT -> changeSection(Section.LIBRARY)
+            target == rootPage.module -> if (!desktop) drawerAction = DrawerAction(DrawerValue.Closed)
+            target.profile == contentProfile -> {
+                if (target == ContentModule.NOVEL && model.detail.value != null) model.closeDetail()
+                openContentModule(target)
+            }
             target == ContentModule.NOVEL -> commitProfile(target.profile, Section.NOVEL)
-            target == ContentModule.MANGA && ordinarySection.value in setOf(Section.NOVEL.name, Section.SETTINGS.name) ->
-                commitProfile(target.profile, Section.DISCOVER)
+            target == ContentModule.MANGA && (ordinarySection.value == Section.NOVEL.name ||
+                ordinarySection.value == Section.SETTINGS.name) -> commitProfile(target.profile, Section.DISCOVER)
             target == ContentModule.ADULT && restrictedSection.value == Section.SETTINGS.name ->
                 commitProfile(target.profile, Section.DISCOVER)
             else -> commitProfile(target.profile)
         }
     }
+    val desktopZones = if (desktop) zones.map { module ->
+        val label = if (module == ContentModule.ADULT) "成人漫画" else module.title
+        DesktopZone(label, module.icon, module == owningModule) { selectZone(module) }
+    } else emptyList()
     val manageProfileSources: () -> Unit = {
         when (contentProfile) {
             ContentProfile.ANIME -> navigateAnime(AnimeWorkspaceDestination.SOURCES)
@@ -2111,13 +2103,18 @@ private fun MangaFlowContent(
     }
     val sharedZoneNavigation = owningModule == ContentModule.MANGA || owningModule == ContentModule.ADULT ||
         owningModule == ContentModule.ANIME || desktopNovel
+    val canPickZone = desktopShortcutsActive && exteriorNavigationHost == null &&
+        (desktopNavigationVisible || galgameRoot) && LocalWindowInfo.current.isWindowFocused
+    val zoneKeyboardRequest = remember(frame.key, canPickZone) { mutableStateOf(false) }
+    var zoneShortcutDown by remember(zoneKeyboardRequest) { mutableStateOf(false) }
     val localDesktopNavigation: (@Composable () -> Unit)? =
         if (desktopNavigationVisible && sharedZoneNavigation && frame is Frame.Root &&
             section != Section.SETTINGS && section != Section.ACCOUNT && !animeNestedContent &&
             !(desktopNovel && novelNestedContent)) {
             @Composable {
                 DesktopLocalNavigation(desktopDestinations, desktopSections.indexOf(desktopSelection),
-                    enabled = desktopShortcutsActive, reserveCaption = exteriorNavigation != null,
+                    enabled = desktopShortcutsActive, zones = if (exteriorNavigation == null) desktopZones else emptyList(),
+                    backdrop = desktopWorkspaceBackdrop, keyboardRequest = zoneKeyboardRequest,
                     onNavigate = { navigateDesktop(it, false) }, onSearch = openWorkspaceSearch,
                     searchLabel = when { desktopNovel -> "搜索轻小说"; animeMode -> "搜索番剧"; else -> "搜索漫画" },
                     sourcesLabel = if (animeMode) "管理片源" else "管理漫画来源",
@@ -2142,7 +2139,8 @@ private fun MangaFlowContent(
         exteriorNavigation = exteriorNavigation,
         localNavigation = localDesktopNavigation,
         topNavigation = {
-            DesktopEditorialNavigation(desktopZones, onOpenSettings = openDesktopSettings, backdrop = desktopWorkspaceBackdrop)
+            DesktopEditorialNavigation(desktopZones, onOpenSettings = openDesktopSettings, backdrop = desktopWorkspaceBackdrop,
+                keyboardRequest = zoneKeyboardRequest, enabled = desktopShortcutsActive)
         },
         // DesktopPerformance already observes the window's wheel, drag and key events.
         // Do not take the policy lock a second time on each Compose pointer sample.
@@ -2156,7 +2154,13 @@ private fun MangaFlowContent(
             }
         }).onPreviewKeyEvent { event ->
             if (!desktop && event.type == KeyEventType.KeyDown) experience.noteInteraction()
-            if (desktopShortcutsActive && frame is Frame.Root && !copyExploreOpen && !desktopSearchOpen &&
+            // Match the exterior window. Releasing Alt before N still completes the chord.
+            if (canPickZone && event.key == Key.N && (zoneShortcutDown || event.type == KeyEventType.KeyDown &&
+                    event.isAltPressed && !event.isCtrlPressed && !event.isShiftPressed && !event.isMetaPressed)) {
+                zoneShortcutDown = event.type != KeyEventType.KeyUp
+                if (!zoneShortcutDown) zoneKeyboardRequest.value = true
+                true
+            } else if (desktopShortcutsActive && frame is Frame.Root && !copyExploreOpen && !desktopSearchOpen &&
                 (section == Section.DISCOVER || section == Section.BOARDS && !restrictedMode) &&
                 !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
                 (event.key == Key.F5 && !event.isCtrlPressed || event.key == Key.R && event.isCtrlPressed)) {
@@ -2297,6 +2301,8 @@ private fun MangaFlowContent(
                             Row(Modifier.fillMaxWidth().sceneArrival(drawerScene, 0, 6.dp)
                                 .padding(start = if (compactLandscape) 8.dp else 12.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
+                                KayoMark(LocalPlatformAccessibilityPreferences.current.increaseContrast)
+                                Spacer(Modifier.width(8.dp))
                                 Text(APP_DISPLAY_NAME, Modifier.weight(1f).semantics { heading() },
                                     style = MaterialTheme.typography.titleLarge, letterSpacing = (-.5f).sp,
                                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2324,7 +2330,7 @@ private fun MangaFlowContent(
                             val moduleTabs: @Composable () -> Unit = {
                                 Box(Modifier.fillMaxWidth().sceneArrival(drawerScene, 1, 8.dp)) {
                                     DrawerModuleTabs(moduleChoices, zones.indexOfFirst { it == owningModule }, compactLandscape,
-                                        enabled = drawerCanSelect && !rootHandoff, onSelect = { selectPhoneZone(zones[it]) })
+                                        enabled = drawerCanSelect && !rootHandoff, onSelect = { selectZone(zones[it]) })
                                 }
                             }
                             val toolsRow: @Composable () -> Unit = {
@@ -3052,7 +3058,8 @@ private fun MangaFlowContent(
                                         onNestedBackChange = { galNestedBack = it },
                                         onBrowseRoutesVisible = { browseRoutesVisible = it },
                                         desktopProfileNavigation = if (desktop) ({
-                                            DesktopProfileNavigation(desktopZones, backdrop = drawerBackdrop)
+                                            DesktopProfileNavigation(desktopZones, backdrop = drawerBackdrop,
+                                                keyboardRequest = zoneKeyboardRequest, enabled = desktopShortcutsActive)
                                         }) else null,
                                     )
                                     Section.ANIME -> AnimeWorkspace(
