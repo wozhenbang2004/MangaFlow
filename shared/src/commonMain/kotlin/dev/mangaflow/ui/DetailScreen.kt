@@ -998,7 +998,10 @@ fun DetailScreen(
         }
     }
     }
-    if (fullIntroduction) DetailIntroduction(current, backdrop = readingBackdrop, adultProfile = adultProfile,
+    if (fullIntroduction) DetailIntroduction(current, cover = coverPainter, backdrop = readingBackdrop, adultProfile = adultProfile,
+        readingOverview = {
+            if (detail != null) CatalogReadingOverview(detail.chapters, chapterPositions, resume)
+        },
         onAuthor = onAuthor?.let { action -> { name -> fullIntroduction = false; action(current, name) } },
         onTag = onTag?.let { action -> { tag -> fullIntroduction = false; action(current, tag) } },
         onOriginal = { original -> if (active) { fullIntroduction = false; onOriginal(original) } },
@@ -1562,97 +1565,109 @@ private fun DetailTags(manga: Manga, modifier: Modifier = Modifier, onArtwork: B
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DetailIntroduction(manga: Manga, backdrop: HazeState, onAuthor: ((String) -> Unit)?,
+private fun DetailIntroduction(manga: Manga, cover: Painter, backdrop: HazeState, readingOverview: @Composable () -> Unit,
+    onAuthor: ((String) -> Unit)?,
     onTag: ((String) -> Unit)?, onOriginal: (MangaTag) -> Unit, adultProfile: Boolean = false,
     ratingsAvailable: Boolean, onDismiss: (ratingsRequested: Boolean) -> Unit) {
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val colors = MaterialTheme.colorScheme
+    val aliases = remember(manga.title, manga.alternativeTitles) {
+        manga.alternativeTitles.map(String::trim).filter { it.isNotEmpty() && it != manga.title.trim() }.distinct()
+    }
     var ratingsRequested by remember(manga.sourceId, manga.id) { mutableStateOf(false) }
     val dismissIntroduction = { onDismiss(ratingsRequested) }
-    val ratingsAction: @Composable (dismiss: () -> Unit) -> Unit = { dismiss ->
-        if (ratingsAvailable) MotionTextButton(onClick = { ratingsRequested = true; dismiss() }) {
-            Icon(Icons.Outlined.StarOutline, null, Modifier.size(18.dp))
-            Text("各站评分", Modifier.padding(start = 6.dp))
-        }
-    }
-    if (platformKind == PlatformKind.DESKTOP) {
-        val colors = MaterialTheme.colorScheme
+    MotionBottomSheet(onDismissRequest = dismissIntroduction, desktopWidth = 816.dp, backdrop = backdrop,
+        containerColor = colors.surface, contentColor = colors.onSurface) { dismiss ->
         val scroll = rememberScrollState()
-        MotionBottomSheet(onDismissRequest = dismissIntroduction, desktopWidth = 816.dp, backdrop = backdrop,
-            containerColor = colors.surface, contentColor = colors.onSurface) { dismiss ->
-            BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = 590.dp)) {
-                val split = maxWidth >= 660.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-                val aliases = remember(manga.alternativeTitles, manga.title) {
-                    manga.alternativeTitles.map(String::trim).filter { it.isNotBlank() && it != manga.title }.distinct()
-                }
-                val metadata: @Composable () -> Unit = {
-                    Column(Modifier.fillMaxWidth().background(colors.onSurface.copy(alpha = .045f), RoundedCornerShape(13.dp))
-                        .padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        MangaBrowseSource(manga)
-                        if (aliases.isNotEmpty()) {
-                            Text("其他书名", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                            SelectionContainer { Text(aliases.joinToString(" / "), style = MaterialTheme.typography.bodyMedium) }
-                        }
-                        DetailTags(manga, onTag = onTag, wrap = true)
-                        DetailSourceMetadata(manga, onOriginal)
-                        if (!adultProfile) MangaMetricBadges(manga, Modifier.fillMaxWidth(), foreground = DetailSecondary, plain = true)
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = if (desktop) 620.dp else 600.dp)) {
+            val split = maxWidth >= 660.dp * scale
+            val pinHeader = maxHeight >= 260.dp * scale
+            val showCover = manga.coverUrl.isNotBlank() && maxWidth >= 300.dp * scale
+            val header: @Composable () -> Unit = {
+                Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("作品资料", Modifier.weight(1f).semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (ratingsAvailable) MotionTextButton(onClick = { ratingsRequested = true; dismiss() },
+                        modifier = Modifier.heightIn(min = 48.dp)) {
+                        Icon(Icons.Outlined.StarOutline, null, Modifier.size(18.dp))
+                        Text("各站评分", Modifier.padding(start = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                }
-                val synopsis: @Composable () -> Unit = {
-                    SelectionContainer {
-                        Text(manga.description.ifBlank { "来源暂无简介" }, fontFamily = mangaFontFamily(MangaFontScene.READING),
-                            fontSize = 16.sp, lineHeight = 28.sp, color = if (manga.description.isBlank()) DetailSecondary else DetailForeground)
+                    MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp), tooltip = "关闭作品资料") {
+                        Icon(Icons.Outlined.Close, "关闭作品资料", Modifier.size(20.dp))
                     }
-                }
-                Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(start = 20.dp, end = 26.dp, top = 12.dp, bottom = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(13.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            SelectionContainer { Text(manga.title, style = browseTitleStyle(24.sp, 31.sp), color = DetailForeground) }
-                            AuthorNames(manga.authors, DetailSecondary, onAuthor = onAuthor)
-                            ratingsAction(dismiss)
-                        }
-                        MotionIconButton(onClick = dismiss, modifier = Modifier.size(36.dp), tooltip = "关闭作品介绍") {
-                            Icon(Icons.Outlined.Close, "关闭作品介绍", Modifier.size(18.dp))
-                        }
-                    }
-                    if (split) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                        Box(Modifier.weight(1.52f)) { synopsis() }
-                        Box(Modifier.weight(1f)) { metadata() }
-                    } else {
-                        synopsis()
-                        metadata()
-                    }
-                }
-                Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
-                    DesktopVerticalScrollbar(scroll, Modifier.fillMaxHeight())
                 }
             }
-        }
-        return
-    }
-    MotionBottomSheet(
-        onDismissRequest = dismissIntroduction,
-        backdrop = backdrop, desktopCloseButton = true,
-        containerColor = MaterialTheme.colorScheme.surface, contentColor = DetailForeground,
-    ) { dismiss ->
-        SelectionContainer {
-            Column(
-                Modifier.fillMaxWidth().heightIn(max = 540.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 24.dp).padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(manga.title, style = browseTitleStyle(24.sp, 31.sp), color = DetailForeground)
-                    AuthorNames(manga.authors, DetailSecondary, onAuthor = onAuthor)
-                    ratingsAction(dismiss)
+            val identity: @Composable () -> Unit = {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    if (showCover) {
+                        // Reuse the visible poster so this sheet never starts another image request.
+                        val width = if (split) 96.dp else 72.dp
+                        Image(cover, contentDescription = null, contentScale = ContentScale.Fit,
+                            modifier = Modifier.size(width, width * 1.44f).mangaCoverCard(8.dp, shadowRadius = 4.dp)
+                                .background(colors.surfaceContainerLow))
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        MangaBrowseSource(manga, foreground = colors.onSurfaceVariant)
+                        SelectionContainer {
+                            Text(manga.title, Modifier.semantics { heading() },
+                                style = if (split) browseTitleStyle(30.sp, 38.sp) else browseTitleStyle(23.sp, 30.sp))
+                        }
+                        BookPublication(manga, colors.onSurfaceVariant)
+                    }
                 }
-                Text(manga.description.ifBlank { "来源暂无简介" },
-                    fontFamily = mangaFontFamily(MangaFontScene.READING), fontSize = 16.sp, lineHeight = 27.sp,
-                    color = if (manga.description.isBlank()) DetailSecondary else DetailForeground)
-                if (adultProfile) MangaBrowseSource(manga)
-                DetailTags(manga, onTag = onTag, largeTouchTarget = adultProfile)
-                DetailSourceMetadata(manga, onOriginal)
-                if (!adultProfile) MangaMetricBadges(manga, Modifier.fillMaxWidth(), foreground = DetailSecondary, plain = true)
+                AuthorNames(manga.authors, colors.primary, onAuthor = onAuthor, spacious = !desktop)
+            }
+            val synopsis: @Composable () -> Unit = {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("简介", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
+                        color = colors.primary)
+                    SelectionContainer {
+                        Text(manga.description.ifBlank { "来源暂无简介" }, fontFamily = mangaFontFamily(MangaFontScene.READING),
+                            fontSize = 16.sp, lineHeight = 28.sp,
+                            color = if (manga.description.isBlank()) colors.onSurfaceVariant else colors.onSurface)
+                    }
+                }
+            }
+            val metadata: @Composable () -> Unit = {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (aliases.isNotEmpty()) {
+                        Text("其他书名", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
+                            color = colors.primary)
+                        SelectionContainer {
+                            Text(aliases.joinToString("\n"), style = MaterialTheme.typography.bodyMedium, lineHeight = 22.sp)
+                        }
+                    }
+                    DetailTags(manga, includeState = false, onTag = onTag, wrap = true, largeTouchTarget = !desktop)
+                    DetailSourceMetadata(manga, onOriginal)
+                    if (!adultProfile) MangaMetricBadges(manga, Modifier.fillMaxWidth(),
+                        foreground = colors.onSurfaceVariant, plain = true)
+                }
+            }
+            Column(Modifier.fillMaxWidth()) {
+                if (pinHeader) header()
+                Box(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+                    Column(Modifier.fillMaxWidth().verticalScroll(scroll)) {
+                        if (!pinHeader) header()
+                        Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = if (desktop) 28.dp else 20.dp,
+                            top = 8.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) { identity() }
+                            readingOverview()
+                            if (split) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                                Box(Modifier.weight(1.55f)) { synopsis() }
+                                Box(Modifier.weight(1f)) { metadata() }
+                            } else {
+                                synopsis()
+                                metadata()
+                            }
+                        }
+                    }
+                    if (desktop) Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+                        DesktopVerticalScrollbar(scroll, Modifier.fillMaxHeight())
+                    }
+                }
             }
         }
     }
@@ -1716,7 +1731,7 @@ internal fun DetailTag(label: String, index: Int, onArtwork: Boolean = false,
         else -> if (onDark) Color(0xFFD5AFBB) else Color(0xFF865B6B)
     }
     val interaction = remember(label) { MutableInteractionSource() }
-    val touchHeight = if (largeTouchTarget) 44.dp else 32.dp
+    val touchHeight = if (largeTouchTarget) 48.dp else 32.dp
     if (onArtwork) {
         Box(Modifier.heightIn(min = touchHeight).then(if (onClick != null)
             Modifier.clickable(interactionSource = interaction, indication = null, enabled = enabled,
@@ -1751,8 +1766,8 @@ internal fun DetailTag(label: String, index: Int, onArtwork: Boolean = false,
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AuthorNames(authors: List<String>, color: Color, enabled: Boolean = true,
-    modifier: Modifier = Modifier, onAuthor: ((String) -> Unit)?) {
-    if (authors.isEmpty()) return
+    modifier: Modifier = Modifier, onAuthor: ((String) -> Unit)?, spacious: Boolean = false) {
+    if (authors.none(String::isNotBlank)) return
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         authors.filter(String::isNotBlank).distinct().forEach { name ->
             val interaction = remember(name) { MutableInteractionSource() }
@@ -1762,7 +1777,7 @@ private fun AuthorNames(authors: List<String>, color: Color, enabled: Boolean = 
                         interactionSource = interaction, indication = null,
                         onClickLabel = "查看${name}的漫画") { onAuthor(name) }
                         .motionPress(interaction, enabled = enabled) else Modifier)
-                    .padding(vertical = 4.dp))
+                    .padding(vertical = if (spacious && onAuthor != null) 14.dp else 4.dp))
         }
     }
 }

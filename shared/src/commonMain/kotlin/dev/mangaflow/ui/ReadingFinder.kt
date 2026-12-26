@@ -60,7 +60,7 @@ internal fun Manga.readingSearchText(chapter: String): String = buildString {
 @Composable
 internal fun <T> rememberReadingMatches(
     records: List<T>, terms: List<String>, vararg indexKeys: Any?,
-    matchExtraTerm: ((T, String) -> Boolean)? = null, text: (T) -> String,
+    matchExtraTerm: ((T, String) -> Boolean)? = null, keepPrevious: Boolean = true, text: (T) -> String,
 ): List<T>? {
     if (records.isEmpty()) return records
     val index = remember(records, *indexKeys) { mutableStateOf<List<String>?>(null) }
@@ -82,7 +82,9 @@ internal fun <T> rememberReadingMatches(
     }
     // Keep the last complete results mounted while the next keystroke is processed.
     // Replacing the shelf or search index always retires the old results.
-    var matches by remember(index) { mutableStateOf<List<T>?>(null) }
+    var matches by remember(index, if (keepPrevious) null else terms, if (keepPrevious) null else matchExtraTerm) {
+        mutableStateOf<List<T>?>(null)
+    }
     LaunchedEffect(index, terms, matchExtraTerm) {
         matches = withContext(Dispatchers.Default) {
             records.filterIndexed { i, record ->

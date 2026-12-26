@@ -47,6 +47,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.ChapterDownloadPostAction
 import dev.mangaflow.storage.DownloadEntry
+import dev.mangaflow.storage.DownloadFailureReason
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.enhancement.DownloadedMangaReadChoice
@@ -83,6 +84,48 @@ private data class DownloadOfflineEnhancementDraft(
     // A draft's owner survives edits, but never survives closing and reopening.
     val owner: Any = Any(),
 )
+
+private fun recoveryTip(entry: DownloadEntry): String? {
+    if (entry.manga.sourceUrl == LOCAL_SOURCE_URL) return "检查原文件后，从下载页重新导入。"
+    if (entry.needsSourceRefresh) return "重试时会先重新获取本话的图片列表。"
+    return when (entry.progress.failureReason) {
+        DownloadFailureReason.STORAGE -> "请检查可用空间和存储权限，再重试保存。"
+        DownloadFailureReason.AUTH -> "请确认来源的登录状态和本话的访问权限。"
+        DownloadFailureReason.ROUTE -> "检查下载线路。若已更改线路，可按当前设置重试。"
+        DownloadFailureReason.TLS -> "请核对设备时间和来源的证书状态。"
+        DownloadFailureReason.IMAGE -> "图片校验失败，可稍后重试并检查来源中的原图。"
+        DownloadFailureReason.NETWORK, DownloadFailureReason.TIMEOUT -> "连接恢复后，可沿用任务设置重试。"
+        DownloadFailureReason.SOURCE_EXPIRED, DownloadFailureReason.SOURCE_UNAVAILABLE ->
+            "请确认来源中的本话仍可打开，再尝试下载。"
+        null -> null
+    }
+}
+
+@Composable
+private fun DownloadTimingFacts(entry: DownloadEntry, clock: State<Long>) {
+    val now = clock.value
+    val status = downloadDisplayStatus(entry)
+    val detail = downloadTransferDetail(entry) ?: if (status == DownloadStatus.WAITING) "未记录具体等待原因" else null
+    val retry = downloadRetryLabel(entry, now)
+    val elapsed = downloadElapsedLabel(entry, now)
+    if (detail == null && retry == null && elapsed == null) return
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        detail?.let { DownloadFactRow(if (status == DownloadStatus.RUNNING) "当前步骤" else "原因", it) }
+        retry?.let { DownloadFactRow("自动重试", it) }
+        elapsed?.let { DownloadFactRow("时间", it) }
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+}
+
+@Composable
+private fun DownloadReceivingFacts(entry: DownloadEntry, clock: State<Long>) {
+    val bytes = downloadTransferByteLabel(entry, clock.value)
+    if (bytes.isBlank()) return
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        DownloadFactRow("未保存的页面数据", bytes)
+        DownloadProgressLine(entry)
+    }
+}
 
 /** A single task facts/control surface for the queue pane and the retained narrow/modal PANEL. */
 @Composable
@@ -133,11 +176,12 @@ internal fun DownloadTaskDetails(
     var offlineDraft by offlineDraftState
     val liveOfflineDraftState by rememberUpdatedState(offlineDraftState)
     val offlineDraftEnabled by rememberUpdatedState(enabled && shown.status == DownloadStatus.COMPLETED)
-    val now = downloadObservationTime(listOf(shown), enabled)
+    val clock = downloadObservationClock(shown, enabled)
     val colors = MaterialTheme.colorScheme
     val local = shown.manga.sourceUrl == LOCAL_SOURCE_URL
-    val pausable = shown.status in setOf(DownloadStatus.RUNNING, DownloadStatus.QUEUED, DownloadStatus.WAITING)
-    val retryable = !local && shown.status in setOf(DownloadStatus.PAUSED, DownloadStatus.FAILED)
+    val pausable = shown.status == DownloadStatus.RUNNING || shown.status == DownloadStatus.QUEUED ||
+        shown.status == DownloadStatus.WAITING
+    val retryable = !local && (shown.status == DownloadStatus.PAUSED || shown.status == DownloadStatus.FAILED)
     val source = remember(shown.manga.id, shown.chapter) {
         runCatching { sourceDisplayName(SourceKeys.decodeChapter(
             chapterSourceMangaId(shown.manga.id, shown.chapter), shown.chapter.id).sourceId) }
@@ -146,7 +190,7 @@ internal fun DownloadTaskDetails(
     val content: @Composable () -> Unit = {
         val bounds = if (inPane) Modifier else Modifier.heightIn(max = minOf(LocalMangaWindow.current.height * .86f, 580.dp))
         Column(Modifier.fillMaxWidth().then(bounds).padding(horizontal = if (inPane) 0.dp else 16.dp, vertical = 8.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (inPane) {
                     val backFocus = remember { FocusRequester() }
                     val keyboardInput = rememberKeyboardNavigation()
@@ -156,19 +200,19 @@ internal fun DownloadTaskDetails(
                             if (keyboardInput()) backFocus.requestFocus()
                         }
                     }
-                    MotionIconButton(onClick = onDismiss, modifier = Modifier.size(44.dp).focusRequester(backFocus),
+                    MotionIconButton(onClick = onDismiss, modifier = Modifier.size(48.dp).focusRequester(backFocus),
                         tooltip = "返回章节") {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回章节", Modifier.size(20.dp))
                     }
                     Spacer(Modifier.width(8.dp))
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(shown.chapter.title, style = MaterialTheme.typography.titleLarge,
+                    Text(shown.chapter.title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (!inPane) Text(shown.manga.title, style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (!inPane) MotionIconButton(onClick = onDismiss, modifier = Modifier.size(44.dp), tooltip = "关闭下载状态") {
+                if (!inPane) MotionIconButton(onClick = onDismiss, modifier = Modifier.size(48.dp), tooltip = "关闭下载状态") {
                     Icon(Icons.Outlined.Close, "关闭下载状态", Modifier.size(20.dp))
                 }
             }
@@ -195,23 +239,12 @@ internal fun DownloadTaskDetails(
                             key(shown.id, shown.createdAt) {
                                 MotionSwap(displayStatus, Modifier.size(18.dp), content = mark)
                             }
-                            Text(downloadDisplayStatusLabel(displayStatus), style = MaterialTheme.typography.titleSmall,
-                                color = tone)
+                            // Announce phase changes, never the per-second timer or per-packet byte readout.
+                            Text(downloadDisplayStatusLabel(displayStatus), Modifier.semantics {
+                                if (enabled) liveRegion = LiveRegionMode.Polite
+                            }, style = MaterialTheme.typography.titleSmall, color = tone)
                         }
-                        val detail = downloadTransferDetail(shown) ?: if (displayStatus == DownloadStatus.WAITING)
-                            "未记录具体等待原因" else null
-                        val retry = downloadRetryLabel(shown, now)
-                        val elapsed = downloadElapsedLabel(shown, now)
-                        if (detail != null || retry != null || elapsed != null) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                detail?.let {
-                                    DownloadFactRow(if (displayStatus == DownloadStatus.RUNNING) "当前步骤" else "原因", it)
-                                }
-                                retry?.let { DownloadFactRow("自动重试", it) }
-                                elapsed?.let { DownloadFactRow("时间", it) }
-                            }
-                            HorizontalDivider(color = colors.outlineVariant)
-                        }
+                        DownloadTimingFacts(shown, clock)
                         FlowRow(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
                             horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(shown.completedPages.toString(), Modifier.alignByBaseline(),
@@ -229,6 +262,26 @@ internal fun DownloadTaskDetails(
                         }
                         Text("已保存原图 · ${downloadBytes(shown.downloadedBytes)}", style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant)
+                    }
+                    // A complete chapter opens directly from its saved-page summary, above technical facts.
+                    if (onReadChoice != null && shown.status == DownloadStatus.COMPLETED && shown.totalPages > 0 &&
+                        shown.completedPages == shown.totalPages) {
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (shownPreparedRead == null) MotionButton(
+                                    onClick = { onReadChoice(shown, DownloadedMangaReadChoice.Original) }, enabled = enabled,
+                                    modifier = Modifier.heightIn(min = 48.dp)) { Text("读原图") }
+                                else {
+                                    MotionTextButton(onClick = { onReadChoice(shown, DownloadedMangaReadChoice.Original) },
+                                        enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) { Text("读原图") }
+                                    MotionButton(onClick = { onReadChoice(shown, shownPreparedRead) }, enabled = enabled,
+                                        modifier = Modifier.heightIn(min = 48.dp)) { Text("优先已增强") }
+                                }
+                            }
+                            if (shownPreparedRead != null) Text("只读已有的增强缓存，缺页显示原图，不实时处理。",
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
                     }
                     if (hasMessage) {
                         val failed = shown.status == DownloadStatus.FAILED
@@ -251,28 +304,26 @@ internal fun DownloadTaskDetails(
                                         onTextLayout = { layout -> if (!expanded) long = layout.hasVisualOverflow })
                                 }
                                 if (long || expanded) MotionTextButton(onClick = { expanded = !expanded }, enabled = enabled,
-                                    modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
                                     Text(if (expanded) "收起详情" else "查看完整信息", color = ink)
                                 }
                             }
                             shown.progress.httpStatus?.let { Text("HTTP $it", style = MaterialTheme.typography.labelMedium, color = ink) }
-                            if (failed && local) Text("请先检查本地文件，再重新导入。", color = ink,
-                                style = MaterialTheme.typography.bodySmall)
+                            if (failed) recoveryTip(shown)?.let { tip ->
+                                Text(tip, color = ink, style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
                     } else shown.progress.httpStatus?.let { DownloadFactRow("来源响应", "HTTP $it") }
-                    downloadTransferByteLabel(shown, now).takeIf(String::isNotBlank)?.let {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            DownloadFactRow("未保存的页面数据", it)
-                            DownloadProgressLine(listOf(shown))
-                        }
-                    }
+                    DownloadReceivingFacts(shown, clock)
                     if (shown.progress.activePages > 1) DownloadFactRow("并行处理", "${shown.progress.activePages} 页")
                     if (!local) {
                         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("任务线路", style = MaterialTheme.typography.titleSmall)
                             DownloadFactRow("来源", source)
                             DownloadFactRow("已记录线路", shown.progress.routeLabel.ifBlank { "尚未记录" })
-                            if (retryable) Text("选择原线路会沿用任务记录。选择当前设置会重新选择线路。",
+                            if (retryable) Text(if (shown.progress.routeLabel.isBlank())
+                                "任务未显示原线路。若要明确使用最新线路，请选「按当前设置」。"
+                                else "原线路沿用任务记录。已更改网络设置时，可选「按当前设置」。",
                                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         }
                     }
@@ -281,25 +332,6 @@ internal fun DownloadTaskDetails(
                         PlatformKind.IOS -> "后台可能被系统挂起，重新打开后恢复；强制退出后不能保证继续下载。"
                         else -> "后台任务由系统调度；系统暂停时保留已保存内容和可用断点。"
                     }, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                    if (onReadChoice != null && shown.status == DownloadStatus.COMPLETED && shown.totalPages > 0 &&
-                        shown.completedPages == shown.totalPages) {
-                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (shownPreparedRead == null) MotionButton(
-                                    onClick = { onReadChoice(shown, DownloadedMangaReadChoice.Original) }, enabled = enabled,
-                                    modifier = Modifier.heightIn(min = 44.dp)) { Text("读原图") }
-                                else {
-                                    MotionTextButton(onClick = { onReadChoice(shown, DownloadedMangaReadChoice.Original) },
-                                        enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) { Text("读原图") }
-                                    MotionButton(onClick = { onReadChoice(shown, shownPreparedRead) }, enabled = enabled,
-                                        modifier = Modifier.heightIn(min = 44.dp)) { Text("优先已增强") }
-                                }
-                            }
-                            if (shownPreparedRead != null) Text("只读已有的增强缓存，缺页显示原图，不实时处理。",
-                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                        }
-                    }
                     when (val action = shown.postAction) {
                         ChapterDownloadPostAction.OriginalOnly -> DownloadFactRow("本次画质", "仅下载原图，可另行手动增强")
                         is ChapterDownloadPostAction.Enhance -> {
@@ -318,7 +350,7 @@ internal fun DownloadTaskDetails(
                                 })
                                 if (!accepted && !pausedOrCancelled && onRetryHandoff != null) MotionTextButton(
                                     onClick = { onRetryHandoff(shown) }, enabled = enabled && !handoffBusy,
-                                    modifier = Modifier.align(Alignment.End).heightIn(min = 44.dp)) { Text("重试增强") }
+                                    modifier = Modifier.align(Alignment.End).heightIn(min = 48.dp)) { Text("重试增强") }
                             }
                         }
                         is ChapterDownloadPostAction.Unavailable -> DownloadFactRow("本次画质", "选项无法读取，未自动增强")
@@ -431,8 +463,10 @@ internal fun DownloadTaskDetails(
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                     verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     if (pausable) MotionTextButton(onClick = { onPause(shown) }, enabled = enabled && !refreshing) {
-                        Icon(Icons.Outlined.Pause, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
-                        Text("暂停")
+                        if (refreshing) MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
+                        else Icon(Icons.Outlined.Pause, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (refreshing) "正在刷新来源" else "暂停")
                     }
                     if (retryable) {
                         val resume = shown.status == DownloadStatus.PAUSED
@@ -444,7 +478,11 @@ internal fun DownloadTaskDetails(
                             if (refreshing) MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
                             else Icon(if (resume) Icons.Outlined.PlayArrow else Icons.Outlined.Refresh, null, Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (refreshing) "正在准备" else "原线路$verb")
+                            Text(when {
+                                refreshing -> "正在准备"
+                                shown.progress.routeLabel.isBlank() -> verb
+                                else -> "原线路$verb"
+                            })
                         }
                     }
                 }
@@ -568,11 +606,14 @@ private fun DownloadOfflineQuality(content: EnhancementContent, inventory: Engin
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadFactRow(label: String, value: String) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(label, Modifier.weight(.75f), style = MaterialTheme.typography.bodySmall,
+    // Short values share a baseline. A long route or enlarged text gets the full line.
+    FlowRow(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, Modifier.widthIn(min = 104.dp).alignByBaseline(), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(mangaNumberText(value), Modifier.weight(1.5f), style = MaterialTheme.typography.bodyMedium)
+        Text(mangaNumberText(value), Modifier.alignByBaseline(), style = MaterialTheme.typography.bodyMedium)
     }
 }

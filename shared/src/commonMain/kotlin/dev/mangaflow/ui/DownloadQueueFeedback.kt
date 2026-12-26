@@ -25,6 +25,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
 import dev.mangaflow.storage.ChapterPreparationPhase
 import dev.mangaflow.storage.ChapterPreparationState
 import dev.mangaflow.storage.DownloadEntry
@@ -34,9 +35,11 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
@@ -45,28 +48,62 @@ import kotlinx.coroutines.flow.first
 internal enum class QueueCommand(val label: String) { PAUSE("暂停"), RESUME("继续"), RETRY("重试") }
 
 internal data class QueueAcknowledgement(val pending: Int, val accepted: Int = 0, val saved: Int = 0,
-    val failed: Int = 0, val removed: Int = 0, val cancelled: Int = 0)
+    val failed: Int = 0, val removed: Int = 0, val cancelled: Int = 0, val firstFailure: DownloadEntry? = null)
 
 internal class DownloadQueueRequest(val command: QueueCommand, private val targets: List<DownloadEntry>,
-    preparations: List<ChapterPreparationState>, val unavailable: Int,
-    val commands: Map<String, Deferred<DownloadCommandResult>>) {
-    // Keep the terminal receipt on this explicit command across a temporary pane change.
-    internal var terminalReceipt: QueueAcknowledgement? = null
+    preparations: List<ChapterPreparationState>, unavailable: Int,
+    private val commands: Map<String, Deferred<DownloadCommandResult>>, useLatestRoute: Boolean) {
     val total = targets.size + unavailable
-    val needsStoreObservation = targets.any { it.id !in commands }
-    private val priorPreparations = preparations.filter { it.refreshingEntryId != null }.associateBy { it.refreshingEntryId }
+    val action = if (useLatestRoute) "按当前线路${command.label}" else command.label
+    val single = targets.singleOrNull()?.takeIf { total == 1 }
 
-    fun observe(entries: Map<String, DownloadEntry>, preparations: List<ChapterPreparationState>,
-        completed: Map<String, DownloadCommandResult>): Map<String, DownloadCommandResult> {
-        val latestPreparation = preparations.filter { it.refreshingEntryId != null }.associateBy { it.refreshingEntryId }
-        return buildMap {
-            for (original in targets) {
-                if (original.id in commands) {
-                    completed[original.id]?.let { put(original.id, it) }
-                    continue
-                }
+    // Keep partial receipts on the request across a temporary pane change.
+    var receipt by mutableStateOf(QueueAcknowledgement(targets.size, removed = unavailable))
+        private set
+    private val settled = mutableSetOf<String>()
+    private val fallback = targets.asSequence().filterNot { it.id in commands }
+        .associateByTo(mutableMapOf<String, DownloadEntry>(), DownloadEntry::id)
+    private val priorPreparations = if (fallback.isEmpty()) emptyMap() else preparations.asSequence()
+        .filter { it.refreshingEntryId?.let(fallback::containsKey) == true }.associateBy { it.refreshingEntryId }
+
+    // All updates run on the composition dispatcher. Each acknowledgement contributes once.
+    private fun settle(entry: DownloadEntry, outcome: DownloadCommandResult) {
+        if (!settled.add(entry.id)) return
+        val old = receipt
+        val pending = old.pending - 1
+        receipt = when (outcome) {
+            DownloadCommandResult.ACCEPTED -> old.copy(pending = pending, accepted = old.accepted + 1)
+            DownloadCommandResult.SAVED -> old.copy(pending = pending, saved = old.saved + 1)
+            DownloadCommandResult.FAILED -> old.copy(pending = pending, failed = old.failed + 1,
+                firstFailure = old.firstFailure ?: entry)
+            DownloadCommandResult.CHANGED -> old.copy(pending = pending, removed = old.removed + 1)
+            DownloadCommandResult.CANCELLED -> old.copy(pending = pending, cancelled = old.cancelled + 1)
+        }
+    }
+
+    suspend fun observe(current: () -> Pair<Map<String, DownloadEntry>, List<ChapterPreparationState>>) = coroutineScope {
+        if (receipt.pending == 0) return@coroutineScope
+        for (entry in targets) {
+            val command = commands[entry.id] ?: continue
+            if (entry.id in settled) continue
+            launch {
+                val outcome = try { command.await() }
+                catch (cancel: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    DownloadCommandResult.CANCELLED
+                } catch (_: Exception) { DownloadCommandResult.FAILED }
+                settle(entry, outcome)
+            }
+        }
+        if (fallback.isNotEmpty()) snapshotFlow { current() }.first { (entries, preparations) ->
+            // Legacy callbacks have no Deferred. Only their outstanding tasks require directory observation.
+            val latest = preparations.asSequence().filter { it.refreshingEntryId?.let(fallback::containsKey) == true }
+                .associateBy { it.refreshingEntryId }
+            val iterator = fallback.values.iterator()
+            while (iterator.hasNext()) {
+                val original = iterator.next()
                 val now = entries[original.id]
-                val preparation = latestPreparation[original.id]
+                val preparation = latest[original.id]
                 val outcome = when {
                     now == null || !sameDownloadTask(original, now) -> DownloadCommandResult.CHANGED
                     now.status == DownloadStatus.COMPLETED -> DownloadCommandResult.SAVED
@@ -79,21 +116,24 @@ internal class DownloadQueueRequest(val command: QueueCommand, private val targe
                     command != QueueCommand.PAUSE && preparation?.phase == ChapterPreparationPhase.FAILED &&
                         preparation.manga.id == original.manga.id && preparation.chapter.id == original.chapter.id &&
                         preparation != priorPreparations[original.id] -> DownloadCommandResult.FAILED
-                    else -> null
+                    else -> continue
                 }
-                if (outcome != null) put(original.id, outcome)
+                settle(original, outcome)
+                iterator.remove()
             }
+            fallback.isEmpty()
         }
+        Unit
     }
 }
 
 internal fun sameDownloadTask(a: DownloadEntry, b: DownloadEntry): Boolean = a.id == b.id && a.createdAt == b.createdAt &&
-    a.manga.id == b.manga.id && a.chapter.id == b.chapter.id
+    a.manga.id == b.manga.id && a.manga.sourceId == b.manga.sourceId && a.chapter.id == b.chapter.id
 
 /** A single receipt per explicit group action; grade the exact captured tasks against the store. */
 @Composable
 internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<String, DownloadEntry>,
-    preparations: List<ChapterPreparationState>, onDismiss: () -> Unit) {
+    preparations: List<ChapterPreparationState>, failureAction: ((DownloadEntry) -> Unit)?, onDismiss: () -> Unit) {
     val latestEntries by rememberUpdatedState(entries)
     val latestPreparations by rememberUpdatedState(preparations)
     val latestDismiss by rememberUpdatedState(onDismiss)
@@ -101,9 +141,7 @@ internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<S
     val pointer = remember { MutableInteractionSource() }
     val hovered by pointer.collectIsHoveredAsState()
     var focused by remember { mutableStateOf(false) }
-    var result by remember(request) {
-        mutableStateOf(request.terminalReceipt ?: QueueAcknowledgement(request.total - request.unavailable, removed = request.unavailable))
-    }
+    val result = request.receipt
     var waitingDetails by remember(request) { mutableStateOf(false) }
     LaunchedEffect(request, result.pending > 0) {
         if (result.pending > 0) {
@@ -112,32 +150,7 @@ internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<S
         }
     }
     LaunchedEffect(request) {
-        if (request.terminalReceipt != null) return@LaunchedEffect
-        val completed = mutableStateMapOf<String, DownloadCommandResult>()
-        request.commands.forEach { (id, command) ->
-            launch {
-                completed[id] = try { command.await() }
-                catch (cancel: CancellationException) {
-                    currentCoroutineContext().ensureActive()
-                    DownloadCommandResult.CANCELLED
-                } catch (_: Exception) { DownloadCommandResult.FAILED }
-            }
-        }
-        val settled = mutableMapOf<String, DownloadCommandResult>()
-        // Explicit command receipts are independent of the byte counters in the download directory.
-        snapshotFlow {
-            if (request.needsStoreObservation) request.observe(latestEntries, latestPreparations, completed)
-            else completed.toMap()
-        }.first { observed ->
-            observed.forEach { (id, outcome) -> if (id !in settled) settled[id] = outcome }
-            val outcomes = settled.values
-            result = QueueAcknowledgement(request.total - request.unavailable - settled.size,
-                outcomes.count { it == DownloadCommandResult.ACCEPTED }, outcomes.count { it == DownloadCommandResult.SAVED },
-                outcomes.count { it == DownloadCommandResult.FAILED }, request.unavailable + outcomes.count { it == DownloadCommandResult.CHANGED },
-                outcomes.count { it == DownloadCommandResult.CANCELLED })
-            result.pending == 0
-        }
-        request.terminalReceipt = result
+        request.observe { latestEntries to latestPreparations }
     }
     val completed = result.pending == 0
     val motion = LocalMotionEnabled.current
@@ -183,6 +196,7 @@ internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<S
         })
     }.joinToString(" · ")
     val outcome = when {
+        result.pending > 0 && total > 1 -> "已核对 $done/$total"
         result.pending > 0 -> "等待确认"
         result.failed > 0 || result.removed > 0 || result.cancelled > 0 -> "请核对"
         else -> "队列已确认"
@@ -212,11 +226,26 @@ internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<S
             }
             Column(Modifier.weight(1f, fill = false).padding(vertical = 9.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(mangaNumberText("${request.command.label} $total 话 · $outcome"), Modifier.semantics {
+                Text(mangaNumberText("${request.action} $total 话 · $outcome"), Modifier.semantics {
                     liveRegion = LiveRegionMode.Polite
                     stateDescription = announcement
                 }, style = MaterialTheme.typography.labelLarge)
+                val context = result.firstFailure ?: request.single
+                if (context != null) {
+                    val prefix = if (total > 1) "首个失败 · " else ""
+                    Text("$prefix${context.manga.title} · ${context.chapter.title}", style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
+                }
                 Text(mangaNumberText(detail), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                if (failureAction != null && result.firstFailure != null && completed) {
+                    MotionTextButton(onClick = { failureAction(result.firstFailure) },
+                        modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text("查看失败任务")
+                    }
+                } else if (completed && result.failed > 0) {
+                    Text("请在“失败”分类中核对最新任务状态", style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant)
+                }
                 if (total > 1 && result.pending > 0) ManagementProgressTrack(done.toFloat() / total, "已核对的操作",
                     accent, Modifier.fillMaxWidth().height(2.dp))
             }

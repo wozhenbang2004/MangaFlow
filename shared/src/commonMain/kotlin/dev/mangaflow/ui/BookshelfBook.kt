@@ -11,12 +11,17 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -24,6 +29,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -45,13 +52,18 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import dev.mangaflow.data.Manga
@@ -59,6 +71,8 @@ import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.storage.SavedResumeTarget
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.MangaMotion
 import kotlinx.coroutines.CoroutineStart
@@ -86,9 +100,12 @@ internal fun BookshelfBook(
     decodeSize: IntSize? = null,
     coverPlacement: String? = null,
     cloudChapterCaption: String? = null,
+    cachedCopyProgressUnknown: Boolean = false,
+    managing: Boolean = false,
 ) {
     val interaction = remember(manga.id) { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
+    val focused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
     val motion = LocalMotionEnabled.current
     val gesture = Modifier.shelfBookGesture(manga.id, interaction, dragging, deleteArmed, dragEnabled,
         onDragStart, onDragMove, onDragEnd, onDragCancel)
@@ -99,7 +116,8 @@ internal fun BookshelfBook(
         "读至 ${it.chapterTitle.ifBlank { "已保存章节" }}，" +
             (detailReadingPage(it)?.let { page -> "第 $page 页，共 ${it.pageCount} 页" }
                 ?: "第 ${it.pageIndex.coerceAtLeast(0).toLong() + 1} 页")
-    } ?: cloudChapterCaption?.let { "拷贝进度：$it" } ?: "尚未阅读"
+    } ?: cloudChapterCaption?.let { "拷贝进度：$it" }
+        ?: if (cachedCopyProgressUnknown) "缓存收藏，阅读进度待确认" else "尚未阅读"
 
     Box(modifier.widthIn(min = 48.dp).heightIn(min = 64.dp)
         .then(gesture)
@@ -109,12 +127,17 @@ internal fun BookshelfBook(
             stateDescription = if (opening) "正在打开，$readingState" else readingState
         }
         .clickable(interactionSource = interaction, indication = null, enabled = !dragging,
-            role = Role.Button, onClickLabel = if (resumeTarget != null || progress != null) "继续阅读" else "开始阅读",
+            role = Role.Button, onClickLabel = if (managing) "管理收藏"
+                else if (resumeTarget != null || progress != null) "继续阅读" else "开始阅读",
             onClick = onOpen)) {
         val coverBounds = if (coverPlacement == null) Modifier.fillMaxSize()
             else Modifier.fillMaxSize().mangaSharedCover(manga.id, coverPlacement)
-        MangaCover(manga, repository, coverBounds.mangaCoverCard(12.dp, shadowRadius = 8.dp),
+        // Use the shared single-layer thumbnail shadow for repeated grid covers.
+        MangaCover(manga, repository, coverBounds.mangaCoverCard(12.dp, shadowRadius = 5.dp),
             decodeSize = decodeSize, scale = ContentScale.Crop)
+        if (focused && !dragging) Box(Modifier.fillMaxSize()
+            .border(2.dp, colors.primary, RoundedCornerShape(12.dp)).padding(2.dp)
+            .border(1.dp, colors.surface, RoundedCornerShape(10.dp)))
         // A stationary warning also remains visible on the book when movement is disabled.
         if (dragging && deleteArmed) Canvas(Modifier.fillMaxSize()) {
             val edge = 3.dp.toPx()
@@ -135,6 +158,67 @@ internal fun BookshelfBook(
             }
         }
     }
+}
+
+/** Only a local page cursor with a known total can fill the chapter scale. */
+@Composable
+internal fun ShelfBookLocation(progress: ReadingProgress, width: Dp, fontScale: Float) {
+    val page = detailReadingPage(progress)
+    if (page == null) {
+        PhoneShelfProgress(progress, width, fontScale)
+        return
+    }
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+        // Measure real digits before allocating the title. Long chapter names yield first.
+        Layout(content = {
+            Text(mangaNumberText("$page/${progress.pageCount}"), color = colors.primary,
+                style = mangaMetricValueStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(progress.chapterTitle.ifBlank { "续读" }, style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }, modifier = Modifier.fillMaxWidth()) { children, constraints ->
+            val loose = constraints.copy(minWidth = 0, minHeight = 0)
+            val digits = children[0].measure(loose)
+            val available = constraints.maxWidth - digits.width - 6.dp.roundToPx()
+            val stacked = available < (60.dp * fontScale).roundToPx()
+            val chapter = children[1].measure(if (stacked) loose else loose.copy(maxWidth = available))
+            val height = if (stacked) chapter.height + digits.height else maxOf(chapter.height, digits.height)
+            layout(constraints.maxWidth, height) {
+                chapter.placeRelative(0, if (stacked) 0 else (height - chapter.height) / 2)
+                digits.placeRelative(if (stacked) 0 else constraints.maxWidth - digits.width,
+                    if (stacked) chapter.height else (height - digits.height) / 2)
+            }
+        }
+        ShelfChapterScale(page.toFloat() / progress.pageCount, Modifier.fillMaxWidth().height(9.dp))
+    }
+}
+
+/** A non-interactive chapter ruler. Its marks stay outside the measured length of the fill. */
+@Composable
+internal fun ShelfChapterScale(fraction: Float, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val track = if (contrast) colors.outline else colors.onSurface.copy(alpha = .15f)
+    val ink = if (contrast) colors.onSurface else colors.primary
+    Box(modifier.semantics {
+        contentDescription = "本章阅读进度"
+        progressBarRangeInfo = androidx.compose.ui.semantics.ProgressBarRangeInfo(fraction, 0f..1f)
+    }.drawBehind {
+        val stroke = if (contrast) 3.dp.toPx() else 2.dp.toPx()
+        if (size.width <= stroke) return@drawBehind
+        val inset = stroke / 2f
+        val run = size.width - stroke
+        val rtl = layoutDirection == LayoutDirection.Rtl
+        fun point(value: Float) = Offset(inset + run * (if (rtl) 1f - value else value), center.y)
+        drawLine(track, point(0f), point(1f), stroke, StrokeCap.Round)
+        drawLine(ink, point(0f), point(fraction), stroke, StrokeCap.Round)
+        if (run >= 72.dp.toPx()) for (index in 1..3) {
+            val value = index * .25f
+            val mark = point(value)
+            val end = mark.copy(y = mark.y + 3.dp.toPx())
+            drawLine(if (value <= fraction) ink else track, mark, end, 1.dp.toPx())
+        }
+    })
 }
 
 @Composable

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -39,37 +40,27 @@ import androidx.compose.ui.semantics.semantics
 @Composable
 internal fun LibraryRestoreStatus(library: LibraryStore, modifier: Modifier = Modifier) {
     val error by library.restoreError.collectAsStateWithLifecycle()
-    if (platformKind == PlatformKind.DESKTOP) {
-        val colors = MaterialTheme.colorScheme
-        Box(modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
-            Column(Modifier.widthIn(max = 410.dp).fillMaxWidth()
-                .background(colors.surfaceContainerLow, RoundedCornerShape(14.dp)).verticalScroll(rememberScrollState())
-                .padding(20.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                if (error == null) {
-                    MotionBusyIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
-                    Text("正在恢复书架与阅读记录…", style = MaterialTheme.typography.titleMedium)
-                } else {
-                    Icon(Icons.Outlined.FolderOpen, null, Modifier.size(22.dp), tint = colors.error)
-                    Text("暂时无法载入书架", style = MaterialTheme.typography.titleMedium)
-                    SelectionContainer { Text(error.orEmpty(), style = MaterialTheme.typography.bodyMedium,
-                        color = colors.onSurfaceVariant) }
-                    TextButton(onClick = library::retryRestore) { Text("重新载入") }
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val colors = MaterialTheme.colorScheme
+    Box(modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
+        val panel = if (desktop) Modifier.background(colors.surfaceContainerLow, RoundedCornerShape(14.dp)) else Modifier
+        Column(Modifier.widthIn(max = 410.dp).fillMaxWidth().then(panel)
+            .verticalScroll(rememberScrollState()).padding(if (desktop) 20.dp else 4.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+            verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            if (error == null) {
+                MotionBusyIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
+                Text("正在恢复书架与阅读记录…", style = MaterialTheme.typography.titleMedium)
+            } else {
+                Icon(Icons.Outlined.FolderOpen, null, Modifier.size(22.dp), tint = colors.error)
+                Text("暂时无法载入书架", style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = library::retryRestore, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("重新载入")
+                }
+                if (!error.isNullOrBlank()) SelectionContainer {
+                    Text(error.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                 }
             }
-        }
-        return
-    }
-    Column(modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        if (error != null) {
-            Text(error.orEmpty(), style = MaterialTheme.typography.bodyMedium)
-            TextButton(onClick = library::retryRestore) { Text("重试") }
-        } else {
-            Text("正在恢复书架与阅读记录…", style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
     }
 }

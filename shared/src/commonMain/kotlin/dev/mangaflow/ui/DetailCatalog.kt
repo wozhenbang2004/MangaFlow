@@ -49,6 +49,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items as groupItems
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -142,15 +144,116 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabContent
+import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+
+private enum class CatalogReading(val label: String) {
+    ALL("全部"), NEW("未读"), STARTED("在读"), FINISHED("读完")
+}
+
+@Composable
+private fun rememberReadingSubset(
+    rows: List<Chapter>?, filter: CatalogReading, positions: Map<String, ReadingProgress>?, latest: ReadingProgress?,
+): List<Chapter>? {
+    if (rows.isNullOrEmpty() || filter == CatalogReading.ALL) return rows
+    if (positions == null) return null
+    fun matches(row: Chapter): Boolean {
+        val saved = ChapterKeys(row).progress(positions, latest)
+        return when (filter) {
+            CatalogReading.NEW -> saved == null
+            CatalogReading.STARTED -> saved != null && detailReadingFraction(saved) != 1f
+            CatalogReading.FINISHED -> detailReadingFraction(saved) == 1f
+            CatalogReading.ALL -> true
+        }
+    }
+    if (rows.size < 256) return remember(rows, filter, positions, latest) { rows.filter(::matches) }
+    val result = remember(rows, filter, positions, latest) { mutableStateOf<List<Chapter>?>(null) }
+    LaunchedEffect(result) {
+        result.value = withContext(Dispatchers.Default) {
+            rows.filterIndexed { index, row ->
+                if (index % 64 == 0) ensureActive()
+                matches(row)
+            }
+        }
+    }
+    return result.value
+}
+
+private class CatalogCounts {
+    var total = 0
+    var finished = 0
+    var started = 0
+
+    fun include(saved: ReadingProgress?) {
+        total++
+        if (saved != null) {
+            if (detailReadingFraction(saved) == 1f) finished++ else started++
+        }
+    }
+}
+
+@Composable
+internal fun CatalogReadingOverview(
+    chapters: List<Chapter>, positions: Map<String, ReadingProgress>?, latest: ReadingProgress?,
+) {
+    if (chapters.isEmpty() || positions == null || (positions.isEmpty() && latest == null)) return
+    var counts by remember(chapters, positions, latest) { mutableStateOf<Map<String?, CatalogCounts>?>(null) }
+    LaunchedEffect(chapters, positions, latest) {
+        counts = withContext(Dispatchers.Default) {
+            val total = CatalogCounts()
+            val groups = linkedMapOf<String?, CatalogCounts>(null to total)
+            chapters.forEachIndexed { index, chapter ->
+                if (index % 64 == 0) ensureActive()
+                val saved = ChapterKeys(chapter).progress(positions, latest)
+                total.include(saved)
+                groups.getOrPut(chapter.group) { CatalogCounts() }.include(saved)
+            }
+            groups
+        }
+    }
+    val available = counts ?: return
+    var selected by remember(chapters) { mutableStateOf<String?>(null) }
+    val shown = available[selected] ?: return
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (available.size > 2) {
+            val labels = remember(available) { available.keys.toList() }
+            LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                groupItems(labels, key = { if (it == null) "all" else "group:$it" }) { group ->
+                    val chosen = group == selected
+                    TextButton(onClick = { selected = group },
+                        modifier = Modifier.heightIn(min = 48.dp).semantics { stateDescription = if (chosen) "已选中" else "未选中" },
+                        contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(group?.let(::chapterGroupLabel) ?: "全部分组", maxLines = 1,
+                            color = if (chosen) colors.primary else colors.onSurfaceVariant,
+                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
+                    }
+                }
+            }
+        }
+        Text(mangaNumberText("已读完 ${shown.finished} / ${shown.total} 章"), style = MaterialTheme.typography.titleMedium,
+            color = colors.onSurface)
+        Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(colors.surfaceVariant)) {
+            val total = shown.total.toFloat()
+            Box(Modifier.fillMaxWidth((shown.finished + shown.started) / total).fillMaxHeight()
+                .background(colors.primary.copy(alpha = .36f)))
+            Box(Modifier.fillMaxWidth(shown.finished / total).fillMaxHeight().background(colors.primary))
+        }
+        Text(mangaNumberText("在读 ${shown.started} 章 · 未读 ${shown.total - shown.finished - shown.started} 章 · 按已载入目录统计"),
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    }
+}
 
 private data class ChapterLanding(val index: Int, val chapterId: String, val revision: Int)
 
@@ -250,9 +353,19 @@ internal fun DetailCatalog(
     val locateFromKeyboard = remember(mangaId, locateRevision) { keyboardInput() }
     val search = chapterQuery.trim().takeIf { desktop || mobileSearch }.orEmpty()
     val searching = search.isNotEmpty()
-    val matches = rememberDetailMatches(chapters, search)
+    val found = rememberMatchingChapters(chapters, search)
+    val canFilterReading = searching && chapterPositions != null
+    // Loading the history again on return must keep the chosen scope, including for multi-select.
+    var readingFilter by rememberSaveable(mangaId, searching) { mutableStateOf(CatalogReading.ALL) }
+    val appliedFilter = if (searching) readingFilter else CatalogReading.ALL
+    val waitingForHistory = appliedFilter != CatalogReading.ALL && chapterPositions == null
+    val matches = rememberReadingSubset(found, appliedFilter, chapterPositions, progress)
     val searchResults = matches.orEmpty()
-    val searchHint = "标题、话号或 12-20"
+    fun chooseReadingFilter(filter: CatalogReading) {
+        firstMatchFocus = null
+        restoredFocus = null
+        readingFilter = filter
+    }
     fun editSearch(value: String) {
         firstMatchFocus = null
         restoredFocus = null
@@ -351,7 +464,7 @@ internal fun DetailCatalog(
                                 } else false
                             },
                         onOpenMatch = single?.let { match -> { readChapter(match) } }, showFindShortcut = roomy,
-                        placeholder = searchHint)
+                        openMatchKey = single, acceptNumpadEnter = true)
                 }
                 if (searching && matches != null && !canBatch) Text("${searchResults.size} 章", color = DetailMuted,
                     style = MaterialTheme.typography.labelSmall)
@@ -387,7 +500,7 @@ internal fun DetailCatalog(
         ) {
             if (!desktop && mobileSearch) {
                 ChapterSearchField(chapterQuery, ::editSearch, mobileFindRequest, active && !sourcePresent,
-                    Modifier.weight(1f), showKeyboardOnOpen = true, placeholder = searchHint)
+                    Modifier.weight(1f), showKeyboardOnOpen = true)
                 if (searching && matches != null && !canBatch) Text("${searchResults.size} 章", color = DetailMuted,
                     style = MaterialTheme.typography.labelSmall)
             } else {
@@ -447,6 +560,13 @@ internal fun DetailCatalog(
             if (!desktop && mobileSearch) DetailAction(Icons.Outlined.Close, "收起章节搜索",
                 enabled = active && !sourcePresent, onClick = ::closeSearch)
         }
+        if (canFilterReading && !emptyCatalog) {
+            MotionTabs(appliedFilter.ordinal, CatalogReading.entries.map { it.label },
+                { chooseReadingFilter(CatalogReading.entries[it]) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                enabled = active && !sourcePresent, treatment = MotionTabTreatment.Soft,
+                controlHeight = if (desktop) 36.dp else 48.dp)
+        }
         if (locatePending && locateChapter == null && !loading && !sourceLoading) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("当前目录没有对应的续读章节", Modifier.weight(1f), color = DetailMuted, fontSize = 12.sp,
@@ -482,8 +602,18 @@ internal fun DetailCatalog(
         ) { targetGroup ->
             val paneActive = active && targetGroup == group && !sourcePresent
             val catalogPosition = rememberLazyGridState()
-            val searchPosition = rememberLazyGridState()
-            val grid = if (searching) searchPosition else catalogPosition
+            val grid = if (!searching) catalogPosition else androidx.compose.runtime.key(search) {
+                val all = rememberLazyGridState()
+                val unread = rememberLazyGridState()
+                val started = rememberLazyGridState()
+                val finished = rememberLazyGridState()
+                when (appliedFilter) {
+                    CatalogReading.ALL -> all
+                    CatalogReading.NEW -> unread
+                    CatalogReading.STARTED -> started
+                    CatalogReading.FINISHED -> finished
+                }
+            }
             var landing by remember(grid) { mutableStateOf<ChapterLanding?>(null) }
             val locateLight = remember(grid) { Animatable(0f) }
             val locateInk = MaterialTheme.colorScheme.primary
@@ -511,16 +641,9 @@ internal fun DetailCatalog(
                     if (landing == destination) landing = null
                 }
             }
-            var appliedSearch by rememberSaveable(mangaId) { mutableStateOf("") }
             LaunchedEffect(firstMatchFocus, paneActive) {
-                if (paneActive && firstMatchFocus != null && firstMatchFocus == searchResults.firstOrNull()?.id)
-                    searchPosition.scrollToItem(0)
-            }
-            LaunchedEffect(search, paneActive) {
-                if (paneActive && search != appliedSearch) {
-                    appliedSearch = search
-                    if (searching) searchPosition.requestScrollToItem(0)
-                }
+                if (paneActive && searching && firstMatchFocus != null && firstMatchFocus == searchResults.firstOrNull()?.id)
+                    grid.scrollToItem(0)
             }
             SideEffect {
                 if (paneActive) onScrollTarget(grid)
@@ -542,11 +665,17 @@ internal fun DetailCatalog(
                         Text(when {
                             loading && emptyCatalog -> "正在读取章节"
                             catalogFailure != null && emptyCatalog -> catalogFailure
+                            waitingForHistory && !found.isNullOrEmpty() -> "阅读记录尚未载入，暂时无法筛选“${appliedFilter.label}”"
                             matches == null -> "正在查找章节"
-                            searching && !emptyCatalog -> "没找到对应章节，可输入标题、话号或 12-20"
+                            !found.isNullOrEmpty() && appliedFilter != CatalogReading.ALL ->
+                                "匹配的 ${found.size} 章里没有“${appliedFilter.label}”章节"
+                            searching && !emptyCatalog -> "没找到对应章节。可搜标题，或用 12-20、23 查多段。"
                             else -> "暂无章节"
                         }, color = DetailMuted, fontSize = 13.sp, textAlign = TextAlign.Center)
-                        if (searching && matches != null && !emptyCatalog) {
+                        if (!found.isNullOrEmpty() && (matches != null || waitingForHistory) && appliedFilter != CatalogReading.ALL) {
+                            TextButton(onClick = { chooseReadingFilter(CatalogReading.ALL) }, enabled = paneActive,
+                                modifier = Modifier.heightIn(min = 48.dp)) { Text("显示全部匹配章节") }
+                        } else if (searching && matches != null && !emptyCatalog) {
                             TextButton(onClick = ::closeSearch, enabled = paneActive) {
                                 Text("返回原目录")
                             }
@@ -1279,7 +1408,7 @@ private fun CatalogSourceEntry(chapter: Chapter, modifier: Modifier = Modifier,
 /** Share encoded variant IDs between the visible row's reading, preparation and transfer states. */
 private class ChapterKeys(private val chapter: Chapter) {
     private val primary = chapter.id
-    private val variants = chapter.variants.map { it.storageId }
+    private val variants = if (chapter.variants.isEmpty()) emptyList() else chapter.variants.map { it.storageId }
 
     fun contains(record: ReadingProgress?): Boolean =
         record != null && (record.chapterId == primary || record.chapterId in variants)

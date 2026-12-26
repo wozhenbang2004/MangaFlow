@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -107,7 +108,8 @@ internal fun ReaderCollectionMark(collected: Boolean, label: String?, diameter: 
 
 @Composable
 internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean, desktop: Boolean,
-    backdrop: HazeState, modifier: Modifier, onExpire: (ReaderCommandReceipt) -> Unit, onReturn: (() -> Unit)?) {
+    backdrop: HazeState, modifier: Modifier, onExpire: (ReaderCommandReceipt) -> Unit,
+    returnPage: Int?, onReturn: (() -> Unit)?) {
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
     val manager = LocalAccessibilityManager.current
@@ -118,7 +120,7 @@ internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean
     var last by remember { mutableStateOf(receipt) }
     val shown = receipt ?: last
     SideEffect { if (receipt != null) last = receipt }
-    val canReturn = desktop && receipt?.kind == ReaderCommandKind.POSITION && onReturn != null
+    val canReturn = receipt?.kind == ReaderCommandKind.POSITION && onReturn != null
     LaunchedEffect(receipt, active, hovered, focused, canReturn, manager) {
         val current = receipt ?: run { focused = false; return@LaunchedEffect }
         if (!active) { latestExpire(current); return@LaunchedEffect }
@@ -130,7 +132,8 @@ internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean
             current.kind == ReaderCommandKind.EDGE -> 1700L
             else -> 2500L
         }
-        delay(manager?.calculateRecommendedTimeoutMillis(timeout, containsIcons = desktop,
+        delay(manager?.calculateRecommendedTimeoutMillis(timeout,
+            containsIcons = desktop || canReturn || current.kind == ReaderCommandKind.COLLECTION,
             containsText = true, containsControls = canReturn) ?: timeout)
         latestExpire(current)
     }
@@ -144,9 +147,9 @@ internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean
         exit = if (desktop && motion) exit + slideOutVertically(tween(MangaMotion.Quick)) { -it / 9 } else exit) {
         val displayed = shown ?: return@AnimatedVisibility
         val kind = displayed.kind
-        val showReturn = desktop && kind == ReaderCommandKind.POSITION && onReturn != null
+        val showReturn = kind == ReaderCommandKind.POSITION && onReturn != null
         val input = if (desktop) Modifier.hoverable(interaction).onFocusChanged { focused = it.hasFocus }
-            .focusGroup().motionInputGate(present) else Modifier
+            .focusGroup().motionInputGate(present) else Modifier.motionInputGate(present)
         LiquidGlassSurface(backdrop, Modifier.widthIn(max = 386.dp).then(input),
             role = GlassSurfaceRole.POPOVER, cornerRadius = 16.dp, softCard = true) {
             Row(Modifier.padding(start = 13.dp, end = if (showReturn) 3.dp else 13.dp,
@@ -166,9 +169,12 @@ internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean
                 Text(displayed.text, Modifier.weight(1f, fill = false).semantics { liveRegion = LiveRegionMode.Polite },
                     color = colors.onSurface, style = MaterialTheme.typography.bodySmall,
                     maxLines = if (desktop) 3 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
-                if (showReturn && onReturn != null) MotionIconButton(onClick = onReturn, enabled = present,
-                    modifier = Modifier.size(38.dp), tooltip = "返回刚才的位置") {
-                    Icon(Icons.AutoMirrored.Rounded.Undo, "返回刚才的位置", Modifier.size(17.dp))
+                if (showReturn && onReturn != null) key(displayed, returnPage) {
+                    val label = returnPage?.let { "返回第 ${it + 1} 页的原位置" } ?: "返回刚才的位置"
+                    MotionIconButton(onClick = onReturn, enabled = present,
+                        modifier = Modifier.size(48.dp), tooltip = label) {
+                        Icon(Icons.AutoMirrored.Rounded.Undo, label, Modifier.size(19.dp))
+                    }
                 }
             }
         }

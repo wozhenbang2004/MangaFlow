@@ -30,6 +30,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -74,6 +75,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -125,16 +127,25 @@ internal fun DownloadBookRow(
     onInspect: ((DownloadEntry) -> Unit)? = null,
     enhancementTasks: DownloadEnhancements = emptyMap(),
     onFind: (() -> Unit)? = null,
+    commandEntries: List<DownloadEntry> = entries,
+    resumeLabel: String? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
+    val progress = remember(entries) { DownloadWorkProgress(entries) }
+    val observedTask = progress.observed
+    // Snapshot the status target when the menu opens, even if a sibling takes over the row.
+    val menuTarget = if (desktop && onInspect != null) remember { mutableStateOf<DownloadEntry?>(null) } else null
     val actions = buildList {
-        add(DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories, onClick = onRead))
+        add(DesktopMenuAction(if (resumeLabel != null) "继续阅读" else "阅读",
+            icon = Icons.Outlined.AutoStories, onClick = onRead))
         onDetails?.let { add(DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = it)) }
         if (inspectMode || entries.size > 1) add(DesktopMenuAction(
             if (inspectMode) "查看章节" else if (expanded) "收起章节" else "展开章节",
             icon = Icons.Outlined.ViewList, onClick = onExpand))
-        if (onInspect != null) downloadObservedEntry(entries)?.let { task ->
-            add(DesktopMenuAction("下载状态与线路", icon = Icons.Outlined.Timeline, onClick = { onInspect(task) }))
+        if (onInspect != null) {
+            add(DesktopMenuAction("下载状态与线路", icon = Icons.Outlined.Timeline, onClick = {
+                if (menuTarget == null) onInspect(observedTask) else menuTarget.value?.let(onInspect)
+            }))
         }
         add(DesktopMenuAction("选择下载", icon = Icons.Outlined.CheckBox, onClick = onManage))
         onRemove?.let { add(DesktopMenuAction("删除下载", icon = Icons.Outlined.DeleteOutline, destructive = true, onClick = it)) }
@@ -142,7 +153,11 @@ internal fun DownloadBookRow(
     val manga = entries.first().manga
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    val coverBounds = if (inspectMode) Modifier.size(42.dp, 58.dp) else Modifier.size(52.dp, 74.dp)
+    val coverBounds = when {
+        inspectMode -> Modifier.size(46.dp, 66.dp)
+        desktop -> Modifier.size(60.dp, 84.dp)
+        else -> Modifier.size(52.dp, 74.dp)
+    }
     val coverFrame = coverBounds.desktopGlyphMotion(interaction, active && !managing, GlyphMotion.Cover)
         .mangaCoverCard(if (inspectMode) 6.dp else 9.dp, shadowRadius = if (inspectMode) 2.dp else 6.dp)
     val chosen = if (managing) selected else expanded
@@ -164,107 +179,136 @@ internal fun DownloadBookRow(
     }
     // A running transfer takes precedence in the live summary. Keep a failed sibling reachable too.
     val failed = if (entries.size > 1 && !managing && onInspect != null)
-        entries.firstOrNull { it.status == DownloadStatus.FAILED } else null
-    val mixedFailure = failed?.takeIf { downloadObservedEntry(entries)?.status != DownloadStatus.FAILED }
+        progress.failed else null
+    val mixedFailure = failed?.takeIf { observedTask.status != DownloadStatus.FAILED }
     val rotation = animateFloatAsState(if (expanded && !inspectMode) 180f else 0f,
         if (active && LocalMotionEnabled.current) spring(MangaMotion.SwitchDamping, MangaMotion.SwitchStiffness) else snap(),
         label = "download-book-disclosure")
-    DesktopContextMenuArea(if (active) actions else emptyList()) {
-    Column(Modifier.motionInputGate(active)) {
-        Row(Modifier.fillMaxWidth().then(directoryRow).combinedClickable(
-            enabled = active, role = Role.Button,
-            interactionSource = interaction, indication = null,
-            onClickLabel = if (managing) "选择这部作品的章节" else if (inspectMode) "查看作品下载" else "继续阅读 ${manga.title}",
-            onClick = if (managing) onSelect else if (inspectMode) onExpand else onRead,
-            onDoubleClick = if (inspectMode && !managing) onRead else null,
-            onLongClickLabel = "管理这部作品的下载", onLongClick = onManage,
-        ).motionPress(interaction, pressedScale = .99f).padding(horizontal = if (inspectMode) 8.dp else 0.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            if (manga.sourceUrl == LOCAL_SOURCE_URL) {
-                AsyncImage(manga.coverUrl, null, contentScale = ContentScale.Crop,
-                    modifier = coverFrame
-                        .background(colors.surfaceVariant))
-            } else {
-                MangaCover(manga, repository, coverFrame,
-                    scale = ContentScale.Crop)
-            }
-            Spacer(Modifier.width(13.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), fontSize = if (inspectMode) 15.sp else 17.sp,
-                    lineHeight = if (inspectMode) 21.sp else 23.sp, fontWeight = FontWeight.SemiBold,
-                    color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (inspectMode) {
-                    val complete = entries.count { it.status == DownloadStatus.COMPLETED }
-                    val observed = downloadObservedEntry(entries)
-                    val phase = observed?.takeUnless { complete == entries.size }?.let {
-                        downloadTransferPhaseLabel(it, downloadObservationTime(entries, active))
-                    }
-                    Text(mangaNumberText(listOfNotNull(phase, "$complete/${entries.size} 话已保存").joinToString(" · ")),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (observed?.status == DownloadStatus.FAILED)
-                            colors.error else colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                } else DownloadInlineTransferSummary(entries, active, if (managing) null else onInspect)
-                DownloadProgressLine(entries)
-                if (!inspectMode) DownloadEnhancementSummary(entries, enhancementTasks, if (managing) null else onInspect)
-            }
-            val transfer: @Composable () -> Unit = {
-                if (managing) DownloadSelection(selected, active, onSelect)
-                else DownloadTransferAction(entries, refreshingIds, active, onPause, onRetry)
-            }
-            val disclosure: @Composable () -> Unit = {
-                if (!inspectMode && entries.size > 1) {
-                    val label = if (expanded) "收起章节" else "展开 ${entries.size} 话"
-                    MotionIconButton(onClick = onExpand, enabled = active, tooltip = label,
-                        modifier = Modifier.size(if (desktop) 36.dp else 48.dp).semantics {
-                            stateDescription = if (expanded) "已展开" else "已收起"
-                        }) {
-                        Icon(Icons.Outlined.KeyboardArrowDown, label,
-                            Modifier.size(20.dp).graphicsLayer { rotationZ = rotation.value }, tint = colors.onSurfaceVariant)
-                    }
-                }
-            }
-            if (desktop) {
-                transfer()
-                if (onFind != null) MotionIconButton(onClick = onFind, enabled = active, tooltip = "查找章节",
-                    modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Outlined.Search, "查找章节", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-                }
-                disclosure()
-                if (!inspectMode && onDetails != null) MotionIconButton(onClick = onDetails, modifier = Modifier.size(36.dp),
-                    enabled = active, tooltip = "详情与目录") {
-                    Icon(Icons.AutoMirrored.Outlined.MenuBook, "详情与目录", Modifier.size(17.dp))
-                }
-                DesktopMoreButton(actions, "作品下载操作")
-            } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                // One action column leaves 48–96 dp more room for the title and the live page count.
-                transfer()
-                disclosure()
-            }
-        }
-        if (mixedFailure != null || !desktop && onFind != null) FlowRow(
-            Modifier.fillMaxWidth().padding(start = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
-            if (mixedFailure != null && onInspect != null) key(mixedFailure.id, mixedFailure.createdAt, mixedFailure.progress.generation) {
-                val count = entries.count { it.status == DownloadStatus.FAILED }
-                MotionTextButton(onClick = { onInspect(mixedFailure) }, enabled = active,
-                    modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 5.dp)) {
-                    Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = colors.error)
-                    Text("$count 话失败 · 查看原因", Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium,
-                        color = colors.error)
-                }
-            }
-            if (!desktop && onFind != null) MotionTextButton(onClick = onFind, enabled = active,
-                modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 5.dp)) {
-                Icon(Icons.Outlined.Search, null, Modifier.size(17.dp))
-                Text("查找章节", Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelLarge)
-            }
-        }
-        // Multi-chapter failures belong to their disclosed chapter rows; do not copy every
-        // complete error into the collapsed book or grow one failure row per work.
-        if (!managing && onInspect == null && entries.size == 1 && entries.first().error.isNotBlank())
-            DownloadFailureDetails(entries.first().error, Modifier.padding(start = 65.dp))
-
+    val workMenu: @Composable () -> Unit = {
+        DesktopMoreButton(actions, "作品下载操作", onExpandedChange = { isOpen ->
+            if (isOpen) menuTarget?.value = observedTask
+        })
     }
+    val layout: @Composable (Boolean) -> Unit = { wrapTools ->
+        val disclosure: @Composable () -> Unit = {
+            if (!inspectMode && entries.size > 1) {
+                val label = if (expanded) "收起章节" else "展开 ${entries.size} 话"
+                MotionIconButton(onClick = onExpand, enabled = active, tooltip = label,
+                    modifier = Modifier.size(if (desktop) 36.dp else 48.dp).semantics {
+                        stateDescription = if (expanded) "已展开" else "已收起"
+                    }) {
+                    Icon(Icons.Outlined.KeyboardArrowDown, label,
+                        Modifier.size(20.dp).graphicsLayer { rotationZ = rotation.value }, tint = colors.onSurfaceVariant)
+                }
+            }
+        }
+        val secondaryTools: @Composable () -> Unit = {
+            if (onFind != null) MotionIconButton(onClick = onFind, enabled = active, tooltip = "查找章节",
+                modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Outlined.Search, "查找章节", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+            }
+            disclosure()
+            if (!inspectMode && onDetails != null) MotionIconButton(onClick = onDetails, modifier = Modifier.size(36.dp),
+                enabled = active, tooltip = "详情与目录") {
+                Icon(Icons.AutoMirrored.Outlined.MenuBook, "详情与目录", Modifier.size(17.dp))
+            }
+        }
+        Column(Modifier.fillMaxWidth().motionInputGate(active)) {
+            Row(Modifier.fillMaxWidth().then(directoryRow).combinedClickable(
+                enabled = active, role = Role.Button,
+                interactionSource = interaction, indication = null,
+                onClickLabel = if (managing) "选择这部作品的章节" else if (inspectMode) "查看作品下载" else if (resumeLabel != null) "继续阅读 ${manga.title}" else "阅读 ${manga.title}",
+                onClick = if (managing) onSelect else if (inspectMode) onExpand else onRead,
+                onDoubleClick = if (inspectMode && !managing) onRead else null,
+                onLongClickLabel = "管理这部作品的下载", onLongClick = onManage,
+            ).motionPress(interaction, pressedScale = .99f).padding(horizontal = if (inspectMode) 8.dp else 0.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                if (manga.sourceUrl == LOCAL_SOURCE_URL) {
+                    AsyncImage(manga.coverUrl, null, contentScale = ContentScale.Crop,
+                        modifier = coverFrame
+                            .background(colors.surfaceVariant))
+                } else {
+                    MangaCover(manga, repository, coverFrame,
+                        scale = ContentScale.Crop)
+                }
+                Spacer(Modifier.width(13.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), fontSize = if (inspectMode) 15.sp else 17.sp,
+                        lineHeight = if (inspectMode) 21.sp else 23.sp, fontWeight = FontWeight.SemiBold,
+                        color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (inspectMode) {
+                        val complete = progress.saved
+                        val observed = observedTask
+                        if (complete < entries.size) {
+                            val phase = downloadTransferPhaseLabel(observed, downloadObservationClock(observed, active).value)
+                            Text(mangaNumberText(phase), style = MaterialTheme.typography.labelMedium,
+                                color = downloadStatusColor(downloadDisplayStatus(observed)),
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        val saved = when {
+                            complete == entries.size -> "已保存 $complete 话 · ${downloadBytes(progress.savedBytes)}"
+                            progress.transferring > 1 -> "${progress.transferring} 话传输中 · 已保存 $complete/${entries.size} 话"
+                            else -> "$complete/${entries.size} 话已保存"
+                        }
+                        Text(mangaNumberText(saved), style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant)
+                    } else DownloadInlineTransferSummary(entries, progress, active, if (managing) null else onInspect)
+                    if (progress.transferring == 1) DownloadProgressLine(observedTask)
+                    if (!inspectMode && !managing && resumeLabel != null) Text(mangaNumberText(resumeLabel),
+                        style = MaterialTheme.typography.labelMedium, color = colors.primary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!inspectMode) DownloadEnhancementSummary(entries, enhancementTasks, if (managing) null else onInspect)
+                }
+                val transfer: @Composable () -> Unit = {
+                    if (managing) DownloadSelection(selected, active, onSelect)
+                    else DownloadTransferAction(commandEntries, progress, refreshingIds, active, onPause, onRetry)
+                }
+                if (desktop && !inspectMode && !wrapTools) {
+                    transfer()
+                    secondaryTools()
+                    workMenu()
+                } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    // Keep the primary action in reach, even in a narrow desktop directory.
+                    transfer()
+                    if (desktop) workMenu() else disclosure()
+                }
+            }
+            if (wrapTools && (entries.size > 1 || onDetails != null || onFind != null)) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
+                    secondaryTools()
+                }
+            }
+            if (mixedFailure != null || !desktop && onFind != null) FlowRow(
+                Modifier.fillMaxWidth().padding(start = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
+                if (mixedFailure != null && onInspect != null) key(DownloadRunIdentity(mixedFailure)) {
+                    val count = progress.failureCount
+                    MotionTextButton(onClick = { onInspect(mixedFailure) }, enabled = active,
+                        modifier = Modifier.heightIn(min = if (desktop) 44.dp else 48.dp), contentPadding = PaddingValues(horizontal = 5.dp)) {
+                        Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = colors.error)
+                        Text("$count 话失败 · 查看原因", Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium,
+                            color = colors.error)
+                    }
+                }
+                if (!desktop && onFind != null) MotionTextButton(onClick = onFind, enabled = active,
+                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 5.dp)) {
+                    Icon(Icons.Outlined.Search, null, Modifier.size(17.dp))
+                    Text("查找章节", Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelLarge)
+                }
+            }
+            // Multi-chapter failures belong to their disclosed chapter rows; do not copy every
+            // complete error into the collapsed book or grow one failure row per work.
+            if (!managing && onInspect == null && entries.size == 1 && entries.first().error.isNotBlank())
+                DownloadFailureDetails(entries.first().error, Modifier.padding(start = 65.dp))
+        }
+    }
+    DesktopContextMenuArea(if (active) actions else emptyList(),
+        onMenuOpened = menuTarget?.let { target -> { target.value = observedTask } }) {
+        // Only the single-column desktop layout needs to measure secondary toolbar space.
+        if (desktop && !inspectMode) BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val textScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            layout(maxWidth < 270.dp + 192.dp * textScale)
+        } else layout(false)
     }
 }
 
@@ -289,15 +333,20 @@ internal fun DownloadChapterRow(
     onContextSelect: ((DownloadEntry) -> Unit)? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
+    val chapter = listOf(entry)
+    val progress = remember(entry) { DownloadWorkProgress(chapter) }
+    // A refreshed row can have the same ID but no longer be the task shown at menu opening.
+    val menuTarget = if (onContextSelect != null || desktop && onInspect != null)
+        remember { mutableStateOf<DownloadEntry?>(null) } else null
     val selectAction = DesktopMenuAction("选择这一话", icon = Icons.Outlined.CheckBox, onClick = onManage)
     val actions = buildList {
         add(DesktopMenuAction("阅读这一话", icon = Icons.Outlined.AutoStories, onClick = onRead))
-        if (onInspect != null) add(DesktopMenuAction("下载状态与线路", icon = Icons.Outlined.Timeline, onClick = { onInspect(entry) }))
+        if (onInspect != null) add(DesktopMenuAction("下载状态与线路", icon = Icons.Outlined.Timeline, onClick = {
+            if (menuTarget == null) onInspect(entry) else menuTarget.value?.let(onInspect)
+        }))
         add(selectAction)
         onRemove?.let { add(DesktopMenuAction("删除这一话", icon = Icons.Outlined.DeleteOutline, destructive = true, onClick = it)) }
     }
-    // A refreshed row can have the same ID but no longer be the task shown at menu opening.
-    val menuTarget = if (onContextSelect != null) remember { mutableStateOf<DownloadEntry?>(null) } else null
     val contextActions = if (onContextSelect == null || menuTarget == null) actions else actions.map { action ->
         if (action === selectAction) action.copy(onClick = { menuTarget.value?.let(onContextSelect) }) else action
     }
@@ -327,15 +376,14 @@ internal fun DownloadChapterRow(
                 if (alignedStatus) Text(source, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 else {
-                    DownloadInlineTransferSummary(listOf(entry), active, if (managing) null else onInspect, source, statusFocus)
-                    DownloadProgressLine(listOf(entry))
-                    DownloadEnhancementSummary(listOf(entry), enhancementTasks, if (managing) null else onInspect)
+                    DownloadInlineTransferSummary(chapter, progress, active, if (managing) null else onInspect, source, statusFocus)
+                    DownloadProgressLine(entry)
+                    DownloadEnhancementSummary(chapter, enhancementTasks, if (managing) null else onInspect)
                 }
             }
-            if (alignedStatus) {
-                val stats = listOf(entry)
-                val now = downloadObservationTime(stats, active)
-                val inspector = remember(entry.id) { MutableInteractionSource() }
+            if (alignedStatus) key(DownloadRunIdentity(entry)) {
+                val now = downloadObservationClock(entry, active).value
+                val inspector = remember { MutableInteractionSource() }
                 Column(Modifier.weight(1f).heightIn(min = 44.dp)
                     .then(if (statusFocus != null) Modifier.focusRequester(statusFocus) else Modifier)
                     .then(if (onInspect != null && !managing)
@@ -347,16 +395,18 @@ internal fun DownloadChapterRow(
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     val bytes = if (entry.status == DownloadStatus.COMPLETED) downloadBytes(entry.downloadedBytes)
                         else downloadTransferByteLabel(entry, now)
-                    Text(mangaNumberText(listOf(downloadPageProgress(stats), bytes).filter { it.isNotBlank() }.joinToString(" · ")),
+                    Text(mangaNumberText(listOf(progress.pageProgress, bytes).filter { it.isNotBlank() }.joinToString(" · ")),
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    DownloadProgressLine(stats)
+                    DownloadProgressLine(entry)
                 }
             }
             if (managing) DownloadSelection(selected, active, onSelect)
-            else DownloadTransferAction(listOf(entry), refreshingIds, active, { group -> group.forEach(onPause) }, { group -> group.forEach(onRetry) })
-            if (desktop) DesktopMoreButton(actions, "章节下载操作")
+            else DownloadTransferAction(chapter, progress, refreshingIds, active, { group -> group.forEach(onPause) }, { group -> group.forEach(onRetry) })
+            if (desktop) DesktopMoreButton(contextActions, "章节下载操作", onExpandedChange = { isOpen ->
+                if (isOpen) menuTarget?.value = entry
+            })
         }
-        if (alignedStatus) DownloadEnhancementSummary(listOf(entry), enhancementTasks, if (managing) null else onInspect)
+        if (alignedStatus) DownloadEnhancementSummary(chapter, enhancementTasks, if (managing) null else onInspect)
         if (!managing && onInspect == null && entry.error.isNotBlank()) DownloadFailureDetails(entry.error)
     }
     }
@@ -398,27 +448,34 @@ private fun DownloadEnhancementSummary(entries: List<DownloadEntry>, tasks: Down
     val pairs = entries.mapNotNull { entry -> chapterEnhancementFor(entry, tasks)?.let { entry to it } }
     if (pairs.isEmpty()) return
     val observed = pairs.firstOrNull { it.second.phase in setOf(EnhancementTaskPhase.RUNNING,
-        EnhancementTaskPhase.WAITING, EnhancementTaskPhase.QUEUED) } ?: pairs.first()
+        EnhancementTaskPhase.WAITING, EnhancementTaskPhase.QUEUED) }
+        ?: pairs.firstOrNull { it.second.phase == EnhancementTaskPhase.FAILED }
+        ?: pairs.firstOrNull { it.second.phase != EnhancementTaskPhase.COMPLETED }
+        ?: pairs.first()
     val total = pairs.sumOf { it.second.totalPages.toLong() }.takeIf { pairs.all { (_, task) -> task.totalPages > 0 } }
     val completed = pairs.sumOf { it.second.completedPages.toLong() }
     val pages = if (total != null) "$completed / $total 页" else "已处理 $completed 页"
     val colors = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
-    Column(Modifier.fillMaxWidth().then(if (onInspect != null) Modifier.clickable(
-        interactionSource = interaction, indication = null, role = Role.Button,
-        onClickLabel = "查看画质增强进度", onClick = { onInspect(observed.first) })
-        .motionPress(interaction, pressedScale = .99f) else Modifier)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
-            Text(mangaNumberText("增强 $pages · ${chapterEnhancementPhase(observed.second.phase)}"),
-                style = MaterialTheme.typography.labelSmall, color = if (observed.second.phase == EnhancementTaskPhase.FAILED)
-                    colors.error else colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        if (total != null && pairs.any { it.second.phase != EnhancementTaskPhase.COMPLETED }) {
-            key(pairs.map { (_, task) -> Triple(task.id, task.generation, task.totalPages) }) {
-                ManagementProgressTrack(completed.toFloat() / total, "整章增强已完成页面", colors.primary,
-                    Modifier.fillMaxWidth().padding(vertical = 1.dp).height(2.dp))
+    val (entry, task) = observed
+    // The highlighted task can move to a sibling while the aggregate progress still has the same owners.
+    key(DownloadRunIdentity(entry), task.content, task.id, task.generation) {
+        val interaction = remember { MutableInteractionSource() }
+        Column(Modifier.fillMaxWidth().then(if (onInspect != null) Modifier.clickable(
+            interactionSource = interaction, indication = null, role = Role.Button,
+            onClickLabel = "查看 ${entry.chapter.title} 画质增强进度", onClick = { onInspect(entry) })
+            .motionPress(interaction, pressedScale = .99f) else Modifier)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = if (platformKind == PlatformKind.DESKTOP) 44.dp else 48.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+                Text(mangaNumberText("增强 $pages · ${chapterEnhancementPhase(task.phase)}"),
+                    style = MaterialTheme.typography.labelSmall, color = if (task.phase == EnhancementTaskPhase.FAILED)
+                        colors.error else colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (total != null && pairs.any { it.second.phase != EnhancementTaskPhase.COMPLETED }) {
+                key(pairs.map { (_, item) -> Triple(item.id, item.generation, item.totalPages) }) {
+                    ManagementProgressTrack(completed.toFloat() / total, "整章增强已完成页面", colors.primary,
+                        Modifier.fillMaxWidth().padding(vertical = 1.dp).height(2.dp))
+                }
             }
         }
     }
@@ -428,22 +485,23 @@ private fun DownloadEnhancementSummary(entries: List<DownloadEntry>, tasks: Down
 @Composable
 private fun DownloadInlineTransferSummary(
     entries: List<DownloadEntry>,
+    progress: DownloadWorkProgress,
     active: Boolean,
     onInspect: ((DownloadEntry) -> Unit)?,
     source: String? = null,
     statusFocus: FocusRequester? = null,
 ) {
-    val entry = downloadObservedEntry(entries) ?: return
-    val now = downloadObservationTime(entries, active)
+    val entry = progress.observed
+    val now = downloadObservationClock(entry, active).value
     val colors = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
-    val saved = entries.count { it.status == DownloadStatus.COMPLETED }
+    val saved = progress.saved
     val allSaved = saved == entries.size
     val signal = downloadStatusColor(downloadDisplayStatus(entry))
     val phase = downloadTransferPhaseLabel(entry, now)
     val status = when {
         entries.size == 1 -> phase
         allSaved -> "已保存 $saved 话"
+        progress.transferring > 1 -> "${progress.transferring} 话传输中 · ${entry.chapter.title}"
         else -> "$phase · ${entry.chapter.title}"
     }
     val scope = source ?: when {
@@ -451,26 +509,39 @@ private fun DownloadInlineTransferSummary(
         allSaved -> null
         else -> "$saved/${entries.size} 话已保存"
     }
-    val bytes = if (allSaved) downloadBytes(entries.sumOf { it.downloadedBytes }) else downloadTransferByteLabel(entry, now)
-    val detail = listOfNotNull(downloadPageProgress(entries), scope, bytes).filter(String::isNotBlank).joinToString(" · ")
-    Column(Modifier.fillMaxWidth().heightIn(min = if (allSaved) 44.dp else 52.dp)
-        .then(if (statusFocus != null) Modifier.focusRequester(statusFocus) else Modifier)
-        .then(if (onInspect != null)
-        Modifier.clickable(interactionSource = interaction, indication = null, role = Role.Button,
-            onClickLabel = "查看 ${entry.chapter.title} 下载状态与线路", onClick = { onInspect(entry) })
-            .motionPress(interaction, pressedScale = .99f) else Modifier),
-        verticalArrangement = Arrangement.Center) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Box(Modifier.size(5.dp).background(signal, RoundedCornerShape(50)))
-            Text(mangaNumberText(status), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
-                color = if (entry.status == DownloadStatus.FAILED) colors.error else colors.onSurface,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (onInspect != null) Icon(Icons.Outlined.Info, null, Modifier.size(12.dp),
-                tint = colors.onSurfaceVariant.copy(alpha = .7f))
+    val bytes = when {
+        allSaved -> downloadBytes(progress.savedBytes)
+        progress.transferring > 1 -> downloadTransferByteLabel(entry, now).takeIf { it.isNotBlank() }?.let { "本话 $it" }
+        else -> downloadTransferByteLabel(entry, now)
+    }
+    val detail = listOfNotNull(progress.pageProgress, scope, bytes).filter(String::isNotBlank).joinToString(" · ")
+    // A sibling taking over the live summary cancels any press that belonged to the old task.
+    key(DownloadRunIdentity(entry)) {
+        val interaction = remember { MutableInteractionSource() }
+        val targetHeight = when {
+            !allSaved -> 52.dp
+            platformKind == PlatformKind.DESKTOP -> 44.dp
+            else -> 48.dp
         }
-        Text(mangaNumberText(detail), Modifier.padding(top = 3.dp), style = MaterialTheme.typography.bodySmall,
-            color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Column(Modifier.fillMaxWidth().heightIn(min = targetHeight)
+            .then(if (statusFocus != null) Modifier.focusRequester(statusFocus) else Modifier)
+            .then(if (onInspect != null)
+            Modifier.clickable(interactionSource = interaction, indication = null, role = Role.Button,
+                onClickLabel = "查看 ${entry.chapter.title} 下载状态与线路", onClick = { onInspect(entry) })
+                .motionPress(interaction, pressedScale = .99f) else Modifier),
+            verticalArrangement = Arrangement.Center) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(Modifier.size(5.dp).background(signal, RoundedCornerShape(50)))
+                Text(mangaNumberText(status), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                    color = if (entry.status == DownloadStatus.FAILED) colors.error else colors.onSurface,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (onInspect != null) Icon(Icons.Outlined.Info, null, Modifier.size(12.dp),
+                    tint = colors.onSurfaceVariant.copy(alpha = .7f))
+            }
+            Text(mangaNumberText(detail), Modifier.padding(top = 3.dp), style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
@@ -512,17 +583,6 @@ private fun DownloadFailureDetails(message: String, modifier: Modifier = Modifie
     }
 }
 
-private fun downloadPageProgress(entries: List<DownloadEntry>): String {
-    val completed = entries.sumOf { it.completedPages.toLong() }
-    val total = entries.sumOf { it.totalPages.toLong() }
-    return when {
-        entries.any { it.totalPages <= 0 } -> if (completed > 0) "已保存 $completed 页" else "页数待获取"
-        // Restored file counts can arrive before the stored completion status is reconciled.
-        entries.all { it.status == DownloadStatus.COMPLETED && it.completedPages >= it.totalPages } -> "$total 页"
-        else -> "$completed/$total 页"
-    }
-}
-
 @Composable
 private fun DownloadSelection(selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
@@ -549,20 +609,18 @@ private fun DownloadSelection(selected: Boolean, enabled: Boolean, onClick: () -
 
 /** Transfer state retains its current pause/source-refresh/retry behavior, now without a full row menu. */
 @Composable
-private fun DownloadTransferAction(entries: List<DownloadEntry>, refreshingIds: Set<String>, active: Boolean,
+private fun DownloadTransferAction(entries: List<DownloadEntry>, progress: DownloadWorkProgress, refreshingIds: Set<String>, active: Boolean,
     onPause: (List<DownloadEntry>) -> Unit, onRetry: (List<DownloadEntry>) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val finished = entries.all { it.status == DownloadStatus.COMPLETED }
-    val pausable = entries.filter { !it.needsSourceRefresh && (it.status == DownloadStatus.RUNNING ||
-        it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.WAITING) }
-    // A mixed work can contain deliberately paused chapters. Retrying a failure must leave those paused.
-    val recoverable = entries.filter { it.status != DownloadStatus.COMPLETED && it.manga.sourceUrl != LOCAL_SOURCE_URL }
-    val failed = recoverable.filter { it.status == DownloadStatus.FAILED || it.needsSourceRefresh && it.status != DownloadStatus.PAUSED }
-    val retryable = failed.ifEmpty { recoverable }
-    val busy = (if (pausable.isNotEmpty()) pausable else retryable).any { it.id in refreshingIds }
+    val finished = progress.saved == entries.size
+    val plan = if (finished) null else remember(entries, refreshingIds) { DownloadTransferPlan(entries, refreshingIds) }
+    val pausable = plan?.pause.orEmpty()
+    // Never continue deliberately paused chapters as a side effect of retrying their siblings.
+    val retryable = plan?.retry.orEmpty().ifEmpty { plan?.resume.orEmpty() }
+    val busy = pausable.isEmpty() && retryable.isEmpty() && (plan?.refreshing ?: 0) > 0
     val state = when {
         finished -> CompactDownloadState.COMPLETE
-        pausable.any { it.status == DownloadStatus.RUNNING } -> CompactDownloadState.DOWNLOADING
+        plan?.running == true -> CompactDownloadState.DOWNLOADING
         pausable.isNotEmpty() -> CompactDownloadState.WAITING
         retryable.any { it.needsSourceRefresh || it.status == DownloadStatus.FAILED } -> CompactDownloadState.ERROR
         retryable.isNotEmpty() -> CompactDownloadState.PAUSED
@@ -625,7 +683,7 @@ private fun DownloadTransferAction(entries: List<DownloadEntry>, refreshingIds: 
         else -> "继续"
     }
     val label = if (targets.size > 1) "$verb ${targets.size} 话" else "$verb ${targets.first().chapter.title}"
-    key(verb, targets.map { Triple(it.id, it.createdAt, it.progress.generation) }) {
+    key(verb, targets.map(::DownloadRunIdentity)) {
         MotionIconButton(onClick = {
             if (motion) scope.launch {
                 tap.snapTo(0f)
@@ -634,35 +692,41 @@ private fun DownloadTransferAction(entries: List<DownloadEntry>, refreshingIds: 
             if (pausable.isNotEmpty()) onPause(targets) else onRetry(targets)
         }, modifier = frame, enabled = active, tooltip = label) {
             if (state == CompactDownloadState.WAITING) Icon(Icons.Outlined.Pause, label, glyph.size(20.dp), tint = accent)
-            else CompactDownloadIcon(state, downloadKnownProgress(entries), modifier = glyph, contentDescription = label,
+            else CompactDownloadIcon(state, progress.knownFraction, modifier = glyph, contentDescription = label,
                 tint = accent)
         }
     }
 }
 
 @Composable
-internal fun DownloadProgressLine(entries: List<DownloadEntry>) {
-    val knownProgress = downloadCurrentPageFraction(entries) ?: return
-    val observed = downloadObservedEntry(entries) ?: return
+internal fun DownloadProgressLine(observed: DownloadEntry) {
+    val knownProgress = downloadCurrentPageFraction(observed) ?: return
     val page = observed.progress
     val total = page.expectedBytes ?: return
     val percent = measuredTransferPercent(page.receivedBytes, total)
     key(observed.id, observed.createdAt, page.pageIndex, page.generation, page.transferId, total) {
-        Row(Modifier.fillMaxWidth().padding(bottom = 3.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        val caption = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
+        val slot = metricSlotWidth(mangaNumberText("当前页 100%"), caption)
+        val track: @Composable (Modifier) -> Unit = { modifier ->
             ManagementProgressTrack(knownProgress, "当前图片接收进度", mangaStatusColors().activity,
-                Modifier.weight(1f).height(3.dp).semantics { stateDescription = "$percent%" }, interpolateSteps = false)
-            val caption = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
-            Text(mangaNumberText("当前页 $percent%"),
-                Modifier.width(metricSlotWidth(mangaNumberText("当前页 100%"), caption)).clearAndSetSemantics {},
+                modifier.height(3.dp).semantics { stateDescription = "$percent%" }, interpolateSteps = false)
+        }
+        val label: @Composable (Modifier) -> Unit = { modifier ->
+            Text(mangaNumberText("当前页 $percent%"), modifier.clearAndSetSemantics {},
                 textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                style = caption, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                style = caption, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 3.dp)) {
+            if (maxWidth < slot + 55.dp) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    track(Modifier.fillMaxWidth())
+                    label(Modifier.fillMaxWidth())
+                }
+            } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                track(Modifier.weight(1f))
+                label(Modifier.width(slot))
+            }
         }
     }
-}
-
-private fun downloadKnownProgress(entries: List<DownloadEntry>): Float? {
-    if (entries.isEmpty() || entries.any { it.totalPages <= 0 }) return null
-    val total = entries.sumOf { it.totalPages.toLong() }
-    return (entries.sumOf { it.completedPages.toLong() }.toFloat() / total).coerceIn(0f, 1f)
 }

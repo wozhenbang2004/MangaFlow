@@ -13,6 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.drawText
@@ -25,6 +26,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Canvas
@@ -50,6 +53,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -93,6 +98,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.ReadingActivity
 import dev.mangaflow.ui.motion.MotionBottomSheet
+import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -111,6 +117,62 @@ private enum class ReadingPeriod(val label: String) {
     DAY("今天"), WEEK("本周"), MONTH("本月"), YEAR("今年"), ALL("全部"),
 }
 
+/** One pass over work logs serves the calendar, selection and period summary. */
+private class ReadingCalendar(activity: List<ReadingActivity>, today: LocalDate) {
+    val millis = mutableMapOf<String, Long>()
+    val books = mutableMapOf<String, Int>()
+    val dates: List<LocalDate>
+
+    init {
+        for (entry in activity) for ((date, duration) in entry.days) {
+            if (duration <= 0L) continue
+            millis[date] = (millis[date] ?: 0L) + duration
+            books[date] = (books[date] ?: 0) + 1
+        }
+        dates = millis.keys.mapNotNull { key ->
+            runCatching { LocalDate.parse(key) }.getOrNull()?.takeIf { it <= today && it.toString() == key }
+        }.sorted()
+    }
+
+    fun adjacent(day: LocalDate, start: LocalDate, previous: Boolean): LocalDate? {
+        val hit = dates.binarySearch(day)
+        val index = if (hit < 0) -(hit + 1) else hit
+        val target = when {
+            previous -> index - 1
+            hit >= 0 -> index + 1
+            else -> index
+        }
+        return dates.getOrNull(target)?.takeIf { it >= start }
+    }
+
+    fun highlights(start: LocalDate): ReadingHighlights {
+        var previous: LocalDate? = null
+        var streak = 0
+        var longest = 0
+        var active = 0
+        var peak: LocalDate? = null
+        var maximum = 0L
+        for (date in dates) {
+            if (date < start) continue
+            active++
+            streak = if (previous != null && daysBetween(previous, date) == 1L) streak + 1 else 1
+            longest = maxOf(longest, streak)
+            previous = date
+            val duration = millis.getValue(date.toString())
+            // Ascending dates choose the latest day when two totals tie.
+            if (duration >= maximum) {
+                peak = date
+                maximum = duration
+            }
+        }
+        return ReadingHighlights(active, longest, peak, maximum)
+    }
+}
+
+private data class RankedWork(val entry: ReadingActivity, val duration: Long)
+
+private data class ReadingHighlights(val active: Int, val longest: Int, val peak: LocalDate?, val peakMillis: Long)
+
 /** The chosen date range owns the time summary, actual daily heatmap and work ranking. */
 @Composable
 internal fun ReadingStatsSheet(
@@ -123,11 +185,8 @@ internal fun ReadingStatsSheet(
     var periodIndex by remember { mutableIntStateOf(ReadingPeriod.YEAR.ordinal) }
     val period = ReadingPeriod.entries[periodIndex]
     val today = localToday()
-    val earliest = remember(activity, today) {
-        activity.asSequence().flatMap { it.days.keys.asSequence() }.distinct()
-            .mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
-            .filter { !it.isAfter(today) }.minOrNull() ?: today
-    }
+    val calendarData = remember(activity, today) { ReadingCalendar(activity, today) }
+    val earliest = calendarData.dates.firstOrNull() ?: today
     val rangeStart = when (period) {
         ReadingPeriod.DAY -> today
         ReadingPeriod.WEEK -> today.minusDays(today.dayOfWeek.isoDayNumber - 1L)
@@ -137,34 +196,28 @@ internal fun ReadingStatsSheet(
     }
     // A hover only previews the cell. An explicit date selection owns both totals and ranking.
     var focusedDay by remember(period, rangeStart, today) { mutableStateOf<LocalDate?>(null) }
+    var showPeakRanking by remember(period, rangeStart, today) { mutableStateOf(false) }
     val day = focusedDay
     val rangeLabel = if (day != null) readingHistoryDay(day, today) else period.label
     val since = (day ?: rangeStart).toString()
     val until = (day ?: today).toString()
-    val durations = remember(activity, period, day, since, until) {
-        activity.associate { entry ->
-            entry.manga.id to when {
-                day != null -> entry.days[since] ?: 0L
+    val ordered = remember(activity, period, day, since, until) {
+        val rows = mutableListOf<RankedWork>()
+        for (entry in activity) {
+            val duration = when {
+                day != null || period == ReadingPeriod.DAY -> entry.days[since] ?: 0L
                 period == ReadingPeriod.ALL -> entry.totalMillis
                 else -> entry.days.entries.sumOf { if (it.key >= since && it.key <= until) it.value else 0L }
             }
+            if (duration > 0L) rows.add(RankedWork(entry, duration))
+        }
+        rows.apply {
+            sortWith(compareByDescending<RankedWork> { it.duration }.thenByDescending { it.entry.lastReadAt })
         }
     }
-    val visibleTotal = remember(durations) { durations.values.sum() }
-    val activeDays = remember(activity, since, until, day, visibleTotal) {
-        if (day != null) {
-            if (visibleTotal > 0L) 1 else 0
-        } else buildSet<String> {
-            activity.forEach { entry -> entry.days.forEach { (date, millis) ->
-                if (millis > 0L && date >= since && date <= until) add(date)
-            } }
-        }.size
-    }
-    val ordered = remember(activity, durations) {
-        activity.filter { durations.getValue(it.manga.id) > 0L }
-            .sortedWith(compareByDescending<ReadingActivity> { durations.getValue(it.manga.id) }
-                .thenByDescending { it.lastReadAt })
-    }
+    val visibleTotal = remember(ordered) { ordered.sumOf { it.duration } }
+    val highlights = remember(calendarData, rangeStart) { calendarData.highlights(rangeStart) }
+    val activeDays = if (day == null) highlights.active else if (visibleTotal > 0L) 1 else 0
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     val rankMeasurer = rememberTextMeasurer()
@@ -175,7 +228,35 @@ internal fun ReadingStatsSheet(
     }
     val rankGutter = with(LocalDensity.current) { rankWidth.toDp() + 8.dp }
 
+    var journalBook by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val journal = remember(activity, journalBook) {
+        val id = journalBook
+        if (id == null) null else activity.firstOrNull { it.manga.sourceId == id.first && it.manga.id == id.second }
+    }
+    val narrowList = rememberLazyListState()
+    val wideList = rememberLazyListState()
+    val wideMetrics = rememberScrollState()
+    LaunchedEffect(period, day) { wideList.requestScrollToItem(0) }
+    LaunchedEffect(showPeakRanking, day) {
+        if (!showPeakRanking) return@LaunchedEffect
+        // Three sections precede the ranking: periods, summary and calendar.
+        narrowList.requestScrollToItem(if (day != null) 3 else 0)
+        if (day == null) showPeakRanking = false
+    }
+
     MotionBottomSheet(onDismissRequest = onDismiss, containerColor = colors.background, desktopWidth = 980.dp) { dismiss ->
+        BackHandler(journal != null) { journalBook = null }
+        if (journal != null) {
+            WorkReadingJournal(journal, period.label, rangeStart, today, repository, onBack = { journalBook = null },
+                onDay = { date ->
+                    journalBook = null
+                    focusedDay = date
+                    showPeakRanking = true
+                    narrowList.requestScrollToItem(3)
+                    wideList.requestScrollToItem(0)
+                })
+            return@MotionBottomSheet
+        }
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text("阅读统计",
@@ -184,21 +265,32 @@ internal fun ReadingStatsSheet(
             if (day != null) MotionTextButton(onClick = { focusedDay = null }) {
                 Text("返回${period.label}", maxLines = 1)
             }
-            MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp)) {
+            MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Outlined.Close, "关闭阅读统计", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
             }
         }
         val periods: @Composable () -> Unit = {
-            MotionTabs(periodIndex, ReadingPeriod.entries.map { it.label }, { focusedDay = null; periodIndex = it },
+            MotionTabs(periodIndex, ReadingPeriod.entries.map { it.label }, {
+                showPeakRanking = false
+                focusedDay = null
+                periodIndex = it
+            },
                 modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 treatment = MotionTabTreatment.Soft, controlHeight = 40.dp,
                 fontSize = 12.sp, muted = colors.onSurfaceVariant)
         }
         val summary: @Composable () -> Unit = {
             ReadingTimeSummary(visibleTotal, activeDays, ordered.size,
-                rangeLabel,
+                rangeLabel, longest = highlights.longest.takeIf { day == null && it >= 2 },
                 average = if (day == null && period != ReadingPeriod.ALL && period != ReadingPeriod.DAY)
                     visibleTotal / (daysBetween(rangeStart, today) + 1L) else null)
+            val peak = highlights.peak
+            if (day == null && rangeStart < today && peak != null) {
+                ReadingPeak(peak, today, highlights.peakMillis) {
+                    showPeakRanking = true
+                    focusedDay = peak
+                }
+            }
         }
         val calendar: @Composable () -> Unit = {
             val datePattern = if (rangeStart.year != today.year) "yyyy/M/d" else "M/d"
@@ -206,14 +298,36 @@ internal fun ReadingStatsSheet(
             Text(if (rangeStart == today) "今天" else "${formatUiDate(rangeStart, format)} – ${formatUiDate(today, format)}",
                 color = colors.onSurfaceVariant, fontSize = 11.sp,
                 modifier = Modifier.padding(bottom = 8.dp))
-            ReadingHeatmap(activity, rangeStart, today, day) { date ->
-                if (rangeStart < today) focusedDay = date
+            ReadingHeatmap(calendarData, rangeStart, today, day) { date ->
+                if (rangeStart < today) {
+                    showPeakRanking = false
+                    focusedDay = date
+                }
             }
         }
         val ranks: LazyListScope.() -> Unit = {
-            if (ordered.isNotEmpty()) item(key = "ranking-heading") {
-                Text("${rangeLabel}排行", color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(top = 22.dp, bottom = 6.dp))
+            if (day != null || ordered.isNotEmpty()) item(key = "ranking-heading") {
+                Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("${rangeLabel}排行", Modifier.weight(1f), color = colors.onSurface,
+                        style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (day != null && highlights.active > 0) {
+                        for (previous in listOf(true, false)) {
+                            val target = calendarData.adjacent(day, rangeStart, previous)
+                            val direction = if (previous) "上一个阅读日" else "下一个阅读日"
+                            val label = target?.let { "$direction，${readingHistoryDay(it, today)}" } ?: direction
+                            MotionIconButton(onClick = {
+                                if (target != null) {
+                                    showPeakRanking = true
+                                    focusedDay = target
+                                }
+                            }, enabled = target != null, modifier = Modifier.size(48.dp), tooltip = label) {
+                                Icon(if (previous) Icons.AutoMirrored.Outlined.ArrowBack else Icons.AutoMirrored.Outlined.ArrowForward,
+                                    label, Modifier.size(19.dp))
+                            }
+                        }
+                    }
+                }
             }
             if (ordered.isEmpty()) item(key = "empty") {
                 Row(Modifier.fillMaxWidth().padding(vertical = 24.dp),
@@ -228,10 +342,16 @@ internal fun ReadingStatsSheet(
                     }, color = colors.onSurfaceVariant, fontSize = 13.sp)
                 }
             }
-            itemsIndexed(ordered, key = { _, entry -> entry.manga.id }, contentType = { _, _ -> "time-row" }) { index, entry ->
-                val duration = durations.getValue(entry.manga.id)
+            itemsIndexed(ordered, key = { _, row ->
+                val book = row.entry.manga
+                "rank:${book.sourceId.length}:${book.sourceId}${book.id}"
+            }, contentType = { _, _ -> "time-row" }) { index, row ->
+                val (entry, duration) = row
                 val share = if (visibleTotal > 0L) (duration.toDouble() / visibleTotal).toFloat().coerceIn(0f, 1f) else 0f
-                ReadingTimeRow(entry, duration, share, index + 1, rankGutter, today, day != null, repository) {
+                ReadingTimeRow(entry, duration, share, index + 1, rankGutter, today, day != null, repository,
+                    onJournal = if (entry.days.isEmpty()) null else ({
+                        journalBook = entry.manga.sourceId to entry.manga.id
+                    })) {
                     onOpenManga(entry.manga)
                     dismiss()
                 }
@@ -244,7 +364,7 @@ internal fun ReadingStatsSheet(
                     periods()
                     Row(Modifier.weight(1f).fillMaxWidth().padding(bottom = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        val metricsScroll = rememberScrollState()
+                        val metricsScroll = wideMetrics
                         Box(Modifier.weight(1.15f).fillMaxHeight()) {
                             Column(Modifier.fillMaxSize().padding(end = 10.dp).verticalScroll(metricsScroll)) {
                                 summary()
@@ -253,22 +373,24 @@ internal fun ReadingStatsSheet(
                             DesktopVerticalScrollbar(metricsScroll, Modifier.align(Alignment.CenterEnd))
                         }
                         Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .45f)))
-                        val rankingScroll = rememberLazyListState()
-                        LaunchedEffect(period, day) { rankingScroll.scrollToItem(0) }
+                        val rankingScroll = wideList
                         Box(Modifier.weight(1f).fillMaxHeight()) {
                             LazyColumn(Modifier.fillMaxSize().padding(end = 8.dp), state = rankingScroll, content = ranks)
                             DesktopVerticalScrollbar(rankingScroll, Modifier.align(Alignment.CenterEnd))
                         }
                     }
                 }
-            } else LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 620.dp).navigationBarsPadding(),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp),
-            ) {
-                item(key = "period") { periods() }
-                item(key = "summary") { summary() }
-                item(key = "daily-time") { calendar() }
-                ranks()
+            } else {
+                val list = narrowList
+                LazyColumn(
+                    state = list, modifier = Modifier.fillMaxWidth().heightIn(max = 620.dp).navigationBarsPadding(),
+                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp),
+                ) {
+                    item(key = "period") { periods() }
+                    item(key = "summary") { summary() }
+                    item(key = "daily-time") { calendar() }
+                    ranks()
+                }
             }
         }
     }
@@ -276,7 +398,7 @@ internal fun ReadingStatsSheet(
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-private fun ReadingTimeSummary(millis: Long, activeDays: Int, books: Int, range: String, average: Long? = null) {
+private fun ReadingTimeSummary(millis: Long, activeDays: Int, books: Int, range: String, longest: Int?, average: Long?) {
     val colors = MaterialTheme.colorScheme
     val duration = mangaNumberText(readingDuration(millis))
     val display = remember(duration) {
@@ -289,16 +411,43 @@ private fun ReadingTimeSummary(millis: Long, activeDays: Int, books: Int, range:
     }
     Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 20.dp).clearAndSetSemantics {
         contentDescription = "${range}阅读 ${duration.text}，活跃 $activeDays 天，$books 部作品。" +
-            (average?.let { "日均 ${readingDuration(it)}。" } ?: "") + "仅累计前台阅读时间。"
+            (average?.let { "日均 ${readingDuration(it)}。" } ?: "") +
+            (longest?.let { "最长连续阅读 $it 天。" } ?: "") + "仅累计前台阅读时间。"
     }) {
         Text("${range}阅读", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
-        Text(display, color = colors.onSurface, fontSize = 17.sp, lineHeight = 42.sp)
+        Text(display, color = colors.primary, fontSize = 17.sp, lineHeight = 42.sp)
         FlowRow(Modifier.fillMaxWidth().padding(top = 5.dp), horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(mangaNumberText("活跃 $activeDays 天"), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             Text(mangaNumberText("$books 部作品"), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            if (longest != null) Text(mangaNumberText("最长连读 $longest 天"), color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
             if (average != null) Text(mangaNumberText("日均 ${readingDuration(average)}"), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun ReadingPeak(date: LocalDate, today: LocalDate, millis: Long, onSelect: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember(date) { MutableInteractionSource() }
+    val label = formatUiDate(date, if (date.year == today.year) "M月d日" else "yyyy/M/d")
+    val duration = readingDuration(millis)
+    key(date) {
+        Row(Modifier.fillMaxWidth().padding(bottom = 16.dp).clip(RoundedCornerShape(14.dp))
+            .background(colors.secondaryContainer)
+            .clickable(interactionSource = interaction, indication = null, role = androidx.compose.ui.semantics.Role.Button,
+                onClickLabel = "查看$label 的阅读排行", onClick = onSelect)
+            .motionPress(interaction, pressedScale = .99f)
+            .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("读得最久的一天", style = MaterialTheme.typography.labelMedium, color = colors.onSecondaryContainer)
+                Text(mangaNumberText("$label · $duration"), style = MaterialTheme.typography.titleMedium,
+                    color = colors.onSecondaryContainer)
+            }
+            Text("看排行", style = MaterialTheme.typography.labelLarge, color = colors.onSecondaryContainer)
         }
     }
 }
@@ -309,20 +458,14 @@ private fun ReadingTimeSummary(millis: Long, activeDays: Int, books: Int, range:
  */
 @Composable
 private fun ReadingHeatmap(
-    activity: List<ReadingActivity>, firstDay: LocalDate, today: LocalDate,
+    calendar: ReadingCalendar, firstDay: LocalDate, today: LocalDate,
     focusedDay: LocalDate?, onSelectDay: (LocalDate) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val density = androidx.compose.ui.platform.LocalDensity.current
     val fontScale = density.fontScale.coerceAtLeast(1f)
     val measurer = rememberTextMeasurer()
-    val daily = remember(activity) {
-        buildMap<String, Long> {
-            activity.forEach { entry -> entry.days.forEach { (date, millis) ->
-                put(date, (get(date) ?: 0L) + millis.coerceAtLeast(0L))
-            } }
-        }
-    }
+    val daily = calendar.millis
     // Monday-first, with missing dates at level zero and out-of-range padding left blank.
     val calendarStart = remember(firstDay) { firstDay.minusDays(firstDay.dayOfWeek.isoDayNumber - 1L) }
     val dayCount = daysBetween(calendarStart, today).toInt() + 1
@@ -344,11 +487,7 @@ private fun ReadingHeatmap(
     val selectedDay = focusedDay ?: today
     val selectDate by rememberUpdatedState(onSelectDay)
     var previewDay by remember(firstDay, today) { mutableStateOf<LocalDate?>(null) }
-    val booksByDay = remember(activity) {
-        buildMap<String, Int> { activity.forEach { work -> work.days.forEach { (date, millis) ->
-            if (millis > 0L) put(date, (get(date) ?: 0) + 1)
-        } } }
-    }
+    val booksByDay = calendar.books
     val motion = LocalMotionEnabled.current
     val feedback = rememberFeelFeedback()
     fun selectDay(date: LocalDate) {
@@ -565,6 +704,71 @@ private fun ReadingHeatmap(
 }
 
 @Composable
+private fun WorkReadingJournal(
+    entry: ReadingActivity, period: String, start: LocalDate, today: LocalDate, repository: MangaRepository,
+    onBack: () -> Unit, onDay: (LocalDate) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val dates = remember(entry.days, start, today) {
+        entry.days.mapNotNull { (key, millis) ->
+            if (millis <= 0L) return@mapNotNull null
+            val date = runCatching { LocalDate.parse(key) }.getOrNull() ?: return@mapNotNull null
+            if (date in start..today && date.toString() == key) date to millis else null
+        }.sortedByDescending { it.first }
+    }
+    var longestFirst by remember { mutableStateOf(false) }
+    val shown = remember(dates, longestFirst) { if (longestFirst) dates.sortedByDescending { it.second } else dates }
+    val sum = remember(dates) { dates.sumOf { it.second } }
+    val max = remember(dates) { dates.maxOfOrNull { it.second } ?: 1L }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        MotionIconButton(onClick = onBack, modifier = Modifier.size(48.dp), tooltip = "返回阅读统计") {
+            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回阅读统计", Modifier.size(20.dp))
+        }
+        Text("$period · 阅读日记", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+    }
+    val list = key(longestFirst) { rememberLazyListState() }
+    Box(Modifier.fillMaxWidth().heightIn(max = 520.dp).navigationBarsPadding()) {
+        LazyColumn(Modifier.fillMaxWidth(), state = list, contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)) {
+            item("journal-heading") {
+                Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    MangaCover(entry.manga, repository, Modifier.width(58.dp).height(82.dp).mangaCoverCard(8.dp, shadowRadius = 4.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(entry.manga.title, style = MaterialTheme.typography.titleLarge, maxLines = 2,
+                            overflow = TextOverflow.Ellipsis)
+                        Text(mangaNumberText("${dates.size} 个阅读日 · ${readingDuration(sum)}"),
+                            style = MaterialTheme.typography.bodyMedium, color = colors.primary)
+                    }
+                }
+                if (dates.size > 1) MotionTabs(if (longestFirst) 1 else 0, listOf("最近阅读", "用时最多"),
+                    { longestFirst = it == 1 }, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    treatment = MotionTabTreatment.Soft, controlHeight = 48.dp)
+                Text(if (dates.isEmpty()) "该时段暂无按日记录" else "点日期查看当天全部作品排行",
+                    Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            itemsIndexed(shown, key = { _, pair -> pair.first.toString() }) { _, pair ->
+                val (date, time) = pair
+                Column(Modifier.fillMaxWidth().clickable(role = androidx.compose.ui.semantics.Role.Button,
+                    onClickLabel = "查看当天排行", onClick = { onDay(date) }).heightIn(min = 56.dp).padding(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(mangaNumberText(readingHistoryDay(date, today)), Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium)
+                        Text(mangaNumberText(readingDuration(time)), style = mangaMetricValueStyle(), color = colors.primary)
+                    }
+                    Box(Modifier.fillMaxWidth().height(3.dp).background(colors.surfaceVariant)) {
+                        Box(Modifier.fillMaxWidth(time.toFloat() / max).fillMaxHeight().background(colors.primary))
+                    }
+                }
+            }
+        }
+        if (platformKind == PlatformKind.DESKTOP) Box(Modifier.matchParentSize()) {
+            DesktopVerticalScrollbar(list, Modifier.align(Alignment.CenterEnd))
+        }
+    }
+}
+
+@Composable
 private fun ReadingTimeRow(
     entry: ReadingActivity,
     duration: Long,
@@ -574,6 +778,7 @@ private fun ReadingTimeRow(
     today: LocalDate,
     singleDay: Boolean,
     repository: MangaRepository,
+    onJournal: (() -> Unit)?,
     onOpen: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -581,7 +786,7 @@ private fun ReadingTimeRow(
     val shareLabel = if (share > 0f && share < .01f) "不足1%" else "${(share * 100f).roundToInt()}%"
     Row(Modifier.fillMaxWidth()
         .clickable(interactionSource = interactions, indication = null,
-            onClickLabel = "继续阅读 ${entry.manga.title}", onClick = onOpen)
+            onClickLabel = "打开作品 ${entry.manga.title}", onClick = onOpen)
         .semantics(mergeDescendants = true) { stateDescription = "占所选时段阅读时间 $shareLabel" }
         .motionPress(interactions, pressedScale = .99f).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -608,6 +813,12 @@ private fun ReadingTimeRow(
                 }
                 Text(if (singleDay) shareLabel else lastReadLabel(entry.lastReadAt, today), color = colors.onSurfaceVariant,
                     fontSize = 10.sp, lineHeight = 14.sp, maxLines = 1)
+            }
+        }
+        if (onJournal != null) {
+            val label = "查看《${entry.manga.title}》阅读日记"
+            MotionIconButton(onClick = onJournal, modifier = Modifier.size(48.dp), tooltip = label) {
+                Icon(Icons.Outlined.Schedule, label, Modifier.size(18.dp), tint = colors.primary)
             }
         }
     }

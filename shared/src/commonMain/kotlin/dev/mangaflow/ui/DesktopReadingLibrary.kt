@@ -9,14 +9,17 @@ import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -39,8 +42,11 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -51,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
@@ -59,12 +66,15 @@ import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.typography.MangaFontScene
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.motionPress
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -145,22 +155,47 @@ internal fun ReadingShelfLead(
     workbench: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val narrow = maxWidth < 318.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val access = LocalPlatformAccessibilityPreferences.current
+    // Reuse the discovery palette only when already available. Opening the shelf never decodes a second cover.
+    val paper = if (!prominent) Modifier else {
+        val shape = RoundedCornerShape(17.dp)
+        val pigment = remember(progress.manga.coverUrl) { FeaturedCoverColors.get(progress.manga.coverUrl) }
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        val tones = remember(colors.surface, colors.surfaceContainerLow, colors.primary, pigment, rtl) {
+            val nearCover = lerp(colors.surface, pigment ?: colors.primary, .13f)
+            val stops = listOf(nearCover, colors.surfaceContainerLow, colors.surface)
+            Brush.horizontalGradient(if (rtl) stops.reversed() else stops)
+        }
+        val surface = if (access.increaseContrast || access.reduceTransparency)
+            Modifier.background(colors.surface, shape) else Modifier.background(tones, shape)
+        surface.padding(if (workbench) 18.dp else 13.dp)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().then(paper)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val narrow = maxWidth < 318.dp * scale
+        val spacious = maxWidth >= 550.dp * scale
         val coverWidth = when {
-            workbench && maxWidth >= 550.dp -> 124.dp
-            workbench && !narrow -> 92.dp
+            workbench && spacious -> 148.dp
+            workbench && !narrow -> 108.dp
             !prominent || narrow -> 68.dp
-            maxWidth < 440.dp -> 84.dp
-            else -> 100.dp
+            maxWidth < 440.dp * scale -> 94.dp
+            else -> 114.dp
         }.coerceAtMost(maxWidth * if (workbench) .30f else .27f)
         val cover: @Composable () -> Unit = {
+            val interaction = remember { MutableInteractionSource() }
+            val action = if (onDetails == null) "继续阅读" else "详情与目录"
             MangaCover(progress.manga, repository, Modifier.width(coverWidth).aspectRatio(.70f)
+                .semantics { contentDescription = progress.manga.title }
+                .clickable(interactionSource = interaction, indication = null, enabled = active,
+                    role = Role.Button, onClickLabel = action) {
+                    if (onDetails != null) onDetails(progress.manga) else onContinue(progress)
+                }
+                .motionPress(interaction, active)
                 .mangaCoverCard(8.dp, shadowRadius = 5.dp))
         }
         val information: @Composable () -> Unit = {
             val titleStyle = when {
-                workbench && maxWidth >= 550.dp -> browseTitleStyle(32.sp, 40.sp)
+                workbench && spacious -> browseTitleStyle(32.sp, 40.sp)
                 prominent && !narrow -> browseTitleStyle(25.sp, 32.sp)
                 prominent -> browseTitleStyle(21.sp, 27.sp)
                 else -> MaterialTheme.typography.titleLarge
@@ -168,22 +203,30 @@ internal fun ReadingShelfLead(
             Text(progress.manga.title, Modifier.semantics { heading() }, style = titleStyle,
                 fontWeight = FontWeight.SemiBold, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                detailReadingPage(progress)?.let { page ->
-                    Text(mangaNumberText("$page/${progress.pageCount} 页"), style = mangaMetricValueStyle(),
-                        color = colors.primary)
+            val page = detailReadingPage(progress)
+            val caption = progress.continueChapterCaption()
+            if (prominent && page != null) {
+                if (caption.isNotBlank()) Text(mangaNumberText(caption),
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Column(Modifier.widthIn(max = if (workbench) 340.dp else 258.dp).fillMaxWidth()) {
+                    val left = progress.pageCount - page
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(mangaNumberText("$page / ${progress.pageCount} 页"),
+                            Modifier.padding(end = 8.dp), color = colors.primary,
+                            style = mangaMetricValueStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(mangaNumberText(if (left == 0) "本章末页" else "本章还剩 $left 页"),
+                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    ShelfChapterScale(page.toFloat() / progress.pageCount, Modifier.fillMaxWidth().height(10.dp))
                 }
-                val caption = progress.continueChapterCaption()
-                val location = if (progress.pageCount > 0) caption else progress.phoneResumeLocation(caption)
-                if (location.isNotBlank()) Text(mangaNumberText(location), Modifier.weight(1f),
+            } else {
+                Text(mangaNumberText(progress.phoneResumeLocation(caption)),
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            val fraction = detailReadingFraction(progress)
-            if (prominent && fraction != null) ManagementProgressTrack(fraction, "本章阅读进度", colors.primary,
-                Modifier.widthIn(max = if (workbench) 260.dp else 160.dp).fillMaxWidth().height(3.dp),
-                interpolateSteps = false)
         }
         val actions: @Composable () -> Unit = {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -195,7 +238,7 @@ internal fun ReadingShelfLead(
                 if (onDetails != null) MotionTextButton(onClick = { onDetails(progress.manga) }, enabled = active,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) { Text("详情", maxLines = 1) }
                 if (onHistory != null) MotionIconButton(onClick = onHistory, enabled = active,
-                    modifier = Modifier.size(36.dp), tooltip = "章节记录") {
+                    modifier = Modifier.size(48.dp), tooltip = "章节记录") {
                     Icon(Icons.Outlined.History, "章节记录", Modifier.size(17.dp))
                 }
             }
@@ -230,13 +273,12 @@ internal fun DesktopReadingHistory(
     workbench: Boolean = false, emptyActions: (@Composable () -> Unit)? = null,
     query: String = "", onQuery: ((String) -> Unit)? = null,
     onSelectedDetails: ((Manga) -> Unit)? = null,
+    chapterPositions: HistoryChapterPositions = rememberHistoryChapterPositions(library),
 ) {
-    val search = query.trim()
-    val records = remember(history, search) {
-        if (search.isEmpty()) history else history.filter {
-            it.manga.title.contains(search, ignoreCase = true) || it.chapterTitle.contains(search, ignoreCase = true)
-        }
-    }
+    val search = remember(query) { readingTerms(query) }
+    val matches = rememberHistoryMatches(history, search)
+    val records = matches.orEmpty()
+    val position = if (search.isEmpty()) listState else key(search) { rememberLazyListState() }
     val positions = remember(records) {
         buildMap<String, Int>(records.size) {
             records.forEachIndexed { index, record -> put(record.historyBookKey(), index) }
@@ -264,7 +306,9 @@ internal fun DesktopReadingHistory(
     val colors = MaterialTheme.colorScheme
     val today = localToday()
     val groups = remember(records) { readingHistoryByDay(records) }
-    HistoryCoverWarmup(groups, repository, active && warmCovers, listState) { "work:" + it.sourceId + ":" + it.id }
+    HistoryCoverWarmup(groups, repository, active && warmCovers && search.isEmpty(), position) {
+        "work:" + it.sourceId + ":" + it.id
+    }
     val focus = LocalFocusManager.current
     val motion = LocalMotionEnabled.current
     val placement = if (motion) spring<IntOffset>(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null
@@ -281,20 +325,61 @@ internal fun DesktopReadingHistory(
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val workIndex: @Composable (Modifier) -> Unit = { index ->
         Column(index.fillMaxHeight().padding(vertical = 4.dp)) {
-            if (workbench && (history.isNotEmpty() || search.isNotEmpty())) {
-                Text("最近阅读", Modifier.padding(start = 9.dp, bottom = 5.dp).semantics { heading() },
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                if (onQuery != null) ReadingWorkbenchSearch(query, onQuery, active)
+            if ((workbench && (history.isNotEmpty() || search.isNotEmpty())) || records.size > 1) {
+                Row(Modifier.fillMaxWidth().padding(start = 9.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(if (search.isEmpty()) "最近阅读" else "匹配作品", Modifier.weight(1f).semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (matches != null) Text(mangaNumberText("${records.size} 部"), style = MaterialTheme.typography.labelMedium,
+                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (selectedRecord != null && records.size > 1) {
+                        // Cancel a pending jump when its selected work or filtered list leaves.
+                        val listOwner = remember(groups) { Any() }
+                        val scope = key(position, listOwner, selectedKey, active, motion, header != null) {
+                            rememberCoroutineScope()
+                        }
+                        MotionIconButton(onClick = {
+                            // Count the optional notice and day headers in the lazy list.
+                            var target = if (header == null) 0 else 1
+                            for (books in groups.values) {
+                                target++
+                                val item = books.indexOfFirst { it.manga.id == selectedRecord.manga.id &&
+                                    it.manga.sourceId == selectedRecord.manga.sourceId }
+                                if (item >= 0) {
+                                    val row = target + item
+                                    scope.launch {
+                                        if (motion) position.animateScrollToItem(row)
+                                        else position.scrollToItem(row)
+                                    }
+                                    break
+                                }
+                                target += books.size
+                            }
+                        }, enabled = active, modifier = Modifier.size(40.dp), tooltip = "定位当前作品") {
+                            Icon(Icons.Outlined.MyLocation, "定位当前作品", Modifier.size(17.dp))
+                        }
+                    }
+                }
+                if (workbench && onQuery != null) ReadingWorkbenchSearch(query, onQuery, active)
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                LazyColumn(Modifier.fillMaxSize().padding(end = 8.dp), state = listState,
+                LazyColumn(Modifier.fillMaxSize().padding(end = 8.dp), state = position,
                     contentPadding = PaddingValues(bottom = 16.dp)) {
                     if (header != null) item(key = "history-notice") { header() }
                     groups.forEach { (date, records) ->
                         item(key = "date:$date", contentType = "history-date") {
-                            Text(mangaNumberText("${readingHistoryDay(date, today)} · ${records.size} 部"), Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)
-                                .padding(start = 10.dp, top = 10.dp, bottom = 7.dp).semantics { heading() },
-                                style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                            Row(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)
+                                .padding(start = 10.dp, end = 8.dp, top = 14.dp, bottom = 6.dp)
+                                .semantics(mergeDescendants = true) { heading() },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(mangaNumberText(readingHistoryDay(date, today)),
+                                    Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                                    color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(mangaNumberText("${records.size} 部"), style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant)
+                            }
                         }
                         items(records, key = { "work:" + it.historyBookKey() }, contentType = { "history-book" }) { record ->
                             val chosen = record.historyBookKey() == selectedKey
@@ -313,7 +398,7 @@ internal fun DesktopReadingHistory(
                                 if (motion) tween(MangaMotion.Quick) else snap(), label = "history-row-selection")
                             val actions = if (!active) emptyList() else buildList {
                                 add(DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories) { onContinue(record) })
-                                onDetails?.let { open -> add(DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { open(record.manga) }) }
+                                onDetails?.let { showDetails -> add(DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { showDetails(record.manga) }) }
                                 add(DesktopMenuAction("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true) { onRemove(record.manga.id) })
                             }
                             Box(Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)) {
@@ -380,14 +465,17 @@ internal fun DesktopReadingHistory(
                         }
                     }
                 }
-                DesktopVerticalScrollbar(listState, Modifier.align(Alignment.CenterEnd))
+                DesktopVerticalScrollbar(position, Modifier.align(Alignment.CenterEnd))
             }
         }
     }
     // One chapter-history loader owns the visible work, including halfway through a direction change.
     val readingPane: @Composable (Modifier) -> Unit = { pane ->
         Box(pane.fillMaxHeight().clipToBounds()) {
-            if (selectedRecord == null) {
+            if (matches == null) {
+                if (rememberDelayedBusy(true)) MotionBusyIndicator(
+                    Modifier.align(Alignment.Center).size(20.dp), strokeWidth = 2.dp)
+            } else if (selectedRecord == null) {
                 Column(Modifier.fillMaxWidth().padding(top = 22.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     Text(if (search.isEmpty()) "继续阅读" else "没有匹配的阅读记录",
@@ -407,8 +495,9 @@ internal fun DesktopReadingHistory(
                     alpha = 1f - .16f * abs(displacement)
                 }) {
                     val continueReading: (ReadingProgress) -> Unit = { if (active) onContinue(it) }
-                    if (workbench) ChapterHistoryContent(selectedRecord.manga, library, onContinue = continueReading,
-                        embedded = true, lead = {
+                    val chapterPosition = chapterPositions.forBook(selectedRecord.manga)
+                    if (workbench) ChapterHistoryContent(selectedRecord.manga, library, onContinue = continueReading, active = active,
+                        embedded = true, chapterPosition = chapterPosition, lead = {
                             ReadingShelfLead(selectedRecord, repository, active, onContinue, onDetails,
                                 prominent = true, workbench = true)
                             Spacer(Modifier.height(18.dp))
@@ -416,8 +505,8 @@ internal fun DesktopReadingHistory(
                     else {
                         ReadingShelfLead(selectedRecord, repository, active, onContinue, onSelectedDetails ?: onDetails)
                         Spacer(Modifier.height(15.dp))
-                        ChapterHistoryContent(selectedRecord.manga, library, onContinue = continueReading, embedded = true,
-                            preserveScrollWhileLoading = onDetails != null)
+                        ChapterHistoryContent(selectedRecord.manga, library, onContinue = continueReading,
+                            active = active, embedded = true, chapterPosition = chapterPosition)
                     }
                 }
             }
@@ -457,10 +546,10 @@ private fun ReadingWorkbenchSearch(query: String, onQuery: (String) -> Unit, act
                         true
                     } else false
                 }
-                .semantics { contentDescription = "查找最近阅读的作品或章节" },
+                .semantics { contentDescription = "查找最近阅读的书名、作者、来源或章节" },
             decorationBox = { input ->
                 Box {
-                    if (query.isEmpty()) Text("查找作品或章节", style = style, color = colors.onSurfaceVariant,
+                    if (query.isEmpty()) Text("书名、作者、来源或章节", style = style, color = colors.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     input()
                 }

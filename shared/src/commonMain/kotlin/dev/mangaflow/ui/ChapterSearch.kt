@@ -49,17 +49,23 @@ import dev.mangaflow.platform.normalizeNfkc
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionIconButton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 private val chapterSearchNumbers = Regex("""\d+(?:\.\d+)?""")
 private val chapterSearchOrdinal = Regex("""(?:第\s*)?(\d+(?:\.\d+)?)\s*([话章回卷册集期])""")
 private val chapterSearchSpaces = Regex("""\s+""")
-private val chapterSearchRange = Regex("""([0-9]+)\s*[-~至–—]\s*([0-9]+)""")
+private val chapterSearchRange = Regex(
+    """(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*([话章回卷册集期]?)(?:\s*[-~至–—]\s*(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*([话章回卷册集期]?))?""",
+)
+private const val chapterSearchHint = "标题、12-20 或第2卷至第4卷"
 private val leadingChapterNumber = Regex(
     """^(?:第\s*|(?:vol(?:ume)?|ch(?:apter)?|ep(?:isode)?)\.?\s*|#)?([0-9]+(?:\.[0-9]+)?)(?=$|[话章回卷册集期\s:·、(])""",
 )
 private class SearchableChapter(val chapter: Chapter, val title: String, val group: String,
-    val numbers: Set<String>, val ordinal: Double?)
+    val numbers: Set<String>, val ordinal: Double?, val unit: Char?)
 
 private fun String.chapterNumberKey(): String {
     val integer = substringBefore('.').trimStart('0').ifEmpty { "0" }
@@ -74,58 +80,111 @@ private fun chapterSearchLabel(text: String): String {
     }
 }
 
-private class ChapterSearchIndex(chapters: List<Chapter>, private val allowRange: Boolean = false) {
+// Only an entire numeric expression opts into ordinal matching. A lone number
+// retains the existing token search, including numbers inside a subtitle.
+private typealias ChapterInterval = ClosedFloatingPointRange<Double>
+
+private fun chapterIntervals(query: String): Map<Char?, List<ChapterInterval>>? {
+    if (query.none { it in ",、-~至–—" }) return null
+    val grouped = mutableMapOf<Char?, MutableList<ChapterInterval>>()
+    for (part in query.splitToSequence(',', '、')) {
+        val match = chapterSearchRange.matchEntire(part.trim()) ?: return null
+        val (_, startText, firstUnit, endText, lastUnit) = match.groupValues
+        if (firstUnit.isNotEmpty() && lastUnit.isNotEmpty() && firstUnit != lastUnit) return null
+        val start = startText.toDoubleOrNull() ?: return null
+        val end = endText.ifEmpty { startText }.toDoubleOrNull() ?: return null
+        if (!end.isFinite() || start > end) return null
+        val unit = firstUnit.ifEmpty { lastUnit }.singleOrNull()
+        grouped.getOrPut(unit) { mutableListOf() }.add(start..end)
+    }
+    return grouped.mapValues { (_, ranges) ->
+        if (ranges.size == 1) return@mapValues ranges
+        ranges.sortBy { it.start }
+        val merged = mutableListOf<ChapterInterval>()
+        for (range in ranges) {
+            val last = merged.lastOrNull()
+            if (last == null || range.start > last.endInclusive) merged.add(range)
+            else if (range.endInclusive > last.endInclusive) merged[merged.lastIndex] = last.start..range.endInclusive
+        }
+        merged
+    }
+}
+
+private fun List<ChapterInterval>?.covers(number: Double): Boolean {
+    if (this == null) return false
+    if (size == 1) return number in first()
+    return binarySearch { range ->
+        when {
+            range.endInclusive < number -> -1
+            range.start > number -> 1
+            else -> 0
+        }
+    } >= 0
+}
+
+private class ChapterSearchIndex(chapters: List<Chapter>, context: CoroutineContext) {
     private val rows = chapters.run {
         val labels = mutableMapOf<String, String>()
-        map { chapter ->
+        mapIndexed { i, chapter ->
+            if (i % 64 == 0) context.ensureActive()
             val title = chapterSearchLabel(chapter.title).trim()
             val group = labels.getOrPut(chapter.group) { chapterSearchLabel(chapterGroupLabel(chapter.group)) }
-            val ordinal = if (allowRange) leadingChapterNumber.find(title)?.groupValues?.get(1)?.toDoubleOrNull() else null
+            val prefix = leadingChapterNumber.find(title)
+            val ordinal = prefix?.groupValues?.get(1)?.toDoubleOrNull()
+            val unit = prefix?.let { match ->
+                title.getOrNull(match.range.last + 1)?.takeIf { it in "话章回卷册集期" }
+                    ?: if (title.startsWith("vol")) '卷' else null
+            }
             SearchableChapter(chapter, title, group, chapterSearchNumbers.findAll(title)
-                .map { it.value.chapterNumberKey() }.toSet(), ordinal)
+                .map { it.value.chapterNumberKey() }.toSet(), ordinal, unit)
         }
     }
 
-    fun find(query: String): List<Chapter> {
+    fun find(query: String, context: CoroutineContext = EmptyCoroutineContext): List<Chapter> {
         val normalized = chapterSearchLabel(query).trim()
-        if (allowRange) chapterSearchRange.matchEntire(normalized)?.let { match ->
-            val start = match.groupValues[1].toIntOrNull()
-            val end = match.groupValues[2].toIntOrNull()
-            if (start != null && end != null && start <= end) {
-                // A range refers to the displayed leading ordinal, never a row index or a number
-                // buried in the subtitle. Preserve source order, groups and fractional chapters.
-                return rows.mapNotNull { row ->
-                    val number = row.ordinal
-                    if (row.title == normalized || number != null && number >= start && number <= end) row.chapter else null
-                }
+        val ranges = chapterIntervals(normalized)
+        if (ranges != null) {
+            // One pass keeps source order and group identity, even for overlapping intervals.
+            return rows.mapIndexedNotNull { i, row ->
+                if (i % 64 == 0) context.ensureActive()
+                val number = row.ordinal
+                if (row.title == normalized || number != null && (ranges[null].covers(number) ||
+                    row.unit != null && ranges[row.unit].covers(number))) row.chapter else null
             }
         }
-        val terms = normalized.split(chapterSearchSpaces).filter(String::isNotBlank)
+        val terms = normalized.split(chapterSearchSpaces).filter(String::isNotBlank).distinct()
         val numbers = terms.filter(chapterSearchNumbers::matches).map { it.chapterNumberKey() }
         val words = terms.filterNot(chapterSearchNumbers::matches)
-        return rows.mapNotNull { entry ->
+        return rows.mapIndexedNotNull { i, entry ->
+            if (i % 64 == 0) context.ensureActive()
             entry.chapter.takeIf { entry.numbers.containsAll(numbers) && words.all { it in entry.title || it in entry.group } }
         }
     }
 }
 
+/** Null is pending. A new directory or query immediately retires the previous action targets. */
 @Composable
-internal fun rememberMatchingChapters(chapters: List<Chapter>, query: String): List<Chapter> {
-    val index = remember(chapters) { lazy { ChapterSearchIndex(chapters) } }
-    if (query.isBlank()) return emptyList()
-    return remember(index, query) { index.value.find(query) }
+internal fun rememberMatchingChapters(chapters: List<Chapter>, query: String): List<Chapter>? {
+    val index = remember(chapters) { mutableStateOf<ChapterSearchIndex?>(null) }
+    val search = query.trim()
+    if (search.isEmpty() || chapters.isEmpty()) return emptyList()
+    val ready = index.value
+    if (ready == null) {
+        LaunchedEffect(index) {
+            index.value = withContext(Dispatchers.Default) { ChapterSearchIndex(chapters, coroutineContext) }
+        }
+        return null
+    }
+    // Follow the shelf's threshold for small, already indexed lists.
+    if (chapters.size < 256 && search.length <= 64) return remember(ready, search) { ready.find(search) }
+    val result = remember(ready, search) { mutableStateOf<List<Chapter>?>(null) }
+    LaunchedEffect(result) {
+        result.value = withContext(Dispatchers.Default) { ready.find(search, coroutineContext) }
+    }
+    return result.value
 }
 
-/** A replacement catalogue cannot expose the preceding catalogue's results to Enter or downloads. */
-@Composable
-internal fun rememberDetailMatches(chapters: List<Chapter>, query: String): List<Chapter>? {
-    var index by remember(chapters) { mutableStateOf<ChapterSearchIndex?>(null) }
-    if (query.isBlank() || chapters.isEmpty()) return emptyList()
-    if (index == null) LaunchedEffect(chapters) {
-        index = withContext(Dispatchers.Default) { ChapterSearchIndex(chapters, allowRange = true) }
-    }
-    return remember(index, query) { index?.find(query) }
-}
+private data class ChapterEnterPress(val key: Key, val query: String, val target: Any?)
 
 @Composable
 internal fun ChapterSearchField(
@@ -135,9 +194,10 @@ internal fun ChapterSearchField(
     active: Boolean,
     modifier: Modifier = Modifier,
     onOpenMatch: (() -> Unit)? = null,
+    openMatchKey: Any? = null,
     showKeyboardOnOpen: Boolean = false,
     showFindShortcut: Boolean = false,
-    placeholder: String = if (showKeyboardOnOpen) "输入卷号、话号或标题" else "查找章节",
+    placeholder: String = chapterSearchHint,
     acceptNumpadEnter: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -145,6 +205,7 @@ internal fun ChapterSearchField(
     val style = if (showKeyboardOnOpen) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall
     val requester = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
+    var pressedEnter by remember(active, focused) { mutableStateOf<ChapterEnterPress?>(null) }
     var appliedRequest by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(focusRequest, active) {
         if (active && focusRequest > 0 && appliedRequest != focusRequest) {
@@ -163,7 +224,8 @@ internal fun ChapterSearchField(
     Row(modifier.heightIn(min = if (showKeyboardOnOpen) 48.dp else 36.dp)
         .then(fieldSurface)
         .padding(start = 10.dp, end = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Outlined.Search, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+        Icon(Icons.Outlined.Search, null, Modifier.size(17.dp),
+            tint = if (active && (focused || query.isNotEmpty())) colors.primary else colors.onSurfaceVariant)
         BasicTextField(query, onValueChange = onQuery, enabled = active, singleLine = true,
             textStyle = style.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.primary),
             keyboardOptions = if (showKeyboardOnOpen) KeyboardOptions(imeAction = ImeAction.Search)
@@ -176,16 +238,23 @@ internal fun ChapterSearchField(
                 .onPreviewKeyEvent { event ->
                     val opensMatch = event.key == Key.Enter ||
                         (desktop && acceptNumpadEnter && event.key == Key.NumPadEnter)
-                    if (!active || !opensMatch || onOpenMatch == null) false
-                    else {
-                        if (event.type == KeyEventType.KeyUp) onOpenMatch()
-                        true
+                    if (!active || !opensMatch) return@onPreviewKeyEvent false
+                    // Key repeat must not arm a target that arrived after the first key-down.
+                    val press = pressedEnter
+                    if (event.type == KeyEventType.KeyDown && press == null) {
+                        pressedEnter = ChapterEnterPress(event.key, query, openMatchKey)
+                    } else if (event.type == KeyEventType.KeyUp) {
+                        pressedEnter = null
+                        if (press != null && press.key == event.key && press.query == query &&
+                            press.target != null && press.target == openMatchKey) onOpenMatch?.invoke()
                     }
+                    onOpenMatch != null || press?.target != null
                 }
                 .semantics { contentDescription = if (showFindShortcut) "查找章节，Ctrl+F" else "查找章节" },
             decorationBox = { input ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) Text(placeholder,
+                    if (query.isEmpty()) Text(if (focused && placeholder == chapterSearchHint)
+                        "12-20、23 · 也可按卷查找" else placeholder,
                         color = colors.onSurfaceVariant, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     input()
                 }

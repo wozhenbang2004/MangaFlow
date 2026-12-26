@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,13 +21,16 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.SkipPrevious
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
@@ -39,14 +43,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,6 +58,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.data.Chapter
 import dev.mangaflow.data.MangaReview
 import dev.mangaflow.ui.CommentAvatar
 import dev.mangaflow.ui.CommentSourceBadge
@@ -65,6 +68,7 @@ import dev.mangaflow.ui.motion.BottomPullLoadIndicator
 import dev.mangaflow.ui.motion.BottomPullLoadState
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import kotlinx.coroutines.delay
 import kotlin.math.PI
@@ -74,7 +78,7 @@ import kotlin.math.sin
 @Composable
 internal fun ChapterEndFooter(
     pull: BottomPullLoadState,
-    nextTitle: String?,
+    actionChapter: Chapter,
     unavailableMessage: String,
     foreground: Color,
     onNext: (() -> Unit)?,
@@ -84,52 +88,85 @@ internal fun ChapterEndFooter(
 ) {
     val motion = LocalMotionEnabled.current
     val armed by remember(pull) { derivedStateOf { pull.progress >= 1f } }
-    LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), role = GlassSurfaceRole.READING_DOCK,
-        preferSource = true, cornerRadius = 22.dp, trackPointer = onNext != null || onRetry != null) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (onNext != null) Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
-                BottomPullLoadIndicator(pull, Modifier.size(32.dp), color = foreground.copy(alpha = .65f))
-            }
-            Column(Modifier.weight(1f).graphicsLayer {
-                val distance = if (motion && onNext != null) 3.dp.toPx() * pull.progress.coerceIn(0f, 1f) else 0f
-                val shift = if (pull.towardStart) distance else -distance
-                translationX = if (pull.horizontal) shift else 0f
-                translationY = if (pull.horizontal) 0f else shift
-            }.padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                val hint = when {
-                    onNext == null -> unavailableMessage
-                    pull.loading -> if (previous) "正在打开上一话" else "正在打开下一话"
-                    armed -> if (previous) "松手返回上一话" else "松手进入下一话"
-                    previous && pull.horizontal -> if (pull.towardStart) "右滑返回上一话" else "左滑返回上一话"
-                    previous -> "下拉返回上一话"
-                    !pull.loadActionAvailable -> "点按下一话继续"
-                    pull.horizontal && pull.towardStart -> "右滑进入下一话"
-                    pull.horizontal -> "左滑进入下一话"
-                    else -> "上拉进入下一话"
+    val pulling by remember(pull) { derivedStateOf { pull.progress > 0f } }
+    val chapter = if (previous) "上一话" else "下一话"
+    val action = onNext ?: onRetry
+    val title = actionChapter.title.trim().takeIf { it.isNotEmpty() && onNext != null }
+    val hint = when {
+        onNext == null -> unavailableMessage
+        pull.loading -> "正在打开$chapter"
+        armed -> "松手打开$chapter"
+        !pull.loadActionAvailable -> "点按打开$chapter"
+        pull.horizontal && pull.towardStart -> "右滑打开$chapter"
+        pull.horizontal -> "左滑打开$chapter"
+        previous -> "下拉返回上一话"
+        else -> "上拉进入下一话"
+    }
+    val accent = MaterialTheme.colorScheme.primary
+    val type = MaterialTheme.typography
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    // Keep the gesture indicator and action stationary across the release threshold.
+    // On narrow canvases abbreviate the action to keep the destination legible.
+    BoxWithConstraints(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
+        val iconOnly = maxWidth < 76.dp + 146.dp * fontScale
+        val showIcon = iconOnly || maxWidth >= 132.dp + 182.dp * fontScale
+        val shortLine = maxWidth < 112.dp + 88.dp * fontScale
+        val emphasizeHint = armed || pull.loading || title == null || (shortLine && pulling)
+        val heading = if (emphasizeHint) hint else title.orEmpty()
+        val caption = if (emphasizeHint) title else hint
+        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), role = GlassSurfaceRole.READING_DOCK,
+            preferSource = true, cornerRadius = 22.dp, trackPointer = action != null) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                    .padding(start = if (onNext == null) 16.dp else 8.dp, end = if (action == null) 16.dp else 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (shortLine) 4.dp else 8.dp),
+            ) {
+                if (onNext != null) Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                    BottomPullLoadIndicator(pull, Modifier.size(32.dp),
+                        color = if (armed) accent else foreground.copy(alpha = .72f))
                 }
-                val hasTitle = !nextTitle.isNullOrBlank()
-                Text(if (hasTitle) nextTitle.orEmpty() else hint, color = foreground,
-                    style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (hasTitle) Text(hint, color = foreground.copy(alpha = .82f),
-                    style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            if (onNext != null) TextButton(onClick = onNext, modifier = Modifier.drawBehind {
-                val amount = if (pull.loading) 1f else pull.progress.coerceIn(0f, 1f)
-                if (amount > 0f) {
-                    val h = minOf(size.height, 32.dp.toPx())
-                    val w = size.width * if (motion) .8f + .2f * amount else 1f
-                    drawRoundRect(foreground.copy(alpha = .12f * amount), Offset((size.width - w) / 2f, (size.height - h) / 2f),
-                        Size(w, h), CornerRadius(h / 2f))
+                Column(
+                    Modifier.weight(1f).graphicsLayer {
+                        val distance = if (motion && onNext != null) 3.dp.toPx() * pull.progress.coerceIn(0f, 1f) else 0f
+                        val shift = if (pull.towardStart) distance else -distance
+                        translationX = if (pull.horizontal) shift else 0f
+                        translationY = if (pull.horizontal) 0f else shift
+                    }.padding(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(heading, color = foreground, style = type.titleSmall, fontWeight = FontWeight.SemiBold,
+                        maxLines = if (caption == null || shortLine) 2 else 1, overflow = TextOverflow.Ellipsis)
+                    if (caption != null && !shortLine) {
+                        Text(caption, color = foreground.copy(alpha = .78f),
+                            style = type.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
-            }) {
-                Text(if (previous) "上一话" else "下一话", color = foreground.copy(alpha = .8f), fontSize = 12.sp)
-            } else if (onRetry != null) TextButton(onClick = onRetry) {
-                Text("重试", color = foreground.copy(alpha = .8f), fontSize = 12.sp)
+                // Cancel a press if a directory refresh replaces retry or changes the
+                // destination. Changes to a title or pull progress retain button focus.
+                if (action != null) key(previous, onNext != null, actionChapter.logicalId,
+                    actionChapter.id, actionChapter.sourceId, actionChapter.sourceMangaId) {
+                    val label = if (onNext == null) "重试目录" else chapter
+                    val description = if (title != null) "$label，$title" else label
+                    MotionButton(
+                        onClick = action, enabled = !pull.loading,
+                        modifier = (if (iconOnly) Modifier.size(48.dp) else Modifier.heightIn(min = 48.dp))
+                            .semantics { contentDescription = description },
+                        shape = RoundedCornerShape(18.dp),
+                        contentPadding = PaddingValues(horizontal = if (iconOnly) 6.dp else 14.dp, vertical = 6.dp),
+                    ) {
+                        if (showIcon) {
+                            Icon(when {
+                                onNext == null -> Icons.Outlined.Refresh
+                                previous -> Icons.Outlined.SkipPrevious
+                                else -> Icons.Outlined.SkipNext
+                            }, null, Modifier.size(if (iconOnly) 22.dp else 18.dp))
+                        }
+                        if (!iconOnly) Text(if (onNext == null) "重试" else chapter,
+                            modifier = Modifier.padding(start = if (showIcon) 4.dp else 0.dp).clearAndSetSemantics {},
+                            style = type.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                }
             }
         }
     }
@@ -173,20 +210,22 @@ internal fun ChapterEndComments(
             }
         }
     }
-    var bubbles by remember(chapterId) { mutableStateOf<List<FloatingComment>>(emptyList()) }
+    var bubbles by remember(chapterId, state) { mutableStateOf<List<FloatingComment>>(emptyList()) }
     val latestCandidates by rememberUpdatedState(candidates)
     LaunchedEffect(state) { state.ensureLoaded() }
     BoxWithConstraints(modifier.fillMaxWidth().readerChapterEndClearance(bottomClearance).heightIn(max = 380.dp).height(360.dp)) {
         val fieldWidth = maxWidth
         val fieldHeight = maxHeight
-        val singlePreview = largeText || fieldHeight < 280.dp
-        // Leave the next-chapter action and the comments button unobstructed at the bottom.
-        val launchBottom = 56.dp
-        LaunchedEffect(chapterId, candidates.isNotEmpty(), motion, touchExploration, singlePreview, lifecycle) {
+        // Reserve two scaled title lines plus padding. In short windows the discussion
+        // entry remains available even when there is no room for a legible preview.
+        val launchBottom = maxOf(64.dp, with(LocalDensity.current) { 20.sp.toDp() * 2 } + 18.dp)
+        val flightHeight = (fieldHeight - launchBottom).coerceAtLeast(0.dp)
+        val hasRoom = flightHeight >= with(LocalDensity.current) { 22.sp.toDp() * 3 + 13.sp.toDp() } + 12.dp
+        val singlePreview = largeText || flightHeight < 216.dp || fieldWidth < 300.dp
+        val animate = motion && !touchExploration && hasRoom && candidates.isNotEmpty()
+        LaunchedEffect(chapterId, state, animate, singlePreview, lifecycle) {
             bubbles = emptyList()
-            if ((!motion || touchExploration) && candidates.isNotEmpty()) {
-                bubbles = candidates.take(1)
-            } else if (candidates.isNotEmpty()) {
+            if (animate) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                     try {
                         val initial = latestCandidates.take(if (singlePreview) 1 else 3)
@@ -211,16 +250,23 @@ internal fun ChapterEndComments(
                 }
             }
         }
-        bubbles.forEach { bubble ->
+        // A static preview follows the current eligible rows even when the list changes
+        // directly from one non-empty result to another.
+        val previews = when {
+            !hasRoom -> emptyList()
+            animate -> bubbles
+            else -> candidates.take(1)
+        }
+        previews.forEach { bubble ->
             key(bubble.key) {
                 val width = if (singlePreview) minOf(fieldWidth, 320.dp)
                 else (fieldWidth * bubble.flight.widthFraction).coerceIn(
                     minOf(fieldWidth, 152.dp), minOf(fieldWidth, 248.dp))
                 FloatingCommentBubble(bubble,
                     modifier = Modifier.align(Alignment.BottomStart).padding(bottom = launchBottom).width(width),
-                    fieldWidth = fieldWidth, flightHeight = (fieldHeight - launchBottom).coerceAtLeast(0.dp),
-                    singlePreview = singlePreview || !motion || touchExploration,
-                    animate = motion && !touchExploration,
+                    fieldWidth = fieldWidth, flightHeight = flightHeight,
+                    singlePreview = singlePreview || !animate,
+                    animate = animate,
                     onFinished = { bubbles = bubbles.filterNot { it.key == bubble.key } })
             }
         }

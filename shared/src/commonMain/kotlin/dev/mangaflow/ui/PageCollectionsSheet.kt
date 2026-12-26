@@ -44,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material3.Icon
@@ -86,11 +87,15 @@ import coil3.request.crossfade
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.Page
 import dev.mangaflow.data.SourceKeys
+import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.data.chapterSourceMangaId
 import dev.mangaflow.data.plugins.resolveScriptPage
 import dev.mangaflow.data.plugins.materializeScriptPage
 import dev.mangaflow.storage.DownloadStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_PAGE_SCHEME
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
@@ -132,27 +137,44 @@ internal fun PageCollectionsSheet(
         var searching by rememberSaveable { mutableStateOf(false) }
         var query by rememberSaveable { mutableStateOf("") }
         var kind by rememberSaveable { mutableStateOf(GalleryPageKind.ALL) }
+        var workKey by rememberSaveable { mutableStateOf<String?>(null) }
+        var enteredFromSearch by rememberSaveable { mutableStateOf(false) }
         val keyboard = LocalSoftwareKeyboardController.current
-        fun clearFilters() { query = ""; kind = GalleryPageKind.ALL }
-        fun closeSearch() {
-            keyboard?.hide()
-            clearFilters()
-            searching = false
+        val byWork = remember(collections) { collections.groupBy { it.galleryWorkKey() } }
+        val focused = workKey?.let { byWork[it] }
+        val pages = focused ?: collections
+        val focusWork: ((PageCollection) -> Unit)? = if (focused == null && byWork.size > 1) { entry ->
+            enteredFromSearch = searching
+            if (searching) keyboard?.hide()
+            workKey = entry.galleryWorkKey()
+        } else null
+        LaunchedEffect(workKey, focused == null) {
+            if (workKey != null && focused == null) workKey = null
         }
-        BackHandler(searching, ::closeSearch)
+        fun clearFilters() { query = ""; kind = GalleryPageKind.ALL }
+        val leaveWorkFirst = focused != null && (!searching || enteredFromSearch)
+        fun backOneLevel() {
+            keyboard?.hide()
+            if (leaveWorkFirst) workKey = null else {
+                clearFilters()
+                searching = false
+            }
+        }
+        BackHandler(searching || focused != null, ::backOneLevel)
         if (searching) {
             val requester = remember { FocusRequester() }
+            val backLabel = if (leaveWorkFirst) "返回搜索结果" else "退出查找"
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                MotionIconButton(onClick = ::closeSearch, modifier = Modifier.size(44.dp), tooltip = "返回画面收藏") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回画面收藏", Modifier.size(20.dp))
+                MotionIconButton(onClick = ::backOneLevel, modifier = Modifier.size(48.dp), tooltip = backLabel) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(20.dp))
                 }
-                ReadingQueryField(query, { query = it }, "查找作品、章节或页码", requester, Modifier.weight(1f))
+                ReadingQueryField(query, { query = it }, "作品、章节或 12-20页", requester, Modifier.weight(1f))
             }
             LaunchedEffect(requester) {
                 requester.requestFocus()
                 keyboard?.show()
             }
-            if (kind != GalleryPageKind.ALL || remember(collections) { collections.hasBothPageKinds() }) {
+            if (kind != GalleryPageKind.ALL || remember(pages) { pages.hasBothPageKinds() }) {
                 MotionTabs(kind.ordinal, GalleryPageKind.entries.map { it.label }, { kind = GalleryPageKind.entries[it] },
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     treatment = MotionTabTreatment.Soft, controlHeight = 44.dp)
@@ -169,12 +191,28 @@ internal fun PageCollectionsSheet(
                         color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
-            if (!desktop && collections.isNotEmpty()) MotionIconButton(onClick = { searching = true },
+            if (!desktop && collections.isNotEmpty()) MotionIconButton(onClick = { enteredFromSearch = false; searching = true },
                 modifier = Modifier.size(44.dp), tooltip = "查找画面收藏") {
                 Icon(Icons.Outlined.Search, "查找画面收藏", Modifier.size(20.dp))
             }
             MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.Close, "关闭画面收藏", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+            }
+        }
+        if (focused != null) {
+            val manga = focused.first().manga
+            val source = manga.sourceName.ifBlank { sourceDisplayName(manga.sourceId) }
+            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp).heightIn(min = 52.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(manga.title, style = MaterialTheme.typography.titleMedium, maxLines = 1,
+                        color = colors.onSurface, overflow = TextOverflow.Ellipsis)
+                    Text(mangaNumberText("$source · 本作共 ${focused.size} 项"), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+                MotionTextButton(onClick = { workKey = null }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("全部作品")
+                }
             }
         }
         if (desktop) {
@@ -183,21 +221,31 @@ internal fun PageCollectionsSheet(
                 easing = MangaMotion.EnterEasing) else snap())) {
                 if (collections.isEmpty()) CatalogueState("还没有收藏的画面", "在阅读器点爱心，可以保存当前单页或一整组跨页。",
                     Modifier.padding(horizontal = 14.dp))
-                else DesktopPageGallery(collections, repository, onOpen = { onOpen(it); dismiss() }, onRemove = { entry ->
+                else DesktopPageGallery(collections, repository, workKey = workKey?.takeIf { focused != null },
+                    focused = focused, focusWork = focusWork,
+                    onOpen = { onOpen(it); dismiss() }, onRemove = { entry ->
                     removal = entry
                     onRemove(entry)
                 })
             }
         } else {
             val terms = remember(query) { readingTerms(query) }
-            val results = if (searching) rememberPageMatches(collections, terms, kind,
-                compactPageTerms = platformKind == PlatformKind.ANDROID) else collections
+            val results = if (searching) rememberPageMatches(collections, terms, kind, focused) else pages
             val allPages = rememberLazyListState()
-            val position = if (terms.isEmpty() && kind == GalleryPageKind.ALL) allPages
+            // Keep both the unfiltered and the originating search viewport while drilling into a work.
+            val previous = if (terms.isEmpty() && kind == GalleryPageKind.ALL) allPages
                 else key(terms, kind) { rememberLazyListState() }
+            val scoped = if (focused == null) previous else key(workKey, terms, kind) { rememberLazyListState() }
+            val position = if (results == null) rememberLazyListState() else scoped
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp).navigationBarsPadding(), state = position,
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (results != null && results.isNotEmpty() && (terms.isNotEmpty() || kind != GalleryPageKind.ALL))
+                    item("page-match-count") {
+                        Text(mangaNumberText("找到 ${results.size} 项 · 共 ${pages.size} 项"),
+                            Modifier.padding(vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                            style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                    }
                 when {
                     results == null -> item("finding-pictures") { GalleryPending() }
                     collections.isEmpty() -> item(key = "empty-pictures") {
@@ -209,11 +257,11 @@ internal fun PageCollectionsSheet(
                         }
                     }
                     results.isEmpty() -> item("gallery-no-match") {
-                        EmptyMessage("没有符合条件的画面", "换个关键词，或查看全部收藏。", "清除筛选", ::clearFilters)
+                        EmptyMessage("没有符合条件的画面", "输入 #12 查第 12 页，或调整筛选。", "清除筛选", ::clearFilters)
                     }
                     else -> items(results, key = PageCollection::key, contentType = { "picture" }) { collection ->
                         SwipeToRemove(onRemove = { onRemove(collection) }, label = "移除画面收藏") {
-                            PageCollectionRow(collection, repository) {
+                            PageCollectionRow(collection, repository, focusWork) {
                                 onOpen(collection)
                                 dismiss()
                             }
@@ -225,42 +273,59 @@ internal fun PageCollectionsSheet(
     }
 }
 
+// Save a single unambiguous key even when either identifier contains punctuation.
+private fun PageCollection.galleryWorkKey() = "${manga.sourceId.length}:${manga.sourceId}${manga.id}"
+
 private enum class GalleryPageKind(val label: String) { ALL("全部"), SINGLE("单页"), SPREAD("跨页") }
-private val compactGalleryPage = Regex("第([0-9]+)页")
+private val pageExpression = Regex("""(?:第)?([0-9]+)(?:[-~至–—]([0-9]+))?页|#([0-9]+)""")
 
 private fun List<PageCollection>.hasBothPageKinds() = any { it.spread } && any { !it.spread }
 
-@Composable
-private fun rememberCompactGalleryPageMatcher(terms: List<String>): ((PageCollection, String) -> Boolean)? {
-    // The usual Chinese spelling has no spaces; use only the exact saved page endpoints.
-    val pageTerms = remember(terms) {
-        buildMap {
-            for (term in terms) {
-                val number = compactGalleryPage.matchEntire(term)?.groupValues?.get(1)?.toIntOrNull()
-                if (number != null && number > 0) put(term, number - 1)
-            }
-        }
-    }
-    return if (pageTerms.isEmpty()) null else remember(pageTerms) {
-        { entry, term ->
-            val page = pageTerms[term]
-            page != null && (page == entry.firstPage || page == entry.lastPage)
-        }
-    }
+private fun galleryPageRange(word: String): IntRange? {
+    val match = pageExpression.matchEntire(word) ?: return null
+    val first = match.groupValues[1].ifBlank { match.groupValues[3] }.toIntOrNull() ?: return null
+    val last = match.groupValues[2].ifBlank { first.toString() }.toIntOrNull() ?: return null
+    if (first <= 0 || first > last) return null
+    return (first - 1)..(last - 1)
 }
 
 @Composable
 private fun rememberPageMatches(
-    collections: List<PageCollection>, terms: List<String>, kind: GalleryPageKind,
-    compactPageTerms: Boolean = false,
+    collections: List<PageCollection>, terms: List<String>, kind: GalleryPageKind, focused: List<PageCollection>?,
 ): List<PageCollection>? {
-    val pageMatcher = if (compactPageTerms) rememberCompactGalleryPageMatcher(terms) else null
-    val matches = rememberReadingMatches(collections, terms, matchExtraTerm = pageMatcher) { entry ->
+    val (words, ranges) = remember(terms) {
+        val labels = mutableListOf<String>()
+        val pages = mutableListOf<IntRange>()
+        for (term in terms.distinct()) {
+            val range = galleryPageRange(term)
+            if (range == null) labels.add(term) else pages.add(range)
+        }
+        labels to pages
+    }
+    // A page expression always refers to the saved page, never a number in a title.
+    val matches = if (words.isEmpty()) focused ?: collections else rememberReadingMatches(collections, words,
+        keepPrevious = false) { entry ->
         entry.manga.readingSearchText(entry.chapter.title + " " + pageCollectionLocation(entry))
     } ?: return null
-    return remember(matches, kind) {
-        if (kind == GalleryPageKind.ALL) matches else matches.filter { it.spread == (kind == GalleryPageKind.SPREAD) }
+    val work = if (words.isNotEmpty()) focused?.firstOrNull()?.manga else null
+    if (kind == GalleryPageKind.ALL && work == null && ranges.isEmpty()) return matches
+    fun includes(entry: PageCollection): Boolean =
+        (work == null || (entry.manga.id == work.id && entry.manga.sourceId == work.sourceId)) &&
+            (kind == GalleryPageKind.ALL || entry.spread == (kind == GalleryPageKind.SPREAD)) &&
+            ranges.all { entry.lastPage >= it.first && entry.firstPage <= it.last }
+    if (matches.size < 256 && ranges.size <= 8) return remember(matches, kind, work?.sourceId, work?.id, ranges) {
+        matches.filter(::includes)
     }
+    val result = remember(matches, kind, work?.sourceId, work?.id, ranges) { mutableStateOf<List<PageCollection>?>(null) }
+    LaunchedEffect(result) {
+        result.value = withContext(Dispatchers.Default) {
+            matches.filterIndexed { index, entry ->
+                if (index % 64 == 0) ensureActive()
+                includes(entry)
+            }
+        }
+    }
+    return result.value
 }
 
 @Composable
@@ -274,6 +339,7 @@ private fun GalleryPending() {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DesktopPageGallery(collections: List<PageCollection>, repository: MangaRepository,
+    workKey: String?, focused: List<PageCollection>?, focusWork: ((PageCollection) -> Unit)?,
     onOpen: (PageCollection) -> Unit, onRemove: (PageCollection) -> Unit) {
     val window = LocalMangaWindow.current
     val columns = MangaLayout.columns(window.width, 4, 210.dp * window.fontScale, 16.dp, 22.dp)
@@ -283,12 +349,16 @@ private fun DesktopPageGallery(collections: List<PageCollection>, repository: Ma
     var kind by rememberSaveable { mutableStateOf(GalleryPageKind.ALL) }
     val terms = remember(query) { readingTerms(query) }
     val filtering = terms.isNotEmpty() || kind != GalleryPageKind.ALL
-    val grid = if (filtering) key(terms, kind) { rememberLazyGridState() } else allPages
+    val previous = if (filtering) key(terms, kind) { rememberLazyGridState() } else allPages
+    val scoped = if (workKey == null) previous else key(workKey, terms, kind) { rememberLazyGridState() }
     val placement = if (LocalMotionEnabled.current && !filtering)
         spring<IntOffset>(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null
-    val matches = rememberPageMatches(collections, terms, kind, compactPageTerms = true)
-    val hasBothKinds = remember(collections) { collections.hasBothPageKinds() }
-    val boundedHeight = (window.height - 70.dp).coerceIn(1.dp, 780.dp)
+    val matches = rememberPageMatches(collections, terms, kind, focused)
+    val grid = if (matches == null) rememberLazyGridState() else scoped
+    val pages = focused ?: collections
+    val hasBothKinds = remember(pages) { pages.hasBothPageKinds() }
+    val headerHeight = if (focused != null) 122.dp else 70.dp
+    val boundedHeight = (window.height - headerHeight).coerceIn(1.dp, 780.dp)
     val pinFilters = boundedHeight >= 330.dp * window.fontScale
     val filters: @Composable () -> Unit = {
         val wide = fitsDesktopIndex(window.width, 610.dp)
@@ -296,7 +366,7 @@ private fun DesktopPageGallery(collections: List<PageCollection>, repository: Ma
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Box(Modifier.fillMaxWidth(if (wide && showKinds) .52f else 1f).align(Alignment.CenterVertically)) {
-                CatalogueKeywordField(query, { query = it }, "查找作品、章节或页码", true)
+                CatalogueKeywordField(query, { query = it }, "作品、章节或 12-20页", true)
             }
             if (showKinds) DesktopFilterOptions("画面类型", GalleryPageKind.entries.map { it.label }, kind.ordinal, true) {
                 kind = GalleryPageKind.entries[it]
@@ -312,19 +382,20 @@ private fun DesktopPageGallery(collections: List<PageCollection>, repository: Ma
                 if (!pinFilters) item(key = "gallery-filters", span = { GridItemSpan(maxLineSpan) }) { filters() }
                 if (matches == null) item(key = "gallery-pending", span = { GridItemSpan(maxLineSpan) }) { GalleryPending() }
                 else if (matches.isEmpty()) item(key = "gallery-no-match", span = { GridItemSpan(maxLineSpan) }) {
-                    CatalogueState("没有符合筛选的画面", "可以换一个作品名、章节名，或查看全部收藏。") {
+                    CatalogueState("没有符合筛选的画面", "可用作品名加页码查找，例如“夏日 12-20页”。") {
                         MotionTextButton(onClick = { query = ""; kind = GalleryPageKind.ALL }) { Text("清除筛选") }
                     }
                 } else if (filtering) item(key = "gallery-count", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(mangaNumberText("显示 ${matches.size} / ${collections.size} 项"),
+                    Text(mangaNumberText("显示 ${matches.size} / ${pages.size} 项"),
                         style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                 }
                 items(matches.orEmpty(), key = PageCollection::key,
                     span = { GridItemSpan(if (it.spread && columns > 1) 2 else 1) }) { entry ->
-                    val actions = listOf(
-                        DesktopMenuAction("阅读收藏画面", icon = Icons.AutoMirrored.Outlined.MenuBook) { onOpen(entry) },
-                        DesktopMenuAction("移除画面收藏", icon = Icons.Outlined.DeleteOutline, destructive = true) { onRemove(entry) },
-                    )
+                    val actions = buildList {
+                        add(DesktopMenuAction("阅读收藏画面", icon = Icons.AutoMirrored.Outlined.MenuBook) { onOpen(entry) })
+                        if (focusWork != null) add(DesktopMenuAction("只看本作", icon = Icons.Outlined.Search) { focusWork(entry) })
+                        add(DesktopMenuAction("移除画面收藏", icon = Icons.Outlined.DeleteOutline, destructive = true) { onRemove(entry) })
+                    }
                     val interaction = remember(entry.key) { MutableInteractionSource() }
                     Box(Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)) {
                         DesktopContextMenuArea(actions) {
@@ -366,37 +437,53 @@ private fun pageCollectionLocation(collection: PageCollection) = if (collection.
     "第 ${collection.firstPage + 1}–${collection.lastPage + 1} 页 · 跨页" else "第 ${collection.firstPage + 1} 页"
 
 @Composable
-private fun PageCollectionRow(collection: PageCollection, repository: MangaRepository, onClick: () -> Unit) {
+private fun PageCollectionRow(collection: PageCollection, repository: MangaRepository,
+    focusWork: ((PageCollection) -> Unit)?, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember(collection.key) { MutableInteractionSource() }
     val savedAt = remember(collection.savedAt) {
         if (collection.savedAt <= 0L) null else formatInstantMillis(collection.savedAt, "M月d日 HH:mm")
     }
-    val pages = pageCollectionLocation(collection)
+    val title = collection.manga.title
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val previewWidth = (maxWidth * .38f).coerceIn(64.dp, 164.dp)
-        val previewHeight = (previewWidth * .80f).coerceIn(60.dp, 112.dp)
-        Row(Modifier.fillMaxWidth()
-            .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-                onClickLabel = "阅读收藏画面", onClick = onClick)
-            .motionPress(interaction, pressedScale = .99f)
-            .padding(horizontal = 4.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            CollectionPreview(collection, repository,
-                Modifier.width(previewWidth).height(previewHeight).mangaCoverCard(9.dp, shadowRadius = 5.dp)
-                    .background(colors.surfaceContainerLow))
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(collection.manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = colors.onSurface,
+        val width = (maxWidth * .35f).coerceIn(64.dp, 164.dp)
+        val panoramic = collection.spread || maxWidth < 240.dp
+        val preview: @Composable () -> Unit = {
+            val frame = if (panoramic) Modifier.fillMaxWidth().height((maxWidth * .52f).coerceIn(92.dp, 240.dp))
+                else Modifier.width(width).height((width * 1.16f).coerceIn(96.dp, 156.dp))
+            CollectionPreview(collection, repository, frame.mangaCoverCard(10.dp, shadowRadius = 4.dp)
+                .background(colors.surfaceContainerLow))
+        }
+        val info: @Composable () -> Unit = {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = colors.onSurface,
                     style = MaterialTheme.typography.titleMedium, fontSize = 16.sp, lineHeight = 21.sp,
                     fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(collection.chapter.title, color = colors.onSurfaceVariant,
-                    fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(mangaNumberText(pages), color = colors.primary,
-                    fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (savedAt != null) Text(mangaNumberText(savedAt), color = colors.onSurfaceVariant,
-                    fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(mangaNumberText(pageCollectionLocation(collection)), color = colors.primary,
+                    style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (savedAt != null || focusWork != null) Row(Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(mangaNumberText(savedAt.orEmpty()), Modifier.weight(1f), color = colors.onSurfaceVariant,
+                        fontSize = 11.sp, lineHeight = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (focusWork != null) MotionTextButton(onClick = { focusWork(collection) },
+                        modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text("只看本作", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
             }
+        }
+        val target = Modifier.fillMaxWidth().clickable(interactionSource = interaction, indication = null,
+            role = Role.Button, onClickLabel = "阅读收藏画面", onClick = onClick)
+            .motionPress(interaction, pressedScale = .99f).padding(vertical = 12.dp)
+        if (panoramic) Column(target, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            preview()
+            info()
+        } else Row(target, horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            preview()
+            Box(Modifier.weight(1f)) { info() }
         }
     }
 }
@@ -408,27 +495,35 @@ private fun CollectionPreview(collection: PageCollection, repository: MangaRepos
     val script = remember(owner, collection.chapter.id) {
         SourceKeys.decodeChapter(owner, collection.chapter.id).sourceId.startsWith("js_")
     }
-    var scriptPreviews by remember(repository, collection.key) { mutableStateOf<List<Page>?>(null) }
-    LaunchedEffect(repository, collection.key, script) {
+    suspend fun savedScriptPages(): List<Page?> {
+        val pages = DownloadStore.get(context).downloadedPages(collection.manga.id, collection.chapter.id)
+            ?: repository.cachedPages(owner, collection.chapter.id)
+            ?: repository.pages(owner, collection.chapter.id)
+        return (collection.firstPage..collection.lastPage).map { pages.getOrNull(it) }
+    }
+    suspend fun reloadMissingSlot(slot: Int): Page? {
+        val index = collection.firstPage + slot
+        val chapterId = collection.chapter.id
+        val saved = DownloadStore.get(context).downloadedPages(collection.manga.id, chapterId)?.getOrNull(index)
+            ?: repository.cachedPages(owner, chapterId)?.getOrNull(index)
+        if (saved != null || collection.manga.sourceUrl == LOCAL_SOURCE_URL) return saved
+        return repository.pages(owner, chapterId, forceRefresh = true).getOrNull(index)
+    }
+    // Keep only the one or two saved entries. One missing half must not discard its neighbour.
+    var originals by remember(repository, owner, collection.key) { mutableStateOf<List<Page?>?>(null) }
+    LaunchedEffect(repository, owner, collection.key, script) {
         if (!script) return@LaunchedEffect
-        try {
-            val downloaded = DownloadStore.get(context).downloadedPages(collection.manga.id, collection.chapter.id)
-            val values = downloaded ?: repository.cachedPages(owner, collection.chapter.id)
-                ?: repository.pages(owner, collection.chapter.id)
-            scriptPreviews = (collection.firstPage..collection.lastPage).map { index ->
-                val page = values.getOrNull(index) ?: error("已收藏的图片页码暂不可用。")
-                materializeScriptPage(context, owner, collection.chapter.id,
-                    resolveScriptPage(context, owner, collection.chapter.id, page))
-            }
+        originals = try {
+            savedScriptPages()
         } catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { scriptPreviews = emptyList() }
+        catch (_: Exception) { emptyList() }
     }
     val headers = remember(repository, collection.manga.id, collection.manga.sourceUrl, collection.chapter.id,
         collection.chapter.sourceId, collection.chapter.sourceMangaId) {
         if (collection.manga.sourceUrl == LOCAL_SOURCE_URL) emptyMap()
         else repository.imageHeaders(dev.mangaflow.data.chapterSourceMangaId(collection.manga.id, collection.chapter), collection.chapter.id)
     }
-    val slots = if (collection.spread) listOf(0, 1) else listOf(0)
+    val slots = 0..(if (collection.spread) 1 else 0)
     val offlinePreviewStore = if (!script && collection.manga.sourceId == "copy" &&
         (platformKind == PlatformKind.ANDROID || platformKind == PlatformKind.DESKTOP) &&
         slots.any { collection.previewUrls.getOrNull(it).isNullOrBlank() }) {
@@ -443,38 +538,57 @@ private fun CollectionPreview(collection: PageCollection, repository: MangaRepos
     } else null
     val order = if (collection.spread && collection.mode == ReadingMode.RIGHT_TO_LEFT) slots.reversed() else slots
     Row(modifier, horizontalArrangement = Arrangement.Absolute.Left, verticalAlignment = Alignment.CenterVertically) {
-        order.forEach { slot ->
-            val resolved = scriptPreviews?.getOrNull(slot)
+        for (slot in order) key(repository, owner, collection.key, slot) {
+            var attempt by remember { mutableStateOf(0) }
+            var resolved by remember(attempt) { mutableStateOf<Page?>(null) }
+            var resolving by remember(attempt) { mutableStateOf(script) }
+            if (script && originals != null) LaunchedEffect(attempt, originals) {
+                resolved = try {
+                    val page = originals?.getOrNull(slot)
+                        ?: if (attempt > 0) reloadMissingSlot(slot) else null
+                    page?.let {
+                        materializeScriptPage(context, owner, collection.chapter.id,
+                            resolveScriptPage(context, owner, collection.chapter.id, it))
+                    }
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { null }
+                resolving = false
+            }
             val savedUrl = collection.previewUrls.getOrNull(slot)?.takeIf(String::isNotBlank)
             val localImport = collection.manga.sourceUrl == LOCAL_SOURCE_URL &&
                 savedUrl?.startsWith(LOCAL_PAGE_SCHEME) == true &&
                 (platformKind == PlatformKind.ANDROID || platformKind == PlatformKind.DESKTOP)
+            var locating by remember(attempt, localImport, savedUrl) { mutableStateOf(localImport) }
             val url = when {
                 script -> resolved?.url
                 localImport -> {
                     // A missing page must not hide the other half of an imported spread.
-                    var localUrl by remember(context, collection.key, slot) { mutableStateOf<String?>(null) }
-                    LaunchedEffect(context, collection.key, slot) {
+                    var localUrl by remember(context, savedUrl, attempt) { mutableStateOf<String?>(null) }
+                    LaunchedEffect(context, savedUrl, attempt) {
                         localUrl = try {
                             DownloadStore.get(context).localImportPreviewUri(
                                 collection.manga.id, collection.chapter.id, collection.firstPage + slot)
                         } catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) { null }
+                        locating = false
                     }
                     localUrl
                 }
                 else -> savedUrl
             }
             val index = collection.firstPage + slot
+            val useDownload = url == null && offlinePreviewStore != null && offlineGeneration != null
+            var readingDisk by remember(attempt, useDownload, offlineGeneration) { mutableStateOf(useDownload) }
             val offlineUrl = if (url == null && offlinePreviewStore != null && offlineGeneration != null) {
-                var local by remember(offlinePreviewStore, collection.manga, collection.chapter, index, offlineGeneration) {
+                var local by remember(offlinePreviewStore, collection.manga, collection.chapter, index, offlineGeneration, attempt) {
                     mutableStateOf<String?>(null)
                 }
-                LaunchedEffect(offlinePreviewStore, collection.manga, collection.chapter, index, offlineGeneration) {
+                LaunchedEffect(offlinePreviewStore, collection.manga, collection.chapter, index, offlineGeneration, attempt) {
                     local = try {
                         offlinePreviewStore.downloadedPicturePreviewUri(collection.manga, collection.chapter, index, offlineGeneration)
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { null }
+                    readingDisk = false
                 }
                 local
             } else null
@@ -496,16 +610,23 @@ private fun CollectionPreview(collection: PageCollection, repository: MangaRepos
                         }.build()).crossfade(0).build()
                 }
             }
-            var failed by remember(request) { mutableStateOf(false) }
+            var failed by remember(request, attempt) { mutableStateOf(false) }
+            val waiting = resolving || locating || readingDisk
             Box(Modifier.weight(1f).fillMaxSize(), contentAlignment = Alignment.Center) {
-                if (script && scriptPreviews == null) {
+                if (waiting) {
                     if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-                } else if (request == null || failed) Text("预览不可用", fontSize = 10.sp, lineHeight = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 4.dp), maxLines = 2)
-                if (request != null) AsyncImage(model = request, contentDescription = "第 $pageNumber 页",
-                    contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize(),
-                    onError = { failed = true }, onSuccess = { failed = false })
+                } else if (request == null || failed) {
+                    val label = "重试第 $pageNumber 页预览"
+                    val retryable = script || localImport || request != null || useDownload
+                    if (retryable) MotionIconButton(onClick = { attempt++ }, modifier = Modifier.size(48.dp), tooltip = label) {
+                        Icon(Icons.Outlined.Refresh, label, Modifier.size(20.dp))
+                    } else Text("第 $pageNumber 页暂无预览", fontSize = 11.sp, lineHeight = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp),
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                } else key(request, attempt) {
+                    AsyncImage(model = request, contentDescription = "第 $pageNumber 页",
+                        contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize(), onError = { failed = true })
+                }
             }
         }
     }

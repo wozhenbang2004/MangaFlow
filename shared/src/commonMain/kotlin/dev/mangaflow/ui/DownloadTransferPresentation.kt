@@ -1,7 +1,8 @@
 package dev.mangaflow.ui
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.graphics.Color
 import dev.mangaflow.platform.wallTimeMillis
@@ -9,6 +10,7 @@ import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadPhase
 import dev.mangaflow.storage.DownloadQueueSnapshot
 import dev.mangaflow.storage.DownloadStatus
+import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import kotlinx.coroutines.delay
 
 @Composable
@@ -25,31 +27,120 @@ internal fun downloadStatusColor(status: DownloadStatus): Color {
 
 /** A visible row owns its clock; byte updates never restart a tab or a layout animation. */
 @Composable
-internal fun downloadObservationTime(entries: List<DownloadEntry>, active: Boolean): Long {
-    val ticking = active && entries.any {
-        it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.WAITING ||
-            it.status == DownloadStatus.QUEUED
+internal fun downloadObservationClock(entry: DownloadEntry, active: Boolean): State<Long> {
+    val status = downloadDisplayStatus(entry)
+    val progress = entry.progress
+    val timed = when (status) {
+        DownloadStatus.WAITING -> progress.retryAt != null || progress.phaseStartedAt > 0L
+        DownloadStatus.RUNNING -> progress.phase != DownloadPhase.COMMITTING && progress.phase != DownloadPhase.VERIFYING &&
+            (progress.phaseStartedAt > 0L || progress.lastProgressAt != null)
+        DownloadStatus.QUEUED -> progress.phaseStartedAt > 0L
+        else -> false
     }
-    val now by produceState(wallTimeMillis(), ticking) {
+    if (!timed || !active) return rememberUpdatedState(if (timed) wallTimeMillis() else 0L)
+    return produceState(wallTimeMillis(), entry.id, progress.generation) {
         value = wallTimeMillis()
-        while (ticking) { delay(1_000L); value = wallTimeMillis() }
+        while (true) {
+            delay(1_000L)
+            value = wallTimeMillis()
+        }
     }
-    return now
 }
 
 private fun DownloadEntry.hasObservedDownloadPage(): Boolean =
     progress.activePages > 0 && downloadDisplayStatus(this) == DownloadStatus.RUNNING
 
-internal fun downloadObservedEntry(entries: List<DownloadEntry>): DownloadEntry? =
-    entries.firstOrNull { it.status == DownloadStatus.RUNNING && it.hasObservedDownloadPage() }
-        // A reader can be transferring a shared page before this chapter's worker starts.
-        ?: entries.firstOrNull { it.hasObservedDownloadPage() }
-        ?: entries.firstOrNull { it.status == DownloadStatus.RUNNING }
-        ?: entries.firstOrNull { it.status == DownloadStatus.WAITING }
-        ?: entries.firstOrNull { it.status == DownloadStatus.FAILED }
-        ?: entries.firstOrNull { it.status == DownloadStatus.QUEUED }
-        ?: entries.firstOrNull { it.status == DownloadStatus.PAUSED }
-        ?: entries.firstOrNull()
+/** All work-level numbers describe one directory sample. A page meter needs one unambiguous owner. */
+internal class DownloadWorkProgress(entries: List<DownloadEntry>) {
+    val observed: DownloadEntry
+    val failed: DownloadEntry?
+    val failureCount: Int
+    val saved: Int
+    val savedBytes: Long
+    val transferring: Int
+    val pageProgress: String
+    val knownFraction: Float?
+
+    init {
+        var priority = Int.MAX_VALUE
+        var current = entries.first()
+        var firstFailure: DownloadEntry? = null
+        var failures = 0
+        var complete = 0
+        var active = 0
+        var stored = 0L
+        var pages = 0L
+        var total = 0L
+        var known = true
+        var reconciled = true
+        for (entry in entries) {
+            val hasPage = entry.hasObservedDownloadPage()
+            if (hasPage) active++
+            val rank = when {
+                hasPage && entry.status == DownloadStatus.RUNNING -> 0
+                hasPage -> 1
+                entry.status == DownloadStatus.RUNNING -> 2
+                entry.status == DownloadStatus.WAITING -> 3
+                entry.status == DownloadStatus.FAILED -> 4
+                entry.status == DownloadStatus.QUEUED -> 5
+                entry.status == DownloadStatus.PAUSED -> 6
+                else -> 7
+            }
+            if (rank < priority) {
+                current = entry
+                priority = rank
+            }
+            if (entry.status == DownloadStatus.FAILED) {
+                failures++
+                if (firstFailure == null) firstFailure = entry
+            }
+            if (entry.status == DownloadStatus.COMPLETED) complete++
+            stored += entry.downloadedBytes
+            pages += entry.completedPages
+            total += entry.totalPages
+            if (entry.totalPages <= 0) known = false
+            if (entry.completedPages < entry.totalPages) reconciled = false
+        }
+        observed = current
+        failed = firstFailure
+        failureCount = failures
+        saved = complete
+        savedBytes = stored
+        transferring = active
+        knownFraction = if (known) (pages.toFloat() / total).coerceIn(0f, 1f) else null
+        pageProgress = when {
+            !known -> if (pages > 0) "已保存 $pages 页" else "页数待获取"
+            complete == entries.size && reconciled -> "$total 页"
+            else -> "$pages/$total 页"
+        }
+    }
+}
+
+/** Missing local files require another import. Refreshing chapters already own a source request. */
+internal class DownloadTransferPlan(entries: List<DownloadEntry>, refreshingIds: Set<String>) {
+    val pause = mutableListOf<DownloadEntry>()
+    val resume = mutableListOf<DownloadEntry>()
+    val retry = mutableListOf<DownloadEntry>()
+    var refreshing = 0
+        private set
+    val saved = mutableListOf<DownloadEntry>()
+    var running = false
+        private set
+
+    init {
+        for (entry in entries) when {
+            entry.status == DownloadStatus.COMPLETED -> saved.add(entry)
+            entry.id in refreshingIds -> refreshing++
+            entry.status == DownloadStatus.PAUSED -> if (entry.manga.sourceUrl != LOCAL_SOURCE_URL) resume.add(entry)
+            entry.status == DownloadStatus.FAILED || entry.needsSourceRefresh ->
+                if (entry.manga.sourceUrl != LOCAL_SOURCE_URL) retry.add(entry)
+            else -> {
+                pause.add(entry)
+                if (entry.status == DownloadStatus.RUNNING) running = true
+            }
+        }
+    }
+}
 
 /** These are display categories, never a reason to enable or dispatch a download command. */
 internal fun downloadDisplayStatus(entry: DownloadEntry): DownloadStatus = when (entry.status) {
@@ -149,8 +240,9 @@ internal fun downloadTransferByteLabel(entry: DownloadEntry, now: Long): String 
 }
 
 /** Only one active page with a measured length can report a byte percentage. */
-internal fun downloadCurrentPageFraction(entries: List<DownloadEntry>): Float? {
-    val observed = entries.singleOrNull { it.hasObservedDownloadPage() }?.progress ?: return null
+internal fun downloadCurrentPageFraction(entry: DownloadEntry): Float? {
+    if (!entry.hasObservedDownloadPage()) return null
+    val observed = entry.progress
     val total = observed.expectedBytes?.takeIf { it > 0L && observed.activePages == 1 } ?: return null
     return (observed.receivedBytes.toDouble() / total).toFloat().coerceIn(0f, 1f)
 }

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -196,12 +197,16 @@ internal fun NovelDetailPane(
     var sheet by remember(owner) { mutableStateOf<NovelDetailSheet?>(null) }
     val matching = rememberMatchingChapters(searchable, query)
     val visible = remember(query, matching, chapters) {
-        (if (query.isBlank()) chapters else matching.map { chapters[it.index] }).distinctBy(NovelChapter::id)
+        (if (query.isBlank()) chapters else matching.orEmpty().map { chapters[it.index] }).distinctBy(NovelChapter::id)
     }
     val directory = key(owner, openVolume, "chapters") { rememberLazyListState() }
     val catalogueIndex = 1
     val chapterList = if (searchOpen && query.isNotBlank()) key(owner, openVolume, query) {
-        rememberLazyListState(initialFirstVisibleItemIndex = catalogueIndex)
+        val position = rememberLazyListState(initialFirstVisibleItemIndex = catalogueIndex)
+        // Measuring just the header and status must not consume a restored result position.
+        if (matching == null || chapterLoading && chapters.isEmpty()) {
+            remember { LazyListState(catalogueIndex) }
+        } else position
     } else directory
     val positions = rememberSaveable(owner, saver = novelDirectorySaver) { mutableMapOf<String, NovelDirectoryAnchor>() }
     var jump by remember(owner) { mutableStateOf<NovelDirectoryJump?>(null) }
@@ -287,7 +292,7 @@ internal fun NovelDetailPane(
     }
     val keyboard = keyboardInput()
     LaunchedEffect(returnTarget, keyboard, canRestoreFocus, windowFocused, sheet, sourceSheetOpen, openVolume,
-        chapterLoading, chapterError, visible, readTarget) {
+        chapterLoading, chapterError, visible, readTarget, matching != null) {
         val target = returnTarget ?: return@LaunchedEffect
         if (!canRestoreFocus || !windowFocused || sheet != null || sourceSheetOpen) return@LaunchedEffect
         if (!keyboard) {
@@ -305,7 +310,7 @@ internal fun NovelDetailPane(
                 return@LaunchedEffect
             }
             else -> {
-                if (chapterLoading || openVolume == null && volumes.isNotEmpty()) return@LaunchedEffect
+                if (chapterLoading || matching == null || openVolume == null && volumes.isNotEmpty()) return@LaunchedEffect
                 val index = visible.indexOfFirst { rowKey(it) == target && (!it.locked || it.id in downloaded) }
                 if (index < 0) {
                     returnTarget = "read".takeIf { readTarget != null }
@@ -436,7 +441,11 @@ internal fun NovelDetailPane(
                                     Text("章节", Modifier.semantics { heading() }, color = DetailForeground,
                                         style = MaterialTheme.typography.titleMedium)
                                     if (chapters.isNotEmpty()) {
-                                        Text(if (query.isBlank()) chapters.size.toString() else "${visible.size} / ${chapters.size}",
+                                        Text(when {
+                                            query.isBlank() -> chapters.size.toString()
+                                            matching == null -> "查找中"
+                                            else -> "${visible.size} / ${chapters.size}"
+                                        },
                                             color = DetailSecondary, style = MaterialTheme.typography.labelSmall,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
@@ -484,6 +493,8 @@ internal fun NovelDetailPane(
                                 ChapterSearchField(query, { query = it }, searchFocus,
                                     active = canRestoreFocus && sheet == null && !sourceSheetOpen,
                                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    openMatchKey = firstMatch?.let { owner to rowKey(it) }, acceptNumpadEnter = desktop,
+                                    placeholder = "卷名、章号或 12-20、23",
                                     onOpenMatch = firstMatch?.let { target -> { openChapter(target, "find") } },
                                     showKeyboardOnOpen = !desktop, showFindShortcut = desktop)
                             }
@@ -497,6 +508,7 @@ internal fun NovelDetailPane(
                                         val retry = onRetryVolume ?: openVolume?.let { id -> { onVolume(id) } }
                                         EmptyMessage("章节读取失败", chapterError, "重试".takeIf { retry != null }) { retry?.invoke() }
                                     }
+                                    matching == null -> QuietLoading("正在查找本卷章节")
                                     query.isNotBlank() -> EmptyMessage("未匹配到章节", "试试卷号、章号或其他标题关键词。")
                                     detail.volumes.isNotEmpty() && openVolume == null ->
                                         EmptyMessage("请选择分卷", "选择后查看对应章节。", "选择分卷") { sheet = NovelDetailSheet.VOLUMES }

@@ -16,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +48,16 @@ import kotlin.time.Instant
 
 internal fun ReadingProgress.historyBookKey() = manga.sourceId + ":" + manga.id
 
+@Composable
+internal fun rememberHistoryMatches(records: List<ReadingProgress>, terms: List<String>): List<ReadingProgress>? {
+    if (terms.isEmpty()) return records
+    return rememberReadingMatches(records, terms) {
+        val caption = it.continueChapterCaption()
+        val indexed = if (caption != it.chapterTitle) "${it.chapterTitle}\n$caption" else it.chapterTitle
+        it.manga.readingSearchText(indexed)
+    }
+}
+
 internal fun readingHistoryByDay(history: List<ReadingProgress>): Map<LocalDate?, List<ReadingProgress>> {
     val zone = TimeZone.currentSystemDefault()
     return history.groupBy {
@@ -62,13 +73,47 @@ internal fun readingHistoryDay(date: LocalDate?, today: LocalDate): String = whe
     else -> "${date.monthNumber}月${date.dayOfMonth}日"
 }
 
-private class RecentChapterScroll(private val sourceId: String, private val workId: String) {
-    val position = LazyListState()
-    fun owns(manga: Manga) = sourceId == manga.sourceId && workId == manga.id
+/** Retain a few chapter viewports, never book data or search results. Only committed panes enter the cache. */
+internal class HistoryChapterPositions {
+    private val positions = linkedMapOf<Pair<String, String>, LazyListState>()
+
+    @Composable
+    fun forBook(manga: Manga): LazyListState {
+        val key = remember(manga.sourceId, manga.id) { manga.sourceId to manga.id }
+        val position = remember(this, key) { positions[key] ?: LazyListState() }
+        SideEffect {
+            positions.remove(key)
+            positions[key] = position
+            if (positions.size > Capacity) positions.remove(positions.keys.first())
+        }
+        return position
+    }
+
+    companion object {
+        private const val Capacity = 6
+        // Save only the book identity and scroll coordinates across a trip to the reader.
+        val saver = listSaver<HistoryChapterPositions, Any>(
+            save = { cache -> cache.positions.entries.flatMap { (book, state) ->
+                listOf(book.first, book.second, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
+            } },
+            restore = { saved -> HistoryChapterPositions().apply {
+                saved.chunked(4).takeLast(Capacity).forEach { fields ->
+                    if (fields.size == 4) {
+                        val book = (fields[0] as String) to (fields[1] as String)
+                        positions[book] = LazyListState(fields[2] as Int, fields[3] as Int)
+                    }
+                }
+            } },
+        )
+    }
 }
 
+@Composable
+internal fun rememberHistoryChapterPositions(library: LibraryStore, vararg scope: Any?): HistoryChapterPositions =
+    rememberSaveable(library, *scope, saver = HistoryChapterPositions.saver) { HistoryChapterPositions() }
+
 // AnimatedContent keeps the leaving work and its own list together until the exit completes.
-private data class RecentChapterPane(val work: Manga, val position: LazyListState?)
+private data class RecentChapterPane(val work: Manga, val position: LazyListState)
 
 @Composable
 internal fun RecentReadingSheet(
@@ -77,8 +122,7 @@ internal fun RecentReadingSheet(
     backdrop: HazeState? = null, ordinaryCovers: Boolean,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
-    val android = platformKind == PlatformKind.ANDROID
-    var recentChapterScroll by remember { mutableStateOf<RecentChapterScroll?>(null) }
+    val chapterPositions = rememberHistoryChapterPositions(library)
     val snackbar = remember { SnackbarHostState() }
     val removals = rememberHistoryRemoval(snackbar)
     val records = remember(history, removals.pending) { history.filterNot { it.manga.id in removals.pending } }
@@ -91,11 +135,7 @@ internal fun RecentReadingSheet(
     var browseHeightPx by remember { mutableIntStateOf(0) }
     val allPosition = rememberLazyListState()
     val terms = remember(query) { readingTerms(query) }
-    val results = if (searching) rememberReadingMatches(records, terms) {
-        val caption = it.continueChapterCaption()
-        val indexed = if (caption != it.chapterTitle) "${it.chapterTitle}\n$caption" else it.chapterTitle
-        it.manga.readingSearchText(indexed)
-    } else records
+    val results = if (searching) rememberHistoryMatches(records, terms) else records
     val matches = results.orEmpty()
     val position = if (terms.isEmpty()) allPosition else key(terms) { rememberLazyListState() }
     fun openSearch() { searching = true; focusHeader = true }
@@ -126,7 +166,7 @@ internal fun RecentReadingSheet(
             val selected = remember(matches, selection) { matches.firstOrNull { it.historyBookKey() == selection } }
             val chapter = selected?.takeIf { !split && showChapters }?.manga
             val chapterPane = chapter?.let { work ->
-                RecentChapterPane(work, recentChapterScroll?.takeIf { it.owns(work) }?.position)
+                RecentChapterPane(work, chapterPositions.forBook(work))
             }
             fun stepBack() { if (chapter != null) showChapters = false else closeSearch() }
             BackHandler(enabled = resumeAfterClose == null && (chapter != null || searching), onBack = ::stepBack)
@@ -160,24 +200,21 @@ internal fun RecentReadingSheet(
                             if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                         }
                     } else if (split && matches.isNotEmpty()) {
-                        DesktopReadingHistory(matches, repository, library, position, true, resume,
+                        DesktopReadingHistory(matches, repository, library, position, resumeAfterClose == null, resume,
                             onRemove = { removals.request(it, onRemoveHistory) },
                             modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                            selection = selection, onSelect = select, warmCovers = warmCovers)
+                            selection = selection, onSelect = select, warmCovers = warmCovers,
+                            chapterPositions = chapterPositions)
                     } else MotionTabContent(selected = chapterPane, modifier = Modifier.fillMaxWidth(),
                         contentKey = { it?.work?.let { work -> work.sourceId + ":" + work.id } ?: "recent-books" },
                         order = { if (it == null) 0 else 1 },
                         fillContent = false, soft = true) { pane ->
                         if (pane != null) ChapterHistoryContent(pane.work, library, onContinue = resume,
                             onBack = { showChapters = false }, onClose = if (desktop) dismiss else null,
-                            chapterPosition = pane.position)
+                            active = pane == chapterPane && resumeAfterClose == null, chapterPosition = pane.position)
                         else RecentReadingList(matches, terms.isNotEmpty(), position, repository, warmCovers, resume,
-                            onSelect = { record ->
-                                if (android && recentChapterScroll?.owns(record.manga) != true) {
-                                    recentChapterScroll = RecentChapterScroll(record.manga.sourceId, record.manga.id)
-                                }
-                                select(record.historyBookKey())
-                            },
+                            onClear = { query = ""; focusHeader = true },
+                            onSelect = { record -> select(record.historyBookKey()) },
                             onRemove = { removals.request(it, onRemoveHistory) })
                     }
                 }
@@ -229,7 +266,8 @@ private fun RecentReadingHeader(
 @Composable
 private fun RecentReadingList(
     history: List<ReadingProgress>, filtered: Boolean, position: LazyListState, repository: MangaRepository,
-    warmCovers: Boolean, onContinue: (ReadingProgress) -> Unit, onSelect: (ReadingProgress) -> Unit, onRemove: (String) -> Unit,
+    warmCovers: Boolean, onContinue: (ReadingProgress) -> Unit, onClear: () -> Unit,
+    onSelect: (ReadingProgress) -> Unit, onRemove: (String) -> Unit,
 ) {
     val today = localToday()
     val groups = remember(history) { readingHistoryByDay(history) }
@@ -239,8 +277,13 @@ private fun RecentReadingList(
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp), state = position,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
         if (history.isEmpty()) item(key = "empty") {
-            Text(if (filtered) "没有匹配的阅读记录" else "还没有阅读记录", Modifier.padding(vertical = 16.dp),
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(if (filtered) "没有匹配的阅读记录" else "还没有阅读记录",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (filtered) MotionTextButton(onClick = onClear, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("清除搜索")
+                }
+            }
         }
         groups.forEach { (date, books) ->
             item(key = "date:$date", contentType = "date") {

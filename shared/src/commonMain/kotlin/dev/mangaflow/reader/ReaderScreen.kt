@@ -177,6 +177,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -294,6 +295,7 @@ import dev.mangaflow.ui.LibraryRestoreStatus
 import dev.mangaflow.ui.ChapterReadMark
 import dev.mangaflow.ui.PopupAnchor
 import dev.mangaflow.ui.ChapterDownloadMark
+import dev.mangaflow.ui.chapterDownloadLabel
 import dev.mangaflow.ui.chapterTitlesNeedRoom
 import dev.mangaflow.ui.detailReadingFraction
 import dev.mangaflow.ui.detailReadingPage
@@ -340,6 +342,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -353,6 +356,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import dev.mangaflow.reader.ReaderZoomableImage as ZoomableAsyncImage
 import dev.mangaflow.reader.rememberReaderImageState as rememberZoomableImageState
 
@@ -1072,15 +1076,27 @@ fun ReaderScreen(
         }
     }
 
+    fun requestReadingPosition(target: ReaderReturnLocation, from: ReaderReturnLocation) {
+        if (targetLocation == target) return
+        if (preferences.mode == ReadingMode.VERTICAL && preferences.panelEngine == PanelEngine.OFF) {
+            // At the end of a strip, a different thumbnail can already share this viewport.
+            // Commit one return point only after a real move, even if another scrub supersedes it.
+            val pending = deferredStripJump?.takeIf { it.target === targetLocation }
+            deferredStripJump = ReaderDeferredStripJump(target, pending?.initialOrigin ?: from)
+        } else {
+            deferredStripJump = null
+            if (targetLocation == null) returnLocation = from
+        }
+        targetLocation = target
+    }
+
     fun returnToReadingPosition() {
         val previous = returnLocation ?: return
-        val current = cursor.location(pageIndex)
-        deferredStripJump = null
         val spreadOwner = if (presentedCollection == null && preferences.panelEngine == PanelEngine.OFF &&
             preferences.mode != ReadingMode.VERTICAL && preferences.doublePage && modeHandoff.matches(pages, headers))
             modeHandoff.activeSpreadResume?.owner else null
-        targetLocation = if (spreadOwner != null) previous.copy(explicitSpreadOwner = spreadOwner) else previous
-        returnLocation = current
+        val target = if (spreadOwner != null) previous.copy(explicitSpreadOwner = spreadOwner) else previous
+        requestReadingPosition(target, cursor.location(pageIndex))
         keyboardFocusRestore++
     }
     fun closeReaderSettings() {
@@ -1145,9 +1161,7 @@ fun ReaderScreen(
                     enhancementEnabled = enhancementPolicy.tier != QualityTier.ORIGINAL, enhancement = enhancementState,
                     replacements = repairState.replacements, enhancementSources = enhancementSources)
             },
-            collectedPages = remember(collectedPictures) {
-                collectedPictures.mapNotNull { if (it.second == null) it.first else null }.toSet()
-            },
+            collectedPictures = collectedPictures,
             onToggleCollection = { togglePicture(it) },
             backdrop = readerBackdrop,
             onSelect = { destination, explicitJump ->
@@ -1157,16 +1171,7 @@ fun ReaderScreen(
                     preferences.panelEngine == PanelEngine.OFF
                 val jumpWithinPage = numericStrip && destination == pageIndex && cursor.scrollOffset > 0
                 if (jumpWithinPage || destination != pageIndex && currentSpread?.contains(destination) != true) {
-                    val requested = ReaderReturnLocation(destination, 0)
-                    if (!numericStrip) {
-                        deferredStripJump = null
-                        returnLocation = cursor.location(pageIndex)
-                        targetLocation = requested
-                    } else if (targetLocation != requested) {
-                        // Equal pending destinations already have a request owner. Do not replace it.
-                        deferredStripJump = ReaderDeferredStripJump(requested, cursor.location(pageIndex))
-                        targetLocation = requested
-                    }
+                    requestReadingPosition(ReaderReturnLocation(destination, 0), cursor.location(pageIndex))
                 }
                 if (!embedded) showPageNavigator = false
                 focusReadingAfterSelection = embedded
@@ -1379,10 +1384,11 @@ fun ReaderScreen(
         if (owned) targetLocation = null
         owned
     }
-    val desktopCanvasReady = desktop && readerForeground && !leavingReader && !panelBlocksReading &&
+    val canvasReady = readerForeground && !leavingReader && !panelBlocksReading &&
         !showPanelModels && !showEnhancement && !compareEnhancement && !showComments && !showSpreadAdjustment &&
         !pageNavigatorBlocking && !showReaderActions && !readerActionsPresent && !sourcePickerBlocking &&
         !readerStatusOpen && !readerStatusInspecting && !progressInteracting && repairState.selection == null
+    val desktopCanvasReady = desktop && canvasReady
     // Focusing the canvas and retrying the last strip need no decoded image. A regular
     // turn still requires the existing reading proof.
     val keyboardReady = keyboard != null && desktopCanvasReady
@@ -1644,7 +1650,8 @@ fun ReaderScreen(
                         trackDeferredStripJump = requestedLocation != null && deferredStripJump?.target === requestedLocation,
                         onDeferredStripJumpLanded = { request ->
                             val owner = deferredStripJump?.takeIf { it.target === request }
-                            if (targetLocation === request && owner != null && active && !leavingReader) {
+                            if (targetLocation === request && owner != null && active && !leavingReader &&
+                                chapterId == chapter.id && !chapterChangeRequested) {
                                 // The cursor may already know a saved offset that the list hasn't restored yet.
                                 returnLocation = owner.initialOrigin
                                 true
@@ -1655,7 +1662,8 @@ fun ReaderScreen(
                             if (keyboardRequests.firstOrNull()?.serial == serial) keyboardRequests = keyboardRequests.drop(count)
                         },
                         onPositioned = { span, origin ->
-                            if (desktop && active && !leavingReader) {
+                            if (active && !leavingReader && chapterId == chapter.id && !chapterChangeRequested &&
+                                (desktop || returnLocation != null)) {
                                 if (origin != null) returnLocation = origin
                                 val range = if (span.second == null) "${span.first + 1}" else "${span.first + 1}–${span.last + 1}"
                                 actionReceipt = ReaderCommandReceipt(ReaderCommandKind.POSITION, "已定位到第 $range 页")
@@ -1722,7 +1730,7 @@ fun ReaderScreen(
                         onNext = openNextChapter,
                         onPrevious = openPreviousChapter,
                         startContent = { pull ->
-                            ChapterEndFooter(pull, previousChapter?.title,
+                            ChapterEndFooter(pull, previousChapter ?: chapter,
                                 when {
                                     chaptersLoading -> "正在读取目录"
                                     chaptersError != null -> "目录暂未更新"
@@ -1738,7 +1746,7 @@ fun ReaderScreen(
                                 !showComments && !showSettings && !showChapters && !showSpreadAdjustment) {
                                 ChapterEndFooter(
                                     pull = pull,
-                                    nextTitle = nextChapter?.title,
+                                    actionChapter = nextChapter ?: chapter,
                                     unavailableMessage = when {
                                         chaptersLoading -> "正在读取目录"
                                         chaptersError != null -> "目录暂未更新"
@@ -2060,21 +2068,10 @@ fun ReaderScreen(
                                 onSeek = { destination ->
                                     if (canSeek && destination in pages.indices) {
                                         val from = cursor.location(pageIndex)
-                                        // A second scrub may arrive before the first jump lands.
-                                        // Keep its original return point; scrubbing back to this
-                                        // visible page restores the exact vertical offset.
-                                        if (targetLocation == null) returnLocation = from
+                                        // Scrubbing back to this visible page restores the exact vertical offset.
                                         val target = if (destination == pageIndex || currentSpread?.contains(destination) == true)
                                             from else ReaderReturnLocation(destination, 0)
-                                        if (targetLocation != target) {
-                                            // A slider may take over an unfinished number jump. Keep its
-                                            // original return point provisional until the new movement really lands.
-                                            deferredStripJump = deferredStripJump?.takeIf {
-                                                preferences.mode == ReadingMode.VERTICAL && preferences.panelEngine == PanelEngine.OFF &&
-                                                    it.target === targetLocation
-                                            }?.copy(target = target)
-                                            targetLocation = target
-                                        }
+                                        requestReadingPosition(target, from)
                                     }
                                 },
                                 onOpenNavigator = ::openPageNavigator,
@@ -2438,15 +2435,17 @@ fun ReaderScreen(
             }
         }
         key(manga.id, sourceIdentity) {
+            val returnPage = returnLocation?.pageIndex?.takeIf { it in pages.indices }
+            val canReturn = canvasReady && !sourceLoading && !chapterChangeRequested && targetLocation == null &&
+                chapterId == chapter.id && returnPage != null
             ReaderCommandNotice(actionReceipt, active = readerForeground && !leavingReader, desktop = desktop,
-                backdrop = readerBackdrop, modifier = if (desktop) Modifier.align(Alignment.TopEnd)
+                backdrop = readerBackdrop, modifier = Modifier.align(if (desktop) Alignment.TopEnd else Alignment.TopCenter)
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(if (readerToolsVisible) WindowInsetsSides.Horizontal
                         else WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                     .padding(start = 12.dp, end = 14.dp, top = if (readerToolsVisible)
-                        with(LocalDensity.current) { topControlsHeightPx.toDp() } + 5.dp else 15.dp)
-                else Modifier.align(Alignment.Center).padding(32.dp),
+                        with(LocalDensity.current) { topControlsHeightPx.toDp() } + 5.dp else 15.dp),
                 onExpire = { if (actionReceipt === it) actionReceipt = null },
-                onReturn = if (returnLocation != null && desktopCanvasReady) ::returnToReadingPosition else null)
+                returnPage = returnPage, onReturn = if (canReturn) ::returnToReadingPosition else null)
         }
     }
     }
@@ -3567,9 +3566,10 @@ private fun readerDirectionalPages(
     for (offset in 1..minOf(count, groups.size)) {
         if (selected.size >= count) break
         val spread = groups.getOrNull(owner + step * offset) ?: break
-        val unit = listOfNotNull(spread.first, spread.second)
-        if (!completeSpreads && selected.isNotEmpty() && selected.size + unit.size > count) break
-        selected += unit
+        val second = spread.second
+        if (!completeSpreads && selected.isNotEmpty() && second != null && count - selected.size < 2) break
+        selected += spread.first
+        if (second != null) selected += second
     }
     return selected
 }
@@ -3681,7 +3681,7 @@ private data class PrefetchWindow(
  * not rebuild the original/preview queues, even for an entire unbounded chapter. */
 private data class ReaderPrefetchBounds(
     val first: Int, val last: Int, val direction: Int, val groups: List<PageSpread>?,
-    val ahead: Int, val behind: Int, val lead: Int, val decoded: Int,
+    val ahead: Int, val behind: Int, val decoded: Int,
     val enabled: Boolean, val originals: Boolean, val saved: Boolean,
 )
 
@@ -3711,15 +3711,27 @@ private class ReaderPrefetchPlan(val bounds: ReaderPrefetchBounds, pages: List<P
         if (memory.isEmpty()) emptySet() else readerDirectionalPages(first, last, pages.size, 1, direction,
             groups, completeSpreads = true).filterTo(mutableSetOf()) { it in memory }
     }
-    // Cadence affects priority, never the number of promised originals. Resolve the
-    // next full spread before decode-only neighbours, then continue toward chapter end.
-    val desired = buildSet {
-        addAll(next)
-        originals.asSequence().take(bounds.lead).forEach { add(it) }
-        addAll(memory)
-        addAll(originals)
+    // A change in reading speed reorders work within one stable set of targets.
+    // Keep the same observation sets, byte accounting and layout until membership changes.
+    class Order(val lead: Int, val desired: Set<Int>, val resolve: Set<Int>)
+    private var lastOrder: Order? = null
+
+    fun order(requestedLead: Int): Order {
+        val lead = if (memory.isEmpty()) 0 else minOf(requestedLead, originals.size)
+        lastOrder?.takeIf { it.lead == lead }?.let { return it }
+        val desired = if (memory.isEmpty()) originals else buildSet {
+            addAll(next)
+            originals.asSequence().take(lead).forEach { add(it) }
+            addAll(memory)
+            addAll(originals)
+        }
+        val resolve = if (bounds.saved) buildSet {
+            addAll(desired)
+            addAll(ahead)
+            addAll(behind)
+        } else desired
+        return Order(lead, desired, resolve).also { lastOrder = it }
     }
-    val resolve = if (bounds.saved) buildSet { addAll(desired); addAll(ahead); addAll(behind) } else desired
     val observation = buildSet {
         addAll(ahead); addAll(behind)
         for (i in bounds.first..bounds.last) if (i in pages.indices) add(i)
@@ -4244,7 +4256,7 @@ internal fun AdjacentPagePrefetch(
                         maxOf(readyLead.toLong(), kotlin.math.ceil(speed.toDouble() * seconds.toDouble()).toLong()))
                         .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 val bounds = ReaderPrefetchBounds(window.first, window.last, direction, groups, window.ahead,
-                    window.behind, maxOf(window.parallel, ahead, 1), window.decoded, window.enabled,
+                    window.behind, window.decoded, window.enabled,
                     window.bytes > 0L, window.enabled && (window.download?.completed ?: 0) > 0)
                 val previousPlan = plan
                 val targets = previousPlan?.takeIf { it.bounds == bounds }
@@ -4256,8 +4268,9 @@ internal fun AdjacentPagePrefetch(
                 val memoryWindow = targets.memory
                 nextPreviewPages = targets.next
                 rewarmedNextPreviews.retainAll(nextPreviewPages)
-                val desired = targets.desired
-                val resolveDesired = targets.resolve
+                val order = targets.order(maxOf(window.parallel, ahead, 1))
+                val desired = order.desired
+                val resolveDesired = order.resolve
                 val writable = window.diskWaitReason == null && window.bytes > 0L
                 val recovery = PrefetchRecoveryKey(window.bytes, window.parallel, window.resolveParallel,
                     window.decodeParallel, writable, window.foregroundActive)
@@ -4961,7 +4974,7 @@ private fun ReaderPageImage(
     var pendingPrefetch by remember(attempt) { mutableStateOf<ReaderPagePrefetch?>(null) }
     var handoffCaptured by remember(attempt) { mutableStateOf(false) }
     val attemptPrefetch = pendingPrefetch.takeIf { reload == 0 }
-    var waitingForPrefetch by remember(attempt) { mutableStateOf(false) }
+    var joiningPrefetch by remember(attempt) { mutableStateOf(false) }
     var preparationTicket by remember(attempt, preparationTracker) { mutableStateOf<Long?>(null) }
     val preparationWork = remember(attempt, preparationTracker) {
         PrefetchWork(experience::wakeAdmissions, observe = { snapshot ->
@@ -4982,7 +4995,7 @@ private fun ReaderPageImage(
                 // A composed future page may acquire a prefetch after its first composition.
                 // Freeze the exact request at first visibility, including explicit retry settlement.
                 pendingPrefetch = latestPrefetch
-                waitingForPrefetch = pendingPrefetch != null
+                joiningPrefetch = pendingPrefetch != null
                 if (reload == 0) pendingPrefetch?.work?.promote()
                 handoffCaptured = true
             }
@@ -5020,11 +5033,16 @@ private fun ReaderPageImage(
     }
     var slowLoading by remember(attempt) { mutableStateOf(false) }
     var recoveryStage by remember(attempt) { mutableStateOf(PrefetchStage.QUEUED) }
+    var recoveryWait by remember(attempt) { mutableStateOf<String?>(null) }
     LaunchedEffect(attempt, pageVisible, slowLoading) {
         if (pageVisible && slowLoading) slowWaiting(true)
     }
     var waitClock by remember(attempt) { mutableStateOf<TimeMark?>(null) }
     var resolvedPage by remember(attempt) { mutableStateOf<Page?>(null) }
+    // A local image can decode while the old remote job is still settling. Both long-lived
+    // samplers must follow the same live wait condition as the image and recovery controls.
+    val localDecode by remember(attempt) { derivedStateOf { resolvedPage?.url?.startsWith("file:") == true } }
+    val awaitingPrefetch by remember(attempt) { derivedStateOf { joiningPrefetch && !localDecode } }
     var loadedImage by remember(originalCacheIdentity, reload) { mutableStateOf<LoadedReaderImage?>(null) }
     val pageTransfer by rememberReaderPageTransfer(attempt, page, observePageTransfer,
         enabled = pageVisible && loading && error == null && resolvedPage == null)
@@ -5035,14 +5053,15 @@ private fun ReaderPageImage(
             return@LaunchedEffect
         }
         while (true) {
-            val value = if (waitingForPrefetch) attemptPrefetch?.work?.snapshot() else preparationWork.snapshot()
+            val value = if (awaitingPrefetch) attemptPrefetch?.work?.snapshot() else preparationWork.snapshot()
             val ticket = preparationTicket
             if (value != null && ticket != null) {
                 preparationTracker?.observe(page.index, ticket, value)
                 preparationTracker?.transfer(page.index, ticket, value)
             }
-            if (ticket != null && !waitingForPrefetch) pageTransfer?.let { preparationTracker?.download(page.index, ticket, it) }
-            preparationTracker?.handoff(page.index, waitingForPrefetch)
+            if (ticket != null && !awaitingPrefetch && resolvedPage == null)
+                pageTransfer?.let { preparationTracker?.download(page.index, ticket, it) }
+            preparationTracker?.handoff(page.index, awaitingPrefetch)
             preparationTracker?.sample()
             delay(250L)
         }
@@ -5059,20 +5078,29 @@ private fun ReaderPageImage(
             bypassPrefetchCache = rejectedCacheKey
         }
     }
-    LaunchedEffect(attempt, pageVisible, loading, error) {
+    // Capture finishes in a separate effect after first visibility. Start this sampler in the
+    // same composition as the join, so it sees that exact request even on a fast page turn.
+    LaunchedEffect(attempt, pageVisible, handoffCaptured, loading, error) {
         slowLoading = false
         // Composition can prepare an offscreen page; only a visible foreground wait owns this deadline.
-        if (pageVisible && loading && error == null && attempt.acceptsResult) {
+        if (pageVisible && handoffCaptured && loading && error == null && attempt.acceptsResult) {
             val visibleSince = TimeSource.Monotonic.markNow()
             val visibleAt = monotonicTimeMillis()
-            val initialPrefetch = attemptPrefetch?.transfer?.snapshot()
+            val initialPrefetch = if (awaitingPrefetch) attemptPrefetch?.transfer?.snapshot() else null
             var observedPrefetchBytes = initialPrefetch?.receivedBytes ?: 0L
             var observedPrefetchAt = initialPrefetch?.lastProgressAt
             var inheritedProgressAt: Long? = null
             waitClock = visibleSince
             while (pageVisible && loading && error == null && attempt.acceptsResult) {
                 val transport = transferObserver.snapshot()
-                val inherited = if (waitingForPrefetch) attemptPrefetch?.transfer?.snapshot() else handedOffPrefetchProgress
+                val inherited = when {
+                    localDecode -> {
+                        inheritedProgressAt = null
+                        null
+                    }
+                    awaitingPrefetch -> attemptPrefetch?.transfer?.snapshot()
+                    else -> handedOffPrefetchProgress
+                }
                 // Headers and bytes received before this page became visible cannot renew its
                 // clock. Only this exact promoted request's later positive body writes count.
                 if (inherited != null) {
@@ -5083,9 +5111,13 @@ private fun ReaderPageImage(
                     observedPrefetchBytes = inherited.receivedBytes
                     observedPrefetchAt = inherited.lastProgressAt
                 }
-                transportProgress = if (transport.receivedBytes > 0L || inherited == null) transport else inherited
-                val observed = if (waitingForPrefetch) attemptPrefetch?.work?.snapshot() else preparationWork.snapshot()
+                // The final body write can renew the idle clock once. A finished or failed
+                // prefetch must not keep showing its bytes as the new foreground transfer.
+                transportProgress = if (awaitingPrefetch && transport.receivedBytes == 0L && inherited != null)
+                    inherited else transport
+                val observed = if (awaitingPrefetch) attemptPrefetch?.work?.snapshot() else preparationWork.snapshot()
                 recoveryStage = observed?.stage ?: PrefetchStage.QUEUED
+                recoveryWait = observed?.takeIf { !it.admitted && !it.settled }?.wait?.reason?.let(::preparationWaitLabel)
                 val latestByte = listOfNotNull(transport.lastProgressAt, inheritedProgressAt).maxOrNull()
                 val idle = attempt.idleMillis(visibleSince, latestByte)
                 val recovery = experience.state.value.recovery
@@ -5094,8 +5126,8 @@ private fun ReaderPageImage(
                 if (idle >= waitLimit) {
                     // Stop only this page's captured optional Coil transfer. Its owner
                     // retains the request and permits until cancellation settles.
-                    pendingPrefetch?.request?.dispose()
-                    val sourceTimeout = readerTimeoutIsSource(observed, pageTransfer)
+                    if (awaitingPrefetch) pendingPrefetch?.request?.dispose()
+                    val sourceTimeout = !localDecode && readerTimeoutIsSource(observed, pageTransfer)
                     if (sourceTimeout && queueImageRetry()) break
                     attempt.stopped = true
                     error = if (sourceTimeout) "本页连接超时" else "本页准备等待超时"
@@ -5148,6 +5180,11 @@ private fun ReaderPageImage(
             if (!attempt.acceptsResult) return@LaunchedEffect
             // Start the image immediately; original-size IO can finish alongside its decode.
             resolvedPage = resource
+            if (localDecode) {
+                handedOffPrefetchProgress = null
+                transportProgress = transferObserver.snapshot()
+                preparationTracker?.handoff(page.index, false)
+            }
             readerImageDimensions(SingletonImageLoader.get(imagePlatformContext(context)), resource,
                 diskCacheKey = readerPageCacheKey(resource, headers, sourceId),
                 originalPage = page.takeIf { reload == 0 || resource.url == page.url },
@@ -5205,8 +5242,12 @@ private fun ReaderPageImage(
                 currentCoroutineContext().ensureActive()
             }
         }
-        handedOffPrefetchProgress = attemptPrefetch?.transfer?.snapshot()
-        waitingForPrefetch = false
+        if (!attempt.acceptsResult) return@LaunchedEffect
+        if (!localDecode) {
+            handedOffPrefetchProgress = attemptPrefetch?.transfer?.snapshot()
+            transportProgress = transferObserver.snapshot()
+        }
+        joiningPrefetch = false
     }
     DisposableEffect(originalCacheIdentity) {
         val releaseLoad = onLoadChanged
@@ -5371,8 +5412,6 @@ private fun ReaderPageImage(
             }
         }
         val imageError = error
-        // A saved/materialized image is ready to display; an old remote prefetch cannot hold it back.
-        val awaitingPrefetch = waitingForPrefetch && resource?.url?.startsWith("file:") != true
         val pendingRecovery = loading && imageError == null
         val naturalHeight = maxWidth / aspect
         val naturalHeightPx = with(density) { naturalHeight.roundToPx() }
@@ -5508,22 +5547,31 @@ private fun ReaderPageImage(
                     val height = window?.let { it.bottom - it.top } ?: naturalHeightPx
                     IntOffset(0, top + ((height - feedbackHeight) / 2).coerceAtLeast(0))
                 }
+                val waitingFor = recoveryWait
+                val currentTransfer = when {
+                    localDecode || retryPending -> null
+                    resolvedPage == null && pageTransfer != null -> pageTransfer
+                    waitingFor != null || recoveryStage == PrefetchStage.CHECKING -> null
+                    else -> transportProgress.takeIf { it.receivedBytes > 0L }?.let {
+                        DownloadProgress(phase = dev.mangaflow.storage.DownloadPhase.TRANSFERRING,
+                            pageIndex = logicalPageIndex, activePages = 1,
+                            receivedBytes = it.receivedBytes, expectedBytes = it.expectedBytes)
+                    }
+                }
                 ReaderImageRecovery(
                     index = logicalPageIndex, pageCount = pageCount, sourceName = sourceName,
                     failure = imageError.orEmpty(), pending = pendingRecovery, slow = slowLoading,
-                    transferProgress = pageTransfer ?: transportProgress.takeIf { it.receivedBytes > 0L }?.let {
-                        DownloadProgress(phase = dev.mangaflow.storage.DownloadPhase.TRANSFERRING,
-                            receivedBytes = it.receivedBytes, expectedBytes = it.expectedBytes)
-                    },
+                    transferProgress = currentTransfer,
                     stage = when {
                         retryPending -> "正在重新请求本页"
-                        prefetchFailure != null && transportProgress.receivedBytes == 0L -> "预读未完成 · 正在载入本页"
+                        localDecode -> "解码本机图片"
                         awaitingPrefetch && reload > 0 -> "正在结束本页旧请求"
-                        awaitingPrefetch -> "接续本页预读"
+                        waitingFor != null -> waitingFor
                         recoveryStage == PrefetchStage.CHECKING -> "解码本页图片"
+                        awaitingPrefetch -> "接续本页预读"
+                        prefetchFailure != null && transportProgress.receivedBytes == 0L -> "预读未完成 · 正在载入本页"
                         recoveryStage == PrefetchStage.RESOLVING -> "解析本页并检查本机缓存"
                         resource == null -> "检查本机与已有下载"
-                        resource.url.startsWith("file:") -> "解码本机图片"
                         else -> "请求图片"
                     },
                     attempt = attempt, startedAt = waitClock ?: attempt.startedAt, foreground = foreground,
@@ -5537,7 +5585,7 @@ private fun ReaderPageImage(
                     onStop = {
                         retryPending = false
                         attempt.stopped = true; error = "已停止等待"; loading = false; loadChanged(false)
-                        pendingPrefetch?.request?.dispose()
+                        if (awaitingPrefetch) pendingPrefetch?.request?.dispose()
                     },
                 )
             }
@@ -5595,7 +5643,7 @@ private fun ReaderPageNavigatorDialog(
     retryPage: ReaderPageResolver,
     currentPage: Int,
     pageInformation: @Composable () -> Unit,
-    collectedPages: Set<Int>,
+    collectedPictures: Set<PageSpread>,
     onToggleCollection: (Int) -> Unit,
     backdrop: HazeState,
     onSelect: (destination: Int, explicitJump: Boolean) -> Unit,
@@ -5614,7 +5662,29 @@ private fun ReaderPageNavigatorDialog(
                 if (embedded) Spacer(Modifier.height(10.dp))
                 else ReaderPanelHeading(if (desktop) "书页" else "页导航", "关闭页导航", onDismiss)
                 val currentIndex = currentPage.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
-                val grid = rememberLazyGridState(initialFirstVisibleItemIndex = currentIndex)
+                val collectedPages = remember(collectedPictures) {
+                    collectedPictures.mapNotNullTo(mutableSetOf()) { if (it.second == null) it.first else null }
+                }
+                val spreadPages = remember(collectedPictures) {
+                    buildSet<Int> {
+                        for (pair in collectedPictures) if (pair.second != null) {
+                            add(pair.first)
+                            add(pair.last)
+                        }
+                    }
+                }
+                // A saved spread contributes both images, but the heart on a thumbnail
+                // always edits just that single page. Keep the original manifest indices.
+                val favorites = remember(pages, collectedPages, spreadPages) {
+                    if (collectedPages.isEmpty() && spreadPages.isEmpty()) emptyList()
+                    else pages.filter { it.index in collectedPages || it.index in spreadPages }
+                }
+                var favoritesOnly by remember(resolvePage, visible, favorites.isEmpty()) { mutableStateOf(false) }
+                val shownPages = if (favoritesOnly) favorites else pages
+                val allGrid = rememberLazyGridState(initialFirstVisibleItemIndex = currentIndex)
+                val favoriteGrid = rememberLazyGridState()
+                val grid = if (favoritesOnly) favoriteGrid else allGrid
+                val scrolling = remember(grid) { { grid.isScrollInProgress } }
                 val shownSlots by remember(grid) {
                     derivedStateOf {
                         val shown = grid.layoutInfo.visibleItemsInfo
@@ -5630,18 +5700,33 @@ private fun ReaderPageNavigatorDialog(
                 val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
                 val resumed = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
                 val showPreviews = visible && resumed
+                fun locatePage(index: Int) {
+                    favoritesOnly = false
+                    allGrid.requestScrollToItem(index)
+                }
                 LaunchedEffect(visible, focusRequest, sourceId, pages.isNotEmpty()) {
-                    if (visible && pages.isNotEmpty()) grid.requestScrollToItem(currentIndex)
+                    if (visible && pages.isNotEmpty()) locatePage(currentIndex)
                 }
                 val jumpControl: @Composable () -> Unit = {
                     if (pages.isNotEmpty()) ReaderPageJump(visible, desktop, focusRequest, currentIndex, pages.size,
                         onJump = { destination ->
                             onSelect(destination, true)
-                            if (embedded) grid.requestScrollToItem(destination)
-                        }, onLocateCurrent = { grid.requestScrollToItem(currentIndex) })
+                            if (embedded) locatePage(destination)
+                        }, onLocateCurrent = { locatePage(currentIndex) })
                 }
                 if (desktop) jumpControl()
-                pageInformation()
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { pageInformation() }
+                    if (favorites.isNotEmpty()) TextButton(
+                        enabled = visible, onClick = { favoritesOnly = !favoritesOnly },
+                        modifier = Modifier.heightIn(min = 48.dp).semantics {
+                            contentDescription = if (favoritesOnly) "显示本章全部书页" else "只看本章收藏的 ${favorites.size} 页"
+                        }, contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text(if (favoritesOnly) "全部页" else "收藏页 ${favorites.size}",
+                            style = MaterialTheme.typography.labelMedium)
+                    }
+                }
                 Box(Modifier.fillMaxWidth().weight(1f, fill = embedded)) {
                     LazyVerticalGrid(
                         state = grid,
@@ -5651,8 +5736,8 @@ private fun ReaderPageNavigatorDialog(
                         horizontalArrangement = Arrangement.spacedBy(9.dp),
                         verticalArrangement = Arrangement.spacedBy(13.dp),
                     ) {
-                        items(count = pages.size, key = { pages[it].index }) { slot ->
-                            val page = pages[slot]
+                        items(count = shownPages.size, key = { shownPages[it].index }) { slot ->
+                            val page = shownPages[slot]
                             val selected = page.index == currentPage
                             val colors = MaterialTheme.colorScheme
                             val pointer = remember(page) { MutableInteractionSource() }
@@ -5673,10 +5758,10 @@ private fun ReaderPageNavigatorDialog(
                                 Box(Modifier.fillMaxWidth().aspectRatio(.7f)
                                     .clip(RoundedCornerShape(8.dp)).background(colors.surfaceVariant)) {
                                     ReaderNavigatorPreview(page, headers, sourceId, resolvePage, retryPage, previewSlots,
-                                        active = showPreviews && slot in shownSlots, resumed = resumed)
+                                        active = showPreviews && slot in shownSlots, resumed = resumed, scrolling = scrolling)
                                     if (!desktop || selected || hovered || focused || page.index in collectedPages) {
                                         MotionIconButton(onClick = { onToggleCollection(page.index) }, enabled = visible,
-                                            modifier = Modifier.align(Alignment.TopEnd).size(44.dp)) {
+                                            modifier = Modifier.align(Alignment.TopEnd).size(48.dp)) {
                                             Box(Modifier.size(25.dp).background(colors.surface, CircleShape),
                                                 contentAlignment = Alignment.Center) {
                                                 ReaderCollectionMark(page.index in collectedPages,
@@ -5692,6 +5777,10 @@ private fun ReaderPageNavigatorDialog(
                                         fontSize = 13.sp, lineHeight = 17.sp,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         color = if (selected) colors.onSurface else colors.onSurfaceVariant)
+                                    if (page.index in spreadPages) Text("跨页",
+                                        Modifier.semantics { contentDescription = "已收藏所在跨页" },
+                                        style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -5711,8 +5800,9 @@ private fun ReaderPageNavigatorDialog(
 @Composable
 private fun ReaderNavigatorPreview(
     page: Page, headers: Map<String, String>, sourceId: String, resolvePage: ReaderPageResolver,
-    retryPage: ReaderPageResolver, slots: Semaphore, active: Boolean, resumed: Boolean,
+    retryPage: ReaderPageResolver, slots: Semaphore, active: Boolean, resumed: Boolean, scrolling: () -> Boolean,
 ) {
+    val isScrolling by rememberUpdatedState(scrolling)
     val context = LocalContext.current
     val android = platformKind == PlatformKind.ANDROID
     val paused = android && !resumed
@@ -5745,6 +5835,13 @@ private fun ReaderNavigatorPreview(
                 return@LaunchedEffect
             }
             if (image != null || failed) return@LaunchedEffect
+            // A fast fling crosses many rows before an image request can pay off.
+            // Wait outside the permits. Slow scrolling still gets previews, and neither
+            // a manual retry nor an already admitted request waits for the grid to stop.
+            if (requestedRetry == handledRetry && isScrolling()) {
+                withTimeoutOrNull(160L) { snapshotFlow { isScrolling() }.first { !it } }
+                currentCoroutineContext().ensureActive()
+            }
             val loaded = try {
                 val result = slots.withPermit {
                     dev.mangaflow.data.foregroundRequest("书页预览") {
@@ -5801,13 +5898,36 @@ private fun ReaderNavigatorPreview(
     }
 }
 
+private const val ReaderPageInputLimit = 48
+
+/** Accept the same page notation displayed by the reader and copied page counters.
+ * Only use a pasted denominator when it matches this chapter. */
+private fun readerJumpIndex(input: String, pageCount: Int): Int? {
+    if (input.isBlank() || input.length > ReaderPageInputLimit || pageCount < 1) return null
+    val text = dev.mangaflow.platform.normalizeNfkc(input).trim()
+    val ordinal = when {
+        text.endsWith('%') -> {
+            val percent = text.dropLast(1).trim().toIntOrNull()?.takeIf { it in 0..100 } ?: return null
+            (pageCount * (percent / 100.0)).roundToInt().coerceAtLeast(1)
+        }
+        '/' in text -> {
+            if (text.substringAfter('/').trim().toIntOrNull() != pageCount) return null
+            text.substringBefore('/').trim().toIntOrNull()
+        }
+        else -> text.removePrefix("第").removeSuffix("页").trim().toIntOrNull()
+    }
+    return ordinal?.takeIf { it in 1..pageCount }?.minus(1)
+}
+
+private data class ReaderJumpPress(val key: Key, val text: String, val destination: Int?)
+
 @Composable
 private fun ReaderPageJump(
     visible: Boolean, desktop: Boolean, focusRequest: Int, currentIndex: Int, pageCount: Int,
     onJump: (Int) -> Unit, onLocateCurrent: () -> Unit,
 ) {
     var input by remember(visible) { mutableStateOf("") }
-    val destination = input.toIntOrNull()?.takeIf { it in 1..pageCount }?.minus(1)
+    val destination = remember(input, pageCount) { readerJumpIndex(input, pageCount) }
     val numberFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
@@ -5824,32 +5944,48 @@ private fun ReaderPageJump(
             onJump(destination)
         }
     }
-    var heldJump by remember(visible, destination) { mutableStateOf<Key?>(null) }
+    var heldJump by remember(visible) { mutableStateOf<ReaderJumpPress?>(null) }
     val enter = if (desktop) Modifier.onFocusChanged { if (!it.isFocused) heldJump = null }.onPreviewKeyEvent { event ->
         if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
-        if (!visible || destination == null || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) {
+        if (!visible || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) {
             heldJump = null
             return@onPreviewKeyEvent false
         }
-        if (event.type == KeyEventType.KeyDown && heldJump == null) heldJump = event.key
-        if (event.type == KeyEventType.KeyUp && heldJump == event.key) {
+        val press = heldJump
+        if (event.type == KeyEventType.KeyDown && press == null) heldJump = ReaderJumpPress(event.key, input, destination)
+        if (event.type == KeyEventType.KeyUp) {
             heldJump = null
-            go()
+            if (press != null && press.key == event.key && press.text == input &&
+                press.destination != null && press.destination == destination) go()
         }
         true
     } else Modifier
     val invalid = input.isNotEmpty() && destination == null
     // Retain the editing session when a narrow inspector or large text moves the actions below it.
     Layout(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), content = {
-        MangaFormField(value = input, onValueChange = { input = it.trim().take(12) },
+        // Preserve one over-limit character so a long paste cannot turn into a valid prefix.
+        MangaFormField(value = input, onValueChange = { input = it.trim().take(ReaderPageInputLimit + 1) },
             modifier = Modifier.focusRequester(numberFocus).then(enter), enabled = visible, singleLine = true, isError = invalid,
-            label = { Text(if (invalid) "页码范围 1–$pageCount" else "跳到页码", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            label = { Text(when {
+                invalid -> "页码 1–$pageCount 或 0–100%"
+                destination != null -> "跳到第 ${destination + 1} 页"
+                else -> "页码或百分比"
+            }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             placeholder = { Text("${currentIndex + 1} / $pageCount") }, textStyle = MaterialTheme.typography.bodyMedium,
             shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
             keyboardActions = KeyboardActions(onGo = { go() }))
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (!desktop) {
+                // Number keyboards may omit %. Keep the numeric keypad and offer the suffix here.
+                val percent = input.endsWith('%') || input.endsWith('％')
+                val label = if (percent) "改用页码" else "按百分比定位"
+                TextButton(onClick = { input = if (percent) input.dropLast(1).trimEnd() else "$input%" },
+                    enabled = visible && (percent || input.toIntOrNull()?.let { it in 0..100 } == true),
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = label },
+                    contentPadding = PaddingValues(0.dp)) { Text(if (percent) "页" else "%") }
+            }
             TextButton(onClick = go, enabled = visible && destination != null) { Text("前往") }
-            ReaderIcon(Icons.Outlined.MyLocation, "在缩略图中定位当前页", enabled = visible, buttonSize = if (desktop) 38.dp else 48.dp) {
+            ReaderIcon(Icons.Outlined.MyLocation, "在缩略图中定位当前页", enabled = visible) {
                 if (!desktop) {
                     focus.clearFocus()
                     keyboard?.hide()
@@ -6300,6 +6436,16 @@ private fun ReaderSpreadDialog(
     }
 }
 
+private fun DownloadEntry.readerCatalogDownload(): String {
+    val phase = when (status) {
+        DownloadStatus.PAUSED -> "下载暂停"
+        DownloadStatus.WAITING -> "等待恢复"
+        DownloadStatus.FAILED -> "下载失败"
+        else -> return chapterDownloadLabel(this, null)
+    }
+    return if (completedPages > 0 && totalPages > 0) "$phase · 已存 $completedPages/$totalPages 页" else phase
+}
+
 @Composable
 private fun ReaderChaptersDialog(
     visible: Boolean,
@@ -6322,27 +6468,44 @@ private fun ReaderChaptersDialog(
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     val android = platformKind == PlatformKind.ANDROID
-    val groups = remember(chapters) { chapters.map(Chapter::group).distinct() }
+    val groupPositions = key(manga.id, if (embedded) null else currentId) { rememberSaveableStateHolder() }
     val positions = rememberChapterPositions(manga, library, active = visible)
-    val currentGroup = remember(chapters, currentId) { chapters.firstOrNull { it.id == currentId }?.group }
     val catalogBusy = rememberDelayedBusy(visible && loading)
     var searchExpanded by rememberSaveable(manga.id) { mutableStateOf(false) }
     var mobileFindRequest by rememberSaveable(manga.id) { mutableIntStateOf(0) }
     val searchVisible = desktop || android && searchExpanded
     val search = query.trim().takeIf { searchVisible }.orEmpty()
     val searching = search.isNotEmpty()
-    val results = rememberMatchingChapters(chapters, search)
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val panel: @Composable () -> Unit = {
+        // Project only while the catalog is mounted. A group switch reuses membership
+        // and only orders the groups that are actually displayed.
+        val grouped = remember(chapters) { chapters.groupBy(Chapter::group) }
+        val groups = remember(chapters) { grouped.keys.toList() }
+        val groupLabels = remember(groups) { groups.map(::chapterGroupLabel) }
+        val currentGroup = remember(chapters, currentId) { chapters.firstOrNull { it.id == currentId }?.group }
+        val results = rememberMatchingChapters(chapters, search)
+        val openMatch = if (desktop) results?.singleOrNull() else null
         val focus = LocalFocusManager.current
         val keyboard = LocalSoftwareKeyboardController.current
         val stackHeading = android && (LocalMangaWindow.current.width < 390.dp || fontScale > 1.2f)
         val headingActionSize = if (embedded) 36.dp else if (desktop) 40.dp else 48.dp
         var selectedGroup by rememberSaveable(manga.id, currentId) { mutableStateOf<String?>(null) }
-        var locateCurrent by remember(manga.id, currentId) { mutableStateOf(false) }
+        var locateCurrent by remember(manga.id, currentId, currentGroup, visible) { mutableStateOf<Any?>(null) }
         val group = selectedGroup?.takeIf { it in groups } ?: currentGroup ?: groups.firstOrNull().orEmpty()
-        val visibleCount = remember(chapters, group) { chapters.count { it.group == group } }
-        val downloadFlow = remember(downloadStore, manga.id) { downloadStore.observeManga(manga.id) }
+        val visibleCount = grouped[group].orEmpty().size
+        val downloadFlow = remember(downloadStore, manga.id) {
+            // This read-only list displays chapter state and saved pages. Byte ticks and
+            // speed samples still reach the download tools without rebuilding this grid.
+            downloadStore.observeManga(manga.id).distinctUntilChanged { before, after ->
+                before.size == after.size && before.indices.all { index ->
+                    val old = before[index]
+                    val new = after[index]
+                    old === new || old.chapter.id == new.chapter.id && old.status == new.status &&
+                        old.completedPages == new.completedPages && old.totalPages == new.totalPages
+                }
+            }.flowOn(Dispatchers.Default)
+        }
         val initialDownloads = remember(downloadStore, manga.id) {
             downloadStore.mangaEntries(manga.id)
         }
@@ -6357,6 +6520,8 @@ private fun ReaderChaptersDialog(
                     val countLabel = when {
                         chapters.isEmpty() && loading -> "正在读取"
                         chapters.isEmpty() && error != null -> "读取失败"
+                        results == null -> "正在查找"
+                        searching && loading && results.isEmpty() -> "正在补全目录"
                         android && searching -> "找到 ${results.size} 章"
                         searching -> "${results.size} 章"
                         else -> "$visibleCount 章"
@@ -6402,27 +6567,29 @@ private fun ReaderChaptersDialog(
                             searchExpanded = false
                         }
                         onQuery("")
-                        selectedGroup = currentGroup
-                        locateCurrent = true
+                        selectedGroup = null
+                        locateCurrent = Any()
                     }
                     ReaderIcon(Icons.Rounded.Refresh, "刷新目录", enabled = !loading, interactive = visible,
                         buttonSize = headingActionSize, onClick = onRetry)
                     if (!embedded) ReaderIcon(Icons.Rounded.Close, "关闭目录", buttonSize = headingActionSize, onClick = onDismiss)
                 }
                 if (searchVisible) ChapterSearchField(
-                    query, onQuery, if (android) mobileFindRequest else focusRequest, visible,
+                    query, { locateCurrent = null; onQuery(it) }, if (android) mobileFindRequest else focusRequest, visible,
                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    onOpenMatch = if (desktop) results.singleOrNull()?.let { match -> { onSelect(match.id) } } else null,
+                    onOpenMatch = openMatch?.let { match -> { onSelect(match.id) } },
+                    openMatchKey = openMatch,
                     showKeyboardOnOpen = android,
                     acceptNumpadEnter = desktop,
                 )
                 if (groups.size > 1 && !searching) MotionTabs(
-                    selected = groups.indexOf(group), labels = groups.map(::chapterGroupLabel), onSelect = {
-                        locateCurrent = false
+                    selected = groups.indexOf(group), labels = groupLabels, enabled = visible, onSelect = {
+                        locateCurrent = null
                         selectedGroup = groups[it]
                     },
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    compact = true, underline = true, indicator = colors.onSurface.copy(alpha = .75f), fontSize = 12.sp,
+                    compact = true, controlHeight = 48.dp, underline = true,
+                    indicator = colors.onSurface.copy(alpha = .75f), fontSize = 12.sp,
                 )
                 if (!loading && error != null) Text(error, Modifier.padding(vertical = 6.dp),
                     color = colors.onSurfaceVariant, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -6432,10 +6599,10 @@ private fun ReaderChaptersDialog(
                         else Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = 450.dp)),
                     contentKey = { it }, order = { groups.indexOf(it) },
                     fillContent = embedded,
-                ) { targetGroup ->
+                ) { targetGroup -> groupPositions.SaveableStateProvider(targetGroup) {
                     val active = visible && targetGroup == group
-                    val groupChapters = remember(chapters, targetGroup) {
-                        chapters.filter { it.group == targetGroup }.sortedBy(Chapter::index)
+                    val groupChapters = remember(grouped[targetGroup]) {
+                        grouped[targetGroup].orEmpty().sortedBy(Chapter::index)
                     }
                     val targetChapters = if (searching) results else groupChapters
                     val listResults = (desktop && (embedded || searching)) || (android && searching)
@@ -6451,13 +6618,24 @@ private fun ReaderChaptersDialog(
                     var positioned by rememberSaveable { mutableStateOf(initialIndex >= 0) }
                     var appliedSearch by rememberSaveable { mutableStateOf("") }
                     val currentIndex by rememberUpdatedState(initialIndex)
-                    LaunchedEffect(active, locateCurrent, searching) {
+                    val motion = LocalMotionEnabled.current
+                    val request = locateCurrent
+                    val highlight = remember(request, active, searching) { Animatable(0f) }
+                    LaunchedEffect(active, request, searching, motion) {
                         if (!active) {
                             state.stopScroll()
-                        } else if (!searching && locateCurrent && currentIndex >= 0) {
+                        } else if (!searching && request != null && currentIndex >= 0) {
                             positioned = true
-                            state.requestScrollToItem((currentIndex - precedingItems).coerceAtLeast(0))
-                            locateCurrent = false
+                            val layout = state.layoutInfo
+                            val row = layout.visibleItemsInfo.firstOrNull { it.key == currentId && it.index == currentIndex }
+                            if (state.isScrollInProgress || row == null || row.offset.y < layout.viewportStartOffset ||
+                                row.offset.y + row.size.height > layout.viewportEndOffset) {
+                                state.requestScrollToItem(currentIndex)
+                            }
+                            highlight.snapTo(1f)
+                            if (motion) highlight.animateTo(0f, tween(640, easing = MangaMotion.ExitEasing))
+                            else delay(420)
+                            if (locateCurrent === request) locateCurrent = null
                         } else if (!searching && !positioned) {
                             // Locate a chapter that arrives late only while the reader is still at the top.
                             // After this first placement the keyed grid owns its scroll anchor.
@@ -6472,13 +6650,15 @@ private fun ReaderChaptersDialog(
                             } else state.requestScrollToItem((index - precedingItems).coerceAtLeast(0))
                         }
                     }
-                    LaunchedEffect(active, search) {
-                        if (active && search != appliedSearch) {
+                    LaunchedEffect(active, search, targetChapters != null) {
+                        if (active && targetChapters != null && search != appliedSearch) {
                             appliedSearch = search
                             if (searching) searchPosition.requestScrollToItem(0)
                         }
                     }
-                    Box(Modifier.fillMaxWidth()) {
+                    // Keep the input still and the previous scroll state detached while matching.
+                    Box(if (searching) Modifier.fillMaxSize() else Modifier.fillMaxWidth()) {
+                    if (targetChapters == null) return@Box
                     LazyVerticalGrid(
                         columns = if (listResults) GridCells.Fixed(1) else
                             GridCells.Adaptive((if (longTitles) 126.dp else 72.dp) * fontScale), state = state,
@@ -6514,7 +6694,7 @@ private fun ReaderChaptersDialog(
                             val reading = when {
                                 selected -> "正在读"
                                 detailReadingFraction(progress) == 1f -> "已读完"
-                                progress != null && listResults -> detailReadingPage(progress)?.let { "第 $it 页" }
+                                progress != null && listResults -> detailReadingPage(progress)?.let { "读至 $it/${progress.pageCount} 页" }
                                 progress != null -> detailReadingPercent(progress)?.let { "$it%" }
                                 else -> null
                             }
@@ -6525,6 +6705,9 @@ private fun ReaderChaptersDialog(
                                     hovered -> colors.onSurface.copy(alpha = .065f)
                                     else -> Color.Transparent
                                 })
+                                .then(if (selected && request != null && active && !searching) Modifier.drawBehind {
+                                    drawRect(colors.primary.copy(alpha = .16f * highlight.value))
+                                } else Modifier)
                                 .selectable(selected = selected, enabled = active, role = Role.RadioButton,
                                     interactionSource = interaction, indication = null, onClick = { onSelect(chapter.id) })
                                 .motionPress(interaction, enabled = active, pressedScale = .985f)
@@ -6540,10 +6723,11 @@ private fun ReaderChaptersDialog(
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     val groupLabel = if (searching && groups.size > 1) chapterGroupLabel(chapter.group) else null
-                                    if ((listResults || longTitles) && (reading != null || groupLabel != null)) Text(
-                                        mangaNumberText(listOfNotNull(reading, groupLabel).joinToString(" · ")),
+                                    val download = if (listResults && entry != null) entry.readerCatalogDownload() else null
+                                    if ((listResults || longTitles) && (reading != null || groupLabel != null || download != null)) Text(
+                                        mangaNumberText(listOfNotNull(groupLabel, reading, download).joinToString(" · ")),
                                         color = colors.onSurfaceVariant, fontSize = 11.sp, lineHeight = 15.sp,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        maxLines = if (listResults) 2 else 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 Column(horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -6557,7 +6741,7 @@ private fun ReaderChaptersDialog(
                     }
                     DesktopVerticalScrollbar(state, Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
                     }
-                }
+                } }
             }
         }
     }

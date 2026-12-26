@@ -333,26 +333,29 @@ internal fun ReaderImageRecovery(
         .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
         val liveTransfer = transferProgress?.takeIf { pending && attempt.acceptsResult }
-        val byteFraction = if (desktop && index != null && liveTransfer?.phase == DownloadPhase.TRANSFERRING) {
+        val byteFraction = if (index != null && liveTransfer?.phase == DownloadPhase.TRANSFERRING &&
+            liveTransfer.activePages == 1 && liveTransfer.waitingReason == null) {
             liveTransfer.expectedBytes?.takeIf { it > 0L && liveTransfer.receivedBytes in 0L..it }
                 ?.let { (liveTransfer.receivedBytes.toDouble() / it).toFloat() }
         } else null
         val transferStage = liveTransfer?.let { transfer ->
             val expected = transfer.expectedBytes?.takeIf { it > 0L && it >= transfer.receivedBytes }
-            transfer.phase.label + if (transfer.receivedBytes > 0L)
+            (transfer.waitingReason?.label ?: transfer.phase.label) + if (transfer.receivedBytes > 0L)
                 " · " + readerTransferBytes(transfer.receivedBytes) + (expected?.let { " / ${readerTransferBytes(it)}" } ?: "")
             else ""
         } ?: stage
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             if (pending && byteFraction == null) MotionBusyIndicator(Modifier.size(14.dp), color = foreground.copy(alpha = .65f), strokeWidth = 1.5.dp)
             Text(if (pending) transferStage else readerPageErrorLabel(failure),
-                fontSize = 14.sp, fontWeight = FontWeight.Medium, color = foreground, maxLines = 2)
+                fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium,
+                color = foreground, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             val location = if (index == null) "当前章节" else if (pageCount > 0) "第 ${index + 1} / $pageCount 页"
                 else "第 ${index + 1} 页"
             Text(listOf(location, sourceName).filter { it.isNotBlank() }.joinToString(" · "),
-                fontSize = 11.sp, color = foreground.copy(alpha = .64f), maxLines = 1,
+                modifier = Modifier.weight(1f, fill = false), fontSize = 11.sp,
+                color = foreground.copy(alpha = .64f), maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
             if (pending) ReaderWaitCaption(startedAt, true, foreground.copy(alpha = .64f))
         }
@@ -428,5 +431,5 @@ internal fun ReaderImageRecovery(
 
 private fun readerTransferBytes(bytes: Long): String = if (bytes >= 1_048_576L) {
     val tenths = bytes / 1_048_576L * 10L + bytes % 1_048_576L * 10L / 1_048_576L
-    "${tenths / 10}.${tenths % 10} MB"
-} else "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+    "${tenths / 10}.${tenths % 10} MiB"
+} else if (bytes >= 1024L) "${bytes / 1024L} KiB" else "$bytes B"

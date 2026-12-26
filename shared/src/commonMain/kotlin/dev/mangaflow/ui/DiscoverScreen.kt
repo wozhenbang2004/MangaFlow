@@ -208,11 +208,124 @@ internal fun List<ReadingProgress>.latestDiscoveryReading(work: Manga): ReadingP
     asSequence().filter { it.manga.id == work.id && it.manga.sourceId == work.sourceId && it.chapterId.isNotBlank() }
         .maxByOrNull(ReadingProgress::updatedAt)
 
+private fun List<ReadingProgress>.discoveryProgressIndex(): Map<Pair<String, String>, ReadingProgress> {
+    val indexed = mutableMapOf<Pair<String, String>, ReadingProgress>()
+    for (record in this) {
+        if (record.chapterId.isBlank()) continue
+        val key = record.manga.sourceId to record.manga.id
+        val before = indexed[key]
+        if (before == null || record.updatedAt > before.updatedAt) indexed[key] = record
+    }
+    return indexed
+}
+
 /** Only an existing exact source record can resume; visual grouping is not a chapter association. */
 private fun searchResumeRecord(
     representative: Manga, direct: List<Manga>, history: Map<Pair<String, String>, ReadingProgress>,
-): ReadingProgress? = history[representative.sourceId to representative.id] ?: direct.asSequence()
-    .map { it.sourceId to it.id }.distinct().mapNotNull { history[it] }.singleOrNull()
+): ReadingProgress? {
+    history[representative.sourceId to representative.id]?.let { return it }
+    var found: ReadingProgress? = null
+    for (work in direct) {
+        val candidate = history[work.sourceId to work.id] ?: continue
+        // A duplicate source row points at the same map entry. Two distinct histories are ambiguous.
+        if (found != null && found !== candidate) return null
+        found = candidate
+    }
+    return found
+}
+
+private data class SearchReadingShortcut(val resultId: String, val record: ReadingProgress)
+
+private class SearchReadingIndex(search: BrowseState, history: Map<Pair<String, String>, ReadingProgress>) {
+    val records = mutableMapOf<String, ReadingProgress>()
+    val shortcuts: List<SearchReadingShortcut>
+
+    init {
+        val buried = mutableListOf<SearchReadingShortcut>()
+        val unique = mutableSetOf<Pair<String, String>>()
+        val federated = search.isFederatedSearch
+        for ((index, manga) in search.items.withIndex()) {
+            val direct = if (federated) search.sourceMatches[manga.id].orEmpty() else emptyList()
+            val record = searchResumeRecord(manga, direct, history) ?: continue
+            records[manga.id] = record
+            // The first two rows already expose a direct action. A merged result should
+            // not create another shortcut for the very same reading record.
+            if (unique.add(record.manga.sourceId to record.manga.id) && index >= 2)
+                buried.add(SearchReadingShortcut(manga.id, record))
+        }
+        shortcuts = buried.apply { sortByDescending { it.record.updatedAt } }
+    }
+}
+
+@Composable
+private fun SearchReadingChooser(
+    candidates: List<SearchReadingShortcut>, repository: MangaRepository, active: Boolean,
+    onRead: (String, ReadingProgress) -> Unit,
+) {
+    var selected by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val position = remember(candidates, selected) {
+        val identity = selected
+        if (identity == null) 0 else candidates.indexOfFirst {
+            it.record.manga.sourceId == identity.first && it.record.manga.id == identity.second
+        }.coerceAtLeast(0)
+    }
+    val item = candidates[position]
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.weight(1f)) {
+            key(item.resultId, item.record) {
+                SearchReadingStrip(item.record, repository, active, compact = candidates.size > 1) {
+                    onRead(item.resultId, item.record)
+                }
+            }
+        }
+        if (candidates.size > 1) {
+            val next = candidates[(position + 1) % candidates.size]
+            val nextBook = next.record.manga
+            val label = "切换续读作品，下一部${nextBook.title}"
+            MotionIconButton(onClick = { selected = nextBook.sourceId to nextBook.id }, enabled = active,
+                modifier = Modifier.size(52.dp).semantics { stateDescription = "第 ${position + 1} 部，共 ${candidates.size} 部" },
+                tooltip = label) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, label, Modifier.size(17.dp))
+                    Text(mangaNumberText("${position + 1}/${candidates.size}"), style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchReadingStrip(record: ReadingProgress, repository: MangaRepository,
+    active: Boolean, compact: Boolean, onRead: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val source = record.manga.sourceName.ifBlank { sourceDisplayName(record.manga.sourceId) }
+    val caption = if (repository is UnifiedMangaRepository)
+        copyShelfChapterCaption(repository.copy, record.manga, record.chapterId, record.chapterTitle)
+    else record.chapterTitle
+    val location = recentReadingLocation(record, caption)
+    val interaction = remember { MutableInteractionSource() }
+    val label = "续读${record.manga.title}，$source，$location"
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp))
+        .background(colors.secondaryContainer)
+        .clickable(interactionSource = interaction, indication = null, enabled = active, role = Role.Button,
+            onClickLabel = label, onClick = onRead)
+        .motionPress(interaction, pressedScale = .99f)
+        .heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (!compact) Icon(Icons.Outlined.History, null, Modifier.size(20.dp), tint = colors.onSecondaryContainer)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(record.manga.title, style = browseTitleStyle(16.sp, 21.sp), color = colors.onSecondaryContainer,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(mangaNumberText(listOf(source, location).filter(String::isNotBlank).joinToString(" · ")),
+                style = MaterialTheme.typography.bodySmall, color = colors.onSecondaryContainer,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text("续读", color = colors.onSecondaryContainer, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        if (!compact) Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp), tint = colors.onSecondaryContainer)
+    }
+}
 
 /** Native feeds/options belong to UI identity; non-search BrowseState keys omit their source scope. */
 private fun browseContentKey(state: BrowseState): String =
@@ -451,13 +564,7 @@ internal fun DiscoverySearchResults(
 ) {
     val adultProfile = sourceControls != null
     val historyByWork = remember(history, adultProfile) {
-        buildMap<Pair<String, String>, ReadingProgress> {
-            if (!adultProfile) for (record in history) {
-                if (record.chapterId.isBlank()) continue
-                val key = record.manga.sourceId to record.manga.id
-                if ((get(key)?.updatedAt ?: Long.MIN_VALUE) < record.updatedAt) put(key, record)
-            }
-        }
+        if (adultProfile) emptyMap() else history.discoveryProgressIndex()
     }
     val tagPanel = tagsOnly && platformKind == PlatformKind.DESKTOP
     val desktopSearch = desktopMainContent || tagPanel
@@ -534,6 +641,19 @@ internal fun DiscoverySearchResults(
     // A restricted search can narrow its sources before the first query.
     if (awaitingKeyword && !selectingTags && !selectingCopyGroup && !adultProfile) return
     val showResults = search.isSearch && !selectingTags && !awaitingKeyword
+    val offerReading = showResults && !tagsOnly && !adultProfile && onContinue != null &&
+        search.searchTarget == SearchTarget.TITLE && maxHeight >= 400.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val readingIndex = if (offerReading && historyByWork.isNotEmpty() && search.items.size >= 3)
+        remember(search.items, search.sourceMatches, federated, historyByWork) {
+            SearchReadingIndex(search, historyByWork)
+        } else null
+    fun continueResult(id: String, record: ReadingProgress) {
+        if (!contentActive || onContinue == null) return
+        selectedResultId = id
+        returnResultId = id.takeIf { keyboardNavigation() }
+        transition?.select?.invoke(null)
+        onContinue(record)
+    }
     val searchFocus = if (desktopMainContent || scopeInToolbar) LocalDesktopSearchFocus.current else null
     val rowTargets = if (searchFocus != null) remember(retainedResults) { mutableStateMapOf<String, FocusRequester>() } else null
     val canFocusResults = contentActive && showResults && search.items.isNotEmpty()
@@ -627,6 +747,7 @@ internal fun DiscoverySearchResults(
             maxWidth >= 524.dp * fontScale
         val fullRowActions = phoneSearch && maxWidth < 180.dp + 100.dp * fontScale
         val contentRoom = (this.maxHeight - if (tagsOnly) 0.dp else 16.dp).coerceAtLeast(0.dp)
+        val shortcutFits = contentRoom >= 380.dp * fontScale && maxWidth >= 264.dp * fontScale
         val resultReserve = if (showResults) minOf(contentRoom * .5f, 120.dp * fontScale) else 0.dp
         val controlsRoom = (contentRoom - resultReserve).coerceAtLeast(0.dp)
         val fixedScope = (if (tagsOnly || scopeInToolbar) 0.dp else 42.dp) +
@@ -723,6 +844,9 @@ internal fun DiscoverySearchResults(
                             Box(Modifier.width(allocatedWidth * fontScale)) { summary() }
                         }) else null)
                     if (showSummary && !inlineSummary) summary()
+                    if (readingIndex != null && readingIndex.shortcuts.isNotEmpty() && shortcutFits) key(searchKey) {
+                        SearchReadingChooser(readingIndex.shortcuts, repository, contentActive, ::continueResult)
+                    }
                     if (selectingCopyGroup && (recentCopyGroupTerms.isNotEmpty() || awaitingKeyword)) {
                         RecentCopyGroupSearches(recentCopyGroupTerms, search.query, onCopyGroupTerm, onClearCopyGroupTerms)
                     }
@@ -773,7 +897,8 @@ internal fun DiscoverySearchResults(
                                     val direct = if (federated) search.sourceMatches[manga.id].orEmpty().ifEmpty { listOf(manga) }
                                         else emptyList()
                                     val aligned = if (adultProfile) emptyList() else search.alignedTagSources[manga.id].orEmpty()
-                                    val record = searchResumeRecord(manga, direct, historyByWork)
+                                    val record = if (readingIndex != null) readingIndex.records[manga.id]
+                                        else searchResumeRecord(manga, direct, historyByWork)
                                     val resumeSource = record?.manga?.takeUnless {
                                         it.sourceId == manga.sourceId && it.id == manga.id
                                     }?.let { it.sourceName.ifBlank { sourceDisplayName(it.sourceId) } }
@@ -791,10 +916,7 @@ internal fun DiscoverySearchResults(
                                             { SearchResumeAction(shownRecord ?: record, contentActive, phoneSearch,
                                                 quietPhone = compactPhoneResult, backdrop = backdrop,
                                                 resumeSource = resumeSource) {
-                                                selectedResultId = manga.id
-                                                returnResultId = manga.id.takeIf { keyboardNavigation() }
-                                                transition?.select?.invoke(null)
-                                                onContinue(record)
+                                                continueResult(manga.id, record)
                                             } }
                                         } else null,
                                         desktop = desktopSearch, index = index, query = search.query, phone = phoneSearch,
@@ -1239,9 +1361,11 @@ private fun DiscoveryPane(
     val stageWindow = MangaWindowSize(maxWidth, maxHeight, fontScale)
     val selectedFeature = featured.firstOrNull { it.id == stageSelection } ?: featured.firstOrNull()
     val phoneStage = !desktop && (stageWindow.width < 600.dp || stageWindow.height < 480.dp)
-    val selectedProgress = remember(selectedFeature?.id, selectedFeature?.sourceId, history, adultProfile, phoneStage) {
-        if (adultProfile || phoneStage || selectedFeature == null) null else history.latestDiscoveryReading(selectedFeature)
+    val progressIndex = remember(history, adultProfile, ranking) {
+        if (adultProfile || ranking) emptyMap() else history.discoveryProgressIndex()
     }
+    val selectedProgress = if (phoneStage || selectedFeature == null) null
+        else progressIndex[selectedFeature.sourceId to selectedFeature.id]
     if (!desktop && !adultProfile && prepareNextPage != null)
         PrepareDiscoveryPage(state, grid, active && !layoutPresent, prepareNextPage)
     val bookTail = if (desktop && !adultProfile) remember(state.items) { browsePageTail(state.items, Manga::id) }
@@ -1569,37 +1693,45 @@ private fun DiscoveryPane(
                         .mangaRowArrival(paneClock, slot, visibleColumns, sectionOrder + 1)
                         .padding(bottom = afterCover)) {
                         DesktopBrowseActions(if (desktop) desktopActions(manga) else emptyList(), active) {
-                            MotionTabContent(selected = columns == 1, modifier = Modifier.fillMaxWidth(),
-                                contentKey = { it }, order = { 0 }, fillContent = false) { list ->
-                                val placement = "discovery-grid-$paneKey-" + if (list) "list" else "tile"
-                                if (list && indexed) DesktopBrowseIndexRow(manga, repository, placement,
-                                    detail = {
-                                        when {
-                                            state.mode == DiscoveryMode.LATEST -> {
-                                                if (manga.latestChapter.isNotBlank()) BrowseChapterLine(manga.latestChapter)
-                                                else DesktopIndexNote("—")
+                            Column(Modifier.fillMaxWidth()) {
+                                MotionTabContent(selected = columns == 1, modifier = Modifier.fillMaxWidth(),
+                                    contentKey = { it }, order = { 0 }, fillContent = false) { list ->
+                                    val placement = "discovery-grid-$paneKey-" + if (list) "list" else "tile"
+                                    if (list && indexed) DesktopBrowseIndexRow(manga, repository, placement,
+                                        detail = {
+                                            when {
+                                                state.mode == DiscoveryMode.LATEST -> {
+                                                    if (manga.latestChapter.isNotBlank()) BrowseChapterLine(manga.latestChapter)
+                                                    else DesktopIndexNote("—")
+                                                }
+                                                mixedSources -> MangaBrowseSource(manga)
+                                                else -> DesktopIndexNote(manga.tags.take(3).joinToString(" / ").ifBlank { "—" })
                                             }
-                                            mixedSources -> MangaBrowseSource(manga)
-                                            else -> DesktopIndexNote(manga.tags.take(3).joinToString(" / ").ifBlank { "—" })
-                                        }
-                                    }, figure = if (adultProfile) null else ({
-                                        MangaMetricBadges(manga, foreground = browseNoteColor(), compact = true,
-                                            plain = true, showMore = true, onExpand = { onRatings(manga) })
-                                    }), onLongClick = { onManage(manga) }) { onOpen(manga) }
-                                else if (!list && desktop) DesktopShelfCard(manga, repository, placement,
-                                    wide = wideCards, narrow = visibleColumns >= 4, decodeSize = decodeSize,
-                                    showChapter = state.mode == DiscoveryMode.LATEST, showSource = mixedSources,
-                                    showMetrics = !adultProfile, onManage = { onManage(manga) },
-                                    onRatings = { onRatings(manga) }, onOpen = { onOpen(manga) })
-                                else if (list) BrowseListRow(manga, repository,
-                                    showChapter = state.mode == DiscoveryMode.LATEST, placement = placement,
-                                    showSource = mixedSources, showMetrics = !adultProfile,
-                                    onLongClick = { onManage(manga) }, onRatings = { onRatings(manga) }, onClick = { onOpen(manga) })
-                                else CoverTile(manga, repository, dense = true, narrow = visibleColumns >= 4,
-                                    saved = androidManga && isFavorite(manga),
-                                    showSource = mixedSources, showMetrics = !adultProfile,
-                                    showChapter = state.mode == DiscoveryMode.LATEST, placement = placement,
-                                    onLongClick = { onManage(manga) }, onRatings = { onRatings(manga) }) { onOpen(manga) }
+                                        }, figure = if (adultProfile) null else ({
+                                            MangaMetricBadges(manga, foreground = browseNoteColor(), compact = true,
+                                                plain = true, showMore = true, onExpand = { onRatings(manga) })
+                                        }), onLongClick = { onManage(manga) }) { onOpen(manga) }
+                                    else if (!list && desktop) DesktopShelfCard(manga, repository, placement,
+                                        wide = wideCards, narrow = visibleColumns >= 4, decodeSize = decodeSize,
+                                        showChapter = state.mode == DiscoveryMode.LATEST, showSource = mixedSources,
+                                        showMetrics = !adultProfile, onManage = { onManage(manga) },
+                                        onRatings = { onRatings(manga) }, onOpen = { onOpen(manga) })
+                                    else if (list) BrowseListRow(manga, repository,
+                                        showChapter = state.mode == DiscoveryMode.LATEST, placement = placement,
+                                        showSource = mixedSources, showMetrics = !adultProfile,
+                                        onLongClick = { onManage(manga) }, onRatings = { onRatings(manga) }, onClick = { onOpen(manga) })
+                                    else CoverTile(manga, repository, dense = true, narrow = visibleColumns >= 4,
+                                        saved = androidManga && isFavorite(manga),
+                                        showSource = mixedSources, showMetrics = !adultProfile,
+                                        showChapter = state.mode == DiscoveryMode.LATEST, placement = placement,
+                                        onLongClick = { onManage(manga) }, onRatings = { onRatings(manga) }) { onOpen(manga) }
+                                }
+                                val record = if (progressIndex.isEmpty()) null else progressIndex[manga.sourceId to manga.id]
+                                if (record != null && onContinue != null) key(record) {
+                                    DiscoveryContinueAction(record, active && !layoutPresent, columns == 1 || wideCards) {
+                                        onContinue(record)
+                                    }
+                                }
                             }
                         }
                     }
@@ -2070,6 +2202,26 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
                     plain = true, showMore = false)
             }
         }
+    }
+}
+
+@Composable
+private fun DiscoveryContinueAction(record: ReadingProgress, active: Boolean, roomy: Boolean, onClick: () -> Unit) {
+    val page = detailReadingPage(record)
+    val location = recentReadingLocation(record)
+    val label = if (roomy) "续读 · $location" else if (page != null) "$page/${record.pageCount} 页" else "续读"
+    val transition = LocalMangaCoverTransition.current
+    TextButton(onClick = {
+        if (active) {
+            transition?.select?.invoke(null)
+            onClick()
+        }
+    }, enabled = active, contentPadding = PaddingValues(horizontal = 4.dp),
+        modifier = Modifier.heightIn(min = if (platformKind == PlatformKind.DESKTOP) 36.dp else 48.dp)
+            .semantics(mergeDescendants = true) { contentDescription = "续读${record.manga.title}，$location" }) {
+        Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp))
+        Text(mangaNumberText(label), Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
