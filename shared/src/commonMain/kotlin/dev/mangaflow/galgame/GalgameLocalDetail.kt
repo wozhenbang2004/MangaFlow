@@ -42,6 +42,7 @@ internal fun GalLocalOverview(
     record: GalRecordState,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
+    onRelocate: () -> Unit,
     onPlay: () -> Unit,
     onFind: () -> Unit,
 ) {
@@ -101,6 +102,16 @@ internal fun GalLocalOverview(
                     galActivityLabel(game, GalRecentScope.ALL)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     if (mode == GalEntryMode.MISSING) Text(mode.label, style = MaterialTheme.typography.bodySmall)
                 }
+            }
+        }
+        if (game.folderUri != null) {
+            Text(listOfNotNull(game.locationTitle(), game.onlineSource?.title).joinToString(" · "),
+                style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
+            Text(game.locationDetail(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            game.executable?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            MotionTextButton(onClick = onRelocate, enabled = enabled && !library.isStarting(game.id) &&
+                game.id !in library.activeSessions && !hasLiveGalHost(game.id)) {
+                Text(if (game.hasWindowsFolder) "重新定位游戏目录" else "重新授权或定位目录")
             }
         }
         if (game.synopsis.isNotBlank()) {

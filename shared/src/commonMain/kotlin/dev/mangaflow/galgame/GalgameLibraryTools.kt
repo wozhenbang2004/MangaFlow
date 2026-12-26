@@ -197,7 +197,7 @@ internal fun List<GalGame>.filterGalLibraryQuery(query: String): List<GalGame> {
 
 internal fun GalGame.libraryBuildLabel(): String? = listOfNotNull(
     androidVersionCode?.let { "版本号 $it" },
-    executable?.substringAfterLast('/'),
+    executable?.takeLast(96),
     onlineSource?.title,
     androidPackageName,
 ).joinToString(" · ").takeIf(String::isNotBlank)
@@ -206,7 +206,7 @@ private fun GalGame.matchesLibraryTerms(terms: List<String>): Boolean {
     if (terms.isEmpty()) return true
     val bangumi = bangumiId?.let { "bgm:$it Bangumi:$it" }
     val version = androidVersionCode?.toString()
-    val launcher = executable?.substringAfterLast('/')
+    val launcher = executable
     return terms.all { term ->
         title.contains(term, true) || engine.title.contains(term, true) || notes.contains(term, true) ||
             requestedRunner?.title?.contains(term, true) == true || playStatus.title.contains(term, true) ||

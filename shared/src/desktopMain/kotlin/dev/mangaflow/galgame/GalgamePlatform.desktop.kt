@@ -40,35 +40,63 @@ internal actual suspend fun inspectGalFolder(context: PlatformContext, uri: Stri
         )
     }
 
-internal actual suspend fun inspectGalBatch(context: PlatformContext, rootUri: String): List<GalFolder> =
-    withContext(Dispatchers.IO) {
-        check(galPlatformAvailable) { "当前桌面系统暂不支持 Galgame 批量导入。" }
-        val root = localFolder(rootUri) ?: throw IllegalArgumentException("无法访问游戏总目录，请重新选择。")
-        val candidates = try {
-            Files.newDirectoryStream(root).use { directories ->
-                directories.asSequence().take(256).mapNotNull { entry ->
-                    if (!Files.isDirectory(entry, NOFOLLOW_LINKS)) return@mapNotNull null
-                    val real = runCatching { entry.toRealPath() }.getOrNull() ?: return@mapNotNull null
-                    real.takeIf { it == entry && it.parent == root }
-                }.sortedBy { it.fileName.toString().lowercase() }.take(64).toList()
+internal actual suspend fun inspectGalBatch(
+    context: PlatformContext, rootUri: String, registered: Set<String>,
+    onProgress: suspend (GalScanProgress) -> Unit,
+): GalBatchScan = withContext(Dispatchers.IO) {
+    check(galPlatformAvailable) { "当前桌面系统暂不支持 Galgame 批量导入。" }
+    val root = localFolder(rootUri) ?: throw IllegalArgumentException("无法访问游戏总目录，请重新选择。")
+    val candidates = mutableListOf<Path>()
+    var known = 0
+    var unreadable = 0
+    var unsupported = 0
+    var limited = false
+    try {
+        Files.newDirectoryStream(root).use { directories ->
+            var inspected = 0
+            for (entry in directories) {
+                currentCoroutineContext().ensureActive()
+                if (inspected++ >= 256) {
+                    limited = true
+                    break
+                }
+                if (!Files.isDirectory(entry, NOFOLLOW_LINKS)) continue
+                val real = runCatching { entry.toRealPath() }.getOrNull()
+                if (real == null) {
+                    unreadable++
+                    continue
+                }
+                if (real != entry || real.parent != root) continue
+                // Skip known folders before walking their contents, not after the 64-folder cap.
+                if (real.toUri().toString().galFolderKey() in registered) known++ else candidates.add(real)
             }
-        } catch (failure: IOException) {
-            throw IllegalArgumentException("无法读取游戏总目录。", failure)
-        } catch (failure: DirectoryIteratorException) {
-            throw IllegalArgumentException("游戏总目录读取中断，请重新选择。", failure)
-        } catch (failure: SecurityException) {
-            throw IllegalArgumentException("游戏总目录读取权限不足。", failure)
         }
-        val games = mutableListOf<GalFolder>()
-        for (candidate in candidates) {
-            currentCoroutineContext().ensureActive()
-            // One unreadable game folder must not discard other usable folders.
-            val folder = try { inspectGalFolder(context, candidate.toUri().toString()) }
-                catch (_: IllegalArgumentException) { continue }
-            if (folder.executables.isNotEmpty() || folder.engine != GalEngine.UNKNOWN) games += folder
-        }
-        games
+    } catch (failure: IOException) {
+        throw IllegalArgumentException("无法读取游戏总目录。", failure)
+    } catch (failure: DirectoryIteratorException) {
+        throw IllegalArgumentException("游戏总目录读取中断，请重新选择。", failure)
+    } catch (failure: SecurityException) {
+        throw IllegalArgumentException("游戏总目录读取权限不足。", failure)
     }
+    val games = mutableListOf<GalFolder>()
+    val pending = candidates.sortedBy { it.fileName.toString().lowercase() }.take(64)
+    for ((index, candidate) in pending.withIndex()) {
+        currentCoroutineContext().ensureActive()
+        onProgress(GalScanProgress(candidate.fileName.toString(), index + 1, pending.size))
+        // Re-resolve before scanning: a child may have become a junction since enumeration.
+        if (runCatching { candidate.toRealPath() }.getOrNull() != candidate) {
+            unreadable++
+            continue
+        }
+        val folder = try { inspectGalFolder(context, candidate.toUri().toString()) }
+            catch (_: IllegalArgumentException) { unreadable++; continue }
+        if (folder.uri.galFolderKey() != candidate.toUri().toString().galFolderKey()) unreadable++
+        else if (galWindowsGameCandidates(folder.executables).isEmpty()) unsupported++
+        else games += folder
+    }
+    GalBatchScan(root.fileName?.toString().orEmpty(), games, known, unreadable, unsupported,
+        limited || candidates.size > pending.size)
+}
 
 internal actual suspend fun launchGalGame(
     context: PlatformContext,
@@ -115,10 +143,11 @@ private suspend fun scanGalFolder(root: Path): List<String> {
             Files.newDirectoryStream(directory).use { entries ->
                 for (entry in entries) {
                     if (inspected++ >= ScanEntryLimit) break
+                    if (inspected % 32 == 0) currentCoroutineContext().ensureActive()
                     if (Files.isDirectory(entry, NOFOLLOW_LINKS)) {
                         // Resolve Windows junctions before opening any child directory stream.
                         val real = runCatching { entry.toRealPath() }.getOrNull() ?: continue
-                        if (!real.startsWith(root) || !seenDirectories.add(real)) continue
+                        if (real != entry || !real.startsWith(root) || !seenDirectories.add(real)) continue
                         paths += relativeName(root, real) + "/"
                         if (depth < ScanDepth) pending.addLast(real to depth + 1)
                     } else if (Files.isRegularFile(entry, NOFOLLOW_LINKS)) {
@@ -156,15 +185,27 @@ private fun regularChild(root: Path, relative: String): Path? = runCatching {
     if (path.root != null || path.any { it.toString() in setOf(".", "..") }) return null
     var current = root
     for (part in path) {
-        current = current.resolve(part).toRealPath()
-        if (!current.startsWith(root)) return null
+        val requested = current.resolve(part)
+        current = requested.toRealPath()
+        if (current != requested || !current.startsWith(root)) return null
     }
     current.takeIf { it != root && Files.isRegularFile(it) && Files.isReadable(it) }
 }.getOrNull()
 
+internal actual suspend fun validGalWindowsEntry(folderUri: String, executable: String): Boolean =
+    withContext(Dispatchers.IO) {
+        val root = localFolder(folderUri) ?: return@withContext false
+        if (!galPlatformAvailable || root.toUri().toString().galFolderKey() != folderUri.galFolderKey()) return@withContext false
+        val relative = galRelativePath(executable) ?: return@withContext false
+        regularChild(root, relative)?.fileName?.toString()?.endsWith(".exe", ignoreCase = true) == true
+    }
+
 private suspend fun launchWindowsGame(context: PlatformContext, game: GalGame, japaneseLocale: Boolean = false): GalLaunchResult {
     val root = localFolder(game.folderUri)
         ?: return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "游戏文件夹已移动或不可访问，请重新选择")
+    if (game.folderUri?.galFolderKey() != root.toUri().toString().galFolderKey()) {
+        return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "游戏目录现在指向了其他位置，请重新定位。")
+    }
     val relative = galRelativePath(game.executable)?.takeIf { it.endsWith(".exe", ignoreCase = true) }
         ?: return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请在作品详情里选择游戏的 EXE")
     val executable = regularChild(root, relative)?.takeIf { it.fileName.toString().endsWith(".exe", ignoreCase = true) }

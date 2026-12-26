@@ -88,7 +88,8 @@ private data class DownloadOfflineEnhancementDraft(
 )
 
 private fun recoveryTip(entry: DownloadEntry): String? {
-    if (entry.manga.sourceUrl == LOCAL_SOURCE_URL) return "检查原文件后，从下载页重新导入。"
+    if (entry.manga.sourceUrl == LOCAL_SOURCE_URL) return if (entry.canRepairLocal)
+        "选择原件可补回损坏页，原章节与阅读进度会保留。" else "旧章节缺少原件校验信息，可另行导入副本。"
     if (entry.needsSourceRefresh) return "重试时会先重新获取本话的图片列表。"
     return when (entry.progress.failureReason) {
         DownloadFailureReason.STORAGE -> "请检查可用空间和存储权限，再重试保存。"
@@ -132,9 +133,11 @@ private fun DownloadReceivingFacts(entry: DownloadEntry, clock: State<Long>) {
 @Composable
 private fun OfflineFileCheck(
     task: DownloadEntry, enabled: Boolean, check: suspend (DownloadEntry, Boolean) -> OfflineFileReport?,
+    onRestoreLocal: ((DownloadEntry) -> Unit)?,
 ) {
     var running by remember { mutableStateOf(false) }
     var offerRepair by remember { mutableStateOf(false) }
+    var localDamage by remember { mutableStateOf(false) }
     var markMissing by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }
     val colors = MaterialTheme.colorScheme
@@ -147,16 +150,18 @@ private fun OfflineFileCheck(
         result = try {
             offerRepair = false
             val report = check(task, markMissing)
+            localDamage = report != null && report.missing > 0 && task.canRepairLocal
             offerRepair = report != null && report.missing > 0 && !markMissing &&
                 task.status == DownloadStatus.COMPLETED && task.manga.sourceUrl != LOCAL_SOURCE_URL
             when {
                 report == null -> "任务已变化，请重新核对"
                 report.pages == 0 -> "尚未取得本话的图片列表"
+                report.missing == 0 && task.canRepairLocal -> "${report.pages} 页均与导入时一致"
                 report.missing == 0 -> "已核对 ${report.pages} 页，文件和图片尺寸均可读取"
                 else -> {
                     val examples = report.examples.joinToString("、")
                     val suffix = if (report.missing > report.examples.size) " 等" else ""
-                    "共 ${report.missing} 页缺失或图片尺寸无法读取 · 第 $examples 页$suffix"
+                    "共 ${report.missing} 页缺失或损坏 · 第 $examples 页$suffix"
                 }
             }
         } catch (cancel: CancellationException) {
@@ -184,6 +189,11 @@ private fun OfflineFileCheck(
         result?.let { text ->
             Text(mangaNumberText(text), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        if (!running && task.canRepairLocal && onRestoreLocal != null &&
+            (localDamage || task.status == DownloadStatus.FAILED || task.completedPages < task.totalPages)) {
+            MotionTextButton(onClick = { onRestoreLocal(task) }, enabled = enabled,
+                modifier = Modifier.heightIn(min = 48.dp)) { Text("用原件修复") }
         }
         if (offerRepair && !running) {
             MotionTextButton(enabled = enabled, modifier = Modifier.heightIn(min = 48.dp), onClick = {
@@ -226,6 +236,7 @@ internal fun DownloadTaskDetails(
     onCancelEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
     onQualitySettings: (() -> Unit)? = null,
     checkFiles: (suspend (DownloadEntry, Boolean) -> OfflineFileReport?)? = null,
+    onRestoreLocal: ((DownloadEntry) -> Unit)? = null,
     onClosed: (() -> Unit)? = null,
 ) {
     if (inPane && entry == null) return
@@ -356,7 +367,7 @@ internal fun DownloadTaskDetails(
                     }
                     if (checkFiles != null && !pausable && shown.totalPages > 0) {
                         key(DownloadRunIdentity(shown), shown.status, shown.completedPages) {
-                            OfflineFileCheck(shown, enabled && !refreshing, checkFiles)
+                            OfflineFileCheck(shown, enabled && !refreshing, checkFiles, onRestoreLocal)
                         }
                     }
                     if (hasMessage) {

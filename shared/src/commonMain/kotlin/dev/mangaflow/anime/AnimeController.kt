@@ -18,9 +18,6 @@ import dev.mangaflow.anime.player.ANIME_ENHANCED_FRAME_FRESH_MS
 import dev.mangaflow.anime.player.AnimeVideoEnhancementMode
 import dev.mangaflow.anime.player.AnimeVideoEnhancementPhase
 import dev.mangaflow.anime.player.AnimeLocalMedia
-import dev.mangaflow.anime.player.AnimeLocalMediaLease
-import dev.mangaflow.anime.player.AnimeLocalResource
-import dev.mangaflow.anime.downloads.AnimeDownloadedPlayback
 import dev.mangaflow.anime.downloads.AnimeDownloadEnqueueResult
 import dev.mangaflow.anime.downloads.AnimeDownloadPostAction
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
@@ -33,9 +30,6 @@ import dev.mangaflow.anime.downloads.animeOfflineDownloadChoices
 import dev.mangaflow.anime.downloads.captureAnimeDownloadEnhancement
 import dev.mangaflow.anime.downloads.mayBeSingleMp4ForOfflineEnhancement
 import dev.mangaflow.anime.downloads.checkAnimeDownloadInput
-import dev.mangaflow.anime.downloads.sniffAnimeVideo
-import dev.mangaflow.platform.sha256
-import dev.mangaflow.storage.localDocumentFile
 import dev.mangaflow.anime.player.androidPictureRate
 import dev.mangaflow.anime.player.createAnimePlayer
 import dev.mangaflow.anime.player.isNearAnimeEpisodeEnd
@@ -157,7 +151,6 @@ private const val ANIME_SUSTAINED_PLAYBACK_MS = 60_000L
 private const val ANIME_SUSTAINED_STALL_MS = 6_000L
 private const val ANIME_STANDBY_LIFETIME_MS = 15_000L
 private const val ANIME_WATCH_CHECKPOINT_MS = 15_000L
-private const val LOCAL_VIDEO_SOURCE = "local-video"
 
 /** Application-owned data and playback. Screens keep only disclosure, drafts and scroll state. */
 class AnimeController(private val context: PlatformContext, private val scope: CoroutineScope,
@@ -709,7 +702,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private fun observeDrives(media: CloudMedia) {
         // The controller owns the projection only. Discovery retains bounded in-flight work across visits.
         scope.launch {
-            combine(state.map { it.detail }.distinctUntilChanged(), media.accounts.accounts) { d, list -> d to list }
+            combine(state.map { it.detail?.takeUnless { detail -> detail.isLocalVideo } }.distinctUntilChanged(), media.accounts.accounts) { d, list -> d to list }
                 .collectLatest { (detail, accounts) ->
                     if (active?.asset?.driveFile?.let { file -> accounts.none { it.enabled && it.id == file.accountId } } == true) {
                         stopPlayback(discardCheckpoint = false)
@@ -726,7 +719,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }
         }
         scope.launch {
-            combine(state.map { it.detail?.let { detail -> detail.subject to detail.metadataSubject } }.distinctUntilChanged(),
+            combine(state.map { it.detail?.takeUnless { detail -> detail.isLocalVideo }
+                ?.let { detail -> detail.subject to detail.metadataSubject } }.distinctUntilChanged(),
                 media.index.changes) { work, _ -> work }.collectLatest { work ->
                 val detail = state.value.detail
                 val id = detail?.subject?.id
@@ -746,6 +740,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     internal fun refreshDrives(id: String? = null) {
         val detail = state.value.detail ?: return
+        if (detail.isLocalVideo) return
         cloud?.discovery?.watch(detail, refresh = id == null, retryId = id)?.let {
             driveSearch.value = detail.subject.id to it
         }
@@ -786,7 +781,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         retry: Boolean = false, checkpoint: AnimeWatchProgress? = null,
         cache: Boolean = state.value.driveCacheRequested, transcode: Boolean = false, allowAutomaticCopy: Boolean = true) {
         val media = cloud ?: return
-        val detail = state.value.detail?.takeIf { it.subject.id == requested.subjectId } ?: return
+        val detail = state.value.detail?.takeIf { it.subject.id == requested.subjectId && !it.isLocalVideo } ?: return
         val episode = detail.episodes.singleOrNull { it.id == requested.id && it.subjectId == requested.subjectId } ?: return
         if (selected != null && media.account(selected.file.accountId) == null) {
             notice("请重新授权这个网盘")
@@ -918,7 +913,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     internal fun downloadDrive(detail: AnimeDetail, entries: List<Pair<AnimeEpisode, MediaAsset>>) {
         val media = cloud ?: return
-        if (state.value.detail?.subject?.id != detail.subject.id || entries.isEmpty()) return
+        if (detail.isLocalVideo || state.value.detail?.subject?.id != detail.subject.id || entries.isEmpty()) return
         scope.launch {
             enhancements
             var accepted = 0
@@ -2755,7 +2750,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     /** Idempotent for tab switches, window reactivation and playback overlays.
      * Never turn a restored snapshot, offline file or an unlinked work into a new association. */
     internal fun ensureDetailInformation(subjectId: String) {
-        if (!canReadDetailRelated(subjectId)) return
+        if (mutableState.value.detail?.isLocalVideo == true || !canReadDetailRelated(subjectId)) return
         val snapshot = mutableState.value
         if (snapshot.nativeMetadataSearch != null) return
         val subject = snapshot.detail?.subject ?: return
@@ -4184,6 +4179,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val requestedAt = monotonicTimeMillis()
         val detail = mutableState.value.detail ?: return
         val episode = detail.episodes.firstOrNull { it.id == episodeId } ?: return
+        if (detail.isLocalVideo) {
+            playAdjacentLocalVideo(episode, relatedSourceVisit)
+            return
+        }
         if (!onlineOnly && option == null && requestedSourceId == null && explicitPlaybackSource(detail.subject.id) == null && cloud != null) {
             val saved = resumeCheckpoint ?: library.progressFor(episode.subjectId, episode.id)
             val continuing = active?.takeIf { it.detail.subject.id == episode.subjectId }?.asset?.driveFile != null
@@ -4487,7 +4486,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         // Awaiting library/extension readiness can outlive a metadata refresh. The visible
         // current detail, not the caller's older title/year snapshot, owns discovery evidence.
         val detail = mutableState.value.detail?.takeIf { it.subject.id == requestedDetail.subject.id } ?: return
-        if (relatedSourceOpening != relatedSourceVisit) return
+        if (detail.isLocalVideo || relatedSourceOpening != relatedSourceVisit) return
         val nativeOrigin = detail.subject.externalIds["native-source"]
         val retiredOrigin = nativeOrigin?.let(::isRetiredAnimeSource) == true
         if (retiredOrigin && (detail.episodes.isEmpty() || detail.episodes.any { it.subjectId != detail.subject.id })) return
@@ -6945,6 +6944,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val engine = player
         val old = active
         val oldSnapshot = engine.state.value
+        if (choice.asset.sourceId != LOCAL_VIDEO_SOURCE) playingLocalQueue = null
         val recovering = old?.takeIf { it.recoveryTimeline != null && it.episode.id == choice.episode.id &&
             it.detail.subject.id == choice.detail.subject.id && recoveryFor(choice.episode) != null }
         if (recovering != null && (!belongsTo(recovering, oldSnapshot) ||
@@ -7015,7 +7015,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             owner.viewingPolicy = enhancementCenter.settings.policy(EnhancementContent.ANIME, session)
                 .forAnimePlayback(enhancementCenter.inventory.value)
         }
-        danmaku.setContext(active?.let(::playbackKey))
+        danmaku.setContext(active?.takeUnless { it.detail.isLocalVideo }?.let(::playbackKey))
         lastCheckpointAt = 0L
         lastSavedPosition = -1L
         lastSavedPhase = null
@@ -7224,6 +7224,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         playbackDiscoveryJob?.cancel()
         playbackDiscoveryJob = null
         active = null
+        playingLocalQueue = null
         mutableResumeOffer.value = null
         danmaku.setContext(null)
         playerInstance?.stop()
@@ -7232,6 +7233,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             downloads.setPlaybackBusy(false)
         }
         mutableState.update { it.copy(selectedEpisodeId = null, playbackResolutions = emptyList(),
+            detail = it.detail?.takeUnless { detail -> detail.isLocalVideo },
             selectedResolutionId = null, canRestorePlayback = false, sourceDanmakuAvailable = false,
             selectedPlaybackOption = null, playbackFirstFrameMs = null, playbackIntentFirstFrameMs = null,
             playbackRouteMode = null) }
@@ -7299,6 +7301,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     private fun savePlaybackAtHandoff(owner: ActivePlayback, snapshot: AnimePlayerState) {
+        if (owner.asset.sourceId == LOCAL_VIDEO_SOURCE) {
+            checkpoint(owner, snapshot, force = true)
+            return
+        }
         if (library.state.value.readUnavailable) return
         if (!belongsTo(owner, snapshot) || !hasPlaybackOutput(snapshot) || !maySavePlaybackPosition(owner, snapshot) ||
             snapshot.phase != AnimePlayerPhase.READY && snapshot.phase != AnimePlayerPhase.ENDED &&
@@ -7327,8 +7333,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         snapshot.ended && isNearAnimeEpisodeEnd(snapshot.positionMs, snapshot.durationMs, owner.episode.durationMs)
 
     private fun maySavePlaybackPosition(owner: ActivePlayback, snapshot: AnimePlayerState): Boolean {
-        // A file opened from the command line belongs to this playback session, without a managed download.
-        if (owner.asset.sourceId == LOCAL_VIDEO_SOURCE) return false
+        // Local bookmarks are kept outside the watch library, including at handoff.
+        if (owner.asset.sourceId == LOCAL_VIDEO_SOURCE) return true
         val previous = owner.preservedTimeline ?: return true
         // seekTo publishes its requested playhead before native playback acknowledges it.
         return hasPlaybackOutput(snapshot) && !snapshot.isBuffering &&
@@ -7495,7 +7501,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         notice("这个来源的片长不足以接回原位置，已保留原观看进度。")
                     }
                 }
-                danmaku.updatePosition(playbackKey(owner), snapshot.positionMs, snapshot.isPlaying)
+                if (!owner.detail.isLocalVideo)
+                    danmaku.updatePosition(playbackKey(owner), snapshot.positionMs, snapshot.isPlaying)
                 if (downloadsOwner.isInitialized()) downloads.setPlaybackBusy(playbackBusy(snapshot))
                 checkpoint(owner, snapshot, force = snapshot.phase != lastSavedPhase || snapshot.ended || !snapshot.playWhenReady)
                 checkpointWatchTime(owner, snapshot,
@@ -7597,7 +7604,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         !mutableState.value.resolving && pending == null && maySavePlaybackPosition(owner, snapshot) &&
                         (foreground || mutableState.value.settings.backgroundAudio || snapshot.inPictureInPicture)) {
                         nextEpisode(owner)?.let { next ->
-                            if (owner.localMedia == null) playEpisode(next.id)
+                            if (owner.asset.sourceId == LOCAL_VIDEO_SOURCE) {
+                                if (playingLocalQueue === localVideos.queue.value &&
+                                    playingLocalQueue?.consecutive(owner.episode, next) == true)
+                                    playAdjacentLocalVideo(next, relatedSourceVisit)
+                            } else if (owner.localMedia == null) playEpisode(next.id)
                             else playNextOffline(owner, next)
                         }
                     }
@@ -7607,6 +7618,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     private fun checkpointWatchTime(owner: ActivePlayback, snapshot: AnimePlayerState, force: Boolean) {
+        if (owner.asset.sourceId == LOCAL_VIDEO_SOURCE) return
         val observed = snapshot.visibleWatchMillis ?: return
         if (!belongsTo(owner, snapshot) || library.state.value.readUnavailable) return
         val elapsed = observed - owner.requestedWatchMillis
@@ -7622,7 +7634,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     private fun checkpoint(owner: ActivePlayback, snapshot: AnimePlayerState, force: Boolean) {
-        if (library.state.value.readUnavailable) return
+        val selectedVideo = owner.asset.sourceId == LOCAL_VIDEO_SOURCE
+        if (!selectedVideo && library.state.value.readUnavailable) return
         val interrupted = snapshot.phase == AnimePlayerPhase.ERROR && owner.playbackStarted &&
             owner.lastReadyTimeline == snapshot.timelineGeneration && snapshot.positionMs > 0L
         if (!belongsTo(owner, snapshot) || !hasPlaybackOutput(snapshot) || !maySavePlaybackPosition(owner, snapshot) ||
@@ -7634,6 +7647,17 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         lastCheckpointAt = now
         lastSavedPosition = snapshot.positionMs
         lastSavedPhase = snapshot.phase
+        if (selectedVideo) {
+            val key = owner.localMedia?.downloadId ?: return
+            if (confirmedEpisodeEnd(owner, snapshot)) {
+                owner.endedSaved = true
+                localVideos.save(key, LOCAL_VIDEO_FINISHED)
+            } else if (!snapshot.isBuffering && snapshot.phase == AnimePlayerPhase.READY && owner.playbackStarted &&
+                (snapshot.positionMs > 0 || snapshot.lastUserSeekPositionMs == 0L)) {
+                localVideos.save(key, snapshot.positionMs.coerceAtLeast(0L))
+            }
+            return
+        }
         val progress = progress(owner, snapshot)
         scope.launch {
             try {
@@ -8330,7 +8354,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 onlineVideoNotBefore = 0L
                 onlineVideoCost = 0L
             }
-            if (effectsChanged && owner.localMedia != null) {
+            if (effectsChanged && owner.localMedia != null && owner.asset.sourceId != LOCAL_VIDEO_SOURCE) {
                 // Select a completed matching version or its leased original at the same position.
                 // Disabling an effect must not keep playing it baked into an offline file.
                 openDownload(owner.localMedia.downloadId, fallback = null,
@@ -8935,41 +8959,63 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
-    private var openedLocalVideo: AnimeDownloadedPlayback? = null
+    internal val localVideos = AnimeLocalVideos(context, scope)
+    internal var playingLocalQueue: LocalAnimeQueue? = null
+        private set
+    internal val localVideoVisit: LocalVideoVisit get() {
+        // Composing the loading surface may lazily create an idle player. Only a live owner matters.
+        val playback = active?.let { playerInstance?.state?.value }
+        return LocalVideoVisit(relatedSourceVisit, resolveGeneration, playback?.sessionGeneration, playback?.timelineGeneration)
+    }
+    private class SelectedVideo(val queue: LocalAnimeQueue, val episode: AnimeEpisode, val fromStart: Boolean,
+        val visit: LocalVideoVisit)
 
-    /** A user-selected file is leased directly by the same native player as offline episodes. */
+    /** A launch argument and the in-app document picker share the same probe and lease. */
     internal suspend fun playLocalVideo(path: String) {
+        val visit = localVideoVisit
+        val previous = localVideos.queue.value
         try {
-            val offline = withContext(Dispatchers.IO) {
-                val file = localDocumentFile(path).canonicalFile
-                val size = file.length()
-                val modified = file.lastModified()
-                require(file.isFile && size > 0) { "本机视频文件不可读。" }
-                val mime = sniffAnimeVideo(file)
-                val fileId = sha256("${file.path}\n$size\n$modified".encodeToByteArray())
-                    .joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
-                val id = "$LOCAL_VIDEO_SOURCE-$fileId"
-                val title = file.name.substringBeforeLast('.').take(240).ifBlank { "本机视频" }
-                val subject = AnimeSubject(id, title)
-                val episode = AnimeEpisode("$id/1", id, title, 1.0)
-                val asset = AnimePlaybackAsset(id, LOCAL_VIDEO_SOURCE, episode.id, file.toURI(),
-                    DownloadRouteSnapshot(DownloadRouteMode.SYSTEM), episodeId = episode.id, title = title,
-                    mimeType = mime, subjectId = id, subjectTitle = title, episodeTitle = title)
-                val media = AnimeLocalMedia(fileId, asset.id, episode.id, asset.sourceId, asset.sourceEpisodeId,
-                    asset.sourceRevision, asset.sessionEpoch, asset.edition) {
-                    require(file.isFile && file.length() == size && file.lastModified() == modified) {
-                        "本机视频文件已变化，请重新打开。"
-                    }
-                    val entryName = if (mime == "video/x-matroska") "video.mkv" else "video.mp4"
-                    AnimeLocalMediaLease(entryName, mapOf(entryName to AnimeLocalResource(file, mime, size))) {}
-                }
-                AnimeDownloadedPlayback(subject, episode, asset, media)
-            }
-            openedLocalVideo = offline
-            restoreFullPlayback()
-            openDownload(offline.localMedia.downloadId, fallback = null, useOriginal = true)
+            val selection = localVideos.scan(listOf(path), folder = false).queue
+            localVideos.initialize()
+            if (visit != localVideoVisit || !localVideos.replace(previous, selection)) return
+            playSelectedVideo(selection, selection.detail.episodes.single(), visit)
         } catch (cancel: CancellationException) { throw cancel }
-        catch (failure: Exception) { notice(failure.message ?: "本机视频无法打开。") }
+        catch (_: Exception) { notice("本机视频未能打开，请检查读取权限或视频格式。") }
+    }
+
+    internal fun playSelectedVideo(queue: LocalAnimeQueue, episode: AnimeEpisode,
+        visit: LocalVideoVisit, fromStart: Boolean = false) {
+        if (visit != localVideoVisit || queue !== localVideos.queue.value ||
+            queue.detail.episodesById[episode.id] != episode) {
+            notice("本机播放列表已变化，请重新选择。")
+            return
+        }
+        val key = queue.file(episode.id)?.key ?: return
+        val current = active
+        if (current != null && current.asset.sourceId == LOCAL_VIDEO_SOURCE && playingLocalQueue === queue &&
+            current.episode.id == episode.id && playerInstance?.state?.value?.phase == AnimePlayerPhase.READY) {
+            restoreFullPlayback()
+            if (fromStart) {
+                player.seekTo(0L)
+                localVideos.save(key, 0L)
+            }
+            player.play()
+            return
+        }
+        openDownload(key, fallback = null, useOriginal = true,
+            selectedVideo = SelectedVideo(queue, episode, fromStart, visit))
+    }
+
+    internal fun playAdjacentLocalVideo(episode: AnimeEpisode, visit: Pair<Long, Long>) {
+        val current = active ?: return
+        val queue = playingLocalQueue ?: return
+        val screen = mutableState.value
+        if (visit != relatedSourceVisit || queue !== localVideos.queue.value || current.detail.subject.id != queue.detail.subject.id ||
+            screen.detail?.subject?.id != current.detail.subject.id ||
+            screen.resolving || current.episode.id == episode.id || queue.detail.episodesById[episode.id] != episode) return
+        val key = queue.file(episode.id)?.key ?: return
+        openDownload(key, fallback = null, useOriginal = true, fromEpisode = current,
+            selectedVideo = SelectedVideo(queue, episode, false, localVideoVisit))
     }
 
     fun playDownload(id: String) {
@@ -9008,7 +9054,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private fun openDownload(id: String, fallback: AnimeLibraryEntry?, versionId: String? = null, useOriginal: Boolean = false,
         continuation: PlaybackReceipt? = null,
         expectedOriginal: String? = continuation?.playback?.offlineSeries?.original?.completedGeneration,
-        fromEpisode: ActivePlayback? = null, following: OfflineContinuation? = null) {
+        fromEpisode: ActivePlayback? = null, following: OfflineContinuation? = null,
+        selectedVideo: SelectedVideo? = null) {
         val epoch = libraryRestoreEpoch
         val openingTimeline = fromEpisode?.let { playerInstance?.state?.value?.timelineGeneration }
         fun stillSwitchingEpisode(): Boolean {
@@ -9018,6 +9065,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 snapshot.timelineGeneration == openingTimeline && fromEpisode.libraryEpoch == library.state.value.restoreEpoch
         }
         fun currentRecord(): Boolean {
+            if (selectedVideo != null) {
+                val now = localVideoVisit
+                return localVideos.queue.value === selectedVideo.queue &&
+                    (fromEpisode == null || playingLocalQueue === selectedVideo.queue) &&
+                    now.request == selectedVideo.visit.request + 1 && selectedVideo.visit.detailVisit == now.detailVisit &&
+                    selectedVideo.visit.session == now.session && selectedVideo.visit.timeline == now.timeline &&
+                    selectedVideo.queue.file(selectedVideo.episode.id)?.key == id
+            }
             if (following != null) return epoch == libraryRestoreEpoch &&
                 offlineContinuation(following.next.subject.id, following.previous, downloads.state.value.entries) == following
             return fallback == null || fallback.resume?.let {
@@ -9028,14 +9083,20 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         cancelPlaybackResolution()
         clearPreparation()
         val request = resolveGeneration
-        if (downloadsOwner.isInitialized() || openedLocalVideo?.localMedia?.downloadId != id)
-            downloads.protectPlayback(active?.localMedia?.downloadId, id)
+        if (downloadsOwner.isInitialized() || selectedVideo == null)
+            downloads.protectPlayback(active?.localMedia?.downloadId, id.takeIf { selectedVideo == null })
         mutableState.update { it.copy(resolving = true, sourceError = null) }
         resolveJob = scope.launch {
             try {
-                library.awaitLoaded()
+                if (selectedVideo == null) library.awaitLoaded()
                 check(currentRecord()) { "观看记录已变化，请重新选择。" }
-                val openedFile = openedLocalVideo?.takeIf { expectedOriginal == null && it.localMedia.downloadId == id }
+                val openedFile = selectedVideo?.let { selection ->
+                    val chosen = selection.queue.playback(selection.episode)
+                    // Do not release the current player until the exact next file is readable.
+                    // The native opener rechecks the same stamp on its retained handle.
+                    withContext(Dispatchers.IO) { chosen.localMedia.acquire(chosen.asset).close() }
+                    chosen
+                }
                 val original = openedFile ?: downloads.playback(id)
                 check(expectedOriginal == null || original.localMedia.matchesManualOriginal(expectedOriginal)) {
                     "离线文件已变化，请重新选择剧集。"
@@ -9065,7 +9126,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         return@launch
                     }
                 }
-                val cached = continuation?.playback?.detail ?: fromEpisode?.takeIf {
+                val cached = selectedVideo?.queue?.detail ?: continuation?.playback?.detail ?: fromEpisode?.takeIf {
                     it.offlineSeries?.filesOnly == false
                 }?.detail ?: try { metadata.cachedDetail(offline.subject) }
                     catch (cancel: CancellationException) { throw cancel }
@@ -9109,21 +9170,29 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     offline.episode.number, offline.episode.kind, edition = offline.asset.edition)
                 val option = AnimeEpisodeOption(offline.asset.sourceId, if (openedFile != null) "本机视频" else "离线",
                     catalog, native, confirmed = true)
-                val previous = library.progressFor(offline.subject.id, offline.episode.id)
+                val previous = if (selectedVideo == null) library.progressFor(offline.subject.id, offline.episode.id) else null
                 val continuingSnapshot = if (continuation != null) playerInstance?.state?.value
                     ?.takeIf { belongsTo(continuation.playback, it) } else null
-                val position = continuingSnapshot?.positionMs ?: continuation?.positionMs
+                val position = if (selectedVideo != null) {
+                    val playing = active?.takeIf { it.asset.sourceId == LOCAL_VIDEO_SOURCE && it.localMedia?.downloadId == id }
+                    val live = playing?.let { owner -> playerInstance?.state?.value?.takeIf {
+                        belongsTo(owner, it) && it.phase == AnimePlayerPhase.READY && hasPlaybackOutput(it) && !it.isBuffering
+                    } }
+                    if (selectedVideo.fromStart) 0L else live?.positionMs ?: localVideos.positions.value[id]?.coerceAtLeast(0L) ?: 0L
+                } else continuingSnapshot?.positionMs ?: continuation?.positionMs
                     ?: previous?.takeIf { !it.completed && it.assetId == offline.asset.id &&
                         it.sourceId == offline.asset.sourceId && (it.localDownloadId == null || it.localDownloadId == id)
                     }?.positionMs ?: 0L
                 discussion.open(null)
+                playingLocalQueue = selectedVideo?.queue
+                if (selectedVideo != null) restoreFullPlayback()
                 mutableState.update { it.copy(detail = detail, detailLoading = false, detailError = null,
                     detailInformationLoading = false,
                     episodeProgress = refreshCatalogueLegacyOffsets(it, detail), detailFirstConfirmedLineMs = null,
                     nativeMetadataSearch = null, nativeMetadataError = null,
                     detailScores = emptyList(), detailScoreChecks = emptyMap(),
                     groupSourceCandidates = emptyList(), associationChoices = emptyMap(),
-                    detailFromCache = catalogue != null && series?.filesOnly != true, related = AnimeRelatedState(),
+                    detailFromCache = selectedVideo == null && catalogue != null && series?.filesOnly != true, related = AnimeRelatedState(),
                     sourceSearchTerm = "", sourceResults = emptyList(),
                     sourceCatalogs = emptyList(), sourceBindings = emptyList(), sourceCatalogErrors = emptyMap(),
                     episodeOptions = emptyMap(), previewCatalog = null, previewLoading = false,
@@ -9141,7 +9210,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 if (request == resolveGeneration) {
-                    if (fallback != null) {
+                    if (selectedVideo != null) {
+                        mutableState.update { it.copy(resolving = false) }
+                        notice(if (currentRecord()) "本机视频已变化或读取授权失效，请在本机视频中重新选择。"
+                            else "列表或播放位置已变化，已保留当前播放。")
+                    } else if (fallback != null) {
                         // Losing a lease is never permission to start a different stream.
                         if (fallback.resume?.let { historyChoiceCurrent(fallback.subject.id, it, epoch) } == true) {
                             openDetail(fallback.subject, null)
@@ -9153,8 +9226,6 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     } else {
                         if (continuation != null && active === continuation.playback) playerInstance?.pause()
                         if (expectedOriginal != null) notice(failure.message ?: "离线文件已变化，请重新选择剧集。")
-                        else if (openedLocalVideo?.localMedia?.downloadId == id)
-                            notice(failure.message ?: "本机视频未能打开。")
                         mutableState.update { it.copy(resolving = false,
                             sourceError = if (continuation != null) "未能切换观看效果，已暂停播放。${failure.message ?: "请检查原始下载文件。"}"
                                 else failure.message ?: "离线文件未能打开，请检查下载列表。") }

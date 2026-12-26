@@ -330,9 +330,10 @@ internal fun suggestedGalExecutable(paths: List<String>, title: String = "", dir
 }
 
 internal fun GalGame.withGalFolder(folder: GalFolder): GalGame {
-    val prior = executable?.takeIf { folderUri?.trimEnd('/') == folder.uri.trimEnd('/') && it in folder.executables }
-    val executable = prior ?: folder.preferredWindowsExecutable ?: suggestedGalExecutable(folder.executables, title)
-    return copy(folderUri = folder.uri, executable = executable, engine = folder.engine,
+    // Re-registering an archive must never silently move an existing record to a different executable.
+    val retained = folderUri?.galFolderKey() == folder.uri.galFolderKey()
+    val entry = if (retained) executable else galWindowsGameCandidates(folder.executables).singleOrNull()
+    return copy(folderUri = folder.uri, executable = entry, engine = folder.engine,
         kirikiriWebCompatible = folder.kirikiriWebCompatible, androidEdition = folder.androidEdition,
         cover = if (GalMetadataField.COVER in lockedMetadata) cover else cover ?: folder.cover,
         artwork = if (GalMetadataField.ARTWORK in lockedMetadata) artwork else artwork ?: folder.artwork)
@@ -491,24 +492,27 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         loaded = true
     }
 
-    fun matchFolder(uri: String, executable: String? = null): GalGame? {
-        val matches = items.orEmpty().filter { game ->
-            game.folderUri?.trimEnd('/')?.equals(uri.trimEnd('/'), ignoreCase = platformKind == PlatformKind.DESKTOP) == true
+    fun matchFolder(uri: String, executable: String?): GalGame? {
+        val folder = uri.galFolderKey()
+        val entry = galEntryKey(executable)
+        return items.orEmpty().singleOrNull { game ->
+            game.folderUri?.galFolderKey() == folder && galEntryKey(game.executable) == entry
         }
-        if (executable == null) return matches.singleOrNull()
-        return matches.firstOrNull { it.executable.equals(executable, ignoreCase = platformKind == PlatformKind.DESKTOP) }
     }
 
-    suspend fun rememberWindowsEntry(game: GalGame, executable: String, keepLocale: Boolean): GalGame? {
-        val path = galRelativePath(executable)?.takeIf(::galWindowsExecutable) ?: return null
+    suspend fun rememberWindowsEntry(game: GalGame, executable: String): GalGame? {
+        val path = galWindowsGameCandidates(listOf(executable)).singleOrNull() ?: return null
         var saved: GalGame? = null
         mutate { entries ->
-            entries.map { entry ->
-                if (entry.id != game.id || entry.folderUri != game.folderUri ||
-                    entry.executable != game.executable && entry.executable != path) entry else
-                    entry.copy(executable = path,
-                        runner = if (keepLocale) entry.runner else GalRunner.AUTO).also { saved = it }
+            val entry = entries.firstOrNull { it.id == game.id } ?: return@mutate entries
+            if (!entry.sameLaunchSettings(game)) return@mutate entries
+            val updated = entry.copy(executable = path)
+            check(canChangeLaunchTarget(entry, updated)) { "请先退出游戏并等待存档处理完成。" }
+            check(entry.sameFolderEntry(updated) || updated.folderConflict(entries) == null) {
+                "这个启动文件已经关联其他作品，请重新选择。"
             }
+            saved = updated
+            entries.map { if (it.id == game.id) updated else it }
         }
         return saved
     }
@@ -519,9 +523,18 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         (!isStarting(stored.id) && stored.id !in activeSessions && stored.id != activeSaveGame && !hasLiveGalHost(stored.id)) ||
             (update.folderUri == stored.folderUri && update.executable == stored.executable &&
                 update.runner == stored.runner && update.localeLauncherUri == stored.localeLauncherUri &&
+                update.preferEmbeddedWindow == stored.preferEmbeddedWindow && update.steamId == stored.steamId &&
                 update.androidPackageName == stored.androidPackageName && update.pspDocumentUri == stored.pspDocumentUri)
 
-    suspend fun save(game: GalGame) = mutate { current ->
+    suspend fun save(game: GalGame, expected: GalGame? = null, inserting: Boolean = false) = mutate { current ->
+        val prior = current.firstOrNull { it.id == game.id }
+        check(!inserting || prior == null) { "游戏库已有此记录，请重新打开作品。" }
+        check(expected == null || prior?.sameLaunchSettings(expected) == true) {
+            "启动设置已变化，请重新打开作品。"
+        }
+        check(prior?.sameFolderEntry(game) == true || game.folderConflict(current) == null) {
+            "这个游戏入口已在库中，请从原记录编辑或改选其他入口。"
+        }
         val packageName = galAndroidPackageName(game.androidPackageName)
         val updated = game.copy(
             vndbId = normalizedGalVndbId(game.vndbId), aliases = normalizedGalAliases(game.aliases),
@@ -529,7 +542,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             androidSigningKey = galAndroidSigningKey(game.androidSigningKey).takeIf { packageName != null },
             pspDocumentUri = galPspDocumentUri(game.pspDocumentUri),
         )
-        if (current.none { it.id == game.id }) current + updated
+        if (prior == null) current + updated
         else current.map { entry ->
             if (entry.id == game.id) check(canChangeLaunchTarget(entry, updated)) {
                 "请先退出游戏并等待存档处理完成，再修改启动位置或方式。"
@@ -554,22 +567,21 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
-    suspend fun saveBatch(games: List<GalGame>) = mutate { current ->
-        val ids = current.mapTo(hashSetOf()) { it.id }
-        val folders = current.mapNotNullTo(hashSetOf()) { it.folderUri?.galFolderKey() }
-        current + games.filter { game ->
-            val folder = game.folderUri?.galFolderKey()
-            if (game.id in ids || (folder != null && folder in folders)) false
-            else {
-                ids += game.id
-                if (folder != null) folders += folder
-                true
+    /** The scan is only a preview. A download or another edit may have claimed a folder since then. */
+    suspend fun saveBatch(games: List<GalGame>): List<GalGame> {
+        var added = emptyList<GalGame>()
+        mutate { current ->
+            val ids = current.mapTo(hashSetOf()) { it.id }
+            val existing = current.mapNotNullTo(hashSetOf()) { it.folderUri?.galFolderKey() }
+            val entries = hashSetOf<Pair<String, String>>()
+            added = games.filter { game ->
+                val folder = game.folderUri?.galFolderKey() ?: return@filter false
+                val entry = galEntryKey(game.executable) ?: return@filter false
+                folder !in existing && ids.add(game.id) && entries.add(folder to entry)
             }
+            current + added
         }
-    }
-
-    private fun String.galFolderKey(): String = trimEnd('/').let {
-        if (platformKind == PlatformKind.DESKTOP) it.lowercase() else it
+        return added
     }
 
     fun onlineEntry(game: GalOnlineGame): GalGame? = items.orEmpty().findOnline(game)
@@ -670,6 +682,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             val original = current.filterNot { it.hasLocalLaunchTarget }.findOnline(online)
             val base = original?.withOnlineDetails(online) ?: online.newOnlineEntry(current)
             registered = base.withGalFolder(folder).copy(runner = runner)
+            check(registered.folderConflict(current) == null) { "此入口已属于另一部作品，请在游戏库核对。" }
             if (original == null) current + registered else current.map { if (it.id == original.id) registered else it }
         }
         return registered

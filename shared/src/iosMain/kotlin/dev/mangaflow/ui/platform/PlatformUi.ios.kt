@@ -134,7 +134,11 @@ private class IosDocumentPicker(private val kind: DocumentPickerKind, private va
     private var selection: ((List<NSURL>) -> Unit)? = null
     fun launch(types: Array<String>, name: String?, selected: (List<NSURL>) -> Unit) {
         if (picker != null) return
-        val controller = foregroundController() ?: run { PlatformNotices.show("暂时无法打开文件选择器"); return }
+        val controller = foregroundController() ?: run {
+            onCancel(emptyList())
+            PlatformNotices.show("暂时无法打开文件选择器")
+            return
+        }
         selection = selected
         val contentTypes = when {
             kind == DocumentPickerKind.FOLDER -> listOf(UTTypeFolder)

@@ -9,6 +9,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.StringReader
 import java.net.URI
+import java.nio.charset.CharacterCodingException
 import java.util.zip.ZipFile
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlinx.coroutines.currentCoroutineContext
@@ -19,6 +20,13 @@ import org.xml.sax.InputSource
 
 private val chapterHeading = Regex(
     """(?:第[0-9０-９零〇一二两三四五六七八九十百千]+[章节回话幕卷].{0,44}|(?:序章|序言|楔子|前言|尾声|后记|番外).{0,30}|chapter\s+[0-9]+.{0,55})""",
+    RegexOption.IGNORE_CASE,
+)
+
+// Retain the old parser for repairs. Chapter numbers and block offsets in
+// earlier backups refer to the exact segmentation produced at import time.
+private val extendedHeading = Regex(
+    """(?:第[ \t　]*[0-9０-９零〇一二两兩三四五六七八九十百千万萬]+[ \t　]*[章节節回话話幕卷].{0,44}|(?:序幕|序章|序言|楔子|前言|终章|終章|尾声|尾聲|后记|後記|番外).{0,30}|chapter[ \t　]+[0-9０-９]+.{0,55})""",
     RegexOption.IGNORE_CASE,
 )
 
@@ -39,23 +47,66 @@ private suspend fun parseTxt(bytes: ByteArray, title: String, output: LocalNovel
             decodeNovelText(bytes, "UTF-16LE")
         bytes.size >= 2 && bytes[0] == 0xfe.toByte() && bytes[1] == 0xff.toByte() ->
             decodeNovelText(bytes, "UTF-16BE")
-        else -> runCatching { decodeNovelText(bytes, "UTF-8") }.getOrElse { decodeNovelText(bytes, "GB18030") }
+        else -> try {
+            decodeNovelText(bytes, "UTF-8")
+        } catch (_: CharacterCodingException) {
+            try {
+                decodeNovelText(bytes, "GB18030")
+            } catch (_: CharacterCodingException) {
+                error("文本编码无法识别，请另存为 UTF-8 TXT 后导入。")
+            }
+        }
     }
     require('\u0000' !in text) { "文本包含无法阅读的字节。" }
     val blocks = mutableListOf<NovelBlock>()
     var heading = title
+    var part = 1
+    var chars = 0
+    val headings = if (output.legacy) chapterHeading else extendedHeading
+    fun flush() {
+        output.chapter(if (part == 1) heading else "${heading.take(272)} · 续 $part", blocks)
+        blocks.clear()
+        chars = 0
+    }
+    val context = currentCoroutineContext()
     for ((index, line) in text.lineSequence().withIndex()) {
-        if (index % 512 == 0) currentCoroutineContext().ensureActive()
+        if (index % 512 == 0) context.ensureActive()
         val paragraph = line.trim()
         if (paragraph.isEmpty()) continue
-        if (chapterHeading.matches(paragraph)) {
-            output.chapter(heading, blocks)
-            blocks.clear()
+        if (headings.matches(paragraph)) {
+            flush()
+            part = 1
             heading = paragraph
         }
-        blocks += NovelBlock.Text(paragraph)
+        if (output.legacy) {
+            blocks += NovelBlock.Text(paragraph)
+            continue
+        }
+        // One unbroken line otherwise becomes one giant text layout and
+        // one unusable bookmark. Prefer sentence ends and keep UTF-16 pairs.
+        var start = 0
+        while (start < paragraph.length) {
+            context.ensureActive()
+            if (chars >= 96_000 || blocks.size >= 2_400) {
+                flush()
+                part++
+            }
+            var end = minOf(start + 2_048, paragraph.length)
+            if (end < paragraph.length) {
+                for (i in end - 1 downTo start + 1_280) {
+                    if (paragraph[i] in "。！？；…!?; ") {
+                        end = i + 1
+                        break
+                    }
+                }
+                if (paragraph[end - 1].isHighSurrogate()) end--
+            }
+            blocks += NovelBlock.Text(paragraph.substring(start, end))
+            chars += end - start
+            start = end
+        }
     }
-    output.chapter(heading, blocks)
+    flush()
     return LocalNovelMetadata(title)
 }
 
@@ -76,7 +127,9 @@ private suspend fun parseEpub(zip: ZipFile, fallbackTitle: String, output: Local
     val items = manifest.tags("item").mapNotNull { element ->
         val id = element.getAttribute("id").takeIf(String::isNotBlank) ?: return@mapNotNull null
         val path = epubLink(packageLocation, element.getAttribute("href"))?.path ?: return@mapNotNull null
-        id to EpubItem(path, element.getAttribute("media-type"), element.getAttribute("properties").split(' '))
+        val properties = element.getAttribute("properties")
+        id to EpubItem(path, element.getAttribute("media-type"),
+            if (output.legacy) properties.split(' ') else properties.split(htmlWhitespace))
     }.toMap()
     val spine = pkg.tags("spine").firstOrNull() ?: error("EPUB 缺少阅读顺序。")
     val readingOrder = spine.tags("itemref").filter { it.getAttribute("linear") != "no" }
@@ -92,12 +145,15 @@ private suspend fun parseEpub(zip: ZipFile, fallbackTitle: String, output: Local
     val author = metadata?.tags("creator")?.map { it.textContent.trim() }?.filter(String::isNotEmpty)
         ?.joinToString("、").orEmpty()
     val summary = metadata?.tags("description")?.firstOrNull()?.textContent.orEmpty().trim()
-    val toc = epubHeadings(zip, items.values.firstOrNull { "nav" in it.properties }, items[spine.getAttribute("toc")])
+    val toc = epubHeadings(zip, items.values.firstOrNull { "nav" in it.properties },
+        items[spine.getAttribute("toc")] ?: items.values.firstOrNull {
+            !output.legacy && it.type == "application/x-dtbncx+xml"
+        }, output.legacy)
     val extracted = mutableMapOf<String, String?>()
     val rasterByType = mapOf("image/jpeg" to "jpg", "image/png" to "png", "image/gif" to "gif",
         "image/webp" to "webp", "image/avif" to "avif", "image/bmp" to "bmp")
     val resources = items.values.associateBy(EpubItem::path)
-    fun asset(path: String): String? {
+    suspend fun asset(path: String): String? {
         if (path in extracted) return extracted[path]
         val extension = resources[path]?.type?.let(rasterByType::get)
             ?: path.substringAfterLast('.', "").lowercase().let { if (it == "jpeg") "jpg" else it }
@@ -110,7 +166,7 @@ private suspend fun parseEpub(zip: ZipFile, fallbackTitle: String, output: Local
     val coverPath = items.values.firstOrNull { "cover-image" in it.properties }?.path
         ?: metadata?.tags("meta")?.firstOrNull { it.getAttribute("name") == "cover" }
             ?.getAttribute("content")?.let { items[it]?.path }
-    val cover = coverPath?.let(::asset).orEmpty()
+    var cover = coverPath?.let { asset(it) }.orEmpty()
 
     var htmlBytes = 0L
     for ((index, item) in readingOrder.withIndex()) {
@@ -124,18 +180,45 @@ private suspend fun parseEpub(zip: ZipFile, fallbackTitle: String, output: Local
             ?: document.selectFirst("h1, h2, h3")?.text()?.trim()?.takeIf(String::isNotEmpty)
             ?: headings.firstOrNull()?.title ?: "第 ${index + 1} 节"
         renderEpubBody(document.body(), chapterTitle, headings, output) { raw ->
-            epubLink(item.path, raw)?.path?.let(::asset)
+            epubLink(item.path, raw)?.path?.let { asset(it) }
+        }
+    }
+    // EPUB 2 can designate a cover via an XHTML page in the guide. Resolve
+    // only its local raster asset, after the spine so image IDs stay stable.
+    if (!output.legacy && cover.isEmpty()) {
+        val guidePath = pkg.tags("guide").firstOrNull()?.tags("reference")
+            ?.firstOrNull { it.getAttribute("type").trim().equals("cover", ignoreCase = true) }
+            ?.let { epubLink(packageLocation, it.getAttribute("href"))?.path }
+        if (guidePath != null && zip.getEntry(guidePath)?.isDirectory == false) {
+            val type = resources[guidePath]?.type
+            val path = if (type == "application/xhtml+xml" || type == "text/html") {
+                // A corrupt optional cover document does not invalidate an
+                // already decoded spine. Cancellation still propagates.
+                novelResult {
+                    val page = Ksoup.parse(decodeXmlText(zip.readEntry(guidePath, 8 * 1024 * 1024)))
+                    page.select("img, image").firstNotNullOfOrNull { image ->
+                        val raw = image.attr("src").ifBlank { image.attr("href") }.ifBlank { image.attr("xlink:href") }
+                        epubLink(guidePath, raw)?.path?.takeIf { resources[it]?.type?.let(rasterByType::containsKey) == true }
+                    }
+                }.getOrNull()
+            } else guidePath
+            cover = path?.takeIf { (zip.getEntry(it)?.size ?: 0L) in 1L..(16L * 1024 * 1024) }
+                ?.let { asset(it) }.orEmpty()
         }
     }
     return LocalNovelMetadata(title, author, summary, cover)
 }
 
-private fun epubHeadings(zip: ZipFile, nav: EpubItem?, ncx: EpubItem?): Map<String, List<EpubHeading>> {
+private suspend fun epubHeadings(
+    zip: ZipFile, nav: EpubItem?, ncx: EpubItem?, legacy: Boolean,
+): Map<String, List<EpubHeading>> {
     val entries = mutableListOf<Pair<EpubLink, String>>()
-    if (nav != null) {
+    if (nav != null && zip.getEntry(nav.path)?.isDirectory == false) {
         val document = Ksoup.parse(decodeXmlText(zip.readEntry(nav.path, 2 * 1024 * 1024)))
         val toc = document.select("nav").firstOrNull { element ->
-            element.attr("epub:type").split(' ').contains("toc") || element.attr("role") == "doc-toc"
+            val types = element.attr("epub:type")
+            (if (legacy) types.split(' ') else types.split(htmlWhitespace)).contains("toc") ||
+                element.attr("role") == "doc-toc"
         } ?: document.selectFirst("nav")
         if (toc != null) {
             for (link in toc.select("a[href]")) {
@@ -145,7 +228,7 @@ private fun epubHeadings(zip: ZipFile, nav: EpubItem?, ncx: EpubItem?): Map<Stri
             }
         }
     }
-    if (entries.isEmpty() && ncx != null) {
+    if (entries.isEmpty() && ncx != null && zip.getEntry(ncx.path)?.isDirectory == false) {
         val table = parseXml(zip.readEntry(ncx.path, 2 * 1024 * 1024)).documentElement
         for (point in table.tags("navPoint")) {
             val children = point.childNodes.xmlElements()
@@ -158,12 +241,12 @@ private fun epubHeadings(zip: ZipFile, nav: EpubItem?, ncx: EpubItem?): Map<Stri
     return entries.groupBy({ it.first.path }, { EpubHeading(it.first.anchor, it.second) })
 }
 
-private fun renderEpubBody(
+private suspend fun renderEpubBody(
     body: Element,
     initialTitle: String,
     headings: List<EpubHeading>,
     output: LocalNovelWriter,
-    resolveImage: (String) -> String?,
+    resolveImage: suspend (String) -> String?,
 ) {
     val anchors = headings.asSequence().filter { it.anchor.isNotEmpty() }
         .distinctBy(EpubHeading::anchor).associate { it.anchor to it.title }
@@ -175,7 +258,10 @@ private fun renderEpubBody(
         if (paragraph.isNotEmpty()) blocks += NovelBlock.Text(paragraph)
         text.clear()
     }
-    fun visit(node: Node, depth: Int) {
+    val context = currentCoroutineContext()
+    var nodes = 0
+    suspend fun visit(node: Node, depth: Int) {
+        if (++nodes % 512 == 0) context.ensureActive()
         require(depth <= 128) { "EPUB 正文嵌套过深。" }
         when (node) {
             is TextNode -> text.append(node.getWholeText().replace(htmlWhitespace, " "))
@@ -196,7 +282,7 @@ private fun renderEpubBody(
                 if (tag == "img" || tag == "image") {
                     flush()
                     val raw = node.attr("src").ifBlank { node.attr("href") }.ifBlank { node.attr("xlink:href") }
-                    val asset = raw.takeIf(String::isNotBlank)?.let(resolveImage)
+                    val asset = if (raw.isNotBlank()) resolveImage(raw) else null
                     if (asset != null) blocks += NovelBlock.Image(asset)
                     else if (raw.isNotBlank()) {
                         val alternative = node.attr("alt").trim().take(200).ifBlank { "插图不可用" }
@@ -259,13 +345,15 @@ private fun parseXml(bytes: ByteArray): org.w3c.dom.Document {
 private fun XmlElement.tags(name: String): List<XmlElement> = getElementsByTagNameNS("*", name).xmlElements()
 private fun NodeList.xmlElements(): List<XmlElement> = (0 until length).mapNotNull { item(it) as? XmlElement }
 
-private fun ZipFile.readEntry(path: String, limit: Int): ByteArray {
+private suspend fun ZipFile.readEntry(path: String, limit: Int): ByteArray {
     val entry = getEntry(path)?.takeUnless { it.isDirectory } ?: error("EPUB 内容文件缺失。")
     require(entry.size <= limit) { "EPUB 内单个文件超过导入大小限制。" }
     val output = ByteArrayOutputStream(entry.size.coerceIn(0L, 64 * 1024L).toInt())
     val buffer = ByteArray(64 * 1024)
+    val context = currentCoroutineContext()
     getInputStream(entry).use { input ->
         while (true) {
+            context.ensureActive()
             val count = input.read(buffer)
             if (count < 0) break
             require(output.size().toLong() + count <= limit) { "EPUB 内单个文件超过导入大小限制。" }

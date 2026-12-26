@@ -53,24 +53,40 @@ import kotlinx.coroutines.withContext
 @Composable
 actual fun rememberDocumentPicker(kind: DocumentPickerKind, onResult: (List<String>) -> Unit): DocumentPickerLauncher {
     val latest = rememberUpdatedState(onResult)
+    val context = LocalContext.current
+    fun choose(action: () -> Unit) {
+        try {
+            action()
+        } catch (_: android.content.ActivityNotFoundException) {
+            latest.value(emptyList())
+            Toast.makeText(context, "找不到系统文件选择器，请检查文件管理应用是否启用", Toast.LENGTH_LONG).show()
+        } catch (_: SecurityException) {
+            latest.value(emptyList())
+            Toast.makeText(context, "系统拒绝打开文件选择器，请检查访问权限", Toast.LENGTH_LONG).show()
+        }
+    }
     return when (kind) {
         DocumentPickerKind.OPEN -> {
             val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                 latest.value(uri?.let { listOf(it.toString()) }.orEmpty())
             }
-            remember(launcher) { DocumentPickerLauncher { types, _ -> launcher.launch(types.ifEmpty { arrayOf("*/*") }) } }
+            remember(launcher, context) { DocumentPickerLauncher { types, _ ->
+                choose { launcher.launch(types.ifEmpty { arrayOf("*/*") }) }
+            } }
         }
         DocumentPickerKind.OPEN_MULTIPLE -> {
             val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
                 latest.value(uris.map(Uri::toString))
             }
-            remember(launcher) { DocumentPickerLauncher { types, _ -> launcher.launch(types.ifEmpty { arrayOf("*/*") }) } }
+            remember(launcher, context) { DocumentPickerLauncher { types, _ ->
+                choose { launcher.launch(types.ifEmpty { arrayOf("*/*") }) }
+            } }
         }
         DocumentPickerKind.FOLDER -> {
             val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
                 latest.value(uri?.let { listOf(it.toString()) }.orEmpty())
             }
-            remember(launcher) { DocumentPickerLauncher { _, _ -> launcher.launch(null) } }
+            remember(launcher, context) { DocumentPickerLauncher { _, _ -> choose { launcher.launch(null) } } }
         }
 
     }

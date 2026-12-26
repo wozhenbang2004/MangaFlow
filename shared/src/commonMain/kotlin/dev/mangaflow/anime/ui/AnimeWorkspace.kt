@@ -403,10 +403,25 @@ private fun AnimeWorkspaceContent(
     val playing = !compactPlayback && (state.playbackTarget != null || state.resolving ||
         playbackPhase != AnimePlayerPhase.IDLE && playbackPhase != AnimePlayerPhase.RELEASED)
     // Entering the player can unmount the search shell before its animation reports a final frame.
-    LaunchedEffect(playing) {
+    LaunchedEffect(playing, state.detail?.isLocalVideo) {
         if (playing) {
             searchPresent = false
             searchForeground = null
+            // A local queue has no detail destination. Retire hidden search and source
+            // navigation only after the exact video is opened, never on a failed probe.
+            if (state.detail?.isLocalVideo == true) {
+                searchExpanded = false
+                focusSearchInput = false
+                detailSearchOrigin = null
+                pendingSearchRestore = null
+                returnToSearch = false
+                detailHistory.clear()
+                pendingAssociation = null
+                browseCandidate = null
+                openingSubject = null
+                openingReference = null
+                openingSearch = null
+            }
         }
     }
     val browseVisitState = remember(controller) { mutableStateOf<AnimePlayerBrowseVisit?>(null) }
@@ -424,7 +439,8 @@ private fun AnimeWorkspaceContent(
     PlaybackBrowseVisitEffect(active, playing, playbackSubjectId, browseVisit, browseVisitState, browseRequestState)
     val route = when {
         playing -> AnimeRoute("player", 2, relatedDepth = detailHistory.size)
-        !(compactPlayback && browseWithMini) && (state.detail != null || state.detailLoading || state.detailError != null) ->
+        !(compactPlayback && browseWithMini) && state.detail?.isLocalVideo != true &&
+            (state.detail != null || state.detailLoading || state.detailError != null) ->
             AnimeRoute("detail:" + (state.detail?.subject?.id ?: openingSubject?.id.orEmpty()), 1, state, detailHistory.size)
         else -> AnimeRoute("home", 0)
     }
@@ -797,6 +813,14 @@ private fun AnimeWorkspaceContent(
     fun playDownload(selection: AnimeDownloadSelection) {
         downloadsVisible = false
         if (!active) return
+        if (selection is AnimeDownloadSelection.Local) {
+            if (selection.queue !== controller.localVideos.queue.value || selection.visit != controller.localVideoVisit) {
+                PlatformNotices.show("本机视频或当前播放已变化，请重新选择。")
+                return
+            }
+            controller.playSelectedVideo(selection.queue, selection.episode, selection.visit, selection.fromStart)
+            return
+        }
         if (selection is AnimeDownloadSelection.Sources) {
             val failed = selection.failed
             val live = controller.state.value
@@ -935,6 +959,10 @@ private fun AnimeWorkspaceContent(
         controller.dismissSourcePreview()
     }
     fun showSources(episode: AnimeEpisode? = null) {
+        if (controller.state.value.detail?.isLocalVideo == true) {
+            downloadsVisible = true
+            return
+        }
         sourcesStartWithCloud = false
         controller.cancelPendingResume()
         sourceEpisode = episode
@@ -969,6 +997,10 @@ private fun AnimeWorkspaceContent(
         if (!active) return
         val detail = controller.state.value.detail?.takeIf { it.subject.id == episode.subjectId } ?: return
         val current = detail.episodes.singleOrNull { it.id == episode.id && it.subjectId == episode.subjectId } ?: return
+        if (detail.isLocalVideo) {
+            controller.playAdjacentLocalVideo(current, controller.relatedSourceVisit)
+            return
+        }
         if (controller.episodeAvailability(episode.id) == AnimeEpisodeAvailability.UPCOMING) {
             showSources(current)
             return

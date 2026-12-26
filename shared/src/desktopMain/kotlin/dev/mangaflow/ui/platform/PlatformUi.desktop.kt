@@ -72,7 +72,11 @@ private fun desktopDialogOwner(): Window? {
 
 private fun JFileChooser.configureDocumentTypes(mimeTypes: Array<String>) {
     val types = mimeTypes.map { it.substringBefore(';').trim().lowercase() }.toSet()
+    val books = "application/epub+zip" in types
+    val videos = "video/*" in types && "image/*" !in types
     val filter = when {
+        videos -> FileNameExtensionFilter("本机视频", "mp4", "m4v", "mov", "mkv", "webm", "ts")
+        books -> FileNameExtensionFilter("电子书 · EPUB / TXT", "epub", "txt")
         types.any { it in setOf("application/zip", "application/x-zip-compressed",
             "application/x-cbz", "application/vnd.comicbook+zip") } ->
             FileNameExtensionFilter("ZIP / CBZ 漫画", "zip", "cbz")
@@ -85,7 +89,7 @@ private fun JFileChooser.configureDocumentTypes(mimeTypes: Array<String>) {
     if (filter != null) {
         addChoosableFileFilter(filter)
         // Wildcard/octet-stream/plain-text requests can contain valid files with other suffixes.
-        fileFilter = if (types.size == 1 && types.first() in setOf("application/pdf", "application/json",
+        fileFilter = if (books || videos || types.size == 1 && types.first() in setOf("application/pdf", "application/json",
             "application/javascript", "text/javascript")) filter else acceptAllFileFilter
     }
 }
@@ -100,12 +104,15 @@ actual fun rememberDocumentPicker(kind: DocumentPickerKind, onResult: (List<Stri
                 val result = runCatching {
                     val owner = desktopDialogOwner()
                     val chooser = JFileChooser(lastOpenDirectory?.takeIf { it.isDirectory }).apply {
-                        val types = mimeTypes.toSet()
+                        val types = mimeTypes.map { it.substringBefore(';').trim().lowercase() }.toSet()
                         dialogTitle = when {
                             kind == DocumentPickerKind.FOLDER -> "选择文件夹"
-                            types.any { it.contains("zip") || it.contains("cbz") } -> "导入本地漫画"
+                            "application/epub+zip" in types -> "导入本地轻小说"
+                            types.any { it == "application/x-cbz" || it == "application/vnd.comicbook+zip" } -> "导入本地漫画"
+                            types.any { it == "application/zip" || it == "application/x-zip-compressed" } -> "选择压缩包"
                             "application/pdf" in types -> "导入 PDF 漫画"
                             "image/*" in types && "video/*" in types -> "选择壁纸"
+                            "video/*" in types -> "选择本机视频"
                             "image/*" in types -> "选择图片"
                             "application/json" in types -> "导入阅读备份"
                             else -> "选择文件"

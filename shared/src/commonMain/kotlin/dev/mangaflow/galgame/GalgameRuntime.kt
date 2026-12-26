@@ -21,4 +21,20 @@ internal val LocalWorkspaceControllerKeys = staticCompositionLocalOf<((GalContro
 @Composable
 internal expect fun ObserveGalController(active: Boolean, onAction: (GalControllerAction) -> Unit)
 
-internal expect suspend fun inspectGalBatch(context: PlatformContext, rootUri: String): List<GalFolder>
+internal data class GalScanProgress(val name: String, val index: Int = 0, val total: Int = 0)
+
+internal data class GalBatchScan(
+    val root: String = "",
+    val folders: List<GalFolder> = emptyList(),
+    val known: Int = 0,
+    val unreadable: Int = 0,
+    val unsupported: Int = 0,
+    val limited: Boolean = false,
+)
+
+internal expect suspend fun inspectGalBatch(
+    context: PlatformContext, rootUri: String, registered: Set<String>,
+    onProgress: suspend (GalScanProgress) -> Unit,
+): GalBatchScan
+
+internal expect suspend fun validGalWindowsEntry(folderUri: String, executable: String): Boolean

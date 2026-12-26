@@ -175,6 +175,7 @@ import dev.mangaflow.storage.DownloadFailureReason
 import dev.mangaflow.storage.DownloadCommandResult
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore
+import dev.mangaflow.storage.ReviewedFolder
 import dev.mangaflow.storage.DownloadQueueSnapshot
 import dev.mangaflow.storage.localPdfImportSupported
 import dev.mangaflow.storage.ChapterPreparationPhase
@@ -664,6 +665,7 @@ private data class PendingLocalImport(
     val source: LocalImportSource,
     val mangaTitle: String,
     val chapterTitle: String,
+    val repair: DownloadEntry? = null,
     val owner: Any = Any(),
 )
 
@@ -720,6 +722,9 @@ fun DownloadsScreen(
     var filter by rememberSaveable { mutableStateOf(DownloadFilter.ALL) }
     // A retained tab/menu callback cannot act after leaving this page or changing content ownership.
     val downloadScope = remember(store, adultProfile, includedSourceIds, excludedSourceIds, active) { Any() }
+    // An external Android picker may temporarily deactivate this screen. Only a change
+    // of library or profile invalidates the file choice, not resuming this same screen.
+    val importScope = remember(store, adultProfile, includedSourceIds, excludedSourceIds) { Any() }
     var chapterFieldFocused by remember(downloadScope) { mutableStateOf(false) }
     var workFieldFocused by remember(downloadScope) { mutableStateOf(false) }
     var workFocusRequest by remember(downloadScope) { mutableIntStateOf(0) }
@@ -772,7 +777,12 @@ fun DownloadsScreen(
     var desktopFindTarget by remember(downloadScope, filter) { mutableStateOf<String?>(null) }
     val chapterPositions = key(store, adultProfile, includedSourceIds, excludedSourceIds) { rememberSaveableStateHolder() }
     val keyboard = LocalSoftwareKeyboardController.current
-    var showImportSources by remember { mutableStateOf(false) }
+    var showImportSources by remember(downloadScope) { mutableStateOf(false) }
+    var originalChapter by remember(importScope) { mutableStateOf<DownloadEntry?>(null) }
+    fun openImport(original: DownloadEntry? = null) {
+        originalChapter = original
+        showImportSources = true
+    }
     var showQueueActions by remember { mutableStateOf(false) }
     var queueActionsPresent by remember { mutableStateOf(false) }
     var pendingNetworkSettings by remember { mutableStateOf(false) }
@@ -790,11 +800,9 @@ fun DownloadsScreen(
         GlassTabChoice(DownloadFilter.PAUSED.label, Icons.Outlined.Pause),
     ) }
     val preferredFilterWidth = morphGlassTabWidth(filterChoices)
-    var pendingImport by remember { mutableStateOf<PendingLocalImport?>(null) }
-    val importInputOpen = remember { mutableStateOf(true) }
-    DisposableEffect(Unit) {
+    var pendingImport by remember(importScope) { mutableStateOf<PendingLocalImport?>(null) }
+    DisposableEffect(importScope) {
         onDispose {
-            importInputOpen.value = false
             // Read the actual delegated state: acceptance clears it before navigation/disposal.
             pendingImport?.source?.documents()?.let(::releasePickedDocuments)
         }
@@ -1243,6 +1251,12 @@ fun DownloadsScreen(
             onRetry = { currentTarget(it)?.let { target -> retrySelection(listOf(target)) } },
             onRetryUsingLatestRoute = { currentTarget(it)?.let { target -> retrySelection(listOf(target), useLatestRoute = true) } },
             enhancement = enhancement,
+            onRestoreLocal = if (!importBusy && localImportAllowed) { shown ->
+                currentTarget(shown)?.takeIf { it.canRepairLocal && !isRemoving(it) }?.let { current ->
+                    clearInspection()
+                    openImport(current)
+                }
+            } else null,
             checkFiles = { shown, mark ->
                 currentTarget(shown)?.let { target ->
                     val run = if (mark) DownloadRunIdentity(target) else null
@@ -1324,59 +1338,23 @@ fun DownloadsScreen(
 
     BackHandler(enabled = managing) { managing = false; selectedTasks = emptyMap() }
 
-    val archivePicker = rememberOpenDocumentPicker() { uri ->
-        uri?.let {
-            if (!importInputOpen.value || !currentImportAllowed) {
-                releasePickedDocuments(listOf(it))
-                return@rememberOpenDocumentPicker
-            }
-            val base = documentName(context, it).substringBeforeLast('.').ifBlank { "本地漫画" }
-            importError = null
-            pendingImport = PendingLocalImport(LocalImportSource.Archive(it), base, "第 1 话")
-        }
-    }
-    val pdfPicker = rememberOpenDocumentPicker() { uri ->
-        uri?.let {
-            if (!importInputOpen.value || !currentImportAllowed || !localPdfImportSupported) {
-                releasePickedDocuments(listOf(it))
-                return@rememberOpenDocumentPicker
-            }
-            val base = documentName(context, it).substringBeforeLast('.').ifBlank { "本地漫画" }
-            importError = null
-            pendingImport = PendingLocalImport(LocalImportSource.Pdf(it), base, "第 1 话")
-        }
-    }
-    val imagePicker = rememberMultipleDocumentPicker() { uris ->
-        if (!importInputOpen.value || !currentImportAllowed) {
-            releasePickedDocuments(uris)
-            return@rememberMultipleDocumentPicker
-        }
-        if (uris.isNotEmpty()) {
-            importError = null
-            pendingImport = PendingLocalImport(LocalImportSource.Images(uris), "本地漫画", "第 1 话")
-        }
-    }
-    val folderPicker = rememberFolderPicker() { uri ->
-        uri?.let {
-            if (!importInputOpen.value || !currentImportAllowed) {
-                releasePickedDocuments(listOf(it))
-                return@rememberFolderPicker
-            }
-            importError = null
-            pendingImport = PendingLocalImport(
-                LocalImportSource.Folder(it), documentName(context, it).ifBlank { "本地漫画" }, "第 1 话",
-            )
-        }
-    }
-
-    fun importLocal(pending: PendingLocalImport, mangaTitle: String, chapterTitle: String) {
+    fun importLocal(pending: PendingLocalImport, mangaTitle: String, chapterTitle: String, reviewed: ReviewedFolder?) {
         if (pendingImport !== pending || currentDownloadScope !== downloadScope || !active) return
         if (!currentImportAllowed) {
             importError = "本地导入保存在普通分区"
             return
         }
         if (importBusy) return
-        val handle = operations.importLocal(store, pending.source, mangaTitle.trim(), chapterTitle.trim())
+        val folder = pending.source as? LocalImportSource.Folder
+        if (folder != null && (reviewed == null || reviewed.plan.uri != folder.uri || reviewed.count <= 0)) return
+        val original = pending.repair
+        if (original != null && store.queue.value.find(original.id)?.takeIf {
+                it.canRepairLocal && matchesSelection(original, it) && !isRemoving(it)
+            } == null) {
+            importError = "原章节已变化，请关闭后重新核对。"
+            return
+        }
+        val handle = operations.importLocal(store, pending.source, mangaTitle.trim(), chapterTitle.trim(), reviewed, original)
         if (handle.accepted) {
             // The task owns picked files from acceptance until terminal cleanup.
             pendingImport = null
@@ -1384,15 +1362,30 @@ fun DownloadsScreen(
         } else importError = "已有导入正在进行，可在下载页查看或取消"
     }
 
-    LaunchedEffect(importOperation?.id, importOperation?.phase, active, localImportAllowed) {
+    val openImported by rememberUpdatedState(onRead)
+    val canOfferImport = active && localImportAllowed && !managing && !workSearchOpen && pendingDeletion == null &&
+        pendingImport == null && !showImportSources && !showQueueActions && inspection == null
+    LaunchedEffect(importOperation?.id, importOperation?.phase, canOfferImport, downloadScope) {
         val operation = importOperation ?: return@LaunchedEffect
-        if (!active || !localImportAllowed || operation.active) return@LaunchedEffect
+        if (!canOfferImport || operation.active) return@LaunchedEffect
         if (operation.phase == ApplicationOperationPhase.SUCCEEDED) {
-            operations.result<DownloadEntry>(operation.id)?.let {
-                it.await()
-                closeWorkSearch()
-                selectFilter(DownloadFilter.SAVED)
-                operations.consumeResult(operation.id)
+            val result = operations.result<DownloadEntry>(operation.id) ?: return@LaunchedEffect
+            val expected = result.await()
+            fun saved() = store.queue.value.find(expected.id)?.takeIf {
+                currentDownloadScope === downloadScope && matchesSelection(expected, it) &&
+                    it.manga.sourceUrl == LOCAL_SOURCE_URL && !isRemoving(it) && sourceIncluded(it.manga.sourceId) &&
+                    it.status == DownloadStatus.COMPLETED && it.totalPages > 0 && it.completedPages == it.totalPages
+            }
+            // Do not clear a new search, a pending undo or a selection for a background completion.
+            operations.consumeResult(operation.id)
+            if (saved() == null) return@LaunchedEffect
+            val receipt = if (operation.title == "修复本地章节") "已修复 · ${expected.chapter.title.take(32)}"
+                else "已导入《${expected.manga.title.take(32)}》"
+            val action = snackbar.showSnackbar(receipt,
+                actionLabel = "阅读", duration = SnackbarDuration.Long, withDismissAction = true)
+            if (action == SnackbarResult.ActionPerformed) {
+                val current = saved()
+                if (current != null) openImported(current) else snackbar.showSnackbar("章节已变化，请在已保存中重新选择")
             }
         } else if (operation.phase == ApplicationOperationPhase.FAILED ||
             operation.phase == ApplicationOperationPhase.INTERRUPTED) importError = operation.message
@@ -1551,7 +1544,7 @@ fun DownloadsScreen(
                             }
                         }
                         if (localImportAllowed && !compactImport) MotionIconButton(enabled = active && !importBusy, modifier = Modifier.size(48.dp),
-                            tooltip = "导入漫画", onClick = { showImportSources = true }) {
+                            tooltip = "导入漫画", onClick = { openImport() }) {
                             if (importBusy) CircularProgressIndicator(Modifier.size(16.dp)
                                 .semantics { contentDescription = "正在导入" }, strokeWidth = 1.5.dp, color = secondary)
                             else Icon(Icons.Outlined.Add, "导入漫画", Modifier.size(21.dp), tint = foreground)
@@ -1589,7 +1582,7 @@ fun DownloadsScreen(
                                     if (spaceReadFailed) TextButton(onClick = { storageRefresh++ },
                                         modifier = Modifier.heightIn(min = 48.dp)) { Text("重新读取空间") }
                                     if (localImportAllowed && importOperation != null) {
-                                        Text("本地导入 · " + (if (importBusy) "后台处理中" else importOperation.message.orEmpty()),
+                                        Text("本地导入 · " + (importOperation.message ?: if (importBusy) "后台处理中" else "查看下载"),
                                             fontSize = 11.sp, color = secondary)
                                         if (importOperation.cancellable) CompactMenuAction(Icons.Outlined.Close, "取消导入") {
                                             operations.cancel(importOperation.id)
@@ -1601,7 +1594,7 @@ fun DownloadsScreen(
                                 if (localImportAllowed && compactImport) {
                                     CompactMenuAction(Icons.Outlined.Add, "导入漫画", enabled = !importBusy) {
                                         showQueueActions = false
-                                        showImportSources = true
+                                        openImport()
                                     }
                                 }
                                 CompactMenuAction(Icons.Outlined.Tune, "网络与下载") {
@@ -1835,7 +1828,8 @@ fun DownloadsScreen(
                 val showImport = !searching && localImportAllowed && importOperation != null &&
                     pageFilter != DownloadFilter.SAVED && pageFilter != DownloadFilter.PAUSED &&
                     ((importOperation.active && pageFilter != DownloadFilter.FAILED) ||
-                        importOperation.phase == ApplicationOperationPhase.FAILED || importOperation.phase == ApplicationOperationPhase.INTERRUPTED)
+                        importOperation.phase == ApplicationOperationPhase.FAILED || importOperation.phase == ApplicationOperationPhase.INTERRUPTED ||
+                        (importOperation.phase == ApplicationOperationPhase.CANCELLED && importOperation.message?.startsWith("已保存 ") == true))
                 LazyColumn(
                     modifier = Modifier.fillMaxSize().dismissSearchKeyboardOnScroll(active && pageFilter == filter &&
                         (inlineBook != null || workSearchOpen)).then(if (inlineBook != null || workSearchOpen) Modifier.imePadding() else Modifier),
@@ -1862,14 +1856,15 @@ fun DownloadsScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             if (importBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
                             else Icon(Icons.Outlined.Info, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-                            Text(if (importBusy) "本地导入 · 可离开此页" else importOperation.message.orEmpty(),
+                            Text(if (importBusy) (importOperation.message ?: "本地导入") + " · 可离开此页"
+                                else importOperation.message.orEmpty(),
                                 Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant)
                             if (importOperation.cancellable) MotionIconButton(onClick = { operations.cancel(importOperation.id) },
                                 modifier = Modifier.size(48.dp), tooltip = "取消导入") {
                                 Icon(Icons.Outlined.Close, "取消本地导入", Modifier.size(18.dp))
                             } else if (!importBusy) TextButton(enabled = active && pageFilter == filter,
-                                onClick = { showImportSources = true }) { Text("重新导入") }
+                                onClick = { openImport() }) { Text("重新导入") }
                         }
                     }
                     if (pending.isNotEmpty()) item(key = "chapter-preparation-heading", contentType = "download-section") {
@@ -1955,7 +1950,7 @@ fun DownloadsScreen(
                                     (manageableEntries.isNotEmpty() || visiblePreparations.isNotEmpty())) {
                                     TextButton(onClick = { selectFilter(DownloadFilter.ACTIVE) }) { Text("查看未完成") }
                                 } else if (pageFilter == DownloadFilter.ALL && localImportAllowed) {
-                                    TextButton(onClick = { showImportSources = true }) { Text("添加本地漫画") }
+                                    TextButton(onClick = { openImport() }) { Text("添加本地漫画") }
                                 }
                             }
                         }
@@ -2303,51 +2298,12 @@ fun DownloadsScreen(
             })
     }
 
-    MotionDialog(visible = showImportSources && localImportAllowed && !queueActionsPresent && active,
-        onDismissRequest = { showImportSources = false }, maximumWidth = if (desktop) 416.dp else MangaLayout.PanelWidth) {
-        FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
-            var showFormats by remember { mutableStateOf(false) }
-            Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height)
-                .verticalScroll(rememberScrollState()).padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("导入漫画", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    MotionIconButton(onClick = { showImportSources = false }, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Outlined.Close, "取消导入", Modifier.size(20.dp), tint = secondary)
-                    }
-                }
-                if (!localImportAllowed) Text("本地导入保存在普通分区",
-                    style = MaterialTheme.typography.bodySmall, color = secondary)
-                LocalImportChoice(Icons.Outlined.Inventory2, "压缩包", "CBZ · ZIP", enabled = localImportAllowed) {
-                    showImportSources = false
-                    archivePicker.launch(arrayOf(
-                        "application/zip", "application/x-zip-compressed", "application/x-cbz",
-                        "application/vnd.comicbook+zip", "application/octet-stream",
-                    ))
-                }
-                if (localPdfImportSupported) LocalImportChoice(Icons.Outlined.PictureAsPdf, "PDF", "按原页序", enabled = localImportAllowed) {
-                    showImportSources = false
-                    pdfPicker.launch(arrayOf("application/pdf"))
-                }
-                LocalImportChoice(Icons.Outlined.Collections, "图片", "多选", enabled = localImportAllowed) {
-                    showImportSources = false
-                    imagePicker.launch(arrayOf("image/*"))
-                }
-                LocalImportChoice(Icons.Outlined.FolderOpen, "文件夹", "图片目录", enabled = localImportAllowed) {
-                    showImportSources = false
-                    folderPicker.launch(null)
-                }
-                TextButton(onClick = { showFormats = !showFormats }) {
-                    Icon(Icons.Outlined.Info, null, Modifier.size(16.dp), tint = secondary)
-                    Spacer(Modifier.width(6.dp))
-                    Text("格式说明", style = MaterialTheme.typography.labelMedium, color = secondary)
-                }
-                if (showFormats) Text(
-                    if (localPdfImportSupported) "图片按文件名自然排序，PDF 按原页序保存为图片。每次导入合成一个章节；原文件保留。"
-                    else "按文件名自然排序。多张图片或文件夹会合成一个章节；导入后保留原文件。",
-                    style = MaterialTheme.typography.bodySmall, color = secondary)
-            }
-        }
+    LocalComicPicker(visible = showImportSources && localImportAllowed && !queueActionsPresent && active,
+        allowed = localImportAllowed && !importBusy, desktop = desktop, backdrop = backdrop, scopeKey = importScope,
+        originalChapter = originalChapter, onDismiss = { showImportSources = false }) { pending ->
+        originalChapter = null
+        importError = null
+        pendingImport = pending
     }
 
     EnhancementCenterPanel(visible = showEnhancement && active, backdrop = backdrop,
@@ -2359,6 +2315,7 @@ fun DownloadsScreen(
 
     LocalImportDetailsDialog(
         pending = pendingImport.takeIf { localImportAllowed && active },
+        store = store,
         localBooks = remember(pendingImport != null, localImportAllowed, visibleEntries) {
             if (pendingImport == null || !localImportAllowed) emptyMap() else visibleEntries.asSequence()
                 .filter { it.manga.sourceUrl == LOCAL_SOURCE_URL }
@@ -2373,7 +2330,7 @@ fun DownloadsScreen(
             pendingImport = null
             importError = null
         },
-        onConfirm = { pending, mangaTitle, chapterTitle -> importLocal(pending, mangaTitle, chapterTitle) },
+        onConfirm = ::importLocal,
     )
 
 }
@@ -2925,25 +2882,136 @@ private fun DesktopDownloadChapterPane(
 }
 
 
+private class LocalPickerRequest(val original: DownloadEntry?)
+
+/** The platform callback may return long after the request, or even after the
+ * previous profile closed. Only that choice can own the selected documents. */
+@Composable
+private fun LocalComicPicker(visible: Boolean, allowed: Boolean, desktop: Boolean, backdrop: HazeState,
+    scopeKey: Any, originalChapter: DownloadEntry?, onDismiss: () -> Unit,
+    onPicked: (PendingLocalImport) -> Unit) {
+    var request by remember(scopeKey) { mutableStateOf<LocalPickerRequest?>(null) }
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    DisposableEffect(scopeKey) { onDispose { request = null } }
+    fun begin(): Boolean {
+        if (!visible || !allowed || request != null) return false
+        request = LocalPickerRequest(originalChapter)
+        onDismiss()
+        return true
+    }
+    fun picked(source: LocalImportSource?) {
+        val receipt = request
+        request = null
+        if (source == null) return
+        if (receipt == null || !allowed) {
+            releasePickedDocuments(source.documents())
+            return
+        }
+        val original = receipt.original
+        val initialTitle = if (source is LocalImportSource.Images) "本地漫画" else ""
+        onPicked(PendingLocalImport(source, original?.manga?.title ?: initialTitle,
+            original?.chapter?.title ?: "第 1 话", repair = original))
+    }
+    val archivePicker = rememberOpenDocumentPicker { uri -> picked(uri?.let { LocalImportSource.Archive(it) }) }
+    val pdfPicker = rememberOpenDocumentPicker { uri -> picked(uri?.let { LocalImportSource.Pdf(it) }) }
+    val imagePicker = rememberMultipleDocumentPicker { uris ->
+        picked(uris.takeIf { it.isNotEmpty() }?.let { LocalImportSource.Images(it.distinct()) })
+    }
+    val folderPicker = rememberFolderPicker { uri -> picked(uri?.let { LocalImportSource.Folder(it) }) }
+    MotionDialog(visible = visible,
+        onDismissRequest = onDismiss, maximumWidth = if (desktop) 416.dp else MangaLayout.PanelWidth) {
+        FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
+            var showFormats by remember { mutableStateOf(false) }
+            Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height)
+                .verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (originalChapter == null) "导入漫画" else "选择原件",
+                        Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    MotionIconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Outlined.Close, "取消导入", Modifier.size(20.dp), tint = secondary)
+                    }
+                }
+                originalChapter?.let { original ->
+                    Text("《${original.manga.title}》 · ${original.chapter.title} · ${original.totalPages} 页",
+                        style = MaterialTheme.typography.bodySmall, color = secondary)
+                }
+                LocalImportChoice(Icons.Outlined.Inventory2, "压缩包", "CBZ · ZIP", enabled = visible && request == null) {
+                    if (!begin()) return@LocalImportChoice
+                    archivePicker.launch(arrayOf(
+                        "application/zip", "application/x-zip-compressed", "application/x-cbz",
+                        "application/vnd.comicbook+zip", "application/octet-stream",
+                    ))
+                }
+                if (localPdfImportSupported) LocalImportChoice(Icons.Outlined.PictureAsPdf, "PDF", "按原页序", enabled = visible && request == null) {
+                    if (!begin()) return@LocalImportChoice
+                    pdfPicker.launch(arrayOf("application/pdf"))
+                }
+                LocalImportChoice(Icons.Outlined.Collections, "图片", "多选", enabled = visible && request == null) {
+                    if (!begin()) return@LocalImportChoice
+                    imagePicker.launch(arrayOf("image/*"))
+                }
+                LocalImportChoice(Icons.Outlined.FolderOpen, "文件夹", if (originalChapter == null) "合并或按目录分话" else "原章节图片目录", enabled = visible && request == null) {
+                    if (!begin()) return@LocalImportChoice
+                    folderPicker.launch(null)
+                }
+                TextButton(onClick = { showFormats = !showFormats }) {
+                    Icon(Icons.Outlined.Info, null, Modifier.size(16.dp), tint = secondary)
+                    Spacer(Modifier.width(6.dp))
+                    Text("格式说明", style = MaterialTheme.typography.labelMedium, color = secondary)
+                }
+                if (showFormats) Text(
+                    when {
+                        originalChapter != null -> "请选择这一话的完整原件，页数、顺序和内容需与导入时一致。"
+                        localPdfImportSupported -> "按文件名自然排序。文件夹可按目录分话，PDF 按原页序保存为图片。原件保留。"
+                        else -> "图片按文件名自然排序。文件夹可以合并或按目录分话，原件保留。"
+                    },
+                    style = MaterialTheme.typography.bodySmall, color = secondary)
+            }
+        }
+    }
+}
+
 @Composable
 private fun LocalImportDetailsDialog(
     pending: PendingLocalImport?,
+    store: DownloadStore,
     localBooks: Map<String, List<DownloadEntry>>,
     busy: Boolean,
     error: String?,
     backdrop: HazeState,
     allowed: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (PendingLocalImport, String, String) -> Unit,
+    onConfirm: (PendingLocalImport, String, String, ReviewedFolder?) -> Unit,
 ) {
     var retained by remember { mutableStateOf(pending) }
     SideEffect { if (pending != null) retained = pending }
     val displayed = pending ?: retained ?: return
     var mangaTitle by remember(displayed.owner) { mutableStateOf(displayed.mangaTitle.take(120)) }
     var chapterTitle by remember(displayed.owner) { mutableStateOf(displayed.chapterTitle) }
+    var userNamed by remember(displayed.owner) { mutableStateOf(false) }
+    val context = LocalContext.current
+    // Cloud-backed document providers can block even for a display name. Never write
+    // the eventual response over a title the user has started editing.
+    LaunchedEffect(pending?.owner, context) {
+        val input = pending?.source ?: return@LaunchedEffect
+        if (userNamed || mangaTitle.isNotBlank()) return@LaunchedEffect
+        val name = withContext(Dispatchers.IO) {
+            val uri = input.documents().singleOrNull() ?: return@withContext ""
+            val label = documentName(context, uri)
+            if (input is LocalImportSource.Folder) label else label.substringBeforeLast('.')
+        }
+        if (!userNamed && mangaTitle.isBlank()) mangaTitle = name.trim().ifBlank { "本地漫画" }.take(120)
+    }
     var showStorageNote by remember(displayed.owner) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
+    val folder = displayed.source as? LocalImportSource.Folder
+    val review = rememberFolderImportReview(displayed.owner, store, folder?.uri, pending != null && allowed)
+    val original = displayed.repair
+    val canSubmit = allowed && !busy && pending === displayed && mangaTitle.isNotBlank() &&
+        (original == null || !review.split) &&
+        (review.split || chapterTitle.isNotBlank()) && (folder == null || review.ready)
     val normalizedTitle = mangaTitle.trim().take(120).lowercase()
     val existing = localBooks[normalizedTitle].orEmpty()
     val titles = remember(existing) { existing.mapTo(mutableSetOf()) { it.chapter.title.trim().lowercase() } }
@@ -2966,9 +3034,9 @@ private fun LocalImportDetailsDialog(
         is LocalImportSource.Folder -> "图片文件夹"
     }
     fun submit() {
-        if (allowed && !busy && pending != null && mangaTitle.isNotBlank() && chapterTitle.isNotBlank()) {
+        if (canSubmit) {
             focus.clearFocus(force = true)
-            onConfirm(displayed, mangaTitle, chapterTitle)
+            onConfirm(displayed, mangaTitle, chapterTitle, review.selection)
         }
     }
     MotionDialog(visible = pending != null, onDismissRequest = onDismiss,
@@ -2979,7 +3047,7 @@ private fun LocalImportDetailsDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("导入漫画", style = MaterialTheme.typography.titleMedium)
+                        Text(if (original == null) "导入漫画" else "修复本地章节", style = MaterialTheme.typography.titleMedium)
                         Row(verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(sourceIcon, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
@@ -2990,24 +3058,30 @@ private fun LocalImportDetailsDialog(
                         Icon(Icons.Outlined.Close, "取消导入", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
                     }
                 }
-                LocalImportNameField("漫画", mangaTitle, !busy, ImeAction.Next,
-                    onChange = { mangaTitle = it.take(120) },
-                    onAction = { focus.moveFocus(FocusDirection.Next) })
-                LocalImportNameField("章节", chapterTitle, !busy, ImeAction.Done,
+                if (original != null) {
+                    Text("《${original.manga.title}》 · ${original.chapter.title}",
+                        style = MaterialTheme.typography.titleSmall)
+                    Text("按原顺序核对 ${original.totalPages} 页。全部匹配后仅补回损坏或缺失的页面，保留阅读进度。",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                } else LocalImportNameField("漫画", mangaTitle, !busy, if (review.split) ImeAction.Done else ImeAction.Next,
+                    onChange = { userNamed = true; mangaTitle = it.take(120) },
+                    onAction = { if (review.split) focus.clearFocus() else focus.moveFocus(FocusDirection.Next) })
+                if (folder != null) FolderImportChoices(review, titles, !busy && pending === displayed, allowSplit = original == null)
+                if (original == null && !review.split) LocalImportNameField("章节", chapterTitle, !busy, ImeAction.Done,
                     onChange = { chapterTitle = it.take(120) }, onAction = ::submit)
-                if (existing.isNotEmpty()) {
-                    Text(mangaNumberText(if (duplicate) "本书已有同名章节，继续导入将另存一话。"
+                if (original == null && existing.isNotEmpty()) {
+                    Text(mangaNumberText(if (duplicate && !review.split) "本书已有同名章节，继续导入将另存一话。"
                         else "将追加到《${existing.first().manga.title}》 · 已有 ${existing.size} 话"),
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (duplicate) colors.error else colors.onSurfaceVariant)
-                    if (chapterTitle != suggestedChapter) TextButton(
+                        color = if (duplicate && !review.split) colors.error else colors.onSurfaceVariant)
+                    if (!review.split && chapterTitle != suggestedChapter) TextButton(
                         enabled = !busy && pending != null, modifier = Modifier.heightIn(min = 48.dp),
                         onClick = { chapterTitle = suggestedChapter },
                     ) { Text(mangaNumberText("填入「$suggestedChapter」")) }
-                } else if (localBooks.isNotEmpty()) {
+                } else if (original == null && localBooks.isNotEmpty()) {
                     val latest = localBooks.values.first().first().manga.title
                     TextButton(enabled = !busy && pending != null, modifier = Modifier.heightIn(min = 48.dp),
-                        onClick = { mangaTitle = latest }) {
+                        onClick = { userNamed = true; mangaTitle = latest }) {
                         Text("沿用上次书名 · $latest", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -3019,7 +3093,7 @@ private fun LocalImportDetailsDialog(
                         Icon(Icons.Outlined.Info, "导入说明", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
                     }
                     Spacer(Modifier.weight(1f))
-                    MotionButton(enabled = allowed && !busy && mangaTitle.isNotBlank() && chapterTitle.isNotBlank(),
+                    MotionButton(enabled = canSubmit,
                         onClick = ::submit, shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.onSurface,
                             contentColor = colors.surface,
@@ -3032,6 +3106,8 @@ private fun LocalImportDetailsDialog(
                         MotionSwap(when {
                             busy -> "正在导入"
                             error != null -> "重试"
+                            original != null -> "核对并修复"
+                            review.split -> "导入 ${review.selection?.count ?: 0} 话"
                             duplicate -> "另存一话"
                             existing.isNotEmpty() -> "追加章节"
                             else -> "导入"

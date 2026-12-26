@@ -249,8 +249,31 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
+    // Publish a group of successful local copies in one index write. A
+    // repair may refresh metadata, but must not re-add an off-shelf book.
+    suspend fun recordLocalImports(
+        books: List<NovelBook>, addToShelf: Boolean, initiallySaved: Set<NovelBookKey>,
+    ) = change { before ->
+        require(books.all { it.sourceId == "local_novel" })
+        val replacements = books.associateBy(NovelBook::key)
+        val existing = before.saved.mapTo(mutableSetOf(), NovelBook::key)
+        val additions = if (!addToShelf) emptyList() else books.filter {
+            it.key !in existing && it.key !in initiallySaved
+        }
+        fun update(point: NovelCheckpoint) = replacements[point.book.key]?.let { point.copy(book = it) } ?: point
+        before.copy(
+            saved = additions + before.saved.map { replacements[it.key] ?: it },
+            progress = before.progress.map(::update),
+            chapterProgress = before.chapterProgress.map(::update),
+            bookmarks = before.bookmarks.map { mark ->
+                replacements[mark.book.key]?.let { mark.copy(book = it) } ?: mark
+            },
+        )
+    }
+
     suspend fun setFollowing(book: NovelBook, following: Boolean) = change { before ->
         if (following) {
+            require(book.sourceId != "local_novel") { "本地小说无需追更。" }
             before.copy(
                 saved = if (before.saved.any { it.key == book.key }) before.saved else listOf(book) + before.saved,
                 following = before.following + book.key,
@@ -271,8 +294,19 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         return accepted
     }
 
+    // A portable restore can complete while a reader still holds the prior
+    // layout. Guard the persisted cursor under the same lock as the restore.
+    private fun NovelLibraryState.checkLocalWrite(book: NovelBook, chapter: NovelChapter) {
+        if (book.sourceId != "local_novel") return
+        requireLocalPositions(book.key) { _, stored, _ ->
+            (stored.locator == stored.id) == (chapter.locator == chapter.id) &&
+                (stored.id != chapter.id || stored == chapter)
+        }
+    }
+
     suspend fun saveProgress(point: NovelCheckpoint) = change { before ->
         require(point.blockIndex >= 0)
+        before.checkLocalWrite(point.book, point.chapter)
         val chapters = listOf(point) + before.chapterProgress.filterNot {
             it.book.key == point.book.key && it.chapter.id == point.chapter.id
         }
@@ -300,6 +334,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         book: NovelBook, volumeId: String, chapter: NovelChapter, blockIndex: Int, saved: Boolean,
     ) = change { before ->
         require(blockIndex >= 0)
+        before.checkLocalWrite(book, chapter)
         val match = before.bookmarks.any {
             it.book.key == book.key && it.chapter.id == chapter.id && it.blockIndex == blockIndex
         }

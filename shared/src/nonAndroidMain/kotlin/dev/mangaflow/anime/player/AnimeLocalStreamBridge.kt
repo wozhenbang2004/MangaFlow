@@ -46,7 +46,11 @@ internal class AnimeLocalStreamBridge private constructor(
             val originalSegment = segmentsByAlias[fileName]
             val resource = lease.resources[originalSegment ?: fileName].takeIf { path.startsWith(prefix) }
             if (resource == null) { output.error(404, "Unknown offline resource"); return }
-            check(resource.file.isFile && resource.file.length() == resource.size) { "Offline resource changed" }
+            val document = lease.document
+            if (document != null) {
+                check(fileName == lease.entryName && originalSegment == null &&
+                    document.size == resource.size && document.mime == resource.mimeType)
+            } else check(resource.file.isFile && resource.file.length() == resource.size) { "Offline resource changed" }
             if (fileName == lease.entryName && compatibleManifest != null) {
                 output.headers(200, mapOf("Content-Type" to resource.mimeType,
                     "Content-Length" to compatibleManifest.size.toString(), "Cache-Control" to "private, no-store",
@@ -68,6 +72,21 @@ internal class AnimeLocalStreamBridge private constructor(
             val segment = if (normalize) PlainHlsSegmentResponse(output, headers, request.method) else null
             if (segment == null) output.headers(if (rangeHeader == null) 200 else 206, headers)
             if (request.method == "HEAD") { segment?.finish(); return }
+            if (document != null) {
+                // Seeks use the exact probed handle. Replacing the path during playback
+                // must never let a later range request open a different file.
+                val buffer = ByteArray(64 * 1024)
+                var remaining = length
+                while (remaining > 0L) {
+                    currentCoroutineContext().ensureActive()
+                    val count = document.read(range.first + (length - remaining), buffer, 0,
+                        minOf(remaining, buffer.size.toLong()).toInt())
+                    check(count > 0) { "Local video truncated" }
+                    output.bytes(buffer, count)
+                    remaining -= count
+                }
+                return
+            }
             FileSystem.SYSTEM.openReadOnly(resource.file.nativePath).useOkio { file ->
                 file.source(range.first).buffer().useOkio { input ->
                     val buffer = ByteArray(32 * 1024)

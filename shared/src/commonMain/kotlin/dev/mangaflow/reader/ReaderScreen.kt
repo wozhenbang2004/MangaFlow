@@ -824,7 +824,7 @@ fun ReaderScreen(
                 ?: throw DownloadStorageException(LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE)
             val work = currentCoroutineContext()[ReaderPreparationWorkContext]?.work
             val requestedIdentity = manga.id to sourceIdentity
-            if (localImport) throw IllegalStateException("本地文件已损坏，请删除后重新导入")
+            if (localImport) throw IllegalStateException("本地文件已损坏，请在下载详情核对文件并修复或另行导入")
             val expectedEntry = downloadStore.entryFor(manga.id, readingChapterId)
             invalidateScriptImage(chapterSourceMangaId(manga.id, chapter), readingChapterId, sourcePage.sourceImageToken)
             val retried = if (expectedEntry?.needsSourceRefresh == true) {

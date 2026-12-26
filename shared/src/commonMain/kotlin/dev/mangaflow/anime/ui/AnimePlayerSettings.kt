@@ -118,6 +118,7 @@ internal fun AnimePlayerSettings(
     readingsVisible: Boolean = false,
     onReadingsVisible: (Boolean) -> Unit = {},
 ) {
+    val localVideo = state.detail?.isLocalVideo == true
     var section by remember { mutableStateOf(initialSection) }
     val enhancementNavigation = remember { EnhancementNavigation(initialEnhancementPage) }
     val enhancementPage = enhancementNavigation.page
@@ -347,7 +348,7 @@ internal fun AnimePlayerSettings(
                         Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
                     }
                 }
-                MediaSettingsWorkspace(split, remember(capabilities) { playbackDestinations(capabilities) },
+                MediaSettingsWorkspace(split, remember(capabilities, localVideo) { playbackDestinations(capabilities, localVideo) },
                     (if (section == AnimePlayerPanel.DOWNLOADS) downloadReturnSection else section).desktopDestination,
                     onSelect = { next ->
                         if (next != section || next == AnimePlayerPanel.VIDEO && enhancementPage != EnhancementPage.QUALITY) {
@@ -389,7 +390,12 @@ internal fun AnimePlayerSettings(
                                 speedDraft = speed.toString()
                                 controller.player.setSpeed(speed)
                             }, onMore = { show(AnimePlayerPanel.SPEED) }) }
-                            if (episode != null) item {
+                            if (localVideo) item {
+                                AnimePlayerSettingLink(Icons.Outlined.PlayCircleOutline, "本机视频", "选择文件或目录") {
+                                    downloadReturnSection = AnimePlayerPanel.GENERAL
+                                    show(AnimePlayerPanel.DOWNLOADS)
+                                }
+                            } else if (episode != null) item {
                                 val sourceLabel = when {
                                     currentMedia != null && state.selectedPlaybackOption?.sourceId == dev.mangaflow.anime.cloud.CLOUD_SOURCE ->
                                         state.selectedPlaybackOption.sourceName + " · " + state.selectedPlaybackOption.episode.edition
@@ -468,7 +474,7 @@ internal fun AnimePlayerSettings(
                                     show(AnimePlayerPanel.SUBTITLES)
                                 }
                             }
-                            if (!split) item { AnimePlayerSettingLink(Icons.Outlined.ChatBubbleOutline, "弹幕", "") {
+                            if (!split && !localVideo) item { AnimePlayerSettingLink(Icons.Outlined.ChatBubbleOutline, "弹幕", "") {
                                 show(AnimePlayerPanel.DANMAKU)
                             } }
                             if (!split) item { AnimePlayerSettingLink(Icons.Outlined.Tune, "更多播放设置", "增强、连播与下载") {
@@ -948,14 +954,14 @@ private val AnimePlayerPanel.desktopDestination: AnimePlayerPanel
         else -> this
     }
 
-private fun playbackDestinations(capabilities: Set<AnimePlayerCapability>) = buildList {
+private fun playbackDestinations(capabilities: Set<AnimePlayerCapability>, localVideo: Boolean) = buildList {
     add(MediaSettingsDestination(AnimePlayerPanel.GENERAL, "播放", Icons.Outlined.PlayCircleOutline))
     add(MediaSettingsDestination(AnimePlayerPanel.VIDEO_SOURCE, "画面", Icons.Outlined.AspectRatio))
     if (AnimePlayerCapability.VOLUME in capabilities || AnimePlayerCapability.AUDIO_TRACKS in capabilities)
         add(MediaSettingsDestination(AnimePlayerPanel.AUDIO, "声音", Icons.Outlined.VolumeUp))
     if (AnimePlayerCapability.SUBTITLE_TRACKS in capabilities)
         add(MediaSettingsDestination(AnimePlayerPanel.SUBTITLES, "字幕", Icons.Outlined.Subtitles))
-    add(MediaSettingsDestination(AnimePlayerPanel.DANMAKU, "弹幕", Icons.Outlined.ChatBubbleOutline))
+    if (!localVideo) add(MediaSettingsDestination(AnimePlayerPanel.DANMAKU, "弹幕", Icons.Outlined.ChatBubbleOutline))
     add(MediaSettingsDestination(AnimePlayerPanel.VIDEO, "增强", Icons.Outlined.AutoAwesome))
     add(MediaSettingsDestination(AnimePlayerPanel.ADVANCED, "更多", Icons.Outlined.Tune))
 }

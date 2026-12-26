@@ -48,6 +48,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 internal sealed interface AnimeDownloadSelection {
+    class Local(val queue: LocalAnimeQueue, val episode: AnimeEpisode, val visit: LocalVideoVisit,
+        val fromStart: Boolean) : AnimeDownloadSelection
+
     data class Play(
         val downloadId: String,
         val completedGeneration: String,
@@ -125,6 +128,30 @@ internal fun AnimeDownloadsPanel(visible: Boolean, controller: AnimeController, 
 internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScreenState, backdrop: HazeState,
     onPlay: (AnimeDownloadSelection) -> Unit, modifier: Modifier = Modifier,
     initialSavedDownload: AnimeDownloadEnqueueResult.AlreadySaved? = null) {
+    // Keep a targeted download handoff on the exact saved version. iOS document
+    // picks are temporary copies and are not retained as local video capabilities.
+    if (platformKind == PlatformKind.IOS || initialSavedDownload != null) {
+        AnimeDownloadQueue(controller, screen, backdrop, onPlay, modifier, initialSavedDownload)
+        return
+    }
+    var tab by rememberSaveable { mutableIntStateOf(if (screen.detail?.isLocalVideo == true) 1 else 0) }
+    val pages = rememberSaveableStateHolder()
+    Column(modifier.fillMaxWidth()) {
+        MotionTabs(tab, listOf("下载任务", "本机视频"), onSelect = { tab = it },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+            compact = true, controlHeight = 46.dp, treatment = MotionTabTreatment.Soft,
+            foreground = MaterialTheme.colorScheme.primary, indicator = MaterialTheme.colorScheme.primary.copy(alpha = .11f))
+        pages.SaveableStateProvider(tab) {
+            if (tab == 1) AnimeLocalVideosPane(controller, screen, backdrop, onPlay, Modifier.weight(1f, fill = false))
+            else AnimeDownloadQueue(controller, screen, backdrop, onPlay, Modifier.weight(1f, fill = false), null)
+        }
+    }
+}
+
+@Composable
+private fun AnimeDownloadQueue(controller: AnimeController, screen: AnimeScreenState, backdrop: HazeState,
+    onPlay: (AnimeDownloadSelection) -> Unit, modifier: Modifier,
+    initialSavedDownload: AnimeDownloadEnqueueResult.AlreadySaved?) {
     val queue = controller.downloads.state.collectAsStateWithLifecycle()
     val enhancement by controller.enhancements.state.collectAsStateWithLifecycle()
     var filterIndex by rememberSaveable { mutableIntStateOf(0) }
@@ -868,7 +895,7 @@ private fun animeDownloadStatus(status: AnimeDownloadStatus): String = when (sta
     AnimeDownloadStatus.FAILED -> "下载失败"
 }
 
-private fun animeDownloadBytes(bytes: Long): String {
+internal fun animeDownloadBytes(bytes: Long): String {
     val value = bytes.coerceAtLeast(0L)
     val (unit, divisor) = when {
         value >= 1_073_741_824L -> "GB" to 1_073_741_824L

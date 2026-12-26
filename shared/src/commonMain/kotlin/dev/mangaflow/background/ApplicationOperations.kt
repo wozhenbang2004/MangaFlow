@@ -11,6 +11,7 @@ import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.storage.beginDownloadExecution
 import dev.mangaflow.storage.LocalPdfFailure
+import dev.mangaflow.storage.LocalImportFailure
 import dev.mangaflow.storage.LocalPdfImportException
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
@@ -102,6 +103,17 @@ class ApplicationOperations private constructor(context: PlatformContext) {
         return synchronized(lock) { records.values.lastOrNull { it.key == identity } }
     }
 
+    /** Never retain URIs or book names in the global activity list. */
+    internal fun reportImportProgress(id: String, completed: Int, count: Int) {
+        if (count <= 1) return
+        synchronized(lock) {
+            val task = records[id] ?: return
+            if (task.kind != ApplicationOperationKind.LOCAL_IMPORT || task.phase != ApplicationOperationPhase.RUNNING) return
+            records[id] = task.copy(message = "已保存 $completed/$count 话")
+            publishLocked()
+        }
+    }
+
     fun operation(id: String): ApplicationOperation? = synchronized(lock) { records[id] }
 
     @Suppress("UNCHECKED_CAST")
@@ -178,18 +190,25 @@ class ApplicationOperations private constructor(context: PlatformContext) {
                     else -> when (failure) {
                         is OperationStatusPersistenceFailure -> "任务状态未保存，已停止操作；请检查可用空间"
                         is TimeoutCancellationException -> "操作超时，请重新操作"
+                        is LocalImportFailure -> if (kind == ApplicationOperationKind.LOCAL_IMPORT)
+                            failure.reason else "未完成，请重新操作"
                         is LocalPdfImportException -> if (kind == ApplicationOperationKind.LOCAL_IMPORT)
                             failure.failure.userMessage else "未完成，请重新操作"
                         else -> "未完成，请重新操作"
                     }
                 }
-                val completed = synchronized(lock) { records[id]?.copy(phase = phase, message = message,
-                    finishedAt = wallTimeMillis(), statusDurable = true) } ?: return@launch
+                val completed = synchronized(lock) {
+                    records[id]?.let { task ->
+                        val result = if (kind == ApplicationOperationKind.LOCAL_IMPORT && !task.message.isNullOrBlank())
+                            "${task.message} · $message" else message
+                        task.copy(phase = phase, message = result, finishedAt = wallTimeMillis(), statusDurable = true)
+                    }
+                } ?: return@launch
                 // Publish completion once, with the durability qualification already known.
                 val durable = persistStatuses(completed)
                 synchronized(lock) {
                     if (records[id] != null) records[id] = if (durable) completed else completed.copy(
-                        statusDurable = false, message = "$message；操作状态未保存，重启后请确认结果")
+                        statusDurable = false, message = "${completed.message} · 操作状态未保存，重启后请确认结果")
                     publishLocked()
                 }
             }

@@ -820,6 +820,46 @@ internal class AndroidAnimePlayer(
             if (!isCurrent(generation)) return
             localLease = lease
             pending = null
+            val document = lease.document
+            if (document != null) {
+                // This source has no resolver, URL loader or fallback. It reads only
+                // the descriptor verified and retained by this exact playback lease.
+                val address = Uri.parse("anime-local://selection/video")
+                val factory = DataSource.Factory {
+                    object : DataSource {
+                        private var position = 0L
+                        private var remaining = 0L
+                        private var opened = false
+                        override fun addTransferListener(transferListener: TransferListener) = Unit
+                        override fun open(dataSpec: DataSpec): Long {
+                            require(dataSpec.uri == address && dataSpec.position in 0L..document.size)
+                            position = dataSpec.position
+                            remaining = document.size - position
+                            if (dataSpec.length >= 0) remaining = minOf(dataSpec.length, remaining)
+                            opened = true
+                            return remaining
+                        }
+                        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                            if (length == 0) return 0
+                            if (remaining <= 0) return C.RESULT_END_OF_INPUT
+                            val count = document.read(position, buffer, offset, minOf(remaining, length.toLong()).toInt())
+                            if (count <= 0) throw java.io.EOFException("本机视频已中断，请重新选择。")
+                            position += count
+                            remaining -= count
+                            return count
+                        }
+                        override fun getUri(): Uri? = address.takeIf { opened }
+                        override fun close() { opened = false; remaining = 0L }
+                    }
+                }
+                val item = MediaItem.Builder().setMediaId(request.asset.playbackIdentity()).setUri(address)
+                    .setMimeType(document.mime).setMediaMetadata(MediaMetadata.Builder().setTitle("本机视频").build()).build()
+                receivedBytes = AtomicLong(0L)
+                lastSampleBytes = 0L
+                lastSampleAt = SystemClock.elapsedRealtime()
+                prepareMedia(generation, ProgressiveMediaSource.Factory(factory).createMediaSource(item))
+                return
+            }
             val paths = withContext(Dispatchers.IO) { lease.resources.values.map { it.file.canonicalPath }.toSet() }
             currentCoroutineContext().ensureActive()
             if (!isCurrent(generation)) return
@@ -2494,12 +2534,16 @@ internal class AndroidAnimePlayer(
         releaseCadence = null
         val oldClient = http
         http = null
-        oldClient?.let(::closeAnimeMediaHttpClient)
-        old?.release()
-        localLease?.close()
+        val retained = localLease
         localLease = null
-        releaseCache?.invoke()
+        val release = releaseCache
         releaseCache = null
+        try {
+            oldClient?.let(::closeAnimeMediaHttpClient)
+            old?.release()
+        } finally {
+            try { retained?.close() } finally { release?.invoke() }
+        }
     }
 
     override fun onPlaybackEnding(next: AnimePlayerRequest?) {

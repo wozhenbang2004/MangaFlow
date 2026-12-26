@@ -153,6 +153,13 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     suspend fun detail(book: NovelBook): NovelDetail = withContext(Dispatchers.IO) {
         source(book.sourceId).detail(book.id).also {
             require(it.book.key == book.key) { "来源返回了其他作品，请从书源重新打开。" }
+            if (book.sourceId == local.id) {
+                library.awaitLoaded()
+                val rows = it.volumes.single().chapters
+                readingSnapshot().requireLocalPositions(book.key) { ordinal, chapter, _ ->
+                    rows.getOrNull(ordinal) == chapter
+                }
+            }
         }
     }
 

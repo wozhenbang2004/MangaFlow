@@ -5,6 +5,8 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.outlined.BookmarkAdd
+import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.Icon
@@ -40,10 +42,13 @@ internal fun List<NovelDownload>.measuredBytes(sizes: Map<String, Long>): Long? 
 }
 
 @Composable
-internal fun rememberNovelOfflineInventory(entries: List<NovelDownload>, active: Boolean): NovelOfflineInventory {
+internal fun rememberNovelOfflineInventory(
+    entries: List<NovelDownload>, active: Boolean, importRevision: Int,
+): NovelOfflineInventory {
     val context = LocalMangaContext.current
     var revision by remember(context) { mutableIntStateOf(0) }
     var importRetry by remember(context) { mutableIntStateOf(0) }
+    var measuredImports by remember(context) { mutableIntStateOf(-1) }
     var sizes by remember(context, revision) { mutableStateOf(emptyMap<String, Long>()) }
     var copies by remember(context) { mutableStateOf<List<LocalNovelCopy>?>(null) }
     var chapterFailed by remember(context) { mutableStateOf(false) }
@@ -60,10 +65,11 @@ internal fun rememberNovelOfflineInventory(entries: List<NovelDownload>, active:
             }.onFailure { chapterFailed = true }
         }
     }
-    LaunchedEffect(context, importRetry, active) {
-        if (!active || copies != null) return@LaunchedEffect
+    LaunchedEffect(context, importRetry, importRevision, active) {
+        if (!active || measuredImports == importRevision) return@LaunchedEffect
         novelResult { LocalNovelSource(context).copies() }.onSuccess {
             copies = it
+            measuredImports = importRevision
             importFailed = false
         }.onFailure { importFailed = true }
     }
@@ -87,6 +93,9 @@ internal fun LazyListScope.novelImportRows(
     compact: Boolean,
     highlight: String,
     positions: Map<NovelBookKey, NovelCheckpoint>,
+    shelf: Map<String, NovelBook>,
+    onRestoreShelf: ((NovelBook) -> Unit)?,
+    onRepairLocal: ((String) -> Unit)?,
     toggle: () -> Unit,
     onOpenBook: (NovelBook) -> Unit,
     onResume: (NovelCheckpoint) -> Unit,
@@ -114,6 +123,7 @@ internal fun LazyListScope.novelImportRows(
     items(copies, key = { "import/" + it.id }, contentType = { "import" }) { copy ->
         val book = copy.book
         val point = book?.let { positions[it.key] }
+        val title = book?.title ?: shelf[copy.id]?.title ?: "导入记录异常 · ${copy.id.take(8)}"
         val colors = MaterialTheme.colorScheme
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             val open = if (book != null) Modifier.novelAction("打开本地作品目录") { onOpenBook(book) } else Modifier
@@ -123,13 +133,25 @@ internal fun LazyListScope.novelImportRows(
                     NovelCover(book, Modifier.size(38.dp, 57.dp).mangaCoverCard(6.dp, 2.dp), miniature = true)
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(searchMatchText(book?.title ?: "导入记录异常 · ${copy.id.take(8)}", highlight, colors.primary),
+                    Text(searchMatchText(title, highlight, colors.primary),
                         style = MaterialTheme.typography.bodyMedium, color = if (book == null) colors.error else colors.onSurface,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(listOfNotNull(storageBytes(copy.bytes), book?.author?.takeIf { it.isNotBlank() },
+                    Text(listOfNotNull("请重选原件恢复".takeIf { book == null }, copy.format,
+                        copy.chapters?.let { "$it 章" }, storageBytes(copy.bytes), book?.author?.takeIf { it.isNotBlank() },
                         point?.let { novelChapterLocation(it.chapter, it.blockIndex) }).joinToString(" · "),
                         style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (book == null) {
+                MotionIconButton(onClick = { onRepairLocal?.invoke(copy.id) }, enabled = onRepairLocal != null,
+                    modifier = Modifier.size(44.dp), tooltip = "选择原件恢复") {
+                    Icon(Icons.Outlined.FileOpen, "选择原件恢复$title", Modifier.size(19.dp))
+                }
+            } else if (copy.id !in shelf) {
+                MotionIconButton(onClick = { onRestoreShelf?.invoke(book) }, enabled = onRestoreShelf != null,
+                    modifier = Modifier.size(44.dp), tooltip = "加入书架") {
+                    Icon(Icons.Outlined.BookmarkAdd, "将${book.title}加入书架", Modifier.size(19.dp))
                 }
             }
             if (point != null) MotionIconButton(onClick = { onResume(point) }, modifier = Modifier.size(44.dp),

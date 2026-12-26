@@ -67,7 +67,9 @@ internal fun NovelPersonalPane(
     localSourceId: String,
     sourceLabel: (String) -> String,
     onImport: () -> Unit,
-    importing: Boolean,
+    imports: NovelImportQueue,
+    onRepairLocal: (String) -> Unit,
+    onRestoreShelf: (NovelBook) -> Unit,
     following: Map<NovelBookKey, NovelFollowResult>,
     onCheckFollowing: () -> Unit,
     onRetryFollowing: (Map<NovelBookKey, NovelFollowResult>) -> Unit,
@@ -93,6 +95,8 @@ internal fun NovelPersonalPane(
     val backdrop = rememberHazeState()
     val arrival = rememberSceneArrival(tab, active)
     val terms = remember(query) { readingTerms(query.orEmpty()) }
+    val hasUpdates = remember(library.following, localSourceId) { library.following.any { it.sourceId != localSourceId } }
+    val canImport = active && !imports.busy && libraryReady && !library.readUnavailable
     val clear = { onQuery(null) }
     KeepSearchSceneStable(active && query != null)
     Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitSceneInsets()).imePadding()
@@ -102,14 +106,15 @@ internal fun NovelPersonalPane(
             modifier = Modifier.motionInputGate(active),
             toolsWidth = when {
                 tab != NovelTab.SHELF -> 0.dp
-                library.following.isEmpty() -> 88.dp
+                !hasUpdates -> 88.dp
                 else -> 132.dp
             },
             backdrop = backdrop, actions = {
-                MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp), tooltip = "导入 EPUB 或 TXT") {
-                    Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
+                MotionIconButton(onClick = onImport, enabled = canImport, modifier = Modifier.size(44.dp),
+                    tooltip = "导入 EPUB 或 TXT，可多选") {
+                    Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT，可多选")
                 }
-                if (library.following.isNotEmpty()) MotionIconButton(onClick = onCheckFollowing,
+                if (hasUpdates) MotionIconButton(onClick = onCheckFollowing,
                     modifier = Modifier.size(44.dp), tooltip = "检查全部追更", glyphMotion = GlyphMotion.Rotate) {
                     Icon(Icons.Outlined.Refresh, "检查全部追更")
                 }
@@ -144,21 +149,26 @@ internal fun NovelPersonalPane(
             },
                 requester, Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset), active)
         }
+        if (tab == NovelTab.SHELF || tab == NovelTab.DOWNLOADS) {
+            NovelImportStrip(imports, active, Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset))
+        }
         Box(Modifier.weight(1f).widthIn(max = contentLimit).fillMaxWidth().mangaHazeSource(backdrop)
             .sceneArrival(arrival, 2), contentAlignment = Alignment.Center) {
             when {
                 !libraryReady -> QuietLoading("正在读取轻小说记录")
                 library.readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
-                importing && tab == NovelTab.SHELF -> QuietLoading("正在导入轻小说")
                 tab == NovelTab.SHELF -> NovelShelf(library, resumableBooks, following, localSourceId,
-                    sourceLabel, terms, inset, backdrop, active, clear, onImport, onOpenBook, onResume, onRetryFollowing)
+                    sourceLabel, terms, inset, backdrop, active, clear, onImport, canImport,
+                    imports.revision.takeUnless { imports.running },
+                    onOpenBook, onResume, onRetryFollowing)
                 tab == NovelTab.HISTORY -> NovelHistory(library, resumableBooks, sourceLabel, terms, inset,
                     clear, onOpenBook, onOpenBookmark, onOpenChapterHistory, onResume, onRemoveHistory,
                     onRemoveBookmark, historyBook, onHistoryBook, collectionQuery, active, backdrop)
                 tab == NovelTab.DOWNLOADS -> NovelOfflinePane(library.downloads, library.damaged, downloads, transfersLoading,
                     transferNotice, resumableBooks, library.chapterProgress, sourceLabel, terms, inset, clear, onOpenBook,
                     onResume, onOpenDownload, onRemoveDownload, onInspectDownloads, onRepairDownloads,
-                    onChangeDownloads, onRestartDownloads, backdrop, active)
+                    onChangeDownloads, onRestartDownloads, backdrop, active, imports.revision,
+                    library.saved, onRestoreShelf, onRepairLocal.takeIf { canImport })
             }
         }
     }

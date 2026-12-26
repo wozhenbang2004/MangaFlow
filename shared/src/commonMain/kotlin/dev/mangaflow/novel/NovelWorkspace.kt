@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -51,6 +52,7 @@ import dev.mangaflow.ui.ActionPrompt
 import dev.mangaflow.ui.ActionPromptDialog
 import dev.mangaflow.ui.storageBytes
 import dev.mangaflow.ui.EmptyMessage
+import dev.mangaflow.ui.MangaSnackbarHost
 import dev.mangaflow.ui.PageTitleHeader
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -58,6 +60,7 @@ import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.searchKeyboardVisible
 import dev.mangaflow.ui.motion.MotionBackHandler
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.platform.rememberMultipleDocumentPicker
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -238,7 +241,7 @@ internal fun NovelWorkspace(
     val recentDirectories = remember(services) { linkedMapOf<NovelBookKey, NovelDirectoryVisit>() }
     var reading by remember { mutableStateOf<NovelReadingTarget?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
-    var importing by remember { mutableStateOf(false) }
+    val imports = remember(services, scope) { NovelImportQueue(services, scope) }
     var saveConfirmation by remember { mutableStateOf<NovelOfflineRemoval?>(null) }
     var historyConfirmation by remember { mutableStateOf<NovelHistorySelection?>(null) }
     var detailRetry by remember { mutableIntStateOf(0) }
@@ -579,6 +582,7 @@ internal fun NovelWorkspace(
             historyConfirmation != null -> historyConfirmation = null
             saveConfirmation != null -> saveConfirmation = null
             problem != null -> problem = null
+            imports.reportOpen -> imports.reportOpen = false
             discussion != null -> discussion = null
             trackingBook != null -> trackingBook = null
             sourceSheetOwner != null -> sourceSheetOwner = null
@@ -610,7 +614,7 @@ internal fun NovelWorkspace(
     }
     // Observe child-owned layers in composition, including a blank search field and the source sheet.
     val bookOpen = reading != null || selection != null
-    val dialogOpen = historyConfirmation != null || saveConfirmation != null || problem != null || discussion != null ||
+    val dialogOpen = historyConfirmation != null || saveConfirmation != null || problem != null || imports.reportOpen || discussion != null ||
         trackingBook != null || personalSheet != null || sourceSheetOwner != null
     val localSurface = bookOpen || browseBack != null || dialogOpen || query.isNotEmpty() ||
         personalQuery != null || historyBook != null
@@ -624,7 +628,7 @@ internal fun NovelWorkspace(
     val findAvailable = destinationReady && !dialogOpen && when {
         reading != null -> opened != null && !needsRestart && pendingTurn == null
         selection != null -> volumeId != null && chapters.isNotEmpty()
-        else -> tab.feed == null && libraryReady && !library.readUnavailable && !(importing && tab == NovelTab.SHELF)
+        else -> tab.feed == null && libraryReady && !library.readUnavailable
     }
     SideEffect {
         if (active) {
@@ -644,6 +648,7 @@ internal fun NovelWorkspace(
     LaunchedEffect(searchRequest, active) {
         if (active && searchRequest != consumedSearch) {
             consumedSearch = searchRequest
+            imports.reportOpen = false
             personalSheet = null
             bookOriginSheet = null
             discussion = null
@@ -692,27 +697,48 @@ internal fun NovelWorkspace(
         }
     }
 
-    val currentDestinationRequest by rememberUpdatedState(destinationRequest)
-    var importOrigin by remember { mutableIntStateOf(0) }
-    val importPicker = rememberOpenDocumentPicker { uri ->
-        if (uri != null && !importing) {
-            importing = true
-            scope.launch {
-                try {
-                    val book = services.local.importDocument(uri, "")
-                    services.library.setSaved(book, true)
-                    // A completed import belongs to the shelf even if its owner has navigated away.
-                    if (activeNow && importOrigin == currentDestinationRequest && tabName == NovelTab.SHELF.name &&
-                        selection == null && reading == null && personalSheet == null && personalQuery == null) {
-                        openBook(book)
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    problem = failure.novelMessage("小说文件导入失败")
-                } finally { importing = false }
+    val importPicker = rememberMultipleDocumentPicker { imports.selected(it, repair = false) }
+    val repairPicker = rememberOpenDocumentPicker { imports.selected(listOfNotNull(it), repair = true) }
+    // Leaving and returning to the same tab during a batch is a new visit.
+    // Publishing an import is independent of permission to navigate there.
+    val importOrigin = remember(pageActive, destinationRequest, tab, visit, readingTarget, personalSheet,
+        personalQuery, query) { Any() }
+    val liveImportOrigin by rememberUpdatedState(importOrigin)
+    fun chooseLocal(expectedId: String? = null) {
+        if (!activeNow || liveImportOrigin !== importOrigin || imports.busy || !libraryReady || library.readUnavailable) return
+        imports.choose(if (expectedId == null) importPicker else repairPicker, expectedId, failed = { message ->
+            if (activeNow && liveImportOrigin === importOrigin) problem = message
+        }) { book ->
+            if (activeNow && liveImportOrigin === importOrigin && problem == null) {
+                if (expectedId == null && tabName == NovelTab.SHELF.name && personalQuery == null &&
+                    selection == null && reading == null && personalSheet == null &&
+                    services.library.state.value.saved.any { it.key == book.key }) {
+                    openBook(book)
+                } else if (expectedId == book.id && selection?.book?.key == book.key && reading === readingTarget) {
+                    directoryMemory?.loadedAt = null
+                    detailRetry++
+                    if (readingTarget != null) readerRetry++
+                }
             }
         }
+    }
+    val recovering = imports.repairing
+    val stopImport = imports.cancelAction()
+    fun repairLocal(book: NovelBook) {
+        if (liveImportOrigin !== importOrigin || !activeNow || selection?.book?.key != book.key ||
+            book.sourceId != services.local.id) return
+        if (recovering == book.id) stopImport?.invoke() else chooseLocal(book.id)
+    }
+    fun repairLabel(book: NovelBook): String? = when {
+        imports.repairing == book.id -> "停止恢复"
+        imports.busy || !libraryReady || library.readUnavailable -> null
+        else -> "选择原件恢复"
+    }
+    fun repairMessage(book: NovelBook) = when {
+        imports.repairing == book.id -> "正在核对原件、章节和阅读位置。"
+        imports.busy -> "正在处理其他文件，完成后可重新选择本书原件。"
+        library.readUnavailable -> "请先恢复本机阅读记录。"
+        else -> "暂时无法核对本机副本。重新选择同一份 TXT 或 EPUB，保留阅读进度和书签。"
     }
 
     val selectTab: (NovelTab) -> Unit = { target ->
@@ -729,6 +755,7 @@ internal fun NovelWorkspace(
     LaunchedEffect(destinationRequest, requestedDestination, active) {
         if (!active || !pendingDestination || requestedDestination == null) return@LaunchedEffect
         consumedDestination = destinationRequest
+        imports.reportOpen = false
         personalSheet = null
         bookOriginSheet = null
         discussion = null
@@ -786,7 +813,11 @@ internal fun NovelWorkspace(
             turnDirectory = fetched
             chosenVolume = next.volumeId
             reading = next
-        }.onFailure { problem = it.novelMessage("相邻章节加载失败") }
+        }.onFailure {
+            problem = if (target.book.sourceId == services.local.id)
+                "相邻章节暂时无法打开。已保留当前页面，可在作品目录选择原件恢复。"
+            else it.novelMessage("相邻章节加载失败")
+        }
     }
 
     fun queueChapters(book: NovelBook, fromVolume: String, selected: List<NovelChapter>) {
@@ -813,14 +844,18 @@ internal fun NovelWorkspace(
                     it === target.archive && !it.chapter.locked && it.book.sourceId != services.local.id &&
                         NovelChapterKey(it.book.key, it.chapter.id) !in transfers
                 } else null
-                NovelWorkStatus(target.chapter.title, documentResult?.exceptionOrNull()?.novelMessage("正文加载失败"),
+                val localFailure = !offlineReader && target.book.sourceId == services.local.id && documentResult?.isFailure == true
+                NovelWorkStatus(target.chapter.title, if (localFailure) repairMessage(target.book)
+                    else documentResult?.exceptionOrNull()?.novelMessage("正文加载失败"),
                     onBack = ::goBack, onRetry = {
-                        if (!offlineReader) readerRetry++
+                        if (localFailure) repairLocal(target.book)
+                        else if (!offlineReader) readerRetry++
                         else if (activeNow && reading === target) {
                             if (damaged != null) services.repairDownloads(listOf(damaged))
                             goBack()
                         }
                     }, actionLabel = when {
+                        localFailure -> repairLabel(target.book)
                         damaged != null -> "补下本章并返回下载"
                         offlineReader -> "返回下载"
                         else -> "重试"
@@ -912,21 +947,25 @@ internal fun NovelWorkspace(
                 val pendingDetail = detailResult == null || (!libraryReady && volume == null)
                 val pendingRows = !usingOffline && volume != null && chapterResult == null
                 val local = detail.book.sourceId == services.local.id
+                val failure = (detailError ?: volumeError)?.let { if (local) repairMessage(detail.book) else it }
+                val retryLabel = if (local) repairLabel(detail.book) else "重试"
                 NovelDetailPane(
                     detail = displayDetail, sourceCount = current.alternatives.size, openVolume = volumeId, chapters = chapters,
                     chapterLoading = chapters.isEmpty() && (pendingDetail || pendingRows),
                     directoryRefreshPending = pendingDetail || pendingRows,
-                    chapterError = (detailError ?: volumeError)?.takeIf { chapters.isEmpty() },
-                    refreshError = (detailError ?: volumeError)?.takeIf { chapters.isNotEmpty() && !offlineDirectory },
+                    chapterError = failure?.takeIf { chapters.isEmpty() },
+                    refreshError = failure?.takeIf { chapters.isNotEmpty() && !offlineDirectory },
+                    retryLabel = retryLabel,
                     chapterPositions = chapterPositions,
                     offlineDirectory = offlineDirectory, offlineVolumesOnly = usingOffline,
                     onRetryDirectory = when {
+                        local && failure != null -> ({ if (ownsDirectory()) repairLocal(detail.book) })
                         detailError != null || usingOffline && detailResult != null -> ({ detailRetry += 1 })
                         volumeError != null || !usingOffline && offlineDirectory && chapterResult != null -> ({ chapterRetry += 1 })
                         else -> null
                     },
                     saved = library.saved.any { it.key == detail.book.key }, following = detail.book.key in library.following,
-                    resume = resume, downloaded = if (local) chapters.mapTo(mutableSetOf(), NovelChapter::id) else offline,
+                    resume = resume, downloaded = if (local) directoryRows.keys else offline,
                     downloading = workTransfers.filterValues { it.isActive }.keys.mapTo(mutableSetOf()) { it.chapterId },
                     localEdition = local,
                     onBack = ::goBack, backdrop = bookBackdrop, onOpenSources = openSources,
@@ -981,7 +1020,8 @@ internal fun NovelWorkspace(
                     sourceLabel = services::label,
                     onRetryVolume = {
                         if (ownsDirectory()) {
-                            if (detailError != null || detail.volumes.isEmpty()) detailRetry++ else chapterRetry++
+                            if (local) repairLocal(detail.book)
+                            else if (detailError != null || detail.volumes.isEmpty()) detailRetry++ else chapterRetry++
                         }
                     },
                     downloadErrors = damaged + workTransfers.mapNotNull { (key, job) ->
@@ -1078,11 +1118,18 @@ internal fun NovelWorkspace(
                 resumableBooks = resumableBooks,
                 transfersLoading = transfersLoading, transferNotice = transferNotice,
                 onOpenTools = { personalSheet = NovelPersonalSheet.TOOLS },
-                localSourceId = services.local.id, sourceLabel = services::label, onImport = {
-                    importOrigin = destinationRequest
-                    importPicker.launch(arrayOf("application/epub+zip", "text/plain", "application/octet-stream", "*/*"))
+                localSourceId = services.local.id, sourceLabel = services::label,
+                onImport = { chooseLocal() }, imports = imports,
+                onRepairLocal = { id -> chooseLocal(id) },
+                onRestoreShelf = { book ->
+                    if (activeNow && liveImportOrigin === importOrigin && book.sourceId == services.local.id &&
+                        services.library.state.value.saved.none { it.key == book.key }) runWork("无法加入书架") {
+                        val copy = services.local.detail(book.id).book
+                        check(copy == book) { "本地副本已变化，请重新打开下载页。" }
+                        services.library.recordLocalImports(listOf(copy), addToShelf = true, initiallySaved = emptySet())
+                    }
                 },
-                importing = importing, onOpenBook = { openBook(it) },
+                onOpenBook = { openBook(it) },
                 following = followedUpdates, onCheckFollowing = { services.refreshFollowing(force = true) },
                 onRetryFollowing = { services.refreshFollowing(retry = it) },
                 onOpenBookmark = { bookmark ->
@@ -1132,6 +1179,18 @@ internal fun NovelWorkspace(
                 onRestartDownloads = services::retryDownloadSchedule,
             )
         }
+        if (pageActive && currentKey != null && currentKey.sourceId == services.local.id && !imports.running) {
+            val receipt = imports.status
+            if (receipt != null && receipt.expectedId == currentKey.id && receipt.failures.isEmpty()) {
+                val messages = remember(receipt) { SnackbarHostState() }
+                LaunchedEffect(receipt) {
+                    messages.showSnackbar(receipt.summary)
+                    imports.dismiss(receipt)
+                }
+                MangaSnackbarHost(messages, Modifier.align(Alignment.BottomCenter)
+                    .windowInsetsPadding(screenFitContentInsets()).padding(12.dp))
+            }
+        }
     }
 
     if (current != null && sourceSheetOwner == current.book.key && readingTarget == null) {
@@ -1177,6 +1236,7 @@ internal fun NovelWorkspace(
         }
         null -> Unit
     }
+    if (active && imports.reportOpen) NovelImportReport(imports, ::chooseLocal)
     discussion?.let { book -> NovelCopyDiscussionSheet(book, services.copyAccount, onDismiss = { discussion = null }) }
     trackingBook?.takeIf { it.key == detail?.book?.key }?.let { book ->
         val resume = library.progress.firstOrNull { it.book.key == book.key }
@@ -1251,7 +1311,7 @@ private fun NovelWorkStatus(
     onBack: () -> Unit,
     onRetry: () -> Unit,
     backdrop: HazeState = rememberHazeState(),
-    actionLabel: String = "重试",
+    actionLabel: String? = "重试",
 ) {
     Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitContentInsets()).padding(16.dp)) {
         PageTitleHeader(title, backdrop, navigation = {

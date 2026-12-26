@@ -6,4 +6,9 @@ import dev.mangaflow.platform.PlatformContext
 @Composable
 internal actual fun ObserveGalController(active: Boolean, onAction: (GalControllerAction) -> Unit) = Unit
 
-internal actual suspend fun inspectGalBatch(context: PlatformContext, rootUri: String): List<GalFolder> = emptyList()
+internal actual suspend fun inspectGalBatch(
+    context: PlatformContext, rootUri: String, registered: Set<String>,
+    onProgress: suspend (GalScanProgress) -> Unit,
+): GalBatchScan = GalBatchScan()
+
+internal actual suspend fun validGalWindowsEntry(folderUri: String, executable: String): Boolean = false

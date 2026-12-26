@@ -38,8 +38,11 @@ internal actual fun retainDocumentPermission(context: PlatformContext, uri: Stri
 internal actual suspend fun collectFolderImages(context: PlatformContext, uri: String): List<LocalDocument> {
     val tree = Uri.parse(uri)
     val documents = mutableListOf<LocalDocument>()
+    val visited = mutableSetOf<String>()
+    var inspected = 0
     suspend fun visit(parentId: String, path: String, depth: Int) {
         currentCoroutineContext().ensureActive()
+        if (!visited.add(parentId)) return
         require(depth <= 16) { "文件夹层级过深" }
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
         val folders = mutableListOf<Pair<String, String>>()
@@ -50,12 +53,14 @@ internal actual suspend fun collectFolderImages(context: PlatformContext, uri: S
             val mimeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
             while (cursor.moveToNext()) {
                 currentCoroutineContext().ensureActive()
-                val id = cursor.getString(idColumn)
+                require(++inspected <= 100_000) { "文件夹包含过多内容。" }
+                val id = cursor.getString(idColumn)?.takeIf { it.isNotBlank() } ?: continue
                 val name = cursor.getString(nameColumn).orEmpty().ifBlank { id.substringAfterLast('/') }
+                    .replace('/', '／').replace('\\', '＼')
                 val childPath = if (path.isBlank()) name else "$path/$name"
                 val mime = cursor.getString(mimeColumn).orEmpty()
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) folders += id to childPath
-                else if (mime.startsWith("image/") || isImageName(name)) {
+                else if ((mime.startsWith("image/") || isImageName(name)) && visited.add(id)) {
                     documents += LocalDocument(DocumentsContract.buildDocumentUriUsingTree(tree, id).toString(), childPath)
                     require(documents.size <= 5_000) { "文件夹图片超过 5000 页" }
                 }

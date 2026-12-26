@@ -812,14 +812,19 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
         observers = null
         val old = engine.value
         engine.value = null
-        bridge?.close()
+        val remote = bridge
         bridge = null
-        localBridge?.close()
+        val local = localBridge
         localBridge = null
-        old?.pause()
-        old?.close()
-        localLease?.close()
+        val retained = localLease
         localLease = null
+        try {
+            try { remote?.close() } finally { local?.close() }
+        } finally {
+            try {
+                try { old?.pause() } finally { old?.close() }
+            } finally { retained?.close() }
+        }
     }
 }
 

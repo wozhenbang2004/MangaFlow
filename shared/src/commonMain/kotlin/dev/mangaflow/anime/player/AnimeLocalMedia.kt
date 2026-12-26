@@ -43,10 +43,18 @@ internal data class AnimeLocalResource(
 
 private val offlineSubtitleName = Regex("""subtitle[0-9]{3}\.(?:srt|ass|ssa|vtt)""")
 
+/** A seekable, already opened document descriptor. Only the issuing lease can read from it. */
+internal interface AnimeDocumentVideo : AutoCloseable {
+    val size: Long
+    val mime: String
+    fun read(position: Long, buffer: ByteArray, offset: Int, length: Int): Int
+}
+
 /** The lease keeps these exact completed files alive until the native player releases them. */
 internal class AnimeLocalMediaLease(
     val entryName: String,
     val resources: Map<String, AnimeLocalResource>,
+    val document: AnimeDocumentVideo? = null,
     private val release: () -> Unit,
 ) : AutoCloseable {
     val entry: AnimeLocalResource get() = checkNotNull(resources[entryName])

@@ -317,13 +317,20 @@ internal fun AnimePlayerPane(
         } else false
     val ordered = remember(detail?.episodes, episode?.kind) { detail?.episodes.orEmpty().filter { it.kind == episode?.kind } }
     val index = remember(ordered, episode?.id) { ordered.indexOfFirst { it.id == episode?.id } }
-    val previous = ordered.getOrNull(index - 1).takeIf { index > 0 }
-    val next = ordered.getOrNull(index + 1).takeIf { index >= 0 }
+    val queueCurrent = if (detail?.isLocalVideo == true) {
+        val selection by controller.localVideos.queue.collectAsStateWithLifecycle()
+        selection != null && selection === controller.playingLocalQueue
+    } else true
+    val previous = ordered.getOrNull(index - 1).takeIf { index > 0 && queueCurrent }
+    val next = ordered.getOrNull(index + 1).takeIf { index >= 0 && queueCurrent }
     fun upcoming(candidate: AnimeEpisode?): Boolean = candidate != null && !candidate.airDate.isNullOrBlank() &&
         local?.containsKey(candidate.id) != true && controller.episodeAvailability(candidate.id, state) == AnimeEpisodeAvailability.UPCOMING
     val nextUpcoming = remember(next, state, local, playback.ended) { upcoming(next) }
     val previousUpcoming = remember(previous, state, local) { upcoming(previous) }
-    val playerFailure = playback.error ?: if (playback.phase == AnimePlayerPhase.ERROR)
+    val playerFailure = if (detail?.isLocalVideo == true &&
+        (playback.phase == AnimePlayerPhase.ERROR || playback.error != null))
+        "请检查文件是否可读、设备是否支持该格式。重新选择原文件可接回进度。"
+    else playback.error ?: if (playback.phase == AnimePlayerPhase.ERROR)
         "播放器未能准备视频，请重试或选择其他来源。" else null
     val playbackSource = currentOption?.sourceName ?: if (!showingCurrentPlayback) null else
         series?.original?.let { row -> listOf("离线", row.sourceName, row.edition)
@@ -381,6 +388,10 @@ internal fun AnimePlayerPane(
     var queuedOriginal by remember(episodeOwner) { mutableStateOf<AnimeDownloadEntry?>(null) }
     fun selectEpisode(candidate: AnimeEpisode, owner: AnimeOfflineSeries?, original: AnimeDownloadEntry?) {
         if (controller.offlineSeries(controller.state.value) !== owner) return
+        if (detail?.isLocalVideo == true) {
+            controller.playAdjacentLocalVideo(candidate, episodeOwner)
+            return
+        }
         when {
             owner == null -> onEpisode(candidate)
             original == null -> onSources(candidate)
@@ -938,7 +949,8 @@ internal fun AnimePlayerPane(
             val inlineWatching = !browsing && !fillVideo && episodesVisible && (sideBySide || !desktop && room >= 380.dp)
             // A local episode list is self-contained. Fetch optional comments and
             // related information only when the viewer actually opens those tabs.
-            val wantsInformation = series == null || watchingTab != 0 && (inlineWatching || watchPanelOpen)
+            val wantsInformation = detail?.isLocalVideo != true &&
+                (series == null || watchingTab != 0 && (inlineWatching || watchPanelOpen))
             LaunchedEffect(controller, detail?.subject?.id, episodeOwner, active, wantsInformation, state.libraryReadUnavailable) {
                 if (active && detail != null && wantsInformation && !state.libraryReadUnavailable)
                     controller.ensureDetailInformation(detail.subject.id)
@@ -1064,7 +1076,7 @@ internal fun AnimePlayerPane(
                 if (videoAttached) CompositionLocalProvider(LocalAnimeVideoGlassSource provides videoDockSource) {
                     AnimePlayerSurface(player, Modifier.size(frameWidth, frameHeight).background(Color.Black))
                 }
-                AnimePlaybackObservation(observations) { current ->
+                if (detail?.isLocalVideo != true) AnimePlaybackObservation(observations) { current ->
                     AnimeDanmakuOverlay(controller, current, visible = playback.owns(current) &&
                         active && !obscured && (!panelPresent || headerOverVideo) && !blockingResolution && failure == null,
                         modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 12.dp))
@@ -1092,7 +1104,9 @@ internal fun AnimePlayerPane(
                             sourceName = if (target == null) playbackSource else target.sourceName,
                             failure = failure, incident = incident, playback = playback,
                             hasAudioAlternative = hasAudioAlternative,
-                            canChooseSource = episode != null && !compactStage, canRetry = canRetry,
+                            localVideo = detail?.isLocalVideo == true,
+                            nextVideoName = controller.playingLocalQueue?.file(next?.id)?.label?.substringAfterLast('/'),
+                            canChooseSource = episode != null && !compactStage && detail?.isLocalVideo != true, canRetry = canRetry,
                             compact = videoHeight - statusTop - statusBottom < 196.dp,
                             next = next, nextUpcoming = nextUpcoming, nextLocal = next?.let { local?.containsKey(it.id) },
                             onRetry = onRetry, onSources = ::showSources, onEpisode = { chooseAdjacent(it) },
@@ -1266,7 +1280,10 @@ internal fun AnimePlayerPane(
                                 AnimeGlassIcon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(20.dp))
                             }
                             Column(Modifier.weight(1f, fill = false).padding(vertical = 3.dp)) {
-                                AnimeGlassLabel(subject?.title ?: "播放", style = MaterialTheme.typography.titleMedium.copy(
+                                val file = if (detail?.isLocalVideo == true)
+                                    controller.playingLocalQueue?.file(episode?.id) else null
+                                AnimeGlassLabel(file?.label?.substringAfterLast('/') ?: subject?.title ?: "播放",
+                                    style = MaterialTheme.typography.titleMedium.copy(
                                     fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), fontWeight = FontWeight.SemiBold),
                                     modifier = Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (episode != null) AnimePlaybackCaption(episode, delivery, showingArrival,
@@ -1367,7 +1384,7 @@ internal fun AnimePlayerPane(
                     contentAlignment = Alignment.BottomCenter) {
                     val hasTimeline = canControl && playback.hasTimeline
                     val hasNotice = resumeOffer != null || state.notice != null || playback.notice != null
-                    val canOpenSources = episode != null && !inlineWatching && (!showStage || compactStage)
+                    val canOpenSources = episode != null && detail?.isLocalVideo != true && !inlineWatching && (!showStage || compactStage)
                     val canOpenWatching = !inlineWatching && detail != null
                     val dockWidth = when {
                         desktop && (hasTimeline || hasNotice) -> 956.dp
@@ -1515,7 +1532,7 @@ internal fun AnimePlayerPane(
                 } },
                 active = active && watchPanelOpen && !obscured, rail = desktop,
                 modifier = Modifier.fillMaxWidth().height(LocalMangaWindow.current.height)
-                    .semantics { paneTitle = "选集、本集评论与简介" },
+                    .semantics { paneTitle = if (detail?.isLocalVideo == true) "本机播放列表" else "选集、本集评论与简介" },
                 queuedEpisode = queuedEpisode,
                 onClose = { watchPanelOpen = false; interact() })
         }
@@ -1624,6 +1641,24 @@ private fun AnimeWatchingPane(
     rail: Boolean, modifier: Modifier = Modifier, queuedEpisode: AnimeEpisode? = null, onClose: (() -> Unit)? = null,
 ) {
     val detail = state.detail
+    if (detail?.isLocalVideo == true) {
+        val queue = controller.playingLocalQueue?.takeIf { it.detail.subject.id == detail.subject.id } ?: return
+        val current by controller.localVideos.queue.collectAsStateWithLifecycle()
+        if (current !== queue) {
+            Column(modifier.motionInputGate(active).verticalScroll(rememberScrollState())) {
+                if (onClose != null) MotionIconButton(onClose, Modifier.align(Alignment.End).size(48.dp), tooltip = "关闭选集") {
+                    Icon(Icons.Outlined.Close, "关闭选集", Modifier.size(18.dp))
+                }
+                AnimeMessage(if (current == null) "本次列表已清空" else "本机列表已更新",
+                    "当前视频继续播放，选择文件后可切换。", action = "打开本机视频",
+                    icon = Icons.Outlined.VideoLibrary, onAction = { if (active && !state.resolving && episode != null) onSources(episode) })
+            }
+            return
+        }
+        val progress by controller.localVideos.positions.collectAsStateWithLifecycle()
+        AnimeLocalQueueRail(queue, episode, progress, active && !state.resolving, onEpisode, onClose, modifier)
+        return
+    }
     val entry = remember(detail?.subject?.id, state.library) {
         state.library.firstOrNull { it.subject.id == detail?.subject?.id }
     }
@@ -1759,6 +1794,7 @@ private fun AnimeVideoStatus(
     incident: AnimePlaybackFailure?,
     playback: AnimePlaybackChrome, hasAudioAlternative: Boolean, canChooseSource: Boolean, canRetry: Boolean,
     compact: Boolean, next: AnimeEpisode?, nextUpcoming: Boolean, nextLocal: Boolean?,
+    localVideo: Boolean, nextVideoName: String?,
     onRetry: () -> Unit, onSources: () -> Unit, onEpisode: (AnimeEpisode) -> Unit,
     onKeepPlayback: () -> Unit, canKeepPlayback: Boolean, onRestorePlayback: () -> Unit, canRestorePlayback: Boolean,
 ) {
@@ -1813,8 +1849,8 @@ private fun AnimeVideoStatus(
                     MotionButton(onClick = onRetry, shape = shape, modifier = Modifier.heightIn(min = 44.dp)) {
                         Text("重试本集")
                     }
-                    if (canChooseSource) MotionTextButton(onClick = onSources, modifier = Modifier.heightIn(min = 44.dp)) {
-                        Text("选择来源")
+                    if (canChooseSource || localVideo) MotionTextButton(onClick = onSources, modifier = Modifier.heightIn(min = 44.dp)) {
+                        Text(if (localVideo) "重新选择文件" else "选择来源")
                     }
                 } else if (canChooseSource) {
                     MotionButton(onClick = onSources, shape = shape, modifier = Modifier.heightIn(min = 44.dp)) {
@@ -1852,10 +1888,10 @@ private fun AnimeVideoStatus(
             }
         playback.phase == AnimePlayerPhase.READY && !playback.isBuffering && playback.hasVideoTracks == false ->
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                PlayerStageMessage("这条线路只有音频", null)
-                if (hasAudioAlternative) MotionTextButton(onClick = onSources,
+                PlayerStageMessage(if (localVideo) "当前文件仅检测到音频" else "这条线路只有音频", null)
+                if (hasAudioAlternative || localVideo) MotionTextButton(onClick = onSources,
                     modifier = Modifier.heightIn(min = 44.dp)) {
-                    Text("选择来源")
+                    Text(if (localVideo) "选择其他文件" else "选择来源")
                 }
             }
         showBuffering -> AnimePlaybackSurface(null, cornerRadius = 18.dp) {
@@ -1874,6 +1910,7 @@ private fun AnimeVideoStatus(
                     Icon(Icons.Outlined.SkipNext, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(5.dp))
                     Text(when {
+                        nextVideoName != null -> "播放下一集 · $nextVideoName"
                         nextUpcoming -> "查看${animeEpisodeLabel(next)} · 尚未放送"
                         nextLocal == false -> "为${animeEpisodeLabel(next)}选择来源"
                         nextLocal == true -> "离线播放${animeEpisodeLabel(next)}"

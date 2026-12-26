@@ -12,6 +12,8 @@ import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.randomUuid
 import dev.mangaflow.platform.sha256
+import dev.mangaflow.platform.sha256File
+import okio.HashingSource
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import kotlinx.atomicfu.atomic
@@ -94,6 +96,7 @@ data class DownloadEntry(
     val routingError: Boolean = false,
     val progress: DownloadProgress = DownloadProgress(),
     val postAction: ChapterDownloadPostAction? = null,
+    val canRepairLocal: Boolean = false,
 )
 
 /** One immutable publication. Only a page sample may reuse the previous directory.
@@ -164,6 +167,7 @@ internal data class DownloadRecord(
     val generation: String = randomUuid(),
     val route: DownloadRouteSnapshot? = null,
     val networkAttempts: Int = 0,
+    val localDigests: List<String> = emptyList(),
 )
 
 /** Exact prepared manifest ownership, used only to settle a cancellation at handoff. */
@@ -390,8 +394,10 @@ class DownloadStore private constructor(context: Context) {
             for (index in snapshot.pages.indices) {
                 currentCoroutineContext().ensureActive()
                 if (index % 32 == 0 && synchronized(lock) { records[id] !== snapshot }) return@withLock null
-                val file = readablePageFile(snapshot, index, pageFile(id, index))
-                if (file == null) {
+                val page = pageFile(id, index)
+                val file = readablePageFile(snapshot, index, page)
+                val digest = snapshot.localDigests.getOrNull(index)
+                if (file == null || digest != null && sha256File(page.path) != digest) {
                     missing++
                     if (examples.size < 5) examples.add(index + 1)
                 } else if (present != null) {
@@ -421,13 +427,15 @@ class DownloadStore private constructor(context: Context) {
 
     fun availableStorageBytes(): Long = root.usableSpace.coerceAtLeast(0L)
 
-    suspend fun importArchive(uri: String, mangaTitle: String, chapterTitle: String): DownloadEntry =
-        importLocalChapter(mangaTitle, chapterTitle) { staging ->
+    suspend fun importArchive(uri: String, mangaTitle: String, chapterTitle: String,
+        restore: DownloadEntry? = null): DownloadEntry =
+        importLocalChapter(mangaTitle, chapterTitle, restore) { staging ->
             extractArchive(uri, staging)
         }
 
-    suspend fun importPdf(uri: String, mangaTitle: String, chapterTitle: String): DownloadEntry =
-        importLocalChapter(mangaTitle, chapterTitle) { staging ->
+    suspend fun importPdf(uri: String, mangaTitle: String, chapterTitle: String,
+        restore: DownloadEntry? = null): DownloadEntry =
+        importLocalChapter(mangaTitle, chapterTitle, restore) { staging ->
             if (!localPdfImportSupported) throw LocalPdfImportException(LocalPdfFailure.UNAVAILABLE)
             retainReadPermission(uri)
             val source = File(staging, ".source.pdf")
@@ -444,24 +452,56 @@ class DownloadStore private constructor(context: Context) {
             pages.map { ImportedPage(it.width, it.height) }
         }
 
-    suspend fun importImages(uris: List<String>, mangaTitle: String, chapterTitle: String): DownloadEntry =
-        importLocalChapter(mangaTitle, chapterTitle) { staging ->
-            val documents = uris.distinct().map { uri ->
+    suspend fun importImages(uris: List<String>, mangaTitle: String, chapterTitle: String,
+        restore: DownloadEntry? = null): DownloadEntry =
+        importLocalChapter(mangaTitle, chapterTitle, restore) { staging ->
+            val unique = uris.distinct()
+            if (unique.size > MAX_IMPORT_PAGES) throw LocalImportFailure("一次最多导入 5000 张图片，请分批选择。")
+            val documents = unique.map { uri ->
+                currentCoroutineContext().ensureActive()
                 retainReadPermission(uri)
                 LocalDocument(uri, documentName(uri))
             }.sortedWith(compareByNatural(LocalDocument::name))
             copyDocuments(documents, staging)
         }
 
-    suspend fun importFolder(treeUri: String, mangaTitle: String, chapterTitle: String): DownloadEntry =
-        importLocalChapter(mangaTitle, chapterTitle) { staging ->
+    suspend fun importFolder(treeUri: String, mangaTitle: String, chapterTitle: String,
+        restore: DownloadEntry? = null): DownloadEntry =
+        importLocalChapter(mangaTitle, chapterTitle, restore) { staging ->
             retainReadPermission(treeUri)
             copyDocuments(collectTreeImages(treeUri), staging)
         }
 
+    internal suspend fun reviewFolder(treeUri: String): LocalFolderPlan = withContext(Dispatchers.IO) {
+        localFolderPlan(treeUri, collectTreeImages(treeUri))
+    }
+
+    internal suspend fun importReviewedFolder(folder: ReviewedFolder, mangaTitle: String, chapterTitle: String,
+        restore: DownloadEntry? = null, onProgress: (completed: Int, total: Int) -> Unit): DownloadEntry = withContext(Dispatchers.IO) {
+        require(folder.plan.totalPages in 1..MAX_IMPORT_PAGES && folder.count in 1..MAX_IMPORT_PAGES)
+        require(restore == null || folder.count == 1)
+        retainReadPermission(folder.plan.uri)
+        val chapters = folder.chapters ?: listOf(LocalFolderChapter("", chapterTitle, folder.plan.documents))
+        // The byte limit applies to the full selection, even when each folder becomes a chapter.
+        var remaining = MAX_IMPORT_BYTES
+        var first: DownloadEntry? = null
+        onProgress(0, chapters.size)
+        chapters.forEachIndexed { index, group ->
+            currentCoroutineContext().ensureActive()
+            val item = importLocalChapter(mangaTitle, group.title, restore) { staging ->
+                copyDocuments(group.documents, staging, remaining)
+            }
+            remaining -= item.downloadedBytes
+            if (first == null) first = item
+            onProgress(index + 1, chapters.size)
+        }
+        requireNotNull(first)
+    }
+
     private suspend fun importLocalChapter(
         mangaTitle: String,
         chapterTitle: String,
+        restore: DownloadEntry?,
         writePages: suspend (File) -> List<ImportedPage>,
     ): DownloadEntry = withContext(Dispatchers.IO) {
         awaitReady()
@@ -480,6 +520,14 @@ class DownloadStore private constructor(context: Context) {
             val imported = writePages(staging)
             require(imported.isNotEmpty()) { "没有找到可读取的漫画图片" }
             require(imported.size <= MAX_IMPORT_PAGES) { "图片数量超过 $MAX_IMPORT_PAGES 页" }
+
+            val digests = imported.mapIndexed { index, page ->
+                currentCoroutineContext().ensureActive()
+                // Images and archives are hashed while copying. PDF pages are produced
+                // by the platform renderer and can only be hashed after it closes them.
+                page.digest ?: sha256File(File(staging, "${index.toString().padStart(5, '0')}.img").path)
+            }
+            if (restore != null) return@withContext recoverLocalChapter(restore, staging, imported, digests)
 
             val chapterIndex = synchronized(lock) {
                 records.values.asSequence()
@@ -500,7 +548,8 @@ class DownloadStore private constructor(context: Context) {
             val pages = imported.mapIndexed { index, page ->
                 Page(index, "$LOCAL_PAGE_SCHEME$id/$index", page.width, page.height)
             }
-            val bytes = staging.listFiles().orEmpty().sumOf(File::length)
+            val bytes = staging.listFiles()?.sumOf(File::length)
+                ?: throw LocalImportFailure("无法核对已写入的图片，请检查存储空间。")
             val entry = DownloadEntry(
                 id = id,
                 manga = manga,
@@ -510,11 +559,12 @@ class DownloadStore private constructor(context: Context) {
                 totalPages = pages.size,
                 downloadedBytes = bytes,
             )
-            val record = DownloadRecord(entry, pages, emptyMap())
+            val record = DownloadRecord(entry, pages, emptyMap(), localDigests = digests)
             // Publish an import only after both its images and manifest can move into place together.
             // A process death before the rename leaves a disposable staging directory; after it, startup
             // can reconstruct the chapter from the already-complete manifest.
             writeManifest(staging, record)
+            currentCoroutineContext().ensureActive()
 
             changeChapter(id) {
                 require(!target.exists()) { "导入目标已存在，请重试" }
@@ -529,9 +579,70 @@ class DownloadStore private constructor(context: Context) {
                     publish()
                 }
             }
-            entry
+            record.publishedEntry()
         } finally {
             staging.deleteRecursively()
+        }
+    }
+
+    /** All pages have been staged and decoded before this point. Reject any different
+     * edition, order, or rendering before touching even the first original page. */
+    private suspend fun recoverLocalChapter(expected: DownloadEntry, staging: File,
+        imported: List<ImportedPage>, digests: List<String>): DownloadEntry {
+        val id = expected.id
+        val owner = currentCoroutineContext()
+        fun currentLocked(): DownloadRecord =
+            records[id]?.takeIf { record ->
+                expected.canRepairLocal && record.generation == expected.progress.generation &&
+                    record.entry.createdAt == expected.createdAt && record.entry.manga.sourceUrl == LOCAL_SOURCE_URL &&
+                    record.entry.manga.id == expected.manga.id && record.entry.chapter.id == expected.chapter.id &&
+                    record.entry.status in setOf(DownloadStatus.FAILED, DownloadStatus.COMPLETED) &&
+                    record.pages.isNotEmpty() && record.localDigests.size == record.pages.size &&
+                    id !in writers && pageTransfers.keys.none { it.id == id }
+            } ?: throw LocalImportFailure("章节状态已变，请重新选择需要修复的一话。")
+        val original = synchronized(lock) { currentLocked() }
+        if (original.localDigests != digests || original.pages.indices.any { index ->
+                val page = original.pages[index]
+                page.index != index || page.width != imported[index].width || page.height != imported[index].height
+            }) throw LocalImportFailure("原件的内容或顺序与这一话有差异，原章节未改动。")
+        // Keep the same lock order as offline inspection. The chapter lock also rules
+        // out a delayed removal or another repair committing over the same directory.
+        return validationLocks.getOrPut(id) { Mutex() }.withLock {
+            changeChapter(id) {
+                val live = synchronized(lock) { currentLocked() }
+                if (live.localDigests != original.localDigests || live.pages != original.pages)
+                    throw LocalImportFailure("章节目录已变化，请重新核对。")
+                var bytes = 0L
+                for (index in live.pages.indices) {
+                    owner.ensureActive()
+                    val target = pageFile(id, index)
+                    val metadata = FileSystem.SYSTEM.metadataOrNull(target.nativePath)
+                    if (metadata != null && (!metadata.isRegularFile || metadata.symlinkTarget != null))
+                        throw LocalImportFailure("本地章节含异常文件，请检查存储位置。")
+                    val matching = metadata != null && metadata.size?.let { it > 0L } == true &&
+                        sha256File(target.path) == digests[index]
+                    if (!matching) {
+                        val fresh = File(staging, "${index.toString().padStart(5, '0')}.img")
+                        // Each rename can only restore the exact original bytes. Interruption
+                        // leaves confirmed repairs intact and the same manifest valid for retry.
+                        if (!fresh.renameTo(target))
+                            throw LocalImportFailure("第 ${index + 1} 页未能修复，请检查文件占用后重试。")
+                    }
+                    bytes += target.length()
+                }
+                synchronized(lock) {
+                    val latest = currentLocked()
+                    val repaired = latest.copy(entry = latest.entry.copy(
+                        status = DownloadStatus.COMPLETED, completedPages = latest.pages.size,
+                        downloadedBytes = bytes, error = "", needsSourceRefresh = false,
+                        progress = latest.entry.progress.copy(failureReason = null, httpStatus = null)))
+                    save(repaired)
+                    verifiedPageFiles.keys.removeAll { it.id == id }
+                    validatedGenerations[id] = repaired.generation
+                    availablePages[id] = repaired.pages.indices.toMutableSet()
+                    records.getValue(id).publishedEntry()
+                }
+            }
         }
     }
 
@@ -550,38 +661,41 @@ class DownloadStore private constructor(context: Context) {
                     if (archive.metadata(path).isRegularFile && isImageName(path.name)) {
                         require(raw.size < MAX_IMPORT_PAGES) { "压缩包图片超过 $MAX_IMPORT_PAGES 页" }
                         val temporary = File(staging, ".raw-${raw.size.toString().padStart(5, '0')}")
-                        val copied = StorageInput(archive.source(path).buffer()).use { copyLimited(it, temporary, MAX_IMPORT_PAGE_BYTES) }
+                        val hashing = HashingSource.sha256(archive.source(path))
+                        val copied = StorageInput(hashing.buffer()).use { copyLimited(it, temporary, MAX_IMPORT_PAGE_BYTES) }
                         totalBytes += copied
-                        require(totalBytes <= MAX_IMPORT_BYTES) { "压缩包解压后超过可导入大小" }
-                        val bounds = imageBounds(temporary) ?: throw IOException("${path.name} 不是可读取的图片")
-                        raw += RawImportedPage(path.toString(), temporary, bounds.first, bounds.second)
+                        if (totalBytes > MAX_IMPORT_BYTES) throw LocalImportFailure("压缩包解压后超过 1500 MB，请拆分后重试。")
+                        val bounds = imageBounds(temporary) ?: throw LocalImportFailure("压缩包中有无法解码的图片，请检查原件。")
+                        raw += RawImportedPage(path.toString(), temporary, ImportedPage(bounds.first, bounds.second, hashing.hash.hex()))
                     }
                 }
             }
-            require(raw.isNotEmpty()) { "压缩包中没有找到漫画图片" }
+            if (raw.isEmpty()) throw LocalImportFailure("压缩包里未找到可读图片，请检查文件格式。")
             return raw.sortedWith(compareByNatural(RawImportedPage::name)).mapIndexed { index, page ->
                 val destination = File(staging, "${index.toString().padStart(5, '0')}.img")
                 if (!page.file.renameTo(destination)) throw IOException("无法整理导入图片")
-                ImportedPage(page.width, page.height)
+                page.page
             }
         } finally { source.delete() }
     }
 
-    private suspend fun copyDocuments(documents: List<LocalDocument>, staging: File): List<ImportedPage> {
+    private suspend fun copyDocuments(documents: List<LocalDocument>, staging: File,
+        byteLimit: Long = MAX_IMPORT_BYTES): List<ImportedPage> {
         require(documents.isNotEmpty()) { "没有找到可读取的漫画图片" }
         require(documents.size <= MAX_IMPORT_PAGES) { "图片数量超过 $MAX_IMPORT_PAGES 页" }
         var totalBytes = 0L
         return documents.mapIndexed { index, document ->
             currentCoroutineContext().ensureActive()
-            retainReadPermission(document.uri)
+            // The tree grant already covers every child. Individual image selections
+            // acquired their own grants during name resolution.
             val destination = File(staging, "${index.toString().padStart(5, '0')}.img")
             val input = openDocument(context, document.uri)
-            val copied = input.use { copyLimited(it, destination, MAX_IMPORT_PAGE_BYTES) }
+            val hashing = HashingSource.sha256(input.source)
+            val copied = StorageInput(hashing.buffer()).use { copyLimited(it, destination, minOf(MAX_IMPORT_PAGE_BYTES, byteLimit - totalBytes)) }
             totalBytes += copied
-            require(totalBytes <= MAX_IMPORT_BYTES) { "导入内容超过可用的大小限制" }
             val bounds = imageBounds(destination)
-                ?: throw IOException("${document.name} 不是可读取的图片")
-            ImportedPage(bounds.first, bounds.second)
+                ?: throw LocalImportFailure("第 ${index + 1} 页无法解码，请检查图片格式或重新选择。")
+            ImportedPage(bounds.first, bounds.second, hashing.hash.hex())
         }
     }
 
@@ -599,12 +713,15 @@ class DownloadStore private constructor(context: Context) {
                 if (count < 0) break
                 copied += count
                 if (pdf && copied > limit) throw LocalPdfImportException(LocalPdfFailure.TOTAL_TOO_LARGE)
-                require(copied <= limit) { "单张图片超过可导入大小" }
+                if (copied > limit) throw LocalImportFailure(when {
+                    limit == MAX_IMPORT_PAGE_BYTES -> "单张图片超过 128 MB，请缩小图片后重试。"
+                    else -> "导入总量超过 1500 MB，请分批导入。"
+                })
                 output.write(buffer, 0, count)
             }
         }
         if (pdf && copied <= 0L) throw LocalPdfImportException(LocalPdfFailure.INVALID_DOCUMENT)
-        require(copied > 0L) { "图片文件为空" }
+        if (copied <= 0L) throw LocalImportFailure("文件为空，请检查原件。")
         return copied
     }
 
@@ -744,7 +861,7 @@ class DownloadStore private constructor(context: Context) {
                             record.entry.chapter.id != expected.chapter.id || expected.progress.generation.isNotBlank() &&
                             record.generation != expected.progress.generation)) return@changeChapter DownloadCommandResult.CHANGED
                     if (record.entry.status == DownloadStatus.COMPLETED) return@changeChapter DownloadCommandResult.SAVED
-                    if (record.entry.manga.sourceUrl == LOCAL_SOURCE_URL) throw IOException("本地文件已损坏，请删除后重新导入")
+                    if (record.entry.manga.sourceUrl == LOCAL_SOURCE_URL) throw IOException("本地文件已损坏，请在下载详情核对文件并修复或另行导入")
                     if (record.entry.needsSourceRefresh || record.entry.status == DownloadStatus.RUNNING || record.entry.status == DownloadStatus.QUEUED ||
                         (!includePaused && record.entry.status == DownloadStatus.PAUSED) || expected != null && record.entry.status != expected.status)
                         return@changeChapter DownloadCommandResult.CHANGED
@@ -1269,7 +1386,7 @@ class DownloadStore private constructor(context: Context) {
                         downloadedBytes = present.sumOf { pageFile(snapshot.entry.id, it).length() },
                         status = if (current.entry.status == DownloadStatus.COMPLETED) DownloadStatus.FAILED else current.entry.status,
                         error = if (current.entry.manga.sourceUrl == LOCAL_SOURCE_URL)
-                            "本地文件已损坏，请删除后重新导入" else "本地章节不完整，继续下载可修复",
+                            "本地文件已损坏，请在下载详情核对文件并修复或另行导入" else "本地章节不完整，继续下载可修复",
                     )))
                 }
             }
@@ -1699,7 +1816,7 @@ class DownloadStore private constructor(context: Context) {
                                 downloadedBytes = presentBytes(),
                                 needsSourceRefresh = snapshot.pages.isEmpty() && snapshot.entry.manga.sourceUrl != LOCAL_SOURCE_URL,
                                 error = if (snapshot.entry.manga.sourceUrl == LOCAL_SOURCE_URL)
-                                    "本地文件已损坏，请删除后重新导入" else "本地章节不完整，继续下载可修复",
+                                    "本地文件已损坏，请在下载详情核对文件并修复或另行导入" else "本地章节不完整，继续下载可修复",
                             )))
                             active && !hasLiveWork && complete -> save(snapshot.copy(entry = snapshot.entry.copy(
                                 status = DownloadStatus.COMPLETED,
@@ -1845,10 +1962,11 @@ class DownloadStore private constructor(context: Context) {
         }
     }
 
-    private fun DownloadRecord.publishedEntry(): DownloadEntry =
-        // Local imports and older manifests still need their real generation for user actions.
-        if (entry.progress.generation == generation) entry
-        else entry.copy(progress = entry.progress.copy(generation = generation))
+    private fun DownloadRecord.publishedEntry(): DownloadEntry {
+        val repair = entry.manga.sourceUrl == LOCAL_SOURCE_URL && pages.isNotEmpty() && localDigests.size == pages.size
+        return if (entry.progress.generation == generation && entry.canRepairLocal == repair) entry
+        else entry.copy(progress = entry.progress.copy(generation = generation), canRepairLocal = repair)
+    }
 
     private fun publish(changedId: String? = null, progressOnly: Boolean = false) {
         val previous = _entries.value
@@ -1893,8 +2011,8 @@ class DownloadStore private constructor(context: Context) {
     }
 }
 
-private data class ImportedPage(val width: Int, val height: Int)
-private data class RawImportedPage(val name: String, val file: File, val width: Int, val height: Int)
+private data class ImportedPage(val width: Int, val height: Int, val digest: String? = null)
+private data class RawImportedPage(val name: String, val file: File, val page: ImportedPage)
 
 internal fun isImageName(name: String): Boolean = name.substringAfterLast('.', "").lowercase() in setOf(
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif",
@@ -1955,6 +2073,7 @@ private fun DownloadRecord.toJson() = JSONObject().apply {
     put("workId", workId)
     put("generation", generation)
     put("networkAttempts", networkAttempts)
+    if (localDigests.isNotEmpty()) put("localDigests", JSONArray(localDigests))
     put("progress", JSONObject().apply {
         put("phase", entry.progress.phase.name)
         put("phaseStartedAt", entry.progress.phaseStartedAt)
@@ -2021,6 +2140,11 @@ private fun readRecord(json: JSONObject): DownloadRecord {
         generation = json.optString("generation").ifBlank { randomUuid() },
         route = route,
         networkAttempts = json.optInt("networkAttempts").coerceIn(0, 4),
+        // Damaged or pre-upgrade optional metadata must never make a readable chapter disappear.
+        localDigests = json.optJSONArray("localDigests")?.takeIf { it.length() == pages.size && pages.size in 1..5000 }
+            ?.let { digest -> pages.indices.map { digest.opt(it) as? String ?: "" } }
+            ?.takeIf { values -> values.all { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } } }
+            .orEmpty(),
     )
 }
 

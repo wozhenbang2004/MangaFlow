@@ -195,6 +195,10 @@ internal fun NovelOfflinePane(
     onRestartDownloads: () -> Unit,
     backdrop: HazeState,
     active: Boolean,
+    importRevision: Int,
+    shelf: List<NovelBook>,
+    onRestoreShelf: (NovelBook) -> Unit,
+    onRepairLocal: ((String) -> Unit)?,
 ) {
     var index by rememberSaveable { mutableIntStateOf(0) }
     val filter = OfflineFilter.entries[index]
@@ -203,9 +207,11 @@ internal fun NovelOfflinePane(
     val listPositions = rememberSaveableStateHolder()
     val colors = MaterialTheme.colorScheme
     val installed = remember(saved, damaged) { if (damaged.isEmpty()) saved else saved + damaged }
-    val inventory = rememberNovelOfflineInventory(installed, active)
-    val imports = rememberReadingMatches(inventory.imports.orEmpty(), terms, keepPrevious = false) {
-        it.book?.searchFields("本地导入") ?: it.id.take(8)
+    val inventory = rememberNovelOfflineInventory(installed, active, importRevision)
+    val savedLocal = remember(shelf) { shelf.filter { it.sourceId == "local_novel" }.associateBy(NovelBook::id) }
+    val imports = rememberReadingMatches(inventory.imports.orEmpty(), terms, savedLocal, keepPrevious = false) {
+        val label = listOfNotNull("本地导入", it.format).joinToString(" ")
+        (it.book ?: savedLocal[it.id])?.searchFields(label) ?: "$label ${it.id.take(8)}"
     }
     val local = if (filter == OfflineFilter.ALL) imports.orEmpty() else emptyList()
     // A queued repair may still have an old unreadable archive in the index.
@@ -401,6 +407,8 @@ internal fun NovelOfflinePane(
                                 }
                             }
                             novelImportRows(local, showImports, tight, highlight, positions,
+                                shelf = savedLocal, onRestoreShelf = onRestoreShelf.takeIf { active },
+                                onRepairLocal = onRepairLocal,
                                 toggle = { expandedImports = !showImports }, onOpenBook = onOpenBook, onResume = onResume)
                             for (work in works) {
                                 val id = "${work.key.length}:${work.key}"

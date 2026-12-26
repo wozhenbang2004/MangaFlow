@@ -51,6 +51,7 @@ import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.MyLocation
@@ -192,6 +193,7 @@ internal fun NovelDetailPane(
     onFollow: () -> Unit,
     sourceLabel: (String) -> String = { it },
     onRetryVolume: (() -> Unit)? = null,
+    retryLabel: String? = "重试",
     downloadErrors: Map<String, String> = emptyMap(),
     onDownloadVolume: ((List<NovelChapter>) -> Unit)? = null,
     remoteFavorite: Boolean? = null,
@@ -439,7 +441,13 @@ internal fun NovelDetailPane(
         val narrowTools = catalogueWidth < 420.dp * scale
         val longTitles = remember(chapters) { chapters.take(24).count { it.title.length > 28 } > 5 }
         val paired = !short && catalogueWidth >= (if (longTitles) 820.dp else 658.dp) * scale
-        val compactHeader = maxWidth < 530.dp * scale
+        // Keep a way to unfollow legacy entries. The useful local action is
+        // repairing a missing page without first having to navigate to it.
+        val canFollow = !localEdition || following
+        val repair = onRetryVolume?.takeIf {
+            localEdition && chapters.isNotEmpty() && chapterError == null && refreshError == null && retryLabel != null
+        }
+        val compactHeader = maxWidth < 530.dp * scale && (canFollow || onOpenTracking != null || onOpenComments != null)
         val focusedSearch = short && searchOpen && query.isNotBlank()
         LaunchedEffect(compactHeader) { if (!compactHeader) more = false }
         val stackArtwork = (if (split) sideWidth else maxWidth) - inset * 2 < 264.dp * scale
@@ -537,7 +545,8 @@ internal fun NovelDetailPane(
             if (refreshError != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("目录更新失败 · $refreshError", Modifier.weight(1f), color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (onRetryDirectory != null) MotionTextButton(onRetryDirectory, enabled = active) { Text("重试") }
+                if (onRetryDirectory != null && retryLabel != null)
+                    MotionTextButton(onRetryDirectory, enabled = active) { Text(retryLabel) }
             }
             Spacer(Modifier.height(8.dp))
         }
@@ -615,14 +624,18 @@ internal fun NovelDetailPane(
                     if (compactHeader) Box {
                         DetailAction(Icons.Outlined.MoreHoriz, "更多作品操作", selected = more, enabled = active) { more = !more }
                         AnchoredActionMenu(more, if (!more) emptyList() else buildList {
-                            add(ActionMenuEntry(if (following) "取消追更" else "追更",
+                            if (canFollow) add(ActionMenuEntry(if (following) "取消追更" else "追更",
                                 icon = Icons.Outlined.NotificationsNone, selected = following, onClick = onFollow))
+                            if (repair != null && retryLabel != null)
+                                add(ActionMenuEntry(retryLabel, icon = Icons.Outlined.FileOpen, onClick = repair))
                             onOpenComments?.let { add(ActionMenuEntry("评论", icon = Icons.Outlined.ChatBubbleOutline, onClick = it)) }
                             onOpenTracking?.let { add(ActionMenuEntry("小说追踪", icon = Icons.Outlined.Sync, onClick = it)) }
                         }, onDismiss = { more = false }, backdrop = backdrop)
                     } else {
-                        DetailAction(Icons.Outlined.NotificationsNone,
+                        if (canFollow) DetailAction(Icons.Outlined.NotificationsNone,
                             if (following) "取消追更" else "追更", selected = following, onClick = onFollow)
+                        if (repair != null && retryLabel != null)
+                            DetailAction(Icons.Outlined.FileOpen, retryLabel, onClick = repair)
                         onOpenComments?.let { DetailAction(Icons.Outlined.ChatBubbleOutline, "评论", onClick = it) }
                         onOpenTracking?.let { DetailAction(Icons.Outlined.Sync, "小说追踪", onClick = it) }
                     }
@@ -676,7 +689,8 @@ internal fun NovelDetailPane(
                                         chapterLoading -> QuietLoading("正在读取${sourceName}目录")
                                         chapterError != null -> {
                                             val retry = onRetryVolume ?: openVolume?.let { id -> { onVolume(id) } }
-                                            EmptyMessage("章节读取失败", chapterError, "重试".takeIf { retry != null }) { retry?.invoke() }
+                                            EmptyMessage(if (localEdition) "本地目录暂时无法打开" else "章节读取失败",
+                                                chapterError, retryLabel?.takeIf { retry != null }) { retry?.invoke() }
                                         }
                                         matching == null -> QuietLoading("正在查找本卷章节")
                                         showingHistory -> EmptyMessage("阅读记录中没有匹配项", "保留当前关键词，查找整卷。",

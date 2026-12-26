@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
@@ -50,7 +51,8 @@ internal fun NovelShelf(
     library: NovelLibraryState, positions: Map<NovelBookKey, NovelCheckpoint>,
     following: Map<NovelBookKey, NovelFollowResult>, localId: String, sourceLabel: (String) -> String,
     terms: List<String>, inset: Dp, backdrop: HazeState, active: Boolean,
-    clear: () -> Unit, onImport: () -> Unit, onOpen: (NovelBook) -> Unit, onResume: (NovelCheckpoint) -> Unit,
+    clear: () -> Unit, onImport: () -> Unit, canImport: Boolean, importRevision: Int?,
+    onOpen: (NovelBook) -> Unit, onResume: (NovelCheckpoint) -> Unit,
     onRetryFollowing: (Map<NovelBookKey, NovelFollowResult>) -> Unit,
 ) {
     var filter by rememberSaveable { mutableIntStateOf(0) }
@@ -59,6 +61,17 @@ internal fun NovelShelf(
     var sorting by remember(active) { mutableStateOf(false) }
     val order = NovelShelfOrder.valueOf(sort)
     val offline = remember(library.downloads) { library.downloads.groupingBy { it.book.key }.eachCount() }
+    val context = LocalMangaContext.current
+    val localKeys = remember(library.saved, localId) {
+        library.saved.asSequence().filter { it.sourceId == localId }.map { it.key }.toSet()
+    }
+    var missing by remember(context) { mutableStateOf(emptySet<NovelBookKey>()) }
+    LaunchedEffect(context, localKeys, importRevision) {
+        if (importRevision == null) return@LaunchedEffect
+        missing = if (localKeys.isEmpty()) emptySet() else novelResult {
+            LocalNovelSource(context).missingCopies(localKeys)
+        }.getOrDefault(localKeys)
+    }
     val highlight = remember(terms) { terms.joinToString(" ") }
     val matches = rememberReadingMatches(library.saved, terms, positions, keepPrevious = false) {
         it.searchFields(sourceLabel(it.sourceId), positions[it.key]?.chapter)
@@ -71,37 +84,40 @@ internal fun NovelShelf(
     }
     val updated = remember(checks) { checks.filterValues { it.updated }.keys }
     val failed = remember(checks) { checks.filterValues { it.problem != null && !it.checking } }
-    val filters = remember { listOf("全部", "续读", "追更", "离线", "有更新", "检查失败") }
-    val counts = remember(matches, positions, library.following, offline, updated, failed.keys, localId) {
+    val filters = remember { listOf("全部", "续读", "追更", "离线", "本地", "有更新", "检查失败") }
+    val counts = remember(matches, positions, library.following, offline, updated, failed.keys, localId, missing) {
         matches?.let { books ->
             var reading = 0
             var tracked = 0
             var available = 0
+            var local = 0
             var updates = 0
             var failures = 0
             for (book in books) {
                 val key = book.key
                 if (key in positions) reading++
-                if (key in library.following) {
+                if (book.sourceId != localId && key in library.following) {
                     tracked++
                     if (key in updated) updates++
                     if (key in failed) failures++
                 }
-                if (book.sourceId == localId || key in offline) available++
+                if (book.sourceId == localId) local++
+                if ((book.sourceId == localId && key !in missing) || key in offline) available++
             }
-            listOf(books.size, reading, tracked, available, updates, failures)
+            listOf(books.size, reading, tracked, available, local, updates, failures)
         }
     }
     val visible = remember(matches, filter, order, positions.takeIf { filter == 1 || order == NovelShelfOrder.RECENT },
-        library.following.takeIf { filter == 2 }, offline.takeIf { filter == 3 }, localId,
-        updated.takeIf { filter == 4 || order == NovelShelfOrder.UPDATED }, failed.keys.takeIf { filter == 5 }) {
+        library.following.takeIf { filter == 2 }, offline.takeIf { filter == 3 }, missing.takeIf { filter == 3 }, localId,
+        updated.takeIf { filter == 5 || order == NovelShelfOrder.UPDATED }, failed.keys.takeIf { filter == 6 }) {
         val books = if (filter == 0) matches.orEmpty() else matches.orEmpty().filter { book ->
             when (filter) {
                 1 -> book.key in positions
-                2 -> book.key in library.following
-                3 -> book.sourceId == localId || book.key in offline
-                4 -> book.key in updated
-                5 -> book.key in failed
+                2 -> book.sourceId != localId && book.key in library.following
+                3 -> (book.sourceId == localId && book.key !in missing) || book.key in offline
+                4 -> book.sourceId == localId
+                5 -> book.key in updated
+                6 -> book.key in failed
                 else -> true
             }
         }
@@ -113,13 +129,14 @@ internal fun NovelShelf(
         }
     }
     if (library.saved.isEmpty()) {
-        EmptyMessage("书架还没有轻小说", "从发现页收藏作品，也可以导入本地 EPUB 或 TXT。", "导入小说", onImport)
+        EmptyMessage("书架还没有轻小说", "从发现页收藏作品，也可以一次导入多本 EPUB 或 TXT。",
+            "导入小说".takeIf { canImport }, onImport)
         return
     }
     Column(Modifier.fillMaxSize()) {
-        val showFailed = filter == 5 || library.following.isNotEmpty()
+        val showFailed = filter == 6 || library.following.any { it.sourceId != localId }
         NovelCollectionBar(if (showFailed) filters else filters.dropLast(1), filter, { filter = it }, inset, counts, active) {
-            if (filter == 5) {
+            if (filter == 6) {
                 val targets = remember(visible, failed) {
                     visible.mapNotNull { book -> failed[book.key]?.let { book.key to it } }.toMap()
                 }
@@ -152,16 +169,28 @@ internal fun NovelShelf(
                 visible.isEmpty() -> EmptyMessage(when (filter) {
                     1 -> "暂无可续读的作品"
                     2 -> "暂无追更作品"
-                    4 -> "暂无已检测到更新的作品"
-                    5 -> "当前没有检查失败的作品"
+                    4 -> if (terms.isEmpty()) "暂无本地小说" else "本地小说中没有匹配项"
+                    5 -> "暂无已检测到更新的作品"
+                    6 -> "当前没有检查失败的作品"
                     else -> "暂无离线作品"
                 }, when (filter) {
                     1 -> "阅读后可从这里回到上次的位置。"
                     2 -> "在作品详情里开启追更。"
-                    4 -> "在作品详情里开启追更后，点击书架上方的刷新按钮检查更新。"
-                    5 -> "重试中的作品可在追更里查看。"
+                    4 -> "可多选 EPUB 或 TXT。移出书架的副本可在下载页重新加入。"
+                    5 -> "在作品详情里开启追更后，点击书架上方的刷新按钮检查更新。"
+                    6 -> "重试中的作品可在追更里查看。"
                     else -> "导入本地文件，或在目录中下载章节。"
-                }, if (filter == 5) "查看追更" else "查看全部") { filter = if (filter == 5) 2 else 0 }
+                }, when {
+                    filter == 6 -> "查看追更"
+                    filter == 4 && terms.isEmpty() && canImport -> "导入小说"
+                    else -> "查看全部"
+                }) {
+                    when {
+                        filter == 6 -> filter = 2
+                        filter == 4 && terms.isEmpty() && canImport -> onImport()
+                        else -> filter = 0
+                    }
+                }
                 else -> {
                     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                     val room = maxWidth - inset * 2
@@ -185,6 +214,7 @@ internal fun NovelShelf(
                                 check?.checking == true -> "检查更新中"
                                 check?.problem != null -> check.problem
                                 check?.updated == true -> book.latest.takeIf(String::isNotBlank)?.let { "有更新 · $it" } ?: "有更新"
+                                book.key in missing -> "需重新选择原件"
                                 book.sourceId == localId -> "本地导入"
                                 count > 0 -> if (followed) "追更 · 已存 $count 章" else "已存 $count 章"
                                 followed -> "追更中"
@@ -192,7 +222,7 @@ internal fun NovelShelf(
                             }
                             val byline = listOf(book.author, sourceLabel(book.sourceId))
                                 .filter(String::isNotBlank).joinToString(" · ")
-                            val error = check?.checking != true && check?.problem != null
+                            val error = book.key in missing || check?.checking != true && check?.problem != null
                             if (list) NovelShelfLine(book, byline, highlight, note, error, position, compact, onOpen, onResume)
                             else NovelShelfCover(book, byline, highlight, note, error, position, wide, onOpen, onResume)
                         }

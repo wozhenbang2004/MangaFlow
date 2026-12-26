@@ -51,18 +51,26 @@ internal data class WebDavOperationDraft(
 /** Confirmed intent is copied before submission; these workers never capture a composable. */
 internal fun ApplicationOperations.importLocal(
     store: DownloadStore, input: LocalImportInput, mangaTitle: String, chapterTitle: String,
+    reviewed: dev.mangaflow.storage.ReviewedFolder? = null, restore: DownloadEntry? = null,
 ): ApplicationOperationHandle<DownloadEntry> {
     val acceptedInput = when (input) {
         is LocalImportInput.Images -> input.copy(uris = input.uris.toList())
         else -> input
     }
-    return submit(UserOperationKeys.LOCAL_IMPORT, ApplicationOperationKind.LOCAL_IMPORT, "导入本地漫画",
+    return submit(UserOperationKeys.LOCAL_IMPORT, ApplicationOperationKind.LOCAL_IMPORT,
+        if (restore == null) "导入本地漫画" else "修复本地章节",
         onTerminal = { releasePickedDocuments(acceptedInput.documents()) }) {
         when (acceptedInput) {
-            is LocalImportInput.Archive -> store.importArchive(acceptedInput.uri, mangaTitle, chapterTitle)
-            is LocalImportInput.Pdf -> store.importPdf(acceptedInput.uri, mangaTitle, chapterTitle)
-            is LocalImportInput.Images -> store.importImages(acceptedInput.uris, mangaTitle, chapterTitle)
-            is LocalImportInput.Folder -> store.importFolder(acceptedInput.uri, mangaTitle, chapterTitle)
+            is LocalImportInput.Archive -> store.importArchive(acceptedInput.uri, mangaTitle, chapterTitle, restore)
+            is LocalImportInput.Pdf -> store.importPdf(acceptedInput.uri, mangaTitle, chapterTitle, restore)
+            is LocalImportInput.Images -> store.importImages(acceptedInput.uris, mangaTitle, chapterTitle, restore)
+            is LocalImportInput.Folder -> if (reviewed == null) store.importFolder(acceptedInput.uri, mangaTitle, chapterTitle, restore)
+                else {
+                    require(reviewed.plan.uri == acceptedInput.uri)
+                    store.importReviewedFolder(reviewed, mangaTitle, chapterTitle, restore) { completed, count ->
+                        reportImportProgress(id, completed, count)
+                    }
+                }
         }
     }
 }

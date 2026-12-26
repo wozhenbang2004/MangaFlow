@@ -319,7 +319,7 @@ internal fun sniffAnimeVideo(file: StorageFile, fragment: Boolean = false): Stri
     return sniffAnimeBytes(bytes.copyOf(count), fragment)
 }
 
-private fun sniffAnimeBytes(bytes: ByteArray, fragment: Boolean): String {
+internal fun sniffAnimeBytes(bytes: ByteArray, fragment: Boolean): String {
     val count = bytes.size
     val text = bytes.decodeToString().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
     if (text.startsWith("#EXTM3U")) throw AnimeHlsDetected()

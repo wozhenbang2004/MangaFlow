@@ -5,6 +5,7 @@ import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.applicationContext
 import dev.mangaflow.platform.randomUuid
+import dev.mangaflow.platform.sha256
 import dev.mangaflow.platform.sha256File
 import dev.mangaflow.platform.storage.StorageFile
 import dev.mangaflow.platform.storage.filesDir
@@ -15,15 +16,75 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okio.ByteString.Companion.toByteString
+import okio.FileSystem
+import okio.SYSTEM
 
 private val localBookId = Regex("[a-f0-9]{64}")
 private val localChapterId = Regex("c[1-9][0-9]{0,4}")
 private val localImageName = Regex("i[1-9][0-9]{0,4}\\.(?:png|jpg|gif|webp|avif|bmp)")
 
-internal data class LocalNovelCopy(val id: String, val bytes: Long, val book: NovelBook?)
+private const val INDEX_LIMIT = 4 * 1024 * 1024
+private const val CHAPTER_LIMIT = 25 * 1024 * 1024
+private const val INCOMPATIBLE = "原件与已有目录或阅读位置不一致，已保留现有副本和阅读记录。"
+private const val CONTENT_STAMP = ".contents-v2"
+private val localPublication = Mutex()
+
+private fun ByteArray.contentDigest() = sha256(this).toByteString().hex()
+
+// A fixed-size receipt for the exact generated files. Source bytes alone
+// cannot establish whether all extracted chapters and images are intact.
+private fun contentStamp(bookId: String, files: Map<String, String>): String = buildString {
+    appendLine(bookId)
+    for (name in files.keys.sorted()) append(name).append(' ').appendLine(files.getValue(name))
+}.encodeToByteArray().contentDigest()
+
+private fun String.localChapterFile() = endsWith(".json") && localChapterId.matches(removeSuffix(".json"))
+
+internal data class LocalNovelCopy(
+    val id: String, val bytes: Long, val book: NovelBook?, val format: String?, val chapters: Int?,
+)
+
+internal data class LocalNovelImport(val book: NovelBook, val reused: Boolean, val repaired: Boolean)
+
+// Version 1 stored cN as both id and locator. Carry the layout with cursors
+// through portable backups, where the book index itself is intentionally absent.
+private fun chapterLocator(id: String, layout: Int) = if (layout == 1) id else "local2/$id"
+
+// Backups contain cursors but no files. On a second device the same original
+// may already have been imported with a different chapter layout.
+internal fun NovelLibraryState.requireLocalPositions(
+    key: NovelBookKey, matches: (index: Int, chapter: NovelChapter, block: Int) -> Boolean,
+) {
+    fun verify(volume: String, chapter: NovelChapter, block: Int) {
+        require(volume == "local" && localChapterId.matches(chapter.id) && block >= 0 &&
+            matches(chapter.id.drop(1).toInt() - 1, chapter, block)) { INCOMPATIBLE }
+    }
+    progress.forEach { if (it.book.key == key) verify(it.volumeId, it.chapter, it.blockIndex) }
+    chapterProgress.forEach { if (it.book.key == key) verify(it.volumeId, it.chapter, it.blockIndex) }
+    bookmarks.forEach { if (it.book.key == key) verify(it.volumeId, it.chapter, it.blockIndex) }
+}
+
+private data class LocalChapterIndex(
+    val id: String, val length: Long, val modified: Long, val count: Int, val layout: Int,
+)
+
+private fun StorageFile.localFileSize(): Long? {
+    val info = FileSystem.SYSTEM.metadataOrNull(nativePath) ?: return null
+    check(info.isRegularFile && info.symlinkTarget == null) { "本地小说文件类型异常。" }
+    return info.size ?: error("无法读取本地小说文件大小。")
+}
+
+private fun JSONObject.layout(): Int {
+    require(getInt("version") == 1) { "本地小说记录版本不受支持。" }
+    val layout = if (has("layout")) getInt("layout") else 1
+    require(layout in 1..2) { "本地小说排版版本不受支持。" }
+    return layout
+}
 
 internal class LocalNovelSource(context: PlatformContext) : NovelSource {
     override val id = "local_novel"
@@ -31,13 +92,18 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
     override val canSearch = false
     private val app = applicationContext(context)
     private val root = StorageFile(app.filesDir, "local-novels")
-    private val publication = Mutex()
+    private val lastIndex = MutableStateFlow<LocalChapterIndex?>(null)
 
     override suspend fun search(query: String, page: Int): NovelPage = NovelPage()
 
-    suspend fun importDocument(uri: String, name: String): NovelBook = withContext(Dispatchers.IO) {
-        val displayName = name.ifBlank { documentDisplayName(app, uri) }
-        val extension = when (displayName.substringAfterLast('.', "").lowercase()) {
+    suspend fun displayName(uri: String): String = withContext(Dispatchers.IO) {
+        documentDisplayName(app, uri).substringAfterLast('/').substringAfterLast('\\')
+    }
+
+    suspend fun importDocument(
+        uri: String, name: String, expectedId: String?, imported: Set<String>, snapshot: () -> NovelLibraryState,
+    ): LocalNovelImport? = withContext(Dispatchers.IO) {
+        val extension = when (name.substringAfterLast('.', "").lowercase()) {
             "epub" -> "epub"
             "txt" -> "txt"
             else -> when (documentMimeType(app, uri).substringBefore(';').lowercase()) {
@@ -46,9 +112,9 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
                 else -> error("请选择 TXT 或 EPUB 小说。")
             }
         }
-        check(root.isDirectory || root.mkdirs()) { "无法建立本地小说目录。" }
+        check(root.novelDirectoryExists() || root.mkdirs() && root.novelDirectoryExists()) { "无法建立本地小说目录。" }
         val staging = StorageFile(root, ".import-${randomUuid()}")
-        check(staging.mkdir()) { "无法准备本地小说导入。" }
+        check(!staging.exists() && staging.mkdir() && staging.novelDirectoryExists()) { "无法准备本地小说导入。" }
         try {
             val original = StorageFile(staging, "original.$extension")
             val limit = if (extension == "txt") 16L * 1024 * 1024 else 80L * 1024 * 1024
@@ -61,54 +127,195 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
                         val count = input.read(buffer)
                         if (count < 0) break
                         copied += count
-                        require(copied <= limit) { "所选小说超过导入大小限制。" }
+                        require(copied <= limit) { "${extension.uppercase()} 文件超过 ${limit / 1024 / 1024} MB。" }
                         output.write(buffer, length = count)
                     }
                 }
             }
             require(copied > 0) { "所选小说没有内容。" }
             val bookId = sha256File(original.path)
+            require(expectedId == null || expectedId == bookId) { "文件内容与原书不一致。请重新选择导入这本书时的原件。" }
+            if (bookId in imported) return@withContext null
             val destination = directory(bookId)
-            publication.withLock {
-                if (destination.isDirectory) return@withContext readDetail(bookId, destination).book
-            }
-            val fallbackTitle = displayName.substringBeforeLast('.', displayName).trim().ifBlank { "本地小说" }
-            val writer = LocalNovelWriter(staging)
-            val metadata = parseLocalNovel(original, extension, fallbackTitle, writer)
-            writer.finish(metadata)
-            currentCoroutineContext().ensureActive()
-            publication.withLock {
-                if (!destination.isDirectory && !staging.renameTo(destination)) {
-                    check(destination.isDirectory) { "无法保存本地小说，请检查可用空间。" }
-                }
-                readDetail(bookId, destination).book
+            val fallbackTitle = name.substringBeforeLast('.', name).trim().ifBlank { "本地小说" }
+            localPublication.withLock {
+                currentCoroutineContext().ensureActive()
+                publish(bookId, destination, staging, original, extension, fallbackTitle, expectedId != null, snapshot)
             }
         } finally {
-            if (staging.isDirectory) staging.deleteRecursively()
+            staging.retireNovelGeneration()
         }
     }
 
+    private suspend fun publish(
+        bookId: String, destination: StorageFile, staging: StorageFile, original: StorageFile,
+        extension: String, fallbackTitle: String, repair: Boolean, snapshot: () -> NovelLibraryState,
+    ): LocalNovelImport {
+        val key = NovelBookKey(id, bookId)
+        val exists = destination.novelDirectoryExists()
+        val oldIndex = if (exists) recoverableIndex(destination) else null
+        val oldStamp = if (exists) StorageFile(destination, CONTENT_STAMP)
+            .takeIf { it.localFileSize() == 64L }?.readText()?.takeIf(localBookId::matches) else null
+        val saved = snapshot()
+        check(!saved.readUnavailable) { "请先恢复小说阅读记录。" }
+        if (!repair && oldIndex != null && oldStamp != null && oldIndex.layout() == 2 && oldIndex.has("blocks") &&
+            intact(destination, bookId, extension, oldStamp)) {
+            val titles = oldIndex.getJSONArray("chapters")
+            val counts = oldIndex.getJSONArray("blocks")
+            snapshot().requireLocalPositions(key) { ordinal, chapter, block ->
+                ordinal < titles.length() && chapter.locator == chapterLocator(chapter.id, 2) &&
+                    chapter.title == titles.getString(ordinal) && block < counts.getString(ordinal).toInt()
+            }
+            return LocalNovelImport(readBook(bookId, destination, oldIndex), reused = true, repaired = false)
+        }
+        val previousBook = saved.saved.firstOrNull { it.key == key }
+            ?: saved.progress.firstOrNull { it.book.key == key }?.book
+            ?: saved.chapterProgress.firstOrNull { it.book.key == key }?.book
+            ?: saved.bookmarks.firstOrNull { it.book.key == key }?.book
+        val cursor = saved.chapterProgress.firstOrNull { it.book.key == key }?.chapter
+            ?: saved.progress.firstOrNull { it.book.key == key }?.chapter
+            ?: saved.bookmarks.firstOrNull { it.book.key == key }?.chapter
+        val layout = oldIndex?.layout() ?: when {
+            oldStamp != null -> 2
+            cursor != null -> if (cursor.locator == cursor.id) 1 else 2
+            exists -> 1
+            else -> 2
+        }
+        val title = oldIndex?.optString("title")?.takeIf(String::isNotBlank)
+            ?: previousBook?.title?.takeIf(String::isNotBlank) ?: fallbackTitle
+        val writer = LocalNovelWriter(staging, legacy = layout == 1)
+        val metadata = parseLocalNovel(original, extension, title, writer)
+        writer.finish(metadata, layout, extension, bookId)
+        // Read back before exposing a directory. An oversized or unreadable
+        // index must not block every future import of the same original.
+        val index = readIndex(staging)
+        readBook(bookId, staging, index)
+        val priorTitles = oldIndex?.getJSONArray("chapters")
+        if (priorTitles != null) {
+            require(priorTitles.length() == writer.titles.size &&
+                writer.titles.indices.all { priorTitles.getString(it) == writer.titles[it] }) { INCOMPATIBLE }
+        }
+        val exact = oldStamp != null && oldStamp == writer.stamp
+        // A known prior receipt that disagrees with this extraction cannot
+        // safely be replaced, even if some chapter labels still happen to match.
+        require(oldStamp == null || exact) { INCOMPATIBLE }
+        val patches = if (exists) planRepair(destination, staging, extension, oldIndex != null, exact) else emptyList()
+        val latest = snapshot()
+        check(!latest.readUnavailable) { "请先恢复小说阅读记录。" }
+        latest.requireLocalPositions(key) { ordinal, chapter, block ->
+            chapter.locator == chapterLocator(chapter.id, layout) && writer.titles.getOrNull(ordinal) == chapter.title &&
+                block < writer.blockCounts[ordinal]
+        }
+        currentCoroutineContext().ensureActive()
+        check(root.novelDirectoryExists() && destination.novelDirectoryExists() == exists) { "本地副本已变化，请重新选择。" }
+        if (!exists) {
+            check(staging.renameTo(destination)) { "无法保存本地小说，请检查可用空间。" }
+        } else {
+            // No directory replacement or deletion. Each repaired file is
+            // independently usable, with a missing/broken index published last.
+            for (patch in patches) {
+                val target = StorageFile(destination, patch.name)
+                check(target.localFileSize() == patch.length && target.lastModified() == patch.modified &&
+                    StorageFile(staging, patch.name).renameTo(target)) { "本地副本已变化或写入失败，请重新选择。" }
+            }
+        }
+        lastIndex.value = null
+        val book = readBook(bookId, destination, readIndex(destination))
+        return LocalNovelImport(book, reused = exists && patches.isEmpty(), repaired = patches.isNotEmpty())
+    }
+
+    private suspend fun intact(folder: StorageFile, bookId: String, extension: String, expected: String): Boolean {
+        val original = StorageFile(folder, "original.$extension")
+        if ((original.localFileSize() ?: 0L) !in 1L..(80L * 1024 * 1024) || sha256File(original.path) != bookId) return false
+        val files = mutableMapOf<String, String>()
+        var size = 0L
+        for (path in folder.novelChildren()) {
+            currentCoroutineContext().ensureActive()
+            val name = path.name
+            if (name != "book.json" && !name.localChapterFile() && !localImageName.matches(name)) continue
+            val file = StorageFile(path)
+            size += file.localFileSize() ?: return false
+            if (files.size > 14_000 || size > 164L * 1024 * 1024) return false
+            files[name] = sha256File(file.path)
+        }
+        return contentStamp(bookId, files) == expected
+    }
+
+    private fun recoverableIndex(folder: StorageFile): JSONObject? {
+        val file = StorageFile(folder, "book.json")
+        val length = file.localFileSize() ?: return null
+        if (length == 0L) return null
+        check(length <= INDEX_LIMIT) { "本地小说目录过大，已保留原有副本。" }
+        val text = file.readText()
+        val data = try { JSONObject(text) } catch (_: Exception) { return null }
+        // Do not interpret a newer or unknown format as a broken legacy index.
+        data.layout()
+        val chapters = data.getJSONArray("chapters")
+        require(chapters.length() in 1..10_000 && data.getString("title").isNotBlank()) { INCOMPATIBLE }
+        return data
+    }
+
+    private data class Repair(val name: String, val length: Long?, val modified: Long)
+
+    private suspend fun planRepair(
+        folder: StorageFile, staging: StorageFile, extension: String, validIndex: Boolean, exact: Boolean,
+    ): List<Repair> {
+        val candidates = staging.novelChildren().mapTo(mutableSetOf()) { it.name }
+        val changes = mutableListOf<Repair>()
+        for (path in folder.novelChildren()) {
+            currentCoroutineContext().ensureActive()
+            val name = path.name
+            val isChapter = name.localChapterFile()
+            if (name == "original.txt" || name == "original.epub") require(name == "original.$extension") { INCOMPATIBLE }
+            if (isChapter || localImageName.matches(name)) require(name in candidates) { INCOMPATIBLE }
+            if (!candidates.remove(name)) continue
+            val current = StorageFile(path)
+            val length = checkNotNull(current.localFileSize())
+            val modified = current.lastModified()
+            if (name == "book.json") {
+                if (!validIndex) changes += Repair(name, length, modified)
+                continue
+            }
+            val fresh = StorageFile(staging, name)
+            if (length == fresh.length() && sha256File(current.path) == sha256File(fresh.path)) continue
+            // Existing, readable chapter content is stronger evidence than
+            // matching titles. Do not remap it on a changed parser or edition.
+            if (isChapter && !exact && length > 0) {
+                require(length <= CHAPTER_LIMIT) { INCOMPATIBLE }
+                val content = current.readText()
+                val rows = try { JSONArray(content) } catch (_: Exception) { null }
+                require(rows == null || rows.length() == 0) { INCOMPATIBLE }
+            }
+            if (length > 0 && (name.startsWith("original.") || localImageName.matches(name) && !exact)) error(INCOMPATIBLE)
+            changes += Repair(name, length, modified)
+        }
+        for (missing in candidates) changes += Repair(missing, null, 0L)
+        return changes.sortedBy { it.name == "book.json" }
+    }
+
     override suspend fun detail(bookId: String): NovelDetail = withContext(Dispatchers.IO) {
+        check(root.novelDirectoryExists() && directory(bookId).novelDirectoryExists()) { "此设备缺少本地副本，请选择同一原件恢复。" }
         readDetail(bookId, directory(bookId))
     }
 
     override suspend fun read(bookId: String, chapter: NovelChapter): NovelDocument = withContext(Dispatchers.IO) {
         val folder = directory(bookId)
-        // Local IDs are a contiguous 1-based sequence. Turning one page does
-        // not need to allocate the whole chapter list again.
-        val count = readIndex(folder).getJSONArray("chapters").length()
-        require(localChapterId.matches(chapter.id) && chapter.id.drop(1).toInt() in 1..count) { "本地章节已不可用。" }
+        check(root.novelDirectoryExists() && folder.novelDirectoryExists()) { "此设备缺少本地副本，请选择同一原件恢复。" }
+        val index = chapterIndex(bookId, folder)
+        require(localChapterId.matches(chapter.id) && chapter.id.drop(1).toInt() in 1..index.count &&
+            chapter.locator == chapterLocator(chapter.id, index.layout)) { "本地章节与当前目录不匹配。" }
         val file = StorageFile(folder, "${chapter.id}.json")
-        require(file.isFile && file.length() in 1L..(25L * 1024 * 1024)) { "本地章节已损坏或缺失。" }
+        require((file.localFileSize() ?: 0L) in 1L..CHAPTER_LIMIT.toLong()) { "本地章节已损坏或缺失。" }
         val content = JSONArray(file.readText())
         val blocks = (0 until content.length()).map { index ->
+            if (index % 512 == 0) currentCoroutineContext().ensureActive()
             val row = content.getJSONObject(index)
             if (row.has("text")) NovelBlock.Text(row.getString("text"))
             else {
                 val name = row.getString("image")
                 require(localImageName.matches(name)) { "本地插图记录无效。" }
                 val image = StorageFile(folder, name)
-                require(image.isFile && image.length() > 0) { "本地插图缺失。" }
+                require((image.localFileSize() ?: 0L) > 0) { "本地插图缺失。" }
                 NovelBlock.Image(image.toURI())
             }
         }
@@ -116,9 +323,38 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
         NovelDocument(blocks)
     }
 
+    // A large local catalogue can be several megabytes. Keep only the last
+    // validated header while turning pages, never the documents themselves.
+    private fun chapterIndex(id: String, folder: StorageFile): LocalChapterIndex {
+        val file = StorageFile(folder, "book.json")
+        val length = file.localFileSize() ?: error("本地小说目录缺失。")
+        val modified = file.lastModified()
+        lastIndex.value?.takeIf {
+            modified > 0 && it.id == id && it.modified == modified && it.length == length
+        }?.let { return it }
+        val data = readIndex(folder)
+        return LocalChapterIndex(id, length, modified, data.getJSONArray("chapters").length(), data.layout())
+            .also { lastIndex.value = it }
+    }
+
     private fun directory(bookId: String): StorageFile {
         require(localBookId.matches(bookId)) { "本地作品标识无效。" }
         return StorageFile(root, bookId)
+    }
+
+    // Restoring a portable shelf does not copy the local files. Check just
+    // the directory and index on the shelf, never walk all chapter assets.
+    suspend fun missingCopies(keys: Set<NovelBookKey>): Set<NovelBookKey> = withContext(Dispatchers.IO) {
+        if (keys.isEmpty()) return@withContext emptySet()
+        if (!root.novelDirectoryExists()) return@withContext keys
+        keys.filterTo(mutableSetOf()) { key ->
+            currentCoroutineContext().ensureActive()
+            novelResult {
+                val dir = directory(key.id)
+                !dir.novelDirectoryExists() ||
+                    (StorageFile(dir, "book.json").localFileSize() ?: 0L) !in 1L..INDEX_LIMIT.toLong()
+            }.getOrDefault(true)
+        }
     }
 
     // Only published, content-addressed copies belong to this inventory.
@@ -128,16 +364,25 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
             currentCoroutineContext().ensureActive()
             val folder = StorageFile(path)
             val bytes = folder.novelDirectoryBytes()
-            val book = if (includeBooks) novelResult { readBook(folder.name, folder, readIndex(folder)) }.getOrNull() else null
-            LocalNovelCopy(folder.name, bytes, book)
+            if (!includeBooks) return@map LocalNovelCopy(folder.name, bytes, null, null, null)
+            novelResult {
+                val data = readIndex(folder)
+                val format = when {
+                    StorageFile(folder, "original.epub").isFile -> "EPUB"
+                    StorageFile(folder, "original.txt").isFile -> "TXT"
+                    else -> null
+                }
+                LocalNovelCopy(folder.name, bytes, readBook(folder.name, folder, data), format,
+                    data.getJSONArray("chapters").length())
+            }.getOrElse { LocalNovelCopy(folder.name, bytes, null, null, null) }
         }.sortedByDescending { it.bytes }
     }
 
     private fun readIndex(folder: StorageFile): JSONObject {
         val index = StorageFile(folder, "book.json")
-        require(index.isFile && index.length() in 1L..(4L * 1024 * 1024)) { "本地小说导入记录不可用。" }
+        require((index.localFileSize() ?: 0L) in 1L..INDEX_LIMIT.toLong()) { "本地小说导入记录不可用。" }
         val data = JSONObject(index.readText())
-        require(data.getInt("version") == 1) { "本地小说记录版本不受支持。" }
+        data.layout()
         val titles = data.getJSONArray("chapters")
         require(titles.length() in 1..10_000) { "本地小说目录无效。" }
         return data
@@ -147,7 +392,7 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
         val titles = data.getJSONArray("chapters")
         val coverName = data.optString("cover")
         val cover = coverName.takeIf(localImageName::matches)?.let { StorageFile(folder, it) }
-            ?.takeIf { it.isFile && it.length() > 0 }?.toURI().orEmpty()
+            ?.takeIf { (it.localFileSize() ?: 0L) > 0L }?.toURI().orEmpty()
         return NovelBook(id, bookId, data.getString("title"), data.optString("author"), cover,
             data.optString("summary"), latest = titles.getString(titles.length() - 1))
     }
@@ -155,7 +400,11 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
     private fun readDetail(bookId: String, folder: StorageFile): NovelDetail {
         val data = readIndex(folder)
         val titles = data.getJSONArray("chapters")
-        val chapters = List(titles.length()) { i -> NovelChapter("c${i + 1}", titles.getString(i)) }
+        val layout = data.layout()
+        val chapters = List(titles.length()) { i ->
+            val id = "c${i + 1}"
+            NovelChapter(id, titles.getString(i), chapterLocator(id, layout))
+        }
         return NovelDetail(readBook(bookId, folder, data), listOf(NovelVolume("local", "目录", chapters)))
     }
 }
@@ -167,17 +416,26 @@ internal data class LocalNovelMetadata(
     val cover: String = "",
 )
 
-internal class LocalNovelWriter(private val directory: StorageFile) {
-    private val titles = mutableListOf<String>()
+internal class LocalNovelWriter(private val directory: StorageFile, val legacy: Boolean) {
+    val titles = mutableListOf<String>()
+    val blockCounts = mutableListOf<Int>()
     private var savedImages = 0
     private var savedBytes = 0L
+    private val files = mutableMapOf<String, String>()
+    var stamp: String? = null
+        private set
+
+    private fun save(name: String, bytes: ByteArray) {
+        StorageFile(directory, name).writeBytes(bytes)
+        if (!legacy) files[name] = bytes.contentDigest()
+    }
 
     fun image(bytes: ByteArray, extension: String): String {
         require(bytes.isNotEmpty() && savedImages < 4_000) { "EPUB 插图数量或大小超出限制。" }
         val name = "i${++savedImages}.$extension"
         require(localImageName.matches(name)) { "EPUB 插图格式不受支持。" }
         reserve(bytes.size)
-        StorageFile(directory, name).writeBytes(bytes)
+        save(name, bytes)
         return name
     }
 
@@ -190,19 +448,28 @@ internal class LocalNovelWriter(private val directory: StorageFile) {
                 is NovelBlock.Image -> JSONObject().put("image", it.url)
             }
         }).toString().encodeToByteArray()
-        require(content.size <= 25 * 1024 * 1024) { "章节正文超过导入大小限制。" }
+        require(content.size <= CHAPTER_LIMIT) { "章节正文超过导入大小限制。" }
         val number = titles.size + 1
         reserve(content.size)
-        StorageFile(directory, "c$number.json").writeBytes(content)
+        save("c$number.json", content)
+        blockCounts += blocks.size
         titles += title.trim().take(300).ifBlank { "第 $number 节" }
     }
 
-    fun finish(metadata: LocalNovelMetadata) {
+    fun finish(metadata: LocalNovelMetadata, layout: Int, extension: String, bookId: String) {
         require(titles.isNotEmpty()) { "文件里没有可阅读的章节。" }
         val index = JSONObject().put("version", 1).put("title", metadata.title.take(300))
             .put("author", metadata.author.take(300)).put("summary", metadata.summary.take(4_000))
             .put("cover", metadata.cover).put("chapters", JSONArray(titles))
-        StorageFile(directory, "book.json").writeText(index.toString())
+            .put("layout", layout).put("format", extension).put("blocks", JSONArray(blockCounts.map { it.toString() }))
+        val bytes = index.toString().encodeToByteArray()
+        require(bytes.size <= INDEX_LIMIT) { "章节目录超过 4 MB，请拆分后导入。" }
+        save("book.json", bytes)
+        if (!legacy) {
+            val digest = contentStamp(bookId, files)
+            StorageFile(directory, CONTENT_STAMP).writeText(digest)
+            stamp = digest
+        }
     }
 
     private fun reserve(size: Int) {
