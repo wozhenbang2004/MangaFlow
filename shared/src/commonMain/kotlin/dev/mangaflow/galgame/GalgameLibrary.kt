@@ -709,19 +709,23 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     suspend fun recordHost(receipt: GalHostReceipt) {
         val first = receipt.firstFrameAt ?: return
         val pending = pendingGalHostSessions(context, receipt.gameId)
-        mutate { current -> current.map { entry ->
-            if (entry.id != receipt.gameId) entry else {
-                val alreadyCounted = entry.hostCounters[receipt.sessionId] ?:
-                    (if (entry.lastHostSession == receipt.sessionId) entry.lastHostMillis else 0L)
-                val active = maxOf(receipt.activeMillis, alreadyCounted)
-                // Keep per-session offsets until the receipt store acknowledges the library write.
-                // This also handles alternating unfinished sessions and a changed device clock.
-                val counters = entry.hostCounters.filterKeys { it in pending } + (receipt.sessionId to active)
-                entry.copy(lastOpenedAt = maxOf(entry.lastOpenedAt, first), lastHostSession = receipt.sessionId,
-                    lastHostMillis = active, hostCounters = counters, playtimeMillis = entry.playtimeMillis +
-                        (active - alreadyCounted).coerceAtMost(Long.MAX_VALUE - entry.playtimeMillis))
+        mutate { current ->
+            // A removed record must not acknowledge a pending receipt as persisted.
+            check(current.any { it.id == receipt.gameId }) { "这部游戏已移出游戏库。" }
+            current.map { entry ->
+                if (entry.id != receipt.gameId) entry else {
+                    val alreadyCounted = entry.hostCounters[receipt.sessionId] ?:
+                        (if (entry.lastHostSession == receipt.sessionId) entry.lastHostMillis else 0L)
+                    val active = maxOf(receipt.activeMillis, alreadyCounted)
+                    // Keep per-session offsets until the receipt store acknowledges the library write.
+                    // This also handles alternating unfinished sessions and a changed device clock.
+                    val counters = entry.hostCounters.filterKeys { it in pending } + (receipt.sessionId to active)
+                    entry.copy(lastOpenedAt = maxOf(entry.lastOpenedAt, first), lastHostSession = receipt.sessionId,
+                        lastHostMillis = active, hostCounters = counters, playtimeMillis = entry.playtimeMillis +
+                            (active - alreadyCounted).coerceAtMost(Long.MAX_VALUE - entry.playtimeMillis))
+                }
             }
-        } }
+        }
     }
 
     suspend fun updateAndroidInspection(id: String, folder: GalFolder) = mutate { current ->

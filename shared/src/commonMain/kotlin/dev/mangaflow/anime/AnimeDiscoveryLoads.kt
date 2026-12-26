@@ -11,7 +11,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /** Each visible list projects its own source pages. A provider owns its own cursor and retry. */
@@ -31,7 +34,9 @@ internal class AnimeDiscoveryLoads(
         var retryRequest: RetryRequest? = null
         var retryAfterVisit: Long? = null
         var revalidatePages = 1
-        var refreshVisit: Long? = null
+        // A route-less preview or an interrupted replacement is not a verified range.
+        var verifiedRange = false
+        var refreshRequired = false
         var job: Job? = null
         var recovery: Job? = null
         var nextCachedPage: Deferred<AnimeCachedDiscoveryPage?>? = null
@@ -57,15 +62,19 @@ internal class AnimeDiscoveryLoads(
         val leaving = previous.keys - visibleFeeds.keys
         leaving.forEach { key ->
             slots[key]?.let { slot ->
+                var changed = false
                 slot.sources.forEach { source ->
                     source.nextCachedPage?.cancel()
                     source.nextCachedPage = null
                     source.recovery?.cancel()
                     source.recovery = null
-                    source.feed = source.feed.copy(retryScheduled = false,
-                        retryAttempt = source.feed.retryAttempt.takeIf { source.job?.isActive == true } ?: 0)
+                    val attempt = source.feed.retryAttempt.takeIf { source.job?.isActive == true } ?: 0
+                    if (source.feed.retryScheduled || attempt != source.feed.retryAttempt) {
+                        source.feed = source.feed.copy(retryScheduled = false, retryAttempt = attempt)
+                        changed = true
+                    }
                 }
-                publish(key, slot)
+                if (changed) publish(key, slot)
             }
         }
     }
@@ -101,16 +110,15 @@ internal class AnimeDiscoveryLoads(
         slot.sources.forEach { source ->
             val feed = source.feed
             val routeChanged = source.requested && source.route != routeFor(source.query)
-            val visit = visibleFeeds[key]?.visit
-            val revalidate = visit != null && visit != source.refreshVisit
-            source.refreshVisit = visit
             val needsFetch = when {
                 routeChanged -> true
                 source.job?.isActive == true -> false
+                source.query.calendar && feed.fetchedAt?.let { !repository.isCurrentWeek(it) } == true -> true
                 feed.error != null || feed.moreError != null -> false
-                else -> revalidate || feed.fetchedAt?.let { !repository.isFresh(source.query, it) } != false
+                else -> !source.verifiedRange || feed.fetchedAt?.let { !repository.isFresh(source.query, it) } != false
             }
-            if (needsFetch) load(key, slot, source, append = false, force = revalidate,
+            if (needsFetch) load(key, slot, source, append = false,
+                force = routeChanged || source.refreshRequired || (source.verifiedRange && feed.page > 1),
                 preserveRange = !routeChanged && feed.items.isNotEmpty() && feed.page > 1)
             else scheduleRecovery(key, slot, source)
         }
@@ -192,8 +200,9 @@ internal class AnimeDiscoveryLoads(
         val routeResult = runCatching { repository.route(query) }
         val route = routeResult.getOrNull()
         val routeChanged = source.requested && source.route != route
-        val paging = append && !routeChanged
-        val before = if (routeChanged) AnimeDiscoveryFeed(query) else source.feed
+        val previousWeek = query.calendar && source.feed.fetchedAt?.let { !repository.isCurrentWeek(it) } == true
+        val paging = append && !routeChanged && !previousWeek
+        val before = if (routeChanged || previousWeek) AnimeDiscoveryFeed(query) else source.feed
         val page = if (paging) before.page.toLong() + 1 else 1L
         val lastPage = if (!paging && !routeChanged && preserveRange) before.page.coerceAtLeast(1).toLong() else page
         val reopening = recoveryRequest != null && source.recoveryAttempts >= RETRY_DELAYS.size
@@ -212,7 +221,11 @@ internal class AnimeDiscoveryLoads(
         source.requested = true
         source.route = route
         source.retryAt = null
-        if (!paging) source.revalidatePages = lastPage.toInt()
+        if (!paging) {
+            source.revalidatePages = lastPage.toInt()
+            source.verifiedRange = false
+            source.refreshRequired = force
+        }
         source.recovery?.cancel()
         source.recovery = null
         source.job?.cancel()
@@ -232,10 +245,17 @@ internal class AnimeDiscoveryLoads(
             try {
                 require(page in 1..Int.MAX_VALUE.toLong()) { "分页位置已超出来源支持范围。" }
                 val cached = when {
-                    prepared != null -> prepared.await()
+                    prepared != null -> try {
+                        prepared.await()
+                    } catch (_: CancellationException) {
+                        // Prefetch is optional. Only cancellation of this page request is terminal.
+                        currentCoroutineContext().ensureActive()
+                        null
+                    }
                     !paging && before.items.isEmpty() -> repository.cachedPage(query, page.toInt(), route)
                     else -> null
                 }
+                currentCoroutineContext().ensureActive()
                 if (!ownsRequest()) return@launch
                 val fresh = cached?.takeIf { !force && repository.canReuse(it, query, page.toInt(), route) }?.value
                 if (!paging && fresh == null && cached != null) {
@@ -256,32 +276,41 @@ internal class AnimeDiscoveryLoads(
                     replacement += result.items
                     fetchedAt = minOf(fetchedAt, result.fetchedAt)
                 }
+                currentCoroutineContext().ensureActive()
                 update { feed ->
                     val items = if (paging) feed.items + result.items else replacement
                     feed.copy(items = items.distinctBy { it.key }, page = result.page, hasMore = result.hasMore,
                         loading = false, loadingMore = false, error = null, moreError = null,
                         retryScheduled = false, retryAttempt = 0,
-                        fetchedAt = if (paging) feed.fetchedAt else fetchedAt)
+                        fetchedAt = if (paging) minOf(feed.fetchedAt ?: fetchedAt, fetchedAt) else fetchedAt)
                 }
                 if (ownsRequest()) {
+                    source.verifiedRange = true
+                    source.refreshRequired = false
+                    if (query.calendar) {
+                        // Every weekday is a projection of one weekly response. A refreshed
+                        // week supersedes older retained day lists and their failure states.
+                        retained.entries.removeAll { (identity, saved) ->
+                            identity.query.calendar && saved.sources.any {
+                                it.feed.fetchedAt != fetchedAt || it.feed.error != null
+                            }
+                        }
+                    }
                     source.revalidatePages = 1
                     source.retryRequest = null
                     source.retryAt = null
                     source.retryAfterVisit = null
                     source.recoveryAttempts = 0
                 }
-            } catch (cancel: CancellationException) {
-                cancelled = true
-                if (ownsRequest()) {
-                    source.retryAt = null
-                    source.retryRequest = null
-                    source.retryAfterVisit = null
-                }
-                update { it.copy(loading = false, loadingMore = false, retryScheduled = false, retryAttempt = 0) }
-                throw cancel
             } catch (failure: Exception) {
+                if (!currentCoroutineContext().isActive) {
+                    cancelled = true
+                    update { it.copy(loading = false, loadingMore = false, retryScheduled = false, retryAttempt = 0) }
+                    currentCoroutineContext().ensureActive()
+                }
                 if (!ownsRequest()) return@launch
-                val message = failure.message ?: "这一栏暂未取得，可单独重试。"
+                val message = if (failure is CancellationException) "来源中断了读取，请重试。"
+                    else failure.message ?: "这一栏暂未取得，可单独重试。"
                 rememberRecovery(key, source, RetryRequest(page, paging, lastPage, message), failure)
                 update { it.copy(loading = false, loadingMore = false,
                     error = if (paging) it.error else message, moreError = message.takeIf { paging },
@@ -290,8 +319,9 @@ internal class AnimeDiscoveryLoads(
                 prepared?.cancel()
                 if (source.generation == request) {
                     source.job = null
-                    if (!cancelled && slots[key] === slot && slot.cacheEpoch != repository.cacheEpoch &&
-                        currentFeed(key)?.query == slot.query && visibleFeeds[key]?.query == slot.query) ensure(key)
+                    if (!cancelled && slots[key] === slot && currentFeed(key)?.query == slot.query &&
+                        visibleFeeds[key]?.query == slot.query &&
+                        (slot.cacheEpoch != repository.cacheEpoch || routeFor(query) != route)) ensure(key)
                     else if (!cancelled && ownsRequest()) scheduleRecovery(key, slot, source)
                 }
             }
@@ -337,7 +367,11 @@ internal class AnimeDiscoveryLoads(
             try {
                 delay((deadline - monotonicTimeMillis()).coerceAtLeast(1L))
                 if (slots[key] === slot && currentFeed(key)?.query == slot.query && source.generation == generation &&
-                    source.route == routeFor(source.query) && source.retryRequest === retry && visibleFeeds[key] === view) {
+                    source.retryRequest === retry && visibleFeeds[key] === view) {
+                    if (slot.cacheEpoch != repository.cacheEpoch || source.route != routeFor(source.query)) {
+                        ensure(key)
+                        return@launch
+                    }
                     source.recovery = null
                     source.feed = source.feed.copy(retryScheduled = false, retryAttempt = 0)
                     publish(key, slot)

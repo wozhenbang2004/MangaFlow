@@ -158,6 +158,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
             val document = cache.read(browseKey(query, page, selectedRoute)) ?: return@withContext null
             if (freshOnly && !cache.isFresh(document, browseKind(query))) return@withContext null
             val result = decodeBrowse(document.text, page) ?: return@withContext null
+            if (freshOnly && !cache.isFresh(result.fetchedAt, browseKind(query))) return@withContext null
             checkScope(selectedRoute, generation, catalogue = true)
             AnimeCachedDiscoveryPage(result, document.savedAt, selectedRoute)
         }
@@ -169,7 +170,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
         val key = browseKey(query, page, requestedRoute)
         checkScope(requestedRoute, generation, catalogue = true)
         if (!forceRefresh) cache.read(key)?.takeIf { cache.isFresh(it, browseKind(query)) }
-            ?.let { decodeBrowse(it.text, page) }?.let {
+            ?.let { decodeBrowse(it.text, page) }?.takeIf { cache.isFresh(it.fetchedAt, browseKind(query)) }?.let {
                 checkScope(requestedRoute, generation, catalogue = true)
                 return@withContext it
             }

@@ -30,6 +30,8 @@ data class BrowseSnapshot(
     val sourceNextPages: Map<String, Int> = emptyMap(),
     val sourceChoiceIds: Set<String> = emptySet(),
     val searchSources: Map<String, FederatedSearchSource> = emptyMap(),
+    // Only complete native discovery snapshots carry the source and route revisions.
+    val discoveryRevision: String? = null,
 )
 
 internal enum class BrowseCachePartition(val folder: String, val owner: String, val maxItems: Int) {
@@ -170,7 +172,9 @@ class BrowseCache internal constructor(context: Context, private val partition: 
                         }
                     }.orEmpty()
                     BrowseSnapshot(key, items, page, json.getBoolean("hasMore"), updatedAt,
-                        matches, nextPages, choices, searchSources).takeIf(::withinBounds)
+                        matches, nextPages, choices, searchSources,
+                        if (json.has("discoveryRevision")) json.getString("discoveryRevision") else null)
+                        .takeIf(::withinBounds)
                 }.getOrNull()
                 if (snapshot == null) {
                     if (automaticCleanup) { AtomicFile(file).delete(); ownedFiles.changed(file.name) }
@@ -209,6 +213,7 @@ class BrowseCache internal constructor(context: Context, private val partition: 
             put("version", VERSION)
             put("key", snapshot.key)
             put("updatedAt", snapshot.updatedAt)
+            snapshot.discoveryRevision?.let { put("discoveryRevision", it) }
             put("page", snapshot.page)
             put("hasMore", snapshot.hasMore)
             put("items", JSONArray(snapshot.items.map(::writeCachedManga)))

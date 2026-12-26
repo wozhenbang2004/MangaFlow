@@ -79,11 +79,24 @@ import kotlin.math.roundToInt
 private const val FEATURED_PREVIEW = 6
 private const val WATCH_HISTORY_PREVIEW = 8
 
+/** Only an explicit jump to today overrides the saved day and its previous return target. */
+internal fun AnimeDiscoveryScrolls.openToday(controller: AnimeController) {
+    val calendar = AnimeDiscoveryTab.CALENDAR
+    val key = animeDiscoveryFeedKey(calendar)
+    val query = (controller.state.value.discoveryFeeds[key]?.query ?: AnimeDiscoveryQuery(calendar = true))
+        .copy(weekday = localToday().dayOfWeek.isoDayNumber)
+    val target = grid(key, query)
+    returnTargets.remove(target)
+    target.requestScrollToItem(0)
+    controller.configureDiscovery(calendar, query)
+}
+
 @Composable
 internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController, backdrop: HazeState,
     scrolls: AnimeDiscoveryScrolls, onOpenItem: (AnimeDiscoveryItem) -> Unit,
     workActions: AnimeWorkActions, active: Boolean,
     onResume: (AnimeLibraryEntry) -> Unit, onOpenHistory: () -> Unit,
+    onEpisodeHistory: (AnimeLibraryEntry) -> Unit,
     contentBottomPadding: Dp, contentTopPadding: Dp,
     onOpenSchedule: (() -> Unit)? = null, onOpenRanking: (() -> Unit)? = null) {
     val ratings = LocalAnimeRatings.current
@@ -98,7 +111,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
         when (tab) {
             AnimeDiscoveryTab.HOME -> AnimeDiscoveryHome(state, controller, backdrop, scrolls, contentBottomPadding, contentTopPadding,
                 onOpen = onOpenItem, onScores = ::openScores, workActions = workActions,
-                onResume = onResume, onOpenHistory = onOpenHistory,
+                onResume = onResume, onOpenHistory = onOpenHistory, onEpisodeHistory = onEpisodeHistory,
                 onOpenSchedule = onOpenSchedule, onOpenRanking = onOpenRanking,
                 active = browseActive && state.discoveryTab == tab)
             AnimeDiscoveryTab.SOURCES -> Unit
@@ -132,7 +145,11 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                     (feed.fetchedAt != null || feed.page > 0 || feed.items.isNotEmpty()) &&
                     feed.fetchedAt?.let { localDateAt(it).animeWeekStart() } != calendarDate.animeWeekStart()
                 // The endpoint supplies weekdays, not dates. Never relabel a cached prior
-                // week's rows as this week's. Refresh is explicit if the saved feed is stale.
+                // week's rows as this week's, including when the screen stays open across midnight.
+                if (tabActive && staleWeek && feed != null && !feed.loading) LaunchedEffect(calendarDate, feed.query) {
+                    if (ownsCurrentFeed() && controller.state.value.discoveryFeeds[key]?.fetchedAt == feed.fetchedAt)
+                        controller.ensureDiscovery()
+                }
                 val visibleFeed = if (staleWeek && feed != null) feed.copy(items = emptyList(), hasMore = false,
                     error = if (feed.loading) null else feed.error ?: "上次记录不是本周番表，请刷新。") else feed
                 // Controls scroll with the works; only workspace navigation stays floating.
@@ -149,6 +166,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                             seasonQuery = state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.SEASON)]?.query,
                             calendarQuery = state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.CALENDAR)]?.query,
                             active = tabActive, filtersOpen = showFilters,
+                            onToday = { if (ownsCurrentFeed() && !showFilters) scrolls.openToday(controller) },
                             onOpenFilters = { if (ownsCurrentFeed()) showFilters = true },
                             onConfigure = { nextTab, query ->
                                 val live = controller.state.value
@@ -244,6 +262,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
     scrolls: AnimeDiscoveryScrolls, contentBottomPadding: Dp, contentTopPadding: Dp, onOpen: (AnimeDiscoveryItem) -> Unit,
     onScores: (AnimeDiscoveryItem) -> Unit, workActions: AnimeWorkActions,
     onResume: (AnimeLibraryEntry) -> Unit, onOpenHistory: () -> Unit,
+    onEpisodeHistory: (AnimeLibraryEntry) -> Unit,
     onOpenSchedule: (() -> Unit)?, onOpenRanking: (() -> Unit)?, active: Boolean) {
     val key = animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME)
     val feed = state.discoveryFeeds[key]
@@ -280,14 +299,15 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
                     discoveryItem = rated)
             }.toList()
     }
-    val recent = remember(state.library, state.libraryReadUnavailable, overview) {
+    val recent = remember(state.library, state.libraryReadUnavailable, state.dismissedResume, state.detail, controller, overview) {
         if (!overview || state.libraryReadUnavailable) emptyList() else {
             // Only the first eight slots are visible. Preserve library order on equal timestamps.
             val latest = ArrayList<AnimeLibraryEntry>(WATCH_HISTORY_PREVIEW)
             for (entry in state.library) {
                 val resume = entry.resume ?: continue
-                if (!resume.belongsToWatchHistory(entry.subject.id)) continue
                 val position = latest.indexOfFirst { (it.resume?.updatedAt ?: 0L) < resume.updatedAt }
+                if (position < 0 && latest.size == WATCH_HISTORY_PREVIEW) continue
+                if (!state.canContinueWatching(entry, controller)) continue
                 if (position < 0) {
                     if (latest.size < WATCH_HISTORY_PREVIEW) latest.add(entry)
                 } else {
@@ -297,6 +317,12 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
             }
             latest
         }
+    }
+    fun currentContinuation(entry: AnimeLibraryEntry): AnimeLibraryEntry? {
+        val live = controller.state.value
+        if (!ownsHome() || !contentActive || live.libraryRestoreEpoch != state.libraryRestoreEpoch) return null
+        return live.library.firstOrNull { it.subject.id == entry.subject.id && it.resume == entry.resume }
+            ?.takeIf { live.canContinueWatching(it, controller) }
     }
     AnimeDiscoveryFeedGrid(key, feed, state.discoveryColumns, scrolls, contentBottomPadding,
         modifier = Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(contentActive), active = contentActive,
@@ -310,18 +336,19 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
         onPreparePage = { if (ownsHome()) controller.prepareCachedDiscoveryPage(key) },
         onClearTag = { configure(query.withTags(emptyList())) },
         featured = featured, contentTopPadding = contentTopPadding,
+        reserveFeatured = overview && (feed == null || (feed.items.isEmpty() && feed.error == null &&
+            feed.retryAttempt == 0 && (feed.loading || feed.page == 0))),
         watchShelf = if (recent.isEmpty()) null else {
             { AnimeDiscoveryWatchShelf(recent, scrolls.watchHistory, contentActive, onOpenHistory,
-                continuationLabel = { entry -> animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id)) },
-                onResume = { entry ->
-                    val live = controller.state.value
-                    if (ownsHome() && !live.libraryReadUnavailable)
-                        live.library.firstOrNull { it.subject.id == entry.subject.id && it.resume == entry.resume }?.let(onResume)
-                }) }
+                continuationLabel = { entry -> animeContinuationLabel(entry, controller) },
+                onEpisodeHistory = { entry -> currentContinuation(entry)?.let(onEpisodeHistory) },
+                onResume = { entry -> currentContinuation(entry)?.let(onResume) }) }
         },
         homeShortcuts = if (onOpenSchedule == null && onOpenRanking == null) null else ({
             AnimeHomeDiscoveryShortcuts(state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.CALENDAR)],
-                animeCalendarToday(contentActive), contentActive, onOpenSchedule, onOpenRanking)
+                animeCalendarToday(contentActive), contentActive,
+                onOpenSchedule?.let { open -> { if (ownsHome() && !showFilters) open() } },
+                onOpenRanking?.let { open -> { if (ownsHome() && !showFilters) open() } })
         }),
         catalogueHeader = { gridWidth ->
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -563,7 +590,7 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
     onOpen: (AnimeDiscoveryItem) -> Unit, onScores: (AnimeDiscoveryItem) -> Unit,
     workActions: AnimeWorkActions, onRefresh: () -> Unit,
     onRetry: () -> Unit, onMore: () -> Unit, onPreparePage: () -> Unit, onClearTag: () -> Unit, onShowFullWeek: (() -> Unit)? = null,
-    featured: List<AnimeFeaturedEntry> = emptyList(),
+    featured: List<AnimeFeaturedEntry> = emptyList(), reserveFeatured: Boolean = false,
     watchShelf: (@Composable () -> Unit)? = null, homeShortcuts: (@Composable () -> Unit)? = null,
     catalogueHeader: (@Composable (Dp) -> Unit)? = null,
     contentTopPadding: Dp = 0.dp, calendarDate: LocalDate? = null) {
@@ -572,7 +599,12 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
     // A temporary empty/loading layout must not clamp that saved position to its single status row.
     val loadingScroll = remember(key, feed?.query) { LazyGridState() }
     val hasWorks = feed?.items?.isNotEmpty() == true
-    val scroll = if (hasWorks) retainedScroll else loadingScroll
+    val coldStart = remember(retainedScroll, reserveFeatured) {
+        retainedScroll.firstVisibleItemIndex == 0 && retainedScroll.firstVisibleItemScrollOffset == 0 &&
+            retainedScroll !in scrolls.returnTargets
+    }
+    val scroll = if (hasWorks || (reserveFeatured && coldStart)) retainedScroll else loadingScroll
+    val gallery = reserveFeatured || featured.isNotEmpty()
     // Treat a change of broadcast period as a filter. Enter once with the first usable batch,
     // and never pull a header that was already visible during a cold load back out of view.
     val destination = if (key == animeDiscoveryFeedKey(AnimeDiscoveryTab.SEASON))
@@ -676,7 +708,7 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
         val readableWidth = gridWidth - inset * 2
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val viewportHeight = maxHeight
-        val wideFeature = featured.isNotEmpty() && readableWidth >= 600.dp * fontScale &&
+        val wideFeature = gallery && readableWidth >= 600.dp * fontScale &&
             viewportHeight - contentTopPadding >= 190.dp * fontScale
         // Reserve a real next action below the recommendation, including on a windowed desktop.
         // Measure against the space left by the shell. The carousel still owns its navigation inset.
@@ -701,18 +733,19 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                 top = if (wideFeature) 0.dp else contentTopPadding + 4.dp, bottom = contentBottomPadding),
             horizontalArrangement = Arrangement.spacedBy(animeDiscoveryGap(columns)),
             verticalArrangement = Arrangement.spacedBy(when {
-                platformKind == PlatformKind.ANDROID && featured.isNotEmpty() && !wideFeature -> 10.dp
+                platformKind == PlatformKind.ANDROID && gallery && !wideFeature -> 10.dp
                 columns == 1 -> 9.dp
                 desktop -> 20.dp
                 columns >= 4 -> 13.dp
                 else -> 16.dp
             })) {
-            if (featured.isNotEmpty()) item(key = "featured", span = { GridItemSpan(maxLineSpan) }) {
+            if (gallery) item(key = "featured", span = { GridItemSpan(maxLineSpan) }) {
                 AnimeFeaturedCarousel(featured, active = active, visible = active && galleryInView, arrival = arrival,
                     selectedKey = scrolls.featuredKey, onSelected = { scrolls.featuredKey = it },
                     onOpenScores = { entry -> if (active) onScores(entry.discoveryItem) },
                     onOpen = { entry -> if (active) onOpen(entry.discoveryItem) },
                     wide = wideFeature, navigationInset = if (wideFeature) contentTopPadding else 0.dp,
+                    pendingCount = if (reserveFeatured) FEATURED_PREVIEW else 0,
                     viewportHeight = heroBudget + if (wideFeature) contentTopPadding else 0.dp)
             }
             if (watchShelf != null) item(key = "continue-watching", span = { GridItemSpan(maxLineSpan) }) {
@@ -983,7 +1016,7 @@ private val useAnimeBroadcastDial: Boolean
 @Composable
 private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDate,
     seasonQuery: AnimeDiscoveryQuery?, calendarQuery: AnimeDiscoveryQuery?, active: Boolean,
-    filtersOpen: Boolean, onOpenFilters: () -> Unit,
+    filtersOpen: Boolean, onOpenFilters: () -> Unit, onToday: () -> Unit,
     onConfigure: (AnimeDiscoveryTab, AnimeDiscoveryQuery) -> Unit, gridActions: @Composable () -> Unit,
     weekdayList: Boolean = false) {
     val current = today.animeQuarterIndex()
@@ -1068,6 +1101,8 @@ private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDat
             onReset = { onConfigure(AnimeDiscoveryTab.SEASON, season.clearCatalogueFilters(keepPeriod = true)) })
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (inWeek) {
+                if (calendar.weekday != today.dayOfWeek.isoDayNumber)
+                    AnimeBroadcastAction("回到今天", enabled, onToday)
                 if (calendar.weekday != null) AnimeBroadcastAction("查看全周", enabled) { openWeek(null) }
                 AnimeBroadcastAction("看本季番单", enabled) { openQuarter(current) }
             } else if (selected == current) {

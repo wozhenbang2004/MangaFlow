@@ -314,6 +314,21 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         if (progress == null) before else before.copy(dismissedResume = before.dismissedResume + (subjectId to progress.updatedAt))
     }
 
+    /** Visibility belongs to one checkpoint. Playback, history removal or a restore may race a sheet action. */
+    suspend fun setResumeHidden(subjectId: String, expected: AnimeWatchProgress, restoreEpoch: Long, hidden: Boolean) =
+        update { before ->
+            val entry = before.entries[subjectId]
+            check(!before.readUnavailable && before.restoreEpoch == restoreEpoch &&
+                entry != null && entry.subject.id == subjectId && entry.resume == expected && expected.episodeId.isNotBlank() &&
+                (expected.subjectId.isBlank() || expected.subjectId == subjectId) &&
+                expected.updatedAt > (before.clearedHistoryAt[subjectId] ?: -1L)) {
+                "观看进度已变化，请按最新记录重试。"
+            }
+            val dismissed = if (hidden) before.dismissedResume + (subjectId to expected.updatedAt)
+                else before.dismissedResume - subjectId
+            before.copy(dismissedResume = dismissed)
+        }
+
     suspend fun clearWatchHistory(subjectId: String, removeEntry: Boolean = false,
         isCurrent: () -> Boolean = { true }) = update { before ->
         check(isCurrent()) { "观看记录已变化，新的观看记录已保留。" }

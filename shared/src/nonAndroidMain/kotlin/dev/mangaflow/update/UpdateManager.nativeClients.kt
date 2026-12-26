@@ -38,6 +38,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
     actual val automatic: Boolean get() = prefs.getBoolean("automatic", true)
     private var job: Job? = null
     private var started = false
+    private val foregroundCheck = ForegroundUpdateCheck()
     private var incrementalPlan: NativeIncrementalPlan? = null
     private var retainedRoute: DownloadRouteSnapshot? = null
     private val checkpoint = StorageFile(StorageFile(dataDirectory(context), "application-transfers"), "native-update.json")
@@ -64,9 +65,16 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                 if (!complete && retained.status in setOf("queued", "running", "verifying")) download(retained.route)
             } else {
                 job = null
-                if (automatic && wallTimeMillis() - prefs.getLong("last_check", 0) >= 6L * 60 * 60 * 1_000) check(false)
+                val offered = prefs.getLong("last_offered", 0L)
+                val newer = platformKind == PlatformKind.DESKTOP && offered > versionOrder(platformVersion(context))
+                if (automatic && (newer || updateCheckDue(prefs.getLong("last_check", 0L)))) check(false)
             }
         }
+    }
+
+    actual fun onForeground() {
+        if (platformKind == PlatformKind.DESKTOP && started && automatic && retainedRoute == null &&
+            foregroundCheck.due(_state.value)) check(false)
     }
 
     actual fun setAutomatic(enabled: Boolean) {
@@ -91,6 +99,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
             onComplete?.invoke()
             return
         }
+        foregroundCheck.attempted()
         val before = _state.value
         _state.value = before.copy(phase = UpdatePhase.CHECKING, message = "正在检查新版本…")
         job = scope.launch {
@@ -126,10 +135,16 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                     AppRelease(code, version, notes, checkedUrl(asset.optString("browser_download_url")),
                         digest, asset.optLong("size"), 0, commit)
                 }
+                val installed = versionOrder(platformVersion(context))
+                val known = before.release
+                if (known != null && known.versionCode > installed && known.versionCode > release.versionCode) {
+                    _state.value = before.copy(message = "发布页暂未同步，已保留 ${known.versionName} 的更新")
+                    return@launch
+                }
                 previousInstaller = null
                 val now = wallTimeMillis()
-                prefs.edit().putLong("last_check", now).apply()
-                _state.value = if (release.versionCode <= versionOrder(platformVersion(context))) {
+                prefs.edit().putLong("last_check", now).putLong("last_offered", release.versionCode).apply()
+                _state.value = if (release.versionCode <= installed) {
                     incrementalPlan = null
                     UpdateState(UpdatePhase.CURRENT, message = "已是最新版本", lastChecked = now)
                 } else {

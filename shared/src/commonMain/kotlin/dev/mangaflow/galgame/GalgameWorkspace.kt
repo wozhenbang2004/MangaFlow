@@ -287,6 +287,8 @@ internal fun GalgameWorkspace(
         return true
     }
     var libraryFilter by remember { mutableStateOf(GalLibraryFilter()) }
+    var recentScopeName by rememberSaveable { mutableStateOf(GalRecentScope.ALL.name) }
+    val recentScope = GalRecentScope.entries.firstOrNull { it.name == recentScopeName } ?: GalRecentScope.ALL
     var detailHistory by remember { mutableStateOf<List<GalDetailVisit>>(emptyList()) }
     var nextDetailSerial by remember { mutableStateOf(0) }
     val visit = detailHistory.lastOrNull()
@@ -317,7 +319,10 @@ internal fun GalgameWorkspace(
     var selectedDiscoverId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedSearchId by rememberSaveable(queryText) { mutableStateOf<String?>(null) }
     val librarySelections = rememberSaveable(saver = galSelectionSaver) { mutableStateMapOf<String, String>() }
-    val selectedId = librarySelections[view.name]
+    val localSearch = view != GalView.DISCOVER && query.isNotBlank()
+    var searchSelection by rememberSaveable(view.name, query.trim()) { mutableStateOf<String?>(null) }
+    val localKey = if (view == GalView.RECENT) "${view.name}:${recentScope.name}" else view.name
+    val selectedId = if (localSearch) searchSelection else librarySelections[localKey]
     var importing by rememberSaveable { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var editor by rememberSaveable(stateSaver = galEditorSaver) { mutableStateOf<GalEditor?>(null) }
@@ -333,27 +338,53 @@ internal fun GalgameWorkspace(
     val items = library.items.orEmpty()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     var lastLaunchedId by rememberSaveable { mutableStateOf<String?>(null) }
-    val lastRequest = remember(items) { items.asSequence().filter { it.requestedRunner?.inKayo == true }.maxByOrNull(GalGame::lastRequestAt)?.id }
-    LaunchedEffect(library, active, lifecycle, library.loaded, lastLaunchedId, lastRequest, editor?.game?.id, selectedId) {
-        if (active && lifecycle == Lifecycle.State.RESUMED && library.loaded && !library.unreadable &&
-            platformKind == PlatformKind.ANDROID) {
-            listOfNotNull(lastLaunchedId, lastRequest, editor?.game?.id, selectedId).distinct().forEach { id ->
+    val recordsById = remember(items) { items.associateBy(GalGame::id) }
+    if (active && lifecycle == Lifecycle.State.RESUMED && library.loaded && !library.unreadable &&
+        platformKind == PlatformKind.ANDROID) {
+        val lastRequest = remember(items) {
+            items.asSequence().filter { it.requestedRunner?.inKayo == true }.maxByOrNull(GalGame::lastRequestAt)?.id
+        }
+        suspend fun recoverHistory(ids: List<String>) {
+            var failed = false
+            for (id in ids.distinct()) {
+                if (id !in recordsById) continue
                 try {
                     collectGalHostReceipts(context, id, library::recordHost)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    PlatformNotices.show("暂时无法写入游玩记录。")
+                    failed = true
                 }
+            }
+            if (failed) PlatformNotices.show("部分游玩记录尚未写入，已保留会话以便下次恢复。")
+        }
+        // Finish other interrupted sessions without rescanning every game when keyboard focus moves.
+        LaunchedEffect(library, lastLaunchedId, lastRequest) {
+            try {
+                recoverGalHostPage(context) { pending ->
+                    recoverHistory(listOfNotNull(lastLaunchedId, lastRequest) + pending)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                PlatformNotices.show("暂时无法读取待恢复的游玩记录。")
+            }
+        }
+        // Older versions only wrote per-game queues. Keep their targeted fallback.
+        val targetId = editor?.game?.id ?: selectedId
+        LaunchedEffect(library, targetId) {
+            if (targetId != null && targetId != lastRequest && targetId != lastLaunchedId) {
+                delay(180)
+                recoverHistory(listOf(targetId))
             }
         }
     }
     var playingId by rememberSaveable(library) { mutableStateOf<String?>(null) }
-    val playingGame = playingId?.let { id -> items.firstOrNull { it.id == id } }
+    val playingGame = playingId?.let(recordsById::get)
     val playingSession = playingGame?.let { library.runningGame(it.id) }
     val gameSurface = playingSession?.display
-    LaunchedEffect(playingId, playingSession) {
-        if (playingId != null) {
+    LaunchedEffect(playingId, playingSession, library.loaded) {
+        if (library.loaded && playingId != null) {
             playingSession?.completion?.join()
             playingId = null
         }
@@ -673,14 +704,22 @@ internal fun GalgameWorkspace(
     }
 
     val baseFilter = libraryFilter.copy(status = null)
-    val sortedLibrary = remember(items, view, baseFilter) {
-        galLibraryResults(items, view, "", baseFilter)
+    val sortedLibrary = remember(items, view, baseFilter, recentScope) {
+        galLibraryResults(items, view, "", baseFilter, recentScope)
     }
     val statusCounts = remember(sortedLibrary) { sortedLibrary.groupingBy { it.playStatus }.eachCount() }
     val selectedLibrary = remember(sortedLibrary, libraryFilter.status) {
         if (libraryFilter.status == null) sortedLibrary else sortedLibrary.filter { it.playStatus == libraryFilter.status }
     }
-    val filtered = remember(selectedLibrary, query) { selectedLibrary.filterGalLibraryQuery(query) }
+    val recentCounts = remember(view, selectedLibrary) {
+        if (view == GalView.RECENT) GalRecentScope.entries.map { tab -> selectedLibrary.count { it.activityAt(tab) > 0L } }
+        else emptyList()
+    }
+    val timeline = remember(selectedLibrary, view, recentScope) {
+        if (view != GalView.RECENT || recentScope == GalRecentScope.ALL) selectedLibrary
+        else selectedLibrary.filter { it.activityAt(recentScope) > 0L }
+    }
+    val filtered = remember(timeline, query) { timeline.filterGalLibraryQuery(query) }
     val sourceHighlights = remember { galSourceHighlights }
     val highlightsBySource = remember(sourceHighlights) { sourceHighlights.groupBy(GalOnlineGame::source) }
     val highlightsByPage = remember(sourceHighlights) {
@@ -703,6 +742,10 @@ internal fun GalgameWorkspace(
     }
     val discover = view == GalView.DISCOVER
     val clearFilter = GalLibraryFilter(sort = libraryFilter.sort)
+    val resetTimeline = remember(view, recentScope, filtered, selectedLibrary, query) {
+        view == GalView.RECENT && recentScope != GalRecentScope.ALL &&
+            filtered.isEmpty() && selectedLibrary.filterGalLibraryQuery(query).isNotEmpty()
+    }
     val filtersHideResults = remember(view, items, query, libraryFilter, filtered) {
         !discover && libraryFilter != clearFilter && filtered.isEmpty() && items.isNotEmpty() &&
             galLibraryResults(items, view, query, clearFilter).isNotEmpty()
@@ -736,10 +779,14 @@ internal fun GalgameWorkspace(
             !it.hidden && it.hasGalLaunchTarget() && resolveGalRunner(it) != GalRunner.WINLATOR
         }.singleOrNull()
     }
-    val quickLaunch = if (installed != null && galGameReadyToOpen(installed)) installed else null
-    LaunchedEffect(library, active, discover, selected?.id, selected?.folderUri, selected?.executable) {
+    val installationChecks = remember(context, lifecycle, active) { GalAppChecks(context) }
+    val quickLaunch = if (installed != null && galInstallationState(installed, installationChecks) == true &&
+        (installed.id !in library.activeSessions || library.runningGame(installed.id)?.display != null) &&
+        installed.id != library.activeSaveGame) installed else null
+    LaunchedEffect(library, acceptsStageInput, working, discover, selected?.id, selected?.folderUri, selected?.executable) {
         val game = selected ?: return@LaunchedEffect
-        if (!active || discover || !game.hasWindowsFolder || game.executable != null) return@LaunchedEffect
+        if (!acceptsStageInput || working || discover || !game.hasWindowsFolder || game.executable != null) return@LaunchedEffect
+        delay(180)
         try {
             val folder = inspectGalFolder(context, checkNotNull(game.folderUri))
             val entry = folder.preferredWindowsExecutable ?: suggestedGalExecutable(folder.executables, game.title)
@@ -754,12 +801,24 @@ internal fun GalgameWorkspace(
         platformKind == PlatformKind.ANDROID && it.folderUri != null &&
             (it.androidEdition == null || it.androidEdition.needsKiri16)
     }
-    LaunchedEffect(active, lifecycle, library.loaded, inspectionGame?.id, inspectionGame?.folderUri) {
+    val inspectedFolders = remember(library, active, lifecycle) { linkedMapOf<String, String>() }
+    val inspectingEditor = editor != null
+    LaunchedEffect(active, lifecycle, library.loaded, acceptsStageInput, inspectingEditor, working,
+        inspectionGame?.id, inspectionGame?.folderUri) {
         val game = inspectionGame ?: return@LaunchedEffect
-        if (!active || lifecycle != Lifecycle.State.RESUMED || !library.loaded || library.unreadable) return@LaunchedEffect
+        if (!active || working || lifecycle != Lifecycle.State.RESUMED || !library.loaded || library.unreadable) return@LaunchedEffect
+        if (inspectingEditor && editor?.folder?.uri == game.folderUri) return@LaunchedEffect
+        if (!inspectingEditor) {
+            if (!acceptsStageInput || inspectedFolders[game.id] == game.folderUri) return@LaunchedEffect
+            delay(180)
+        }
         try {
             val folder = refreshGalAndroidFolder(context, game) ?: return@LaunchedEffect
+            ensureActive()
+            if (folder.uri != game.folderUri) return@LaunchedEffect
             library.updateAndroidInspection(game.id, folder)
+            inspectedFolders[game.id] = folder.uri
+            if (inspectedFolders.size > 16) inspectedFolders.remove(inspectedFolders.keys.first())
             editor?.takeIf { it.game.id == game.id && it.game.folderUri == folder.uri }?.let { draft ->
                 editor = draft.copy(folder = folder, game = draft.game.copy(engine = folder.engine,
                     kirikiriWebCompatible = folder.kirikiriWebCompatible, androidEdition = folder.androidEdition))
@@ -803,12 +862,32 @@ internal fun GalgameWorkspace(
         if (destination == null || !openWebsite(destination, online.title)) notify("无法打开这个来源的发行页。")
     }
 
+    val workspaceActive by rememberUpdatedState(active)
     fun openLocalOrDetail(game: GalGame, launch: Boolean) {
+        if (working) return
         val online = game.storedGalOnlineGame()
         when {
-            launch && currentGalDownloadPlatform == GalDownloadPlatform.ANDROID && game.androidPackageName != null && online != null -> scope.launch {
-                if (isGalAppShortcutInstalled(context, game.androidPackageName, game.androidSigningKey, game.androidVersionCode)) play(game)
-                else openDetail(online, GalDetailTab.EDITIONS)
+            launch && currentGalDownloadPlatform == GalDownloadPlatform.ANDROID && game.androidPackageName != null && online != null -> {
+                working = true
+                scope.launch {
+                    val ready = try {
+                        isGalAppShortcutInstalled(context, game.androidPackageName, game.androidSigningKey, game.androidVersionCode)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        notify("暂时无法核对 Android 应用，请稍后重试。")
+                        return@launch
+                    } finally {
+                        working = false
+                    }
+                    ensureActive()
+                    if (!workspaceActive || lifecycle != Lifecycle.State.RESUMED) return@launch
+                    val current = library.items.orEmpty().firstOrNull { it.id == game.id } ?: return@launch
+                    if (current.androidPackageName != game.androidPackageName || current.androidSigningKey != game.androidSigningKey ||
+                        current.androidVersionCode != game.androidVersionCode || current.runner != game.runner ||
+                        current.onlineSource != game.onlineSource || current.onlinePage != game.onlinePage) return@launch
+                    if (ready) play(current) else openDetail(online, GalDetailTab.EDITIONS)
+                }
             }
             launch && (game.hasGalLaunchTarget() || game.browserPlayable) -> play(game)
             launch && game.folderUri != null -> editor = GalEditor(game)
@@ -854,11 +933,13 @@ internal fun GalgameWorkspace(
                 if (library.unreadable) notify("无法读取既有游戏库，已保留原数据。") else importing = true
             },
             onSelect = { id ->
-                if (!discover) librarySelections[view.name] = id
+                if (localSearch) searchSelection = id
+                else if (!discover) librarySelections[localKey] = id
                 else if (queryText.isEmpty()) selectedDiscoverId = onlineById[id]?.main?.stageId
                 else selectedSearchId = onlineById[id]?.main?.stageId
             },
             installedRelease = quickLaunch,
+            installedAction = quickLaunch?.let { if (library.runningGame(it.id)?.display != null) "回到游戏" else it.playLabel() },
             onPlayInstalled = { game ->
                 if (library.items?.any { it == game } == true) openLocalOrDetail(game, launch = true)
             },
@@ -878,17 +959,32 @@ internal fun GalgameWorkspace(
             desktopProfileNavigation = desktopProfileNavigation,
             onStageBackChange = { stageBack = it },
             onControllerBack = { if (previousViews.isEmpty()) onExitToParent() else previousView() },
-            onClearFilters = if (filtersHideResults && library.loaded && !library.unreadable)
-                ({ libraryFilter = clearFilter }) else null,
-            primaryLabel = { game ->
-                if (discover) "查看详情" else when {
-                    library.runningGame(game.id)?.display != null -> "回到游戏"
-                    game.androidPackageName != null && game.onlinePage != null && !galGameReadyToOpen(game) -> "查看安装"
-                    game.hasGalLaunchTarget() -> game.playLabel()
-                    game.folderUri != null -> "选择运行方式"
-                    game.browserPlayable -> "网页版游玩"
-                    game.onlinePage != null -> if (game.storedGalOnlineGame() != null) "查看资源" else "查找资源"
-                    else -> "关联游戏目录"
+            onClearFilters = when {
+                resetTimeline -> ({ recentScopeName = GalRecentScope.ALL.name })
+                filtersHideResults && library.loaded && !library.unreadable -> ({
+                    libraryFilter = clearFilter
+                    if (view == GalView.RECENT) recentScopeName = GalRecentScope.ALL.name
+                })
+                else -> null
+            },
+            primaryAction = { game ->
+                val session = if (discover) null else library.runningGame(game.id)
+                when {
+                    discover -> GalStageAction("查看详情")
+                    session?.display != null -> GalStageAction("回到游戏")
+                    session != null -> GalStageAction("游戏运行中", enabled = false)
+                    library.activeSaveGame == game.id -> GalStageAction("正在处理存档", enabled = false)
+                    game.id in library.activeSessions -> GalStageAction("正在结算游玩", enabled = false)
+                    game.androidPackageName != null && game.onlinePage != null -> when (galInstallationState(game, installationChecks)) {
+                        true -> GalStageAction(game.playLabel())
+                        false -> GalStageAction("查看安装")
+                        null -> GalStageAction("检查安装中", enabled = false)
+                    }
+                    game.hasGalLaunchTarget() -> GalStageAction(game.playLabel())
+                    game.folderUri != null -> GalStageAction("选择运行方式")
+                    game.browserPlayable -> GalStageAction("网页版游玩")
+                    game.onlinePage != null -> GalStageAction(if (game.storedGalOnlineGame() != null) "查看资源" else "查找资源")
+                    else -> GalStageAction("关联游戏目录")
                 }
             },
             sourceToolsLabel = when {
@@ -900,6 +996,8 @@ internal fun GalgameWorkspace(
             emptyMessage = if (!discover) {
                 when {
                     library.unreadable -> "暂时无法读取本机游戏库，已有数据未改动。"
+                    resetTimeline && recentScope == GalRecentScope.OPENED -> "暂无确认打开的游戏，启动请求可在最近活动中查看"
+                    resetTimeline -> "暂无匹配的启动请求"
                     filtersHideResults -> "当前筛选下没有匹配的游戏"
                     else -> null
                 }
@@ -915,6 +1013,9 @@ internal fun GalgameWorkspace(
             libraryFilter = libraryFilter,
             onLibraryFilter = { libraryFilter = it },
             statusCounts = statusCounts,
+            recentScope = recentScope,
+            recentCounts = recentCounts,
+            onRecentScope = { recentScopeName = it.name },
             sourceStatus = when {
                 !discover -> null
                 sourceList.isEmpty() -> "选择来源"
@@ -1208,9 +1309,11 @@ internal fun GalgameWorkspace(
                                     protectGalCoreSwitch(context, existing.copy(runner = prior))
                             }
                             if (save { library.save(game) }) {
-                                selectView(GalView.STAGE)
-                                query = ""
-                                librarySelections[GalView.STAGE.name] = game.id
+                                if (!stored) {
+                                    selectView(GalView.STAGE)
+                                    query = ""
+                                    librarySelections[GalView.STAGE.name] = game.id
+                                }
                                 editor = null
                             }
                         } catch (cancelled: CancellationException) {

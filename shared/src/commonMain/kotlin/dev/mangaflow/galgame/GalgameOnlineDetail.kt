@@ -512,13 +512,25 @@ private fun GalSourceChoices(
 }
 
 @Composable
-internal fun galGameReadyToOpen(game: GalGame): Boolean {
+internal fun galGameReadyToOpen(game: GalGame): Boolean = galInstallationState(game) == true
+
+@Composable
+internal fun galInstallationState(game: GalGame, checks: GalAppChecks? = null): Boolean? {
     val packageName = game.androidPackageName ?: return true
     val context = LocalMangaContext.current
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    var installed by remember(game.id, packageName, game.androidSigningKey, game.androidVersionCode) { mutableStateOf(false) }
-    LaunchedEffect(context, packageName, game.androidSigningKey, game.androidVersionCode, lifecycle) {
-        if (lifecycle.isAtLeast(Lifecycle.State.RESUMED)) installed = isGalAppShortcutInstalled(context, packageName, game.androidSigningKey, game.androidVersionCode)
+    var installed by remember(checks, context, lifecycle, packageName, game.androidSigningKey, game.androidVersionCode) {
+        mutableStateOf(checks?.cached(game))
+    }
+    LaunchedEffect(checks, context, lifecycle, packageName, game.androidSigningKey, game.androidVersionCode) {
+        if (!lifecycle.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
+        installed = try {
+            checks?.installed(game) ?: isGalAppShortcutInstalled(context, packageName, game.androidSigningKey, game.androidVersionCode)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
     }
     return installed
 }

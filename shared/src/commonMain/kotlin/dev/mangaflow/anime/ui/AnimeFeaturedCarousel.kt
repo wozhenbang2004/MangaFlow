@@ -144,8 +144,10 @@ internal fun AnimeFeaturedCarousel(
     wide: Boolean,
     navigationInset: Dp,
     viewportHeight: Dp,
+    pendingCount: Int = 0,
 ) {
-    if (entries.isEmpty()) return
+    val slotCount = if (entries.isEmpty()) pendingCount else entries.size
+    if (slotCount <= 0) return
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val density = LocalDensity.current
         val motion = LocalMotionEnabled.current
@@ -154,7 +156,7 @@ internal fun AnimeFeaturedCarousel(
         val phone = platformKind == PlatformKind.ANDROID && !wide
         val fontScale = density.fontScale.coerceAtLeast(1f)
         val bodyHeight = (viewportHeight - navigationInset).coerceAtLeast(1.dp)
-        val stageControls = if (entries.size > 1) 48.dp else 0.dp
+        val stageControls = if (slotCount > 1) 48.dp else 0.dp
         val fullStage = if (wide) bodyHeight >= 242.dp * fontScale + stageControls
             else !phone && maxWidth >= 300.dp * fontScale && bodyHeight >= 418.dp * fontScale + stageControls
         // A short landscape has space for a complete work and its controls side by side.
@@ -164,16 +166,16 @@ internal fun AnimeFeaturedCarousel(
         val edgeToEdge = wide || stage || phone
         val accessibility = LocalGlassAccessibilitySettings.current
         val upperStripHeight = 106.dp
-        val upperStrip = wide && fullStage && entries.size in 2..6 &&
+        val upperStrip = wide && fullStage && slotCount in 2..6 &&
             !accessibility.increaseContrast && !accessibility.reduceTransparency &&
             maxWidth >= 700.dp * fontScale && bodyHeight >= 390.dp * fontScale + upperStripHeight &&
             maxWidth >= (navigationInset + minOf(bodyHeight - 22.dp, maxWidth * 1.65f)) * .95f
         val galleryInset = if (edgeToEdge) 0.dp else ((maxWidth - 700.dp) / 2f).coerceAtLeast(0.dp)
-        val peek = if (!edgeToEdge && !desktop && entries.size > 1) 18.dp else 0.dp
+        val peek = if (!edgeToEdge && !desktop && slotCount > 1) 18.dp else 0.dp
         val preferredWidth = (maxWidth - galleryInset * 2 - peek).coerceAtLeast(1.dp)
         val compactLayout = !wide && (preferredWidth < 272.dp * fontScale || fontScale > 1.35f)
         val footerHeight = when {
-            entries.size == 1 || upperStrip -> 0.dp
+            slotCount == 1 || upperStrip -> 0.dp
             edgeToEdge || desktop -> 48.dp
             else -> 10.dp
         }
@@ -194,6 +196,29 @@ internal fun AnimeFeaturedCarousel(
             else -> (preferredWidth * .63f).coerceIn(174.dp, 270.dp)
         }
         val galleryHeight = itemHeight + footerHeight + if (edgeToEdge) 0.dp else 8.dp
+        // Keep the shelf and shortcuts stationary on a cold start. No pager, image
+        // requests, timers or focusable controls exist until the catalogue arrives.
+        if (entries.isEmpty()) {
+            val colors = MaterialTheme.colorScheme
+            val ink = colors.onSurface.copy(alpha = .10f)
+            val shape = if (stage) RoundedCornerShape(0.dp) else RoundedCornerShape(20.dp)
+            Box(Modifier.fillMaxWidth().height(galleryHeight).clearAndSetSemantics {
+                contentDescription = "正在载入热门番剧"
+            }) {
+                Box(Modifier.fillMaxWidth().height(itemHeight).padding(horizontal = galleryInset)
+                    .clip(shape).background(colors.surfaceContainerLow).padding(top = navigationInset)) {
+                    if (wide) Spacer(Modifier.align(Alignment.CenterEnd).fillMaxWidth(.45f).fillMaxHeight()
+                        .background(colors.surfaceContainerHigh, RoundedCornerShape(12.dp)))
+                    Column(Modifier.align(if (wide) Alignment.CenterStart else Alignment.BottomStart)
+                        .fillMaxWidth(if (wide) .55f else 1f).padding(if (wide) 28.dp else 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Spacer(Modifier.fillMaxWidth(.72f).height(17.dp).background(ink, RoundedCornerShape(6.dp)))
+                        Spacer(Modifier.fillMaxWidth(.40f).height(9.dp).background(ink, RoundedCornerShape(4.dp)))
+                    }
+                }
+            }
+            return@BoxWithConstraints
+        }
         val pages = rememberPagerItems(entries) { it.key }
         val state = rememberPagerState(
             initialPage = entries.indexOfFirst { it.key == selectedKey }.coerceAtLeast(0),

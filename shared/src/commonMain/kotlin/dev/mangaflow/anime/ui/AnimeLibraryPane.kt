@@ -129,7 +129,7 @@ internal fun AnimeLibrary(
     var optionsPresent by remember { mutableStateOf(false) }
     var selectedId by remember { mutableStateOf<String?>(null) }
     var entryPresent by remember { mutableStateOf(false) }
-    var historyId by remember { mutableStateOf<String?>(null) }
+    var historyId by remember(state.libraryRestoreEpoch) { mutableStateOf<String?>(null) }
     var pendingEntryAction by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     val positions = viewState.positions
     val snackbar = remember { SnackbarHostState() }
@@ -258,17 +258,13 @@ internal fun AnimeLibrary(
     }
     val entries = matches.orEmpty()
     val showContinuation = term.isEmpty() && filter == 0 && folder == null && order == 0 && !state.libraryReadUnavailable
-    val continuation = remember(entries, showContinuation, controller, state.detail) {
+    val continuation = remember(entries, showContinuation, controller, state.detail, state.dismissedResume) {
         if (!showContinuation) return@remember null
         var latest: AnimeLibraryEntry? = null
         for (entry in entries) {
             val progress = entry.resume ?: continue
             if (latest != null && progress.updatedAt <= (latest.resume?.updatedAt ?: 0L)) continue
-            if (progress.completed) {
-                val next = controller.continuationEpisode(entry.subject.id) ?: continue
-                if (next.id == progress.episodeId) continue
-            }
-            latest = entry
+            if (state.canContinueWatching(entry, controller)) latest = entry
         }
         latest
     }
@@ -283,14 +279,7 @@ internal fun AnimeLibrary(
     fun playHistoryEpisode(entry: AnimeLibraryEntry, choice: AnimeWatchProgress) {
         if (!active || entry.subject.id in pendingHistory) return
         // A modal may finish closing after a record was removed or the library changed.
-        val latest = controller.state.value.takeUnless { it.libraryReadUnavailable } ?: return
-        val id = entry.subject.id
-        val owner = latest.library.firstOrNull { it.subject.id == id } ?: return
-        val record = latest.episodeProgress[choice.episodeId]?.takeIf { it.subjectId == id }
-            ?: owner.resume?.takeIf { it.episodeId == choice.episodeId && it.belongsToWatchHistory(id) }
-            ?: return
-        if (animeHistoryPlayback(owner, record, latest.episodeProgress, latest.detail) != AnimeHistoryPlayback.UNAVAILABLE)
-            onResumeEpisode(owner, record)
+        controller.state.value.playCurrentHistoryEpisode(entry.subject.id, choice, state.libraryRestoreEpoch, onResumeEpisode)
     }
     val surface = MaterialTheme.colorScheme.surface
     val listBackground = remember(surface) {
@@ -395,8 +384,7 @@ internal fun AnimeLibrary(
                         }
                         if (continuation != null) {
                             item(key = continuation.subject.id, contentType = "resume-feature") {
-                                val target = controller.continuationEpisode(continuation.subject.id)
-                                AnimeLibraryWorkRow(continuation, animeContinuationLabel(continuation, target),
+                                AnimeLibraryWorkRow(continuation, animeContinuationLabel(continuation, controller),
                                     onOpen = { if (split) viewState.previewId = continuation.subject.id else onResume(continuation) },
                                     onActivate = ({ onResume(continuation) }).takeIf { split },
                                     modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
@@ -449,9 +437,8 @@ internal fun AnimeLibrary(
                             }
                             val action = when (historyPlayback) {
                                 AnimeHistoryPlayback.UNAVAILABLE -> "查看详情"
-                                null -> if (record?.completed != true) animeContinuationLabel(entry, null)
-                                else remember(controller, entry, state.detail) {
-                                    animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id))
+                                null -> remember(controller, entry, state.detail, state.dismissedResume[entry.subject.id]) {
+                                    animeContinuationLabel(entry, controller)
                                 }
                                 else -> historyPlayback.label
                             }
@@ -476,6 +463,8 @@ internal fun AnimeLibrary(
                                     } else null,
                                     onManage = { entryPresent = true; selectedId = entry.subject.id },
                                     showRatings = !showingHistory && !split, active = contentActive, historyPlayback = historyPlayback,
+                                    hiddenResume = historyRecord != null && historyRecord.updatedAt <=
+                                        (state.dismissedResume[entry.subject.id] ?: -1L),
                                     previewSelected = if (split) preview?.subject?.id == entry.subject.id else null)
                             }
                         }
@@ -500,7 +489,7 @@ internal fun AnimeLibrary(
             val canResume = record != null && playback != AnimeHistoryPlayback.UNAVAILABLE
             val records = historyByWork[preview.subject.id].takeUnless { preview.subject.id in pendingHistory }.orEmpty()
             AnimeDesktopLibraryPreview(preview, records, state.episodeProgress, state.detail, contentActive,
-                actionLabel = if (canResume) playback?.label ?: animeContinuationLabel(preview, controller.continuationEpisode(preview.subject.id)) else null,
+                actionLabel = if (canResume) playback?.label ?: animeContinuationLabel(preview, controller) else null,
                 onPlay = {
                     if (contentActive && record != null) {
                         if (showingHistory) playHistoryEpisode(preview, record) else onResume(preview)
@@ -528,7 +517,7 @@ internal fun AnimeLibrary(
             }
         })
     historyEntry?.let { entry ->
-        AnimeEpisodeHistorySheet(entry, state.episodeProgress, state.detail, backdrop,
+        AnimeEpisodeHistorySheet(entry, state, controller, backdrop,
             onDismiss = { historyId = null },
             onContinue = { progress -> playHistoryEpisode(entry, progress) })
     }
@@ -561,6 +550,7 @@ internal fun AnimeLibraryWorkRow(
     modifier: Modifier = Modifier,
     previewSelected: Boolean? = null,
     onActivate: (() -> Unit)? = null,
+    hiddenResume: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val resume = entry.resume
@@ -639,9 +629,12 @@ internal fun AnimeLibraryWorkRow(
                 if (showRatings) AnimeSubjectRatings(entry.subject, enabled = active)
             }
         }
-        if (onHistory != null) MotionIconButton(onClick = onHistory, enabled = active,
-            modifier = Modifier.size(44.dp), tooltip = "逐集观看记录") {
-            HistoryActionIcon(active = false, description = "逐集观看记录", modifier = Modifier.size(20.dp))
+        if (onHistory != null) {
+            val historyLabel = if (hiddenResume) "已从继续观看隐藏，查看逐集记录并恢复" else "逐集观看记录"
+            MotionIconButton(onClick = onHistory, enabled = active, modifier = Modifier.size(44.dp), tooltip = historyLabel) {
+                if (hiddenResume) Icon(Icons.Outlined.VisibilityOff, historyLabel, Modifier.size(20.dp), tint = colors.primary)
+                else HistoryActionIcon(active = false, description = historyLabel, modifier = Modifier.size(20.dp))
+            }
         }
         if (onManage != null) MotionIconButton(onClick = onManage, enabled = active,
             modifier = Modifier.size(44.dp), tooltip = "管理这部番剧") {

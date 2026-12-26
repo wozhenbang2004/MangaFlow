@@ -1232,7 +1232,9 @@ private fun MangaFlowContent(
     var novelFindRequest by remember { mutableIntStateOf(0) }
     var novelFindAvailable by remember(section, contentProfile) { mutableStateOf(false) }
     var tagSearchVisible by rememberSaveable { mutableStateOf(false) }
-    var recentReadingOpen by rememberSaveable { mutableStateOf(false) }
+    // A blank key opens all history. A work key opens its chapter list in the same sheet.
+    var recentReadingSelection by rememberSaveable(restrictedMode) { mutableStateOf<String?>(null) }
+    val recentReadingOpen = recentReadingSelection != null
     val ordinaryBrowse = remember(model) { StandardBrowseActions(model) }
     val scopedBrowseSaver = remember(model, scope) {
         Saver<ScopedBrowseController, ArrayList<String>>(
@@ -1654,7 +1656,7 @@ private fun MangaFlowContent(
             model.closeSourceManagement()
             model.cancelSourceResumeChoice()
             tagSearchVisible = false
-            recentReadingOpen = false
+            recentReadingSelection = null
             profileSourcesOpen = false
             sourceSettingsOpen = false
             sourceDetailsId = null
@@ -1813,7 +1815,7 @@ private fun MangaFlowContent(
             model.closeReader()
             model.closeDetail()
             tagSearchVisible = false
-            recentReadingOpen = false
+            recentReadingSelection = null
             drawerAction = null
             // A desktop search floats above the section that opened it.
             if (!desktop || frame !is Frame.Root) sectionName = Section.DISCOVER.name
@@ -1827,7 +1829,8 @@ private fun MangaFlowContent(
     }
     if (recentReadingOpen) androidx.compose.runtime.key(restrictedMode) {
         RecentReadingSheet(ordinaryHistory, model.repository, model.library,
-            onDismiss = { recentReadingOpen = false },
+            initialBook = recentReadingSelection?.takeIf(String::isNotEmpty),
+            onDismiss = { recentReadingSelection = null },
             onContinue = { model.continueReading(it) },
             onRemoveHistory = model::removeHistory, backdrop = drawerBackdrop,
             ordinaryCovers = !restrictedMode && (desktop || platformKind == PlatformKind.ANDROID))
@@ -2056,7 +2059,7 @@ private fun MangaFlowContent(
             copyExploreReturnManga = null
             model.closeDetail()
             tagSearchVisible = false
-            recentReadingOpen = false
+            recentReadingSelection = null
             if (destination.anime != null) navigateAnime(destination.anime)
             else {
                 if (!animeMode) searchExpanded = destination.section == Section.DISCOVER && browse.isSearch
@@ -2981,7 +2984,15 @@ private fun MangaFlowContent(
                                         DiscoverScreen(
                                             state = if (desktop) displayedDiscovery else browse, repository = model.repository,
                                             history = if (restrictedMode) emptyList() else ordinaryHistory,
-                                            onContinue = { model.continueReading(it) },
+                                            onContinue = { record ->
+                                                if (discoveryInputActive && model.library.progressFor(record.manga.id) == record)
+                                                    model.continueReading(record)
+                                            },
+                                            onChapterHistory = { record ->
+                                                if (discoveryInputActive && !restrictedMode &&
+                                                    model.library.progressFor(record.manga.id) == record)
+                                                    recentReadingSelection = record.historyBookKey()
+                                            },
                                             discoverColumns = if (platformKind == PlatformKind.DESKTOP)
                                                 preferences.desktopDiscoverColumns else preferences.discoverColumns,
                                             updateColumns = if (platformKind == PlatformKind.DESKTOP)
@@ -3365,7 +3376,7 @@ private fun MangaFlowContent(
                                     recent = {
                                         if (restrictedMode || ordinaryHistory.isNotEmpty()) MotionIconButton(
                                             modifier = Modifier.size(36.dp), tooltip = "最近阅读",
-                                            onClick = { feedback.perform(FeelEvent.Selection); recentReadingOpen = true },
+                                            onClick = { feedback.perform(FeelEvent.Selection); recentReadingSelection = "" },
                                         ) {
                                             HistoryActionIcon(active = recentReadingOpen, description = "最近阅读",
                                                 modifier = Modifier.size(21.dp),
@@ -3404,7 +3415,7 @@ private fun MangaFlowContent(
                                             if (restrictedMode || ordinaryHistory.isNotEmpty()) MotionIconButton(modifier = Modifier.size(44.dp), onClick = {
                                                 feedback.perform(FeelEvent.Selection)
                                                 closeSearch()
-                                                recentReadingOpen = true
+                                                recentReadingSelection = ""
                                             }) {
                                                 HistoryActionIcon(active = recentReadingOpen, description = "最近阅读",
                                                     modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurface)

@@ -65,7 +65,10 @@ fun MangaFlowHost(
             model.services.setAnimeForeground(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) model.services.resumePending()
-                if (event == Lifecycle.Event.ON_START) model.services.setAnimeForeground(true)
+                if (event == Lifecycle.Event.ON_START) {
+                    model.services.setAnimeForeground(true)
+                    model.updates.onForeground()
+                }
                 if (event == Lifecycle.Event.ON_STOP) {
                     model.flushPendingStorage()
                     model.services.setAnimeForeground(false)

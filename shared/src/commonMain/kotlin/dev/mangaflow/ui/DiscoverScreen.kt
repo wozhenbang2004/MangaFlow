@@ -397,6 +397,7 @@ fun DiscoverScreen(
     onArtworkVisibility: (Boolean) -> Unit = {},
     history: List<ReadingProgress> = emptyList(),
     onContinue: ((ReadingProgress) -> Unit)? = null,
+    onChapterHistory: ((ReadingProgress) -> Unit)? = null,
 ) {
     val reportArtwork by rememberUpdatedState(onArtworkVisibility)
     DisposableEffect(Unit) { onDispose { reportArtwork(false) } }
@@ -456,7 +457,7 @@ fun DiscoverScreen(
             // the outgoing ranking's last offset constrain the scroll viewport.
             DiscoveryPane(pane, positions, repository,
                 featuredIds = featuredIds,
-                history = history, onContinue = onContinue, isFavorite = isFavorite,
+                history = history, onContinue = onContinue, onChapterHistory = onChapterHistory, isFavorite = isFavorite,
                 stageSelection = sceneSelections.chunked(2).firstOrNull { it.firstOrNull() == paneKey }?.getOrNull(1),
                 onSelectFeatured = { id ->
                     if (selectedPane) {
@@ -1286,7 +1287,8 @@ private fun DiscoveryPane(
     positions: LinkedHashMap<String, LazyGridState>,
     repository: MangaRepository,
     featuredIds: List<String>,
-    history: List<ReadingProgress>, onContinue: ((ReadingProgress) -> Unit)?, isFavorite: (Manga) -> Boolean,
+    history: List<ReadingProgress>, onContinue: ((ReadingProgress) -> Unit)?,
+    onChapterHistory: ((ReadingProgress) -> Unit)?, isFavorite: (Manga) -> Boolean,
     stageSelection: String?,
     onSelectFeatured: (String) -> Unit,
     columns: Int,
@@ -1426,7 +1428,7 @@ private fun DiscoveryPane(
         }
     }
     val showFeatured = recommended && (!adultProfile || aggregateAdult) &&
-        (featured.isNotEmpty() || state.loading && choices.size == 1)
+        (featured.isNotEmpty() || state.loading)
     val showShelf = !adultProfile && (showFeatured || choices.size > 1)
     val mixedSources = when {
         !adultProfile -> false
@@ -1514,8 +1516,7 @@ private fun DiscoveryPane(
         }
     }
     val phoneStage = !desktop && (stageWindow.width < 600.dp || stageWindow.height < 480.dp)
-    val selectedProgress = if (phoneStage || selectedFeature == null) null
-        else progressIndex[selectedFeature.sourceId to selectedFeature.id]
+    val selectedProgress = selectedFeature?.let { progressIndex[it.sourceId to it.id] }
     if (!desktop && !adultProfile && prepareNextPage != null)
         PrepareDiscoveryPage(state, grid, active && !layoutPresent, prepareNextPage)
     val bookTail = if (desktop && !adultProfile) remember(state.items) { browsePageTail(state.items, Manga::id) }
@@ -1724,9 +1725,9 @@ private fun DiscoveryPane(
                             val caption = when {
                                 personal -> picks.firstOrNull { it.book.id == selectedFeature?.id }?.reason
                                     ?: "根据本机阅读记录推荐"
-                                resuming -> selectedFeature?.let { book ->
-                                    progressIndex[book.sourceId to book.id]?.let { recentReadingLocation(it) }
-                                }.orEmpty()
+                                resuming && selectedProgress != null -> remember(selectedProgress.updatedAt) {
+                                    "上次阅读 · " + formatInstantMillis(selectedProgress.updatedAt, "M/d HH:mm")
+                                }
                                 else -> ""
                             }
                             if (caption.isNotBlank()) Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
@@ -1737,6 +1738,18 @@ private fun DiscoveryPane(
                                     Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         style = MaterialTheme.typography.bodyMedium, maxLines = 2,
                                         overflow = TextOverflow.Ellipsis)
+                                }
+                                if (resuming && selectedProgress != null && onChapterHistory != null) {
+                                    key(selectedProgress) {
+                                        TextButton(enabled = allowChange, onClick = {
+                                            if (allowChange) onChapterHistory(selectedProgress)
+                                        }, modifier = Modifier.heightIn(min = 44.dp).semantics {
+                                            contentDescription = "${selectedProgress.manga.title}的章节记录"
+                                        }) {
+                                            Icon(Icons.Outlined.History, null, Modifier.size(17.dp))
+                                            Text("章节记录", Modifier.padding(start = 5.dp), maxLines = 1)
+                                        }
+                                    }
                                 }
                                 if (personal && pageCount > 1) TextButton(enabled = allowChange, onClick = {
                                     pickPage = (currentPickPage + 1) % pageCount
@@ -3153,8 +3166,9 @@ internal fun EmptyMessage(title: String, description: String, action: String? = 
 }
 
 internal fun recentReadingLocation(progress: ReadingProgress, caption: String = progress.chapterTitle): String =
-    caption.takeIf(String::isNotBlank)?.let { "$it · " }.orEmpty() + if (progress.pageCount > 0)
-        "${progress.pageIndex + 1}/${progress.pageCount} 页" else "第${progress.pageIndex + 1}页"
+    caption.takeIf(String::isNotBlank)?.let { "$it · " }.orEmpty() +
+        (detailReadingPage(progress)?.let { "$it/${progress.pageCount} 页" }
+            ?: "第${progress.pageIndex.coerceAtLeast(0).toLong() + 1}页")
 
 private fun browseUpdatedAt(timestamp: Long): String =
     "列表生成 / 保存于 " + formatInstantMillis(timestamp, "HH:mm")

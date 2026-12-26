@@ -52,7 +52,7 @@ internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: L
     val scheduleCaption = when {
         todayItems.size == 1 -> "今天 · ${todayItems.first().title}"
         todayItems.size > 1 -> "今天 · ${todayItems.size} 部放送"
-        else -> "$date · 周历与季度"
+        else -> "$date · 今日放送"
     }
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalGlassAccessibilitySettings.current

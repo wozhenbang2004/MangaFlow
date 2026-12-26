@@ -165,7 +165,7 @@ import kotlinx.coroutines.flow.collect
 /** An edition owns its own cursor, even when its neighbours share a title and author. */
 internal class NovelBrowseReading(
     val positions: Map<NovelBookKey, NovelCheckpoint>,
-    val resume: (NovelBookKey) -> Unit,
+    val resume: (NovelCheckpoint) -> Unit,
 )
 
 internal val LocalNovelBrowseReading = compositionLocalOf<NovelBrowseReading?> { null }
@@ -292,6 +292,11 @@ internal fun NovelBrowsePane(
     sourceOptions: List<NovelSourceOption>,
     selectedSources: Set<String>,
     onApplySources: (Set<String>) -> Unit,
+    readingShelf: Boolean,
+    onReadingShelf: (Boolean) -> Unit,
+    localSource: Pair<String, String>,
+    libraryReady: Boolean,
+    readUnavailable: Boolean,
     onResetSources: () -> Unit,
     state: NovelBrowseState,
     onOpen: (NovelBook, List<NovelBook>) -> Unit,
@@ -330,8 +335,9 @@ internal fun NovelBrowsePane(
     var handledResultFocus by remember { mutableIntStateOf(0) }
     val term = query.trim()
     val searchActive = term.isNotEmpty()
-    LaunchedEffect(tab, active, searchActive, resultQuery, state.groups) {
-        if (active && tab == NovelTab.DISCOVER && !searchActive && resultQuery.isBlank() &&
+    val hasShelves = tab == NovelTab.DISCOVER && !searchActive && selectedSources.isEmpty()
+    LaunchedEffect(tab, active, searchActive, readingShelf, resultQuery, state.groups) {
+        if (active && !readingShelf && tab == NovelTab.DISCOVER && !searchActive && resultQuery.isBlank() &&
             (state.groups.isNotEmpty() || state.pending.isEmpty())) searchHistory.capture(state.groups)
     }
     val selectedUnavailable = selectedSources.isNotEmpty() &&
@@ -354,19 +360,21 @@ internal fun NovelBrowsePane(
             onSearchRequestHandled(searchRequest)
         }
     }
-    val names = remember(sourceOptions) { sourceOptions.associate { it.id to it.label } }
+    val names = remember(sourceOptions, localSource) { sourceOptions.associate { it.id to it.label } + localSource }
     val activeSources = remember(sourceOptions, selectedSources) {
         sourceOptions.filter { it.available && (selectedSources.isEmpty() || it.id in selectedSources) }
     }
-    val visit = remember(searchActive, activeSources) {
-        if (searchActive) "main-search" else activeSources.joinToString(prefix = "feed/", separator = "") {
-            "${it.id.length}:${it.id}"
+    val visit = remember(searchActive, activeSources, readingShelf) {
+        when {
+            readingShelf -> "reading"
+            searchActive -> "main-search"
+            else -> activeSources.joinToString(prefix = "feed/", separator = "") { "${it.id.length}:${it.id}" }
         }
     }
     // Keep recent filtered visits independent of both search surfaces and of each other.
     val recentVisits = rememberSaveable { arrayListOf<String>() }
     LaunchedEffect(visit, active) {
-        if (!active || searchActive) return@LaunchedEffect
+        if (!active || searchActive || readingShelf) return@LaunchedEffect
         recentVisits.remove(visit)
         recentVisits.add(visit)
         if (recentVisits.size > 6) positions.removeState(recentVisits.removeAt(0))
@@ -407,17 +415,19 @@ internal fun NovelBrowsePane(
     }
     val resumeFrom = LocalNovelBrowseReading.current
     val resumeResult: (NovelBook) -> Unit = { book ->
-        if (acceptsResult && resumeFrom != null && book.key in resumeFrom.positions) {
+        val offered = resumeFrom?.positions?.get(book.key)
+        if (acceptsResult && resumeFrom != null && offered != null) {
             rememberResult(book)
-            resumeFrom.resume(book.key)
+            resumeFrom.resume(offered)
         }
     }
-    val canGoBack = active && (sourcesOpen || editing || searchActive)
+    val canGoBack = active && (sourcesOpen || editing || searchActive || readingShelf)
     val latestBack by rememberUpdatedState<() -> Unit> {
         when {
             sourcesOpen -> sourcesOpen = false
             editing -> finishEditing()
             searchActive -> onQuery("")
+            readingShelf -> onReadingShelf(false)
             else -> Unit
         }
     }
@@ -426,7 +436,7 @@ internal fun NovelBrowsePane(
         if (canGoBack) reportBack { latestBack() }
         onDispose { if (canGoBack) reportBack(null) }
     }
-    BackHandler(active && !sourcesOpen && chromeReady && searchActive) { latestBack() }
+    BackHandler(active && !sourcesOpen && chromeReady && (searchActive || readingShelf)) { latestBack() }
 
     BoxWithConstraints(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
         .onPreviewKeyEvent { event ->
@@ -458,9 +468,10 @@ internal fun NovelBrowsePane(
                 modifier = Modifier.padding(horizontal = headerPadding, vertical = 2.dp)
                     .graphicsLayer { alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
                     .motionInputGate(active && chromeReady && !sourcesOpen),
-                actionsWidth = (if (showSourceName) 132.dp else 44.dp) + if (showLayout) 88.dp else 44.dp,
+                actionsWidth = if (readingShelf) 44.dp else
+                    (if (showSourceName) 132.dp else 44.dp) + if (showLayout) 88.dp else 44.dp,
                 actions = {
-                    NovelSourceControl(activeSources, state, showSourceName, selectedSources.isNotEmpty()) {
+                    if (!readingShelf) NovelSourceControl(activeSources, state, showSourceName, selectedSources.isNotEmpty()) {
                         sourcesOpen = true
                     }
                     if (showLayout) DiscoveryLayoutControl(
@@ -469,11 +480,26 @@ internal fun NovelBrowsePane(
                         onChange = { if (tab == NovelTab.LATEST) updatesLayout = it else discoveryLayout = it },
                         onPresenceChange = {},
                     )
-                    MotionIconButton(onRefresh, Modifier.size(44.dp), tooltip = "刷新") {
+                    if (!readingShelf) MotionIconButton(onRefresh, Modifier.size(44.dp), tooltip = "刷新") {
                         Icon(Icons.Outlined.Refresh, "刷新轻小说", Modifier.size(20.dp))
                     }
                 },
             )
+            if (hasShelves) {
+                val side = if (columns == 1) maxOf(MangaLayout.sidePadding(width), (width - MangaLayout.DetailWidth) / 2)
+                    else novelGridInset(width, columns, scale)
+                Box(Modifier.fillMaxWidth().graphicsLayer {
+                    alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f)
+                }.motionInputGate(browseActive)) {
+                    NovelCollectionBar(listOf("推荐", "继续阅读"), if (readingShelf) 1 else 0,
+                        { onReadingShelf(it == 1) }, side, enabled = browseActive) {
+                        if (readingShelf) MotionTextButton({ onTab(NovelTab.HISTORY) }, enabled = browseActive,
+                            contentPadding = PaddingValues(horizontal = 6.dp)) {
+                            Text("阅读历史", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
             if (chromeReady && searchActive) Row(
                 Modifier.fillMaxWidth().padding(horizontal = maxOf(20.dp, headerPadding)).motionInputGate(active && !sourcesOpen),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -486,16 +512,23 @@ internal fun NovelBrowsePane(
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop).navigationBarsPadding().motionInputGate(browseActive)) {
-                if (!editing || !searchActive) positions.SaveableStateProvider(visit) {
+                if (readingShelf && state.groups.isEmpty()) {
+                    when {
+                        !libraryReady -> QuietLoading("正在读取上次阅读位置")
+                        readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
+                        else -> EmptyMessage("还没有可续读的轻小说", "从书架打开一本书，读到的位置会出现在这里。",
+                            "去书架") { onTab(NovelTab.SHELF) }
+                    }
+                } else if (!editing || !searchActive) positions.SaveableStateProvider(visit) {
                     key(tab, resultQuery.trim(), selectedSources) {
                         MotionRefreshBox(
-                            enabled = browseActive && state.pending.isEmpty() && state.groups.isNotEmpty(),
+                            enabled = !readingShelf && browseActive && state.pending.isEmpty() && state.groups.isNotEmpty(),
                             refreshing = state.refreshing, onRefresh = onRefresh, indicatorTop = 4.dp,
                             showRefreshingIndicator = false,
                             actionLabel = "刷新轻小说",
                         ) {
                             NovelBrowseResults(state, names, searchActive, !searchActive && tab == NovelTab.POPULAR, columns,
-                                panelActive = browseActive,
+                                panelActive = browseActive, readingShelf = readingShelf,
                                 onOpen = openGroup, onResume = resumeResult, onLoadMore = onLoadMore, onSources = { sourcesOpen = true },
                                 onRefresh = onRefresh, selectedUnavailable = selectedUnavailable,
                                 searchTerm = term, latest = !searchActive && tab == NovelTab.LATEST,
@@ -672,6 +705,11 @@ private fun novelGridPadding(width: Dp): Dp =
 
 private fun novelGridGap(width: Dp): Dp = if (width >= 840.dp) 18.dp else 10.dp
 
+private fun novelGridInset(width: Dp, columns: Int, scale: Float): Dp {
+    val rowLimit = 240.dp * scale * columns + novelGridGap(width) * (columns - 1)
+    return maxOf(novelGridPadding(width), (width - rowLimit) / 2)
+}
+
 private fun novelGridColumns(width: Dp, layout: Int, scale: Float): Int {
     val gap = novelGridGap(width)
     val padding = novelGridPadding(width)
@@ -706,6 +744,7 @@ private fun NovelBrowseResults(
     selectedUnavailable: Boolean = false,
     onResetSources: () -> Unit = onSources,
     discoveryStage: Boolean = false,
+    readingShelf: Boolean = false,
     arrival: State<Float>? = null,
     returnFocus: String? = null,
     onReturnFocusHandled: () -> Unit = {},
@@ -902,16 +941,18 @@ private fun NovelBrowseResults(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val gap = novelGridGap(maxWidth)
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val rowLimit = 240.dp * scale * columns + gap * (columns - 1)
-        val padding = maxOf(novelGridPadding(maxWidth), (maxWidth - rowLimit) / 2)
+        val padding = novelGridInset(maxWidth, columns, scale)
         val contentWidth = maxWidth - padding * 2
         val compactStage = contentWidth < 640.dp * scale
-        val withIndex = contentWidth >= 944.dp * scale
-        val showStage = discoveryStage && groups.size >= 6 && contentWidth >= 266.dp * scale && maxHeight >= 396.dp * scale
+        val withIndex = contentWidth >= 944.dp * scale && groups.size > 1
+        val showStage = discoveryStage && groups.size >= (if (readingShelf) 1 else 6) &&
+            contentWidth >= 266.dp * scale && maxHeight >= 396.dp * scale
         // A user-selected preview must survive late replies and appended pages. Only pin IDs,
         // so refresh can replace metadata or withdraw an edition. Every other group stays in order.
-        val stageIndices = remember(groups, showStage, pinnedStage) {
-            if (!showStage) emptyList() else {
+        val stageIndices = remember(groups, showStage, pinnedStage, readingShelf) {
+            if (!showStage) emptyList()
+            else if (readingShelf) groups.indices.take(4)
+            else {
                 val retained = pinnedStage.mapNotNull { id ->
                     groups.indexOfFirst { novelResultKey(it.first()) == id }.takeIf { it >= 0 }
                 }
@@ -976,7 +1017,7 @@ private fun NovelBrowseResults(
             if (showStage) item(key = "novel-discover-artwork", span = { GridItemSpan(maxLineSpan) }) {
                 fun rememberStage(id: String) {
                     selectedKey = id
-                    pinnedStage = stageGroups.mapTo(arrayListOf()) { novelResultKey(it.first()) }
+                    if (!readingShelf) pinnedStage = stageGroups.mapTo(arrayListOf()) { novelResultKey(it.first()) }
                 }
                 NovelDiscoverArtwork(stageGroups, stageArtHeight, names, compactStage, withIndex, positions, arrival,
                     stageFocus, selectedKey, onSelect = ::rememberStage, onResume = { book ->
@@ -1026,7 +1067,7 @@ private fun NovelBrowseResults(
                     Text(book.title, Modifier.padding(top = 4.dp), style = if (desktop) browseTitleStyle(16.sp, 22.sp)
                         else browseTitleStyle(14.sp, 19.sp, FontWeight.SemiBold),
                         minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, color = colors.onSurface)
-                    Text(novelByline(group, names), color = colors.onSurfaceVariant,
+                    Text(novelByline(group, names, readingShelf), color = colors.onSurfaceVariant,
                         style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val point = positions[book.key]
                     if (latest && book.updated.isNotBlank() || (latest || point == null) && book.latest.isNotBlank())
@@ -1043,7 +1084,7 @@ private fun NovelBrowseResults(
 }
 
 private fun NovelCheckpoint.browseLocation(): String =
-    listOf("第 ${blockIndex + 1L} 段", chapter.title).filter(String::isNotBlank).joinToString(" · ")
+    listOf("章内位置 ${blockIndex + 1L}", chapter.title).filter(String::isNotBlank).joinToString(" · ")
 
 @Composable
 private fun NovelResumeButton(point: NovelCheckpoint, onResume: () -> Unit) {
@@ -1062,8 +1103,8 @@ private fun NovelGridContinue(point: NovelCheckpoint, onResume: () -> Unit) {
         .motionPress(interaction), horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.Outlined.PlayArrow, null, Modifier.size(15.dp), tint = tint)
-        Text("续读 · $location", color = tint, style = MaterialTheme.typography.labelMedium,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("续读 · ${point.chapter.title.ifBlank { location }}", color = tint,
+            style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -1156,7 +1197,7 @@ private fun NovelDiscoverArtwork(
                     onClickLabel = "查看${book.title}详情") { onOpen(selectedKey) }
                 .motionPress(titleTouch, pressedScale = .99f),
                 verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp, Alignment.CenterVertically)) {
-                Text(novelByline(current, names), color = colors.primary, maxLines = 1,
+                Text(novelByline(current, names, point != null), color = colors.primary, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
                 Text(book.title, Modifier.semantics { heading() }, style = when {
                     compact -> browseTitleStyle(19.sp, 25.sp)
@@ -1193,7 +1234,7 @@ private fun NovelDiscoverArtwork(
                 }
             }
         }
-        if (!withIndex) BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        if (!withIndex && groups.size > 1) BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 12.dp)) {
             val list = rememberLazyListState()
             val motion = LocalMotionEnabled.current
             val width = minOf(maxWidth * .72f, 206.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
@@ -1248,19 +1289,20 @@ private fun NovelDiscoverChoice(
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             val progress = positions[book.key]
             Text(if (progress == null) book.author.ifBlank { names[book.sourceId] ?: book.sourceId }
-                else "读至 · ${progress.browseLocation()}", color = textColor,
+                else "${names[book.sourceId] ?: book.sourceId} · ${progress.chapter.title}", color = textColor,
                 style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
 @Composable
-private fun novelByline(group: List<NovelBook>, names: Map<String, String>): String = remember(group, names) {
-    val book = group.first()
-    val count = group.distinctBy { it.sourceId }.size
-    val origin = if (count > 1) "$count 个来源" else names[book.sourceId] ?: book.sourceId
-    listOf(book.author.trim(), origin).filter(String::isNotBlank).joinToString("  ·  ")
-}
+private fun novelByline(group: List<NovelBook>, names: Map<String, String>, sourceFirst: Boolean): String =
+    remember(group, names, sourceFirst) {
+        val book = group.first()
+        val origin = if (group.size > 1) "${group.size} 个来源" else names[book.sourceId] ?: book.sourceId
+        val parts = if (sourceFirst) listOf(origin, book.author.trim()) else listOf(book.author.trim(), origin)
+        parts.filter(String::isNotBlank).joinToString("  ·  ")
+    }
 
 @Composable
 private fun NovelLoadNearEnd(

@@ -69,7 +69,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: LazyListState, active: Boolean,
     onOpenHistory: () -> Unit, continuationLabel: (AnimeLibraryEntry) -> String,
-    onResume: (AnimeLibraryEntry) -> Unit) {
+    onEpisodeHistory: (AnimeLibraryEntry) -> Unit, onResume: (AnimeLibraryEntry) -> Unit) {
     if (entries.isEmpty()) return
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val motion = LocalMotionEnabled.current
@@ -156,7 +156,8 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
                 items(entries, key = { it.subject.id }) { entry ->
                     Box(Modifier.width(cardWidth)) {
                         AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide, solo = wide && entries.size == 1,
-                            reflow = cardWidth < 205.dp * scale, onResume = { onResume(entry) })
+                            reflow = cardWidth < 220.dp * scale, onEpisodeHistory = { onEpisodeHistory(entry) },
+                            onResume = { onResume(entry) })
                     }
                 }
             }
@@ -167,19 +168,24 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, active: Boolean,
-    wide: Boolean, solo: Boolean, reflow: Boolean, onResume: () -> Unit) {
+    wide: Boolean, solo: Boolean, reflow: Boolean, onEpisodeHistory: () -> Unit, onResume: () -> Unit) {
     val progress = entry.resume ?: return
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalGlassAccessibilitySettings.current
     val opaque = accessibility.increaseContrast || accessibility.reduceTransparency
     val interaction = remember(entry.subject.id) { MutableInteractionSource() }
     val motion = LocalMotionEnabled.current
-    val coverWidth = if (reflow) 43.dp else 55.dp
     val title = entry.subject.title.ifBlank { entry.subject.originalTitle.ifBlank { "未命名番剧" } }
     val click = Modifier.fillMaxWidth().clip(RoundedCornerShape(if (wide) 12.dp else 16.dp))
         .clickable(interactionSource = interaction, indication = null,
             enabled = active, role = Role.Button, onClickLabel = action, onClick = onResume)
         .motionPress(interaction, enabled = active, pressedScale = .985f)
+    val historyButton: @Composable () -> Unit = {
+        MotionIconButton(onClick = onEpisodeHistory, enabled = active, modifier = Modifier.size(44.dp),
+            tooltip = "逐集观看记录") {
+            Icon(Icons.Outlined.History, "《${title}》逐集观看记录", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+        }
+    }
     if (solo) {
         val position = animeWatchLocation(entry, progress)
         Row(click.background(colors.surfaceContainerLow).semantics(mergeDescendants = true) {
@@ -196,7 +202,8 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
                     key(progress.episodeId) { AnimeWatchProgressLine(fraction, Modifier.widthIn(max = 340.dp)) }
                 }
             }
-            Row(Modifier.widthIn(max = 188.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
+            historyButton()
+            Row(Modifier.widthIn(max = 168.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
                 .background(colors.primaryContainer, RoundedCornerShape(50)).padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.Filled.PlayArrow, null, Modifier.size(20.dp), tint = colors.onPrimaryContainer)
@@ -213,7 +220,13 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
             stateDescription = "$savedEpisode，$position"
         }.padding(10.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            AnimeResumePoster(entry, title, Modifier.width(if (reflow) 40.dp else 52.dp).aspectRatio(2f / 3f), wide = false)
+            if (!reflow) Box(Modifier.width(52.dp).aspectRatio(2f / 3f)) {
+                AnimeResumePoster(entry, title, Modifier.fillMaxSize(), wide = false)
+                Box(Modifier.align(Alignment.BottomEnd).padding(3.dp).size(20.dp)
+                    .background(colors.primaryContainer, RoundedCornerShape(50)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.PlayArrow, null, Modifier.size(14.dp), tint = colors.onPrimaryContainer)
+                }
+            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, style = animeWorkTitleStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(if (progress.completed) action else savedEpisode, Modifier.clearAndSetSemantics { },
@@ -231,10 +244,7 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
                     style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Box(Modifier.size(if (reflow) 26.dp else 34.dp)
-                .background(colors.primaryContainer, RoundedCornerShape(50)), contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.PlayArrow, null, Modifier.size(20.dp), tint = colors.onPrimaryContainer)
-            }
+            historyButton()
         }
         return
     }
@@ -275,11 +285,16 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
                     }
                 }
             }
-            Text(title, Modifier.padding(start = 2.dp, top = 2.dp), style = animeWorkTitleStyle(), color = colors.onSurface,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(if (progress.completed) action else episode, Modifier.padding(horizontal = 2.dp).clearAndSetSemantics { },
-                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(Modifier.fillMaxWidth().padding(start = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(title, style = animeWorkTitleStyle(), color = colors.onSurface,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(if (progress.completed) action else episode, Modifier.clearAndSetSemantics { },
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                historyButton()
+            }
         }
         return
     }
@@ -305,12 +320,13 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
         .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-            AnimeResumePoster(entry, title, Modifier.width(coverWidth).aspectRatio(2f / 3f), wide = false)
+            if (!reflow) AnimeResumePoster(entry, title, Modifier.width(55.dp).aspectRatio(2f / 3f), wide = false)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, style = animeWorkTitleStyle(), color = colors.onSurface,
                     maxLines = if (reflow) 3 else 2, overflow = TextOverflow.Ellipsis)
                 if (!reflow) details()
             }
+            historyButton()
         }
         if (reflow) details()
     }

@@ -174,6 +174,7 @@ data class BrowseState(
     val alignedTagSources: Map<String, List<Manga>> = emptyMap(),
     /** Presentation only: the existing typing debounce will recheck a cached zero. */
     val emptySearchRecheckPending: Boolean = false,
+    val discoveryRevision: String? = null,
 ) {
     val isSearch: Boolean get() = searchTarget != SearchTarget.TITLE || query.isNotBlank() || selectedTags.isNotEmpty()
     // An empty author/group field and the TAG directory filter are not source queries.
@@ -382,6 +383,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     internal val recentCopyGroupTerms = _recentCopyGroupTerms.asStateFlow()
     private var confirmedCopyGroupKey: String? = null
     private var retainedBrowse: BrowseState? = null
+    private val failedDiscoveryKeys = mutableSetOf<String>()
     private var knownSearchTags = CopySearchTags
     private class SearchTagProjection(
         val copyTags: List<MangaTag>, val genres: List<MangaTag>, val copyEnabled: Boolean,
@@ -968,8 +970,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val configured = selection.copy(sourceScope = repository.sourceConfigurationKey(adult = false),
             alignedTagSources = emptyMap(), emptySearchRecheckPending = false)
             .withSearchTagDirectory().withCurrentTagBindings()
-        fun BrowseSnapshot.canReuseSearch() = configured.isSearch && isFreshSearch(updatedAt) &&
-            searchSources.values.none { it.error != null }
+        fun BrowseSnapshot.reusable() = if (configured.isSearch) {
+            isFreshSearch(updatedAt) && searchSources.values.none { it.error != null }
+        } else items.isNotEmpty() && canReuseDiscovery(configured, updatedAt, discoveryRevision)
 
         fun BrowseSnapshot.restoreForSelection(selection: BrowseState, reusable: Boolean): BrowseState {
             val restored = restore(selection)
@@ -988,7 +991,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             awaitingInput -> configured.copy(loading = false, refreshing = false, loadingMore = false,
                 items = emptyList(), sourceMatches = emptyMap(), sourceChoiceIds = emptySet(),
                 searchSources = emptyMap(), sourceNextPages = emptyMap(), hasMore = false, error = null, failedPage = null)
-            memory != null -> memory.restoreForSelection(configured, memory.canReuseSearch())
+            memory != null -> memory.restoreForSelection(configured, memory.reusable())
             else -> configured
         }
         if (configured.searchTarget == SearchTarget.TAG) loadSearchTagDirectories()
@@ -998,9 +1001,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         typingDelay = submit
         browseJob = viewModelScope.launch {
             val snapshot = memory ?: browseCache.read(configured.cacheKey, generation)
-            if (requestId != browseRequestId) return@launch
+            if (requestId != browseRequestId || generation != browseCache.generation) return@launch
             if (snapshot != null) {
-                val reusable = snapshot.canReuseSearch()
+                val reusable = snapshot.reusable()
                 _browse.update { current ->
                     if (requestId != browseRequestId) current else {
                         // TAG text filters the already available directory, not this
@@ -1082,14 +1085,29 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val state = _browse.value
         if (state.isSearch && !state.hasSearchInput || state.loading || state.loadingMore || state.refreshing) return
         if (!state.isSearch) reloadRetainedMetrics(forceRefresh = true)
-        refreshBrowse()
+        refreshBrowse(restartDiscovery = !state.isSearch)
+    }
+
+    private fun discoveryRevision(): String =
+        repository.sourceConfigurationKey(adult = false) + ":" + DownloadRoutingStore.sourceRevision("copy")
+
+    private fun canReuseDiscovery(state: BrowseState, at: Long, revision: String?): Boolean {
+        if (revision == null || at <= 0L || state.cacheKey in failedDiscoveryKeys) return false
+        val kind = if (state.mode == DiscoveryMode.RANKING) ContentCacheKind.RANKING else ContentCacheKind.DISCOVERY
+        val policy = contentCachePreferences(application)
+        val lifetime = minOf(policy.freshMillis(kind), policy.retentionMillis)
+        return wallTimeMillis() - at in 0L until lifetime && discoveryRevision() == revision
     }
 
     internal fun revalidateDiscoveryOnEntry() {
-        if (!_browse.value.isSearch && browseJob?.isActive != true) refreshBrowse()
+        val state = _browse.value
+        if (state.isSearch || browseJob?.isActive == true) return
+        if (state.items.isNotEmpty() && state.error == null && state.failedPage == null &&
+            canReuseDiscovery(state, state.updatedAt, state.discoveryRevision)) return
+        refreshBrowse()
     }
 
-    private fun refreshBrowse() {
+    private fun refreshBrowse(restartDiscovery: Boolean = false) {
         if (browseJob?.isActive == true && (_browse.value.loading || _browse.value.refreshing || _browse.value.loadingMore)) return
         browseJob?.cancel()
         val requestId = ++browseRequestId
@@ -1097,7 +1115,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val generation = browseCache.generation
         _browse.value = state.copy(loading = state.items.isEmpty(), refreshing = state.items.isNotEmpty(),
             error = null, failedPage = null, loadingMore = false, emptySearchRecheckPending = false)
-        browseJob = viewModelScope.launch { loadBrowse(state, 0, requestId, generation, forceRefresh = true) }
+        // A deliberate refresh restarts at page one. Keep the displayed range until that page
+        // succeeds. Returning to an expired feed revalidates the complete previous range.
+        val target = if (restartDiscovery && state.page > 0) state.copy(page = 0) else state
+        browseJob = viewModelScope.launch { loadBrowse(target, 0, requestId, generation, forceRefresh = true) }
     }
 
     /** A visible mobile feed may stage one page. Only the normal release/footer action publishes it. */
@@ -1152,6 +1173,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     fun loadMore() {
         val state = _browse.value
         if (state.loading || state.refreshing || state.loadingMore || !state.hasMore || state.error != null) return
+        if (!state.isSearch && state.discoveryRevision != discoveryRevision()) {
+            refreshBrowse()
+            return
+        }
         val staged = preparedDiscoveryPage
         preparedDiscoveryPage = null
         val prepared = staged?.takeIf { it.matches() && !it.result.isCancelled }
@@ -1190,6 +1215,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             return
         }
         val page = state.failedPage ?: return
+        if (!state.isSearch && page > 0 && state.discoveryRevision != discoveryRevision()) {
+            refreshBrowse()
+            return
+        }
         _browse.update { it.copy(loading = page == 0 && it.items.isEmpty(),
             refreshing = page == 0 && it.items.isNotEmpty(), loadingMore = page > 0, error = null, failedPage = null) }
         val requestId = ++browseRequestId
@@ -1207,7 +1236,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             loadFederatedBrowse(state, page, requestId, generation, forceRefresh = forceRefresh)
             return
         }
+        val revision = if (state.isSearch) null else discoveryRevision()
         try {
+            if (page > 0 && revision != null && state.discoveryRevision != revision)
+                throw SourceException("来源或线路已变更，请刷新列表。")
             val (result, replacement, loadedPage) = foregroundRequest("漫画列表") {
                 val query = state.query.trim()
                 var result = when {
@@ -1218,7 +1250,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     else -> repository.search(query, state.searchTarget, state.selectedTags, page)
                 }
                 val replacement = result.items.toMutableList()
-                var loadedPage = result.nextPage?.minus(1) ?: page
+                fun cursor(requested: Int, next: Int?): Int {
+                    if (next != null && next <= requested) throw SourceException("来源页码未向前推进，请刷新列表。")
+                    return next?.minus(1) ?: requested
+                }
+                var loadedPage = cursor(page, result.nextPage)
                 if (page == 0 && state.items.isNotEmpty()) {
                     // Never combine a new first page with old ranking pages. Keep the old list
                     // visible until the previously loaded range (or the new source end) is ready.
@@ -1227,13 +1263,17 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         val nextPage = loadedPage + 1
                         result = if (!state.isSearch) community.browse(state.mode, state.period, state.audience, nextPage)
                             else repository.search(query, state.searchTarget, state.selectedTags, nextPage)
-                        loadedPage = result.nextPage?.minus(1) ?: nextPage
+                        loadedPage = cursor(nextPage, result.nextPage)
                         replacement += result.items
                     }
                 }
                 Triple(result, replacement, loadedPage)
             }
             if (requestId != browseRequestId || generation != browseCache.generation) return
+            if (revision != null) {
+                if (revision != discoveryRevision()) throw SourceException("来源或线路已变更，请刷新列表。")
+                failedDiscoveryKeys.remove(state.cacheKey)
+            }
             _browse.update { current ->
                 if (requestId != browseRequestId) current else current.copy(
                     items = (if (page == 0) replacement else current.items + replacement).distinctBy(Manga::id)
@@ -1242,7 +1282,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         } else items },
                     loading = false, refreshing = false, loadingMore = false, error = null, failedPage = null,
                     fromCache = false,
-                    hasMore = result.hasMore, page = loadedPage,
+                    hasMore = result.hasMore, page = loadedPage, discoveryRevision = revision,
                     updatedAt = if (page == 0 || current.updatedAt <= 0) wallTimeMillis() else current.updatedAt,
                 )
             }
@@ -1250,15 +1290,19 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             if (requestId == browseRequestId && current.cacheKey == state.cacheKey) {
                 if (current.searchTarget == SearchTarget.TRANSLATION_GROUP)
                     rememberConfirmedCopyGroupResult(current, replacement.any { it.sourceId == "copy" })
-                val snapshot = BrowseSnapshot(current.cacheKey, current.items, current.page, current.hasMore, current.updatedAt)
+                val snapshot = BrowseSnapshot(current.cacheKey, current.items, current.page, current.hasMore, current.updatedAt,
+                    discoveryRevision = revision)
                 browseCache.remember(snapshot, generation)
                 browseCache.write(snapshot, generation)
             }
-        } catch (cancel: CancellationException) {
-            throw cancel
         } catch (failure: Exception) {
-            _browse.update { if (requestId != browseRequestId) it else it.copy(loading = false, refreshing = false, loadingMore = false,
-                error = failure.message ?: "暂时无法读取漫画", failedPage = page) }
+            currentCoroutineContext().ensureActive()
+            if (requestId != browseRequestId || generation != browseCache.generation) return
+            if (!state.isSearch) failedDiscoveryKeys.add(state.cacheKey)
+            val message = if (failure is CancellationException) "列表请求已中断，请重试。"
+                else failure.message ?: "暂时无法读取漫画"
+            _browse.update { it.copy(loading = false, refreshing = false, loadingMore = false,
+                error = message, failedPage = page) }
         }
     }
 
@@ -1266,6 +1310,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val incomplete = selection.isFederatedSearch && items.isEmpty() && !hasMore && searchSources.values.any { it.error != null }
         return selection.copy(
             items = items, page = page, hasMore = hasMore, updatedAt = updatedAt, fromCache = true,
+            discoveryRevision = discoveryRevision,
             loading = false, loadingMore = false, refreshing = false,
             error = if (incomplete) "部分来源暂时不可用，重试后再查看结果。" else null,
             failedPage = page.takeIf { incomplete },
@@ -1399,8 +1444,13 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         browseRequestId++
         typingDelay = null
         invalidateCopySearchDirectory()
+        retainedBrowse = null
+        failedDiscoveryKeys.clear()
+        preparedDiscoveryPage?.result?.cancel()
+        preparedDiscoveryPage = null
         _browse.update { it.copy(loading = false, refreshing = false, loadingMore = false,
-            error = null, failedPage = null, updatedAt = 0, emptySearchRecheckPending = false) }
+            error = null, failedPage = null, updatedAt = 0, fromCache = false, discoveryRevision = null,
+            emptySearchRecheckPending = false) }
         browseCache.clear()
         siteRankings.clearCache()
     }

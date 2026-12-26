@@ -124,7 +124,7 @@ private fun AnimeDiscoveryTab.isBroadcastTab(): Boolean =
     this == AnimeDiscoveryTab.CALENDAR || this == AnimeDiscoveryTab.SEASON
 
 private sealed interface AnimeRecentChoice {
-    data class Resume(val subjectId: String, val episodeId: String) : AnimeRecentChoice
+    data class Resume(val subjectId: String, val progress: AnimeWatchProgress, val restoreEpoch: Long) : AnimeRecentChoice
     data object FullHistory : AnimeRecentChoice
 }
 
@@ -288,6 +288,7 @@ private fun AnimeWorkspaceContent(
     var trackingVisible by remember { mutableStateOf(false) }
     var reviewsVisible by remember { mutableStateOf(false) }
     var recentWatchingOpen by remember { mutableStateOf(false) }
+    var homeHistoryId by remember(controller, state.libraryRestoreEpoch) { mutableStateOf<String?>(null) }
     var pendingRecentChoice by remember { mutableStateOf<AnimeRecentChoice?>(null) }
     var actionSubject by remember { mutableStateOf<AnimeSubject?>(null) }
     var pendingWorkAction by remember { mutableStateOf<AnimeWorkAction?>(null) }
@@ -335,9 +336,16 @@ private fun AnimeWorkspaceContent(
     val searchingDetail = route.depth == 1 && detailSearchOrigin?.subjectId == state.detail?.subject?.id &&
         detailSearchOrigin != null
     val searchRouteActive = route.depth == 0 || searchingDetail
+    val homeHistory = homeHistoryId?.takeIf { active && route.depth == 0 &&
+        baseDestination == AnimeWorkspaceDestination.HOME && !state.libraryReadUnavailable }?.let { id ->
+        state.library.firstOrNull { it.subject.id == id && it.resume?.belongsToWatchHistory(id) == true }
+    }
+    LaunchedEffect(homeHistoryId, homeHistory == null) {
+        if (homeHistory == null) homeHistoryId = null
+    }
     val overlayVisible = downloadsVisible || sourcesVisible || sourceManagerVisible || trackingVisible || reviewsVisible ||
-        storagePresent || storageModelsVisible || ratingUi.obscured || recentWatchingOpen || actionSubject != null ||
-        searchVersionChoice != null || searchProgressVisible || state.pendingPlayback != null
+        homeHistory != null || storagePresent || storageModelsVisible || ratingUi.obscured || recentWatchingOpen ||
+        actionSubject != null || searchVersionChoice != null || searchProgressVisible || state.pendingPlayback != null
     val displayedDestination = when {
         sourceManagerVisible -> AnimeWorkspaceDestination.SOURCES
         downloadsVisible -> AnimeWorkspaceDestination.DOWNLOADS
@@ -372,6 +380,7 @@ private fun AnimeWorkspaceContent(
         searchVersionChoice = null
         searchProgressVisible = false
         recentWatchingOpen = false
+        homeHistoryId = null
         pendingRecentChoice = null
         actionSubject = null
         pendingWorkAction = null
@@ -423,6 +432,7 @@ private fun AnimeWorkspaceContent(
             downloadsVisible = false
             trackingVisible = false
             reviewsVisible = false
+            homeHistoryId = null
             onBrowseRequestConsumed()
         }
     }
@@ -818,6 +828,13 @@ private fun AnimeWorkspaceContent(
         tab = 0
         controller.selectDiscoveryTab(destination)
     }
+    fun openToday() {
+        if (controller.state.value.discoveryTab != AnimeDiscoveryTab.HOME) return
+        lastBroadcastTab = AnimeDiscoveryTab.CALENDAR.name
+        directoryOpen = false
+        tab = 0
+        discoveryScrolls.openToday(controller)
+    }
     fun selectBroadcast() {
         val current = controller.state.value.discoveryTab
         val selected = current.takeIf { it.isBroadcastTab() } ?: when (lastBroadcastTab) {
@@ -852,6 +869,7 @@ private fun AnimeWorkspaceContent(
             sourcesVisible -> dismissSources()
             trackingVisible -> trackingVisible = false
             recentWatchingOpen -> { recentWatchingOpen = false; pendingRecentChoice = null }
+            homeHistoryId != null -> homeHistoryId = null
             actionSubject != null -> { actionSubject = null; pendingWorkAction = null }
             searchVersionChoice != null -> searchVersionChoice = null
             searchProgressVisible -> searchProgressVisible = false
@@ -889,6 +907,7 @@ private fun AnimeWorkspaceContent(
         trackingVisible = false
         reviewsVisible = false
         recentWatchingOpen = false
+        homeHistoryId = null
         pendingRecentChoice = null
         actionSubject = null
         pendingWorkAction = null
@@ -926,6 +945,7 @@ private fun AnimeWorkspaceContent(
             // Tools cover the current page. Closing one must reveal its search, work, or player again.
             reviewsVisible = false
             recentWatchingOpen = false
+            homeHistoryId = null
             pendingRecentChoice = null
             return@LaunchedEffect
         }
@@ -1140,7 +1160,8 @@ private fun AnimeWorkspaceContent(
                                         onOpenItem = ::openDiscoveryItem,
                                         workActions = workActions, active = paneActive,
                                         onResume = ::resume, onOpenHistory = { if (paneActive) selectLibrary(history = true) },
-                                        onOpenSchedule = { if (paneActive) selectDiscovery(AnimeDiscoveryTab.CALENDAR) },
+                                        onEpisodeHistory = { if (paneActive) homeHistoryId = it.subject.id },
+                                        onOpenSchedule = { if (paneActive) openToday() },
                                         onOpenRanking = { if (paneActive) selectDiscovery(AnimeDiscoveryTab.RANKING) },
                                         contentTopPadding = headerInset,
                                         contentBottomPadding = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding())
@@ -1414,12 +1435,21 @@ private fun AnimeWorkspaceContent(
         AnimeSearchProgressSheet(search, controller, backdrop, onDismiss = { searchProgressVisible = false })
     }
 
+    homeHistory?.let { entry ->
+        val expectedEpoch = state.libraryRestoreEpoch
+        AnimeEpisodeHistorySheet(entry, state, controller, backdrop,
+            onDismiss = { homeHistoryId = null },
+            onContinue = { choice ->
+                if (active && route.depth == 0 && baseDestination == AnimeWorkspaceDestination.HOME)
+                    controller.state.value.playCurrentHistoryEpisode(entry.subject.id, choice, expectedEpoch, ::resumeEpisode)
+            })
+    }
     if (recentWatchingOpen) AnimeRecentWatchingSheet(state.library, state.libraryReadUnavailable, backdrop,
-        continuationLabel = { entry -> animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id)) },
+        continuationLabel = { entry -> animeContinuationLabel(entry, controller) },
         onChoose = { entry ->
             val progress = entry.resume
             if (pendingRecentChoice == null && progress != null && progress.belongsToWatchHistory(entry.subject.id))
-                pendingRecentChoice = AnimeRecentChoice.Resume(entry.subject.id, progress.episodeId)
+                pendingRecentChoice = AnimeRecentChoice.Resume(entry.subject.id, progress, state.libraryRestoreEpoch)
         },
         onOpenHistory = { if (pendingRecentChoice == null) pendingRecentChoice = AnimeRecentChoice.FullHistory },
         onDismiss = {
@@ -1432,7 +1462,8 @@ private fun AnimeWorkspaceContent(
                     val current = live.library.firstOrNull { it.subject.id == choice.subjectId }
                     val progress = current?.resume
                     if (!live.libraryReadUnavailable && current != null && progress != null &&
-                        progress.episodeId == choice.episodeId && progress.belongsToWatchHistory(choice.subjectId)) {
+                        live.libraryRestoreEpoch == choice.restoreEpoch && progress == choice.progress &&
+                        progress.belongsToWatchHistory(choice.subjectId)) {
                         resume(current)
                     } else PlatformNotices.show("观看记录已变化，请重新选择。")
                 }

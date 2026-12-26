@@ -119,7 +119,7 @@ private data class RecentChapterPane(val work: Manga, val position: LazyListStat
 internal fun RecentReadingSheet(
     history: List<ReadingProgress>, repository: MangaRepository, library: LibraryStore,
     onDismiss: () -> Unit, onContinue: (ReadingProgress) -> Unit, onRemoveHistory: (String) -> Unit,
-    backdrop: HazeState? = null, ordinaryCovers: Boolean,
+    backdrop: HazeState? = null, ordinaryCovers: Boolean, initialBook: String? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val chapterPositions = rememberHistoryChapterPositions(library)
@@ -142,9 +142,11 @@ internal fun RecentReadingSheet(
     val hasRanges = range != 0 || slices[1].isNotEmpty() && slices[2].isNotEmpty()
     val appliedRange = if (hasRanges) range else 0
     val scoped = slices[appliedRange]
-    val selectedKeys = List(3) { index -> key(index) { rememberSaveable { mutableStateOf<String?>(null) } } }
+    val selectedKeys = List(3) { index ->
+        key(index) { rememberSaveable { mutableStateOf(initialBook.takeIf { index == 0 }) } }
+    }
     var selection by selectedKeys[appliedRange]
-    var showChapters by rememberSaveable { mutableStateOf(false) }
+    var showChapters by rememberSaveable { mutableStateOf(initialBook != null) }
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var focusHeader by remember { mutableStateOf(false) }
@@ -160,7 +162,8 @@ internal fun RecentReadingSheet(
         val target = resumeAfterClose
         resumeAfterClose = null
         onDismiss()
-        if (target != null && records.any { it.historyBookKey() == target.historyBookKey() }) onContinue(target)
+        if (target != null && records.any { it.historyBookKey() == target.historyBookKey() } &&
+            library.progressFor(target.manga.id)?.manga?.sourceId == target.manga.sourceId) onContinue(target)
     }, containerColor = MaterialTheme.colorScheme.background, backdrop = backdrop, desktopWidth = 930.dp) { dismiss ->
         val keyboard = LocalSoftwareKeyboardController.current
         fun closeSearch() {

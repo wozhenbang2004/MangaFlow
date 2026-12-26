@@ -37,6 +37,24 @@ internal enum class GalLibrarySort(val title: String) {
     DEFAULT("默认顺序"), TITLE("作品名"), RECENT("最近打开"), ADDED("最近入库"), TIME("游玩时长"), SCORE("我的评分"),
 }
 
+/** A hand-off to an external app has its own timeline. It never counts as a confirmed opening. */
+internal enum class GalRecentScope(val title: String) {
+    ALL("最近活动"), OPENED("已打开"), REQUESTS("启动请求"),
+}
+
+internal fun GalGame.activityAt(scope: GalRecentScope): Long {
+    val request = if (requestedRunner != null) lastRequestAt else 0L
+    return when (scope) {
+        GalRecentScope.OPENED -> lastOpenedAt
+        GalRecentScope.REQUESTS -> request
+        GalRecentScope.ALL -> maxOf(lastOpenedAt, request)
+    }
+}
+
+internal fun GalGame.showsRequest(scope: GalRecentScope): Boolean =
+    requestedRunner != null && lastRequestAt > 0L &&
+        (scope == GalRecentScope.REQUESTS || scope == GalRecentScope.ALL && lastRequestAt > lastOpenedAt)
+
 internal data class GalLibraryFilter(
     val visibility: GalLibraryVisibility = GalLibraryVisibility.VISIBLE,
     val status: GalPlayStatus? = null,
@@ -53,13 +71,14 @@ internal fun galLibraryResults(
     view: GalView,
     query: String,
     filter: GalLibraryFilter,
+    recentOrder: GalRecentScope = GalRecentScope.ALL,
 ): List<GalGame> {
     if (view == GalView.DISCOVER) return emptyList()
     val terms = galSearchTerms(query)
     val matched = items.filter { game ->
         val inView = when (view) {
             GalView.FAVORITES -> game.favorite
-            GalView.RECENT -> game.lastOpenedAt > 0
+            GalView.RECENT -> game.activityAt(GalRecentScope.ALL) > 0L
             else -> true
         }
         val visible = when (filter.visibility) {
@@ -83,7 +102,7 @@ internal fun galLibraryResults(
         GalLibrarySort.SCORE -> compareByDescending<GalGame> { it.personalScore ?: 0 }
         GalLibrarySort.DEFAULT -> when (view) {
             GalView.STAGE -> compareByDescending<GalGame> { it.lastOpenedAt }.thenByDescending { it.addedAt }
-            GalView.RECENT -> compareByDescending<GalGame> { it.lastOpenedAt }
+            GalView.RECENT -> compareByDescending<GalGame> { it.activityAt(recentOrder) }
             else -> byName.thenByDescending { it.folderUri != null ||
                 it.androidPackageName != null || it.pspDocumentUri != null }
         }
@@ -106,6 +125,7 @@ private fun GalGame.matchesLibraryTerms(terms: List<String>): Boolean {
     val bangumi = bangumiId?.let { "bgm:$it Bangumi:$it" }
     return terms.all { term ->
         title.contains(term, true) || engine.title.contains(term, true) || notes.contains(term, true) ||
+            requestedRunner?.title?.contains(term, true) == true || playStatus.title.contains(term, true) ||
             vndbId?.contains(term, true) == true || bangumi?.contains(term, true) == true ||
             onlineSource?.title?.contains(term, true) == true || aliases.any { it.contains(term, true) } ||
             customTags.any { it.contains(term, true) }

@@ -53,6 +53,7 @@ internal fun NovelPersonalPane(
     active: Boolean,
     navigation: @Composable () -> Unit,
     library: NovelLibraryState,
+    libraryReady: Boolean,
     resumableBooks: Map<NovelBookKey, NovelCheckpoint>,
     downloads: Map<NovelChapterKey, NovelDownloadJob>,
     transfersLoading: Boolean,
@@ -131,6 +132,7 @@ internal fun NovelPersonalPane(
         Box(Modifier.weight(1f).widthIn(max = contentLimit).fillMaxWidth().mangaHazeSource(backdrop)
             .sceneArrival(arrival, 2), contentAlignment = Alignment.Center) {
             when {
+                !libraryReady -> QuietLoading("正在读取轻小说记录")
                 library.readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
                 importing && tab == NovelTab.SHELF -> QuietLoading("正在导入轻小说")
                 tab == NovelTab.SHELF -> NovelShelf(library, resumableBooks, following, localSourceId,

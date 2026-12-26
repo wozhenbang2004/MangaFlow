@@ -12,6 +12,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Replay
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -25,6 +27,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.anime.AnimeController
+import dev.mangaflow.anime.AnimeScreenState
 import dev.mangaflow.anime.AnimeDetail
 import dev.mangaflow.anime.AnimeEpisode
 import dev.mangaflow.anime.AnimeLibraryEntry
@@ -34,14 +38,40 @@ import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.motion.LocalMotionSheetAcceptsCallbacks
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.localDateAt
 import dev.mangaflow.ui.platform.localToday
 
 internal fun AnimeWatchProgress.belongsToWatchHistory(subjectId: String): Boolean =
     episodeId.isNotBlank() && (this.subjectId.isBlank() || this.subjectId == subjectId)
+
+/** Completed works remain in History. Only a known next episode earns a continuation slot. */
+internal fun AnimeScreenState.canContinueWatching(entry: AnimeLibraryEntry, controller: AnimeController): Boolean {
+    val progress = entry.resume ?: return false
+    val id = entry.subject.id
+    if (libraryReadUnavailable || !progress.belongsToWatchHistory(id) ||
+        progress.updatedAt <= (dismissedResume[id] ?: -1L)) return false
+    if (!progress.completed) return progress.positionMs > 0L
+    return controller.continuationTarget(id, progress)?.followsCompleted == true
+}
+
+internal fun AnimeScreenState.playCurrentHistoryEpisode(subjectId: String, choice: AnimeWatchProgress,
+    expectedEpoch: Long, onResume: (AnimeLibraryEntry, AnimeWatchProgress) -> Unit) {
+    fun changed() { PlatformNotices.show("观看记录已变化，请重新选择。") }
+    if (libraryReadUnavailable || libraryRestoreEpoch != expectedEpoch || !choice.belongsToWatchHistory(subjectId))
+        return changed()
+    val owner = library.firstOrNull { it.subject.id == subjectId } ?: return changed()
+    val current = episodeProgress[choice.episodeId]?.takeIf { it.subjectId == subjectId }
+        ?: owner.resume?.takeIf { it.episodeId == choice.episodeId && it.belongsToWatchHistory(subjectId) }
+        ?: return changed()
+    if (current != choice && current.copy(subjectId = subjectId) != choice.copy(subjectId = subjectId)) return changed()
+    if (animeHistoryPlayback(owner, current, episodeProgress, detail) == AnimeHistoryPlayback.UNAVAILABLE) return changed()
+    onResume(owner, current)
+}
 
 internal enum class AnimeHistoryPlayback(val label: String) {
     RESUME("续看本集"),
@@ -122,12 +152,11 @@ internal fun animeWatchElapsed(milliseconds: Long): String {
     }
 }
 
-internal fun animeContinuationLabel(entry: AnimeLibraryEntry, target: AnimeEpisode?): String = when {
-    entry.resume == null -> "查看详情与选集"
-    target != null && target.id != entry.resume.episodeId ->
-        "下一集 · " + animeEpisodeLabel(target)
-    target != null && entry.resume.completed -> "重看本集"
-    else -> "继续观看"
+internal fun animeContinuationLabel(entry: AnimeLibraryEntry, controller: AnimeController): String {
+    val progress = entry.resume ?: return "查看详情与选集"
+    if (!progress.completed) return "继续观看"
+    val target = controller.continuationTarget(entry.subject.id, progress) ?: return "查看后续剧集"
+    return if (target.followsCompleted) "下一集 · " + animeEpisodeLabel(target.episode) else "重看本集"
 }
 
 @Composable
@@ -210,13 +239,19 @@ internal fun AnimeDesktopLibraryPreview(entry: AnimeLibraryEntry, subjectRecords
 @Composable
 internal fun AnimeEpisodeHistorySheet(
     entry: AnimeLibraryEntry,
-    progress: Map<String, AnimeWatchProgress>,
-    currentDetail: AnimeDetail?,
+    state: AnimeScreenState,
+    controller: AnimeController,
     backdrop: HazeState,
     onDismiss: () -> Unit,
     onContinue: (AnimeWatchProgress) -> Unit,
 ) {
-    var selected by remember(entry.subject.id) { mutableStateOf<AnimeWatchProgress?>(null) }
+    val progress = state.episodeProgress
+    val currentDetail = state.detail
+    val id = entry.subject.id
+    val resume = entry.resume?.takeIf { it.belongsToWatchHistory(id) }
+    val hidden = resume != null && resume.updatedAt <= (state.dismissedResume[id] ?: -1L)
+    val canHide = state.canContinueWatching(entry, controller)
+    var selected by remember(id, state.libraryRestoreEpoch) { mutableStateOf<AnimeWatchProgress?>(null) }
     val subjectRecords = remember(entry.subject.id, progress) { progress.values.filter { it.subjectId == entry.subject.id } }
     val rows = historyRows(entry, subjectRecords)
     val catalogue = historyCatalogue(entry)
@@ -227,6 +262,7 @@ internal fun AnimeEpisodeHistorySheet(
         onDismiss()
         chosen?.let(onContinue)
     }, backdrop = backdrop) { dismiss ->
+        val acceptsCallbacks = LocalMotionSheetAcceptsCallbacks.current
         Column(Modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -246,12 +282,31 @@ internal fun AnimeEpisodeHistorySheet(
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp).navigationBarsPadding(), state = scroll,
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (resume != null && (hidden || canHide)) item(contentType = "resume-visibility") {
+                    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                        MotionTextButton(onClick = {
+                            if (selected == null && acceptsCallbacks())
+                                controller.setResumeHidden(id, resume, state.libraryRestoreEpoch, hidden = !hidden)
+                        }, enabled = !state.libraryReadUnavailable, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Icon(if (hidden) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (hidden) "恢复到继续观看" else "从继续观看隐藏")
+                        }
+                        AnimeQuietLabel(if (hidden) "已隐藏这次进度，观看历史仍保留。"
+                            else "仅隐藏当前进度，继续播放后自动恢复。", Modifier.padding(horizontal = 8.dp))
+                    }
+                }
                 if (rows.isEmpty()) item(key = "empty") { AnimeMessage("还没有逐集观看记录") }
                 items(rows, key = { it.episodeId }, contentType = { "episode-history" }) { record ->
                     val playback = animeHistoryPlayback(entry, record, progress, currentDetail)
                     AnimeEpisodeHistoryRow(entry, record, catalogue[record.episodeId],
                         playback = playback,
-                        onOpen = { selected = record; dismiss() })
+                        onOpen = {
+                            if (selected == null && acceptsCallbacks()) {
+                                selected = record
+                                dismiss()
+                            }
+                        })
                 }
             }
         }

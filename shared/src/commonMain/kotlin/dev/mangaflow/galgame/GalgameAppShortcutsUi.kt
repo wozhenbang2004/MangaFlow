@@ -12,8 +12,37 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** Presentation hints for this foreground visit only. Opening an app always revalidates the target. */
+internal class GalAppChecks(private val context: PlatformContext) {
+    private data class Key(val name: String, val signer: String?, val version: Long?)
+    private class Entry {
+        val guard = Mutex()
+        var installed: Boolean? = null
+    }
+    private val recent = linkedMapOf<Key, Entry>()
+
+    fun cached(game: GalGame): Boolean? {
+        val key = Key(game.androidPackageName ?: return true, game.androidSigningKey, game.androidVersionCode)
+        return recent[key]?.installed
+    }
+
+    suspend fun installed(game: GalGame): Boolean {
+        val key = Key(game.androidPackageName ?: return true, game.androidSigningKey, game.androidVersionCode)
+        val entry = recent.remove(key) ?: Entry()
+        recent[key] = entry
+        if (recent.size > 64) recent.remove(recent.keys.first())
+        return entry.guard.withLock {
+            entry.installed ?: isGalAppShortcutInstalled(context, key.name, key.signer, key.version)
+                .also { entry.installed = it }
+        }
+    }
+}
 
 internal fun GalGame.hasGalLaunchTarget(): Boolean = hasWindowsFolder || resolveGalRunner(this) != GalRunner.AUTO
 

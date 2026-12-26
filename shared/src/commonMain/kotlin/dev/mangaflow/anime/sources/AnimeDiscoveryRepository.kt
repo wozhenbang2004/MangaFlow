@@ -32,6 +32,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.daysUntil
+import kotlinx.datetime.isoDayNumber
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Instant
 
 internal data class AnimeAniListMatch(val id: Int, val malId: Int?, val rating: Double?, val ratingCount: Int? = null)
 
@@ -52,11 +57,20 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
 
     internal fun isFresh(query: AnimeDiscoveryQuery, fetchedAt: Long): Boolean =
         cache.isFresh(fetchedAt, cacheKind(query)) &&
-            wallTimeMillis() - fetchedAt in 0L..contentCachePreferences(context).retentionMillis
+            wallTimeMillis() - fetchedAt in 0L..contentCachePreferences(context).retentionMillis &&
+            (!query.calendar || isCurrentWeek(fetchedAt))
+
+    internal fun isCurrentWeek(fetchedAt: Long): Boolean {
+        val zone = TimeZone.currentSystemDefault()
+        val today = Instant.fromEpochMilliseconds(wallTimeMillis()).toLocalDateTime(zone).date
+        val observed = Instant.fromEpochMilliseconds(fetchedAt).toLocalDateTime(zone).date
+        return observed.daysUntil(today) in 0 until today.dayOfWeek.isoDayNumber
+    }
 
     internal fun canReuse(snapshot: AnimeCachedDiscoveryPage, query: AnimeDiscoveryQuery, page: Int,
         route: DownloadRouteSnapshot?): Boolean = route != null && snapshot.route == route && snapshot.value.page == page &&
-        isFresh(query, snapshot.savedAt) && (!query.calendar || !calendarMutex.isLocked)
+        isFresh(query, snapshot.savedAt) && isFresh(query, snapshot.value.fetchedAt) &&
+        (!query.calendar || !calendarMutex.isLocked)
 
     internal suspend fun lookupAniListScore(subject: AnimeSubject): AnimeSourceScore? =
         lookupAniListMatch(subject)?.let { match -> match.rating?.let {
@@ -245,6 +259,8 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
         if (freshOnly && !cache.isFresh(document, cacheKind(query))) return null
         return try {
             val value = withContext(Dispatchers.Default) { decode(JSONObject(document.text), query, page) }
+            if (query.calendar && !isCurrentWeek(value.fetchedAt)) return null
+            if (freshOnly && !isFresh(query, value.fetchedAt)) return null
             AnimeCachedDiscoveryPage(value, document.savedAt, route)
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { null }

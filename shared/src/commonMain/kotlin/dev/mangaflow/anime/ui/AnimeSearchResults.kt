@@ -388,7 +388,7 @@ internal fun LazyListScope.animeSearchResults(
                 managed?.let { { workActions.showSheet(it) } }, ratings, showSourceNames = twoColumns,
                 versionCount = versions.size, catalogueResult = true,
                 resumeLabel = entry?.let {
-                    val action = animeContinuationLabel(it, controller.continuationEpisode(it.subject.id))
+                    val action = animeContinuationLabel(it, controller)
                     if (it.resume?.completed == true) action else action + " · " + animeWatchLocation(it)
                 },
                 onResume = entry?.let { saved -> { onResume(saved) } },

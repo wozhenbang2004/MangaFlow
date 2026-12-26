@@ -2,7 +2,10 @@ package dev.mangaflow.novel
 
 import dev.mangaflow.account.CopyAccountRepository
 import dev.mangaflow.data.CopyAnonymousIdentityStore
+import dev.mangaflow.experience.ContentCacheKind
+import dev.mangaflow.experience.contentCachePreferences
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -12,18 +15,29 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-internal data class NovelFollowResult(val checking: Boolean = false, val updated: Boolean = false, val problem: String? = null)
+internal data class NovelFollowResult(
+    val updated: Boolean = false,
+    val problem: String? = null,
+    val observed: NovelBook? = null,
+    val checkedAt: Long? = null,
+    val request: Any? = null,
+) {
+    val checking: Boolean get() = request != null
+}
 
 internal class NovelServices(context: PlatformContext, private val scope: CoroutineScope, val copyAccount: CopyAccountRepository) {
+    private val cachePolicy = { contentCachePreferences(context) }
     private val copy = CopyNovelSource(
         identityProvider = { CopyAnonymousIdentityStore.load(context) },
-        cachePreferences = { dev.mangaflow.experience.contentCachePreferences(context) },
+        cachePreferences = { cachePolicy() },
     )
     val websiteAccounts = NovelWebsiteAccounts.get(context)
     val local = LocalNovelSource(context)
@@ -35,7 +49,9 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     private val registered = (online + local).associateBy(NovelSource::id)
     val library = NovelLibraryStore.get(context)
     private val followTransfers = Semaphore(2)
-    private val downloadQueue = NovelDownloadQueue(context, scope, library, ::read)
+    private val downloadQueue = NovelDownloadQueue(context, scope, library) { book, chapter ->
+        read(book, chapter)
+    }
     val downloads = downloadQueue.entries
     val downloadLoading = downloadQueue.loading
     val downloadNotice = downloadQueue.notice
@@ -88,23 +104,49 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         }
     }
 
-    // Immediate reopen can beat the IO writer. Overlay only when resolving a reader
-    // destination. Backup, sync and history still see committed data exclusively.
+    // The reader can close before its final position reaches disk. Keep the same in-flight
+    // cursor on the discovery surface and the book page, without changing history or exports.
+    val displayProgress = combine(library.state, pending) { _, _ -> currentProgress() }.distinctUntilChanged()
+
+    fun currentProgress(): List<NovelCheckpoint> {
+        val saves = pending.value
+        val stored = library.state.value
+        if (stored.readUnavailable) return emptyList()
+        if (saves.isEmpty()) return stored.progress
+        return mergeRecent(saves.map { it.point }, stored.progress)
+    }
+
+    private fun mergeRecent(queued: List<NovelCheckpoint>, committed: List<NovelCheckpoint>): List<NovelCheckpoint> {
+        val seen = mutableSetOf<NovelBookKey>()
+        return buildList {
+            for (point in queued) if (seen.add(point.book.key)) add(point)
+            for (point in committed) if (seen.add(point.book.key)) add(point)
+        }
+    }
+
     fun readingSnapshot(): NovelLibraryState {
         val saves = pending.value
         val stored = library.state.value
         if (saves.isEmpty() || stored.readUnavailable) return stored
         val chapters = saves.map { it.point }
-        val books = chapters.distinctBy { it.book.key }
+        val keys = saves.mapTo(mutableSetOf()) { it.key }
         return stored.copy(
-            progress = books + stored.progress.filterNot { old -> books.any { it.book.key == old.book.key } },
+            progress = mergeRecent(chapters, stored.progress),
             chapterProgress = chapters + stored.chapterProgress.filterNot { old ->
-                saves.any { it.key.book == old.book.key && it.key.chapterId == old.chapter.id }
+                NovelChapterKey(old.book.key, old.chapter.id) in keys
             },
         )
     }
 
     fun label(id: String) = registered[id]?.label ?: id
+
+    // Resolve the live preference at re-entry. A zero lifetime includes refresh-on-open
+    // and disabled caching, without interrupting a request that is already in flight.
+    fun canReuseDirectory(loadedAt: Long?): Boolean {
+        if (loadedAt == null) return false
+        val lifetime = minOf(120_000L, cachePolicy().freshMillis(ContentCacheKind.DETAILS))
+        return monotonicTimeMillis() - loadedAt in 0L until lifetime
+    }
 
     suspend fun detail(book: NovelBook): NovelDetail = withContext(Dispatchers.IO) {
         source(book.sourceId).detail(book.id).also {
@@ -116,8 +158,8 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         source(book.sourceId).chapters(book.id, volume).distinctBy(NovelChapter::id)
     }
 
-    suspend fun read(book: NovelBook, chapter: NovelChapter): NovelDocument =
-        library.downloaded(book.key, chapter.id) ?: withContext(Dispatchers.IO) {
+    suspend fun read(book: NovelBook, chapter: NovelChapter, volumeId: String? = null): NovelDocument =
+        library.downloaded(book.key, chapter.id, volumeId) ?: withContext(Dispatchers.IO) {
             if (chapter.locked) throw NovelAccessException("这章需要在来源完成授权后阅读。")
             source(book.sourceId).read(book.id, chapter).also {
                 require(it.blocks.isNotEmpty()) { "来源未返回可读正文。" }
@@ -155,16 +197,43 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     internal suspend fun runDownloadWorker(onChapter: suspend (NovelDownloadJob) -> Unit) =
         downloadQueue.runPending(onChapter)
 
-    fun refreshFollowing() {
+    fun refreshFollowing(force: Boolean = false) {
         val snapshot = library.state.value
+        mutableFollowing.update { rows -> rows.filterKeys { it in snapshot.following } }
         val followed = snapshot.saved.filter { it.key in snapshot.following && it.sourceId != local.id }
+        val now = monotonicTimeMillis()
+        val policy = cachePolicy()
+        val successTtl = minOf(5 * 60_000L, policy.freshMillis(ContentCacheKind.DETAILS))
+        val failureTtl = minOf(30_000L, policy.freshMillis(ContentCacheKind.DETAILS, failure = true))
         followed.forEach { book ->
-            if (mutableFollowing.value[book.key]?.checking == true) return@forEach
-            val previous = mutableFollowing.value[book.key]
-            mutableFollowing.value += book.key to NovelFollowResult(checking = true, updated = previous?.updated == true)
+            val owner = Any()
+            mutableFollowing.update { rows ->
+                val old = rows[book.key]
+                val lifetime = if (old?.problem == null) successTtl else failureTtl
+                val recent = old?.checkedAt?.let { now - it in 0L until lifetime } == true
+                if (old?.checking == true || !force && old?.observed === book && recent) rows
+                else rows + (book.key to NovelFollowResult(updated = old?.updated == true, observed = book, request = owner))
+            }
+            if (mutableFollowing.value[book.key]?.request !== owner) return@forEach
+            fun stillFollowing(): Boolean {
+                val current = library.state.value
+                return mutableFollowing.value[book.key]?.request === owner &&
+                    book.key in current.following && current.saved.any { it === book }
+            }
+            fun finish(result: NovelFollowResult?) {
+                mutableFollowing.update { rows ->
+                    val active = rows[book.key]
+                    when {
+                        active == null || active.request !== owner -> rows
+                        result == null -> rows - book.key
+                        else -> rows + (book.key to result.copy(updated = result.updated || active.updated))
+                    }
+                }
+            }
             scope.launch {
                 try {
                     val fresh = followTransfers.withPermit {
+                        if (!stillFollowing()) return@withPermit null
                         val detail = detail(book)
                         if (detail.book.latest.isNotBlank()) detail.book else {
                             val tail = detail.volumes.lastOrNull()
@@ -172,23 +241,27 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
                             detail.book.copy(latest = latest)
                         }
                     }
-                    val update = book.latest.isNotBlank() && fresh.latest.isNotBlank() && book.latest != fresh.latest
-                    library.refreshSavedBook(fresh.copy(latest = fresh.latest.ifBlank { book.latest }))
-                    finishFollowingCheck(book.key, hasUpdate = update)
+                    if (fresh == null || !stillFollowing()) {
+                        finish(null)
+                        return@launch
+                    }
+                    val entry = fresh.copy(latest = fresh.latest.ifBlank { book.latest })
+                    val update = book.latest.isNotBlank() && book.latest != entry.latest
+                    if (library.refreshSavedBook(book, entry)) {
+                        // A no-op save retains the old object. Future checks compare against
+                        // the actual published shelf entry, not the temporary network model.
+                        val saved = library.state.value.saved.firstOrNull { it.key == book.key }
+                        finish(if (saved == entry && book.key in library.state.value.following) NovelFollowResult(updated = update,
+                            observed = saved, checkedAt = monotonicTimeMillis()) else null)
+                    } else finish(null)
                 } catch (cancelled: CancellationException) {
-                    mutableFollowing.value -= book.key
+                    finish(null)
                     throw cancelled
                 } catch (failure: Exception) {
-                    finishFollowingCheck(book.key, problem = failure.novelMessage("检查更新失败"))
+                    finish(if (stillFollowing()) NovelFollowResult(problem = failure.novelMessage("检查更新失败"),
+                        observed = book, checkedAt = monotonicTimeMillis()) else null)
                 }
             }
-        }
-    }
-
-    private fun finishFollowingCheck(key: NovelBookKey, hasUpdate: Boolean = false, problem: String? = null) {
-        // Opening the work while its check is running may already have cleared its old badge.
-        mutableFollowing.update { current ->
-            current + (key to NovelFollowResult(updated = hasUpdate || current[key]?.updated == true, problem = problem))
         }
     }
 

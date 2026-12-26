@@ -74,6 +74,7 @@ actual class UpdateManager private constructor(private val context: Context) {
     private val operation = AtomicBoolean(false)
     private val cancelled = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
+    private val foregroundCheck = ForegroundUpdateCheck()
     private val _state = MutableStateFlow(UpdateState(lastChecked = preferences.getLong("last_check", 0)))
     actual val state: StateFlow<UpdateState> = _state.asStateFlow()
     @Volatile private var connection: HttpURLConnection? = null
@@ -102,14 +103,18 @@ actual class UpdateManager private constructor(private val context: Context) {
                     AndroidTransferIntents.read(context, ApplicationTransferKind.RUNTIME, id.name)?.resumable == true
                 }.getOrDefault(false) }) PanelRuntimeStore.get(context)
             // A cold start can discover a new publication without scheduling extra wakeups.
-            val sinceCheck = System.currentTimeMillis() - preferences.getLong("last_check", 0)
+            val lastCheck = preferences.getLong("last_check", 0)
             val installedChanged = automatic && runCatching {
                 versionCode(installed()) != preferences.getLong("last_check_version", -1L)
             }.getOrDefault(false)
-            if (automatic && (installedChanged || sinceCheck < 0L || sinceCheck >= STARTUP_CHECK_INTERVAL)) {
+            if (automatic && (installedChanged || updateCheckDue(lastCheck))) {
                 check(manual = false)
             }
         }
+    }
+
+    actual fun onForeground() {
+        if (started.get() && automatic && foregroundCheck.due(_state.value)) check(manual = false)
     }
 
     actual fun setAutomatic(enabled: Boolean) {
@@ -150,6 +155,7 @@ actual class UpdateManager private constructor(private val context: Context) {
             complete(onComplete)
             return null
         }
+        foregroundCheck.attempted()
         val token = UUID.randomUUID().toString()
         synchronized(checkLock) { checkToken = token }
         _state.value = beforeCheck.copy(phase = UpdatePhase.CHECKING, message = "正在检查新版本…")
@@ -174,6 +180,12 @@ actual class UpdateManager private constructor(private val context: Context) {
                 val release = manifest.release
                 val current = installed()
                 val now = System.currentTimeMillis()
+                val known = beforeCheck.release
+                if (known != null && known.versionCode > versionCode(current) && known.versionCode > release.versionCode) {
+                    // A lagging latest redirect must not erase a newer verified release or its receipt.
+                    _state.value = beforeCheck.copy(message = "发布页暂未同步，已保留 ${known.versionName} 的更新")
+                    return@launch
+                }
                 if (release.versionCode <= versionCode(current)) {
                     metadata.delete()
                     val published = "公开版本 v${release.versionName}"
@@ -185,7 +197,14 @@ actual class UpdateManager private constructor(private val context: Context) {
                     val ready = readyFile(release)
                     val pending = existingInstall?.takeIf { it.versionCode == release.versionCode }
                     val cached = pending == null && ready.isFile && runCatching { validateApk(ready, release) }.isSuccess
-                    val delta = if (cached || pending != null) null else installedBase(manifest, current)?.first
+                    val sameOffer = known != null && known.versionCode == release.versionCode && known.sha256 == release.sha256
+                    val stopped = if (sameOffer && !cached && pending == null) {
+                        AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk")?.takeIf {
+                            it.matches(release) && (it.status == ApplicationTransferStatus.PAUSED ||
+                                it.status == ApplicationTransferStatus.FAILED)
+                        }
+                    } else null
+                    val delta = if (cached || pending != null || stopped != null) null else installedBase(manifest, current)?.first
                     owner.ensureActive()
                     val output = metadata.startWrite()
                     try {
@@ -195,7 +214,11 @@ actual class UpdateManager private constructor(private val context: Context) {
                         metadata.failWrite(output)
                         throw failure
                     }
-                    _state.value = UpdateState(
+                    _state.value = if (stopped != null) {
+                        // A successful recheck of the same APK should not erase why the task stopped.
+                        beforeCheck.copy(phase = UpdatePhase.AVAILABLE, release = release, lastChecked = now,
+                            message = stopped.message.ifBlank { beforeCheck.message })
+                    } else UpdateState(
                         phase = if (cached || pending != null) UpdatePhase.READY else UpdatePhase.AVAILABLE,
                         release = release,
                         downloaded = if (cached) release.bytes else 0,
@@ -208,7 +231,8 @@ actual class UpdateManager private constructor(private val context: Context) {
                         },
                         lastChecked = now,
                     )
-                    if (!manual && automatic) runCatching { notifyAvailable(release) }
+                    if (!manual && automatic && stopped == null && pending == null && !cached)
+                        runCatching { notifyAvailable(release) }
                 }
                 preferences.edit().putLong("last_check", now)
                     .putLong("last_check_version", versionCode(current)).apply()
@@ -1156,6 +1180,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 setRequestProperty("User-Agent", "MangaFlow-Android")
+                if (initial == MANIFEST_URL) setRequestProperty("Cache-Control", "no-cache")
                 setRequestProperty("Accept-Encoding", "identity")
                 if (offset > 0 && validator != null) {
                     setRequestProperty("Range", "bytes=$offset-")
@@ -1250,7 +1275,6 @@ actual class UpdateManager private constructor(private val context: Context) {
     actual companion object {
         actual const val REPOSITORY = "wozhenbang2004/MangaFlow"
         actual const val MANIFEST_URL = "https://github.com/$REPOSITORY/releases/latest/download/latest.json"
-        private const val STARTUP_CHECK_INTERVAL = 60L * 60 * 1000
         private const val CHECK_INTERVAL = 6L * 60 * 60 * 1000
         private const val MAX_MANIFEST_BYTES = 96 * 1024
         private const val MAX_DELTA_APK_BYTES = 32L * 1024 * 1024

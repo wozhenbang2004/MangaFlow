@@ -148,6 +148,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
+    val isLoaded: Boolean get() = ready.isCompleted
     suspend fun awaitLoaded() = ready.await()
 
     suspend fun exportBackup(): JSONObject = withContext(Dispatchers.IO) {
@@ -223,8 +224,17 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         } else before.copy(following = before.following - book.key)
     }
 
-    suspend fun refreshSavedBook(book: NovelBook): Unit = change { before ->
-        before.copy(saved = before.saved.map { if (it.key == book.key) book else it })
+    suspend fun refreshSavedBook(expected: NovelBook, fresh: NovelBook): Boolean {
+        var accepted = false
+        change { before ->
+            // The network check may have waited for the writer behind an unfollow, restore
+            // or a newer save. Only the exact shelf entry that launched it can be replaced.
+            if (expected.key != fresh.key || expected.key !in before.following ||
+                before.saved.none { it === expected }) return@change before
+            accepted = true
+            before.copy(saved = before.saved.map { if (it === expected) fresh else it })
+        }
+        return accepted
     }
 
     suspend fun saveProgress(book: NovelBook, volumeId: String, chapter: NovelChapter, blockIndex: Int) =

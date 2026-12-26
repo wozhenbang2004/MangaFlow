@@ -1030,6 +1030,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     previousDismissedResume = stored.dismissedResume
                     mutableState.update { it.copy(
                         libraryReadUnavailable = stored.readUnavailable,
+                        dismissedResume = stored.dismissedResume,
+                        libraryRestoreEpoch = stored.restoreEpoch,
                         library = orderedEntries,
                         episodeProgress = projectEpisodeProgress(stored, it.detail),
                         settings = stored.settings,
@@ -1161,6 +1163,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun clearSearchHistory() = mutate { library.clearSearchHistory() }
     fun removeSearchHistory(query: String) = mutate { library.removeSearchHistory(query) }
     fun dismissResume(subjectId: String) = mutate { library.dismissResume(subjectId) }
+
+    internal fun setResumeHidden(subjectId: String, expected: AnimeWatchProgress, restoreEpoch: Long, hidden: Boolean) =
+        mutate { library.setResumeHidden(subjectId, expected, restoreEpoch, hidden) }
+
     fun setDiscoveryColumns(columns: Int) = mutate { library.setDiscoveryColumns(columns) }
 
     internal fun loadMoreCatalog() = unifiedSearch.loadMore()
@@ -1552,15 +1558,21 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
-    /** The current catalogue owns ordering; no guessed episode numbers or cross-group jumps. */
-    internal fun continuationEpisode(subjectId: String): AnimeEpisode? {
+    internal class ContinuationTarget(val episode: AnimeEpisode, val followsCompleted: Boolean = false)
+
+    internal fun continuationEpisode(subjectId: String): AnimeEpisode? = continuationTarget(subjectId)?.episode
+
+    /** A remapped checkpoint can have a new ID and still represent the same episode. Only
+     * the next row of its own catalogue group is a continuation after completion. */
+    internal fun continuationTarget(subjectId: String, expectedResume: AnimeWatchProgress? = null): ContinuationTarget? {
         val stored = library.state.value
         val entry = stored.entries[subjectId]
         val detail = mutableState.value.detail?.takeIf { it.subject.id == subjectId } ?: entry?.catalogDetail
             ?: return null
         val resume = entry?.resume
-        if (resume == null) return detail.episodes.firstOrNull { it.kind == AnimeEpisodeKind.MAIN &&
-            it.id !in entry?.completedEpisodeIds.orEmpty() } ?: detail.episodes.firstOrNull()
+        if (detail.subject.id != subjectId || (expectedResume != null && resume != expectedResume)) return null
+        if (resume == null) return (detail.episodes.firstOrNull { it.kind == AnimeEpisodeKind.MAIN &&
+            it.id !in entry?.completedEpisodeIds.orEmpty() } ?: detail.episodes.firstOrNull())?.let { ContinuationTarget(it) }
         val progress = if (resume.subjectId.isNotEmpty()) resume else {
             // A legacy entry may omit the subject. Recover only the same uniquely proven checkpoint.
             if (stored.readUnavailable || resume.updatedAt <= (stored.dismissedResume[subjectId] ?: -1L) ||
@@ -1569,9 +1581,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             projectEpisodePosition(stored, detail, resume.episodeId)?.takeIf { it == expected } ?: return null
         }
         val previous = episodeForCheckpoint(detail, progress) ?: return null
-        if (!progress.completed) return previous
-        val group = detail.episodes.filter { it.subjectId == subjectId && it.kind == previous.kind }
-        return group.getOrNull(group.indexOfFirst { it.id == previous.id } + 1) ?: previous
+        if (!progress.completed) return ContinuationTarget(previous)
+        var found = false
+        for (episode in detail.episodes) {
+            if (episode.subjectId != subjectId || episode.kind != previous.kind) continue
+            if (found && episode.id != previous.id) return ContinuationTarget(episode, followsCompleted = true)
+            if (episode.id == previous.id) found = true
+        }
+        return ContinuationTarget(previous)
     }
 
     /** A history-row action resumes that exact episode, without the default next-episode advance. */

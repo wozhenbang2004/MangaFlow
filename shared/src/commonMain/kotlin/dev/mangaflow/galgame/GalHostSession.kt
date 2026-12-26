@@ -8,8 +8,11 @@ import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
@@ -28,6 +31,9 @@ internal data class GalHostReceipt(
 )
 
 private const val RECEIPTS = "galgame_host_receipts_v1"
+private const val RECOVERY_HEAD = "recovery/head"
+private const val RECOVERY_TAIL = "recovery/tail"
+private const val RECOVERY_PAGE = 16
 private val receiptLock = SynchronizedObject()
 private val liveHosts = mutableMapOf<String, GalHostSession>()
 private val collectLock = Mutex()
@@ -49,6 +55,13 @@ internal class GalHostSession(context: PlatformContext, gameId: String, editionI
             val update = prefs.edit().putString("latest/$gameId", receipt.sessionId)
                 .putStringSet("pending/$gameId", pending + receipt.sessionId)
                 .putString("session/" + receipt.sessionId, receipt.encode())
+            // Index one slot per game, atomically with its first pending receipt. Starting a game
+            // does not require reading or serialising the remaining recovery queue.
+            if (!prefs.contains("recovery/queued/$gameId")) {
+                val next = prefs.getLong(RECOVERY_TAIL)
+                update.putString("recovery/item/$next", gameId).putLong(RECOVERY_TAIL, next + 1L)
+                    .putBoolean("recovery/queued/$gameId", true)
+            }
             if (previous != null && previous !in pending) update.remove("session/$previous")
             update.apply()
             liveHosts[receipt.sessionId] = this
@@ -127,6 +140,39 @@ internal suspend fun galReceiptForGame(context: PlatformContext, gameId: String)
     prefs.getString("latest/$gameId")?.let { prefs.receipt(gameId, it) }
 }
 
+/** Read one bounded page per resume. Only retire games with no remaining receipts. Live, unreadable
+ * or failed entries move behind the other games. Cancellation before advancement leaves the page intact. */
+internal suspend fun recoverGalHostPage(context: PlatformContext, recover: suspend (List<String>) -> Unit) {
+    val prefs = preferences(context, RECEIPTS)
+    val (head, page) = withContext(Dispatchers.IO) {
+        synchronized(receiptLock) {
+            val first = prefs.getLong(RECOVERY_HEAD)
+            val count = (prefs.getLong(RECOVERY_TAIL) - first).coerceIn(0L, RECOVERY_PAGE.toLong()).toInt()
+            first to List(count) { index -> prefs.getString("recovery/item/${first + index}") }
+        }
+    }
+    recover(page.filterNotNull())
+    if (page.isEmpty()) return
+    withContext(Dispatchers.IO) {
+        synchronized(receiptLock) {
+            if (prefs.getLong(RECOVERY_HEAD) != head) return@synchronized
+            var next = prefs.getLong(RECOVERY_TAIL)
+            val update = prefs.edit()
+            page.forEachIndexed { index, id ->
+                update.remove("recovery/item/${head + index}")
+                if (id != null) {
+                    if (prefs.getStringSet("pending/$id").isNullOrEmpty()) update.remove("recovery/queued/$id")
+                    else {
+                        update.putString("recovery/item/$next", id)
+                        next++
+                    }
+                }
+            }
+            update.putLong(RECOVERY_HEAD, head + page.size).putLong(RECOVERY_TAIL, next).apply()
+        }
+    }
+}
+
 internal fun pendingGalHostSessions(context: PlatformContext, gameId: String): Set<String> = synchronized(receiptLock) {
     preferences(context, RECEIPTS).getStringSet("pending/$gameId").orEmpty().toSet()
 }
@@ -136,9 +182,11 @@ internal suspend fun collectGalHostReceipts(context: PlatformContext, gameId: St
     collectLock.withLock {
         val prefs = preferences(context, RECEIPTS)
         val key = "pending/$gameId"
-        val samples = synchronized(receiptLock) {
-            prefs.getStringSet(key).orEmpty().mapNotNull { id ->
-                prefs.receipt(gameId, id)?.let { it to (id !in liveHosts) }
+        val samples = withContext(Dispatchers.IO) {
+            synchronized(receiptLock) {
+                prefs.getStringSet(key).orEmpty().mapNotNull { id ->
+                    prefs.receipt(gameId, id)?.let { it to (id !in liveHosts) }
+                }
             }.sortedBy { it.first.firstFrameAt ?: 0L }
         }
         for ((sample, terminal) in samples) {
