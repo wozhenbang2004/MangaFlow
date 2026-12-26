@@ -34,6 +34,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -53,48 +56,78 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.mangaflow.ui.glass.DesktopSkinOrb
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.spring
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.luminance
+import kotlinx.coroutines.flow.collectLatest
 import dev.mangaflow.ui.glass.LocalInterfaceGradient
 import dev.mangaflow.ui.glass.PersonaLevel
 import dev.mangaflow.ui.glass.rememberPersonaCue
 import dev.mangaflow.ui.motion.*
 
-/** A folded page forms the two strokes of the K. All paths are cached at display density. */
+/** The same page fold is visible on the in-window trigger, the satellite and the phone drawer.
+ * The spine never moves. A single spring follows the pointer only on illustrated themes. */
 @Composable
-internal fun KayoMark(contrast: Boolean) {
+internal fun KayoMark(contrast: Boolean, unfold: State<Float>? = null, pointer: State<Offset>? = null) {
     val colors = MaterialTheme.colorScheme
+    val tone = LocalInterfaceGradient.current?.tone
     val paper = colors.onSurface
-    val accent = if (contrast) paper else colors.primary
-    val fold = if (contrast) paper else lerp(colors.primary, colors.tertiary, .75f)
+    val accent = when {
+        contrast -> paper
+        tone == null -> colors.primary
+        colors.surface.luminance() < .45f -> tone.darkInk
+        else -> tone.lightInk
+    }
+    val underside = if (contrast) paper else lerp(accent, paper, .52f)
+    val tilt = if (pointer == null) null else remember(pointer) { Animatable(Offset.Zero, Offset.VectorConverter) }
+    if (pointer != null && tilt != null) LaunchedEffect(pointer, tilt) {
+        snapshotFlow { pointer.value }.collectLatest { target ->
+            tilt.animateTo(target, spring(.85f, 320f, Offset(.01f, .01f)))
+        }
+    }
     Box(Modifier.size(24.dp).drawWithCache {
         val u = size.minDimension / 24f
         val spine = Path().apply {
-            moveTo(3*u, 4*u)
-            lineTo(8*u, 2*u)
-            lineTo(8*u, 20*u)
-            lineTo(3*u, 22*u)
+            moveTo(2*u, 5*u)
+            lineTo(7*u, 2*u)
+            lineTo(7*u, 19*u)
+            lineTo(2*u, 22*u)
             close()
         }
-        val upper = Path().apply {
-            moveTo(9*u, 11*u)
+        val page = Path().apply {
+            moveTo(9*u, 10*u)
             lineTo(16*u, 3*u)
             lineTo(22*u, 3*u)
-            lineTo(12*u, 15*u)
+            lineTo(12*u, 14*u)
+            lineTo(9*u, 14*u)
             close()
         }
-        val lower = Path().apply {
-            moveTo(9*u, 11*u)
-            lineTo(15*u, 12*u)
+        val fold = Path().apply {
+            moveTo(9*u, 10*u)
+            lineTo(15*u, 10*u)
             lineTo(22*u, 21*u)
             lineTo(16*u, 21*u)
             lineTo(9*u, 14*u)
             close()
         }
-        val leaf = Brush.linearGradient(listOf(fold, accent), Offset(9*u, 11*u), Offset(20*u, 21*u))
+        val edge = Path().apply {
+            moveTo(9*u, 10*u)
+            lineTo(15*u, 10*u)
+            lineTo(12.5f*u, 13.5f*u)
+            close()
+        }
+        val sheet = Brush.linearGradient(listOf(underside, accent), Offset(9*u, 10*u), Offset(19*u, 21*u))
         onDrawBehind {
+            val t = unfold?.value ?: 0f
+            val follow = tilt?.value ?: Offset.Zero
             drawPath(spine, paper)
-            drawPath(upper, accent)
-            drawPath(lower, leaf)
+            rotate(-5f * t + follow.y * 10f, Offset(9*u, 10*u)) { drawPath(page, accent) }
+            rotate(4f * t - follow.x * 9f, Offset(9*u, 10*u)) {
+                drawPath(fold, sheet)
+                drawPath(edge, paper)
+            }
         }
     })
 }
@@ -106,7 +139,6 @@ internal fun DesktopExteriorNavigation(
     open: Boolean,
     toggle: () -> Unit,
     dismiss: () -> Unit,
-    status: @Composable () -> Unit,
 ) {
     val access = LocalPlatformAccessibilityPreferences.current
     val motion = LocalMotionEnabled.current && !access.touchExploration && !access.increaseContrast
@@ -118,7 +150,10 @@ internal fun DesktopExteriorNavigation(
     val pointer = remember(follow, skin) { mutableStateOf(Offset.Zero) }
     val cue = rememberPersonaCue()
     val index = zones.indexOfFirst { it.selected }
-    val title = zones.getOrNull(index)?.title ?: "Kayo"
+    val current = zones.getOrNull(index)
+    val title = current?.title ?: "Kayo"
+    val pinned = LocalDesktopExteriorNavigationPinned.current
+    val tabs = remember(zones.size) { List(zones.size) { FocusRequester() } }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val anchor = exteriorTriggerWidth(scale).dp - 12.dp
     val towardWindow = if (LocalDesktopExteriorNavigationAbove.current) 2.dp else (-2).dp
@@ -127,6 +162,14 @@ internal fun DesktopExteriorNavigation(
     val painted by remember(travel) { derivedStateOf { travel.value > 0f } }
     val interactive by remember(open, travel) { derivedStateOf { open && travel.value >= .9f } }
     val ready = rememberUpdatedState(interactive)
+    // A hover never steals input. A deliberate Alt+N or pin enters the same tab that
+    // the in-window switcher would select. Keep traversal usable when motion is off.
+    LaunchedEffect(interactive, pinned, index, tabs, access.touchExploration) {
+        if (interactive && pinned && !access.touchExploration) {
+            withFrameNanos { }
+            tabs.getOrNull(index.coerceAtLeast(0))?.requestFocus()
+        }
+    }
     val targets = remember(zones.size) { mutableMapOf<Int, Rect>() }
     var dragged by remember { mutableStateOf<Int?>(null) }
     val isOpen = rememberUpdatedState(open)
@@ -199,6 +242,17 @@ internal fun DesktopExteriorNavigation(
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(Modifier.fillMaxWidth().offset(y = towardWindow).padding(horizontal = 6.dp)
             .height(46.dp).semantics { paneTitle = "专区导航" }
+            .onPreviewKeyEvent { event ->
+                if (!interactive || !pinned || tabs.isEmpty() || event.isAltPressed || event.isShiftPressed ||
+                    event.isCtrlPressed || event.isMetaPressed) return@onPreviewKeyEvent false
+                val target = when (event.key) {
+                    Key.MoveHome -> tabs.first()
+                    Key.MoveEnd -> tabs.last()
+                    else -> return@onPreviewKeyEvent false
+                }
+                if (event.type == KeyEventType.KeyDown) target.requestFocus()
+                true
+            }
             .drawWithCache {
                 val face = Brush.horizontalGradient(listOf(start, end), endX = anchor.toPx() * 1.6f)
                 val corners = CornerRadius(14.dp.toPx())
@@ -216,7 +270,7 @@ internal fun DesktopExteriorNavigation(
                 .onGloballyPositioned { anchorOrigin.value = it.boundsInRoot().topLeft }
                 .then(gesture)
                 .semantics {
-                    contentDescription = "Kayo 专区导航，当前$title"
+                    contentDescription = "Kayo，当前$title，切换专区 · Alt+N"
                     stateDescription = if (open) "已展开" else "已收起"
                 }.personaContact(true)
                 .clickable(interactionSource = source, indication = null, role = Role.Button) {
@@ -226,19 +280,15 @@ internal fun DesktopExteriorNavigation(
                 .then(if (focus) Modifier.border(1.5.dp, colors.primary, triggerShape) else Modifier),
                 verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(36.dp).then(light), contentAlignment = Alignment.Center) {
-                    if (skin != null) {
-                        Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
-                            DesktopSkinOrb(skin, travel, pointer.takeIf { follow })
-                        }
-                    } else KayoMark(access.increaseContrast)
-                    status()
+                    KayoMark(access.increaseContrast, travel, pointer.takeIf { follow })
+                    current?.activity?.invoke()
                 }
                 Spacer(Modifier.width(4.dp))
                 Box(Modifier.weight(1f).clearAndSetSemantics { }, contentAlignment = Alignment.CenterStart) {
-                    Text(title, Modifier.graphicsLayer { alpha = 1f - travel.value },
+                    Text(title, Modifier.graphicsLayer { alpha = (1f - travel.value * 2f).coerceIn(0f, 1f) },
                         color = colors.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (painted) Text("Kayo", Modifier.graphicsLayer { alpha = travel.value },
+                    if (painted) Text("Kayo", Modifier.graphicsLayer { alpha = (travel.value * 2f - 1f).coerceIn(0f, 1f) },
                         color = colors.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -256,7 +306,7 @@ internal fun DesktopExteriorNavigation(
                 Spacer(divider)
                 val minWidth = (38.dp + 64.dp * scale) * zones.size
                 SectionTabViewport(index, zones.size, minWidth,
-                    Modifier.weight(1f).padding(horizontal = 5.dp), interactive) { width ->
+                    Modifier.weight(1f).padding(horizontal = 5.dp), interactive, centerSelection = true) { width ->
                     Row(Modifier.width(width), verticalAlignment = Alignment.CenterVertically) {
                         zones.forEachIndexed { i, zone ->
                             val reveal = Modifier.graphicsLayer {
@@ -264,7 +314,7 @@ internal fun DesktopExteriorNavigation(
                                 alpha = ((travel.value - edge * .87f) * 6f).coerceIn(0f, 1f)
                             }
                             ExteriorDestination(zone, interactive, motion, dragged == i,
-                                Modifier.weight(1f).then(reveal).onGloballyPositioned {
+                                Modifier.weight(1f).focusRequester(tabs[i]).then(reveal).onGloballyPositioned {
                                     targets[i] = it.boundsInRoot()
                                 }) { select.value(i) }
                         }
@@ -289,14 +339,12 @@ private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Bo
     val active = dragged || enabled && (hovered || focus)
     val chosen = zone?.selected == true
     val colors = MaterialTheme.colorScheme
-    val ink = when {
-        chosen -> colors.onPrimaryContainer
-        active -> colors.onSurface
-        else -> colors.onSurfaceVariant
-    }
-    val fill = if (chosen) colors.primaryContainer else colors.onSurface.copy(alpha = .09f)
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val ink = if (chosen || active || contrast) colors.onSurface else colors.onSurfaceVariant
+    val accent = if (contrast) colors.onSurface else colors.primary
+    val fill = colors.onSurface.copy(alpha = if (contrast) .15f else .085f)
     val emphasis = animateFloatAsState(when {
-        chosen || active -> 1f
+        active -> 1f
         else -> 0f
     }, if (motion) tween(105) else snap(), label = "destination-emphasis")
     val shape = RoundedCornerShape(10.dp)
@@ -310,14 +358,20 @@ private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Bo
         .drawWithContent {
             drawRoundRect(fill, alpha = emphasis.value, cornerRadius = CornerRadius(10.dp.toPx()))
             drawContent()
+            if (chosen) {
+                val line = minOf(size.width * .45f, 26.dp.toPx())
+                val h = if (contrast) 3.dp.toPx() else 2.dp.toPx()
+                drawRoundRect(accent, Offset((size.width - line) / 2f, size.height - h), Size(line, h),
+                    cornerRadius = CornerRadius(h / 2f))
+            }
         }
         .then(if (focus || dragged) Modifier.border(1.5.dp, colors.primary, shape) else Modifier)
         .motionPress(source, enabled, feedbackInk = ink),
         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-        ZoneGlyph(zone?.icon ?: Icons.Outlined.Settings, active, motion, ink)
+        ZoneGlyph(zone?.icon ?: Icons.Outlined.Settings, active, motion, if (chosen) accent else ink)
         if (zone != null) {
             Spacer(Modifier.width(6.dp))
-            Text(zone.title, color = ink, fontSize = 13.sp, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
+            Text(zone.title, color = ink, fontSize = 13.sp, fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }

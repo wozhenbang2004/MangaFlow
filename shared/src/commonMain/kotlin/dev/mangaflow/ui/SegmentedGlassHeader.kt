@@ -176,6 +176,9 @@ internal fun SegmentedGlassHeader(
     actionInset: Dp = 0.dp,
     centeredTabs: Boolean = false,
     overArtwork: Boolean = false,
+    // Adjacent pages can reserve a common width without painting empty buttons or
+    // moving the fixed search target. Only real actions contribute ink and semantics.
+    actionsReserve: Dp = actionsWidth,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val quiet = useQuietLandscapeHeader()
@@ -186,8 +189,9 @@ internal fun SegmentedGlassHeader(
     }
     Column(modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.fillMaxWidth().zIndex(1f)) {
-        val stacked = maxWidth < 44.dp + 12.dp + controlsWidth + actionsWidth
-        val centerFits = maxWidth >= controlsWidth + (maxOf(44.dp, actionsWidth) + 8.dp) * 2
+        val reserved = maxOf(actionsWidth, actionsReserve)
+        val stacked = maxWidth < 44.dp + 12.dp + controlsWidth + reserved
+        val centerFits = maxWidth >= controlsWidth + (maxOf(44.dp, reserved) + 8.dp) * 2
         if (overArtwork || quiet) {
             val menu: @Composable (Modifier) -> Unit = { placement ->
                 if (quiet) QuietNavigationSlot(placement, overArtwork, navigation)
@@ -203,7 +207,7 @@ internal fun SegmentedGlassHeader(
                 Box(placement.width(actionsWidth).graphicsLayer { alpha = controlsAlpha() }) { actions() }
             }
             if (navigation === EdgeHostedNavigation) {
-                if (maxWidth < controlsWidth + actionsWidth + 6.dp) {
+                if (maxWidth < controlsWidth + reserved + 6.dp) {
                     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
                         utilities(Modifier)
                         controls(Modifier.fillMaxWidth())
@@ -230,7 +234,7 @@ internal fun SegmentedGlassHeader(
                 Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
                     controls(Modifier.width(controlsWidth))
                 }
-                utilities(Modifier)
+                Box(Modifier.width(reserved), contentAlignment = Alignment.TopEnd) { utilities(Modifier) }
             }
         } else if (centeredTabs && centerFits) {
             Box(Modifier.fillMaxWidth().heightIn(min = 44.dp)) {

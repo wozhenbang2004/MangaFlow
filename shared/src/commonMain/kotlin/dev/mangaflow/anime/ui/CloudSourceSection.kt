@@ -123,19 +123,26 @@ internal fun CloudSourceSection(controller: AnimeController, detail: AnimeDetail
 /** Opening from the episode toolbar goes straight to the results, even on a cold search. */
 @Composable
 internal fun CloudSourceSheet(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
-    media: CloudMedia, backdrop: HazeState, isPickerCurrent: () -> Boolean, dismiss: () -> Unit) {
+    media: CloudMedia, backdrop: HazeState, isPickerCurrent: () -> Boolean,
+    panelBack: AnimeSourcePanelBack, dismiss: () -> Unit) {
     val navigation = remember(detail.subject.id, focus?.id) { CloudNavigation() }
     MotionBottomSheet(onDismissRequest = dismiss, backdrop = backdrop, desktopWidth = 800.dp) { close ->
-        BackHandler(enabled = !navigation.atRoot) { navigation.back() }
+        val acceptsCallbacks = LocalMotionSheetAcceptsCallbacks.current
+        fun goBack() {
+            if (acceptsCallbacks() && isPickerCurrent() && !navigation.back()) close()
+        }
+        panelBack.Bind(true, ::goBack)
+        BackHandler(enabled = !navigation.atRoot, onBack = ::goBack)
         val window = LocalMangaWindow.current
         val frame = if (navigation.atRoot || navigation.selected != null)
             Modifier.heightIn(max = minOf(640.dp, window.panelHeight))
             else Modifier.height(window.panelHeight)
-        Column(Modifier.fillMaxWidth().then(if (navigation.accountSettings != null) Modifier.imePadding() else Modifier).then(frame)) {
+        Column(Modifier.fillMaxWidth().then(if (navigation.accountSettings != null) Modifier.imePadding() else Modifier)
+            .then(frame).animeSourceBackKeys(::goBack)) {
             CloudSourceBrowser(controller, detail, focus, media, navigation, visible = true,
-                back = { if (!navigation.back()) close() }, dismiss = dismiss, direct = true,
+                back = ::goBack, dismiss = dismiss, direct = true,
                 isPickerCurrent = isPickerCurrent, close = close,
-                hostAcceptsCallbacks = LocalMotionSheetAcceptsCallbacks.current)
+                hostAcceptsCallbacks = acceptsCallbacks)
         }
     }
 }

@@ -39,13 +39,14 @@ internal fun GalLocalOverview(
     library: GalGameLibrary,
     mode: GalEntryMode,
     busy: Boolean,
+    record: GalRecordState,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onPlay: () -> Unit,
     onFind: () -> Unit,
 ) {
-    var recordChanged by remember(game.id) { mutableStateOf(false) }
-    var savingRecord by remember(game.id) { mutableStateOf(false) }
+    val recordChanged = record.changed
+    val savingRecord = record.saving
     var confirm by remember(game.id) { mutableStateOf(false) }
     val enabled = !busy && !savingRecord && !recordChanged
     val retryInstall = mode == GalEntryMode.MISSING && game.storedGalOnlineGame() != null
@@ -56,13 +57,10 @@ internal fun GalLocalOverview(
         mode == GalEntryMode.READY && !game.hasGalLaunchTarget() && game.browserPlayable -> "网页版游玩"
         else -> mode.title(game)
     }
-    GalPanel("本机作品", onDismiss = { if (recordChanged) confirm = true else onDismiss() },
+    GalPanel("本机作品", onDismiss = { if (record.changed) confirm = true else if (!record.saving) onDismiss() },
         dismissEnabled = !busy && !savingRecord, maximumWidth = 920.dp,
         supportingContent = {
-            GalLibraryRecordControls(game, library, enabled = !busy, onChanges = { changed, saving ->
-                recordChanged = changed
-                savingRecord = saving
-            })
+            GalLibraryRecordControls(game, library, record, enabled = !busy)
             if (recordChanged && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             GalSaveControls(game, library, enabled = !busy && !savingRecord)
@@ -119,7 +117,10 @@ internal fun GalLocalOverview(
     }
     if (confirm) GalDiscardChanges("游玩记录", onCancel = { confirm = false }, onDiscard = {
         confirm = false
-        if (!busy && !savingRecord) onDismiss()
+        if (!busy && !record.saving) {
+            record.draft = null
+            onDismiss()
+        }
     })
 }
 

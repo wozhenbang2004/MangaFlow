@@ -32,6 +32,7 @@ import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -48,8 +49,8 @@ internal fun CoreActivity(store: DownloadStore, anime: AnimeController?, include
     LaunchedEffect(store, includes, excludes) {
         // Only report transitions from observed running tasks. Restored history,
         // profile changes, cancellations and disappearing items are not receipts.
-        val watching = mutableMapOf<String, Long>()
-        val next = mutableMapOf<String, Long>()
+        val watching = mutableMapOf<String, DownloadRunIdentity>()
+        val next = mutableMapOf<String, DownloadRunIdentity>()
         var clear: Job? = null
         store.entries.map { queue ->
             var active: CoreTransfer? = null
@@ -60,9 +61,9 @@ internal fun CoreActivity(store: DownloadStore, anime: AnimeController?, include
                 val source = entry.manga.sourceId
                 if (source in excludes || includes != null && source !in includes) continue
                 if (entry.status == DownloadStatus.RUNNING) {
-                    next[entry.id] = entry.createdAt
+                    next[entry.id] = watching[entry.id]?.takeIf { it.matches(entry) } ?: DownloadRunIdentity(entry)
                     if (active == null) active = CoreTransfer(entry.completedPages, entry.totalPages)
-                } else if (watching[entry.id] == entry.createdAt) {
+                } else if (watching[entry.id]?.matches(entry) == true) {
                     if (entry.status == DownloadStatus.FAILED) failed = true
                     if (entry.status == DownloadStatus.COMPLETED) completed = true
                 }
@@ -72,6 +73,8 @@ internal fun CoreActivity(store: DownloadStore, anime: AnimeController?, include
                 watching.putAll(next)
             }
             TransferUpdate(active, completed, failed)
+        }.distinctUntilChanged { previous, current ->
+            !current.completed && !current.failed && previous == current
         }.flowOn(Dispatchers.Default).collect { (active, completed, failed) ->
             task = active
             if (failed || completed && active == null && result != DownloadStatus.FAILED) {

@@ -320,6 +320,7 @@ internal fun GalgameStage(
     modifier: Modifier = Modifier,
     active: Boolean = true,
     searchRequest: Int = 0,
+    searchBlocked: Boolean = false,
     loadingLibrary: Boolean = false,
     primaryAction: @Composable (GalGame) -> GalStageAction,
     sourceToolsLabel: String,
@@ -350,14 +351,20 @@ internal fun GalgameStage(
         if (discover) catalogue.onSearch(true) else localSearchOpen = true
     }
     var handledSearch by rememberSaveable { mutableStateOf(0) }
-    LaunchedEffect(active, searchRequest) {
-        if (active && searchRequest != 0 && searchRequest != handledSearch) {
-            handledSearch = searchRequest
+    var focusRequest by rememberSaveable { mutableStateOf(0) }
+    LaunchedEffect(active, searchBlocked, searchRequest) {
+        if (searchRequest == 0 || searchRequest == handledSearch) return@LaunchedEffect
+        // A root handoff can finish after its search request. A request behind a local panel
+        // is consumed immediately and must not reopen search or summon the IME on Back.
+        if (!active && !searchBlocked) return@LaunchedEffect
+        handledSearch = searchRequest
+        if (!searchBlocked) {
+            focusRequest = searchRequest
             openSearch()
         }
     }
     val showSearch = if (discover) catalogue.searching else localSearchOpen || query.isNotEmpty()
-    KeepSearchSceneStable(showSearch)
+    KeepSearchSceneStable(showSearch && active)
     val android = platformKind == PlatformKind.ANDROID
     val imeVisible = android && active && showSearch && searchKeyboardVisible()
     val searchFocus = remember { FocusRequester() }
@@ -717,7 +724,7 @@ internal fun GalgameStage(
                 busy = busy,
                 side = side,
                 active = active,
-                searchRequest = handledSearch,
+                searchRequest = focusRequest,
                 searchFocus = searchFocus,
                 onSearchFocus = { fieldFocused = it },
                 resultCount = games.size,
@@ -1234,12 +1241,14 @@ private fun GalStageHeader(
     var focusPending by rememberSearchInputRequest(showSearch, searchRequest, autofocus = true)
     var inputPlaced by remember(showSearch) { mutableStateOf(false) }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val iconNavigation = availableWidth < 360.dp * scale && useLandscapeDestinationTabs()
+    val iconNavigation = useLandscapeDestinationTabs()
     val tabSize = if (compactLandscape) 12.sp else 14.sp
     val glyphSize = if (short) 17.dp else 20.dp
     val tabWidths = if (iconNavigation) emptyList() else measureGalCompactTabs(GalViewLabels, tabSize, FontWeight.Bold)
+    // The landscape dock leaves composition when search opens. Reserve the same field
+    // width before and after that handoff instead of inserting a late navigation button.
     val showNavigation = LocalLandscapeDock.current == null && LocalCutoutRoutes.current == null &&
-        (!showSearch || availableWidth >= 360.dp * scale)
+        (!showSearch || availableWidth >= 360.dp * scale && !(android && iconNavigation))
     val discover = view == GalView.DISCOVER
     val changeLayout = onToggleGallery ?: onSwitchLayout
     val layoutLabel = when {
@@ -1351,6 +1360,7 @@ private fun GalStageHeader(
             Box(Modifier.horizontalScroll(scroll)) {
                 MotionTabs(
                     selected = currentIndex,
+                    enabled = active,
                     labels = GalViewLabels,
                     onSelect = { index -> if (active) onView(GalViews[index]) },
                     modifier = Modifier.width(railWidth).focusGroup(),

@@ -345,8 +345,12 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
                 onResume = { entry -> currentContinuation(entry)?.let(onResume) }) }
         },
         homeShortcuts = if (onOpenSchedule == null && onOpenRanking == null) null else ({
+            val ranking = state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.RANKING)]?.query
+            val rankingCaption = ranking?.let {
+                animeDiscoveryProviderLabel(it.provider) + " · " + animeRankingOrderLabel(it.provider, it.order)
+            } ?: "人气 · 评分 · 趋势"
             AnimeHomeDiscoveryShortcuts(state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.CALENDAR)],
-                animeCalendarToday(contentActive), contentActive,
+                animeCalendarToday(contentActive), rankingCaption, contentActive,
                 onOpenSchedule?.let { open -> { if (ownsHome() && !showFilters) open() } },
                 onOpenRanking?.let { open -> { if (ownsHome() && !showFilters) open() } })
         }),

@@ -197,9 +197,12 @@ internal fun NovelWorkspace(
     val tab = NovelTab.entries.firstOrNull { it.name == tabName } ?: NovelTab.DISCOVER
     var consumedDestination by rememberSaveable { mutableIntStateOf(0) }
     val pendingDestination = requestedDestination != null && destinationRequest != 0 && consumedDestination != destinationRequest
+    val pageActive = active && !pendingDestination
+    // A repeat tap exits the current layer without restarting the same feed.
+    val tabVisible = active && (!pendingDestination || requestedDestination == tab)
     var query by rememberSaveable { mutableStateOf("") }
     var personalQuery by rememberSaveable(tab) { mutableStateOf<String?>(null) }
-    var personalFocus by remember { mutableIntStateOf(0) }
+    var personalFocus by rememberSaveable { mutableIntStateOf(0) }
     fun showPersonalSearch() {
         if (personalQuery == null) personalQuery = ""
         personalFocus++
@@ -386,7 +389,7 @@ internal fun NovelWorkspace(
     var restartChapter by remember(readingTarget, readerRetry) { mutableStateOf(false) }
     var remoteFavorite by remember(visit) { mutableStateOf<Boolean?>(null) }
     var remoteFavoriteLoading by remember(visit) { mutableStateOf(false) }
-    val browseVisible = active && tab.feed != null && current == null && typedQuery == requestQuery
+    val browseVisible = tabVisible && tab.feed != null && current == null && typedQuery == requestQuery
     val catalogueVisible = browseVisible && !readingShelf
     val showRecent by rememberUpdatedState(browseVisible && readingShelf)
     val visibleCatalogue by rememberUpdatedState(catalogue.takeIf { catalogueVisible })
@@ -416,8 +419,8 @@ internal fun NovelWorkspace(
         }
         detailResult = result
     }
-    LaunchedEffect(active, tab, current == null, library.following) {
-        if (active && tab == NovelTab.SHELF && current == null) services.refreshFollowing()
+    LaunchedEffect(tabVisible, tab, current == null, library.following) {
+        if (tabVisible && tab == NovelTab.SHELF && current == null) services.refreshFollowing()
     }
     LaunchedEffect(active, visit, readingTarget == null) {
         if (active && readingTarget == null && currentKey?.sourceId == "copy" && copyProfile != null &&
@@ -574,9 +577,9 @@ internal fun NovelWorkspace(
     }
     // Observe child-owned layers in composition, including a blank search field and the source sheet.
     val bookOpen = reading != null || selection != null
-    val localSurface = bookOpen || browseBack != null || historyConfirmation != null || saveConfirmation != null ||
-        problem != null || discussion != null || trackingBook != null || personalSheet != null ||
-        sourceSheetOwner != null || query.isNotEmpty() || personalQuery != null
+    val dialogOpen = historyConfirmation != null || saveConfirmation != null || problem != null || discussion != null ||
+        trackingBook != null || personalSheet != null || sourceSheetOwner != null
+    val localSurface = bookOpen || browseBack != null || dialogOpen || query.isNotEmpty() || personalQuery != null
     val nestedBack = localSurface || (navigationVisible && tab != NovelTab.DISCOVER)
     // These pages swap inside one live root. A completed outer route preview would
     // gate that same root before it could handle the return to the directory.
@@ -584,10 +587,10 @@ internal fun NovelWorkspace(
     MotionBackHandler(enabled = active && platformKind != PlatformKind.DESKTOP && nestedBack && !keyboardOwnsBack,
         state = null, onBack = ::goBack)
     val destinationReady = !pendingDestination && searchRequest == consumedSearch
-    val findAvailable = when {
-        reading != null -> opened != null && !needsRestart
+    val findAvailable = destinationReady && !dialogOpen && when {
+        reading != null -> opened != null && !needsRestart && pendingTurn == null
         selection != null -> volumeId != null && chapters.isNotEmpty()
-        else -> tab.feed == null && personalSheet == null && !importing
+        else -> tab.feed == null && libraryReady && !library.readUnavailable && !(importing && tab == NovelTab.SHELF)
     }
     SideEffect {
         if (active) {
@@ -599,10 +602,10 @@ internal fun NovelWorkspace(
     }
     var previousFind by remember { mutableIntStateOf(findRequest) }
     LaunchedEffect(findRequest) {
-        if (previousFind != findRequest && active && tab.feed == null && selection == null && personalSheet == null) {
-            showPersonalSearch()
-        }
+        if (previousFind == findRequest) return@LaunchedEffect
         previousFind = findRequest
+        // Consume shortcuts at the owning page, never replay one after a modal or load.
+        if (active && findAvailable && !bookOpen) showPersonalSearch()
     }
     LaunchedEffect(searchRequest, active) {
         if (active && searchRequest != consumedSearch) {
@@ -679,11 +682,14 @@ internal fun NovelWorkspace(
     }
 
     val selectTab: (NovelTab) -> Unit = { target ->
-        if (tab != target) {
-            pendingBrowseSearch = 0
-            tabName = target.name
-            query = ""
-        }
+        // Re-selecting Discover leaves its nested reading list. Returning from
+        // a book or stepping back through History keeps that list and its scroll.
+        if (target == NovelTab.DISCOVER && target == tab) readingShelfRequested = false
+        pendingBrowseSearch = 0
+        query = ""
+        committedQuery = ""
+        personalQuery = null
+        tabName = target.name
     }
     LaunchedEffect(destinationRequest, requestedDestination, active) {
         if (!active || !pendingDestination || requestedDestination == null) return@LaunchedEffect
@@ -695,12 +701,9 @@ internal fun NovelWorkspace(
         sourceSheetOwner = null
         reading = null
         selection = null
-        personalQuery = null
         historyConfirmation = null
         saveConfirmation = null
         problem = null
-        pendingBrowseSearch = 0
-        query = ""
         selectTab(requestedDestination)
     }
     val launchAdjacent: (Int) -> Unit = adjacent@ { direction ->
@@ -873,8 +876,7 @@ internal fun NovelWorkspace(
                     onBack = ::goBack, backdrop = bookBackdrop, onOpenSources = openSources,
                     onLayerBackChange = { bookBack = it },
                     sourceSheetOpen = sourceSheetOwner == current.book.key,
-                    canRestoreFocus = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
-                        discussion == null && trackingBook == null && personalSheet == null && problem == null,
+                    canRestoreFocus = pageActive && !dialogOpen && lifecycleState.isAtLeast(Lifecycle.State.RESUMED),
                     onVolume = { next ->
                         if (ownsDirectory() && detail.volumes.any { it.id == next }) {
                             chosenVolume = next
@@ -993,7 +995,7 @@ internal fun NovelWorkspace(
                         onRefresh = { scope.launch { if (visibleCatalogue === catalogue) catalogue.refresh() } },
                         onNavigation = navigation, searchRequest = pendingBrowseSearch,
                         onSearchRequestHandled = { request -> if (pendingBrowseSearch == request) pendingBrowseSearch = 0 },
-                        onBrowseBackChange = { browseBack = it }, active = active,
+                        onBrowseBackChange = { browseBack = it }, active = pageActive,
                     )
                 }
             }
@@ -1003,7 +1005,7 @@ internal fun NovelWorkspace(
                 tab = tab, onTab = selectTab, navigation = navigation, library = library, downloads = transfers,
                 libraryReady = libraryReady,
                 query = personalQuery, onQuery = { personalQuery = it }, onFind = ::showPersonalSearch,
-                focusRequest = personalFocus, active = active && personalSheet == null,
+                focusRequest = personalFocus, active = pageActive && !dialogOpen,
                 resumableBooks = resumableBooks,
                 transfersLoading = transfersLoading, transferNotice = transferNotice,
                 onOpenTools = { personalSheet = NovelPersonalSheet.TOOLS },

@@ -272,6 +272,7 @@ internal fun NovelDetailPane(
     }
     val canLocate = checkpoint != null && volumes.any { it.id == checkpoint.volumeId }
     val active = canRestoreFocus && sheet == null && !sourceSheetOpen
+    var more by remember(owner, active) { mutableStateOf(false) }
 
     fun rowKey(chapter: NovelChapter): String {
         val volume = openVolume.orEmpty()
@@ -294,7 +295,7 @@ internal fun NovelDetailPane(
     LaunchedEffect(findRequest) {
         if (findRequest != consumedFind) {
             consumedFind = findRequest
-            if (!active || openVolume == null || chapters.isEmpty()) return@LaunchedEffect
+            if (!active || more || openVolume == null || chapters.isEmpty()) return@LaunchedEffect
             searchOpen = true
             searchFocus++
             jumpToCatalogue()
@@ -395,7 +396,6 @@ internal fun NovelDetailPane(
         returnTarget = null
     }
     val desktop = platformKind == PlatformKind.DESKTOP
-    var more by remember(owner, active) { mutableStateOf(false) }
     val dismissLayer: () -> Unit = {
         when {
             sheet != null -> sheet = null

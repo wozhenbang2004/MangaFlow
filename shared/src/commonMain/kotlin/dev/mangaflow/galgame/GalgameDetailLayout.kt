@@ -162,6 +162,7 @@ internal enum class GalDetailTab(val title: String, val icon: ImageVector) {
 }
 
 internal class GalWorkVisitState {
+    val record = GalRecordState()
     var choice by mutableStateOf<GalOnlineGame?>(null)
     var details by mutableStateOf<Map<String, GalOnlineGame>>(emptyMap())
     var completed by mutableStateOf<Set<String>>(emptySet())

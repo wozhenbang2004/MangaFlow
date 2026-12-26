@@ -113,7 +113,8 @@ internal data class DesktopDestination(
 )
 
 internal data class DesktopZone(
-    val title: String, val icon: ImageVector, val selected: Boolean, val onOpen: () -> Unit,
+    val title: String, val icon: ImageVector, val selected: Boolean,
+    val activity: (@Composable () -> Unit)? = null, val onOpen: () -> Unit,
 )
 
 internal val DesktopNavigationRailWidth = 64.dp
@@ -357,7 +358,8 @@ internal fun DesktopProfileNavigation(
     val access = LocalPlatformAccessibilityPreferences.current
     val scale = LocalDensity.current.fontScale
     val width = if (compact) 48.dp else exteriorTriggerWidth(scale).dp - 12.dp
-    val title = zones.firstOrNull { it.selected }?.title ?: "Kayo"
+    val current = zones.firstOrNull { it.selected }
+    val title = current?.title ?: "Kayo"
     val triggerSource = remember { MutableInteractionSource() }
     val panelSource = remember { MutableInteractionSource() }
     val trigger = remember { FocusRequester() }
@@ -422,10 +424,13 @@ internal fun DesktopProfileNavigation(
             colors = ButtonDefaults.textButtonColors(
                 containerColor = if (visible) colors.primary.copy(alpha = .12f)
                     else colors.onSurface.copy(alpha = if (overTrigger) .085f else .045f)),
-            contentPadding = PaddingValues(horizontal = if (compact) 3.dp else 9.dp)) {
-            KayoMark(access.increaseContrast)
+            contentPadding = PaddingValues(horizontal = if (compact) 3.dp else 6.dp)) {
+            Box(Modifier.size(if (compact) 26.dp else 32.dp), contentAlignment = Alignment.Center) {
+                KayoMark(access.increaseContrast)
+                current?.activity?.invoke()
+            }
             if (!compact) {
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(5.dp))
                 Text(title, Modifier.weight(1f).clearAndSetSemantics { },
                     color = colors.onSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -764,18 +769,23 @@ internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (
 /** Equal hit areas stay in place as pages change. A narrow pane reveals the selected cell. */
 @Composable
 internal fun SectionTabViewport(selected: Int, tabCount: Int, minimum: Dp, modifier: Modifier, enabled: Boolean = true,
-    content: @Composable (Dp) -> Unit) {
-    if (tabCount == 0) return
-    val scroll = rememberScrollState()
+    centerSelection: Boolean = false, content: @Composable (Dp) -> Unit) {
+    if (tabCount <= 0) return
     val motion = LocalMotionEnabled.current
     BoxWithConstraints(modifier) {
         val viewport = if (constraints.hasBoundedWidth) maxWidth else minimum
         val rail = maxOf(minimum, viewport)
         val overflow = rail > viewport
         val density = LocalDensity.current
-        if (enabled && overflow) LaunchedEffect(selected, viewport, rail, density, tabCount, motion, scroll.maxValue) {
-            val slot = rail / tabCount
-            val index = selected.coerceIn(0, tabCount - 1)
+        val slot = rail / tabCount
+        val index = selected.coerceIn(0, tabCount - 1)
+        // Remounted tabs must show the destination in their first frame. Restoring an
+        // older page's raw scroll offset before correcting it visibly jumps on resize.
+        val scroll = if (centerSelection) remember(index, viewport, rail, density, tabCount) {
+            val start = (slot * (index + .5f) - viewport / 2).coerceIn(0.dp, rail - viewport)
+            ScrollState(with(density) { start.roundToPx() })
+        } else rememberScrollState()
+        if (!centerSelection && enabled && overflow) LaunchedEffect(index, viewport, rail, density, tabCount, motion, scroll.maxValue) {
             val leading = with(density) { (slot * index).roundToPx() }
             val trailing = with(density) { (slot * (index + 1) - viewport).roundToPx() }
             val target = scroll.value.coerceIn(trailing.coerceAtMost(leading), leading).coerceIn(0, scroll.maxValue)

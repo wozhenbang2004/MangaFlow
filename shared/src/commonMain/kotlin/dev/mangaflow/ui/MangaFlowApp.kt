@@ -424,8 +424,10 @@ private data class KayoLandscapeRoutes(
     val cutoutLower: LandscapeRouteItem,
 )
 
-private val GalgameModuleShortcuts = listOf(ContentModule.MANGA, ContentModule.ADULT,
-    ContentModule.NOVEL, ContentModule.ANIME, ContentModule.GALGAME)
+/** The same physical order in every launcher, including the compact gaming dock.
+ * Cutout placement relocates the manga shortcut but preserves the others' order. */
+private val moduleOrder = listOf(ContentModule.MANGA, ContentModule.ANIME,
+    ContentModule.GALGAME, ContentModule.NOVEL, ContentModule.ADULT)
 
 /** Each item owns a destination. A real cutout relocates two of these items without duplicating them. */
 private fun galgameLandscapeRoutes(
@@ -441,7 +443,7 @@ private fun galgameLandscapeRoutes(
         "module-" + module.name, module.title, module.icon, selected = module == ContentModule.GALGAME,
     ) { if (module != ContentModule.GALGAME) openModule(module) }
 
-    val modules = GalgameModuleShortcuts.filterNot { useCutout && it == ContentModule.MANGA }.map(::moduleRoute)
+    val modules = moduleOrder.filterNot { useCutout && it == ContentModule.MANGA }.map(::moduleRoute)
     val actions = if (useCutout) listOf(settings) else listOf(back, settings)
     return KayoLandscapeRoutes(modules, actions, moduleRoute(ContentModule.MANGA), back)
 }
@@ -466,7 +468,7 @@ private fun kayoDockLayout(
             val desktop = platformKind == PlatformKind.DESKTOP
             // The camera slots can host the manga shortcut and Back.
             val hasCamera = cutout != null
-            val primarySlots = GalgameModuleShortcuts.size
+            val primarySlots = moduleOrder.size
             val fullRowSlots = primarySlots + if (hasCamera) 6 else 7
             val top = height < 48.dp * primarySlots ||
                 !desktop && height < 400.dp && width >= 48.dp * fullRowSlots + 12.dp
@@ -506,7 +508,7 @@ private val novelSidebarHeadings = mapOf(
 
 private val animeSidebarGroups = listOf(
     animeSidebarGroup("浏览", AnimeWorkspaceDestination.HOME, AnimeWorkspaceDestination.CALENDAR,
-        AnimeWorkspaceDestination.DIRECTORY),
+        AnimeWorkspaceDestination.RANKING, AnimeWorkspaceDestination.DIRECTORY),
     animeSidebarGroup("我的番剧", AnimeWorkspaceDestination.LIBRARY, AnimeWorkspaceDestination.HISTORY,
         AnimeWorkspaceDestination.DOWNLOADS),
     animeSidebarGroup("管理", AnimeWorkspaceDestination.TRACKING),
@@ -528,7 +530,6 @@ private fun AnimeWorkspaceDestination.desktopPage(): AnimeWorkspaceDestination? 
 // Saved/programmatic destinations can outlive their individual sidebar entries.
 private fun AnimeWorkspaceDestination.sidebarEntry(): AnimeWorkspaceDestination? = when (this) {
     AnimeWorkspaceDestination.SEASON -> AnimeWorkspaceDestination.CALENDAR
-    AnimeWorkspaceDestination.RANKING -> AnimeWorkspaceDestination.HOME
     AnimeWorkspaceDestination.GENRES, AnimeWorkspaceDestination.SOURCES -> null
     else -> this
 }
@@ -1024,6 +1025,7 @@ private fun MangaFlowContent(
     val galMode = contentProfile == ContentProfile.GALGAME
     val galLibrary = model.galLibrary
     var galSearchRequest by rememberSaveable { mutableIntStateOf(0) }
+    val galNavigation = remember { dev.mangaflow.galgame.GalNavigationState() }
     val restrictedMode = contentProfile == ContentProfile.RESTRICTED
     val animeMode = contentProfile == ContentProfile.ANIME
     var copyExploreOpen by rememberSaveable { mutableStateOf(false) }
@@ -1065,7 +1067,9 @@ private fun MangaFlowContent(
     val section = Section.entries.firstOrNull {
         it.name == sectionName && it.availableIn(contentProfile)
     } ?: contentProfile.homeSection()
+    // A tool may own the highlight while the page behind it still owns Back/Forward.
     var animeDestinationName by rememberSaveable { mutableStateOf(AnimeWorkspaceDestination.HOME.name) }
+    var animePageName by rememberSaveable { mutableStateOf(animeDestinationName) }
     val animeDestination = AnimeWorkspaceDestination.entries.firstOrNull { it.name == animeDestinationName }
         ?.sidebarEntry() ?: AnimeWorkspaceDestination.HOME
     var animeRequestedDestinationName by rememberSaveable { mutableStateOf(AnimeWorkspaceDestination.HOME.name) }
@@ -1083,7 +1087,7 @@ private fun MangaFlowContent(
     }
     val desktopNovel = platformKind == PlatformKind.DESKTOP && section == Section.NOVEL
     val rootPage = RootPage(contentProfile, section, if (section == Section.ANIME)
-        AnimeWorkspaceDestination.entries.firstOrNull { it.name == animeDestinationName }?.desktopPage()
+        AnimeWorkspaceDestination.entries.firstOrNull { it.name == animePageName }?.desktopPage()
             ?: AnimeWorkspaceDestination.HOME else null, novelDestination.takeIf { desktopNovel })
     val rootTrail = rememberSaveable(saver = RootSectionTrail.saver) { RootSectionTrail(rootPage) }
     // Workspaces report after they resolve requested or restored destinations.
@@ -1559,7 +1563,7 @@ private fun MangaFlowContent(
     // Section tools keep their native profile and source. The five launch destinations own no work data.
     val moduleShortcuts = remember(landscapeLauncher) {
         if (landscapeLauncher)
-            GalgameModuleShortcuts.map { SidebarDestination(it.section, module = it) }
+            moduleOrder.map { SidebarDestination(it.section, module = it) }
         else emptyList()
     }
     val currentModule = moduleShortcuts.firstOrNull { it.module == owningModule }
@@ -1683,8 +1687,7 @@ private fun MangaFlowContent(
     }
     val requestProfile: (ContentProfile) -> Unit = { commitProfile(it) }
     val zones = remember {
-        listOf(ContentModule.MANGA, ContentModule.ANIME, ContentModule.GALGAME, ContentModule.NOVEL, ContentModule.ADULT)
-            .filter { (it != ContentModule.GALGAME || galPlatformAvailable) &&
+        moduleOrder.filter { (it != ContentModule.GALGAME || galPlatformAvailable) &&
                 (it != ContentModule.NOVEL || platformKind != PlatformKind.IOS) }
     }
     // A zone selects a medium, not simply a storage profile. Both devices can restore
@@ -1708,7 +1711,9 @@ private fun MangaFlowContent(
     }
     val desktopZones = if (desktop) zones.map { module ->
         val label = if (module == ContentModule.ADULT) "成人漫画" else module.title
-        DesktopZone(label, module.icon, module == owningModule) { selectZone(module) }
+        DesktopZone(label, module.icon, module == owningModule, activity = {
+            CoreActivity(model.downloads, compactController, profileIncludes, profileExcludes)
+        }) { selectZone(module) }
     } else emptyList()
     val manageProfileSources: () -> Unit = {
         when (contentProfile) {
@@ -1794,7 +1799,8 @@ private fun MangaFlowContent(
             },
             onSourceChanged = { profileSourceChanged(id) }, initiallyShowLogin = sourceDetailsLogin)
     }
-    val openWorkspaceSearch: () -> Unit = {
+    val openWorkspaceSearch: () -> Unit = search@{
+        if (section == Section.GALGAME && !galNavigation.canSearch) return@search
         rootTrail.cancelReplay()
         if (galMode) {
             if (section != Section.GALGAME) changeSection(Section.GALGAME)
@@ -2082,7 +2088,8 @@ private fun MangaFlowContent(
                 if (floating) drawerAction = DrawerAction(DrawerValue.Closed)
                 manageProfileSources()
             }),
-            onSearch = if (!floating && frame is Frame.Root &&
+            onSearch = if (section == Section.GALGAME && !galNavigation.canSearch ||
+                !floating && frame is Frame.Root &&
                 (section == Section.DISCOVER || section == Section.ANIME && !animeOwnsBack)) null else ({
                 openWorkspaceSearch()
                 if (floating && drawerAction?.target != DrawerValue.Closed) drawerAction = DrawerAction(DrawerValue.Closed)
@@ -2099,9 +2106,7 @@ private fun MangaFlowContent(
         @Composable {
             host(desktopShortcutsActive) { open, toggle, dismiss ->
                 DesktopExteriorNavigation(desktopZones, onOpenSettings = openDesktopSettings, open = open,
-                    toggle = toggle, dismiss = dismiss, status = {
-                        CoreActivity(model.downloads, compactController, profileIncludes, profileExcludes)
-                    })
+                    toggle = toggle, dismiss = dismiss)
             }
         }
     }
@@ -2177,6 +2182,7 @@ private fun MangaFlowContent(
                 }
                 true
             } else if (desktopShortcutsActive && event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
+                (section != Section.GALGAME || galNavigation.canSearch) &&
                 (event.key == Key.K || event.key == Key.F &&
                     (desktopSearchOpen || section != Section.ANIME || frame !is Frame.Root))) {
                 if (event.type == KeyEventType.KeyDown) {
@@ -2193,8 +2199,10 @@ private fun MangaFlowContent(
                         libraryFindRequest++
                     } else if (event.key == Key.F && frame is Frame.Root && section == Section.DOWNLOADS) {
                         downloadFindRequest++
-                    } else if (event.key == Key.F && section == Section.NOVEL && novelFindAvailable) {
-                        novelFindRequest++
+                    } else if (event.key == Key.F && section == Section.NOVEL &&
+                        (novelNestedContent || novelFindAvailable || (pendingNovel ?: novelDestination).feed == null)) {
+                        // A loading or modal directory still owns Ctrl+F. Never replace it with a global search.
+                        if (novelFindAvailable) novelFindRequest++
                     } else if (findInBook) {
                         desktopFindOwner = frame.key
                         desktopFindRequest++
@@ -2861,7 +2869,7 @@ private fun MangaFlowContent(
                         val rootActive = current.key == frame.key && !drawerVisible && !rootHandoff && !recentReadingOpen && authorWorks == null && !tagSearchVisible &&
                             !lanReadingSyncOpen && !mangaTrackingOpen &&
                             !currentBack.gesturing && !currentBack.completed
-                        val discoveryInputActive = rootActive && !shellOverlayOpen
+                        val workspaceInputActive = rootActive && !shellOverlayOpen
                         val closeSearch: () -> Unit = {
                             keyboard?.hide()
                             focus.clearFocus(force = true)
@@ -2918,9 +2926,10 @@ private fun MangaFlowContent(
                                 else -> MangaLayout.BrowseWidth
                             })
                         }
-                        val discoveryActionsWidth = (if (restrictedMode || ordinaryHistory.isNotEmpty()) 88.dp else 44.dp) + 16.dp
+                        val discoveryToolsReserve = 104.dp
+                        val discoveryActionsWidth = if (restrictedMode || ordinaryHistory.isNotEmpty()) discoveryToolsReserve else 60.dp
                         val stackHeaderBelow = if (desktop || current.section != Section.DISCOVER) null
-                            else 16.dp + 44.dp + 12.dp + discoveryTabsWidth + discoveryActionsWidth
+                            else 16.dp + 44.dp + 12.dp + discoveryTabsWidth + discoveryToolsReserve
                         CatalogueViewport(Modifier
                             .screenFitViewport()
                             .then(contentBounds).fillMaxSize().align(Alignment.TopCenter).graphicsLayer {
@@ -2986,11 +2995,11 @@ private fun MangaFlowContent(
                                             state = if (desktop) displayedDiscovery else browse, repository = model.repository,
                                             history = if (restrictedMode) emptyList() else ordinaryHistory,
                                             onContinue = { record ->
-                                                if (discoveryInputActive && model.library.progressFor(record.manga.id) == record)
+                                                if (workspaceInputActive && model.library.progressFor(record.manga.id) == record)
                                                     model.continueReading(record)
                                             },
                                             onChapterHistory = { record ->
-                                                if (discoveryInputActive && !restrictedMode &&
+                                                if (workspaceInputActive && !restrictedMode &&
                                                     model.library.progressFor(record.manga.id) == record)
                                                     recentReadingSelection = record.historyBookKey()
                                             },
@@ -3013,8 +3022,8 @@ private fun MangaFlowContent(
                                             searchBackdrop = searchBackdrop,
                                             backgroundInParent = true,
                                             contentTopPadding = chromePadding,
-                                            active = discoveryInputActive && (!desktop || !searchVisible),
-                                            canAutoAdvance = discoveryInputActive && !searchVisible,
+                                            active = workspaceInputActive && (!desktop || !searchVisible),
+                                            canAutoAdvance = workspaceInputActive && !searchVisible,
                                             onRefresh = browseActions::refresh,
                                             onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
                                             prepareNextPage = if (restrictedMode) null else model::prepareDiscoveryPage,
@@ -3051,7 +3060,7 @@ private fun MangaFlowContent(
                                             mangaTrackingOpen = true
                                         },
                                         onOpenCopyAccount = { changeSection(Section.ACCOUNT) },
-                                        active = rootActive,
+                                        active = workspaceInputActive,
                                         backRequest = novelBackRequest, searchRequest = novelSearchRequest, findRequest = novelFindRequest,
                                         navigationVisible = !desktopNavigationVisible,
                                         requestedDestination = pendingNovel,
@@ -3072,7 +3081,7 @@ private fun MangaFlowContent(
                                     Section.GALGAME -> GalgameWorkspace(
                                         library = galLibrary.value,
                                         onNavigate = { drawerAction = DrawerAction(DrawerValue.Open) },
-                                        searchRequest = galSearchRequest, active = rootActive,
+                                        navigation = galNavigation, searchRequest = galSearchRequest, active = workspaceInputActive,
                                         modifier = Modifier.fillMaxSize(),
                                         onExitToParent = { revisitRoot(-1) },
                                         onNestedBackChange = { galNestedBack = it },
@@ -3084,17 +3093,20 @@ private fun MangaFlowContent(
                                     )
                                     Section.ANIME -> AnimeWorkspace(
                                         controller = model.services.anime,
-                                        backdrop = searchBackdrop, navigation = navigation, active = rootActive,
+                                        backdrop = searchBackdrop, navigation = navigation, active = workspaceInputActive,
                                         navigationVisible = !desktopNavigationVisible,
                                         searchRequest = animeSearchRequest, backRequest = animeBackRequest,
                                         browseRequest = animeBrowseRequest, onBrowseRequestConsumed = { animeBrowseRequest = 0 },
                                         requestedDestination = animeRequestedDestination,
                                         navigationRequest = animeNavigationRequest,
                                         onDestinationChange = {
-                                            if (it != AnimeWorkspaceDestination.SOURCES) animeDestinationName = it.name
-                                            it.desktopPage()?.let { page ->
-                                                if (current.key == frame.key) rootTrail.arrive(
-                                                    RootPage(ContentProfile.ANIME, Section.ANIME, page), replaceAnimeTab = !desktop)
+                                            if (current.key == frame.key) {
+                                                if (it.sidebarEntry() != null) animeDestinationName = it.name
+                                                it.desktopPage()?.let { page ->
+                                                    animePageName = page.name
+                                                    rootTrail.arrive(RootPage(ContentProfile.ANIME, Section.ANIME, page),
+                                                        replaceAnimeTab = !desktop)
+                                                }
                                             }
                                         },
                                         onNestedBackChange = { animeNestedBack = it },
@@ -3403,6 +3415,8 @@ private fun MangaFlowContent(
                                 SegmentedGlassHeader(searchBackdrop, navigation,
                                     controlsWidth = discoveryTabsWidth,
                                     actionsWidth = discoveryActionsWidth,
+                                    // Restoring recent history may add a button after the first frame.
+                                    actionsReserve = discoveryToolsReserve,
                                     tabInk = rememberBrowseTabInk(discoveryLabels), actionInset = 8.dp,
                                     quietShadow = platformKind == PlatformKind.ANDROID && !restrictedMode,
                                     modifier = Modifier.align(Alignment.TopCenter).onSizeChanged { chromeHeightPx = it.height }
@@ -3495,7 +3509,7 @@ private fun MangaFlowContent(
                                 translationGroupAvailable = !restrictedMode,
                                 showEmptyResults = true,
                                 onSearchTarget = browseActions::setSearchTarget,
-                                active = discoveryInputActive && (!desktop || mangaOverlay),
+                                active = workspaceInputActive && (!desktop || mangaOverlay),
                                 backdrop = searchBackdrop,
                                 onExpandedChange = { expanded ->
                                     if (expanded) {

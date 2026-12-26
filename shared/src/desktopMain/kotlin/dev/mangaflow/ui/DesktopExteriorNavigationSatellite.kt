@@ -104,18 +104,16 @@ private fun DesktopExteriorNavigationSatellite(
             controller.finishClose()
         }
     }
-    LaunchedEffect(controller.open, controller.pinned) {
-        if (!controller.open || controller.pinned) return@LaunchedEffect
-        var outsideSince: Long? = null
+    // A stationary pointer used to wake the UI thread every 45 ms. Hover events own
+    // the dwell interval. Only a peer resize with a missed enter needs an AWT recheck.
+    LaunchedEffect(hovered, controller.open, controller.pinned) {
+        if (hovered || !controller.open || controller.pinned) return@LaunchedEffect
         while (controller.open && !controller.pinned) {
-            val now = System.nanoTime()
-            if (hovered || controller.pointerInBounds()) outsideSince = null
-            else {
-                val since = outsideSince
-                if (since == null) outsideSince = now
-                else if (now - since >= 210_000_000L) controller.dismiss()
+            delay(210L)
+            if (!controller.pointerInBounds()) {
+                controller.dismiss()
+                break
             }
-            delay(45L)
         }
     }
     SwingDialog(
@@ -166,7 +164,10 @@ private fun DesktopExteriorNavigationSatellite(
                 .focusRequester(focus).focusable(controller.pinned),
             contentAlignment = AbsoluteAlignment.CenterLeft,
         ) {
-            CompositionLocalProvider(LocalDesktopExteriorNavigationAbove provides placement.above) {
+            CompositionLocalProvider(
+                LocalDesktopExteriorNavigationAbove provides placement.above,
+                LocalDesktopExteriorNavigationPinned provides controller.pinned,
+            ) {
                 content(controller.open, controller::toggle, controller::dismiss)
             }
         }

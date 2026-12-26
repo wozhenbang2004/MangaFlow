@@ -36,7 +36,7 @@ import kotlinx.datetime.isoDayNumber
 
 /** Discovery previews retained facts; opening the shared schedule owns its actual load. */
 @Composable
-internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: LocalDate, active: Boolean,
+internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: LocalDate, rankingCaption: String, active: Boolean,
     onSchedule: (() -> Unit)?, onRanking: (() -> Unit)?) {
     if (onSchedule == null && onRanking == null) return
     val weekday = today.dayOfWeek.isoDayNumber
@@ -62,12 +62,12 @@ internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: L
         val short = phone && maxWidth < 370.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         val links: @Composable (Modifier) -> Unit = { item ->
             onSchedule?.let {
-                AnimeHomeShortcut("放送日历", if (short) "" else scheduleCaption,
+                AnimeHomeShortcut(if (short) "今日放送" else "放送日历", if (short) "" else scheduleCaption,
                     Icons.Outlined.CalendarMonth, colors.onPrimaryContainer, colors.primaryContainer,
                     item, active, solid, it)
             }
             onRanking?.let {
-                AnimeHomeShortcut("番剧榜单", if (short) "" else "热门 · 高分", Icons.Outlined.Leaderboard,
+                AnimeHomeShortcut("番剧榜单", if (short) "" else rankingCaption, Icons.Outlined.Leaderboard,
                     colors.onTertiaryContainer, colors.tertiaryContainer, item, active, solid, it)
             }
         }

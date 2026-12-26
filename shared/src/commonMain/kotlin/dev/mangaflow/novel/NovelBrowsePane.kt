@@ -138,6 +138,7 @@ import dev.mangaflow.ui.MediaSearchDraft
 import dev.mangaflow.ui.mediaSearchFitsTwoColumns
 import dev.mangaflow.ui.screenFitSceneInsets
 import dev.mangaflow.ui.searchMatchText
+import dev.mangaflow.ui.SectionTabViewport
 import dev.mangaflow.ui.SegmentedGlassHeader
 import dev.mangaflow.ui.rememberBrowseTabInk
 import dev.mangaflow.ui.QuietLoading
@@ -189,6 +190,9 @@ private data class NovelBrowseScene(
 
 internal val LocalNovelBrowseReading = compositionLocalOf<NovelBrowseReading?> { null }
 
+private val NovelHeaderInset = 8.dp
+private fun showNovelSourceName(usableWidth: Dp, scale: Float) = usableWidth >= 668.dp * scale
+
 @Composable
 internal fun NovelWorkspaceHeader(
     tab: NovelTab,
@@ -196,10 +200,10 @@ internal fun NovelWorkspaceHeader(
     onNavigation: @Composable () -> Unit,
     navigationVisible: Boolean,
     modifier: Modifier = Modifier,
-    actionsWidth: Dp,
+    toolsWidth: Dp,
     actions: @Composable () -> Unit,
+    searchAction: (@Composable () -> Unit)? = null,
     backdrop: HazeState = rememberHazeState(),
-    arrival: State<Float>? = null,
 ) {
     val title = when (tab) {
         NovelTab.DISCOVER -> "发现轻小说"
@@ -209,52 +213,52 @@ internal fun NovelWorkspaceHeader(
         NovelTab.HISTORY -> "阅读历史"
         NovelTab.DOWNLOADS -> "离线下载"
     }
-    BoxWithConstraints(modifier.fillMaxWidth().sceneArrival(arrival).semantics { paneTitle = title }) {
+    // Browse uses the overlaid search editor; personal pages have an inline
+    // find button in the same position. Neither scrolls away with the tools.
+    val searchInset = if (navigationVisible || searchAction != null) 44.dp else 0.dp
+    val actionsWidth = toolsWidth + searchInset
+    val controls: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (toolsWidth > 0.dp) {
+                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically) { actions() }
+            }
+            if (searchAction != null) searchAction()
+            else if (searchInset > 0.dp) Spacer(Modifier.width(searchInset))
+        }
+    }
+    // The page content enters below a stationary toolbar, including when moving
+    // between a full-width cover grid and a narrower history or downloads list.
+    BoxWithConstraints(modifier.fillMaxWidth().padding(
+        horizontal = if (navigationVisible) NovelHeaderInset else 0.dp, vertical = 2.dp,
+    ).semantics { paneTitle = title }) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         if (!navigationVisible) {
             // The desktop sidebar already owns the destinations and the search trigger.
-            val room = (maxWidth - 120.dp * scale).coerceAtLeast(44.dp)
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+            val inset = novelGridPadding(maxWidth)
+            val room = (maxWidth - inset * 2 - 120.dp * scale).coerceAtLeast(44.dp + searchInset)
+            Row(Modifier.fillMaxWidth().padding(horizontal = inset).heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 DesktopPageHeading(title, Modifier.weight(1f))
-                Row(Modifier.widthIn(max = room).horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically) { actions() }
+                Box(Modifier.width(minOf(room, actionsWidth))) { controls() }
             }
             return@BoxWithConstraints
         }
         val labels = remember { NovelTab.entries.map { it.label } }
-        val minimum = maxOf(48.dp, 32.dp * scale + 12.dp) * labels.size
-        // Keep all six destinations on the same rail when a tab has fewer actions.
-        val reserve = if (maxWidth >= 668.dp * scale) 264.dp else 176.dp
+        val tabInk = rememberBrowseTabInk(labels)
+        val minimum = maxOf(48.dp, tabInk.ink.maxOf { it.width } + 12.dp) * labels.size + tabInk.inset * 2
+        val reserve = if (showNovelSourceName(maxWidth, scale)) 264.dp else 176.dp
         val available = maxWidth - reserve - 56.dp
         val rail = if (available >= minimum) minOf(available, maxOf(480.dp, minimum)) else maxWidth
-        val searchInset = if (tab.feed != null) 44.dp else 0.dp
         val actionRoom = (maxWidth - 50.dp).coerceAtLeast(44.dp + searchInset)
         SegmentedGlassHeader(
             backdrop, onNavigation, controlsWidth = rail,
-            actionsWidth = minOf(actionRoom, actionsWidth + searchInset), quietShadow = true,
-            tabInk = rememberBrowseTabInk(labels), centeredTabs = true,
-            actions = {
-                // Keep the search hit area out of the scrollable tools in a narrow split view.
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically) { actions() }
-                    if (searchInset > 0.dp) Spacer(Modifier.width(searchInset))
-                }
-            },
+            actionsWidth = minOf(actionRoom, actionsWidth), actionsReserve = reserve,
+            quietShadow = true, tabInk = tabInk, centeredTabs = true, actions = controls,
         ) {
-            BoxWithConstraints(Modifier.fillMaxWidth().sceneArrival(arrival, 1)) {
-                val density = LocalDensity.current
-                val viewport = maxWidth
-                val width = maxOf(viewport, minimum)
-                val offset = with(density) {
-                    ((width / labels.size * (tab.ordinal + .5f) - viewport / 2).coerceIn(0.dp, width - viewport)).roundToPx()
-                }
-                val scroll = rememberScrollState(offset)
-                LaunchedEffect(offset, viewport) { if (scroll.value != offset) scroll.scrollTo(offset) }
-                Box(Modifier.fillMaxWidth().horizontalScroll(scroll)) {
-                    BrowseTabs(tab.ordinal, labels, backdrop, modifier = Modifier.width(width)) { onTab(NovelTab.entries[it]) }
-                }
+            SectionTabViewport(tab.ordinal, labels.size, minimum, Modifier.fillMaxWidth(), centerSelection = true) { width ->
+                BrowseTabs(tab.ordinal, labels, backdrop, modifier = Modifier.width(width)) { onTab(NovelTab.entries[it]) }
             }
         }
     }
@@ -336,22 +340,23 @@ internal fun NovelBrowsePane(
     active: Boolean = true,
 ) {
     val backdrop = rememberHazeState()
-    var editorOwner by rememberSaveable { mutableIntStateOf(navigationRequest) }
-    var editing by rememberSaveable { mutableStateOf(false) }
+    // Back from a book restores this visit. A fresh sidebar destination must
+    // never mount the old editor or its source sheet, even for the first frame.
+    var editing by key(navigationRequest) { rememberSaveable { mutableStateOf(false) } }
     var focusInput by remember { mutableStateOf(!editing) }
-    var sourcesOpen by rememberSaveable(navigationRequest) { mutableStateOf(false) }
+    var sourcesOpen by key(navigationRequest) { rememberSaveable { mutableStateOf(false) } }
     var searchPresent by remember { mutableStateOf(false) }
     val showSearchSlot = navigationVisible || editing || searchPresent
     var editorFocus by remember { mutableIntStateOf(0) }
     var searchForeground by remember { mutableStateOf<State<Float>?>(null) }
-    val chromeReady by remember { derivedStateOf { !editing && (searchForeground?.value ?: 0f) < .02f } }
-    val editorReady by remember { derivedStateOf { editing && (searchForeground?.value ?: 0f) > .98f } }
+    val chromeReady by remember(navigationRequest) { derivedStateOf { !editing && (searchForeground?.value ?: 0f) < .02f } }
+    val editorReady by remember(navigationRequest) { derivedStateOf { editing && (searchForeground?.value ?: 0f) > .98f } }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
-    var chosenSearchBook by rememberSaveable(query.trim(), searchSources) { mutableStateOf<String?>(null) }
-    var savedResultFocus by rememberSaveable { mutableStateOf<String?>(null) }
-    var returnFocus by remember { mutableStateOf(savedResultFocus) }
-    LaunchedEffect(Unit) { savedResultFocus = null }
+    var chosenSearchBook by key(navigationRequest, query.trim(), searchSources) { rememberSaveable { mutableStateOf<String?>(null) } }
+    var savedResultFocus by key(navigationRequest) { rememberSaveable { mutableStateOf<String?>(null) } }
+    var returnFocus by remember(navigationRequest) { mutableStateOf(savedResultFocus) }
+    LaunchedEffect(navigationRequest) { savedResultFocus = null }
     val positions = rememberSaveableStateHolder()
     var resultFocusRequest by remember { mutableIntStateOf(0) }
     var handledResultFocus by remember { mutableIntStateOf(0) }
@@ -377,11 +382,6 @@ internal fun NovelBrowsePane(
     var updatesLayout by rememberSaveable { mutableStateOf(if (desktop) 0 else 3) }
     val layout = if (tab == NovelTab.LATEST) updatesLayout else discoveryLayout
     LaunchedEffect(searchRequest, active, navigationRequest) {
-        if (editorOwner != navigationRequest) {
-            editorOwner = navigationRequest
-            editing = false
-            sourcesOpen = false
-        }
         if (active && searchRequest > 0) {
             editionOwner = null
             sourcesOpen = false
@@ -496,13 +496,9 @@ internal fun NovelBrowsePane(
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val width = maxWidth
         val columns = novelGridColumns(width, layout, scale)
-        val headerPadding = when {
-            navigationVisible -> 8.dp
-            tab == NovelTab.POPULAR || columns == 1 -> maxOf(MangaLayout.sidePadding(width), (width - MangaLayout.DetailWidth) / 2)
-            else -> novelGridPadding(width)
-        }
+        val headerPadding = if (navigationVisible) NovelHeaderInset else novelGridPadding(width)
         val browseActive = active && chromeReady && !blocked
-        val showSourceName = width >= 684.dp * scale
+        val showSourceName = showNovelSourceName(width - headerPadding * 2, scale)
         val showLayout = tab != NovelTab.POPULAR && !scene.searching
         Column(Modifier.fillMaxSize()) {
             NovelWorkspaceHeader(
@@ -510,11 +506,11 @@ internal fun NovelBrowsePane(
                 tab = tab, onTab = {
                     finishEditing()
                     onTab(it)
-                }, onNavigation = onNavigation, backdrop = backdrop, arrival = arrival,
-                modifier = Modifier.padding(horizontal = headerPadding, vertical = 2.dp)
+                }, onNavigation = onNavigation, backdrop = backdrop,
+                modifier = Modifier
                     .graphicsLayer { alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
                     .motionInputGate(browseActive),
-                actionsWidth = if (scene.readingShelf) 44.dp else
+                toolsWidth = if (scene.readingShelf) 44.dp else
                     (if (showSourceName) 132.dp else 44.dp) + if (showLayout) 88.dp else 44.dp,
                 actions = {
                     if (!scene.readingShelf) NovelSourceControl(activeSources, state, showSourceName, selectedSources.isNotEmpty()) {
@@ -605,8 +601,7 @@ internal fun NovelBrowsePane(
             },
             onPresenceChange = { searchPresent = it }, onForegroundState = { searchForeground = it }, onQuery = onQuery,
             onSearch = { text -> submit(text) }, showEmptyResults = true, focusInputOnExpand = focusInput,
-            modifier = Modifier.fillMaxSize().padding(top = 2.dp)
-                .padding(horizontal = if (desktop) 0.dp else (headerPadding - 8.dp).coerceAtLeast(0.dp)),
+            modifier = Modifier.fillMaxSize().padding(top = 2.dp),
             focusRequest = editorFocus, placeholder = "搜索轻小说", collapsedLabel = "搜索轻小说",
         ) { maxHeight, active ->
             if (maxHeight <= 0.dp) return@ExpandingSearchBar

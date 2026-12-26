@@ -29,12 +29,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -72,6 +84,36 @@ private enum class AnimeBoundSourceMark { CURRENT, READY, AUTOMATIC, LOADING, IS
 
 private fun AnimeSourceTitle.referenceKey(): String = "$sourceId:${id.length}:$id:$url"
 
+/** Desktop history buttons arrive outside the dialog's platform BackHandler chain. */
+internal class AnimeSourcePanelBack {
+    private var step: (() -> Unit)? = null
+
+    fun dispatch(fallback: () -> Unit) = (step ?: fallback).invoke()
+
+    @Composable
+    fun Bind(enabled: Boolean, onBack: () -> Unit) {
+        val current = rememberUpdatedState(onBack)
+        DisposableEffect(this, enabled) {
+            val owner: () -> Unit = { current.value() }
+            if (enabled) step = owner
+            onDispose { if (step === owner) step = null }
+        }
+    }
+}
+
+/** A focused dialog can receive the shortcut instead of the workspace. Editors get first refusal. */
+internal fun Modifier.animeSourceBackKeys(onBack: () -> Unit): Modifier {
+    if (platformKind != PlatformKind.DESKTOP) return this
+    return onKeyEvent { event ->
+        val shortcut = if (event.isAltPressed) event.key == Key.DirectionLeft else event.key == Key.Escape
+        if (!shortcut || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) false
+        else {
+            if (event.type == KeyEventType.KeyUp) onBack()
+            true
+        }
+    }
+}
+
 @Composable
 internal fun AnimeSourcesPanel(
     visible: Boolean,
@@ -82,6 +124,7 @@ internal fun AnimeSourcesPanel(
     overVideo: Boolean,
     recovering: Boolean,
     isPickerCurrent: () -> Boolean,
+    panelBack: AnimeSourcePanelBack,
     onDismiss: () -> Unit,
     onPlay: (String, AnimeEpisodeOption) -> Unit,
     onPlaySource: (String, String) -> Unit,
@@ -96,7 +139,8 @@ internal fun AnimeSourcesPanel(
     // Direct entry owns one sheet from the first frame. Inside the source picker and
     // over playback keep navigating in the existing host, without stacking a second sheet.
     if (visible && openCloud && !overVideo && state.detail != null && controller.cloud != null) {
-        CloudSourceSheet(controller, state.detail, focusEpisode, controller.cloud, backdrop, isPickerCurrent, onDismiss)
+        CloudSourceSheet(controller, state.detail, focusEpisode, controller.cloud, backdrop, isPickerCurrent,
+            panelBack, onDismiss)
         return
     }
     val uriHandler = LocalUriHandler.current
@@ -131,11 +175,6 @@ internal fun AnimeSourcesPanel(
     var presentedOwner by remember { mutableStateOf<String?>(null) }
     SideEffect { if (visible) presentedOwner = subjectId }
     val presenting = visible || presentedOwner != null
-    fun openPreview(title: AnimeSourceTitle) {
-        rangeReview = null
-        requestedPreview = title
-        controller.previewSource(title)
-    }
     fun closePreview() {
         requestedPreview = null
         controller.dismissSourcePreview()
@@ -326,6 +365,10 @@ internal fun AnimeSourcesPanel(
             else -> onDismiss()
         }
     }
+    fun backIfCurrent() {
+        if (visible && isPickerCurrent()) goBack()
+    }
+    panelBack.Bind(visible, ::backIfCurrent)
     AnimeLinePanel(visible, overVideo, backdrop, onDismiss = ::goBack,
         onClosed = {
             val requested = pendingSourceWork
@@ -367,39 +410,80 @@ internal fun AnimeSourcesPanel(
                     else -> Modifier.heightIn(max = minOf(540.dp, window.panelHeight))
                 }
                 Column(Modifier.fillMaxWidth().imePadding().then(frame)
-                    .motionInputGate(visible)) {
+                    .motionInputGate(visible).animeSourceBackKeys(::backIfCurrent)) {
                     CloudSourceBrowser(controller, state.detail, focusEpisode, controller.cloud, page, visible,
                         back = ::goBack, dismiss = onDismiss, direct = openCloud, isPickerCurrent = isPickerCurrent)
                 }
                 return@AnimeLinePanel
             }
+            val keyboardInput = rememberKeyboardNavigation()
+            val windowInfo = LocalWindowInfo.current
+            var keyboardOrigin by remember(visible, subjectId, detailVisit, focusEpisode?.id, tools, submittedTerm) {
+                mutableStateOf<AnimeSourceTitle?>(null)
+            }
+            val focus = remember { FocusRequester() }
+            fun openPreview(title: AnimeSourceTitle) {
+                if (!visible || !isPickerCurrent()) return
+                if (!previewing) keyboardOrigin = title.takeIf { keyboardInput() }
+                rangeReview = null
+                requestedPreview = title
+                controller.previewSource(title)
+            }
+            // The back button and the originating row never coexist. Restore only an exact
+            // still-present title in this visit, never a new result occupying its old index.
+            fun previewFocus(title: AnimeSourceTitle): Modifier =
+                if (keyboardOrigin == title) Modifier.focusRequester(focus) else Modifier
+            val origin = keyboardOrigin
+            if (visible && origin != null && (previewing || requestedPreview == null)) LaunchedEffect(previewing, origin) {
+                withFrameNanos {}
+                val live = controller.state.value
+                if (!previewing && (live.previewLoading || live.previewCatalog != null)) return@LaunchedEffect
+                if (keyboardOrigin == origin && isPickerCurrent() && windowInfo.isWindowFocused && keyboardInput()) {
+                    runCatching { focus.requestFocus() }
+                }
+                if (!previewing && keyboardOrigin == origin) keyboardOrigin = null
+            }
             Column(Modifier.fillMaxWidth().then(if (overVideo) Modifier.height(window.height)
-                else Modifier.heightIn(max = window.panelHeight))) {
+                else Modifier.heightIn(max = window.panelHeight)).animeSourceBackKeys(::backIfCurrent)) {
                 Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    if (previewing) MotionIconButton(onClick = ::closePreview, modifier = Modifier.size(44.dp),
-                        tooltip = "返回来源") {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回来源", Modifier.size(20.dp))
+                    val backLabel = when {
+                        previewing && manageExpanded -> "返回查找结果"
+                        previewing && tools == AnimeSourceTools.CANDIDATES -> "返回候选片源"
+                        previewing || tools != null -> "返回来源"
+                        else -> null
                     }
-                    Column(Modifier.weight(1f).padding(start = if (previewing) 2.dp else 7.dp),
+                    if (backLabel != null) MotionIconButton(onClick = ::backIfCurrent, enabled = visible,
+                        modifier = Modifier.size(44.dp).then(if (previewing && origin != null)
+                            Modifier.focusRequester(focus) else Modifier), tooltip = backLabel) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(20.dp))
+                    }
+                    Column(Modifier.weight(1f).padding(start = if (backLabel != null) 2.dp else 7.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(when {
                             previewLinked || openAsNative || state.previewLoading || failedPreview != null -> "来源目录"
                             previewing -> "确认作品关联"
+                            manageExpanded -> "查找片源"
+                            aggregationExpanded -> "核对详情"
+                            tools == AnimeSourceTools.CANDIDATES -> "候选片源"
                             focusEpisode != null && phone && overVideo -> "切换片源"
                             focusEpisode != null -> "播放来源"
                             else -> "作品来源"
-                        }, style = MaterialTheme.typography.titleLarge)
+                        }, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         val context = if (previewing) subject?.title else if (overVideo) focusEpisode?.let(::animeEpisodeLabel) else listOfNotNull(
                             focusEpisode?.let(::animeEpisodeLabel), subject?.title).joinToString(" · ")
                         if (!context.isNullOrBlank()) Text(context, style = MaterialTheme.typography.bodySmall,
                             maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    if (!previewing && subjectId != null) MotionIconButton(
+                    // The extra back action must leave room for the page name on short, large-type screens.
+                    // The overview retains its original actions.
+                    val compactTool = tools != null && window.width < 202.dp + 112.dp * window.fontScale
+                    if (!previewing && subjectId != null && !(compactTool && aggregationExpanded)) MotionIconButton(
                         onClick = { controller.retrySourceAggregation(); controller.refreshDrives() }, enabled = visible,
                         modifier = Modifier.size(44.dp), tooltip = "刷新来源",
                     ) { Icon(Icons.Outlined.Refresh, "刷新来源", Modifier.size(20.dp)) }
-                    if (!previewing && subjectId != null && (focusEpisode == null || episodeLines.isNotEmpty() || aggregationExpanded)) {
+                    if (!previewing && subjectId != null && (!compactTool || aggregationExpanded) &&
+                        (focusEpisode == null || episodeLines.isNotEmpty() || aggregationExpanded)) {
                         val probeLabel = if (focusEpisode != null) "探测本集各来源的画质和速度" else "探测各来源的一集，不开始播放"
                         if (measuring && measurementBatch?.manual == true) Box(Modifier.size(44.dp).semantics { contentDescription = "正在探测来源画质与媒体网络" },
                             contentAlignment = Alignment.Center) { MotionBusyIndicator(Modifier.size(17.dp), strokeWidth = 1.5.dp) }
@@ -1022,6 +1106,7 @@ internal fun AnimeSourcesPanel(
                                 val retryable = check?.phase == AnimeAssociationPhase.UNAVAILABLE
                                 AnimeSourceProviderRow(title.sourceId, name,
                                     listOfNotNull(title.title, title.year?.toString()).joinToString(" · "),
+                                    modifier = previewFocus(title),
                                     onClickLabel = "核对${name}的目录", onClick = { openPreview(title) },
                                     supporting = {
                                         if (check != null) AnimeQuietLabel(check.message)
@@ -1118,6 +1203,7 @@ internal fun AnimeSourcesPanel(
                                             title.episodeCount?.let { "$it 集" },
                                             "已排除自动关联".takeIf { title.sourceId in excludedSourceIds }).joinToString(" · ")
                                         AnimeSourceProviderRow(site, title.title, detail,
+                                            modifier = previewFocus(title),
                                             onClickLabel = "核对${result.name}的目录",
                                             onClick = { if (ownsResult(result)) openPreview(title) },
                                             trailing = { Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp),
@@ -1202,9 +1288,14 @@ internal fun AnimeSourcesPanel(
                                     AnimeSourceTools.DIAGNOSTICS -> "核对"
                                 } }
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    MotionTabs(pages.indexOf(tools), labels, onSelect = { tools = pages[it] },
-                                        modifier = Modifier.weight(1f), compact = true, controlHeight = 48.dp,
-                                        enabled = visible, treatment = MotionTabTreatment.Soft)
+                                    val selected = pages.indexOf(tools)
+                                    val minimum = maxOf(48.dp, 26.dp * scale + 14.dp) * pages.size + 8.dp
+                                    SectionTabViewport(selected, pages.size, minimum, Modifier.weight(1f),
+                                        enabled = visible, centerSelection = true) { width ->
+                                        MotionTabs(selected, labels, onSelect = { if (visible && isPickerCurrent()) tools = pages[it] },
+                                            modifier = Modifier.width(width), controlHeight = 48.dp,
+                                            enabled = visible, treatment = MotionTabTreatment.Soft)
+                                    }
                                     if (state.canUndo) MotionIconButton(onClick = controller::undo, enabled = visible,
                                         modifier = Modifier.size(48.dp), tooltip = "撤销上次改动") {
                                         Icon(Icons.Outlined.Undo, "撤销上次改动", Modifier.size(18.dp))
@@ -1403,12 +1494,12 @@ private fun AnimeSourceSignal(signal: AnimeBoundSourceMark) {
 private fun AnimeSourceProviderRow(sourceId: String, title: String, detail: String, onClickLabel: String,
     onClick: () -> Unit, enabled: Boolean = true, trailing: (@Composable () -> Unit)? = null,
     showMark: Boolean = true, supporting: (@Composable () -> Unit)? = null, signal: AnimeBoundSourceMark? = null,
-    detailsExpanded: Boolean? = null) {
+    detailsExpanded: Boolean? = null, modifier: Modifier = Modifier) {
     val interaction = remember { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        Row(Modifier.weight(1f).heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp))
+        Row(modifier.weight(1f).heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp))
             .clickable(enabled = enabled, interactionSource = interaction, indication = null,
                 role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
             .motionPress(interaction, enabled = enabled, pressedScale = .98f)

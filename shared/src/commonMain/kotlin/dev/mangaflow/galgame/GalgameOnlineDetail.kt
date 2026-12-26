@@ -189,26 +189,32 @@ internal fun GalOnlinePanel(
     }
     val snapshot = library.items
     val preferredId = preferredGameId.takeIf { chosen.stageId == initial.stageId }
-    val stored = remember(library, snapshot, game, preferredId) {
-        if (preferredId == null) library.onlineEntry(game)
-        else library.onlineEditions(game).firstOrNull { it.id == preferredId && !it.hidden }
+    val record = visitState.record
+    val editingId = record.draft?.gameId
+    // A refreshed catalogue or a different most-recent edition must never retarget a draft.
+    val stored = remember(library, snapshot, game, preferredId, editingId) {
+        when {
+            editingId != null -> snapshot?.firstOrNull { it.id == editingId }
+            preferredId == null -> library.onlineEntry(game)
+            else -> library.onlineEditions(game).firstOrNull { it.id == preferredId && !it.hidden }
+        }
     }
-    var recordChanged by remember(stored?.id) { mutableStateOf(false) }
-    var savingRecord by remember(stored?.id) { mutableStateOf(false) }
+    val savingRecord = record.saving
     var pendingTab by remember(stored?.id) { mutableStateOf<GalDetailTab?>(null) }
     var leaving by remember(stored?.id) { mutableStateOf(false) }
     fun selectTab(next: GalDetailTab) {
-        if (tab == next || savingRecord) return
-        if (recordChanged) {
+        if (tab == next || record.saving) return
+        if (record.changed) {
             pendingTab = next
             return
         }
+        record.draft = null
         if (next == GalDetailTab.SOURCES) returnToVersions = tab == GalDetailTab.EDITIONS
         tabName = next.name
     }
     fun dismissDetail() {
-        if (savingRecord) return
-        if (recordChanged) leaving = true else onDismiss()
+        if (record.saving) return
+        if (record.changed) leaving = true else onDismiss()
     }
     val device = currentGalDownloadPlatform
     val prelinked = remember(anchor, catalogOrigins) {
@@ -258,7 +264,7 @@ internal fun GalOnlinePanel(
     val acceptsDetailInput = active && entity == null
     // Keep Back and the tabs live for the discard prompt, but never leave the composition
     // through a launch, an editor or a linked work while its record is being changed.
-    fun recordSettled() = !savingRecord && !recordChanged && !leaving && pendingTab == null
+    fun recordSettled() = !record.saving && !record.changed && !leaving && pendingTab == null
     val canOpenWork = acceptsDetailInput && recordSettled()
     fun stageAction(editionsVisible: Boolean) =
         if (editionsVisible && primaryAction == GalWorkAction.EDITIONS) GalWorkAction.SOURCE else primaryAction
@@ -338,11 +344,8 @@ internal fun GalOnlinePanel(
                     GalDetailSourceLink(game, acceptsDetailInput) { selectTab(GalDetailTab.SOURCES) }
                     GalProfileOverview(game)
                     if (stored != null) {
-                        GalLibraryRecordControls(stored, library, canSave) { changed, saving ->
-                            recordChanged = changed
-                            savingRecord = saving
-                        }
-                        if (recordChanged && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。",
+                        GalLibraryRecordControls(stored, library, record, canSave)
+                        if (record.changed && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         GalTrackingControls(stored, library, canSave && recordSettled())
                     }
@@ -435,7 +438,7 @@ internal fun GalOnlinePanel(
         pendingTab = null
     }, onDiscard = {
         val next = pendingTab
-        recordChanged = false
+        record.draft = null
         pendingTab = null
         leaving = false
         if (next != null) selectTab(next) else onDismiss()

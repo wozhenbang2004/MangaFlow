@@ -29,12 +29,10 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
@@ -167,8 +165,10 @@ internal enum class AnimeWorkspaceDestination(val label: String, val icon: Image
     DOWNLOADS("离线下载", Icons.Outlined.DownloadForOffline), TRACKING("追番账号", Icons.Outlined.AccountCircle),
     SOURCES("管理片源", Icons.Outlined.Tune),
 }
-private val animePrimaryLabels = listOf(AnimeWorkspaceDestination.HOME.label, AnimeWorkspaceDestination.CALENDAR.label)
-private val animePrimaryTypeSize = 13.sp
+private val animePrimaryDestinations = listOf(
+    AnimeWorkspaceDestination.HOME, AnimeWorkspaceDestination.CALENDAR, AnimeWorkspaceDestination.RANKING,
+)
+private val animePrimaryLabels = animePrimaryDestinations.map { it.label }
 
 private enum class AnimeWorkspacePage(val discovery: AnimeDiscoveryTab? = null) {
     HOME(AnimeDiscoveryTab.HOME), SEASON(AnimeDiscoveryTab.SEASON),
@@ -964,6 +964,7 @@ private fun AnimeWorkspaceContent(
         else directoryOpen = false
     }
     val exitEpisodeSearch = remember(controller) { mutableStateOf<(() -> Unit)?>(null) }
+    val sourcePanelBack = remember(controller) { AnimeSourcePanelBack() }
     fun back() {
         val liveBrowse = playbackBrowseVisit?.takeIf {
             active && it.subjectId == controller.state.value.detail?.subject?.id
@@ -976,7 +977,7 @@ private fun AnimeWorkspaceContent(
             storagePresent || ratingUi.obscured -> Unit
             sourceManagerVisible -> sourceManagerVisible = false
             downloadsVisible -> downloadsVisible = false
-            sourcesVisible -> dismissSources()
+            sourcesVisible -> sourcePanelBack.dispatch(::dismissSources)
             trackingVisible -> trackingVisible = false
             recentWatchingOpen -> { recentWatchingOpen = false; pendingRecentChoice = null }
             homeHistoryId != null -> homeHistoryId = null
@@ -1158,104 +1159,60 @@ private fun AnimeWorkspaceContent(
                     var heroCollapsed by remember(shown.key) { mutableStateOf(false) }
                     AnimeHeaderViewport(header = {
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
-                            val fromBroadcast = baseDestination == AnimeWorkspaceDestination.CALENDAR
-                            val rankingPage = shown.depth == 0 && baseDestination == AnimeWorkspaceDestination.RANKING
-                            val workspaceTabs = !desktopSectionNavigation && shown.depth == 0 &&
-                                (baseDestination == AnimeWorkspaceDestination.HOME || fromBroadcast)
-                            val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                            val root = shown.depth == 0 && !directoryDetailOpen
+                            val scale = LocalDensity.current.fontScale.coerceIn(1f, 1.5f)
+                            val wide = maxWidth >= 600.dp * scale && maxHeight >= 230.dp * scale
                             val showSearchSlot = !desktopSectionNavigation
-                            val actionsWidth = if (showSearchSlot) 88.dp else 44.dp
-                            val headerRoom = maxWidth - 16.dp - actionsWidth - if (navigationVisible) 56.dp else 6.dp
-                            val tabsWidth = headerRoom.coerceIn(112.dp * fontScale, 184.dp * fontScale)
-                            val artPage = shownDetail != null || !desktopSectionNavigation && shown.depth == 0 &&
-                                baseDestination == AnimeWorkspaceDestination.HOME && !directoryDetailOpen
-                            val artworkHeader = artPage && maxWidth >= 600.dp * fontScale.coerceAtMost(1.5f) &&
-                                maxHeight >= 230.dp * fontScale.coerceAtMost(1.5f)
-                            val desktopBar = platformKind == PlatformKind.DESKTOP && !navigationVisible && !artworkHeader
-                            val stackDesktopTabs = workspaceTabs && !navigationVisible &&
-                                (headerRoom < tabsWidth || desktopBar && headerRoom < tabsWidth + 100.dp * fontScale)
-                            val controlsAlpha = { 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
+                            val title = when {
+                                shown.depth != 0 -> shownDetail?.subject?.title ?: openingSubject?.title ?: "番剧详情"
+                                directoryDetailOpen -> sourceBrowseState.selectedTitle?.title.orEmpty()
+                                !desktopSectionNavigation -> "番剧 · ${baseDestination.label}"
+                                baseDestination == AnimeWorkspaceDestination.HOME -> "发现番剧"
+                                baseDestination == AnimeWorkspaceDestination.CALENDAR -> "放送日历"
+                                baseDestination == AnimeWorkspaceDestination.RANKING -> "番剧榜单"
+                                else -> baseDestination.label
+                            }
                             val returnLabel = when {
                                 shown.depth == 0 && directoryDetailOpen -> "返回片源目录"
-                                rankingPage -> "返回发现"
                                 shown.relatedDepth > 0 && detailHistory.lastOrNull()?.tagQuery != null -> "返回标签结果"
                                 shown.relatedDepth > 0 -> "返回上一部番剧"
                                 returnToSearch -> "返回搜索结果"
                                 else -> "返回${baseDestination.label}"
                             }
-                            val primaryTabs: @Composable () -> Unit = {
-                                val select: (Int) -> Unit = { index ->
-                                    if (rootActive) when (index) {
-                                        0 -> selectDiscovery(AnimeDiscoveryTab.HOME)
-                                        1 -> selectBroadcast()
-                                        else -> Unit
+                            AnimeWorkspaceHeader(root = root, title = title, backdrop = backdrop,
+                                navigationVisible = navigationVisible, artworkHeader = shownDetail != null && wide,
+                                showTitle = shownDetail == null || heroCollapsed,
+                                selectedTab = if (root && !desktopSectionNavigation)
+                                    animePrimaryDestinations.indexOf(baseDestination) else -1,
+                                tabEnabled = rootActive,
+                                onTab = { index ->
+                                    val destination = animePrimaryDestinations[index]
+                                    if (rootActive && destination != baseDestination) openBrowseRoute(destination)
+                                },
+                                actionsWidth = if (showSearchSlot) 88.dp else 44.dp,
+                                controlsAlpha = { 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) },
+                                quietDiscoveryInk = platformKind == PlatformKind.ANDROID && !wide,
+                                navigation = if (root) navigation else ({
+                                    MotionIconButton(onClick = ::back,
+                                        enabled = active && shown.key == route.key && !searchMounted && !overlayVisible,
+                                        modifier = Modifier.size(44.dp), tooltip = returnLabel) {
+                                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, returnLabel, Modifier.size(20.dp))
                                     }
-                                }
-                                if (desktopBar) DesktopSectionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, select,
-                                    Modifier.width(tabsWidth).motionInputGate(rootActive))
-                                else MotionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, onSelect = select,
-                                    modifier = Modifier.motionInputGate(rootActive),
-                                    treatment = MotionTabTreatment.Capsule,
-                                    selectionBackdrop = backdrop,
-                                    selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal,
-                                    controlHeight = 44.dp, fontSize = animePrimaryTypeSize)
-                            }
-                            Column {
-                                AnimeWorkspaceHeader(root = shown.depth == 0 && !directoryDetailOpen && !rankingPage,
-                                    title = if (shown.depth == 0) (if (directoryDetailOpen) sourceBrowseState.selectedTitle?.title.orEmpty()
-                                        else if (desktopBar) when {
-                                            workspaceTabs -> "番剧"
-                                            desktopSectionNavigation && baseDestination == AnimeWorkspaceDestination.HOME -> "发现番剧"
-                                            desktopSectionNavigation && fromBroadcast -> "放送日历"
-                                            else -> baseDestination.label
+                                }),
+                                actions = if (!root) null else ({
+                                    Row(Modifier.heightIn(min = 44.dp).motionInputGate(rootActive),
+                                        verticalAlignment = Alignment.CenterVertically) {
+                                        MotionIconButton(modifier = Modifier.size(44.dp), enabled = rootActive,
+                                            tooltip = "最近观看", onClick = {
+                                                pendingRecentChoice = null
+                                                recentWatchingOpen = true
+                                            }) {
+                                            HistoryActionIcon(active = recentWatchingOpen, description = "最近观看",
+                                                modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurface)
                                         }
-                                        else "番剧 · ${baseDestination.label}") else
-                                        shownDetail?.subject?.title ?: openingSubject?.title ?: "番剧详情",
-                                    backdrop = backdrop, navigationVisible = navigationVisible, artworkHeader = artworkHeader,
-                                    primary = primaryTabs.takeIf { workspaceTabs && !stackDesktopTabs },
-                                    showTitle = shownDetail == null || heroCollapsed,
-                                    tabsWidth = tabsWidth, actionsWidth = actionsWidth, controlsAlpha = controlsAlpha,
-                                    quietDiscoveryInk = platformKind == PlatformKind.ANDROID &&
-                                        shown.depth == 0 && artPage && !artworkHeader,
-                                    navigation = {
-                                        if (shown.depth == 0 && !directoryDetailOpen && !rankingPage) navigation()
-                                        else MotionIconButton(onClick = {
-                                            when {
-                                                rankingPage -> if (rootActive) selectDiscovery(AnimeDiscoveryTab.HOME)
-                                                shown.depth == 0 -> returnFromDirectory()
-                                                else -> back()
-                                            }
-                                        }, enabled = active && shown.key == route.key && !searchExpanded && !searchPresent &&
-                                            !overlayVisible && (!rankingPage || rootActive),
-                                            modifier = Modifier.size(44.dp), tooltip = returnLabel) {
-                                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, returnLabel, Modifier.size(20.dp))
-                                        }
-                                    },
-                                    actions = if (shown.depth != 0 || directoryDetailOpen) null else ({
-                                        Row(Modifier.heightIn(min = 44.dp)
-                                            .motionInputGate(rootActive),
-                                            verticalAlignment = Alignment.CenterVertically) {
-                                            MotionIconButton(modifier = Modifier.size(44.dp), enabled = rootActive,
-                                                tooltip = "最近观看", onClick = {
-                                                    pendingRecentChoice = null
-                                                    recentWatchingOpen = true
-                                                }) {
-                                                HistoryActionIcon(active = recentWatchingOpen, description = "最近观看",
-                                                    modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurface)
-                                            }
-                                            if (showSearchSlot) Spacer(Modifier.size(44.dp))
-                                        }
-                                    }))
-                                if (stackDesktopTabs && desktopBar) Box(Modifier.fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp)
-                                    .graphicsLayer { alpha = controlsAlpha() }) { primaryTabs() }
-                                else if (stackDesktopTabs) HeaderGlassSurface(backdrop,
-                                    Modifier.fillMaxWidth().padding(horizontal = 8.dp)
-                                        .graphicsLayer { alpha = controlsAlpha() },
-                                    quietShadow = true, ink = rememberBrowseTabInk(animePrimaryLabels, animePrimaryTypeSize, 0.dp)) {
-                                    primaryTabs()
-                                }
-                            }
+                                        if (showSearchSlot) Spacer(Modifier.size(44.dp))
+                                    }
+                                }))
                         }
                     }) { headerInset ->
                         if (shown.depth == 0) {
@@ -1269,7 +1226,7 @@ private fun AnimeWorkspaceContent(
                                         onResume = ::resume, onOpenHistory = { if (paneActive) selectLibrary(history = true) },
                                         onEpisodeHistory = { if (paneActive) homeHistoryId = it.subject.id },
                                         onOpenSchedule = { if (paneActive) openToday() },
-                                        onOpenRanking = { if (paneActive) selectDiscovery(AnimeDiscoveryTab.RANKING) },
+                                        onOpenRanking = { if (paneActive) openBrowseRoute(AnimeWorkspaceDestination.RANKING) },
                                         contentTopPadding = headerInset,
                                         contentBottomPadding = 32.dp + screenFitSceneInsets().asPaddingValues().calculateBottomPadding())
                                     AnimeWorkspacePane.DIRECTORY -> Box(Modifier.fillMaxSize()
@@ -1648,7 +1605,7 @@ private fun AnimeWorkspaceContent(
         return live.episodes.firstOrNull { it.id == id && it.subjectId == live.subject.id }
     }
     AnimeSourcesPanel(sourcesVisible, state, controller, backdrop, pickerEpisode,
-        overVideo = sourcesOverVideo, openCloud = sourcesStartWithCloud,
+        overVideo = sourcesOverVideo, openCloud = sourcesStartWithCloud, panelBack = sourcePanelBack,
         recovering = playbackPhase == AnimePlayerPhase.ERROR || state.playbackTarget?.error != null,
         isPickerCurrent = { active && sourcesVisible && controller.relatedSourceVisit == pickerVisit &&
             sourceEpisode?.id == pickerEpisode?.id && sourceEpisode?.subjectId == pickerEpisode?.subjectId },
@@ -1718,29 +1675,48 @@ private fun AnimeHeaderViewport(header: @Composable () -> Unit, content: @Compos
 @Composable
 private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeState,
     navigationVisible: Boolean, artworkHeader: Boolean, navigation: @Composable () -> Unit,
-    primary: (@Composable () -> Unit)?, showTitle: Boolean,
-    tabsWidth: Dp, actionsWidth: Dp, controlsAlpha: () -> Float,
+    showTitle: Boolean, selectedTab: Int, tabEnabled: Boolean, onTab: (Int) -> Unit,
+    actionsWidth: Dp, controlsAlpha: () -> Float,
     quietDiscoveryInk: Boolean, actions: (@Composable () -> Unit)?) {
     val headerModifier = Modifier.windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
         .padding(horizontal = 8.dp, vertical = 2.dp)
+    if (root && selectedTab >= 0 && actions != null) {
+        // All discovery destinations keep this one host, including the wide featured carousel.
+        // Stable geometry lets the indicator travel without moving history or the search trigger.
+        val ink = rememberBrowseTabInk(animePrimaryLabels).let {
+            if (quietDiscoveryInk) it.copy(compactGuardInset = DpSize(1.25.dp, 4.dp)) else it
+        }
+        val minimum = maxOf(48.dp, ink.ink.maxOf { it.width } + 12.dp) * animePrimaryLabels.size + ink.inset * 2
+        BoxWithConstraints(headerModifier.fillMaxWidth().semantics { paneTitle = title }) {
+            val room = maxWidth - actionsWidth - 56.dp
+            val rail = room.coerceIn(minimum, maxOf(minimum, 240.dp))
+            val centered = !useQuietLandscapeHeader() && maxWidth >= rail + (actionsWidth + 8.dp) * 2
+            SegmentedGlassHeader(backdrop, navigation, controlsWidth = rail, actionsWidth = actionsWidth,
+                controlsAlpha = controlsAlpha, quietShadow = true, actions = actions, tabInk = ink,
+                centeredTabs = centered) {
+                val tabs: @Composable () -> Unit = {
+                    SectionTabViewport(selectedTab, animePrimaryLabels.size, minimum,
+                        Modifier.fillMaxWidth().motionInputGate(tabEnabled), enabled = tabEnabled, centerSelection = true) { width ->
+                        BrowseTabs(selectedTab, animePrimaryLabels, backdrop,
+                            Modifier.width(width).padding(horizontal = ink.inset), onSelect = onTab)
+                    }
+                }
+                // Centered controls have no shared glass group. Keep their labels readable on artwork.
+                if (centered) HeaderGlassSurface(backdrop, Modifier.fillMaxWidth(), quietShadow = true, ink = ink) { tabs() }
+                else tabs()
+            }
+        }
+        return
+    }
     if (artworkHeader) {
         Box(headerModifier.fillMaxWidth().heightIn(min = 44.dp).semantics { paneTitle = title }) {
-            if (!root || navigationVisible) HeaderGlassSurface(backdrop, Modifier.align(Alignment.CenterStart),
-                quietShadow = true) {
+            HeaderGlassSurface(backdrop, Modifier.align(Alignment.CenterStart), quietShadow = true) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     navigation()
-                    if (!root && showTitle) Text(title, Modifier.widthIn(max = 320.dp).padding(end = 16.dp),
+                    if (showTitle) Text(title, Modifier.widthIn(max = 320.dp).padding(end = 16.dp),
                         style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            if (primary != null) HeaderGlassSurface(backdrop,
-                Modifier.align(Alignment.Center).width(tabsWidth).graphicsLayer { alpha = controlsAlpha() },
-                quietShadow = true, ink = rememberBrowseTabInk(animePrimaryLabels, animePrimaryTypeSize, 0.dp)) {
-                primary()
-            }
-            if (actions != null) HeaderGlassSurface(backdrop,
-                Modifier.align(Alignment.CenterEnd).width(actionsWidth).graphicsLayer { alpha = controlsAlpha() },
-                quietShadow = true, ink = rememberHeaderActionInk(actionsWidth)) { actions() }
         }
         return
     }
@@ -1751,31 +1727,10 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
             .semantics { paneTitle = title }, verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!root) navigation()
-            if (primary != null) {
-                DesktopPageHeading(title, Modifier.graphicsLayer { alpha = controlsAlpha() })
-                Box(Modifier.weight(1f).graphicsLayer { alpha = controlsAlpha() }) { primary() }
-            } else Box(Modifier.weight(1f).graphicsLayer { alpha = controlsAlpha() }) {
+            Box(Modifier.weight(1f).graphicsLayer { alpha = controlsAlpha() }) {
                 if (root || showTitle) DesktopPageHeading(title)
             }
             if (actions != null) Box(Modifier.graphicsLayer { alpha = controlsAlpha() }) { actions() }
-        }
-        return
-    }
-    if (root && primary != null && actions != null) {
-        val tabInk = rememberBrowseTabInk(animePrimaryLabels, animePrimaryTypeSize, 0.dp).let { ink ->
-            // The existing tab label lifts on selection; keep its travel inside the guard.
-            if (quietDiscoveryInk) ink.copy(compactGuardInset = DpSize(1.25.dp, 4.dp)) else ink
-        }
-        if (navigationVisible) {
-            SegmentedGlassHeader(backdrop, navigation, headerModifier.semantics { paneTitle = title },
-                controlsWidth = tabsWidth, actionsWidth = actionsWidth, controlsAlpha = controlsAlpha,
-                quietShadow = true, actions = actions, tabInk = tabInk) { primary() }
-        } else Box(headerModifier.semantics { paneTitle = title }) {
-            val actionInk = rememberHeaderActionInk(actionsWidth).let {
-                if (quietDiscoveryInk) it.compactIconGuard() else it
-            }
-            GlassControlGroup(backdrop, tabsWidth, actionsWidth, controlsAlpha, actions,
-                content = { primary() }, quietShadow = true, tabInk = tabInk, actionInk = actionInk)
         }
         return
     }

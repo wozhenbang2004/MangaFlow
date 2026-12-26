@@ -28,6 +28,7 @@ import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.EmptyMessage
+import dev.mangaflow.ui.KeepSearchSceneStable
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.MangaLayout
 import dev.mangaflow.ui.QuietLoading
@@ -35,11 +36,12 @@ import dev.mangaflow.ui.ReadingQueryField
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.GlyphMotion
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.readingTerms
-import dev.mangaflow.ui.screenFitContentInsets
+import dev.mangaflow.ui.screenFitSceneInsets
 
 @Composable
 internal fun NovelPersonalPane(
@@ -85,19 +87,18 @@ internal fun NovelPersonalPane(
     val arrival = rememberSceneArrival(tab, active)
     val terms = remember(query) { readingTerms(query.orEmpty()) }
     val clear = { onQuery(null) }
-    Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitContentInsets()).imePadding()
+    KeepSearchSceneStable(active && query != null)
+    Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitSceneInsets()).imePadding()
         .dismissSearchKeyboardOnScroll(active && query != null),
         horizontalAlignment = Alignment.CenterHorizontally) {
         NovelWorkspaceHeader(tab, onTab, navigation, navigationVisible = navigationVisible,
-            modifier = Modifier.widthIn(max = contentLimit).padding(
-                horizontal = if (navigationVisible) 8.dp else inset, vertical = 2.dp),
-            actionsWidth = when {
-                tab != NovelTab.SHELF -> 44.dp
-                library.following.isEmpty() -> 132.dp
-                else -> 176.dp
+            modifier = Modifier.motionInputGate(active),
+            toolsWidth = when {
+                tab != NovelTab.SHELF -> 0.dp
+                library.following.isEmpty() -> 88.dp
+                else -> 132.dp
             },
-            backdrop = backdrop, arrival = arrival, actions = {
-            if (tab == NovelTab.SHELF) {
+            backdrop = backdrop, actions = {
                 MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp), tooltip = "导入 EPUB 或 TXT") {
                     Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
                 }
@@ -108,22 +109,24 @@ internal fun NovelPersonalPane(
                 MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp), tooltip = "轻小说书架工具") {
                     Icon(Icons.Outlined.MoreVert, "轻小说书架工具")
                 }
-            }
-            val searchLabel = if (query == null) "查找${tab.label}" else "关闭查找"
-            MotionIconButton(onClick = { if (query == null) onFind() else onQuery(null) },
-                modifier = Modifier.size(44.dp), tooltip = searchLabel,
-                glyphMotion = if (query == null) GlyphMotion.Search else GlyphMotion.Lift) {
-                Icon(if (query == null) Icons.Outlined.Search else Icons.Outlined.Close, searchLabel)
-            }
-        })
+            }, searchAction = {
+                val searchLabel = if (query == null) "查找${tab.label}" else "关闭查找"
+                MotionIconButton(onClick = { if (query == null) onFind() else clear() },
+                    modifier = Modifier.size(44.dp), tooltip = searchLabel,
+                    glyphMotion = if (query == null) GlyphMotion.Search else GlyphMotion.Lift) {
+                    Icon(if (query == null) Icons.Outlined.Search else Icons.Outlined.Close, searchLabel)
+                }
+            })
         if (query != null) {
             val requester = remember { FocusRequester() }
             var appliedFocus by rememberSaveable { mutableIntStateOf(0) }
-            LaunchedEffect(focusRequest, active) {
-                if (active && focusRequest != 0 && appliedFocus != focusRequest) {
-                    withFrameNanos { }
-                    if (requester.requestFocus()) appliedFocus = focusRequest
-                }
+            val canFocus by rememberUpdatedState(active)
+            LaunchedEffect(focusRequest) {
+                if (focusRequest == 0 || appliedFocus == focusRequest) return@LaunchedEffect
+                appliedFocus = focusRequest
+                if (!canFocus) return@LaunchedEffect
+                withFrameNanos { }
+                if (canFocus) requester.requestFocus()
             }
             ReadingQueryField(query, { onQuery(it) },
                 if (tab == NovelTab.SHELF) "查找书名、作者、来源或续读章节" else "查找书名、作者、来源或章节",
