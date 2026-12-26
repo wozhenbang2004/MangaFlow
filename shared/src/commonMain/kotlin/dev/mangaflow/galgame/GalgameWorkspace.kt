@@ -96,6 +96,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
@@ -836,10 +838,16 @@ internal fun GalgameWorkspace(
             library.downloads.gameState(key)?.file != file) return
         library.load()
         val app = readGalApkShortcut(context, file)
-        val game = library.registerAndroidApp(owner, app)
-        save { library.downloads.noteAndroidGame(key, file, game.id) }
+        if (library.downloads.gameState(key)?.file != file) return
+        currentCoroutineContext().ensureActive()
+        withContext(NonCancellable) {
+            val game = library.registerAndroidApp(owner, app)
+            save { library.downloads.noteAndroidGame(key, file, game.id) }
+        }
+        currentCoroutineContext().ensureActive()
         val ready = isGalAppShortcutInstalled(context, app.packageName, app.signingKey, app.versionCode)
-        if (!ready && !openGalInspectedApk(context, app)) notify("已入库。系统暂时无法打开 APK 安装器。")
+        if (!ready && lifecycle == Lifecycle.State.RESUMED && library.downloads.gameState(key)?.file == file &&
+            !openGalInspectedApk(context, app)) notify("已入库。系统暂时无法打开 APK 安装器。")
     }
 
     val websiteOpener = LocalGalWebsiteOpener provides ::openWebsite

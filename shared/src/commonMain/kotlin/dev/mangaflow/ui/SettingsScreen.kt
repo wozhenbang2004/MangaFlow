@@ -109,6 +109,9 @@ import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
@@ -240,7 +243,14 @@ fun SettingsScreen(
     val operationStates by operations.state.collectAsStateWithLifecycle()
     val backupOperation = remember(operationStates) { operations.find(UserOperationKeys.BACKUP) }
     val preferences by libraryStore.preferences.collectAsStateWithLifecycle()
-    val update by updateManager.state.collectAsStateWithLifecycle()
+    val updateSample = updateManager.state.collectAsStateWithLifecycle()
+    // Only the transfer meter observes the byte counter while a download is active.
+    val update by remember(updateSample) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val sample = updateSample.value
+            if (sample.phase == UpdatePhase.DOWNLOADING) sample.copy(downloaded = 0L, total = 0L) else sample
+        }
+    }
     var automatic by remember(updateManager) { mutableStateOf(updateManager.automatic) }
     var notifications by remember { mutableStateOf(notificationsEnabled(context)) }
     var expandedNotes by remember(update.release?.versionCode, update.release?.sha256) { mutableStateOf(false) }
@@ -700,25 +710,35 @@ fun SettingsScreen(
                             val updateVisible = screenActive && (selected == null || selected == 3)
                             val updateHeader: @Composable () -> Unit = {
                                 val checkedInteraction = remember { MutableInteractionSource() }
-                                Row(searchTarget("updates").fillMaxWidth().heightIn(min = 48.dp)
-                                    .padding(horizontal = if (desktop) 10.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    SettingsRowIcon(Icons.Outlined.SystemUpdate)
-                                    Spacer(Modifier.width(12.dp))
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text("软件更新", style = MaterialTheme.typography.titleSmall, color = foreground)
-                                        val version = release?.let { "v${platformVersion(LocalContext.current)} → ${it.versionName}" }
-                                            ?: "v${platformVersion(LocalContext.current)}"
-                                        Text(listOfNotNull(version, checked).joinToString(" · "),
-                                            style = MaterialTheme.typography.bodySmall, color = secondary,
-                                            maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.then(if (timestamp == null) Modifier else Modifier
-                                                .semantics { contentDescription = "$version，上次检查 $timestamp" }
-                                                .clickable(interactionSource = checkedInteraction, indication = null,
-                                                    role = Role.Button, onClickLabel = "查看完整检查时间") {
-                                                    showPlatformMessage(context, "上次检查 $timestamp")
-                                                }.motionPress(checkedInteraction, pressedScale = .985f)))
+                                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                    val stacked = android && maxWidth < 308.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                                    Column(Modifier.fillMaxWidth()) {
+                                        Row(searchTarget("updates").fillMaxWidth().heightIn(min = 48.dp)
+                                            .padding(horizontal = if (desktop) 10.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            SettingsRowIcon(Icons.Outlined.SystemUpdate)
+                                            Spacer(Modifier.width(12.dp))
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text("软件更新", style = MaterialTheme.typography.titleSmall, color = foreground)
+                                                val version = release?.let { "v${platformVersion(LocalContext.current)} → ${it.versionName}" }
+                                                    ?: "v${platformVersion(LocalContext.current)}"
+                                                Text(listOfNotNull(version, checked).joinToString(" · "),
+                                                    style = MaterialTheme.typography.bodySmall, color = secondary,
+                                                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.then(if (timestamp == null) Modifier else Modifier
+                                                        .semantics { contentDescription = "$version，上次检查 $timestamp" }
+                                                        .clickable(interactionSource = checkedInteraction, indication = null,
+                                                            role = Role.Button, onClickLabel = "查看完整检查时间") {
+                                                            showPlatformMessage(context, "上次检查 $timestamp")
+                                                        }.motionPress(checkedInteraction, pressedScale = .985f)))
+                                            }
+                                            if (!stacked) SettingsUpdateAction(updateManager, update, desktop, updateVisible)
+                                        }
+                                        if (stacked) {
+                                            Row(Modifier.fillMaxWidth().padding(start = updateTextInset, top = 4.dp)) {
+                                                SettingsUpdateAction(updateManager, update, desktop, updateVisible)
+                                            }
+                                        }
                                     }
-                                    SettingsUpdateAction(updateManager, update, desktop, updateVisible)
                                 }
                                 if (update.message.isNotBlank() && (phase != UpdatePhase.IDLE || update.message != UpdateState().message)) {
                                     Text(update.message, style = MaterialTheme.typography.bodySmall,
@@ -732,11 +752,11 @@ fun SettingsScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)) { updateHeader() }
                             else updateHeader()
                             if (release != null) {
-                                if (android && phase == UpdatePhase.AVAILABLE) {
+                                if (android && (phase == UpdatePhase.AVAILABLE || phase == UpdatePhase.READY)) {
                                     SettingsLinkRow("重新检查版本", "查找比 v${release.versionName} 更新的版本", Icons.Outlined.Refresh,
                                         compact = true, enabled = updateVisible) {
                                         val current = updateManager.state.value
-                                        if (current.phase == UpdatePhase.AVAILABLE && current.release == release) {
+                                        if (current.phase == phase && current.release == release) {
                                             updateManager.check()
                                         }
                                     }
@@ -762,7 +782,7 @@ fun SettingsScreen(
                             }
                             if (phase == UpdatePhase.DOWNLOADING) {
                                 CompositionLocalProvider(LocalMotionEnabled provides (LocalMotionEnabled.current && updateVisible)) {
-                                    SettingsUpdateTransfer(update, Modifier.fillMaxWidth().padding(start = updateTextInset))
+                                    SettingsUpdateTransfer(updateSample, Modifier.fillMaxWidth().padding(start = updateTextInset))
                                 }
                             }
                         }
@@ -775,7 +795,7 @@ fun SettingsScreen(
                                 updateManager.setAutomatic(it)
                             }
                             if (android && automatic) Text(
-                                "距上次检查满 1 小时，启动时会自动检查。后台约每 6 小时检查一次。",
+                                "升级后首次启动或距上次检查满 1 小时会自动检查。后台约每 6 小时检查一次。",
                                 style = MaterialTheme.typography.bodySmall, color = secondary,
                                 modifier = Modifier.padding(start = 32.dp, end = 12.dp, bottom = 6.dp))
                             SettingsLinkRow(
@@ -1699,7 +1719,8 @@ private fun SettingsUpdateAction(manager: UpdateManager, update: UpdateState, de
                         }
                     }
                 }
-                if (desktop) TextButton(onClick = run, enabled = enabled, shape = RoundedCornerShape(8.dp),
+                if (desktop || platformKind == PlatformKind.ANDROID) TextButton(onClick = run, enabled = enabled,
+                    modifier = Modifier.heightIn(min = if (desktop) 36.dp else 44.dp), shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.textButtonColors(containerColor = colors.secondaryContainer,
                         contentColor = colors.onSecondaryContainer),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
@@ -1713,7 +1734,9 @@ private fun SettingsUpdateAction(manager: UpdateManager, update: UpdateState, de
 }
 
 @Composable
-private fun SettingsUpdateTransfer(update: UpdateState, modifier: Modifier = Modifier) {
+private fun SettingsUpdateTransfer(sample: State<UpdateState>, modifier: Modifier = Modifier) {
+    val update = sample.value
+    if (update.phase != UpdatePhase.DOWNLOADING) return
     val colors = MaterialTheme.colorScheme
     val received = update.downloaded.coerceAtLeast(0L)
     if (update.total <= 0L) {

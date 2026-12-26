@@ -54,6 +54,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,9 +78,10 @@ actual class UpdateManager private constructor(private val context: Context) {
     actual val state: StateFlow<UpdateState> = _state.asStateFlow()
     @Volatile private var connection: HttpURLConnection? = null
     @Volatile private var scheduledWork: String? = null
-    @Volatile private var queuedWork: String? = null
-    @Volatile private var checkToken: String? = null
-    @Volatile private var checkJob: Job? = null
+    @Volatile private var queuedRequest: String? = null
+    private val checkLock = Any()
+    private var checkToken: String? = null
+    private var checkJob: Job? = null
     private val installLock = Any()
     private var installationNotice: Pair<Int, String>? = null
     private var heldInstallConfirmation: Triple<Int, String, PendingIntent>? = null
@@ -90,16 +92,21 @@ actual class UpdateManager private constructor(private val context: Context) {
     actual fun start() {
         if (!started.compareAndSet(false, true)) return
         scope.launch {
-            schedule()
+            // JobScheduler may reject registration. Existing transfers and a foreground
+            // version check must still be recoverable on this launch.
+            runCatching { schedule() }
             recover()
-            runCatching { AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk")
-                ?.takeIf { it.resumable }?.let { queuedWork = AndroidTransferIntents.schedule(context, it)?.workId } }
+            runCatching { AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk") }
+                .getOrNull()?.takeIf { it.resumable }?.let { enqueueUpdate(it) }
             if (PanelRuntimeId.entries.any { id -> runCatching {
                     AndroidTransferIntents.read(context, ApplicationTransferKind.RUNTIME, id.name)?.resumable == true
                 }.getOrDefault(false) }) PanelRuntimeStore.get(context)
             // A cold start can discover a new publication without scheduling extra wakeups.
             val sinceCheck = System.currentTimeMillis() - preferences.getLong("last_check", 0)
-            if (automatic && (sinceCheck < 0L || sinceCheck >= STARTUP_CHECK_INTERVAL)) {
+            val installedChanged = automatic && runCatching {
+                versionCode(installed()) != preferences.getLong("last_check_version", -1L)
+            }.getOrDefault(false)
+            if (automatic && (installedChanged || sinceCheck < 0L || sinceCheck >= STARTUP_CHECK_INTERVAL)) {
                 check(manual = false)
             }
         }
@@ -107,7 +114,7 @@ actual class UpdateManager private constructor(private val context: Context) {
 
     actual fun setAutomatic(enabled: Boolean) {
         preferences.edit().putBoolean("automatic", enabled).apply()
-        scope.launch { schedule() }
+        scope.launch { runCatching { schedule() } }
         if (enabled) check(manual = false)
     }
 
@@ -118,7 +125,12 @@ actual class UpdateManager private constructor(private val context: Context) {
     internal fun startScheduledCheck(onComplete: () -> Unit): String? = startCheck(false, onComplete)
 
     internal fun stopScheduledCheck(token: String) {
-        if (checkToken == token) { checkJob?.cancel(); connection?.disconnect() }
+        synchronized(checkLock) {
+            if (checkToken != token) return
+            checkToken = null
+            checkJob?.cancel()
+            connection?.disconnect()
+        }
     }
 
     private fun startCheck(manual: Boolean, onComplete: (() -> Unit)?): String? {
@@ -130,14 +142,34 @@ actual class UpdateManager private constructor(private val context: Context) {
             complete(onComplete)
             return null
         }
-        val token = UUID.randomUUID().toString()
-        checkToken = token
         val beforeCheck = _state.value
+        // A WorkManager transfer can own the visible download before its worker
+        // acquires operation. Do not let a periodic check overwrite its controls.
+        if (beforeCheck.busy) {
+            operation.set(false)
+            complete(onComplete)
+            return null
+        }
+        val token = UUID.randomUUID().toString()
+        synchronized(checkLock) { checkToken = token }
         _state.value = beforeCheck.copy(phase = UpdatePhase.CHECKING, message = "正在检查新版本…")
-        checkJob = scope.launch {
+        scope.launch {
             try {
+                val owner = currentCoroutineContext()
+                synchronized(checkLock) {
+                    if (checkToken != token) throw CancellationException("检查已停止")
+                    checkJob = owner[Job]
+                }
+                val existingInstall = pendingInstallRequest()
+                if (existingInstall != null && beforeCheck.release?.versionCode == existingInstall.versionCode &&
+                    beforeCheck.phase == UpdatePhase.READY) {
+                    _state.value = beforeCheck.copy(message = "请先处理当前系统安装请求，再检查下一版本")
+                    return@launch
+                }
+                owner.ensureActive()
                 val route = DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES)
                 val bytes = readBytes(MANIFEST_URL, MAX_MANIFEST_BYTES, route)
+                owner.ensureActive()
                 val manifest = readVerifiedManifest(bytes)
                 val release = manifest.release
                 val current = installed()
@@ -150,6 +182,11 @@ actual class UpdateManager private constructor(private val context: Context) {
                         message = installationMessage(versionCode(current), "$status · $published"), lastChecked = now)
                 } else {
                     if (release.minSdk > Build.VERSION.SDK_INT) throw IOException("新版本需要 Android API ${release.minSdk} 或更新系统")
+                    val ready = readyFile(release)
+                    val pending = existingInstall?.takeIf { it.versionCode == release.versionCode }
+                    val cached = pending == null && ready.isFile && runCatching { validateApk(ready, release) }.isSuccess
+                    val delta = if (cached || pending != null) null else installedBase(manifest, current)?.first
+                    owner.ensureActive()
                     val output = metadata.startWrite()
                     try {
                         output.write(bytes)
@@ -158,10 +195,6 @@ actual class UpdateManager private constructor(private val context: Context) {
                         metadata.failWrite(output)
                         throw failure
                     }
-                    val ready = readyFile(release)
-                    val pending = pendingInstallRequest()?.takeIf { it.versionCode == release.versionCode }
-                    val cached = pending == null && ready.isFile && runCatching { validateApk(ready, release) }.isSuccess
-                    val delta = if (cached || pending != null) null else installedBase(manifest, current)?.first
                     _state.value = UpdateState(
                         phase = if (cached || pending != null) UpdatePhase.READY else UpdatePhase.AVAILABLE,
                         release = release,
@@ -175,10 +208,15 @@ actual class UpdateManager private constructor(private val context: Context) {
                         },
                         lastChecked = now,
                     )
-                    if (!manual && automatic) notifyAvailable(release)
+                    if (!manual && automatic) runCatching { notifyAvailable(release) }
                 }
-                preferences.edit().putLong("last_check", now).apply()
+                preferences.edit().putLong("last_check", now)
+                    .putLong("last_check_version", versionCode(current)).apply()
             } catch (failure: Exception) {
+                if (!currentCoroutineContext().isActive || failure is CancellationException) {
+                    _state.value = beforeCheck
+                    return@launch
+                }
                 _state.value = beforeCheck.copy(
                     phase = when {
                         beforeCheck.phase == UpdatePhase.READY -> UpdatePhase.READY
@@ -188,48 +226,98 @@ actual class UpdateManager private constructor(private val context: Context) {
                     message = updateFailureMessage(failure, "检查失败，请稍后重试"),
                 )
             } finally {
-                val deliver = currentCoroutineContext().isActive && checkToken == token
-                connection = null
+                val deliver = synchronized(checkLock) {
+                    val owned = checkToken == token
+                    checkToken = null
+                    checkJob = null
+                    connection = null
+                    owned
+                }
                 operation.set(false)
-                if (checkToken == token) { checkToken = null; checkJob = null }
-                if (deliver) complete(onComplete)
+                if (deliver && currentCoroutineContext().isActive) complete(onComplete)
             }
         }
         return token
     }
 
     actual fun download() {
-        val release = _state.value.release ?: return
-        if (!operation.compareAndSet(false, true)) return
+        val before = _state.value
+        val release = before.release ?: return
+        if (before.phase != UpdatePhase.AVAILABLE || !operation.compareAndSet(false, true)) return
+        if (_state.value !== before) {
+            operation.set(false)
+            return
+        }
         scope.launch {
-            var handedOff = false
-            try {
+            val task = try {
                 val previous = AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk")
-                if (previous?.resumable == true && previous.payload.optString("sha256") == release.sha256 &&
-                    previous.payload.optLong("versionCode") == release.versionCode) {
-                    queuedWork = previous.workId
-                    handedOff = true
-                    operation.set(false)
-                    queuedWork = AndroidTransferIntents.schedule(context, previous)?.workId
-                    return@launch
+                val matching = previous?.takeIf { it.matches(release) }
+                val accepted = if (matching?.resumable == true) matching else {
+                    val envelope = envelopeFor(release)
+                    if (previous?.resumable == true) AndroidTransferIntents.pause(context, previous)
+                    AndroidTransferIntents.create(context, ApplicationTransferKind.UPDATE, "apk",
+                        matching?.route ?: DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES),
+                        JSONObject().put("envelope", Base64.encodeToString(envelope, Base64.NO_WRAP))
+                            .put("sha256", release.sha256).put("versionCode", release.versionCode))
                 }
-                if (previous?.resumable == true) AndroidTransferIntents.pause(context, previous)
-                val envelope = envelopeFor(release)
-                val checked = verifyManifest(envelope)
-                require(checked.sha256 == release.sha256 && checked.versionCode == release.versionCode)
-                val matching = previous?.takeIf { it.payload.optString("sha256") == release.sha256 }
-                val task = AndroidTransferIntents.create(context, ApplicationTransferKind.UPDATE, "apk",
-                    matching?.route ?: DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES),
-                    JSONObject().put("envelope", Base64.encodeToString(envelope, Base64.NO_WRAP))
-                        .put("sha256", release.sha256).put("versionCode", release.versionCode))
-                queuedWork = task.workId
-                _state.value = _state.value.copy(phase = UpdatePhase.DOWNLOADING, message = "等待网络或系统调度")
-                handedOff = true
-                operation.set(false)
-                queuedWork = AndroidTransferIntents.schedule(context, task)?.workId
+                queuedRequest = accepted.requestId
+                _state.value = before.copy(phase = UpdatePhase.DOWNLOADING, message = "等待网络或系统调度")
+                accepted
             } catch (failure: Exception) {
-                _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, message = failure.message ?: "后台下载未能排队，请重试")
-            } finally { if (!handedOff) operation.set(false) }
+                _state.value = before.copy(message = failure.message ?: "后台下载未能排队，请重试")
+                return@launch
+            } finally {
+                operation.set(false)
+            }
+            enqueueUpdate(task)
+        }
+    }
+
+    private fun ApplicationTransferIntent.matches(release: AppRelease) =
+        payload.optString("sha256") == release.sha256 && payload.optLong("versionCode") == release.versionCode
+
+    private fun enqueueUpdate(task: ApplicationTransferIntent) {
+        try {
+            if (AndroidTransferIntents.schedule(context, task) == null) {
+                AndroidTransferIntents.withCurrent(context, task) { owned ->
+                    if (owned.status == ApplicationTransferStatus.PAUSED || owned.status == ApplicationTransferStatus.FAILED)
+                        publishStopped(owned)
+                }
+            }
+        } catch (_: Exception) {
+            // Enqueue may have timed out after WorkManager accepted a new execution ID.
+            // Retire only the unclaimed request. A late worker then fails its durable claim.
+            if (queuedRequest != task.requestId || scheduledWork != null) return
+            val failed = try {
+                val owned = AndroidTransferIntents.read(context, task.kind, task.owner)
+                    ?.takeIf { it.requestId == task.requestId } ?: return
+                AndroidTransferIntents.update(context, owned) {
+                    if (it.resumable && scheduledWork == null)
+                        it.copy(status = ApplicationTransferStatus.FAILED, message = "后台下载未能排队，点下载重试")
+                    else it
+                }
+            } catch (_: Exception) {
+                _state.update { state ->
+                    if (queuedRequest == task.requestId && state.phase == UpdatePhase.DOWNLOADING &&
+                        state.release?.let { task.matches(it) } == true && scheduledWork == null)
+                        state.copy(message = "尚未确认后台下载状态，可暂停后重试") else state
+                }
+                return
+            }
+            if (failed?.status == ApplicationTransferStatus.FAILED) publishStopped(failed)
+        }
+    }
+
+    internal fun publishPaused(task: ApplicationTransferIntent) {
+        if (task.status == ApplicationTransferStatus.PAUSED) publishStopped(task)
+    }
+
+    private fun publishStopped(task: ApplicationTransferIntent) {
+        _state.update { state ->
+            if (queuedRequest == task.requestId && state.release?.let { task.matches(it) } == true &&
+                (state.phase == UpdatePhase.DOWNLOADING || state.phase == UpdatePhase.VERIFYING)) {
+                state.copy(phase = UpdatePhase.AVAILABLE, message = task.message)
+            } else state
         }
     }
 
@@ -242,12 +330,14 @@ actual class UpdateManager private constructor(private val context: Context) {
         var partial: File? = null
         try {
             if (AndroidTransferIntents.claim(context, task) == null) return@withContext ApplicationTransferResult.OBSOLETE
+            queuedRequest = task.requestId
             requireNotCancelled()
             val route = task.route
             val manifest = readVerifiedManifest(Base64.decode(task.payload.getString("envelope"), Base64.DEFAULT))
             val release = manifest.release
             require(release.sha256 == task.payload.getString("sha256") && release.versionCode == task.payload.getLong("versionCode"))
-            _state.value = UpdateState(UpdatePhase.DOWNLOADING, release, total = release.bytes, message = "正在后台下载安装包…")
+            _state.value = UpdateState(UpdatePhase.DOWNLOADING, release, total = release.bytes,
+                message = "正在后台下载安装包…", lastChecked = _state.value.lastChecked)
             val currentPackage = installed()
             val installedVersion = versionCode(currentPackage)
             require(release.versionCode > installedVersion) {
@@ -428,15 +518,15 @@ actual class UpdateManager private constructor(private val context: Context) {
         try {
             val release = verifyManifest(Base64.decode(task.payload.getString("envelope"), Base64.DEFAULT))
             AndroidTransferIntents.withCurrent(context, task) { owned ->
-                if (owned.status !in setOf(ApplicationTransferStatus.PAUSED, ApplicationTransferStatus.COMPLETED)) {
-                    queuedWork = task.workId
+                if (owned.resumable || terminal && owned.status == ApplicationTransferStatus.FAILED && owned.message == reason) {
+                    queuedRequest = task.requestId
                     _state.value = UpdateState(if (terminal) UpdatePhase.AVAILABLE else UpdatePhase.DOWNLOADING,
-                        release, total = release.bytes, message = reason)
+                        release, total = release.bytes, message = reason, lastChecked = _state.value.lastChecked)
                 }
             }
         } catch (_: Exception) {
             AndroidTransferIntents.withCurrent(context, task) { owned ->
-                if (owned.status !in setOf(ApplicationTransferStatus.PAUSED, ApplicationTransferStatus.COMPLETED))
+                if (owned.resumable || terminal && owned.status == ApplicationTransferStatus.FAILED && owned.message == reason)
                     _state.value = _state.value.copy(phase = UpdatePhase.ERROR, message = "后台传输状态未能恢复，请重新检查更新")
             }
         } finally { operation.set(false) }
@@ -447,18 +537,19 @@ actual class UpdateManager private constructor(private val context: Context) {
     }
 
     actual fun cancelDownload() {
-        if (_state.value.phase != UpdatePhase.DOWNLOADING && _state.value.phase != UpdatePhase.VERIFYING) return
-        val expected = scheduledWork ?: queuedWork ?: return
-        cancelled.set(true)
-        connection?.disconnect()
+        val state = _state.value
+        if (state.phase != UpdatePhase.DOWNLOADING && state.phase != UpdatePhase.VERIFYING) return
+        val expected = queuedRequest ?: return
         scope.launch {
             try {
-                AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk")?.takeIf { it.workId == expected }?.let {
-                    AndroidTransferIntents.pause(context, it)
-                }
-                _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, message = "下载已暂停，可继续下载")
+                AndroidTransferIntents.pauseUpdate(context, expected)
             } catch (_: Exception) {
-                _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, message = "下载已停止，任务记录未能保存，请重新检查更新")
+                _state.update { current ->
+                    if (queuedRequest == expected && current.release == state.release &&
+                        current.phase == UpdatePhase.DOWNLOADING)
+                        current.copy(phase = UpdatePhase.AVAILABLE, message = "暂停记录未能保存，请重新检查更新")
+                    else current
+                }
             }
         }
     }
@@ -825,34 +916,71 @@ actual class UpdateManager private constructor(private val context: Context) {
                     lastChecked = _state.value.lastChecked)
             }
             val task = AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk")
-            val accepted = task?.let { Base64.decode(it.payload.getString("envelope"), Base64.DEFAULT) }
-            val acceptedRelease = accepted?.let(::verifyManifest)
-            if (task != null && acceptedRelease != null && acceptedRelease.versionCode <= versionCode(installed())) {
+            val acceptedRelease = task?.let {
+                verifyManifest(Base64.decode(it.payload.getString("envelope"), Base64.DEFAULT)).also { release ->
+                    require(it.matches(release)) { "下载记录与更新版本不匹配" }
+                }
+            }
+            if (task != null && acceptedRelease != null && acceptedRelease.versionCode <= currentVersion) {
                 AndroidTransferIntents.update(context, task) { it.copy(status = ApplicationTransferStatus.COMPLETED) }
             }
-            val ownedEnvelope = if (acceptedRelease != null && acceptedRelease.versionCode > versionCode(installed())) accepted else null
-            val envelope = ownedEnvelope ?: if (metadata.baseFile.exists()) metadata.readFully() else return
-            val release = verifyManifest(envelope)
-            if (release.versionCode <= versionCode(installed())) {
-                _state.value = UpdateState(UpdatePhase.CURRENT, message = installationMessage(versionCode(installed()), "已是最新版本"), lastChecked = _state.value.lastChecked)
+            val install = pendingInstallRequest()
+            // Preserve an accepted live transfer or OS install session. A paused, failed
+            // or completed task must not hide a newer signed check across process restarts.
+            val accepted = acceptedRelease?.takeIf { it.versionCode > currentVersion }
+            val pinned = accepted != null && (task?.resumable == true || install?.versionCode == accepted.versionCode)
+            val discovered = if (!pinned && metadata.baseFile.exists()) try {
+                verifyManifest(metadata.readFully()).takeIf { it.minSdk <= Build.VERSION.SDK_INT }
+            } catch (failure: Exception) {
+                if (accepted == null) throw failure
+                null
+            } else null
+            val release = when {
+                discovered != null && (accepted == null || discovered.versionCode > accepted.versionCode) -> discovered
+                accepted != null -> accepted
+                else -> return
+            }
+            if (release.versionCode <= currentVersion) {
+                _state.value = UpdateState(UpdatePhase.CURRENT, message = installationMessage(currentVersion, "已是最新版本"), lastChecked = _state.value.lastChecked)
                 metadata.delete()
                 root.listFiles()?.forEach { it.delete() }
                 return
             }
             val ready = readyFile(release)
-            val pending = pendingInstallRequest()?.takeIf { it.versionCode == release.versionCode }
+            val pending = install?.takeIf { it.versionCode == release.versionCode }
             val valid = pending == null && ready.isFile && runCatching { validateApk(ready, release) }.isSuccess
-            val ownedTask = task?.takeIf { it.payload.optString("sha256") == release.sha256 }
-            _state.value = _state.value.copy(
-                phase = if (valid || pending != null) UpdatePhase.READY else if (ownedTask?.resumable == true) UpdatePhase.DOWNLOADING else UpdatePhase.AVAILABLE,
-                release = release,
-                total = release.bytes,
-                downloaded = if (valid) release.bytes else 0,
-                message = if (pending != null) installationMessage(release.versionCode, "还有一个系统安装请求，可继续处理")
-                    else if (valid) installationMessage(release.versionCode, "新版本已下载，可继续安装")
-                    else ownedTask?.message?.takeIf { it.isNotBlank() }
-                    ?: if (ownedTask?.resumable == true) "等待系统恢复后台下载" else "发现新版本 ${release.versionName}",
-            )
+            val ownedTask = task?.takeIf { it.matches(release) }
+            if (valid || pending != null) {
+                if (ownedTask?.resumable == true) AndroidTransferIntents.update(context, ownedTask) {
+                    if (it.resumable) it.copy(status = ApplicationTransferStatus.COMPLETED) else it
+                }
+                _state.value = _state.value.copy(
+                    phase = UpdatePhase.READY, release = release, total = release.bytes,
+                    downloaded = if (valid) release.bytes else 0,
+                    message = installationMessage(release.versionCode,
+                        if (pending != null) "还有一个系统安装请求，可继续处理" else "新版本已下载，可继续安装"),
+                )
+                return
+            }
+            val available = _state.value.copy(phase = UpdatePhase.AVAILABLE, release = release,
+                total = release.bytes, downloaded = 0, message = "发现新版本 ${release.versionName}")
+            // A notification can pause this request while manifest and file verification
+            // are in progress. Publish a transfer only under the same lock as that pause.
+            if (ownedTask != null) {
+                var restored = false
+                AndroidTransferIntents.withCurrent(context, ownedTask) { owned ->
+                    queuedRequest = owned.requestId
+                    _state.value = available.copy(
+                        phase = if (owned.resumable) UpdatePhase.DOWNLOADING else UpdatePhase.AVAILABLE,
+                        message = owned.message.ifBlank {
+                            if (owned.resumable) "等待系统恢复后台下载" else available.message
+                        },
+                    )
+                    restored = true
+                }
+                if (restored) return
+            }
+            _state.value = available
         } catch (_: Exception) {
             runCatching { AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk")?.let { task ->
                 AndroidTransferIntents.update(context, task) { if (it.resumable) it.copy(status = ApplicationTransferStatus.FAILED) else it }
@@ -865,8 +993,7 @@ actual class UpdateManager private constructor(private val context: Context) {
 
     private fun envelopeFor(expected: AppRelease): ByteArray {
         val task = AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk")
-        val bytes = if (task != null && task.payload.optString("sha256") == expected.sha256 &&
-            task.payload.optLong("versionCode") == expected.versionCode)
+        val bytes = if (task != null && task.matches(expected))
             Base64.decode(task.payload.getString("envelope"), Base64.DEFAULT) else metadata.readFully()
         val release = verifyManifest(bytes)
         require(release.sha256 == expected.sha256 && release.versionCode == expected.versionCode) {

@@ -318,21 +318,25 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
-    suspend fun downloaded(key: NovelBookKey, chapterId: String): NovelDocument? = withContext(Dispatchers.IO) {
+    suspend fun downloaded(
+        key: NovelBookKey, chapterId: String, volumeId: String? = null,
+    ): NovelDocument? = withContext(Dispatchers.IO) {
         awaitLoaded()
         writer.withLock {
             val archive = archives[ChapterKey(key, chapterId)] ?: return@withLock null
+            if (volumeId != null && archive.entry.volumeId != volumeId) return@withLock null
             runCatching { readArchive(archive) }.getOrNull()
         }
     }
 
-    suspend fun removeDownload(key: NovelBookKey, chapterId: String): Unit = withContext(Dispatchers.IO) {
+    suspend fun removeDownload(entry: NovelDownload): Unit = withContext(Dispatchers.IO) {
         awaitLoaded()
         writer.withLock {
             requireReadable()
-            val chapter = ChapterKey(key, chapterId)
-            activeInstalls.remove(chapter)
+            val chapter = ChapterKey(entry.book.key, entry.chapter.id)
             val removed = archives[chapter] ?: return@withLock
+            check(removed.entry === entry) { "离线章节已更新，请重新选择。" }
+            activeInstalls.remove(chapter)
             persist(mutableState.value, archives - chapter)
             directory(removed).deleteRecursively()
         }

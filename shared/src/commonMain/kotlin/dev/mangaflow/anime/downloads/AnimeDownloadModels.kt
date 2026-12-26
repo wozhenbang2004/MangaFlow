@@ -44,6 +44,8 @@ data class AnimeDownloadEntry(
     val postAction: AnimeDownloadPostAction? = null,
     /** The validated completed original represented by this row, not the stable download ID. */
     internal val completedGeneration: String? = null,
+    /** Current transfer owner for UI commands, including incomplete files. Never persisted separately. */
+    internal val taskGeneration: String? = null,
 )
 
 sealed interface AnimeDownloadReadIssue {

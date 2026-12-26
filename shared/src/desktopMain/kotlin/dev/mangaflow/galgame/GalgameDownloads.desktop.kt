@@ -35,6 +35,7 @@ private val WindowsInstallerHeader = HexFormat.of().parseHex("d0cf11e0a1b11ae1")
 internal actual suspend fun downloadGalPackage(
     context: PlatformContext,
     item: GalDirectDownload,
+    onPublished: (GalDownloadedFile) -> Unit,
     onProgress: suspend (received: Long, total: Long?) -> Unit,
 ): GalDownloadedFile = withContext(Dispatchers.IO) {
     check(galPlatformAvailable && item.platform == GalDownloadPlatform.WINDOWS) { "此安装包不适用于当前平台。" }
@@ -135,7 +136,7 @@ internal actual suspend fun downloadGalPackage(
         currentCoroutineContext().ensureActive()
         check(galPackageDirectory(context, create = false) == directory) { "游戏包下载目录已变化。" }
         val finished = publishGalPackage(temporary, directory, filename)
-        GalDownloadedFile(location = finished.toUri().toString(), fileName = finished.fileName.toString())
+        GalDownloadedFile(location = finished.toUri().toString(), fileName = finished.fileName.toString()).also(onPublished)
     } finally {
         runCatching { Files.deleteIfExists(temporary) }
     }

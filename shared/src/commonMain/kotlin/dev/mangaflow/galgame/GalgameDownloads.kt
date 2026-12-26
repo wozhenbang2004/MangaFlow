@@ -1,6 +1,7 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.mangaflow.json.JSONArray
@@ -15,7 +16,11 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -66,18 +71,40 @@ internal expect suspend fun prepareGalDownloadedArchive(
 
 internal expect suspend fun discardGalPreparedArchive(context: PlatformContext, installedRoot: String, destinationUri: String?)
 
+private const val UNAVAILABLE_FILE = "暂时无法读取文件，请检查存储设备或访问权限。"
+
 internal enum class GalDownloadPhase { WAITING, TRANSFERRING, PREPARING, READY, FAILED }
+internal class GalTransferProgress {
+    // Byte samples belong to a single transfer phase. Do not re-index the queue, re-check
+    // platform eligibility or update unrelated version cards on each network read.
+    var received by mutableLongStateOf(0L)
+        private set
+    var total by mutableStateOf<Long?>(null)
+        private set
+
+    fun report(bytes: Long, expected: Long? = null) {
+        received = bytes.coerceAtLeast(0L)
+        total = expected?.takeIf { it > 0 }
+    }
+}
+
 internal data class GalDownloadState(
     val phase: GalDownloadPhase,
-    val received: Long = 0,
-    val total: Long? = null,
     val file: GalDownloadedFile? = null,
     val message: String? = null,
     val installedGameId: String? = null,
     val label: String? = null,
     val work: GalOnlineGame? = null,
     val platform: GalDownloadPlatform? = null,
+    val fileIssue: String? = null,
+    val originalReceipt: String? = null,
+    val cancelling: Boolean = false,
+    val registering: Boolean = false,
+    val progress: GalTransferProgress = GalTransferProgress(),
 ) {
+    val received: Long get() = progress.received
+    val total: Long? get() = progress.total
+
     val filePlatform: GalDownloadPlatform? get() = platform ?: file?.fileName?.let(::galNamedResourcePlatform)
 
     fun isForCurrentDevice(key: String): Boolean {
@@ -93,6 +120,7 @@ internal data class GalDownloadState(
 internal expect suspend fun downloadGalPackage(
     context: PlatformContext,
     item: GalDirectDownload,
+    onPublished: (GalDownloadedFile) -> Unit,
     onProgress: suspend (received: Long, total: Long?) -> Unit,
 ): GalDownloadedFile
 
@@ -108,7 +136,13 @@ internal class GalDownloadCenter(context: PlatformContext) {
     private val permits = Semaphore(2)
     private val preparation = Semaphore(1)
     private val jobs = mutableMapOf<String, Job>()
-    private var restored = false
+    private var opening by mutableStateOf(emptySet<String>())
+    var restored by mutableStateOf(false)
+        private set
+    var restoreFailed by mutableStateOf(false)
+        private set
+    var saveFailed by mutableStateOf(false)
+        private set
 
     var states by mutableStateOf<Map<String, GalDownloadState>>(emptyMap())
         private set
@@ -123,33 +157,46 @@ internal class GalDownloadCenter(context: PlatformContext) {
 
     suspend fun restore() = disk.withLock {
         if (restored) return@withLock
-        val receipt = withContext(Dispatchers.IO) {
-            runCatching { JSONArray(prefs.getString("files", "[]") ?: "[]") }.getOrElse { JSONArray() }
+        restoreFailed = false
+        try {
+            states = readReceipts()
+            restored = true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A temporarily unreadable receipt file must never be replaced with an empty one.
+            restoreFailed = true
         }
+    }
+
+    // Keep parsing and the file availability checks off Main even for large libraries.
+    private suspend fun readReceipts(): Map<String, GalDownloadState> = withContext(Dispatchers.IO) {
+        val receipt = JSONArray(prefs.getString("files", "[]") ?: "[]")
         val valid = mutableMapOf<String, GalDownloadState>()
         for (index in 0 until receipt.length()) {
-            val row = receipt.optJSONObject(index) ?: continue
-            val key = row.optString("key").takeIf(String::isNotBlank) ?: continue
-            val file = GalDownloadedFile(row.optString("location"), row.optString("name"),
+            val row = receipt.getJSONObject(index)
+            val key = row.getString("key")
+            val file = GalDownloadedFile(row.getString("location"), row.getString("name"),
                 row.optLong("nativeId").takeIf { it > 0 })
-            if (file.location.isNotBlank() && galDownloadedFileAvailable(application, file)) {
-                val owner = row.optJSONObject("work")
-                val work = owner?.let { game ->
-                    val source = GalSource.entries.firstOrNull { it.name == game.optString("source") } ?: return@let null
-                    val page = galProviderPage(source, game.optString("page")) ?: return@let null
-                    val id = game.optString("id").take(250).takeIf(String::isNotBlank) ?: return@let null
-                    val title = game.optString("title").take(200).takeIf(String::isNotBlank) ?: return@let null
-                    GalOnlineGame(id, source, title, page, vndbId = normalizedGalVndbId(game.optString("vndb")),
-                        bangumiId = game.optInt("bangumi").takeIf { it > 0 })
-                }
-                valid[key] = GalDownloadState(GalDownloadPhase.READY, file = file,
-                    installedGameId = row.optString("game").takeIf(String::isNotBlank),
-                    label = row.optString("label").take(180).takeIf(String::isNotBlank), work = work,
-                    platform = GalDownloadPlatform.entries.firstOrNull { it.name == row.optString("platform") })
+            require(key.isNotBlank() && key !in valid && file.location.isNotBlank() && file.fileName.isNotBlank())
+            val available = galDownloadedFileAvailable(application, file)
+            val owner = row.optJSONObject("work")
+            val work = owner?.let { game ->
+                val source = GalSource.entries.firstOrNull { it.name == game.optString("source") } ?: return@let null
+                val page = galProviderPage(source, game.optString("page")) ?: return@let null
+                val id = game.optString("id").take(250).takeIf(String::isNotBlank) ?: return@let null
+                val title = game.optString("title").take(200).takeIf(String::isNotBlank) ?: return@let null
+                GalOnlineGame(id, source, title, page, vndbId = normalizedGalVndbId(game.optString("vndb")),
+                    bangumiId = game.optInt("bangumi").takeIf { it > 0 })
             }
+            valid[key] = GalDownloadState(GalDownloadPhase.READY, file = file,
+                fileIssue = if (available) null else UNAVAILABLE_FILE,
+                originalReceipt = row.toString(),
+                installedGameId = row.optString("game").takeIf(String::isNotBlank),
+                label = row.optString("label").take(180).takeIf(String::isNotBlank), work = work,
+                platform = GalDownloadPlatform.entries.firstOrNull { it.name == row.optString("platform") })
         }
-        states = valid + states
-        restored = true
+        valid
     }
 
     fun start(item: GalDirectDownload, onFinished: suspend () -> Unit) =
@@ -165,14 +212,20 @@ internal class GalDownloadCenter(context: PlatformContext) {
         onFinished: suspend () -> Unit,
     ) {
         val key = item.key
-        if (!item.isUsable() || jobs[key]?.isActive == true) return
+        if (!item.isUsable() || key in jobs || key in opening) return
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 restore()
+                if (!restored) {
+                    set(key, GalDownloadState(GalDownloadPhase.FAILED, label = item.label, work = work,
+                        platform = item.platform, message = "下载记录读取失败，请重试。"))
+                    return@launch
+                }
                 val existing = states[key]
                 val existingFile = existing?.file
                 if (existing != null && existingFile != null) {
                     if (existing.isForCurrentDevice(key)) {
+                        if (existing.fileIssue != null) return@launch
                         if (register != null && existingFile.isArchive && existing.installedGameId == null) {
                             unpack(key, existingFile, item.archivePassword, register)
                         }
@@ -184,20 +237,37 @@ internal class GalDownloadCenter(context: PlatformContext) {
                 }
                 set(key, GalDownloadState(GalDownloadPhase.WAITING, label = item.label, work = work, platform = item.platform))
                 val file = permits.withPermit {
-                    set(key, GalDownloadState(GalDownloadPhase.TRANSFERRING))
-                    downloadGalPackage(application, item) { received, total ->
-                        withContext(Dispatchers.Main.immediate) {
-                            set(key, GalDownloadState(GalDownloadPhase.TRANSFERRING, received, total))
+                    val transfer = set(key, GalDownloadState(GalDownloadPhase.TRANSFERRING))
+                    // IO may publish successfully just before cancellation discards its return value.
+                    // Only the platform's confirmed file is recoverable. Never infer it from 100%.
+                    val published = MutableStateFlow<GalDownloadedFile?>(null)
+                    try {
+                        downloadGalPackage(application, item, onPublished = { published.value = it }) { received, total ->
+                            withContext(Dispatchers.Main.immediate) {
+                                if (states[key] === transfer) transfer.progress.report(received, total)
+                            }
                         }
+                    } catch (failure: Exception) {
+                        val committed = published.value
+                        if (committed != null && item.copy(fileName = committed.fileName).availableHere) {
+                            withContext(NonCancellable) {
+                                set(key, GalDownloadState(GalDownloadPhase.READY, file = committed))
+                                storeReceipts()
+                            }
+                        }
+                        throw failure
                     }
                 }
                 check(item.copy(fileName = file.fileName).availableHere) {
                     "收到的文件与当前设备的下载平台不符。"
                 }
-                set(key, GalDownloadState(GalDownloadPhase.READY, file = file))
-                storeReceipts()
-                if (register != null && file.isArchive) unpack(key, file, item.archivePassword, register)
-                onFinished()
+                if (register != null && file.isArchive) {
+                    unpack(key, file, item.archivePassword, register, saveArchive = true)
+                } else {
+                    set(key, GalDownloadState(GalDownloadPhase.READY, file = file))
+                    storeReceipts()
+                    onFinished()
+                }
             } catch (cancelled: CancellationException) {
                 if (states[key]?.file == null) states = states - key
                 throw cancelled
@@ -216,8 +286,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
     fun prepare(key: String, password: String?, destinationUri: String?, register: suspend (GalPreparedPackage) -> String) {
         val state = gameState(key) ?: return
         val file = state.file?.takeIf(GalDownloadedFile::isArchive) ?: return
-        if (state.phase != GalDownloadPhase.READY || jobs[key]?.isActive == true) return
-        set(key, state.copy(phase = GalDownloadPhase.PREPARING, message = null))
+        if (state.phase != GalDownloadPhase.READY || state.fileIssue != null || key in jobs) return
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 unpack(key, file, password, register, destinationUri)
@@ -235,19 +304,30 @@ internal class GalDownloadCenter(context: PlatformContext) {
         password: String?,
         register: suspend (GalPreparedPackage) -> String,
         destinationUri: String? = null,
+        saveArchive: Boolean = false,
     ) {
         var retainedId: String? = states[key]?.installedGameId
         var registered = false
         var prepared: GalPreparedPackage? = null
-        set(key, GalDownloadState(GalDownloadPhase.PREPARING, file = file))
+        val waiting = set(key, GalDownloadState(GalDownloadPhase.WAITING, file = file, installedGameId = retainedId))
         try {
+            // Persist a completed download even if preparation is cancelled while queued.
+            if (saveArchive) withContext(NonCancellable) { storeReceipts() }
+            currentCoroutineContext().ensureActive()
             preparation.withPermit {
-                prepared = prepareGalDownloadedArchive(application, file, password?.takeIf(String::isNotEmpty), destinationUri) { count ->
-                    scope.launch { if (states[key]?.phase == GalDownloadPhase.PREPARING) {
-                        set(key, GalDownloadState(GalDownloadPhase.PREPARING, received = count, file = file))
-                    } }
+                val transfer = set(key, waiting.copy(phase = GalDownloadPhase.PREPARING))
+                if (!galDownloadedFileAvailable(application, file)) {
+                    set(key, GalDownloadState(GalDownloadPhase.READY, file = file, installedGameId = retainedId,
+                        fileIssue = UNAVAILABLE_FILE))
+                    return@withPermit
                 }
-                withContext(kotlinx.coroutines.NonCancellable) {
+                prepared = prepareGalDownloadedArchive(application, file, password?.takeIf(String::isNotEmpty), destinationUri) { count ->
+                    // Late native callbacks from cancelled extractions cannot mutate a new attempt.
+                    scope.launch { if (states[key] === transfer) transfer.progress.report(count) }
+                }
+                currentCoroutineContext().ensureActive()
+                set(key, transfer.copy(registering = true))
+                withContext(NonCancellable) {
                     retainedId = register(checkNotNull(prepared))
                     registered = true
                     set(key, GalDownloadState(GalDownloadPhase.READY, file = file, installedGameId = retainedId))
@@ -262,40 +342,107 @@ internal class GalDownloadCenter(context: PlatformContext) {
                 message = failure.message?.take(150) ?: "无法自动解压游戏包。"))
         } finally {
             if (!registered) prepared?.let { value ->
-                withContext(kotlinx.coroutines.NonCancellable) {
+                withContext(NonCancellable) {
                     runCatching { discardGalPreparedArchive(application, value.installedRoot, destinationUri) }
                 }
             }
         }
     }
 
-    fun cancel(key: String) { jobs[key]?.cancel() }
+    fun cancel(key: String, expected: GalDownloadState? = null) {
+        val state = states[key] ?: return
+        if (expected != null && state !== expected) return
+        if (state.registering || state.cancelling || state.phase == GalDownloadPhase.READY ||
+            state.phase == GalDownloadPhase.FAILED) return
+        val job = jobs[key] ?: return
+        set(key, state.copy(cancelling = true))
+        job.cancel()
+    }
+
+    fun dismissFailure(key: String, expected: GalDownloadState) {
+        if (expected.phase == GalDownloadPhase.FAILED && gameState(key) === expected && key !in jobs) states = states - key
+    }
 
     suspend fun noteAndroidGame(key: String, file: GalDownloadedFile, gameId: String) {
         if (currentGalDownloadPlatform != GalDownloadPlatform.ANDROID || galBinaryPlatform(file.fileName) != GalDownloadPlatform.ANDROID) return
         val state = gameState(key)?.takeIf { it.phase == GalDownloadPhase.READY && it.file == file } ?: return
-        set(key, state.copy(installedGameId = gameId))
+        set(key, state.copy(installedGameId = gameId, originalReceipt = null))
         storeReceipts()
     }
 
-    fun forget(key: String) {
-        if (states[key]?.phase != GalDownloadPhase.READY) return
+    fun isOpening(key: String): Boolean = key in opening
+
+    suspend fun openInstaller(key: String, file: GalDownloadedFile, open: suspend () -> Unit) {
+        val state = gameState(key) ?: return
+        if (state.phase != GalDownloadPhase.READY || state.file != file || state.fileIssue != null || key in opening) return
+        opening += key
+        try {
+            val available = galDownloadedFileAvailable(application, file)
+            if (states[key] !== state) return
+            if (available) open() else markUnavailable(key, state)
+        } finally {
+            opening -= key
+        }
+    }
+
+    fun markUnavailable(key: String, expected: GalDownloadState, issue: String = UNAVAILABLE_FILE) {
+        if (states[key] === expected && expected.phase == GalDownloadPhase.READY) {
+            set(key, expected.copy(fileIssue = issue))
+        }
+    }
+
+    suspend fun recheck(key: String, expected: GalDownloadState, verify: (suspend (GalDownloadedFile) -> Boolean)?): Boolean {
+        val file = expected.file ?: return false
+        if (states[key] !== expected || expected.fileIssue == null) return false
+        val available = verify?.invoke(file) ?: galDownloadedFileAvailable(application, file)
+        if (available && states[key] === expected) {
+            set(key, expected.copy(fileIssue = null))
+            return true
+        }
+        return false
+    }
+
+    fun forgetUnavailable(key: String, expected: GalDownloadState) {
+        if (states[key] !== expected || expected.fileIssue == null || key in jobs || key in opening) return
         states = states - key
         scope.launch { storeReceipts() }
     }
 
-    private fun set(key: String, state: GalDownloadState) {
+    private fun set(key: String, state: GalDownloadState): GalDownloadState {
         val old = states[key]
         val next = state.copy(label = state.label ?: old?.label, work = state.work ?: old?.work,
             platform = state.platform ?: old?.platform)
-        if (old != next) states = states + (key to next)
+        states = states + (key to next)
+        return next
+    }
+
+    suspend fun retryReceipts() {
+        if (!restored) restore() else if (saveFailed) storeReceipts()
     }
 
     private suspend fun storeReceipts() = disk.withLock {
+        if (!restored) return@withLock
+        try {
+            writeReceipts()
+            saveFailed = false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Keep the usable file in memory and allow a retry without unzipping it again.
+            saveFailed = true
+        }
+    }
+
+    private suspend fun writeReceipts() {
         val results = states.filterValues { it.file != null }
         withContext(Dispatchers.IO) {
             val rows = JSONArray()
             for ((key, state) in results) {
+                if (state.originalReceipt != null) {
+                    // Preserve legacy fields and temporarily unreachable storage references verbatim.
+                    rows.put(JSONObject(state.originalReceipt).put("key", key))
+                    continue
+                }
                 val file = checkNotNull(state.file)
                 val work = state.work?.let { game ->
                     JSONObject().put("id", game.key).put("source", game.source.name).put("title", game.title)

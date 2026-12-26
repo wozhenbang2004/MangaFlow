@@ -5,6 +5,7 @@ import dev.mangaflow.platform.PlatformContext
 internal actual suspend fun downloadGalPackage(
     context: PlatformContext,
     item: GalDirectDownload,
+    onPublished: (GalDownloadedFile) -> Unit,
     onProgress: suspend (received: Long, total: Long?) -> Unit,
 ): GalDownloadedFile = throw UnsupportedOperationException("当前平台不支持 Galgame 安装包下载。")
 

@@ -59,7 +59,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private data class NovelSelection(val book: NovelBook, val alternatives: List<NovelBook>)
-private enum class NovelReaderOrigin { LIST, DIRECTORY, HOME }
+private enum class NovelReaderOrigin { LIST, DIRECTORY, HOME, OFFLINE }
 private class NovelOpenedChapter(val document: NovelDocument, val position: Int)
 private class NovelReadingTarget(
     val book: NovelBook,
@@ -213,6 +213,7 @@ internal fun NovelWorkspace(
         }
     }
     val readingTarget = reading
+    val offlineReader = readingTarget?.origin == NovelReaderOrigin.OFFLINE
     val resumableBooks: Map<NovelBookKey, NovelCheckpoint> =
         if (readingTarget != null || library.progress.isEmpty()) emptyMap()
         else remember(services, library.progress, library.downloads, library.readUnavailable) {
@@ -224,8 +225,11 @@ internal fun NovelWorkspace(
     var directoryTarget by remember(currentKey) { mutableStateOf<Pair<String, String>?>(null) }
     var turnDirectory by remember(currentKey, chapterRetry) { mutableStateOf<NovelTurnDirectory?>(null) }
     var detailResult by remember(currentKey, detailRetry) { mutableStateOf<Result<NovelDetail>?>(null) }
-    val offlineVolumes = remember(library.downloads, currentKey) {
-        if (currentKey == null) emptyList() else library.downloads.filter { it.book.key == currentKey }.offlineVolumes()
+    val rebuilding = if (offlineReader) transfers.keys else emptySet()
+    val offlineVolumes = remember(library.downloads, currentKey, rebuilding) {
+        if (currentKey == null) emptyList() else library.downloads.filter {
+            it.book.key == currentKey && NovelChapterKey(currentKey, it.chapter.id) !in rebuilding
+        }.offlineVolumes()
     }
     val onlineDetail = detailResult?.getOrNull()
     val usingOffline = onlineDetail?.volumes.isNullOrEmpty() && offlineVolumes.isNotEmpty()
@@ -243,7 +247,9 @@ internal fun NovelWorkspace(
         if (currentKey != target.book.key) return@remember null
         val online = onlineDetail?.takeIf { it.book.key == target.book.key }?.volumes.orEmpty()
         val onlineIndex = online.indexOfFirst { it.id == target.volumeId }
-        if (onlineIndex >= 0 && volume?.id == target.volumeId) {
+        // Explicit download entry keeps its offline neighbours through every turn.
+        // Opening the work directory again opts back into the full source catalogue.
+        if (target.origin != NovelReaderOrigin.OFFLINE && onlineIndex >= 0 && volume?.id == target.volumeId) {
             val rows = chapterResult?.getOrNull().orEmpty()
             val index = rows.indexOfFirst { it.id == target.chapter.id }
             if (index >= 0) return@remember NovelReadingDirectory(online, onlineIndex, rows, index, offline = false)
@@ -266,9 +272,9 @@ internal fun NovelWorkspace(
     LaunchedEffect(catalogue, catalogueVisible) {
         if (catalogueVisible) catalogue.fresh()
     }
-    LaunchedEffect(active, currentKey, detailRetry) {
+    LaunchedEffect(active, currentKey, detailRetry, offlineReader) {
         val work = current?.book ?: return@LaunchedEffect
-        if (!active) return@LaunchedEffect
+        if (!active || offlineReader) return@LaunchedEffect
         detailResult = novelResult { services.detail(work) }
     }
     LaunchedEffect(currentKey, detail?.volumes, readingTarget != null) {
@@ -282,18 +288,18 @@ internal fun NovelWorkspace(
     LaunchedEffect(active, tab, library.following) {
         if (active && tab == NovelTab.SHELF) services.refreshFollowing()
     }
-    LaunchedEffect(active, currentKey, copyProfile?.username) {
-        if (active && currentKey?.sourceId == "copy" && copyProfile != null) {
+    LaunchedEffect(active, currentKey, copyProfile?.username, offlineReader) {
+        if (active && !offlineReader && currentKey?.sourceId == "copy" && copyProfile != null) {
             remoteFavoriteLoading = true
             try {
                 remoteFavorite = novelResult { services.copyAccount.novelFavorite(currentKey.id) }.getOrNull()
             } finally { remoteFavoriteLoading = false }
         }
     }
-    LaunchedEffect(active, currentKey, volume?.id, chapterRetry, usingOffline) {
+    LaunchedEffect(active, currentKey, volume?.id, chapterRetry, usingOffline, offlineReader) {
         val work = detail?.book ?: return@LaunchedEffect
         val requested = volume ?: return@LaunchedEffect
-        if (active && !usingOffline) {
+        if (active && !offlineReader && !usingOffline) {
             // A cross-volume turn already fetched this exact catalogue. Consume it only once.
             val handed = turnDirectory
             turnDirectory = null
@@ -323,7 +329,10 @@ internal fun NovelWorkspace(
     suspend fun loadChapter(book: NovelBook, volume: String, chapter: NovelChapter, position: Int?): NovelOpenedChapter {
         // Reading already waits for the offline index. Resolve implicit resumes against that
         // loaded snapshot too, including when an online catalogue won the cold-start race.
-        val body = services.read(book, chapter)
+        val body = if (offlineReader) {
+            services.library.downloaded(book.key, chapter.id, volume)
+                ?: error("本章离线文件已缺失或损坏，可返回下载页移除后重新下载。")
+        } else services.read(book, chapter)
         val entry = position ?: services.readingSnapshot().chapterProgress.firstOrNull {
             it.book.key == book.key && it.volumeId == volume && it.chapter.id == chapter.id
         }?.blockIndex ?: 0
@@ -586,11 +595,12 @@ internal fun NovelWorkspace(
         services.downloadVolume(book, fromVolume, selected, index, volume?.copy(chapters = chapters))
     }
     val requestDownload: (NovelBook, String, NovelChapter) -> Unit = { book, fromVolume, chapter ->
-        val key = NovelChapterKey(book.key, chapter.id)
-        when (transfers[key]?.status) {
-            NovelDownloadStatus.PAUSED, NovelDownloadStatus.FAILED -> services.resumeDownload(key)
-            NovelDownloadStatus.QUEUED, NovelDownloadStatus.DOWNLOADING -> Unit
-            null -> queueChapters(book, fromVolume, listOf(chapter))
+        val job = transfers[NovelChapterKey(book.key, chapter.id)]
+        when {
+            job == null -> queueChapters(book, fromVolume, listOf(chapter))
+            job.status == NovelDownloadStatus.PAUSED -> services.changeDownloads(NovelDownloadCommand.RESUME, listOf(job))
+            job.status == NovelDownloadStatus.FAILED -> services.changeDownloads(NovelDownloadCommand.RETRY, listOf(job))
+            else -> Unit
         }
     }
 
@@ -632,7 +642,7 @@ internal fun NovelWorkspace(
                     loadingChapterDirection = turn?.direction ?: 0,
                     offlineDirectory = readingDirectory?.offline == true,
                     onDownload = { requestDownload(target.book, target.volumeId, target.chapter) },
-                    canDownload = target.book.sourceId != services.local.id &&
+                    canDownload = !offlineReader && target.book.sourceId != services.local.id &&
                         library.downloads.none { it.book.key == target.book.key && it.chapter.id == target.chapter.id } &&
                         transfers[NovelChapterKey(target.book.key, target.chapter.id)]?.isActive != true,
                     bookmarkedPositions = remember(library.bookmarks, target.book.key, target.chapter.id) {
@@ -789,14 +799,16 @@ internal fun NovelWorkspace(
                     } else read(point.book, point.volumeId, point.chapter, point.blockIndex)
                 },
                 onResume = { resumeBook(it.book.key) },
-                onOpenDownload = { read(it.book, it.volumeId, it.chapter) },
+                onOpenDownload = { entry ->
+                    if (NovelChapterKey(entry.book.key, entry.chapter.id) in services.downloads.value ||
+                        services.library.state.value.downloads.none { it === entry }) {
+                        problem = "离线章节已变化，请重新选择。"
+                    } else read(entry.book, entry.volumeId, entry.chapter, origin = NovelReaderOrigin.OFFLINE)
+                },
                 onRemoveDownload = { saveConfirmation = it },
                 onRemoveHistory = { historyConfirmation = it },
-                onResumeDownload = { services.resumeDownload(NovelChapterKey(it.book.key, it.chapter.id)) },
-                onRetryFailures = services::retryFailedDownloads,
-                onPauseDownload = { services.pauseDownload(NovelChapterKey(it.book.key, it.chapter.id)) },
-                onDismissFailure = { services.dismissFailure(NovelChapterKey(it.book.key, it.chapter.id)) },
-                onCancelDownload = { services.cancelDownload(NovelChapterKey(it.book.key, it.chapter.id)) },
+                onChangeDownloads = services::changeDownloads,
+                onRestartDownloads = services::retryDownloadSchedule,
             )
         }
     }
@@ -888,7 +900,7 @@ internal fun NovelWorkspace(
         offline != null -> ({
             if (saveConfirmation === offline) {
                 saveConfirmation = null
-                runWork("无法删除离线章节") { services.library.removeDownload(offline.book.key, offline.chapter.id) }
+                runWork("无法删除离线章节") { services.library.removeDownload(offline) }
             }
         })
         else -> null

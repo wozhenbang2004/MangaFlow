@@ -71,11 +71,8 @@ internal fun NovelPersonalPane(
     onOpenDownload: (NovelDownload) -> Unit,
     onRemoveDownload: (NovelDownload) -> Unit,
     onRemoveHistory: (NovelBook) -> Unit,
-    onResumeDownload: (NovelDownloadJob) -> Unit,
-    onRetryFailures: (List<NovelDownloadJob>) -> Unit,
-    onPauseDownload: (NovelDownloadJob) -> Unit,
-    onDismissFailure: (NovelDownloadJob) -> Unit,
-    onCancelDownload: (NovelDownloadJob) -> Unit,
+    onChangeDownloads: NovelDownloadAction,
+    onRestartDownloads: () -> Unit,
 ) {
     val contentLimit = when (tab) {
         NovelTab.SHELF -> MangaLayout.DesktopWorkspaceWidth
@@ -136,9 +133,8 @@ internal fun NovelPersonalPane(
                 tab == NovelTab.HISTORY -> NovelHistory(library, resumableBooks, sourceLabel, terms, inset,
                     clear, onOpenBook, onOpenBookmark, onOpenChapterHistory, onResume, onRemoveHistory)
                 tab == NovelTab.DOWNLOADS -> NovelOfflinePane(library.downloads, downloads, transfersLoading,
-                    transferNotice, resumableBooks, sourceLabel, terms, inset, clear, onOpenBook, onResume,
-                    onOpenDownload, onRemoveDownload, onResumeDownload, onRetryFailures, onPauseDownload,
-                    onDismissFailure, onCancelDownload)
+                    transferNotice, resumableBooks, sourceLabel, terms, inset, clear, onOpenBook,
+                    onOpenDownload, onRemoveDownload, onChangeDownloads, onRestartDownloads, backdrop, active)
             }
         }
     }
@@ -148,12 +144,12 @@ internal fun NovelPersonalPane(
 @Composable
 internal fun NovelCollectionBar(
     labels: List<String>, selected: Int, onSelect: (Int) -> Unit, inset: Dp,
-    counts: List<Int>? = null, enabled: Boolean = true,
+    counts: List<Int>? = null, enabled: Boolean = true, unit: String = "本",
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     Row(Modifier.fillMaxWidth().padding(horizontal = inset), verticalAlignment = Alignment.CenterVertically) {
         CollectionTabs(labels, selected, onSelect, Modifier.weight(1f),
-            counts = counts, enabled = enabled, unit = "本")
+            counts = counts, enabled = enabled, unit = unit)
         actions()
     }
 }

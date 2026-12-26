@@ -57,6 +57,8 @@ internal data class ApplicationTransferIntent(
     val payload: JSONObject,
     val status: ApplicationTransferStatus = ApplicationTransferStatus.QUEUED,
     val message: String = "",
+    // A finished WorkManager execution may be replaced without a new user request.
+    val requestId: String = workId,
 ) {
     val resumable: Boolean get() = status in setOf(ApplicationTransferStatus.QUEUED,
         ApplicationTransferStatus.RUNNING, ApplicationTransferStatus.WAITING_SYSTEM)
@@ -90,7 +92,8 @@ internal object AndroidTransferIntents {
                 if (route.has("relay")) route.getJSONObject("relay").let {
                     RelayRouteBinding(it.getString("package"), it.getString("certificate"), it.getString("grantId"))
                 } else null).checked(),
-            json.getJSONObject("payload"), ApplicationTransferStatus.valueOf(json.getString("status")), json.optString("message"))
+            json.getJSONObject("payload"), ApplicationTransferStatus.valueOf(json.getString("status")), json.optString("message"),
+            json.optString("requestId", id).also { UUID.fromString(it) })
     }
 
     fun create(context: Context, kind: ApplicationTransferKind, owner: String, route: DownloadRouteSnapshot,
@@ -127,7 +130,7 @@ internal object AndroidTransferIntents {
             .put("certificate", it.certificate).put("grantId", it.grantId)) }
         task.route.proxy?.let { route.put("proxy", JSONObject().put("host", it.host).put("port", it.port).put("type", it.type.name)) }
         val json = JSONObject().put("schema", 1).put("workId", task.workId).put("kind", task.kind.name)
-            .put("owner", task.owner).put("status", task.status.name).put("message", task.message.take(1000))
+            .put("requestId", task.requestId).put("owner", task.owner).put("status", task.status.name).put("message", task.message.take(1000))
             .put("route", route).put("payload", task.payload)
         val bytes = json.toString().toByteArray(Charsets.UTF_8)
         require(bytes.size <= 1_048_576) { "后台任务记录过大" }
@@ -158,22 +161,37 @@ internal object AndroidTransferIntents {
         task
     }
 
-    fun pause(context: Context, task: ApplicationTransferIntent) {
-        val paused = try { update(context, task) {
-            if (it.resumable) it.copy(status = ApplicationTransferStatus.PAUSED, message = "下载已暂停，可继续下载") else it
-        } } catch (failure: Exception) {
-            // A full disk must not turn an explicit pause back into an automatic restart.
-            synchronized(lock) {
-                runCatching { read(context, task.kind, task.owner) }.getOrNull()
-                    ?.takeIf { it.workId == task.workId }?.let { file(context, task.kind, task.owner).delete() }
+    fun pause(context: Context, task: ApplicationTransferIntent) =
+        pauseMatching(context, task.kind, task.owner) { it.workId == task.workId }
+
+    // The settings page follows a single accepted request across worker rotations.
+    // Notification actions still address a specific execution, never a replacement.
+    fun pauseUpdate(context: Context, requestId: String) =
+        pauseMatching(context, ApplicationTransferKind.UPDATE, "apk") { it.requestId == requestId }
+
+    private fun pauseMatching(context: Context, kind: ApplicationTransferKind, owner: String,
+                              matches: (ApplicationTransferIntent) -> Boolean) {
+        var writeFailure: Exception? = null
+        val task = synchronized(lock) {
+            val current = read(context, kind, owner) ?: return
+            if (!matches(current) || !current.resumable) return
+            val paused = current.copy(status = ApplicationTransferStatus.PAUSED, message = "下载已暂停，可继续下载")
+            try {
+                write(context, paused)
+            } catch (failure: Exception) {
+                // Keep a full disk from turning an explicit pause into an automatic restart.
+                file(context, kind, owner).delete()
+                writeFailure = failure
             }
-            stopExecution(context, task)
-            WorkManager.getInstance(context).cancelWorkById(UUID.fromString(task.workId))
-            throw failure
-        } ?: return
-        if (paused.status != ApplicationTransferStatus.PAUSED) return
+            paused
+        }
         stopExecution(context, task)
+        if (kind == ApplicationTransferKind.UPDATE) {
+            val result = if (writeFailure == null) task else task.copy(message = "暂停记录未能保存，请重新检查更新")
+            UpdateManager.get(context).publishPaused(result)
+        }
         WorkManager.getInstance(context).cancelWorkById(UUID.fromString(task.workId))
+        writeFailure?.let { throw it }
     }
 
     fun stopExecution(context: Context, task: ApplicationTransferIntent) {
@@ -204,7 +222,9 @@ class ApplicationTransferWorker(context: Context, parameters: WorkerParameters) 
                 reason += "；任务状态未能保存"
                 runCatching { AndroidTransferIntents.read(applicationContext, kind, owner) }.getOrNull()
             }
-            if (next == null || next.workId != task.workId || next.status in setOf(ApplicationTransferStatus.PAUSED, ApplicationTransferStatus.COMPLETED))
+            if (next == null || next.workId != task.workId ||
+                next.status in setOf(ApplicationTransferStatus.PAUSED, ApplicationTransferStatus.COMPLETED) ||
+                next.status == ApplicationTransferStatus.FAILED && (retry || next.message != reason))
                 return@coroutineScope Result.success()
             when (kind) {
                 ApplicationTransferKind.UPDATE -> UpdateManager.get(applicationContext).publishScheduledWait(task, reason, terminal = !retry)

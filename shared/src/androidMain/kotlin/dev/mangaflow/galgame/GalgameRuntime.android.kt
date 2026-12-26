@@ -234,7 +234,9 @@ private fun GalRuntimeRow(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
 
     fun requestInstall(file: GalDownloadedFile) {
-        if (verifying || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        val expected = downloads.states[asset.key] ?: return
+        if (expected.file != file || expected.fileIssue != null || expected.phase != GalDownloadPhase.READY ||
+            verifying || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
         verifying = true
         scope.launch {
             try {
@@ -244,9 +246,10 @@ private fun GalRuntimeRow(
                     return@launch
                 }
                 val digest = requireNotNull(asset.sha256)
-                if (!verifyAndroidGalRuntimeApk(context, file, digest)) {
-                    downloads.forget(asset.key)
-                    onNotice("安装包校验失败，请重新下载。")
+                val verified = verifyAndroidGalRuntimeApk(context, file, digest)
+                if (downloads.states[asset.key] !== expected) return@launch
+                if (!verified) {
+                    downloads.markUnavailable(asset.key, expected, "校验未通过。检查文件后重新安装，或移除记录再下载。")
                 } else if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
                     !openAndroidGalRuntimeInstaller(context, file, digest)) {
                     onNotice("无法打开系统安装器。")
@@ -316,10 +319,17 @@ private fun GalRuntimeRow(
                         else "已下载 ${received / 1_048_576} MB" + total?.let { " / ${it / 1_048_576} MB" }.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    MotionTextButton(onClick = { downloads.cancel(asset.key) }) { Text("取消下载") }
+                    MotionTextButton(onClick = { downloads.cancel(asset.key, current) }, enabled = !current.cancelling) {
+                        Text(if (current.cancelling) "正在取消…" else "取消下载")
+                    }
                 }
                 GalDownloadPhase.READY -> transfer?.file?.let { file ->
-                    MotionButton(enabled = !verifying, onClick = { requestInstall(file) }) {
+                    if (transfer.fileIssue != null) {
+                        GalFileRecovery(downloads, asset.key, transfer) { candidate ->
+                            val digest = asset.sha256
+                            digest != null && verifyAndroidGalRuntimeApk(context, candidate, digest)
+                        }
+                    } else MotionButton(enabled = !verifying, onClick = { requestInstall(file) }) {
                         Text(if (verifying) "正在校验安装包…" else "安装组件")
                     }
                 }

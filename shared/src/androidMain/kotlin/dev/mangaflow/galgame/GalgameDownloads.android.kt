@@ -54,6 +54,7 @@ private val galPackageClient = OkHttpClient.Builder()
 internal actual suspend fun downloadGalPackage(
     context: PlatformContext,
     item: GalDirectDownload,
+    onPublished: (GalDownloadedFile) -> Unit,
     onProgress: suspend (received: Long, total: Long?) -> Unit,
 ): GalDownloadedFile = withContext(Dispatchers.IO) {
     val name = item.fileName.trim()
@@ -67,11 +68,12 @@ internal actual suspend fun downloadGalPackage(
 
     try {
         receiveGamePackage(firstUrl, item.webSession) { body ->
-            if (Build.VERSION.SDK_INT >= 29 && !item.key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX)) {
+            val published = if (Build.VERSION.SDK_INT >= 29 && !item.key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX)) {
                 saveToAndroidDownloads(context, name, expectedHash, body, onProgress)
             } else {
                 saveToPrivateDownloads(context, name, expectedHash, body, onProgress)
             }
+            published.also(onPublished)
         }
     } catch (failure: IOException) {
         currentCoroutineContext().ensureActive()

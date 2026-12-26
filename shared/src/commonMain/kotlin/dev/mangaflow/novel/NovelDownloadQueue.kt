@@ -34,6 +34,10 @@ internal data class NovelChapterKey(val book: NovelBookKey, val chapterId: Strin
 
 internal enum class NovelDownloadStatus { QUEUED, DOWNLOADING, PAUSED, FAILED }
 
+internal enum class NovelDownloadCommand { PAUSE, RESUME, RETRY, REMOVE }
+
+internal typealias NovelDownloadAction = (NovelDownloadCommand, List<NovelDownloadJob>) -> Unit
+
 internal data class NovelDownloadJob(
     val book: NovelBook,
     val volumeId: String,
@@ -41,6 +45,9 @@ internal data class NovelDownloadJob(
     val status: NovelDownloadStatus = NovelDownloadStatus.QUEUED,
     val error: String? = null,
     val order: NovelOfflineOrder? = null,
+    // One live intent can move from queued to downloading while a menu is open.
+    // A later enqueue/retry of the same chapter must not inherit that menu's actions.
+    val intent: Any = Any(),
 ) {
     val key get() = NovelChapterKey(book.key, chapter.id)
     val isActive get() = status == NovelDownloadStatus.QUEUED || status == NovelDownloadStatus.DOWNLOADING
@@ -112,7 +119,7 @@ internal class NovelDownloadQueue(
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (failure: Exception) {
-                        mutableNotice.value = failure.novelMessage("小说下载暂未继续，请重试。")
+                        if (hasPendingWork()) mutableNotice.value = SCHEDULE_FAILED
                     }
                 }
             }
@@ -141,7 +148,7 @@ internal class NovelDownloadQueue(
             eligible.forEach { chapter ->
                 val locator = chapter.locator.substringBefore('?').substringBefore('#').ifBlank { chapter.id }
                 val item = NovelDownloadJob(identity, volumeId, chapter.copy(locator = locator), order = order[chapter.id])
-                if (after[item.key]?.isActive != true) after[item.key] = item
+                if (item.key !in after) after[item.key] = item
             }
             if (after == before) false else {
                 persist(after)
@@ -151,50 +158,44 @@ internal class NovelDownloadQueue(
         if (changed) requestExecution()
     }
 
-    fun pause(key: NovelChapterKey) = action {
-        writer.withLock {
-            val previous = mutableEntries.value[key]?.takeIf { it.isActive } ?: return@withLock
-            persist(mutableEntries.value + (key to previous.copy(status = NovelDownloadStatus.PAUSED, error = null)))
-            active?.takeIf { it.first == key }?.second?.cancel()
-        }
-    }
-
-    fun resume(key: NovelChapterKey) = action {
-        val pending = writer.withLock {
-            val previous = mutableEntries.value[key] ?: return@withLock false
-            if (!previous.isActive) persist(mutableEntries.value + (key to previous.copy(
-                status = NovelDownloadStatus.QUEUED,
-                error = null,
-            )))
-            true
-        }
-        if (pending) requestExecution()
-    }
-
-    fun retryFailed(failures: List<NovelDownloadJob>) = action {
+    /** A filtered batch is one durable write and at most one worker request. */
+    fun change(command: NovelDownloadCommand, targets: List<NovelDownloadJob>) = action {
         val changed = writer.withLock {
             val previous = mutableEntries.value
             val next = previous.toMutableMap()
-            for (job in failures) {
-                if (job.status == NovelDownloadStatus.FAILED && previous[job.key] === job) {
-                    next[job.key] = job.copy(status = NovelDownloadStatus.QUEUED, error = null)
+            for (shown in targets) {
+                val current = previous[shown.key] ?: continue
+                if (current.intent !== shown.intent) continue
+                when (command) {
+                    NovelDownloadCommand.PAUSE -> if (current.isActive && shown.isActive) {
+                        next[shown.key] = current.copy(status = NovelDownloadStatus.PAUSED, error = null)
+                    }
+                    NovelDownloadCommand.RESUME, NovelDownloadCommand.RETRY -> {
+                        val expected = if (command == NovelDownloadCommand.RETRY) NovelDownloadStatus.FAILED
+                            else NovelDownloadStatus.PAUSED
+                        if (current.status == expected && shown.status == expected) {
+                            next[shown.key] = current.copy(status = NovelDownloadStatus.QUEUED, error = null, intent = Any())
+                        }
+                    }
+                    NovelDownloadCommand.REMOVE -> {
+                        if (current.status == shown.status || current.isActive && shown.isActive) next.remove(shown.key)
+                    }
                 }
             }
-            if (next == previous) false else {
-                persist(next)
-                true
+            if (next == previous) return@withLock false
+            persist(next)
+            active?.let { (key, transfer) ->
+                if (previous[key]?.isActive == true && next[key]?.isActive != true) transfer.cancel()
             }
+            true
         }
-        if (changed) requestExecution()
+        if (changed && (command == NovelDownloadCommand.RESUME || command == NovelDownloadCommand.RETRY)) {
+            requestExecution()
+        }
     }
 
-    fun remove(key: NovelChapterKey, onlyFailed: Boolean = false) = action {
-        writer.withLock {
-            val previous = mutableEntries.value[key] ?: return@withLock
-            if (onlyFailed && previous.status != NovelDownloadStatus.FAILED) return@withLock
-            persist(mutableEntries.value - key)
-            active?.takeIf { it.first == key }?.second?.cancel()
-        }
+    fun retrySchedule() = action {
+        if (hasPendingWork() && mutableNotice.compareAndSet(SCHEDULE_FAILED, null)) requestExecution()
     }
 
     suspend fun hasPendingWork(): Boolean = ready.await() && entries.value.values.any(NovelDownloadJob::isActive)
@@ -229,15 +230,17 @@ internal class NovelDownloadQueue(
             val failure = try {
                 transfer.await()
                 null
-            } catch (cancel: CancellationException) {
-                // Pause/remove cancels this chapter only. A stopped worker must leave the intent queued.
+            } catch (_: CancellationException) {
+                // The cancelled worker must leave its intent queued. Pause and removal
+                // already replaced the row. A timeout inside the source, however, must
+                // fail just this row instead of endlessly requeuing it ahead of the rest.
                 currentCoroutineContext().ensureActive()
-                return@supervisorScope true
+                IllegalStateException("本章下载中断，请重试。")
             } catch (failure: Exception) {
                 failure
             }
             writer.withLock {
-                if (mutableEntries.value[item.key]?.status == NovelDownloadStatus.DOWNLOADING) {
+                if (mutableEntries.value[item.key] === item) {
                     val next = if (failure == null) mutableEntries.value - item.key
                     else mutableEntries.value + (item.key to item.copy(status = NovelDownloadStatus.FAILED,
                         error = failure.novelMessage("章节下载失败")))
@@ -249,10 +252,15 @@ internal class NovelDownloadQueue(
                 transfer.cancelAndJoin()
                 writer.withLock {
                     val current = mutableEntries.value[item.key]
-                    if (current?.status == NovelDownloadStatus.DOWNLOADING) {
-                        mutableEntries.value += item.key to current.copy(status = NovelDownloadStatus.QUEUED, error = null)
-                    }
                     active = null
+                    if (current === item) {
+                        mutableEntries.value += item.key to item.copy(status = NovelDownloadStatus.QUEUED, error = null)
+                    } else if (current?.status == NovelDownloadStatus.PAUSED && current.intent === item.intent &&
+                        library.downloaded(item.book.key, item.chapter.id, item.volumeId) != null) {
+                        // An atomic archive publish can win a simultaneous pause. Retire that
+                        // intent only, leaving a cancelled or later requeued chapter alone.
+                        persist(mutableEntries.value - item.key)
+                    }
                 }
             }
         }
@@ -312,7 +320,7 @@ internal class NovelDownloadQueue(
             throw failure
         }
         mutableEntries.value = next
-        if (mutableNotice.value != SCHEDULE_FAILED) mutableNotice.value = null
+        if (mutableNotice.value != SCHEDULE_FAILED || next.values.none(NovelDownloadJob::isActive)) mutableNotice.value = null
     }
 
     private fun encode(item: NovelDownloadJob): JSONObject {
@@ -354,10 +362,10 @@ internal class NovelDownloadQueue(
         value.toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
             ?.toString()?.substringBefore('?')?.substringBefore('#').orEmpty()
 
-    private companion object {
-        const val FORMAT = 1
-        const val MAX_JOBS = 4000
-        const val MAX_BYTES = 16L * 1024 * 1024
-        const val SCHEDULE_FAILED = "系统暂未安排小说后台下载，队列已保存，可点继续重试。"
+    companion object {
+        private const val FORMAT = 1
+        private const val MAX_JOBS = 4000
+        private const val MAX_BYTES = 16L * 1024 * 1024
+        const val SCHEDULE_FAILED = "下载暂未启动，队列已保存。"
     }
 }

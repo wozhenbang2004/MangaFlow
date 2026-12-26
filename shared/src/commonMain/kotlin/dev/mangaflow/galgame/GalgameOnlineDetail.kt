@@ -568,21 +568,9 @@ private fun GalVersionList(
         }
     }
 
-    fun openDownloaded(key: String, file: GalDownloadedFile) {
-        scope.launch {
-            try {
-                if (downloads.gameState(key)?.file != file) return@launch
-                if (!galDownloadedFileAvailable(context, file)) {
-                    downloads.forget(key)
-                    PlatformNotices.show("下载文件已移动或删除，可以重新下载。")
-                } else if (device == GalDownloadPlatform.ANDROID && galBinaryPlatform(file.fileName) == device) {
-                    onApk(key, file)
-                } else if (!openGalDownloadedFile(context, file)) PlatformNotices.show("系统无法启动这个安装包。")
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                PlatformNotices.show(failure.message?.take(140) ?: "无法启动这个安装包。")
-            }
+    if (downloads.restoreFailed || downloads.saveFailed) {
+        MotionTextButton(onClick = { scope.launch { downloads.retryReceipts() } }) {
+            Text(if (downloads.restoreFailed) "下载记录读取失败 · 重新读取" else "下载记录未保存 · 重试保存")
         }
     }
 
@@ -593,11 +581,15 @@ private fun GalVersionList(
         val installed = saved?.takeIf { it.hasGalLaunchTarget() }
         val playable = if (installed != null && galGameReadyToOpen(installed)) installed else null
         val configure = saved?.takeIf { device != null && it.folderUri != null && playable == null }
-        GalFileActions(label, state, playable, onStart = start, onCancel = { downloads.cancel(downloadKey) },
-            onOpen = { openDownloaded(downloadKey, it) }, onBind = onBind, canBind = canBind,
-            onPrepare = { entered, destination -> onPrepare(downloadKey, entered ?: password, destination) }, onPlay = onPlay,
+        GalFileActions(label, state, playable, onStart = start, onCancel = { downloads.cancel(downloadKey, state) },
+            installer = { file -> GalInstallerButton(downloads, downloadKey, file, canBind, scope) { onApk(downloadKey, file) } },
+            recovery = { if (state != null) GalFileRecovery(downloads, downloadKey, state) },
+            onBind = onBind, canBind = canBind,
+            onPrepare = { entered, destination ->
+                if (downloads.gameState(downloadKey) === state) onPrepare(downloadKey, entered ?: password, destination)
+            }, onPlay = onPlay,
             onConfigure = configure?.let { entry -> { onEdit(entry) } },
-            resolving = resolving == downloadKey, canStart = resolving == null)
+            resolving = resolving == downloadKey, canStart = resolving == null && downloads.restored)
     }
 
     val direct = game.directFiles.filter(GalDirectDownload::isUsable)
@@ -734,7 +726,8 @@ private fun GalFileActions(
     installed: GalGame?,
     onStart: () -> Unit,
     onCancel: () -> Unit,
-    onOpen: (GalDownloadedFile) -> Unit,
+    installer: @Composable (GalDownloadedFile) -> Unit,
+    recovery: @Composable () -> Unit,
     onBind: () -> Unit,
     onPrepare: (String?, String?) -> Unit,
     onPlay: (GalGame) -> Unit,
@@ -745,30 +738,40 @@ private fun GalFileActions(
 ) {
     var password by remember(state?.file?.location) { mutableStateOf("") }
     var enterPassword by remember(state?.file?.location) { mutableStateOf(false) }
-    fun amount(bytes: Long): String = when {
-        bytes >= 1024L * 1024 -> "${bytes / (1024L * 1024)} MB"
-        else -> "${bytes / 1024L} KB"
+    if (state != null && (state.cancelling || state.registering)) {
+        GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
+        Text(if (state.cancelling) "$label · 正在取消…" else "$label · 正在入库…",
+            style = MaterialTheme.typography.bodySmall)
+        return
     }
     when (state?.phase) {
         GalDownloadPhase.WAITING, GalDownloadPhase.TRANSFERRING -> {
             val current = requireNotNull(state)
             val total = current.total?.takeIf { it > 0 }
-            if (total != null) ManagementProgressTrack((current.received.toDouble() / total).toFloat(),
-                "$label · 下载进度", MaterialTheme.colorScheme.primary, Modifier.fillMaxWidth().height(3.dp))
+            if (current.file != null) {
+                GalTransferRow("$label · 已下载，等待解压", "取消解压", onCancel)
+                return
+            }
+            if (total != null) ManagementProgressTrack((current.received.toDouble() / total).toFloat().coerceIn(0f, 1f),
+                "$label · 下载进度", MaterialTheme.colorScheme.primary, Modifier.fillMaxWidth().height(3.dp), interpolateSteps = false)
             else GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
-            val status = if (current.phase == GalDownloadPhase.WAITING) "$label · 排队中" else "$label · ${amount(current.received)}" +
-                (total?.let { " / ${amount(it)}" } ?: "")
+            val status = if (current.phase == GalDownloadPhase.WAITING) "$label · 排队中" else "$label · ${galTransferAmount(current.received)}" +
+                (total?.let { " / ${galTransferAmount(it)}" } ?: "")
             GalTransferRow(status, "取消下载", onCancel)
         }
         GalDownloadPhase.PREPARING -> {
             GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
-            GalTransferRow("正在解压并入库 · ${amount(requireNotNull(state).received)}", "取消解压", onCancel)
+            GalTransferRow("$label · 正在解压 · ${galTransferAmount(requireNotNull(state).received)}", "取消解压", onCancel)
         }
         GalDownloadPhase.READY -> state?.file?.let { file ->
             Text(if (installed == null) "已下载 · ${file.fileName}" else "已入库 · ${installed.title}",
                 style = MaterialTheme.typography.bodyMedium)
             if (installed != null) MotionButton(onClick = { onPlay(installed) }) { Text(installed.playLabel()) }
             if (onConfigure != null) MotionButton(onClick = onConfigure, enabled = canBind) { Text(if (currentGalDownloadPlatform == GalDownloadPlatform.WINDOWS) "选择启动文件" else "选择运行方式") }
+            if (state.fileIssue != null) {
+                recovery()
+                return@let
+            }
             if (file.isArchive && installed == null && onConfigure == null) {
                 state.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 if (enterPassword) MangaFormField(password, { password = it.take(200) },
@@ -790,9 +793,7 @@ private fun GalFileActions(
             }
             val binary = galBinaryPlatform(file.fileName)
             if (binary != null && binary == currentGalDownloadPlatform && installed == null) {
-                MotionButton(onClick = { onOpen(file) }, enabled = canBind) {
-                    Text(if (binary == GalDownloadPlatform.ANDROID) "安装 APK" else "运行 ${file.fileName.substringAfterLast('.').uppercase()}")
-                }
+                installer(file)
             }
             if (file.isArchive && installed == null && onConfigure == null) {
                 MotionTextButton(onClick = onBind, enabled = canBind) { Text("关联已解压的游戏目录") }

@@ -127,7 +127,14 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         val entryName: String? = null,
         val resources: List<AnimeSavedResource> = emptyList(),
         val planIdentity: String? = null,
-    )
+    ) {
+        // Reuse the published row until this record changes. Other writers can report
+        // progress without copying metadata for all completed downloads.
+        val published = entry.copy(taskGeneration = generation)
+
+        fun matches(expected: AnimeDownloadEntry?) = expected == null ||
+            entry.id == expected.id && generation == expected.taskGeneration && entry.status == expected.status
+    }
 
     private sealed interface PreparationOwner {
         data object LegacyAutomatic : PreparationOwner
@@ -285,10 +292,16 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         }
     }
 
-    fun pause(id: String) = action {
+    fun pause(id: String) = pause(id, null)
+
+    internal fun pause(id: String, expected: AnimeDownloadEntry?) = action {
         synchronized(lock) {
             val old = records[id]?.takeUnless { it.removed || it.entry.status == AnimeDownloadStatus.COMPLETED }
                 ?: return@synchronized
+            // Queue admission can promote a waiting episode before the pause reaches us.
+            // It is still the same writer, but a failure or a new attempt must stay untouched.
+            if (expected != null && (expected.id != id || old.generation != expected.taskGeneration ||
+                    expected.status !in PENDING_STATUSES || old.entry.status !in PENDING_STATUSES)) return@synchronized
             val next = old.copy(generation = randomUuid(), desired = false,
                 entry = old.entry.copy(status = AnimeDownloadStatus.PAUSED, error = null, updatedAt = wallTimeMillis()))
             save(next); records[id] = next
@@ -299,21 +312,64 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
 
     fun resume(id: String) = action {
         synchronized(lock) {
-            val old = records[id]?.takeUnless { it.removed || it.entry.status == AnimeDownloadStatus.COMPLETED }
-                ?: return@synchronized
-            check(!isRetiredAnimeSource(old.entry.sourceId)) { RETIRED_SOURCE_DOWNLOAD }
-            val next = old.copy(generation = randomUuid(), desired = true,
-                entry = old.entry.copy(status = AnimeDownloadStatus.QUEUED, error = null, updatedAt = wallTimeMillis(),
-                    postAction = old.entry.postAction.retainedForOriginalRetry()))
-            save(next); records[id] = next
-            activeDownloads[id]?.job?.cancel()
-            publish(); requestBackgroundExecution(); kick()
+            if (resumeLocked(id, null)) {
+                publish()
+                requestBackgroundExecution()
+                kick()
+            }
         }
     }
 
-    fun remove(id: String) = action {
+    // Persist each captured attempt independently. Schedule Android and admit writers
+    // once for the whole selection, without monopolizing the lock across all file writes.
+    internal fun resumeShown(rows: List<AnimeDownloadEntry>) = action {
+        var resumed = 0
+        var failures = 0
+        var reason: String? = null
+        for (row in rows) {
+            try {
+                if (synchronized(lock) { resumeLocked(row.id, row) }) resumed++
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                failures++
+                if (reason == null) reason = readablePlayerError(failure)
+            }
+        }
+        synchronized(lock) {
+            if (failures > 0) publish("$failures 集未能继续，$reason")
+            else if (resumed > 0) publish()
+            if (resumed > 0) {
+                requestBackgroundExecution()
+                kick()
+            }
+        }
+    }
+
+    private fun resumeLocked(id: String, expected: AnimeDownloadEntry?): Boolean {
+        val old = records[id]?.takeUnless { it.removed || it.entry.status == AnimeDownloadStatus.COMPLETED }
+            ?: return false
+        if (!old.matches(expected) || expected != null && old.entry.status != AnimeDownloadStatus.PAUSED &&
+            old.entry.status != AnimeDownloadStatus.FAILED) return false
+        check(!isRetiredAnimeSource(old.entry.sourceId)) { RETIRED_SOURCE_DOWNLOAD }
+        val next = old.copy(generation = randomUuid(), desired = true,
+            entry = old.entry.copy(status = AnimeDownloadStatus.QUEUED, error = null, updatedAt = wallTimeMillis(),
+                postAction = old.entry.postAction.retainedForOriginalRetry()))
+        save(next)
+        records[id] = next
+        activeDownloads[id]?.job?.cancel()
+        return true
+    }
+
+    fun remove(id: String) = remove(id, null)
+
+    internal fun remove(id: String, expected: AnimeDownloadEntry?) = action {
         val job = synchronized(lock) {
-            val old = records[id] ?: return@synchronized null
+            val old = records[id]?.takeUnless { it.removed } ?: return@action
+            if (!old.matches(expected)) {
+                publish("下载任务已变化，请重新确认移除。")
+                return@action
+            }
             val removed = old.copy(generation = randomUuid(), desired = false, removed = true)
             save(removed); records[id] = removed
             publish()
@@ -950,7 +1006,7 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
 
     private fun publish(notice: String? = mutableState.value.notice,
         readIssue: AnimeDownloadReadIssue? = mutableState.value.readIssue) {
-        mutableState.value = AnimeDownloadsState(records.values.filterNot { it.removed }.map { it.entry }
+        mutableState.value = AnimeDownloadsState(records.values.filterNot { it.removed }.map { it.published }
             .sortedByDescending { it.createdAt }, loading = false, notice = notice, readIssue = readIssue,
             concurrentEpisodes = concurrentEpisodes, occupiedSlots = activeDownloads.size,
             hlsSegmentsPerEpisode = hlsSegmentsPerEpisode)

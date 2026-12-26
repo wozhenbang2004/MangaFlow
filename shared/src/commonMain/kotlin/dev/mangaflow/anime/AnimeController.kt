@@ -24,6 +24,7 @@ import dev.mangaflow.anime.downloads.AnimeDownloadedPlayback
 import dev.mangaflow.anime.downloads.AnimeDownloadEnqueueResult
 import dev.mangaflow.anime.downloads.AnimeDownloadPostAction
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
+import dev.mangaflow.anime.downloads.AnimeDownloadEntry
 import dev.mangaflow.anime.downloads.AnimeEpisodeDownloadChoice
 import dev.mangaflow.anime.downloads.AnimeEpisodeDownloadTarget
 import dev.mangaflow.anime.downloads.animeOfflineDownloadChoices
@@ -8702,6 +8703,20 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun resumeDownload(id: String) = mutate { downloads.resume(id) }
     fun removeDownload(id: String) = mutate { downloads.remove(id) }
 
+    // A stable media ID can outlive several attempts. Preserve the displayed owner
+    // through library startup and the store's asynchronous command queue.
+    internal fun pauseShownDownload(row: AnimeDownloadEntry) = mutate { downloads.pause(row.id, row) }
+    internal fun resumeShownDownloads(rows: List<AnimeDownloadEntry>) = mutate { downloads.resumeShown(rows) }
+    internal fun removeShownDownload(row: AnimeDownloadEntry) = mutate { downloads.remove(row.id, row) }
+
+    internal fun enhanceShownDownloads(rows: List<AnimeDownloadEntry>) {
+        val policy = enhancementCenter.settings.policy(EnhancementContent.ANIME)
+        for (row in rows) {
+            val generation = row.completedGeneration ?: continue
+            if (row.status == AnimeDownloadStatus.COMPLETED) enhancements.enqueueManual(row.id, generation, policy)
+        }
+    }
+
     private var openedLocalVideo: AnimeDownloadedPlayback? = null
 
     /** A user-selected file is leased directly by the same native player as offline episodes. */
@@ -8751,6 +8766,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         restoreFullPlayback()
         openDownload(id, fallback = null, versionId = versionId)
     }
+    internal fun playShownDownload(id: String, completedGeneration: String, versionId: String?, originalOnly: Boolean) {
+        openDownload(id, fallback = null, versionId = versionId, useOriginal = originalOnly,
+            expectedOriginal = completedGeneration)
+    }
+
     fun enhanceDownload(id: String) { enhancements.enqueue(id) }
 
     /** This recipe is for one saved original only; do not write playback or work preferences. */
@@ -8768,7 +8788,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     private fun openDownload(id: String, fallback: AnimeLibraryEntry?, versionId: String? = null, useOriginal: Boolean = false,
-        continuation: PlaybackReceipt? = null) {
+        continuation: PlaybackReceipt? = null, expectedOriginal: String? = null) {
         cancelPlaybackResolution()
         clearPreparation()
         val request = resolveGeneration
@@ -8776,8 +8796,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         resolveJob = scope.launch {
             try {
                 library.awaitLoaded()
-                val openedFile = openedLocalVideo?.takeIf { it.localMedia.downloadId == id }
+                val openedFile = openedLocalVideo?.takeIf { expectedOriginal == null && it.localMedia.downloadId == id }
                 val original = openedFile ?: downloads.playback(id)
+                check(expectedOriginal == null || original.localMedia.matchesManualOriginal(expectedOriginal)) {
+                    "离线文件已变化，请重新选择剧集。"
+                }
                 val continuationSession = continuation?.playback?.let { "anime:${it.asset.id}:${it.playerGeneration}" }
                 val viewingPolicy = if (continuationSession == null)
                     enhancementCenter.settings.policyForWork(EnhancementContent.ANIME, original.subject.id, "")
@@ -8818,6 +8841,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 cancelPendingResume()
                 val cached = continuation?.playback?.detail ?: metadata.cachedDetail(offline.subject)
                 if (request != resolveGeneration || continuation != null && active !== continuation.playback) return@launch
+                // Enhancement lookup and metadata can suspend independently of the original lease.
+                check(expectedOriginal == null || downloads.state.value.entries.any {
+                    it.id == id && it.status == AnimeDownloadStatus.COMPLETED && it.completedGeneration == expectedOriginal
+                }) { "离线文件已变化，请重新选择剧集。" }
                 val detail = cached?.takeIf { it.episodes.any { episode -> episode.id == offline.episode.id } }
                     ?: AnimeDetail(offline.subject, listOf(offline.episode))
                 val catalog = AnimeSourceTitle(offline.asset.sourceId, id, offline.subject.title, "",
@@ -8859,7 +8886,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         notice("原离线文件不可用，已打开该集的关联来源。")
                     } else {
                         if (continuation != null && active === continuation.playback) playerInstance?.pause()
-                        if (openedLocalVideo?.localMedia?.downloadId == id)
+                        if (expectedOriginal != null) notice(failure.message ?: "离线文件已变化，请重新选择剧集。")
+                        else if (openedLocalVideo?.localMedia?.downloadId == id)
                             notice(failure.message ?: "本机视频未能打开。")
                         mutableState.update { it.copy(resolving = false,
                             sourceError = if (continuation != null) "未能切换观看效果，已暂停播放。${failure.message ?: "请检查原始下载文件。"}"

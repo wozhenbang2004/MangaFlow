@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.cloud.IndexState
+import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.platform.LocalMangaContext
@@ -667,17 +668,24 @@ private fun AnimeWorkspaceContent(
         AnimeWorkActions(followedIds) { subject, action -> requestAction(subject, action) }
     }
     fun playDownload(selection: AnimeDownloadSelection) {
-        controller.restoreFullPlayback()
         downloadsVisible = false
+        // A retained settings dialog hands off after its exit animation. A replacement
+        // should not take over the active player or even enter the detail back stack.
+        val selected = controller.downloads.state.value.entries.firstOrNull {
+            it.id == selection.downloadId && it.status == AnimeDownloadStatus.COMPLETED &&
+                it.completedGeneration == selection.completedGeneration
+        }
+        if (selected == null) {
+            PlatformNotices.show("离线文件已变化，请重新选择剧集。")
+            return
+        }
+        controller.restoreFullPlayback()
         beginDetailNavigation()
         pendingAssociation = null
         browseCandidate = null
-        openingSubject = controller.downloads.state.value.entries.firstOrNull { it.id == selection.downloadId }?.subject
-        when {
-            selection.originalOnly -> controller.playOriginalDownload(selection.downloadId)
-            selection.versionId != null -> controller.playEnhancedDownload(selection.downloadId, selection.versionId)
-            else -> controller.playDownload(selection.downloadId)
-        }
+        openingSubject = selected.subject
+        controller.playShownDownload(selection.downloadId, selection.completedGeneration,
+            selection.versionId, selection.originalOnly)
     }
     fun chooseReference(title: AnimeSourceTitle, videoSource: Boolean) {
         if (!videoSource && title.sourceId in setOf("anime-douban", "anime-lanerc-douban")) {

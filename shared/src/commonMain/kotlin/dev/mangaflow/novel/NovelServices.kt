@@ -145,13 +145,10 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         volumeIndex: Int = -1, directory: NovelVolume? = null,
     ) = downloadQueue.enqueue(book, volumeId, chapters, volumeIndex, directory)
 
-    fun retryFailedDownloads(failures: List<NovelDownloadJob>) = downloadQueue.retryFailed(failures)
+    fun changeDownloads(command: NovelDownloadCommand, targets: List<NovelDownloadJob>) =
+        downloadQueue.change(command, targets)
 
-    fun pauseDownload(key: NovelChapterKey) = downloadQueue.pause(key)
-
-    fun resumeDownload(key: NovelChapterKey) = downloadQueue.resume(key)
-
-    fun cancelDownload(key: NovelChapterKey) = downloadQueue.remove(key)
+    fun retryDownloadSchedule() = downloadQueue.retrySchedule()
 
     internal suspend fun hasPendingDownloads(): Boolean = downloadQueue.hasPendingWork()
 
@@ -201,8 +198,6 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
             current + (key to result.copy(updated = false))
         }
     }
-
-    fun dismissFailure(key: NovelChapterKey) = downloadQueue.remove(key, onlyFailed = true)
 
     private fun source(id: String) = registered[id] ?: error("这个书源已不可用。")
 }

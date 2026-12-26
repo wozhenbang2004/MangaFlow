@@ -301,6 +301,14 @@ private class DownloadQueueGroups(private val entries: List<DownloadEntry>) {
     }
 }
 
+// Freeze the work a menu can affect. A completed transfer may change the summary,
+// but must never join an action that the user has already opened.
+private class DownloadMenuTargets(
+    val filter: DownloadFilter, val query: String,
+    val pause: List<DownloadEntry>, val resume: List<DownloadEntry>,
+    val retry: List<DownloadEntry>, val enhance: List<DownloadEntry>, val cleanup: List<DownloadEntry>,
+)
+
 private data class DownloadTargetScope(
     val targets: List<DownloadEntry>,
     val visibleFilter: DownloadFilter? = null,
@@ -362,8 +370,6 @@ private val downloadChapterSearchSaver = listSaver<DownloadChapterSearch?, Strin
     restore = { fields -> fields.takeIf { it.size == 3 }?.let { DownloadChapterSearch(it[0], it[1], it[2]) } },
 )
 
-private val downloadTermBreak = Regex("""\s+""")
-
 @Composable
 private fun matchingDownloadChapters(entries: List<DownloadEntry>, query: String): List<DownloadEntry>? {
     if (query.isBlank()) return entries
@@ -414,17 +420,6 @@ private fun Modifier.chapterSearchEscape(enabled: Boolean, onEscape: () -> Unit)
         true
     } else false
 }
-
-// Search by work, so the user can still expand every chapter of a matching author or alias.
-private fun Manga.downloadSearchText() = normalizeNfkc(buildString {
-    appendLine(title)
-    for (name in alternativeTitles) appendLine(name)
-    for (author in authors) appendLine(author)
-    for (alias in authorAliases) appendLine(alias)
-    append(if (sourceUrl == LOCAL_SOURCE_URL) "本地导入" else sourceName.ifBlank {
-        dev.mangaflow.data.sourceDisplayName(sourceId)
-    })
-}).lowercase()
 
 @Composable
 private fun rememberDownloadBooks(
@@ -601,7 +596,7 @@ private fun DownloadWorkSearch(
     focusRequest: Int,
     enabled: Boolean,
     inset: Dp,
-    label: String?,
+    label: String,
 ) {
     val focus = remember { FocusRequester() }
     LaunchedEffect(focusRequest) {
@@ -612,18 +607,20 @@ private fun DownloadWorkSearch(
     }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 6.dp)) {
-        val stacked = label != null && maxWidth < 344.dp * scale
+        // Reserve the count independently of its contents, including the first keystroke.
+        val stacked = maxWidth < 448.dp * scale
         val result: @Composable () -> Unit = {
-            if (label != null) Text(mangaNumberText(label), style = MaterialTheme.typography.labelMedium,
+            Text(mangaNumberText(label), style = MaterialTheme.typography.labelMedium,
+                maxLines = if (stacked) 2 else 1, overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                CatalogueKeywordField(query, onChange, "书名、作者或来源",
+                CatalogueKeywordField(query, onChange, "书名、作者、来源或拼音",
                     enabled = enabled, modifier = Modifier.weight(1f, fill = false).widthIn(max = 520.dp)
                         .heightIn(min = 48.dp).focusRequester(focus).onFocusChanged { onFocused(it.hasFocus) }.focusGroup())
-                if (!stacked) result()
+                if (!stacked) Box(Modifier.width(184.dp * scale)) { result() }
             }
             if (stacked) result()
         }
@@ -713,7 +710,7 @@ fun DownloadsScreen(
     }
     val queue = store.queue.collectAsStateWithLifecycle()
     val entries by remember(queue) { derivedStateOf(referentialEqualityPolicy()) { queue.value.directory } }
-    val loading by store.loading.collectAsStateWithLifecycle()
+    val restoringQueue by store.loading.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val operations = remember(context) { ApplicationOperations.get(context) }
     val operationStates by operations.state.collectAsStateWithLifecycle()
@@ -737,6 +734,8 @@ fun DownloadsScreen(
     }
     var workSearchOpen by workSearchVisibility
     var workQuery by workSearchKeyword
+    val renderedWorkQuery = workQuery
+    val renderedFilter = filter
     val currentDownloadScope by rememberUpdatedState(downloadScope)
     var inspection by remember(downloadScope) { mutableStateOf<DownloadInspection?>(null) }
     var pendingDownloadedRead by remember(downloadScope) { mutableStateOf<PendingDownloadedMangaRead?>(null) }
@@ -807,7 +806,6 @@ fun DownloadsScreen(
     val savedScroll = rememberLazyListState()
     val failedScroll = rememberLazyListState()
     val pausedScroll = rememberLazyListState()
-    val showLoading = rememberDelayedBusy(loading)
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val contentInsets = screenFitContentInsets().asPaddingValues()
@@ -826,20 +824,21 @@ fun DownloadsScreen(
     val retainedEntries = remember(visibleEntries, removingRuns) {
         if (removingRuns.isEmpty()) visibleEntries else visibleEntries.filterNot(::isRemoving)
     }
-    val terms = remember(workQuery) {
-        normalizeNfkc(workQuery).lowercase().split(downloadTermBreak).filter(String::isNotBlank).distinct()
-    }
+    val terms = remember(workQuery) { readingTerms(workQuery) }
     val searching = terms.isNotEmpty()
     val searchableWorks = remember(retainedEntries, scopedPreparations, searching) {
         if (!searching) emptyList() else (retainedEntries.asSequence().map { it.manga } +
             scopedPreparations.asSequence().map { it.manga }).distinctBy(Manga::id).toList()
     }
-    val workIndex = remember(searchableWorks) { searchableWorks.associate { it.id to it.downloadSearchText() } }
-    val matchingBooks = remember(workIndex, terms) {
-        buildSet {
-            for ((id, title) in workIndex) if (terms.all { it in title }) add(id)
-        }
+    // Reuse the bookshelf index for aliases, punctuation and pinyin initials. An obsolete
+    // result must never remain a valid destination for a queue action while typing.
+    val workMatches = rememberReadingMatches(searchableWorks, terms, keepPrevious = false) { manga ->
+        manga.readingSearchText(if (manga.sourceUrl == LOCAL_SOURCE_URL) "本地导入" else "")
     }
+    val matchingBooks = remember(workMatches) { workMatches?.mapTo(mutableSetOf(), Manga::id).orEmpty() }
+    val indexing = workMatches == null
+    val loading = restoringQueue || indexing
+    val showLoading = rememberDelayedBusy(loading)
     val visiblePreparations = remember(scopedPreparations, matchingBooks, searching) {
         if (!searching) scopedPreparations else scopedPreparations.filter { it.manga.id in matchingBooks }
     }
@@ -872,7 +871,7 @@ fun DownloadsScreen(
     val selectedIds = remember(selectedEntries, selection) {
         if (selectedEntries.size == selection.size) selection.keys else selectedEntries.mapTo(mutableSetOf(), DownloadEntry::id)
     }
-    if (selectedIds.size != selection.size) SideEffect {
+    if (!loading && selectedIds.size != selection.size) SideEffect {
         // A task that left the filter must stay deselected even if it reappears after a retry.
         if (selectedTasks === selection) selectedTasks = selection.filterKeys { it in selectedIds }
     }
@@ -1009,13 +1008,27 @@ fun DownloadsScreen(
                 task.postAction !is ChapterDownloadPostAction.Enhance && chapterEnhancementFor(task, enhancementTasks) == null
         }
     }
+    val menuTargets = remember(downloadScope, showQueueActions) {
+        if (!showQueueActions) null else DownloadMenuTargets(renderedFilter, renderedWorkQuery,
+            pausableEntries, pausedEntries, retryableEntries, if (canManageSaved) completedEntries else emptyList(),
+            cleanupCandidates)
+    }
+    val currentMenu by rememberUpdatedState(menuTargets)
+    fun acceptMenu(menu: DownloadMenuTargets): Boolean {
+        if (!active || currentDownloadScope !== downloadScope || !showQueueActions || currentMenu !== menu) return false
+        showQueueActions = false
+        if (menu.query == workQuery && menu.filter == filter && !loading) return true
+        scope.launch { snackbar.showSnackbar("下载列表已变化，请重新打开菜单") }
+        return false
+    }
     val selectedPlan = remember(selectedEntries, refreshingIds) {
         if (selectedEntries.isEmpty()) null else DownloadTransferPlan(selectedEntries, refreshingIds)
     }
     var selectedMenu by remember(downloadScope, managing, filter, selection) { mutableStateOf(false) }
     var queueRequest by remember(downloadScope) { mutableStateOf<DownloadQueueRequest?>(null) }
     fun dispatchQueue(command: QueueCommand, candidates: List<DownloadEntry>, useLatestRoute: Boolean = false) {
-        if (!active || currentDownloadScope !== downloadScope) return
+        if (!active || currentDownloadScope !== downloadScope || filter != renderedFilter ||
+            workQuery != renderedWorkQuery || loading) return
         val requested = candidates.asSequence().filter { sourceIncluded(it.manga.sourceId) }
             .distinctBy(DownloadEntry::id).toList()
         if (requested.isEmpty()) return
@@ -1385,8 +1398,6 @@ fun DownloadsScreen(
             operation.phase == ApplicationOperationPhase.INTERRUPTED) importError = operation.message
     }
 
-    val renderedWorkQuery = workQuery
-    val renderedFilter = filter
     fun readFromQueue(expected: DownloadEntry, page: DownloadFilter) {
         if (!active || currentDownloadScope !== downloadScope || filter != page || workQuery != renderedWorkQuery) return
         val current = store.queue.value.find(expected.id)?.takeIf {
@@ -1604,39 +1615,47 @@ fun DownloadsScreen(
                                     }
                                 }
                                 CompactMenuAction(Icons.Outlined.AutoAwesome, "画质与性能") { openQuality() }
-                                if (canManageSaved) CompactMenuAction(Icons.Outlined.AutoAwesome, "增强已下载章节") {
-                                    enhanceChapters(completedEntries)
-                                }
                                 CompactMenuAction(Icons.Outlined.Inventory2, "管理下载", enabled = currentEntries.isNotEmpty()) {
-                                    showQueueActions = false; managing = true; selectedTasks = emptyMap()
-                                }
-                                if (pausableEntries.isNotEmpty()) CompactMenuAction(Icons.Outlined.Pause,
-                                    if (searching) "暂停匹配的下载" else "全部暂停") {
-                                    showQueueActions = false; dispatchQueue(QueueCommand.PAUSE, pausableEntries)
-                                }
-                                if (pausedEntries.isNotEmpty()) CompactMenuAction(Icons.Outlined.PlayArrow, "继续已暂停") {
-                                    showQueueActions = false; dispatchQueue(QueueCommand.RESUME, pausedEntries)
-                                }
-                                if (retryableEntries.isNotEmpty()) CompactMenuAction(Icons.Outlined.Refresh, "重试失败任务") {
-                                    showQueueActions = false; dispatchQueue(QueueCommand.RETRY, retryableEntries)
-                                }
-                                if (filter == DownloadFilter.FAILED && retryableEntries.isNotEmpty()) {
-                                    CompactMenuAction(Icons.Outlined.Refresh, "用当前线路重试") {
-                                        showQueueActions = false
-                                        dispatchQueue(QueueCommand.RETRY, retryableEntries, useLatestRoute = true)
+                                    if (menuTargets != null && acceptMenu(menuTargets)) {
+                                        managing = true
+                                        selectedTasks = emptyMap()
                                     }
                                 }
-                                if (canManageSaved) {
+                                if (menuTargets != null) {
+                                    val menu = menuTargets
+                                    if (menu.pause.isNotEmpty()) CompactMenuAction(Icons.Outlined.Pause, "暂停下载 · ${menu.pause.size} 话") {
+                                        if (acceptMenu(menu)) dispatchQueue(QueueCommand.PAUSE, menu.pause)
+                                    }
+                                    if (menu.resume.isNotEmpty()) CompactMenuAction(Icons.Outlined.PlayArrow, "继续下载 · ${menu.resume.size} 话") {
+                                        if (acceptMenu(menu)) dispatchQueue(QueueCommand.RESUME, menu.resume)
+                                    }
+                                    if (menu.retry.isNotEmpty()) CompactMenuAction(Icons.Outlined.Refresh, "重试失败 · ${menu.retry.size} 话") {
+                                        if (acceptMenu(menu)) dispatchQueue(QueueCommand.RETRY, menu.retry)
+                                    }
+                                    if (menu.filter == DownloadFilter.FAILED && menu.retry.isNotEmpty()) {
+                                        CompactMenuAction(Icons.Outlined.Refresh, "用当前线路重试 · ${menu.retry.size} 话") {
+                                            if (acceptMenu(menu)) dispatchQueue(QueueCommand.RETRY, menu.retry, useLatestRoute = true)
+                                        }
+                                    }
+                                    if (menu.enhance.isNotEmpty()) CompactMenuAction(Icons.Outlined.AutoAwesome,
+                                        "增强已下载 · ${menu.enhance.size} 话") {
+                                        if (acceptMenu(menu)) {
+                                            val valid = resolveLiveTargets(DownloadTargetScope(menu.enhance, menu.filter, completedOnly = true))
+                                            if (valid.size == menu.enhance.size) enhanceChapters(valid)
+                                            else scope.launch { snackbar.showSnackbar("已下载章节发生变化，请重新选择") }
+                                        }
+                                    }
+                                }
+                                if (menuTargets != null && menuTargets.enhance.isNotEmpty()) {
                                     Spacer(Modifier.height(8.dp))
-                                    val candidates = cleanupCandidates
+                                    val candidates = menuTargets.cleanup
                                     val size = remember(candidates) { downloadedSizeLabel(candidates) }
-                                    key(candidates) {
-                                        CompactMenuAction(Icons.Outlined.Inventory2,
-                                            "预选清理 · $size", enabled = candidates.isNotEmpty()) {
-                                            if (showQueueActions && workQuery == renderedWorkQuery && filter == renderedFilter) {
-                                                showQueueActions = false
-                                                selectChapterMatches(candidates)
-                                            }
+                                    CompactMenuAction(Icons.Outlined.Inventory2,
+                                        "预选清理 · $size", enabled = candidates.isNotEmpty()) {
+                                        if (acceptMenu(menuTargets)) {
+                                            val eligible = cleanupCandidates.mapTo(mutableSetOf(), ::DownloadRunIdentity)
+                                            if (candidates.all { DownloadRunIdentity(it) in eligible }) selectChapterMatches(candidates)
+                                            else scope.launch { snackbar.showSnackbar("续读或增强状态已变化，请重新预选") }
                                         }
                                     }
                                     Text("仅预选已下载的原图，跳过本地导入、各书续读章节和已有增强任务的章节。",
@@ -1755,7 +1774,7 @@ fun DownloadsScreen(
             clearInlineSearch()
         }
         // A restored search with no rendered rows is not necessarily looking at the loaded directory yet.
-        val canClearMissingInlineBook = !android || active && !loading && entries === store.queue.value.directory
+        val canClearMissingInlineBook = !loading && (!android || active && entries === store.queue.value.directory)
         LaunchedEffect(inlineBook, canClearMissingInlineBook, managing) {
             if (!managing && canClearMissingInlineBook && inlineBook == null && inlineSearchWork != null) closeInlineSearch()
         }
@@ -1780,9 +1799,11 @@ fun DownloadsScreen(
                 onToggle = { toggleSelection(currentEntries) })
             else if (workSearchOpen) DownloadWorkSearch(workQuery, ::editWorkQuery, { workFieldFocused = it },
                 focusRequest = workFocusRequest, enabled = canUseChapters && !managing, inset = contentInset, label = when {
+                    restoringQueue -> "正在恢复下载"
+                    indexing -> "正在查找作品…"
                     searching && matchCount < matchingBooks.size -> "本栏 $matchCount 部 · 全部 ${matchingBooks.size} 部"
                     searching -> "匹配 $matchCount 部"
-                    else -> null
+                    else -> "用空格组合多个关键词"
                 })
             Row(Modifier.fillMaxSize()) {
             Box(Modifier.then(if (desktopSplit) Modifier.width(directoryWidth).background(colors.surfaceContainerLow.copy(alpha = .70f))
@@ -1816,7 +1837,8 @@ fun DownloadsScreen(
                     ((importOperation.active && pageFilter != DownloadFilter.FAILED) ||
                         importOperation.phase == ApplicationOperationPhase.FAILED || importOperation.phase == ApplicationOperationPhase.INTERRUPTED)
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize().then(if (inlineBook != null || workSearchOpen) Modifier.imePadding() else Modifier),
+                    modifier = Modifier.fillMaxSize().dismissSearchKeyboardOnScroll(active && pageFilter == filter &&
+                        (inlineBook != null || workSearchOpen)).then(if (inlineBook != null || workSearchOpen) Modifier.imePadding() else Modifier),
                     state = scroll,
                     contentPadding = PaddingValues(start = if (desktopSplit) 16.dp else contentInset,
                         end = if (desktopSplit) 10.dp else contentInset, top = listTop, bottom = 32.dp + bottomInset),
@@ -1880,7 +1902,8 @@ fun DownloadsScreen(
                                     if (showLoading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = foreground)
                                 }
                                 Spacer(Modifier.width(10.dp))
-                                Text("正在恢复下载", style = MaterialTheme.typography.bodyMedium, color = secondary)
+                                if (showLoading) Text(if (restoringQueue) "正在恢复下载" else "正在查找作品…",
+                                    style = MaterialTheme.typography.bodyMedium, color = secondary)
                             }
                         }
                     } else if (works.isEmpty() && pending.isEmpty() && !showImport) {
@@ -1904,7 +1927,7 @@ fun DownloadsScreen(
                                 )
                                 Spacer(Modifier.height(8.dp))
                                 Text(if (searching) {
-                                    if (matchingBooks.isEmpty()) "可用空格组合书名、作者和来源。"
+                                    if (matchingBooks.isEmpty()) "试试作品别名、作者或拼音首字母。"
                                     else "其他分类里有 ${matchingBooks.size} 部匹配的作品。"
                                 } else when (pageFilter) {
                                     DownloadFilter.FAILED -> "准备和下载出错的章节会显示在这里。"

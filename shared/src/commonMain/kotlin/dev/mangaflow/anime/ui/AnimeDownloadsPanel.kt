@@ -2,6 +2,8 @@ package dev.mangaflow.anime.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
@@ -45,12 +47,36 @@ import dev.mangaflow.ui.motion.*
 
 internal data class AnimeDownloadSelection(
     val downloadId: String,
+    val completedGeneration: String,
     val versionId: String? = null,
     val originalOnly: Boolean = false,
 )
 
-private data class AnimeDownloadListItem(val id: String, val subjectId: String, val status: AnimeDownloadStatus,
-    val createdAt: Long)
+private enum class AnimeDownloadFilter(val title: String) {
+    ALL("全部"), UNFINISHED("未完成"), SAVED("已下载"), FAILED("失败"), PAUSED("已暂停");
+
+    fun includes(status: AnimeDownloadStatus) = when (this) {
+        ALL -> true
+        UNFINISHED -> status != AnimeDownloadStatus.COMPLETED
+        SAVED -> status == AnimeDownloadStatus.COMPLETED
+        FAILED -> status == AnimeDownloadStatus.FAILED
+        PAUSED -> status == AnimeDownloadStatus.PAUSED
+    }
+}
+
+private data class AnimeDownloadListItem(
+    val id: String, val subject: AnimeSubject, val status: AnimeDownloadStatus, val generation: String?,
+) {
+    fun owns(entry: AnimeDownloadEntry) =
+        id == entry.id && status == entry.status && generation == entry.taskGeneration
+}
+
+private class AnimeDownloadActions(entries: List<AnimeDownloadEntry>, selectedWork: String?) {
+    val scope = if (selectedWork == null) "当前分类 · ${entries.size} 集" else entries.firstOrNull()?.subject?.title
+    val paused = entries.filter { it.status == AnimeDownloadStatus.PAUSED && !isRetiredAnimeSource(it.sourceId) }
+    val failed = entries.filter { it.status == AnimeDownloadStatus.FAILED && !isRetiredAnimeSource(it.sourceId) }
+    val saved = entries.filter { it.status == AnimeDownloadStatus.COMPLETED && it.completedGeneration != null }
+}
 
 private data class AnimeSavedEnhancementTarget(val id: String, val generation: String)
 
@@ -85,48 +111,70 @@ internal fun AnimeDownloadsPanel(visible: Boolean, controller: AnimeController, 
 internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScreenState, backdrop: HazeState,
     onPlay: (AnimeDownloadSelection) -> Unit, modifier: Modifier = Modifier,
     initialSavedDownload: AnimeDownloadEnqueueResult.AlreadySaved? = null) {
-    val downloads by controller.downloads.state.collectAsStateWithLifecycle()
+    val queue = controller.downloads.state.collectAsStateWithLifecycle()
     val enhancement by controller.enhancements.state.collectAsStateWithLifecycle()
-    var filter by rememberSaveable { mutableIntStateOf(0) }
+    var filterIndex by rememberSaveable { mutableIntStateOf(0) }
+    val filter = AnimeDownloadFilter.entries.getOrNull(filterIndex) ?: AnimeDownloadFilter.ALL
     var selectedSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var collapsedSubjects by rememberSaveable { mutableStateOf(listOf<String>()) }
-    var removing by remember { mutableStateOf<String?>(null) }
+    var removing by remember { mutableStateOf<AnimeDownloadEntry?>(null) }
     var enhancementTarget by remember { mutableStateOf<AnimeSavedEnhancementTarget?>(null) }
     var actionsOpen by remember { mutableStateOf(false) }
     var actionsPresent by remember { mutableStateOf(false) }
+    var menuTargets by remember { mutableStateOf<AnimeDownloadActions?>(null) }
     val positions = rememberSaveableStateHolder()
-    val entriesById = remember(downloads.entries) { downloads.entries.associateBy(AnimeDownloadEntry::id) }
+    // Byte samples only invalidate live rows. The store already publishes newest first.
+    val entriesById by remember(queue) {
+        derivedStateOf { queue.value.entries.associateBy(AnimeDownloadEntry::id) }
+    }
+    val directory by remember(queue) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            queue.value.entries.map { AnimeDownloadListItem(it.id, it.subject, it.status, it.taskGeneration) }
+        }
+    }
+    val readIssue by remember(queue) { derivedStateOf(structuralEqualityPolicy()) { queue.value.readIssue } }
+    val notice by remember(queue) { derivedStateOf(structuralEqualityPolicy()) { queue.value.notice } }
+    val loading by remember(queue) { derivedStateOf(structuralEqualityPolicy()) { queue.value.loading } }
     var exactSavedReceipt by remember(initialSavedDownload) { mutableStateOf(initialSavedDownload) }
     val exactSaved = exactSavedReceipt?.let { receipt ->
         entriesById[receipt.id]?.takeIf { it.status == AnimeDownloadStatus.COMPLETED &&
             it.completedGeneration == receipt.completedGeneration }
     }
-    // If this original was replaced or removed before the result opened, use the ordinary list.
     val savedViewKey = exactSaved?.let { "saved:${it.id}:${it.completedGeneration}" }
-    val removal = removing?.let(entriesById::get)
-    // Byte updates change the visible task, not its position in the directory.
-    val directory = remember(downloads.entries) {
-        downloads.entries.map { AnimeDownloadListItem(it.id, it.subject.id, it.status, it.createdAt) }
-    }
+    val removal = removing
     val counts = remember(directory) {
-        val saved = directory.count { it.status == AnimeDownloadStatus.COMPLETED }
-        val failed = directory.count { it.status == AnimeDownloadStatus.FAILED }
-        listOf(directory.size, directory.size - saved, saved, failed)
+        val totals = directory.groupingBy { it.status }.eachCount()
+        val saved = totals[AnimeDownloadStatus.COMPLETED] ?: 0
+        listOf(directory.size, directory.size - saved, saved,
+            totals[AnimeDownloadStatus.FAILED] ?: 0, totals[AnimeDownloadStatus.PAUSED] ?: 0)
     }
     val rows = remember(directory, filter) {
-        directory.filter { entry ->
-            when (filter) {
-                1 -> entry.status != AnimeDownloadStatus.COMPLETED
-                2 -> entry.status == AnimeDownloadStatus.COMPLETED
-                3 -> entry.status == AnimeDownloadStatus.FAILED
-                else -> true
-            }
-        }.sortedByDescending { it.createdAt }
+        if (filter == AnimeDownloadFilter.ALL) directory else directory.filter { filter.includes(it.status) }
     }
-    val downloadGroups = remember(rows) { rows.groupBy(AnimeDownloadListItem::subjectId) }
-    val selectedWork = selectedSubjectId?.takeIf(downloadGroups::containsKey)
+    val downloadGroups = remember(rows) { rows.groupBy { it.subject.id } }
+    // Keep a selected work scoped even on rotation or when its last matching task completes.
+    val selectedWork = selectedSubjectId.takeIf { exactSaved == null }
+    val shownRows = remember(rows, selectedWork, savedViewKey) {
+        when {
+            exactSaved != null -> directory.filter { it.id == exactSaved.id }
+            selectedWork != null -> downloadGroups[selectedWork].orEmpty()
+            else -> rows
+        }
+    }
+    val shownGroups = remember(shownRows, downloadGroups) {
+        if (shownRows === rows) downloadGroups else shownRows.groupBy { it.subject.id }
+    }
+    val collapsible = remember(shownGroups, filter, selectedWork) {
+        if (selectedWork != null || filter == AnimeDownloadFilter.FAILED || filter == AnimeDownloadFilter.PAUSED) emptySet()
+        else shownGroups.filterValues { it.size > 1 }.keys
+    }
+    val folded = remember(collapsedSubjects) { collapsedSubjects.toSet() }
     val versionsByDownload = remember(enhancement.entries) { enhancement.entries.groupBy { it.downloadId } }
-    val readyRows = remember(rows) { rows.filter { it.status == AnimeDownloadStatus.COMPLETED } }
+    fun showAll() {
+        filterIndex = AnimeDownloadFilter.ALL.ordinal
+        selectedSubjectId = null
+        exactSavedReceipt = null
+    }
     Column(modifier.fillMaxWidth()) {
         val target = enhancementTarget
         if (target != null) {
@@ -141,7 +189,9 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                 }
             }, modifier = Modifier.weight(1f, fill = false))
         } else if (removal != null) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+            val current = entriesById[removal.id]
+            val unchanged = current != null && current.taskGeneration == removal.taskGeneration && current.status == removal.status
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     AnimePoster(removal.subject, Modifier.width(40.dp).height(58.dp))
@@ -152,10 +202,12 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                             animeEpisodeSubtitle(removal.episode)).joinToString(" · "))
                     }
                 }
-                Text("移除这集的下载任务与本地视频。", style = MaterialTheme.typography.bodyMedium)
+                val size = removal.downloadedBytes.takeIf { it > 0L }?.let { "（${animeDownloadBytes(it)}）" }.orEmpty()
+                Text(if (unchanged) "移除这集的下载任务与本地视频$size。" else "下载状态已变化，请返回列表重新选择。",
+                    style = MaterialTheme.typography.bodyMedium)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    MotionTextButton(onClick = { removing = null }, modifier = Modifier.heightIn(min = 48.dp)) { Text("取消") }
-                    MotionButton(onClick = { controller.removeDownload(removal.id); removing = null },
+                    MotionTextButton(onClick = { removing = null }, modifier = Modifier.heightIn(min = 48.dp)) { Text(if (unchanged) "取消" else "返回列表") }
+                    if (unchanged) MotionButton(onClick = { controller.removeShownDownload(removal); removing = null },
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
                             contentColor = MaterialTheme.colorScheme.onError)) { Text("移除下载") }
@@ -168,22 +220,56 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                     Text("已下载原片", style = MaterialTheme.typography.titleSmall)
                     AnimeQuietLabel("没有重复创建下载。可在本集菜单中手动增强。")
                 }
-                MotionTextButton(onClick = { exactSavedReceipt = null }, modifier = Modifier.heightIn(min = 44.dp)) {
+                MotionTextButton(onClick = ::showAll, modifier = Modifier.heightIn(min = 44.dp)) {
                     Text("查看全部")
                 }
             } else Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                CollectionTabs(listOf("全部", "待完成", "可离线", "失败"), filter,
-                    { filter = it; selectedSubjectId = null }, Modifier.weight(1f),
+                CollectionTabs(AnimeDownloadFilter.entries.map { it.title }, filter.ordinal,
+                    { filterIndex = it; selectedSubjectId = null }, Modifier.weight(1f),
                     enabled = !actionsPresent, counts = counts, unit = "集",
-                    descriptions = listOf("全部下载", "待完成", "可离线", "下载失败"))
+                    descriptions = listOf("全部下载", "未完成", "已下载", "下载失败", "已暂停"))
                 Box {
-                    MotionIconButton(onClick = { actionsOpen = true }, enabled = !actionsPresent,
+                    MotionIconButton(onClick = {
+                        // Capture only the items under this menu at opening, never later arrivals.
+                        val live = entriesById
+                        menuTargets = AnimeDownloadActions(shownRows.mapNotNull { item ->
+                            live[item.id]?.takeIf(item::owns)
+                        }, selectedWork)
+                        actionsOpen = true
+                    }, enabled = !actionsPresent && !actionsOpen,
                         modifier = Modifier.size(44.dp), tooltip = "下载选项") {
                         Icon(Icons.Outlined.MoreHoriz, "下载选项", Modifier.size(20.dp))
                     }
                     CompactGlassPopover(actionsOpen, backdrop, onDismiss = { actionsOpen = false },
-                        actionNavigation = true, onPresenceChange = { actionsPresent = it }) {
+                        actionNavigation = true, onPresenceChange = {
+                            actionsPresent = it
+                            if (!it) menuTargets = null
+                        }) {
+                        val downloads = queue.value
+                        menuTargets?.let { targets ->
+                            if (targets.paused.isNotEmpty() || targets.failed.isNotEmpty() || targets.saved.isNotEmpty()) {
+                                targets.scope?.let { name ->
+                                    Text(name, Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                                }
+                            }
+                            if (targets.paused.isNotEmpty()) CompactMenuAction(Icons.Outlined.PlayArrow,
+                                "继续已暂停的 ${targets.paused.size} 集") {
+                                actionsOpen = false
+                                controller.resumeShownDownloads(targets.paused)
+                            }
+                            if (targets.failed.isNotEmpty()) CompactMenuAction(Icons.Outlined.Refresh,
+                                "重试失败的 ${targets.failed.size} 集") {
+                                actionsOpen = false
+                                controller.resumeShownDownloads(targets.failed)
+                            }
+                            if (targets.saved.isNotEmpty()) CompactMenuAction(Icons.Outlined.AutoAwesome,
+                                "增强已下载的 ${targets.saved.size} 集") {
+                                actionsOpen = false
+                                controller.enhanceShownDownloads(targets.saved)
+                            }
+                        }
                         AnimeQuietLabel(when {
                             controller.downloads.capabilities.systemBackgroundExecution -> "Android 可在后台继续下载。"
                             controller.downloads.capabilities.processBackgroundExecution -> "窗口在后台可继续下载，退出后可手动续传。"
@@ -195,7 +281,7 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                         }
                         Text("同时下载剧集", Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                             style = MaterialTheme.typography.titleSmall)
-                        AnimeQuietLabel("执行中 $running 集 · 排队 $waiting 集",
+                        AnimeQuietLabel("全部任务 · 执行中 $running 集 · 排队 $waiting 集",
                             Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
                         for (limit in animeDownloadParallelismChoices) {
                             ActionMenuRow(ActionMenuEntry(
@@ -223,18 +309,20 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                         }
                         AnimeQuietLabel("离线媒体传输任务总上限 $ANIME_MEDIA_TRANSFER_LIMIT；下次 HLS 下载或继续时生效。普通视频文件仍不分段。",
                             Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                        if (readyRows.isNotEmpty()) {
-                            CompactMenuAction(Icons.Outlined.AutoAwesome, "增强此分类全部作品的已下载剧集（${readyRows.size}）", onClick = {
-                                actionsOpen = false
-                                readyRows.forEach { controller.enhanceDownload(it.id) }
-                            })
-                        }
                     }
                 }
             }
             AnimePaneLayout(modifier = Modifier.weight(1f, fill = false), railWidth = 208.dp,
                 selectionKey = savedViewKey ?: (filter to selectedWork),
-                minimumWidth = 716.dp, showSidebar = exactSaved == null && downloadGroups.size > 1, sidebar = {
+                minimumWidth = 716.dp, showSidebar = exactSaved == null && downloadGroups.size > 1,
+                compactHeader = {
+                    if (selectedWork != null) MotionTextButton(onClick = { selectedSubjectId = null },
+                        modifier = Modifier.padding(start = 8.dp).heightIn(min = 44.dp), enabled = !actionsPresent) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("全部番剧")
+                    }
+                }, sidebar = {
                     AnimeScrollableList(Modifier.fillMaxSize(), userScrollEnabled = !actionsPresent,
                         contentPadding = PaddingValues(vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         item(key = "all") {
@@ -243,58 +331,76 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                         }
                         downloadGroups.forEach { (subjectId, episodes) ->
                             item(key = "work:$subjectId") {
-                                AnimePaneChoice(entriesById.getValue(episodes.first().id).subject.title, selectedWork == subjectId,
+                                AnimePaneChoice(episodes.first().subject.title, selectedWork == subjectId,
                                     { selectedSubjectId = subjectId }, detail = "${episodes.size} 集", enabled = !actionsPresent)
                             }
                         }
                     }
                 }) { wide ->
-                val groupId = selectedWork.takeIf { wide && exactSaved == null }
-                val shownGroups = if (exactSaved != null) mapOf(exactSaved.subject.id to directory.filter { it.id == exactSaved.id })
-                    else if (groupId == null) downloadGroups else downloadGroups.filterKeys { it == groupId }
-                val positionKey = savedViewKey ?: if (groupId == null) filter else "$filter:$groupId"
+                val positionKey = savedViewKey ?: if (selectedWork == null) filter.ordinal else "${filter.ordinal}:$selectedWork"
                 positions.SaveableStateProvider(positionKey) {
                     val scroll = rememberLazyListState()
                     AnimeScrollableList(Modifier.fillMaxWidth().motionInputGate(!actionsPresent), state = scroll,
                         userScrollEnabled = !actionsPresent, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        downloads.readIssue?.let { issue ->
+                        readIssue?.let { issue ->
                             item(key = "download-read-issue") {
                                 when (issue) {
                                     is AnimeDownloadReadIssue.Unavailable -> AnimeDiscoveryInlineStatus(
                                         "无法读取已有离线记录", showIssue = true,
                                         detail = issue.detail + "\n现有列表可能不完整。")
                                     AnimeDownloadReadIssue.Partial -> AnimeDiscoveryInlineStatus(
-                                        if (rows.isEmpty()) "无法确认此分类是否为空" else "部分下载记录暂不可读",
+                                        if (shownRows.isEmpty()) "无法确认此分类是否为空" else "部分下载记录暂不可读",
                                         showIssue = true, detail = "未能读取的记录暂不显示，原有离线文件未因读取失败而删除。")
                                 }
                             }
                         }
-                        downloads.notice?.let { notice ->
+                        notice?.let { notice ->
                             item(key = "download-notice") { AnimeDiscoveryInlineStatus(notice) }
                         }
                         enhancement.notice?.let { notice ->
                             item(key = "enhancement-notice") { AnimeDiscoveryInlineStatus(notice) }
                         }
                         when {
-                            exactSaved == null && downloads.loading && rows.isEmpty() -> item(key = "loading") {
+                            exactSaved == null && loading && shownRows.isEmpty() -> item(key = "loading") {
                                 AnimeMessage("正在读取下载任务", icon = Icons.Outlined.Download)
                             }
-                            exactSaved == null && rows.isEmpty() && downloads.readIssue == null -> item(key = "empty") {
-                                val (title, detail) = when (filter) {
-                                    1 -> "没有待完成的下载" to null
-                                    2 -> "还没有可离线观看的剧集" to "下载完成的剧集会出现在这里。"
-                                    3 -> "没有失败的下载" to "重试后的任务可以在待完成中查看。"
+                            exactSaved == null && shownRows.isEmpty() && readIssue == null -> item(key = "empty") {
+                                val (title, detail) = when {
+                                    selectedWork != null -> "这部番剧暂无符合条件的下载" to null
+                                    filter == AnimeDownloadFilter.UNFINISHED -> "没有未完成的下载" to null
+                                    filter == AnimeDownloadFilter.SAVED -> "还没有可离线观看的剧集" to "下载完成的剧集会出现在这里。"
+                                    filter == AnimeDownloadFilter.FAILED -> "没有失败的下载" to "重试后的任务可以在未完成中查看。"
+                                    filter == AnimeDownloadFilter.PAUSED -> "没有暂停的下载" to null
                                     else -> "还没有离线下载" to "在播放器设置中选择下载当前集。"
                                 }
-                                AnimeMessage(title, detail, icon = Icons.Outlined.Download)
+                                val reset = selectedWork != null || filter != AnimeDownloadFilter.ALL
+                                AnimeMessage(title, detail, icon = Icons.Outlined.Download,
+                                    action = if (reset) "查看全部下载" else null, onAction = ::showAll)
+                            }
+                        }
+                        if (shownGroups.size > 1) item(key = "overview", contentType = "overview") {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("${shownGroups.size} 部 · ${shownRows.size} 集", Modifier.weight(1f),
+                                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (collapsible.isNotEmpty()) {
+                                    val closed = folded.containsAll(collapsible)
+                                    val label = if (closed) "展开全部" else "收起全部"
+                                    MotionIconButton(onClick = {
+                                        collapsedSubjects = if (closed) (folded - collapsible).toList()
+                                            else (folded + collapsible).toList()
+                                    }, modifier = Modifier.size(44.dp), tooltip = label, enabled = !actionsPresent) {
+                                        Icon(if (closed) Icons.Outlined.ExpandMore else Icons.Outlined.ExpandLess,
+                                            label, Modifier.size(20.dp))
+                                    }
+                                }
                             }
                         }
                         shownGroups.forEach { (subjectId, episodes) ->
-                            val canCollapse = filter != 3 && groupId == null && episodes.size > 1
-                            val expanded = !canCollapse || subjectId !in collapsedSubjects
+                            val canCollapse = subjectId in collapsible
+                            val expanded = !canCollapse || subjectId !in folded
                             item(key = "work:$subjectId") {
-                                val subject = entriesById.getValue(episodes.first().id).subject
+                                val subject = episodes.first().subject
                                 val disclosure = if (!canCollapse) Modifier else Modifier
                                     .clip(RoundedCornerShape(10.dp))
                                     .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
@@ -313,30 +419,41 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                                         val saved = episodes.count { it.status == AnimeDownloadStatus.COMPLETED }
                                         val running = episodes.count { it.status == AnimeDownloadStatus.DOWNLOADING }
                                         val failed = episodes.count { it.status == AnimeDownloadStatus.FAILED }
+                                        val paused = episodes.count { it.status == AnimeDownloadStatus.PAUSED }
                                         AnimeQuietLabel(listOfNotNull(when (filter) {
-                                            1 -> "${episodes.size} 集待完成"
-                                            2 -> "$saved 集可离线"
-                                            3 -> "$failed 集下载失败"
-                                            else -> "$saved / ${episodes.size} 集可离线"
+                                            AnimeDownloadFilter.UNFINISHED -> "${episodes.size} 集未完成"
+                                            AnimeDownloadFilter.SAVED -> "$saved 集可离线"
+                                            AnimeDownloadFilter.FAILED -> "$failed 集下载失败"
+                                            AnimeDownloadFilter.PAUSED -> "${episodes.size} 集已暂停"
+                                            AnimeDownloadFilter.ALL -> "$saved / ${episodes.size} 集可离线"
                                         }, running.takeIf { it > 0 }?.let { "$it 集下载中" },
-                                            failed.takeIf { filter != 3 && it > 0 }?.let { "$it 集失败" }).joinToString(" · "))
+                                            paused.takeIf { filter != AnimeDownloadFilter.PAUSED && it > 0 }?.let { "$it 集暂停" },
+                                            failed.takeIf { filter != AnimeDownloadFilter.FAILED && it > 0 }?.let { "$it 集失败" }).joinToString(" · "))
                                     }
                                     if (canCollapse) Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
                                         null, Modifier.padding(end = 10.dp).size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                             if (expanded) items(episodes, key = { "download:${it.id}" }, contentType = { "episode" }) { item ->
-                                val entry = entriesById.getValue(item.id)
-                                AnimeDownloadRow(entry, screen, backdrop, onPlay = { onPlay(AnimeDownloadSelection(entry.id)) },
-                                    onPause = { controller.pauseDownload(entry.id) }, onResume = { controller.resumeDownload(entry.id) },
-                                    onRemove = { removing = entry.id }, versions = versionsByDownload[entry.id].orEmpty()
+                                val row by remember(queue, item) {
+                                    derivedStateOf(structuralEqualityPolicy()) { entriesById[item.id]?.takeIf(item::owns) }
+                                }
+                                val entry = row ?: return@items
+                                fun play(versionId: String? = null, originalOnly: Boolean = false) {
+                                    val generation = entry.completedGeneration ?: return
+                                    onPlay(AnimeDownloadSelection(entry.id, generation, versionId, originalOnly))
+                                }
+                                AnimeDownloadRow(entry, screen, backdrop, onPlay = { play() },
+                                    onPause = { controller.pauseShownDownload(entry) },
+                                    onResume = { controller.resumeShownDownloads(listOf(entry)) },
+                                    onRemove = { removing = entry }, versions = versionsByDownload[entry.id].orEmpty()
                                         .filter { it.belongsToOriginal(entry) },
-                                    onEnhance = { controller.enhanceDownload(entry.id) },
+                                    onEnhance = { controller.enhanceShownDownloads(listOf(entry)) },
                                     onChooseEnhancement = { generation ->
                                         enhancementTarget = AnimeSavedEnhancementTarget(entry.id, generation)
                                     },
-                                    onOriginal = { onPlay(AnimeDownloadSelection(entry.id, originalOnly = true)) },
-                                    onPlayVersion = { onPlay(AnimeDownloadSelection(entry.id, versionId = it)) },
+                                    onOriginal = { play(originalOnly = true) },
+                                    onPlayVersion = { play(versionId = it) },
                                     onPauseVersion = controller.enhancements::pause, onResumeVersion = controller.enhancements::resume,
                                     onCancelVersion = controller.enhancements::cancelVersion,
                                     onRemoveVersion = { controller.enhancements.removeVersion(it) })
@@ -407,12 +524,12 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
     onPlayVersion: (String) -> Unit, onPauseVersion: (String) -> Unit, onResumeVersion: (String) -> Unit,
     onCancelVersion: (VideoEnhancementVersion) -> Unit, onRemoveVersion: (VideoEnhancementVersion) -> Unit) {
     val completed = entry.status == AnimeDownloadStatus.COMPLETED
-    var menu by remember(entry.id, completed) { mutableStateOf(false) }
+    var menu by remember(entry.id, entry.taskGeneration, entry.status) { mutableStateOf(false) }
     var menuPresent by remember(entry.id) { mutableStateOf(false) }
-    var removeRequested by remember(entry.id) { mutableStateOf(false) }
-    var originalRequested by remember(entry.id) { mutableStateOf(false) }
-    var requestedEnhancementGeneration by remember(entry.id) { mutableStateOf<String?>(null) }
-    var versionsExpanded by rememberSaveable(entry.id) { mutableStateOf(false) }
+    var removeRequested by remember(entry.id, entry.taskGeneration, entry.status) { mutableStateOf(false) }
+    var originalRequested by remember(entry.id, entry.taskGeneration, completed) { mutableStateOf(false) }
+    var requestedEnhancementGeneration by remember(entry.id, entry.taskGeneration, completed) { mutableStateOf<String?>(null) }
+    var versionsExpanded by rememberSaveable(entry.id, entry.taskGeneration) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     val retired = isRetiredAnimeSource(entry.sourceId)
@@ -529,7 +646,7 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
             animeDownloadBytes(entry.downloadedBytes) + " / " + animeDownloadBytes(total)
         } else entry.downloadedBytes.takeIf { it > 0L }?.let(::animeDownloadBytes)
         val progressLabel = listOfNotNull(
-        total?.takeIf { !completed }?.let { "${dev.mangaflow.ui.measuredTransferPercent(entry.downloadedBytes, it)}%" },
+            total?.takeIf { !completed }?.let { "${dev.mangaflow.ui.measuredTransferPercent(entry.downloadedBytes, it)}%" },
             sizeLabel,
             files?.let { "${entry.completedFiles} / $it 个文件" },
         ).joinToString(" · ")
