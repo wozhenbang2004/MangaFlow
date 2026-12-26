@@ -43,6 +43,9 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
     private val active = atomic(restoreWenku())
     private val mutableWenkuProfile = MutableStateFlow(active.value?.profile)
     val wenku8Profile = mutableWenkuProfile.asStateFlow()
+    // A new login can refresh the same user account. Never use a cookie as a cache key.
+    private val mutableSessionRevision = MutableStateFlow(0L)
+    val wenkuRevision = mutableSessionRevision.asStateFlow()
 
     internal fun wenkuRequestAuth(url: HttpUrl): NovelWebsiteRequestAuth? {
         if (!url.isHttps || url.host != root.host || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty() ||
@@ -71,6 +74,7 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
                 writeSecret(context, WENKU_SECRET, JSONObject().put("userInfo", userInfo).put("sessionId", sessionId)
                     .put("userId", profile.userId).put("displayName", profile.displayName).toString())
                 active.value = ready
+                mutableSessionRevision.value++
                 mutableWenkuProfile.value = profile
                 profile
             }
@@ -80,6 +84,7 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
         mutation.withLock {
             deleteSecret(context, WENKU_SECRET)
             active.value = null
+            mutableSessionRevision.value++
             mutableWenkuProfile.value = null
         }
     }

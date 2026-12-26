@@ -1,6 +1,7 @@
 package dev.mangaflow.anime.downloads
 
 import dev.mangaflow.anime.AnimeEpisode
+import dev.mangaflow.anime.AnimeEpisodeKind
 import dev.mangaflow.anime.AnimePlaybackAsset
 import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.anime.player.AnimeLocalMedia

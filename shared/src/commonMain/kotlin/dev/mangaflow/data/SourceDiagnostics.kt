@@ -45,6 +45,34 @@ internal fun sourceFailureSummary(stage: SourceStage, failure: Exception): Sourc
     return SourceFailureSummary(type, stage.label + " · " + type.label + code)
 }
 
+/** Search errors are cached and may be copied from the provider list. Keep them free of
+ * transport text (which can contain query strings, signed URLs and account details). */
+internal fun searchFailureMessage(failure: Exception): String {
+    val response = failure as? SourceException
+    val status = response?.httpStatus
+    val retry = response?.retryAfterSeconds ?: 0L
+    val summary = sourceFailureSummary(SourceStage.SEARCH, failure)
+    return when {
+        failure is TimeoutCancellationException || failure.message.orEmpty().contains("超时") ->
+            "查询超时，请稍后重试。"
+        summary.kind == SourceFailureKind.LOGIN -> "需要登录，请在来源设置中检查账号。"
+        status == 403 -> "站点拒绝访问，请检查授权或到原站确认访问要求。"
+        status == 503 -> if (retry in 1L..86_400L)
+            "站点繁忙，建议间隔 $retry 秒再试。" else "站点繁忙，请稍后重试。"
+        status == 209 || status == 210 -> "站点要求额外确认，请查看原站提示。"
+        status == 429 || retry > 0L -> if (retry in 1L..86_400L)
+            "站点限制请求频率，建议间隔 $retry 秒再试。" else "站点限制请求频率，请稍后重试。"
+        status != null && status in 400..599 -> "站点暂时无法响应（HTTP $status），请稍后重试。"
+        summary.kind == SourceFailureKind.NETWORK -> "连接失败，请检查网络或来源线路。"
+        summary.kind == SourceFailureKind.PARSING -> "站点返回的内容无法解析，可先查看其他来源。"
+        response?.message == "普通漫画区没有已启用的来源" -> "请先在普通漫画区启用至少一个来源。"
+        failure is IllegalArgumentException && failure.message == "请输入 1–120 个字的搜索内容或选择标签。" ->
+            "请输入 1–120 个字或选择标签。"
+        summary.kind == SourceFailureKind.UNSUPPORTED -> "该来源暂不支持此检索条件。"
+        else -> "暂时无法读取搜索结果，请稍后重试。"
+    }
+}
+
 /** Contains only redacted operation summaries, never request bodies, URLs, credentials or cookies. */
 internal class SourceDiagnostics {
     private val sequence = atomic(0L)

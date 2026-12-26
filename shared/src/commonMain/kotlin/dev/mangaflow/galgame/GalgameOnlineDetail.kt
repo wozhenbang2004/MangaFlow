@@ -9,7 +9,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -40,6 +39,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -61,6 +61,7 @@ import androidx.lifecycle.compose.currentStateAsState
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.ui.ManagementProgressTrack
+import dev.mangaflow.ui.SearchProviderLine
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.LocalMotionKeyboardFocus
 import dev.mangaflow.ui.motion.MotionButton
@@ -564,28 +565,42 @@ private fun GalSourceChoices(
     val identity = GalSourceIdentity(anchor.stageId, anchor.vndbId, anchor.bangumiId, anchor.title, anchor.aliases)
     val looking = visit.findingSources
     val related = if (visit.matchIdentity == identity) visit.sourceMatches else emptyMap()
-    var retry by remember(anchor.stageId) { mutableStateOf(0) }
-    var retryProvider by remember(anchor.stageId) { mutableStateOf<GalSource?>(null) }
+    val retry = remember(visit, identity) { mutableStateMapOf<GalSource, Boolean>() }
     val targets = remember(enabledSources, known) {
         val knownProviders = known.mapTo(mutableSetOf(), GalOnlineGame::source)
         enabledSources.filterNot { it in knownProviders }
     }
-    LaunchedEffect(looking, active, identity, targets, retry) {
-        if (!looking || !active) return@LaunchedEffect
-        if (visit.matchIdentity != identity) {
+    if (looking && active && visit.matchIdentity != identity) {
+        LaunchedEffect(visit, identity) {
             visit.sourceMatches = emptyMap()
             visit.matchIdentity = identity
         }
-        val allowed = targets.filter { it !in related || it == retryProvider }
-        retryProvider?.let { visit.sourceMatches = visit.sourceMatches - it }
-        retryProvider = null
-        if (allowed.isNotEmpty()) browseRelatedGalSources(context, anchor, allowed) { provider, result ->
-            if (visit.matchIdentity == identity && provider in allowed) {
-                visit.sourceMatches = visit.sourceMatches + (provider to result)
+    }
+    // Keep each outstanding site independent from changes to its siblings, including
+    // catalogue responses arriving while this panel is open and per-site retries.
+    if (looking && active && visit.matchIdentity == identity) for (provider in targets) key(provider) {
+        val refreshing = retry[provider] == true
+        LaunchedEffect(visit, identity, refreshing) {
+            val prior = visit.sourceMatches[provider]
+            if (prior != null && !refreshing) return@LaunchedEffect
+            val result = readRelatedGalSource(context, anchor, provider)
+            currentCoroutineContext().ensureActive()
+            if (visit.matchIdentity == identity) {
+                val visible = if (result.error != null && !result.needsAuthorization && prior != null &&
+                    result.confirmed.isEmpty() && result.candidates.isEmpty()) {
+                    result.copy(candidates = prior.candidates)
+                } else result
+                visit.sourceMatches = visit.sourceMatches + (provider to visible)
+                retry.remove(provider)
             }
         }
     }
-    val results = remember(related, targets) { related.filterKeys { it in targets } }
+    val results = remember(related, targets) {
+        // Stable source order prevents candidates jumping around after a delayed response.
+        buildMap<GalSource, GalRelatedResults> {
+            targets.forEach { provider -> related[provider]?.let { put(provider, it) } }
+        }
+    }
     val available = remember(known, results) {
         (known + results.values.flatMap(GalRelatedResults::confirmed)).distinctBy(GalOnlineGame::stageId)
             .sortedWith(compareBy<GalOnlineGame> { it.source.ordinal }.thenBy { it.title })
@@ -624,8 +639,21 @@ private fun GalSourceChoices(
         Text(if (looking) "收起跨站搜索" else "跨站找资源 · ${targets.size} 个来源")
     }
     if (!looking || targets.isEmpty()) return
-    if (results.size < targets.size) Text("正在核对其他来源 · ${results.size} / ${targets.size}",
-        style = MaterialTheme.typography.bodySmall)
+    val finished = targets.count { it in results && it !in retry }
+    val failed = results.filter { (provider, result) -> result.error != null && provider !in retry }
+    val retryable = failed.filterValues { !it.needsAuthorization }
+    val matched = results.values.count { it.confirmed.isNotEmpty() }
+    val summary = listOfNotNull(
+        if (finished < targets.size) "已核对 $finished / ${targets.size}" else "已核对 $finished 个来源",
+        "$matched 个匹配".takeIf { matched > 0 },
+        "${failed.size} 个异常".takeIf { failed.isNotEmpty() },
+    ).joinToString(" · ")
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+        Text(summary, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        if (retryable.size > 1) MotionTextButton(onClick = {
+            retryable.keys.forEach { retry[it] = true }
+        }, enabled = active) { Text("重试 ${retryable.size} 个失败来源") }
+    }
     val possible = remember(results, available, game.stageId) {
         val seen = available.mapTo(mutableSetOf(), GalOnlineGame::stageId)
         seen.add(game.stageId)
@@ -635,10 +663,26 @@ private fun GalSourceChoices(
         Text("待核对的条目", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
         for (candidate in possible) Origin(candidate, confirmed = false)
     }
-    for ((provider, result) in results) if (result.error != null) {
-        MotionTextButton(onClick = { retryProvider = provider; retry++ }, enabled = active) { Text("${provider.title} · 重试") }
+    for ((provider, result) in results) key("status:${provider.name}") {
+        val problem = result.error
+        val hint = result.hint
+        if (problem != null) {
+            val status = when {
+                provider in retry -> "核对中…"
+                result.needsAuthorization -> "请到来源设置更新授权"
+                result.candidates.isNotEmpty() -> "待核对 · 已保留候选"
+                else -> "暂未完成"
+            }
+            SearchProviderLine(provider.title, status, problem,
+                onRetry = if (active && provider !in retry && !result.needsAuthorization)
+                    ({ retry[provider] = true }) else null, actionLabel = "重试") {
+                Icon(Icons.Outlined.Language, null, Modifier.size(17.dp), tint = colors.error)
+            }
+        } else if (hint != null) {
+            Text("${provider.title} · $hint", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
     }
-    if (results.size == targets.size && results.values.none { it.error != null } &&
+    if (finished == targets.size && results.values.none { it.error != null || it.hint != null } &&
         available.size <= 1 && possible.isEmpty() && game.stageId == anchor.stageId) {
         Text("其他来源暂未找到匹配条目。", style = MaterialTheme.typography.bodySmall)
     }

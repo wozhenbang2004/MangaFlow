@@ -280,7 +280,8 @@ internal class PublicNovelWeb(
             if (auth != null && !auth.current()) throw NovelAccessException("$label 账号已切换，请重新读取。")
             response.text
         } catch (error: SourceException) {
-            if (error.httpStatus == 401 || error.httpStatus == 403) {
+            if (error.httpStatus == 401) throw NovelAccessException("$label 要求在原站登录。", signInRequired = true)
+            if (error.httpStatus == 403) {
                 throw NovelAccessException("$label 暂时拒绝访问，请查看原站提示。")
             }
             throw error
@@ -296,7 +297,7 @@ internal class PublicNovelWeb(
                 doc.selectFirst("#challenge-form, #cf-challenge-running") != null
             ) throw NovelAccessException("$label 要求在原站完成访问验证。")
             if (title.trim() in setOf("会员登录", "會員登錄", "用户登录", "用戶登錄", "会员登陆", "请先登录")) {
-                throw NovelAccessException("$label 要求在原站登录。")
+                throw NovelAccessException("$label 要求在原站登录。", signInRequired = true)
             }
             doc
         }

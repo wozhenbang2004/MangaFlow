@@ -607,7 +607,7 @@ private fun AnimeWorkspaceContent(
             (if (matchingReference) referenceResults else titleResults).requestScrollToItem(0)
         }
         if (userSubmission && !matchingReference && previous.query == next && watchingShares) shareRefresh++
-        if (userSubmission && !matchingReference) controller.search(next, indexOnly = false, provider = provider)
+        if (userSubmission) controller.search(next, indexOnly = matchingReference, provider = provider)
         else controller.searchWithoutHistory(next, indexOnly = matchingReference, provider = provider)
     }
     fun openTagSearch() {
@@ -1417,7 +1417,9 @@ private fun AnimeWorkspaceContent(
                     // The ordinary manga search follows incrementally inserted exact hits only
                     // while the reader has not deliberately taken over the viewport.
                     LaunchedEffect(firstKey, search.query, followSearchStart) {
-                        if (followSearchStart && !searchScroll.isScrollInProgress) searchScroll.requestScrollToItem(0)
+                        if (followSearchStart && !searchScroll.isScrollInProgress &&
+                            searchScroll.firstVisibleItemIndex == 0 && searchScroll.firstVisibleItemScrollOffset == 0)
+                            searchScroll.requestScrollToItem(0)
                     }
                 }
                 val desktop = platformKind == PlatformKind.DESKTOP
@@ -1452,20 +1454,24 @@ private fun AnimeWorkspaceContent(
                 val focusTarget = animeResultReturnFocus(returning, search, searchScroll, twoColumns, headingCount) {
                     if (resultVisit === it) resultVisit = null
                 }
-                val previousColumns = remember(searchScroll, search.query) { mutableStateOf(twoColumns) }
-                val anchor = remember(twoColumns, searchScroll, search.query, ownsResults, headingCount) {
-                    if (!ownsResults || returning != null || previousColumns.value == twoColumns) null else {
-                        val first = searchScroll.layoutInfo.visibleItemsInfo.firstOrNull { it.index == searchScroll.firstVisibleItemIndex }
-                        val index = search.groups.indexOfFirst { it.key == first?.key }
-                        if (index < 0) null else {
-                            val columns = if (twoColumns) 2 else 1
-                            (headingCount + index / columns) to searchScroll.firstVisibleItemScrollOffset
+                // LazyColumn pairs use the left card's key. A late exact match can
+                // move that key to a right-hand slot, where lazy key anchoring alone
+                // loses it. Capture the current work before measuring the new pairs.
+                val anchor = remember(searchScroll, search.query, ownsResults, headingCount, twoColumns, search.groups) {
+                    if (!ownsResults || returning != null || searchScroll.isScrollInProgress) null else {
+                        val first = searchScroll.firstVisibleItemIndex
+                        val key = searchScroll.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.key
+                        val columns = if (twoColumns) 2 else 1
+                        val expected = search.groups.getOrNull((first - headingCount) * columns)?.key
+                        if (key == null || key == expected || first < headingCount) null else {
+                            val index = search.groups.indexOfFirst { it.key == key }
+                            if (index < 0) null else (headingCount + index / columns) to searchScroll.firstVisibleItemScrollOffset
                         }
                     }
                 }
-                if (ownsResults) LaunchedEffect(twoColumns, searchScroll, search.query) {
-                    previousColumns.value = twoColumns
-                    anchor?.let { (row, offset) -> searchScroll.requestScrollToItem(row, offset) }
+                if (anchor != null) LaunchedEffect(anchor, searchScroll, search.groups) {
+                    if (returning == null && !searchScroll.isScrollInProgress)
+                        searchScroll.requestScrollToItem(anchor.first, anchor.second)
                 }
                 val searchFocus = LocalDesktopSearchFocus.current
                 // A short draft must never clamp the last submitted result list on either platform.

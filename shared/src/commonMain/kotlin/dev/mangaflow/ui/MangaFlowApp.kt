@@ -1906,7 +1906,8 @@ private fun MangaFlowContent(
                         backdrop = drawerBackdrop, onSearchTag = openScopedTagSearch,
                         onPresenceChange = onPresence, onOpenSourceAccount = recoverProfileAccount) } } else null,
                     maxHeight = panelHeight, repository = model.repository, onRefresh = browseActions::refresh,
-                    onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore, onOpen = open,
+                    onRetry = browseActions::retryBrowse, onRetrySource = browseActions::retrySearchSource,
+                    onMore = browseActions::loadMore, onOpen = open,
                     onTarget = { browseActions.setSearchTarget(SearchTarget.TAG) }, onTag = browseActions::toggleSearchTag,
                     onRetryTags = browseActions::retrySearchTags, tagsOnly = true, onTagQuery = browseActions::setQuery,
                     history = if (desktop && !restrictedMode) ordinaryHistory else emptyList(),
@@ -3652,6 +3653,7 @@ private fun MangaFlowContent(
                                         ) }) else null,
                                         onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
                                         onTarget = browseActions::setSearchTarget, onTag = browseActions::toggleSearchTag,
+                                        onRetrySource = browseActions::retrySearchSource,
                                         onRetryTags = browseActions::retrySearchTags, onOpen = ::openResult,
                                     )
                                 }

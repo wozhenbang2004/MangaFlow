@@ -46,6 +46,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckBox
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -120,6 +121,8 @@ import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.BrowseTabs
+import dev.mangaflow.ui.CatalogueState
+import dev.mangaflow.ui.SearchProviderLine
 import dev.mangaflow.ui.CompactSearchResumeButton
 import dev.mangaflow.ui.CompactSearchWorkLayout
 import dev.mangaflow.ui.DesktopPageHeading
@@ -330,6 +333,7 @@ internal fun NovelBrowsePane(
     state: NovelBrowseState,
     onOpen: (NovelBook, List<NovelBook>) -> Unit,
     onRetry: (String) -> Unit,
+    onSourceAccount: () -> Unit,
     onLoadMore: (manual: Boolean) -> Unit,
     onRefresh: () -> Unit,
     onNavigation: @Composable () -> Unit,
@@ -394,7 +398,7 @@ internal fun NovelBrowsePane(
             sourcesOpen = false
             focusInput = true
             editing = true
-            editorFocus = searchRequest
+            editorFocus++
             onSearchRequestHandled(searchRequest)
         }
     }
@@ -437,6 +441,13 @@ internal fun NovelBrowsePane(
         focusInput = false
         keyboard?.hide()
         focus.clearFocus(force = true)
+    }
+    fun editSearch() {
+        if (active && !blocked) {
+            focusInput = true
+            editing = true
+            editorFocus++
+        }
     }
     fun submit(value: String) {
         val submitted = value.trim()
@@ -599,7 +610,8 @@ internal fun NovelBrowsePane(
                                 searchAnchor = anchor, onChooseEdition = { if (browseActive) chooseEdition(it) },
                                 onOpen = { if (browseActive) openGroup(it) }, onResume = { if (browseActive) resumeResult(it) },
                                 onLoadMore = { if (browseActive) onLoadMore(it) }, onSources = { if (browseActive) sourcesOpen = true },
-                                onRefresh = onRefresh, selectedUnavailable = selectedUnavailable,
+                                onRefresh = onRefresh, selectedUnavailable = selectedUnavailable, onRetry = onRetry,
+                                onEditQuery = ::editSearch, filtered = selectedSources.isNotEmpty(),
                                 searchTerm = scene.term, latest = !scene.searching && tab == NovelTab.LATEST,
                                 selectedResult = scene.selected.takeIf { scene.searching },
                                 onResetSources = onResetSources, arrival = arrival,
@@ -639,7 +651,7 @@ internal fun NovelBrowsePane(
                         modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp))
                     // Keep suggestions and the submit target mounted during debounce and
                     // initial network waits. The source row already reports real progress.
-                    if (!showingResults || state.groups.isEmpty() && state.pending.isNotEmpty()) {
+                    if (!showingResults || state.groups.isEmpty() && (state.pending.isNotEmpty() || state.grouping)) {
                         val suggestions = remember(searchHistory.discovery, searchHistory.recents, searchSources, term) {
                             searchHistory.suggest(term, searchSources)
                         }
@@ -668,6 +680,7 @@ internal fun NovelBrowsePane(
                                     onOpen = openGroup, onResume = resumeResult, onLoadMore = onLoadMore,
                                     onSources = { sourcesOpen = true }, onChooseEdition = chooseEdition, searchAnchor = anchor,
                                     onRefresh = onRefresh, compact = true, selectedUnavailable = selectedUnavailable,
+                                    onRetry = onRetry, onEditQuery = ::editSearch, filtered = searchSources.isNotEmpty(),
                                     searchTerm = term, selectedResult = chosenSearchBook, panelActive = ready,
                                     returnFocus = returnFocus.takeIf { ready && it == chosenSearchBook },
                                     onReturnFocusHandled = { returnFocus = null }, onResetSources = onResetSources)
@@ -690,7 +703,7 @@ internal fun NovelBrowsePane(
             if (searching) searchOptions else sourceOptions,
             if (searching) searchSources else selectedSources,
             if (searching) searchState else state, backdrop,
-            if (searching) onApplySearchSources else onApplySources, onRetry,
+            if (searching) onApplySearchSources else onApplySources, onRetry, onSourceAccount,
         ) { sourcesOpen = false }
     } else if (active && editionGroup != null && resumeFrom != null) {
         val primary = editionGroup.first()
@@ -719,8 +732,9 @@ private fun NovelSourceControl(
     val done = sources.size - waiting
     val status = when {
         sources.isEmpty() -> "选择来源"
-        waiting > 0 -> "来源 $done/${sources.size}"
-        failures > 0 -> "$failures 个来源失败"
+        waiting > 0 -> "已查询 $done/${sources.size}"
+        failures == sources.size -> "来源暂不可用"
+        failures > 0 -> "$failures 个来源异常"
         sources.size == 1 -> sources.first().label
         else -> "${sources.size} 个来源"
     }
@@ -738,7 +752,8 @@ private fun NovelSourceControl(
             if (waiting > 0) MotionBusyIndicator(progress = { done.toFloat() / sources.size }, modifier = Modifier.size(17.dp),
                 color = colors.primary, trackColor = colors.onSurface.copy(alpha = .14f), strokeWidth = 1.6.dp)
             else Icon(Icons.Outlined.Tune, null, Modifier.size(18.dp), tint = tint)
-            if (failures > 0) Spacer(Modifier.align(Alignment.TopEnd).size(6.dp).background(colors.error, RoundedCornerShape(50)))
+            if (failures > 0) Icon(Icons.Outlined.ErrorOutline, null,
+                Modifier.align(Alignment.TopEnd).size(12.dp).background(colors.surface, RoundedCornerShape(50)), tint = colors.error)
         }
         if (roomy) Text(status, Modifier.clearAndSetSemantics { }, style = MaterialTheme.typography.labelMedium,
             color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -764,7 +779,8 @@ private fun NovelSourceStatus(
         label = "novel-source-progress")
     val status = when {
         sources.isEmpty() -> "选择可用来源"
-        waiting > 0 -> "来源 $completed/${sources.size}"
+        waiting > 0 -> "已查询 $completed/${sources.size}"
+        failed.size == sources.size -> "来源暂不可用"
         sources.size == 1 -> sources.first().label
         else -> "${sources.size} 个来源"
     }
@@ -787,8 +803,14 @@ private fun NovelSourceStatus(
                 overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
         }
         if (failed.isNotEmpty()) {
-            val label = failed.singleOrNull()?.let { "${it.label} · 重试" } ?: "${failed.size} 个失败 · 重试"
-            MotionTextButton({ failed.forEach { onRetry(it.id) } }, modifier = Modifier.widthIn(max = 126.dp),
+            val retryable = failed.filterNot { state.errors[it.id]?.account == true }
+            val label = when {
+                retryable.isEmpty() -> "检查来源账号"
+                retryable.size == 1 -> "${retryable.first().label} · 重试"
+                else -> "重试 ${retryable.size} 个来源"
+            }
+            MotionTextButton({ if (retryable.isEmpty()) onOpen() else retryable.forEach { onRetry(it.id) } },
+                modifier = Modifier.widthIn(max = 126.dp),
                 contentPadding = PaddingValues(horizontal = 4.dp)) {
                 Text(label, style = MaterialTheme.typography.labelMedium, color = colors.error,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -920,6 +942,9 @@ private fun NovelBrowseResults(
     onLoadMore: (manual: Boolean) -> Unit,
     onSources: () -> Unit,
     onRefresh: () -> Unit,
+    onRetry: (String) -> Unit,
+    onEditQuery: () -> Unit,
+    filtered: Boolean,
     compact: Boolean = false,
     panelActive: Boolean,
     searchTerm: String = "",
@@ -939,7 +964,9 @@ private fun NovelBrowseResults(
 ) {
     val groups = state.groups
     val positions = LocalNovelBrowseReading.current?.positions.orEmpty()
-    val initialLoad = groups.isEmpty() && state.pending.isNotEmpty()
+    val initialLoad = groups.isEmpty() && (state.pending.isNotEmpty() || state.grouping)
+    val pageFailures = state.errors.filter { (id, error) -> error.page > 0 && id !in state.pending }
+    val showPageAction = !initialLoad && (state.hasMore || state.pending.isNotEmpty() || pageFailures.isNotEmpty())
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     val keyboardInput = rememberKeyboardNavigation()
@@ -952,32 +979,40 @@ private fun NovelBrowseResults(
     val returned = rememberSaveable(saver = NovelReturnPosition.saver) { NovelReturnPosition() }
     if (groups.isEmpty() && !initialLoad) {
         LaunchedEffect(returnFocus) { if (returnFocus != null) onReturnFocusHandled() }
-        val failed = state.errors.isNotEmpty()
-        EmptyMessage(
-            title = when {
-                selectedUnavailable -> if (searching) "所选来源不支持搜索" else "所选来源没有这个栏目"
-                failed -> "小说来源未返回内容"
-                searching -> "没有找到轻小说"
-                else -> "暂没有可显示的轻小说"
-            },
-            description = when {
-                selectedUnavailable -> "重置后会查询支持当前操作的所有来源。"
-                failed -> "可重试失败的来源，或调整参与聚合的来源。"
-                searching -> "试试其他书名或换一个来源。"
-                else -> "可刷新，或选择支持此栏目的来源。"
-            },
-            action = when {
-                selectedUnavailable -> "重置来源"
-                failed -> "查看来源"
-                searching -> null
-                else -> "刷新"
-            },
-            onAction = when {
-                selectedUnavailable -> onResetSources
-                failed -> onSources
-                else -> onRefresh
-            },
-        )
+        val failed = state.errors
+        val retryable = failed.filterValues { !it.account }.keys
+        val returned = state.sourceCounts.keys.count { it !in failed }
+        val title = when {
+            selectedUnavailable -> if (searching) "所选来源不支持搜索" else "所选来源没有这个栏目"
+            failed.isNotEmpty() && returned == 0 -> "来源暂不可用"
+            failed.isNotEmpty() && searching -> "已返回的来源里没有匹配"
+            searching -> "没有找到匹配的轻小说"
+            else -> "暂无可显示的轻小说"
+        }
+        val detail = when {
+            selectedUnavailable -> "重置后会查询支持当前操作的所有来源。"
+            failed.size == 1 -> failed.entries.first().let { (id, error) ->
+                "${names[id] ?: id} · ${error.message}"
+            }
+            failed.isNotEmpty() -> "已返回 $returned 个来源，${failed.size} 个来源未完成。"
+            searching -> "试试缩短关键词，或使用作品的其他译名。"
+            else -> "可刷新，或选择支持此栏目的来源。"
+        }
+        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
+            CatalogueState(title, detail, Modifier.widthIn(max = 620.dp).padding(horizontal = 10.dp)) {
+                if (retryable.isNotEmpty()) MotionTextButton({ retryable.forEach(onRetry) }, enabled = panelActive) {
+                    Text(if (retryable.size == 1) "重试${names[retryable.first()] ?: "此来源"}" else "重试 ${retryable.size} 个失败来源")
+                }
+                if (selectedUnavailable || filtered) MotionTextButton(onResetSources, enabled = panelActive) {
+                    Text(if (selectedUnavailable) "重置来源" else if (searching) "搜索全部来源" else "查看全部来源")
+                }
+                if (searching) MotionTextButton(onEditQuery, enabled = panelActive) { Text("修改关键词") }
+                else if (failed.isEmpty() && !selectedUnavailable) MotionTextButton(onRefresh, enabled = panelActive) { Text("刷新") }
+                if (!selectedUnavailable && failed.isNotEmpty()) MotionTextButton(onSources, enabled = panelActive) {
+                    Text("查看来源")
+                }
+            }
+        }
         return
     }
     if (searching || ranked || columns == 1) {
@@ -1162,8 +1197,8 @@ private fun NovelBrowseResults(
                         hasContinuation = resume != null, manyActions = group.size > 2,
                     )
                 }
-                if (!initialLoad && (state.hasMore || state.pending.isNotEmpty())) item(span = { GridItemSpan(maxLineSpan) }) {
-                    NovelPageAction(state.hasMore, state.pending.isNotEmpty()) { onLoadMore(true) }
+                if (showPageAction) item(span = { GridItemSpan(maxLineSpan) }) {
+                    NovelPageAction(state, pageFailures, names, panelActive, onRetry, onSources) { onLoadMore(true) }
                 }
             }
             if (desktop && (!compact || panelActive)) Box(Modifier.matchParentSize()) {
@@ -1338,8 +1373,8 @@ private fun NovelBrowseResults(
                     }
                 }
             }
-            if (!initialLoad && (state.hasMore || state.pending.isNotEmpty())) item(span = { GridItemSpan(maxLineSpan) }) {
-                NovelPageAction(state.hasMore, state.pending.isNotEmpty()) { onLoadMore(true) }
+            if (showPageAction) item(span = { GridItemSpan(maxLineSpan) }) {
+                NovelPageAction(state, pageFailures, names, panelActive, onRetry, onSources) { onLoadMore(true) }
             }
         }
         if (desktop) DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
@@ -1707,10 +1742,35 @@ private fun NovelSourceMarks(
 }
 
 @Composable
-private fun NovelPageAction(hasMore: Boolean, loading: Boolean, onLoadMore: () -> Unit) {
-    if (hasMore) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        MotionTextButton(onLoadMore) { Text("加载更多") }
-    } else if (loading) QuietLoading("正在读取其他小说来源")
+private fun NovelPageAction(
+    state: NovelBrowseState,
+    failed: Map<String, NovelSourceFailure>,
+    names: Map<String, String>,
+    enabled: Boolean,
+    onRetry: (String) -> Unit,
+    onSources: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        if (failed.isNotEmpty()) {
+            val single = failed.entries.singleOrNull()
+            val label = if (single != null)
+                "${names[single.key] ?: single.key} · 第 ${single.value.page + 1} 页${single.value.reason}"
+                else "${failed.size} 个来源翻页失败"
+            Row(Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                val requiresAccount = failed.values.any { it.account }
+                MotionTextButton(onClick = {
+                    if (requiresAccount) onSources() else failed.keys.forEach(onRetry)
+                }, enabled = enabled) {
+                    Text(if (requiresAccount) "查看来源" else "重试翻页")
+                }
+            }
+        }
+        if (state.hasMore) MotionTextButton(onLoadMore, enabled = enabled) { Text("加载更多") }
+        else if (state.pending.isNotEmpty()) QuietLoading("正在读取其他小说来源")
+    }
 }
 
 @Composable
@@ -1722,47 +1782,82 @@ private fun NovelSourceSheet(
     backdrop: HazeState,
     onApply: (Set<String>) -> Unit,
     onRetry: (String) -> Unit,
+    onSourceAccount: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     // Toggling several sites is one catalogue change. Back/close leaves the visit untouched.
     val available = remember(options) { options.filter { it.available }.mapTo(linkedSetOf()) { it.id } }
     val applied = remember(available, selected) { if (selected.isEmpty()) available else selected.intersect(available) }
     var draft by rememberSaveable(section, applied, stateSaver = NovelSourceFilterSaver) { mutableStateOf<Set<String>>(applied) }
-    val failed = applied.filter { it !in state.pending && it in state.errors }
-    MotionBottomSheet(onDismissRequest = onDismiss, backdrop = backdrop) { dismiss ->
+    val failed = applied.filter { it !in state.pending && state.errors[it]?.account == false }
+    var openAccount by remember { mutableStateOf(false) }
+    MotionBottomSheet(onDismissRequest = {
+        onDismiss()
+        if (openAccount) onSourceAccount()
+    }, backdrop = backdrop) { dismiss ->
         NovelSheetHeading("${section}来源", dismiss)
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = LocalMangaWindow.current.panelHeight * .72f),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (failed.size > 1) item {
-                MotionTextButton({ failed.forEach { onRetry(it) } }) { Text("重试 ${failed.size} 个失败来源") }
+            if (failed.size > 1) item("retry") {
+                MotionTextButton({ failed.forEach(onRetry) }) { Text("重试 ${failed.size} 个失败来源") }
             }
             items(options, key = { it.id }) { source ->
                 val id = source.id
                 val chosen = id in draft
-                val error = state.errors[id]
+                val error = state.errors[id]?.takeIf { id !in state.pending }
                 val count = state.sourceCounts[id]
+                val loadingPage = state.loadingPages[id] ?: 0
+                val retained = count?.takeIf { it > 0 }?.let { "保留 $it 本 · " }.orEmpty()
                 val status = when {
-                    !source.available -> "当前栏目不可用"
-                    id in state.pending -> if (count == null) "读取中" else "已载入 $count 本 · 读取中"
-                    error != null -> error
+                    !source.available -> "不支持$section"
+                    id !in applied -> if (chosen) "应用后加入" else "未选择"
+                    id in state.pending && loadingPage > 0 -> "${retained}正在读第 ${loadingPage + 1} 页"
+                    id in state.pending -> if (count == null) "查询中" else "${retained}正在刷新"
+                    error != null -> retained + when {
+                        error.account -> "需要登录"
+                        error.page > 0 -> "第 ${error.page + 1} 页${error.reason}"
+                        count != null -> "刷新${error.reason}"
+                        else -> "查询${error.reason}"
+                    }
+                    count == 0 -> if (section == "搜索") "无匹配" else "暂无作品"
                     count != null -> state.partialTerms[id]?.let { "按“$it”匹配 · $count 本" } ?: "已载入 $count 本"
-                    else -> ""
+                    else -> "已选择"
                 }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) {
-                        NovelSourceLine(id, source.label, status, chosen = chosen, enabled = source.available) {
-                            draft = if (chosen) draft - id else draft + id
+                val colors = MaterialTheme.colorScheme
+                val interaction = remember(id) { MutableInteractionSource() }
+                val toggle = Modifier.toggleable(chosen, enabled = source.available, interactionSource = interaction,
+                    indication = null, role = Role.Checkbox, onValueChange = {
+                        draft = if (it) draft + id else draft - id
+                    }).motionPress(interaction, enabled = source.available)
+                Row(Modifier.fillMaxWidth().background(if (chosen) colors.primary.copy(alpha = .08f) else Color.Transparent,
+                    RoundedCornerShape(10.dp)), verticalAlignment = Alignment.CenterVertically) {
+                    val checkbox = if (chosen) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank
+                    val tint = when {
+                        chosen -> colors.primary
+                        source.available -> colors.onSurfaceVariant
+                        else -> colors.onSurfaceVariant.copy(alpha = .45f)
+                    }
+                    if (error != null) {
+                        Box(Modifier.size(44.dp).then(toggle).semantics { contentDescription = "选择${source.label}" },
+                            contentAlignment = Alignment.Center) {
+                            Icon(checkbox, null, Modifier.size(18.dp), tint = tint)
                         }
                     }
-                    if (id in failed) {
-                        MotionIconButton({ onRetry(id) }, Modifier.size(48.dp), tooltip = "重试${source.label}") {
-                            Icon(Icons.Outlined.Refresh, "重试${source.label}", Modifier.size(19.dp),
-                                tint = MaterialTheme.colorScheme.error)
-                        }
-                    } else if (source.available && available.size > 1) {
+                    val line = if (error == null) Modifier.then(toggle).padding(start = 13.dp) else Modifier
+                    SearchProviderLine(source.label, status, error?.message, Modifier.weight(1f).then(line),
+                        onRetry = when {
+                            error == null -> null
+                            error.account -> ({ openAccount = true; dismiss() })
+                            else -> ({ onRetry(id) })
+                        },
+                        actionLabel = if (error?.account == true) "账号" else "重试") {
+                        if (error == null) Icon(checkbox, null, Modifier.size(18.dp), tint = tint)
+                        else Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(17.dp), tint = colors.error)
+                    }
+                    if (error == null && source.available && available.size > 1) {
                         MotionTextButton({
                             onApply(setOf(id))
                             dismiss()
@@ -1796,39 +1891,6 @@ private fun NovelSheetHeading(title: String, onDismiss: () -> Unit) {
             style = browseTitleStyle(20.sp, 26.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
         MotionIconButton(onDismiss, Modifier.size(44.dp), tooltip = "关闭") {
             Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
-        }
-    }
-}
-
-@Composable
-private fun NovelSourceLine(
-    id: String,
-    title: String,
-    supporting: String,
-    chosen: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    val interaction = remember(id) { MutableInteractionSource() }
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 56.dp)
-            .background(if (chosen) MaterialTheme.colorScheme.primary.copy(alpha = .08f) else Color.Transparent,
-                RoundedCornerShape(10.dp))
-            .toggleable(chosen, enabled = enabled, interactionSource = interaction, indication = null,
-                role = Role.Checkbox, onValueChange = { onClick() })
-            .motionPress(interaction, enabled = enabled).padding(horizontal = 10.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(if (chosen) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
-            null, Modifier.size(18.dp), tint = when {
-                chosen -> MaterialTheme.colorScheme.primary
-                enabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .45f)
-            })
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (supporting.isNotBlank()) Text(supporting, style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }

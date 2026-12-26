@@ -46,6 +46,9 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.SearchProviderLine
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -59,45 +62,58 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
     val context = LocalMangaContext.current
     val keyboard = LocalSoftwareKeyboardController.current
     val colors = MaterialTheme.colorScheme
-    var open by remember(gameId) { mutableStateOf(false) }
+    var expanded by remember(gameId) { mutableStateOf(false) }
     var query by remember(gameId) { mutableStateOf(title) }
+    var edited by remember(gameId) { mutableStateOf(false) }
     var source by remember(gameId) { mutableStateOf(GalSource.BANGUMI) }
     var attempt by remember(gameId) { mutableIntStateOf(0) }
     var submitted by remember(gameId) { mutableStateOf("") }
-    var result by remember(gameId) { mutableStateOf<GalSourceResults?>(null) }
-
-    fun search(provider: GalSource = source) {
+    // Only the latest submitted keyword is retained, and only for this open editor.
+    var results by remember(gameId) { mutableStateOf(emptyMap<GalSource, GalSourceResults>()) }
+    var pending by remember(gameId) { mutableStateOf(false) }
+    fun search(provider: GalSource = source, refresh: Boolean = true) {
         keyboard?.hide()
+        val keyword = query.trim()
+        if (submitted != keyword) results = emptyMap()
+        submitted = keyword
         source = provider
-        result = null
-        submitted = query.trim()
+        pending = keyword.isNotEmpty() && (refresh || provider !in results)
         attempt++
     }
 
-    LaunchedEffect(gameId, open, source, attempt, submitted) {
-        if (!open || submitted.isBlank() || result != null) return@LaunchedEffect
+    val applicable = expanded && submitted.isNotBlank() && submitted == query.trim()
+    LaunchedEffect(gameId, applicable, source, attempt, submitted) {
+        if (!applicable || !pending) return@LaunchedEffect
         val request = attempt
-        val response = browseGalSource(context, source, submitted)
-        if (request == attempt) result = response
+        val provider = source
+        val keyword = submitted
+        val response = browseGalSource(context, provider, keyword)
+        currentCoroutineContext().ensureActive()
+        if (request == attempt && pending && expanded && provider == source && keyword == submitted && keyword == query.trim()) {
+            val visible = if (response.error == null) response
+                else response.copy(games = results[provider]?.games.orEmpty())
+            results = results + (provider to visible)
+            pending = false
+        }
     }
 
     MotionTextButton(onClick = {
-        open = !open
-        if (open && submitted.isEmpty()) query = title
-        if (!open) keyboard?.hide()
+        expanded = !expanded
+        if (expanded && !edited && submitted.isEmpty()) query = title
+        if (!expanded) keyboard?.hide()
     }) {
         Icon(Icons.Outlined.Search, null, Modifier.size(17.dp))
-        Text(if (open) "收起资料搜索" else "搜索并关联作品资料", Modifier.padding(start = 6.dp))
+        Text(if (expanded) "收起资料搜索" else "搜索并关联作品资料", Modifier.padding(start = 6.dp))
     }
-    if (!open) return
+    if (!expanded) return
     key(gameId) {
         GalChoiceMenu("资料来源 · ${source.title}") {
             for (provider in GalSource.entries) if (provider.kind == GalSourceKind.METADATA) {
-                add(ActionMenuEntry(provider.title, selected = provider == source) { search(provider) })
+                add(ActionMenuEntry(provider.title, selected = provider == source) { search(provider, refresh = provider == source) })
             }
         }
     }
-    MangaFormField(query, { query = it.take(160) }, label = { Text("作品名或别名") },
+    MangaFormField(query, { edited = true; query = it.take(160) }, label = { Text("作品名或别名") },
         singleLine = true, modifier = Modifier.fillMaxWidth(),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { if (query.isNotBlank()) search() }),
@@ -108,24 +124,32 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
         })
 
     // A changed keyword immediately invalidates the old choices, including the apply action.
-    if (submitted.isBlank() || submitted != query.trim()) return
-    val current = result
-    val loading = rememberDelayedBusy(current == null)
+    if (!applicable) return
+    val provider = source
+    val keyword = submitted
+    val current = results[provider]
+    val loading = rememberDelayedBusy(pending)
+    if (pending && loading) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+            Text("正在读取${provider.title}", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (current == null) return
+    if (current.error != null && !pending) {
+        SearchProviderLine(provider.title,
+            if (current.games.isEmpty()) "读取失败" else "保留上次结果", current.error,
+            onRetry = { search() }) {
+            Icon(Icons.Outlined.Search, null, Modifier.size(17.dp), tint = colors.error)
+        }
+    }
     when {
-        current == null -> if (loading) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-                Text("正在读取${source.title}", style = MaterialTheme.typography.bodySmall)
-            }
-        }
-        current.error != null -> Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(current.error, Modifier.weight(1f), color = colors.error, style = MaterialTheme.typography.bodySmall)
-            MotionTextButton(onClick = { search() }) { Text("重试") }
-        }
-        current.games.isEmpty() -> Text("没有匹配条目，可改用别名或切换资料来源。", style = MaterialTheme.typography.bodySmall)
+        current.hint != null -> Text(current.hint, style = MaterialTheme.typography.bodySmall)
+        current.games.isEmpty() -> if (current.error == null && !pending)
+            Text("没有匹配条目，可改用别名或切换资料来源。", style = MaterialTheme.typography.bodySmall)
         else -> {
             var choice by remember(gameId, attempt) { mutableStateOf<String?>(null) }
-            var limit by remember(gameId, attempt) { mutableIntStateOf(4) }
+            var limit by remember(gameId, provider, keyword) { mutableIntStateOf(4) }
             Text("${current.games.size} 个条目 · 选择后核对资料", style = MaterialTheme.typography.labelMedium,
                 color = colors.onSurfaceVariant)
             // This is already inside the editor's scroll column. Only request artwork for revealed rows.
@@ -134,11 +158,15 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
                     GalMatchRow(candidate, choice == candidate.stageId, onChoose = {
                         choice = if (choice == candidate.stageId) null else candidate.stageId
                     }, onApply = {
+                        if (query.trim() != keyword || submitted != keyword || source != provider ||
+                            results[provider] !== current || !expanded) return@GalMatchRow
                         onSelect(candidate)
                         PlatformNotices.show("已填入作品草稿，保存后生效。")
                         submitted = ""
-                        result = null
-                        open = false
+                        results = emptyMap()
+                        edited = false
+                        pending = false
+                        expanded = false
                     })
                 }
             }

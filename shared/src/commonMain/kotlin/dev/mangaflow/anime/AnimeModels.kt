@@ -223,6 +223,8 @@ data class AnimeSourceResult(
     val queued: Boolean = false,
     val matchedTerm: String? = null,
     val overlappingPage: Boolean = false,
+    val fromSearchCache: Boolean = false,
+    val retryingAlias: Boolean = false,
 )
 
 data class AnimeEpisodeOption(

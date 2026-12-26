@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,15 +27,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.SportsEsports
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.CalendarMonth
-import androidx.compose.material.icons.outlined.Leaderboard
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Visibility
-import androidx.compose.material.icons.outlined.VisibilityOff
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -64,7 +54,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -77,12 +66,10 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.ui.ActionMenuEntry
-import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
-import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.localToday
@@ -311,8 +298,22 @@ internal fun GalgameWorkspace(
     var sourceName by rememberSaveable { mutableStateOf(sourcePrefs.getString("source", GalSource.KUNGAL.name)) }
     var hiddenSources by remember(sourcePrefs) { mutableStateOf(sourcePrefs.getStringSet("hidden", emptySet()).orEmpty()) }
     var touchGalConfigured by remember(context) { mutableStateOf(false) }
-    var touchGalSettings by remember { mutableStateOf(false) }
-    LaunchedEffect(context) { touchGalConfigured = hasGalTouchGalToken(context) }
+    var touchGalLoaded by remember(context) { mutableStateOf(false) }
+    var touchGalReadFailed by remember(context) { mutableStateOf(false) }
+    var touchGalReadAttempt by remember(context) { mutableStateOf(0) }
+    // One read owner for the workspace and the authorization form. Opening the form is
+    // observational. Only a successful, explicit credential write changes the session.
+    LaunchedEffect(context, touchGalReadAttempt) {
+        touchGalReadFailed = false
+        try {
+            touchGalConfigured = hasGalTouchGalToken(context)
+            touchGalLoaded = true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            touchGalReadFailed = true
+        }
+    }
     val enabledSources = remember(hiddenSources, touchGalConfigured) { GalSource.entries.filter { option ->
         option.name !in hiddenSources && (option != GalSource.TOUCHGAL || touchGalConfigured)
     } }
@@ -325,7 +326,9 @@ internal fun GalgameWorkspace(
     val rangeName = if (searching) searchSource else sourceName ?: "all"
     val range = remember(enabledSources, rangeName) { GalCatalogScope(enabledSources, rangeName) }
     val source = range.provider
-    val sourceList = range.sources
+    val sourceList = remember(range, queryText, drafting) {
+        if (drafting) range.sources else range.sources.filter { it.queryHint(queryText) == null }
+    }
     var sourcePickerOpen by session.sourcePicker
     var discoveryTool by session.discoveryTool
     val discoveryToolState = rememberSaveableStateHolder()
@@ -379,7 +382,7 @@ internal fun GalgameWorkspace(
         else detailHistory = detailHistory + GalDetailVisit(game, GalDetailTab.OVERVIEW, nextDetailSerial++)
     }
     var accountRevision by remember { mutableStateOf(0) }
-    val catalogueScope = remember(context, hiddenSources, accountRevision, touchGalConfigured) { Any() }
+    val catalogueScope = remember(context, accountRevision) { Any() }
     val catalogueName = sourceName ?: "all"
     val selectedDiscoverId = session.catalogueOrigins[catalogueName]
     // Confirmed searches stay in memory across source toggles, but never across accounts.
@@ -540,19 +543,36 @@ internal fun GalgameWorkspace(
         scope.launch {
             sourceWrites.withLock {
                 if (sourceName != name) return@withLock
-                val stored = withContext(Dispatchers.IO) { sourcePrefs.edit().putString("source", name).commit() }
-                if (!stored) notify("无法保存来源选择。")
+                val stored = try {
+                    withContext(Dispatchers.IO) { sourcePrefs.edit().putString("source", name).commit() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+                if (!stored && sourceName == name) notify("已切换来源，暂时无法保存选择。")
             }
         }
     }
     fun chooseScope(name: String) {
-        if (!searching) setCatalogue(name)
-        else searchSource = name
+        if (searching) searchSource = name else {
+            setCatalogue(name)
+            // A search-only provider has no home feed. Give it an editable query immediately.
+            val chosen = enabledSources.firstOrNull { it.name == name }
+            if (chosen?.queryHint("") != null) {
+                searchSource = name
+                searchOpen = true
+            }
+        }
     }
     fun clearDisabledSource(option: GalSource) {
-        session.catalogueOrigins.remove(option.name)
-        if (sourceName == option.name) setCatalogue("all")
-        // Keep an unavailable search scope explicit. Only a user choice may widen the search.
+        val prefix = "${option.name}:"
+        session.catalogueOrigins.toMap().forEach { (key, origin) ->
+            if (key == option.name || origin.startsWith(prefix)) session.catalogueOrigins.remove(key)
+        }
+        session.positions.forgetProvider(option)
+        if (selectedSearchId?.startsWith(prefix) == true) selectedSearchId = null
+        // Keep both scopes explicit. Disabling one site should never submit a query to other sites.
     }
     fun searchTitle(title: String) {
         searchSource = "all"
@@ -878,7 +898,7 @@ internal fun GalgameWorkspace(
         !discover && !resetTimeline && libraryFilter != clearFilter && filtered.isEmpty() && items.isNotEmpty() &&
             items.hasGalLibraryMatch(localTerm, view, clearFilter)
     }
-    val results = rememberGalCatalogue(context, catalogueScope, range, queryText, drafting,
+    val results = rememberGalCatalogue(context, catalogueScope, range, sourceList, queryText, drafting,
         active = discover && active, recents = recents, highlightsBySource = highlightsBySource)
     val groups = results.groups
     val feeds = results.feeds
@@ -960,15 +980,21 @@ internal fun GalgameWorkspace(
     val allDiscoverSourcesFailed = sourceList.isNotEmpty() && pending.isEmpty() &&
         feeds.size == sourceList.size && feeds.values.all { it.error != null }
 
-    val failedCount = feeds.values.count { it.error != null }
+    val failed = results.failed
+    val failedCount = failed.size
+    val retryCount = results.retryCount
+    val retainedCount = results.retainedCount
+    val unsupported = range.sources.size - sourceList.size
     fun retryDiscover(option: GalSource? = null, failuresOnly: Boolean = false) = results.retry(option, failuresOnly)
-    val canExpandSearch = discover && queryText.isNotEmpty() && sourceList.isNotEmpty() && sourceList.size < enabledSources.size &&
+    val canExpandSearch = discover && queryText.isNotEmpty() && !range.all &&
+        enabledSources.any { it !in range.sources && it.queryHint(queryText) == null } &&
         pending.isEmpty() && feeds.size == sourceList.size
     val catalogue = GalCatalogControls(
         range = range, catalogueName = catalogueName, searching = searching, position = searchPosition,
-        failed = failedCount, waiting = pending.size,
+        failed = failedCount, waiting = pending.size, sourceCount = sourceList.size,
         selectedOrigin = discoverySelection.takeIf { activeSelection != null }, onChoose = ::chooseScope,
         onSearch = { visible ->
+            if (visible && !searching && sourceList.isEmpty() && range.sources.isNotEmpty()) searchSource = range.name
             searchOpen = visible
             if (!visible) {
                 discoverQuery = ""
@@ -1168,12 +1194,15 @@ internal fun GalgameWorkspace(
                     else -> null
                 }
             } else when {
-                sourceList.isEmpty() -> "当前范围没有可用来源，请选择或启用来源"
+                range.sources.isEmpty() -> "当前范围没有可用来源，请选择或启用来源"
+                sourceList.isEmpty() -> source?.let { selectedSource ->
+                    selectedSource.queryHint(queryText)?.let { "${selectedSource.title} · $it" }
+                }
+                    ?: if (queryText.isEmpty()) "请输入标题搜索这些来源" else "请缩短关键词或切换来源"
                 pending.isNotEmpty() || feeds.size < sourceList.size -> "正在加载线上作品…"
-                allDiscoverSourcesFailed -> "暂时连不上所选来源"
+                allDiscoverSourcesFailed -> failed.values.singleOrNull()?.error ?: "所选来源暂时不可用，可在来源中查看原因"
                 failedCount > 0 -> "已响应的来源暂无匹配，另有 $failedCount 个来源异常"
                 canExpandSearch -> "${range.title} 没有找到匹配的作品"
-                queryText.isEmpty() && source in setOf(GalSource.BANGUMI, GalSource.TWO_D_FAN, GalSource.SAKUGAL, GalSource.TOUCHGAL) -> "搜索标题，查找${source?.title}作品"
                 else -> "没有找到匹配的线上作品"
             },
             libraryFilter = libraryFilter,
@@ -1184,17 +1213,24 @@ internal fun GalgameWorkspace(
             onRecentScope = { recentScopeName = it.name },
             sourceStatus = when {
                 !discover -> null
-                sourceList.isEmpty() -> "选择来源"
+                range.sources.isEmpty() -> "选择来源"
+                sourceList.isEmpty() -> if (queryText.isEmpty()) "仅搜索" else "调整关键词"
                 drafting -> "${sourceList.size} 个来源"
-                pending.isNotEmpty() || feeds.size < sourceList.size ->
-                    "已响应 ${feeds.keys.count { it !in pending }} / ${sourceList.size} 个来源"
+                pending.isNotEmpty() -> "已响应 ${sourceList.size - pending.size} / ${sourceList.size}" +
+                    if (failedCount > 0) " · $failedCount 异常" else ""
+                retainedCount > 0 -> "$failedCount 异常 · 已保留结果"
                 failedCount > 0 -> "$failedCount 个来源异常"
+                unsupported > 0 && queryText.isNotEmpty() -> "${sourceList.size} 已查 · $unsupported 跳过"
                 else -> "${sourceList.size} 个来源"
             },
-            onRefreshSources = if (discover && pending.isEmpty() && feeds.isNotEmpty() &&
-                feeds.size == sourceList.size) ({ retryDiscover(failuresOnly = failedCount > 0) }) else null,
+            onRefreshSources = when {
+                !discover || drafting -> null
+                retryCount > 0 -> ({ retryDiscover(failuresOnly = true) })
+                pending.isEmpty() && failedCount == 0 && feeds.isNotEmpty() -> ({ retryDiscover() })
+                else -> null
+            },
             onExpandSearch = if (canExpandSearch) ({ chooseScope("all") }) else null,
-            onRetryEmpty = if (discover && failedCount > 0 && pending.isEmpty() && feeds.size == sourceList.size)
+            onRetryEmpty = if (discover && retryCount > 0)
                 ({ retryDiscover(failuresOnly = true) }) else null)
 
         visit?.let { visit ->
@@ -1259,109 +1295,46 @@ internal fun GalgameWorkspace(
     }
 
     val showSourcePicker = sourcePickerOpen && discoveryTool == null && !downloadQueueOpen && visit == null && website == null
-    if (showSourcePicker) GalPanel(if (searching) "本次搜索来源" else "目录来源", { sourcePickerOpen = false },
-        maximumWidth = if (platformKind == PlatformKind.DESKTOP) 590.dp else 620.dp) {
-        var categoryName by rememberSaveable { mutableStateOf(range.kind?.name) }
-        val category = GalSourceKind.entries.firstOrNull { it.name == categoryName }
-        val sections = remember { GalSource.entries.groupBy(GalSource::kind) }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            GalSourceChoice("全部来源", "已启用 ${enabledSources.size} / ${GalSource.entries.size}", range.all, enabled = true, modifier = Modifier.weight(1f)) {
-                chooseScope("all")
-                sourcePickerOpen = false
-            }
-            MotionIconButton(onClick = { downloadQueueOpen = true }, tooltip = "下载记录") {
-                Icon(Icons.Outlined.Download, contentDescription = "下载记录", modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            GalChoiceMenu("更多浏览工具", overflowGlyph = 18.dp) {
-                if (!drafting && sourceList.isNotEmpty()) add(ActionMenuEntry("刷新当前来源",
-                    enabled = pending.isEmpty(), icon = Icons.Outlined.Refresh) { retryDiscover() })
-                add(ActionMenuEntry("鲲站筛选", icon = Icons.Outlined.Tune) { discoveryTool = GalDiscoveryTool.KUNGAL_BROWSER })
-                add(ActionMenuEntry("发行日历", icon = Icons.Outlined.CalendarMonth) { discoveryTool = GalDiscoveryTool.CALENDAR })
-                add(ActionMenuEntry("NextMoe 榜单", icon = Icons.Outlined.Leaderboard) { discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS })
-            }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            ManagementResultFilter("全部类型", category == null, true) { categoryName = null }
-            GalSourceKind.entries.forEach { kind ->
-                ManagementResultFilter(kind.title, category == kind, true) { categoryName = kind.name }
-            }
-        }
-        category?.let { kind ->
-            val count = enabledSources.count { it.kind == kind }
-            GalSourceChoice("仅看${kind.title}", "已启用 $count 个来源", range.kind == kind, count > 0, Modifier.fillMaxWidth()) {
-                chooseScope(kind.name)
-                sourcePickerOpen = false
-            }
-        }
-        for (kind in GalSourceKind.entries) {
-            if (category != null && category != kind) continue
-            val options = sections[kind].orEmpty()
-            if (category == null) Text("${kind.title} · ${options.count { it in enabledSources }} / ${options.size}",
-                Modifier.padding(start = 10.dp, top = 8.dp).semantics { heading() },
-                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
-            for (option in options) key(option) {
-                val enabled = option in enabledSources
-                val result = feeds[option]
-                val status = when {
-                    option == GalSource.TOUCHGAL && !touchGalConfigured -> "待配置"
-                    !enabled -> "已停用"
-                    option in pending -> "读取中"
-                    result?.error != null -> result.error
-                    result != null -> "${result.games.size} 部"
-                    else -> null
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    GalSourceChoice(option.title, status, source == option && enabled, enabled = enabled, modifier = Modifier.weight(1f),
-                        alignStatus = result?.error == null) {
-                        chooseScope(option.name)
-                        sourcePickerOpen = false
-                    }
-                    if (result?.error != null && enabled && option !in pending) {
-                        MotionIconButton(onClick = { retryDiscover(option) }, tooltip = "重试${option.title}") {
-                            Icon(Icons.Outlined.Refresh, "重试${option.title}", Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                    GalChoiceMenu("${option.title} 操作", overflowGlyph = 18.dp) {
-                        add(ActionMenuEntry("打开站点", icon = Icons.Outlined.Language) {
-                            if (!openWebsite(option.home, option.title)) notify("无法打开来源网站。")
-                        })
-                        if (option == GalSource.TOUCHGAL) {
-                            add(ActionMenuEntry("授权设置", icon = Icons.Outlined.Lock) { touchGalSettings = !touchGalSettings })
-                        }
-                        if (option != GalSource.TOUCHGAL || touchGalConfigured) {
-                            add(ActionMenuEntry(if (enabled) "停用" else "启用",
-                                icon = if (enabled) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility) {
-                                val next = if (enabled) hiddenSources + option.name else hiddenSources - option.name
-                                hiddenSources = next
-                                session.positions = GalSearchPositions()
-                                if (enabled) clearDisabledSource(option)
-                                scope.launch {
-                                    sourceWrites.withLock {
-                                        if (hiddenSources != next) return@withLock
-                                        val stored = withContext(Dispatchers.IO) {
-                                            sourcePrefs.edit().putStringSet("hidden", next).commit()
-                                        }
-                                        if (!stored) notify("无法保存来源设置。")
-                                    }
+    val sourcePickerState = rememberSaveableStateHolder()
+    if (showSourcePicker) sourcePickerState.SaveableStateProvider("providers") {
+        CompositionLocalProvider(websiteOpener) {
+            GalSourceCenter(catalogue, results, queryText, touchGalConfigured, touchGalLoaded, touchGalReadFailed,
+                onReadRetry = { touchGalReadAttempt++ },
+                onCredentialsChanged = { configured ->
+                    accountRevision++
+                    recents = emptyList()
+                    session.positions = GalSearchPositions()
+                    session.catalogueOrigins.clear()
+                    session.toolMemory.page = null
+                    touchGalConfigured = configured
+                    if (!configured) clearDisabledSource(GalSource.TOUCHGAL)
+                },
+                onToggle = { option, enabled ->
+                    val next = if (enabled) hiddenSources + option.name else hiddenSources - option.name
+                    hiddenSources = next
+                    if (enabled) clearDisabledSource(option)
+                    scope.launch {
+                        sourceWrites.withLock {
+                            if (hiddenSources != next) return@withLock
+                            val stored = try {
+                                withContext(Dispatchers.IO) {
+                                    sourcePrefs.edit().putStringSet("hidden", next).commit()
                                 }
-                            })
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (!stored && hiddenSources == next) notify("本次启用设置已生效，暂时无法保存。")
                         }
                     }
-                }
-                if (option == GalSource.TOUCHGAL && touchGalSettings) CompositionLocalProvider(websiteOpener) {
-                    GalTouchGalSettings { configured ->
-                        accountRevision++
-                        recents = emptyList()
-                        session.positions = GalSearchPositions()
-                        session.catalogueOrigins.clear()
-                        session.toolMemory.page = null
-                        touchGalConfigured = configured
-                        if (!configured) clearDisabledSource(GalSource.TOUCHGAL)
-                    }
-                }
-            }
+                },
+                onDownloads = { downloadQueueOpen = true },
+                onTool = { discoveryTool = it },
+                onDismiss = {
+                    sourcePickerOpen = false
+                    sourcePickerState.removeState("providers")
+                })
         }
     }
 
@@ -1647,7 +1620,6 @@ internal fun GalgameWorkspace(
                 onDownload = { item -> library.downloads.startGame(item, null) { registerArchive(null, it) } },
                 onShowDownloads = {
                     website = null
-                    touchGalSettings = false
                     runtimePanelOpen = false
                     downloadQueueOpen = true
                 })
@@ -1709,33 +1681,6 @@ private fun GalWindowsEntryPicker(
                 if (isSelected) Icon(Icons.Outlined.Check, null, Modifier.size(17.dp))
             }
         } }
-    }
-}
-
-@Composable
-private fun GalSourceChoice(title: String, status: String?, checked: Boolean, enabled: Boolean, modifier: Modifier,
-    alignStatus: Boolean = false, onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val window = LocalMangaWindow.current
-    val inline = alignStatus && platformKind == PlatformKind.DESKTOP && window.width >= 420.dp * window.fontScale.coerceAtLeast(1f)
-    MotionTextButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp)
-        .semantics { selected = checked }
-        .then(if (checked) Modifier.background(colors.primary.copy(alpha = .09f), RoundedCornerShape(14.dp)) else Modifier),
-        shape = RoundedCornerShape(14.dp),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium, color = when {
-                !enabled -> colors.onSurfaceVariant
-                checked -> colors.primary
-                else -> colors.onSurface
-            })
-            if (!inline && status != null) Text(status, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        }
-        if (inline && status != null) Text(status, textAlign = TextAlign.End,
-            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        if (checked || inline) Box(Modifier.width(23.dp), contentAlignment = Alignment.CenterEnd) {
-            if (checked) Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(17.dp), tint = colors.primary)
-        }
     }
 }
 

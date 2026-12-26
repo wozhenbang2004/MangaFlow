@@ -168,6 +168,8 @@ class BrowseCache internal constructor(context: Context, private val partition: 
                                 hasMore = value.getBoolean("hasMore"),
                                 nextPage = page("nextPage"),
                                 failedPage = page("failedPage"),
+                                titleVariant = page("titleVariant") ?: 0,
+                                replayRange = value.optBoolean("replayRange", false),
                             )
                         }
                     }.orEmpty()
@@ -231,6 +233,8 @@ class BrowseCache internal constructor(context: Context, private val partition: 
                     source.error?.let { put("error", it) }
                     source.nextPage?.let { put("nextPage", it) }
                     source.failedPage?.let { put("failedPage", it) }
+                    if (source.titleVariant > 0) put("titleVariant", source.titleVariant)
+                    if (source.replayRange) put("replayRange", true)
                 }) }
             })
         }.toString().encodeToByteArray()
@@ -314,6 +318,7 @@ class BrowseCache internal constructor(context: Context, private val partition: 
             SOURCE_ID_PATTERN.matches(id) && source.sourceId == id &&
                 source.sourceName.isNotBlank() && source.sourceName.length <= MAX_SOURCE_NAME_LENGTH &&
                 !source.loading && (source.error?.length ?: 0) <= MAX_SOURCE_ERROR_LENGTH &&
+                source.titleVariant in 0..6 && (!source.replayRange || source.error != null) &&
                 (source.nextPage == null || source.nextPage in 0..MAX_PAGE) &&
                 (source.failedPage == null || source.failedPage in 0..MAX_PAGE)
         }

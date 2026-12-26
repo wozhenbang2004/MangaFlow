@@ -7,6 +7,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -56,6 +58,7 @@ import dev.mangaflow.anime.AnimeDiscoveryFormat
 import dev.mangaflow.anime.AnimeDiscoveryItem
 import dev.mangaflow.anime.AnimeSearchGroup
 import dev.mangaflow.anime.AnimeSourceTitle
+import dev.mangaflow.anime.AnimeSourceResult
 import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.anime.AnimeUnifiedSearchState
 import dev.mangaflow.anime.canLoadMoreSearch
@@ -90,6 +93,15 @@ import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.sceneArrival
+
+private val AnimeSourceResult.searchPending: Boolean
+    get() = queued || loading || loadingMore || page == 0 && error == null
+
+private val AnimeUnifiedSearchState.pendingCount: Int
+    get() = sources.count { it.searchPending } + if (index.loading || index.page == 0 && index.error == null) 1 else 0
+
+private val AnimeUnifiedSearchState.failureCount: Int
+    get() = sources.count { !it.searchPending && it.error != null } + if (!index.loading && index.error != null) 1 else 0
 
 internal val AnimeUnifiedSearchState.canPageSearch: Boolean
     get() = index.canLoadMore || sources.any { it.canLoadMoreSearch }
@@ -130,28 +142,64 @@ internal fun AnimeSearchDraft(
 
 /** Shares can be opened even if no catalogue has matched. No automatic episode binding here. */
 @Composable
-private fun SearchShareResults(result: IndexState, active: Boolean, backdrop: HazeState, retry: () -> Unit) {
+private fun SearchShareResults(result: IndexState, active: Boolean, backdrop: HazeState, retry: () -> Unit,
+    quickActions: Boolean, showLead: Boolean) {
     val rows = remember(result.rows) { result.rows.filter { it.website != null } }
     var showing by remember { mutableStateOf(false) }
     val status = remember(result) { result.cloudStatus() }
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) {
-                AnimePaneChoice("网盘资源", false, { if (active) showing = true }, Icons.Outlined.Cloud,
-                    count = if (rows.size > 1) "查看全部" else null, detail = status, enabled = active)
-            }
-            if (result.busy) Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-            } else MotionIconButton(retry, enabled = active, modifier = Modifier.size(44.dp), tooltip = "重新查找网盘资源") {
-                Icon(Icons.Outlined.Refresh, "重新查找网盘资源", Modifier.size(18.dp))
-            }
+    // Always two text lines. Late links, errors, and copy receipts must never
+    // push the first catalogue card away from a pending click.
+    val context = LocalMangaContext.current
+    val colors = MaterialTheme.colorScheme
+    val lead = rows.firstOrNull()
+    val site = lead?.website
+    var receipt by remember(site?.identity, site?.code, result.busy) { mutableStateOf<String?>(null) }
+    LaunchedEffect(receipt) {
+        if (receipt != null) {
+            kotlinx.coroutines.delay(2_500L)
+            receipt = null
         }
-        // The top lead is actionable without a second tap, even if the catalogue found no work.
-        rows.firstOrNull()?.let { lead ->
-            key(lead.website?.identity) { SearchShareRow(lead, active) }
-        }
-        if (rows.size <= 1) result.error?.let { CloudSearchIssue(it, retry, enabled = false) }
     }
+    val input = remember { MutableInteractionSource() }
+    val delayed = rememberDelayedBusy(active && result.busy)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).heightIn(min = 52.dp).clip(RoundedCornerShape(10.dp))
+            .clickable(interactionSource = input, indication = null, role = Role.Button, enabled = active,
+                onClickLabel = "查看网盘资源和查找详情") { showing = true }
+            .motionPress(input, active, pressedScale = .985f).padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Outlined.Cloud, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(if (site == null) "网盘资源" else "网盘资源 · ${site.provider}",
+                    style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(receipt ?: status, Modifier.semantics { if (receipt != null) liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = if (result.error != null && receipt == null) colors.error else colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+        }
+        // A partial match needs its title visible before leaving for an external website.
+        if (quickActions && !showLead && site != null && lead?.partialTitle == false) key(site.identity, site.code) {
+            if (site.code.isNotEmpty()) MotionIconButton(onClick = {
+                receipt = if (copyText(context, "网盘提取码", site.code)) "提取码已复制" else "未能复制提取码"
+            }, enabled = active, modifier = Modifier.size(48.dp), tooltip = "复制首条分享的提取码") {
+                Icon(Icons.Outlined.ContentCopy, "复制首条分享的提取码", Modifier.size(17.dp))
+            }
+            val open = "在${site.provider}打开首条分享"
+            MotionIconButton(onClick = {
+                receipt = if (openPlatformUrl(context, site.url)) null else "无法打开官方网盘"
+            }, enabled = active, modifier = Modifier.size(48.dp), tooltip = open) {
+                Icon(Icons.Outlined.OpenInNew, open, Modifier.size(17.dp))
+            }
+        }
+        if (result.busy) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+            if (delayed) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+        } else MotionIconButton(retry, enabled = active, modifier = Modifier.size(48.dp), tooltip = "重新查找网盘资源") {
+            Icon(Icons.Outlined.Refresh, "重新查找网盘资源", Modifier.size(18.dp))
+        }
+    }
+    if (showLead && lead != null) key(site?.identity) { SearchShareRow(lead, active) }
     if (!showing) return
     MotionBottomSheet(onDismissRequest = { showing = false }, backdrop = backdrop, desktopWidth = 800.dp) { dismiss ->
         val clock = rememberSceneArrival(Unit, active)
@@ -247,13 +295,11 @@ internal fun LazyListScope.animeSearchResults(
     // Results can already be opened while other providers are queued, checking or retrying.
     // Count finished requests separately from matched works and failed requests.
     val total = search.sources.size + 1
-    val pending = search.sources.count { it.queued || it.loading || it.loadingMore } + if (search.index.loading) 1 else 0
-    val failureCount = search.sources.count { it.error != null && !it.queued && !it.loading && !it.loadingMore } +
-        if (search.index.error != null && !search.index.loading) 1 else 0
-    val returned = search.sources.count { !it.queued && !it.loading && !it.loadingMore && (it.page > 0 || it.error != null) } +
-        if (!search.index.loading && (search.index.page > 0 || search.index.error != null)) 1 else 0
+    val pending = search.pendingCount
+    val failureCount = search.failureCount
+    val returned = total - pending
+    val cached = search.index.fromCache || search.sources.any { it.fromSearchCache }
     val loading = pending > 0 || search.grouping
-    val waiting = returned < total
     val distinguishQueries = splitVersionFacts
     item(key = "search-overview", contentType = "anime-search-overview") {
         val colors = MaterialTheme.colorScheme
@@ -261,13 +307,13 @@ internal fun LazyListScope.animeSearchResults(
         val motion = active && LocalMotionEnabled.current && !LocalTouchExplorationEnabled.current
         val showSpinner = key(owner) { rememberDelayedBusy(active && loading) }
         val receipt = rememberSearchReceipt(owner,
-            if (!loading && !waiting) groups.size to failureCount else null, active)
+            if (!loading) groups.size to failureCount else null, active)
         val label = when {
-            groups.isNotEmpty() && (loading || waiting || failureCount > 0) -> "已显示 ${groups.size} 部"
+            groups.isNotEmpty() && (loading || failureCount > 0) -> "已显示 ${groups.size} 部"
             groups.isNotEmpty() -> "找到 ${groups.size} 部"
             search.grouping && pending == 0 -> "正在整理结果"
             loading -> "正在找番"
-            failureCount > 0 || waiting -> "搜索未完成"
+            failureCount > 0 -> "搜索未完成"
             else -> "搜索结果"
         }
         val queryCount = if (distinguishQueries) "查询 $returned/$total" else "来源 $returned/$total"
@@ -275,7 +321,7 @@ internal fun LazyListScope.animeSearchResults(
             pending > 0 && search.searchLoadingMore -> "加载更多"
             pending > 0 -> queryCount
             failureCount > 0 -> if (distinguishQueries) "$failureCount 项查询可重试" else "$failureCount 个来源需重试"
-            waiting -> queryCount
+            cached -> "来源 · 含缓存"
             else -> if (distinguishQueries) "$total 项查询" else "$total 个来源"
         }
         BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
@@ -287,13 +333,14 @@ internal fun LazyListScope.animeSearchResults(
                 groups.isNotEmpty() -> "${groups.size} 部"
                 search.grouping && pending == 0 -> "整理中"
                 loading -> "查找中"
-                failureCount > 0 || waiting -> "未完成"
+                failureCount > 0 -> "未完成"
                 else -> "搜索结果"
             }
             val action = when {
                 !compact -> progress
-                pending > 0 || waiting && failureCount == 0 -> "$returned/$total"
+                pending > 0 -> "$returned/$total"
                 failureCount > 0 -> "$failureCount 项失败"
+                cached -> "含缓存"
                 distinguishQueries -> "$total 项查询"
                 else -> "$total 个来源"
             }
@@ -304,7 +351,7 @@ internal fun LazyListScope.animeSearchResults(
                     Box(Modifier.size(16.dp).searchReceipt(receipt), contentAlignment = Alignment.Center) {
                         when {
                             showSpinner -> MotionBusyIndicator(Modifier.size(14.dp), colors.onSurfaceVariant, 1.5.dp)
-                            loading || waiting -> Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), colors.onSurfaceVariant)
+                            loading -> Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), colors.onSurfaceVariant)
                             failureCount > 0 -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), colors.error)
                             else -> Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), colors.primary)
                         }
@@ -318,7 +365,8 @@ internal fun LazyListScope.animeSearchResults(
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                         MotionTextButton(onClick = onShowSources, enabled = active,
                             modifier = Modifier.widthIn(max = 164.dp * scale).fillMaxWidth().heightIn(min = 48.dp).semantics {
-                                contentDescription = "查看搜索来源，已结束 $returned 项查询，共 $total 项，$failureCount 项需重试"
+                                contentDescription = "查看搜索来源，已结束 $returned 项查询，共 $total 项，$failureCount 项需重试" +
+                                    if (cached) "，含缓存" else ""
                             },
                             colors = ButtonDefaults.textButtonColors(contentColor = when {
                                 failureCount > 0 && !loading -> colors.error
@@ -341,16 +389,28 @@ internal fun LazyListScope.animeSearchResults(
         }
     }
     if (shares != null) item(key = "cloud-search") {
-        key(search.query) { SearchShareResults(shares, active, backdrop, onRetryShares) }
+        key(search.query) {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val room = maxWidth >= 144.dp + 156.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                Column(Modifier.fillMaxWidth()) {
+                    SearchShareResults(shares, active, backdrop, onRetryShares, quickActions = room,
+                        showLead = groups.isEmpty() && !loading && failureCount == 0 && !search.canPageSearch)
+                }
+            }
+        }
     }
     val noShares = shares?.busy != true && shares?.rows.isNullOrEmpty() && shares?.error == null
-    if (groups.isEmpty() && !loading && (failureCount > 0 || waiting || noShares)) item(key = "search-status") {
+    if (groups.isEmpty() && !loading && (failureCount > 0 || noShares)) item(key = "search-status") {
         when {
             failureCount > 0 -> AnimeMessage(if (failureCount == total) "番剧查询未完成" else "部分查询未完成",
-                "在搜索来源中查看详情，或重试未完成的查询。", action = "重试",
-                icon = Icons.Outlined.ErrorOutline, onAction = { if (active) controller.retrySearch() })
-            waiting -> AnimeMessage("暂未取得匹配结果", "还有来源没有返回。", icon = Icons.Outlined.Search)
+                if (total == 1) search.index.error else "可在搜索来源中查看原因。重试只会请求失败项。",
+                action = if (search.index.restartRequired && total == 1) "从首页查找" else "重试",
+                icon = Icons.Outlined.ErrorOutline, onAction = { if (active) controller.retrySearch(search) })
             search.canPageSearch -> AnimeMessage("当前结果没有匹配", icon = Icons.Outlined.Search)
+            search.index.fromCache -> AnimeMessage("缓存中未找到匹配的番剧", "可重新查询最新目录。", action = "重新查询",
+                icon = Icons.Outlined.Search, onAction = {
+                    if (active && controller.searchState.value.index === search.index) controller.retrySearchIndex()
+                })
             else -> AnimeMessage(if (matchingReference) "未找到对应番剧" else "没有匹配的番剧",
                 if (matchingReference) "已保留所选来源。试试原名或别名。" else "试试原名、别名或更短的关键词。",
                 icon = Icons.Outlined.Search)
@@ -358,7 +418,7 @@ internal fun LazyListScope.animeSearchResults(
     }
     val result: @Composable (AnimeSearchGroup) -> Unit = work@{ group ->
         val canonical = group.subject
-        val subject = animeSearchDisplaySubject(group, controller) ?: return@work
+        val subject = remember(group, controller) { animeSearchDisplaySubject(group, controller) } ?: return@work
         val managed = canonical?.takeIf { active && !matchingReference }
         val ratings: (@Composable () -> Unit)? = if (matchingReference || canonical == null) null else
             ({ AnimeSubjectRatings(canonical, enabled = active) })
@@ -413,16 +473,29 @@ internal fun LazyListScope.animeSearchResults(
             }
         }
     } else items(groups, key = { it.key }, contentType = { "anime-search-result" }) { result(it) }
-    if (search.canPageSearch || search.searchLoadingMore) item(key = "search-more") {
-        Box(Modifier.fillMaxWidth().heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
-            if (search.searchLoadingMore) Row(verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                MotionBusyIndicator(Modifier.size(14.dp), MaterialTheme.colorScheme.onSurfaceVariant, 1.5.dp)
-                AnimeQuietLabel("正在加载更多")
-            } else MotionTextButton(onClick = controller::loadMoreCatalog, enabled = active && search.canPageSearch,
-                modifier = Modifier.heightIn(min = 44.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface)) {
-                Text(if (groups.isEmpty()) "继续查找" else "更多结果")
+    if (search.canPageSearch || search.searchLoadingMore || groups.isNotEmpty() && failureCount > 0) item(key = "search-more") {
+        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (failureCount > 0 && groups.isNotEmpty()) MotionTextButton(
+                    onClick = { if (active) controller.retrySearch(search) }, enabled = active,
+                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    Text("重试 $failureCount 项", style = MaterialTheme.typography.labelMedium, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                }
+                if (search.searchLoadingMore) Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    MotionBusyIndicator(Modifier.size(14.dp), MaterialTheme.colorScheme.onSurfaceVariant, 1.5.dp)
+                    AnimeQuietLabel("正在加载更多")
+                } else if (search.canPageSearch) MotionTextButton(
+                    onClick = {
+                        val current = controller.searchState.value
+                        if (active && current.query == search.query && current.catalogProvider == search.catalogProvider &&
+                            current.indexOnly == search.indexOnly) controller.loadMoreCatalog()
+                    },
+                    enabled = active, modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface)) {
+                    Text(if (groups.isEmpty()) "继续查找" else "更多结果", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             if (pull.progress > 0f && !search.searchLoadingMore) BottomPullLoadIndicator(pull,
                 Modifier.align(Alignment.CenterEnd).padding(end = 10.dp).size(26.dp))
@@ -602,11 +675,31 @@ internal fun AnimeSearchProgressSheet(
     var filter by remember(search.query, search.indexOnly, search.catalogProvider) { mutableIntStateOf(0) }
     val positions = remember(search.query, search.indexOnly, search.catalogProvider) { List(3) { LazyListState() } }
     val index = search.index
-    val pending = search.sources.count { it.loading || it.loadingMore || it.queued } + if (index.loading) 1 else 0
-    val failed = search.sources.count { it.error != null && !it.loading && !it.loadingMore && !it.queued } +
-        if (index.error != null && !index.loading) 1 else 0
+    val pending = search.pendingCount
+    val failed = search.failureCount
+    val catalogueId = animeDiscoverySourceId(search.catalogProvider)
+    // Surface failures at opening, then keep every row in the same order during retries.
+    val openingOrder = remember(search.query, search.indexOnly, search.catalogProvider) {
+        search.sources.sortedByDescending { !it.searchPending && it.error != null }
+            .mapIndexed { position, source -> source.providerId to position }.toMap()
+    }
+    // A tap in the failures view keeps its row, even after a fast success.
+    // Leaving that tab restores a live filter on the next visit.
+    var retried by remember(search.query, search.indexOnly, search.catalogProvider, filter) {
+        mutableStateOf(emptySet<String>())
+    }
     MotionBottomSheet(onDismissRequest = onDismiss, backdrop = backdrop, desktopWidth = 780.dp) { dismiss ->
-        AnimeSearchSheetHeading("搜索来源", "「${search.query}」", dismiss)
+        AnimeSearchSheetHeading("搜索来源", "「${search.query}」", dismiss) {
+            if (failed > 1 && filter != 1) MotionTextButton(onClick = {
+                if (currentSearch() != null) {
+                    retried = retried + search.sources.filter { it.error != null }.map { it.providerId }
+                    if (index.error != null) retried = retried + catalogueId
+                    controller.retrySearch(search)
+                }
+            }, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 6.dp)) {
+                Text("重试 $failed 项", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            }
+        }
         AnimePaneLayout(Modifier.fillMaxWidth().heightIn(max = 460.dp), minimumWidth = 600.dp, selectionKey = filter,
             showSidebar = search.sources.isNotEmpty(), compactHeader = {
                 if (search.sources.isNotEmpty()) {
@@ -624,25 +717,29 @@ internal fun AnimeSearchProgressSheet(
                 AnimePaneChoice("需重试", filter == 2, { filter = 2 }, Icons.Outlined.Refresh, failed.toString())
             }) { wide ->
             val category = if (search.sources.isNotEmpty()) filter else 0
-            fun matches(working: Boolean, error: String?): Boolean = when (category) {
+            fun matches(id: String, working: Boolean, error: String?): Boolean = when (category) {
                 1 -> working
-                2 -> error != null && !working
+                2 -> id in retried || error != null && !working
                 else -> true
             }
-            val showCatalogue = matches(index.loading, index.error)
-            val sources = search.sources.filter { matches(it.loading || it.loadingMore || it.queued, it.error) }
+            val showCatalogue = matches(catalogueId, index.loading || index.page == 0 && index.error == null, index.error)
+            val sources = search.sources.filter { matches(it.providerId, it.searchPending, it.error) }
+                .sortedBy { openingOrder[it.providerId] ?: Int.MAX_VALUE }
             key(category) {
                 AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = search.sources.size >= 4), state = positions[category],
                     contentPadding = PaddingValues(start = if (wide) 4.dp else 16.dp, end = 16.dp, bottom = 14.dp)) {
                     if (showCatalogue) {
                         item(key = "catalogue-heading") { AnimeQuietLabel("番剧资料", Modifier.padding(top = 5.dp)) }
                         item(key = "catalogue-progress") {
-                            AnimeSearchSourceProgress(animeDiscoverySourceId(search.catalogProvider), animeDiscoveryProviderLabel(search.catalogProvider),
+                            AnimeSearchSourceProgress(catalogueId, animeDiscoveryProviderLabel(search.catalogProvider),
                                 index.displayedItems.size, index.page, index.loading, queued = false, error = index.error,
-                                retry = {
-                                    if (currentSearch()?.index == index && index.error != null && !index.loading)
-                                        controller.retrySearchIndex()
-                                })
+                                cached = index.fromCache, hasMore = index.hasMore, retried = catalogueId in retried,
+                                restart = index.restartRequired, failedPage = index.failedPage) {
+                                if (currentSearch()?.index === index && index.error != null && !index.loading) {
+                                    retried = retried + catalogueId
+                                    controller.retrySearchIndex()
+                                }
+                            }
                         }
                     }
                     if (sources.isNotEmpty()) item(key = "source-heading") {
@@ -651,11 +748,14 @@ internal fun AnimeSearchProgressSheet(
                     items(sources, key = { "source-progress:${it.providerId}" }) { source ->
                         AnimeSearchSourceProgress(source.providerId, source.name, source.items.size, source.page,
                             source.loading || source.loadingMore, source.queued, source.error,
-                            retry = {
-                                if (source.error != null && !source.queued && !source.loading && !source.loadingMore &&
-                                    currentSearch()?.sources?.any { it == source } == true)
-                                    controller.retrySearchProvider(source.providerId)
-                            })
+                            cached = source.fromSearchCache, hasMore = source.hasMore,
+                            retried = source.providerId in retried, alias = source.retryingAlias) {
+                            if (source.error != null && !source.searchPending &&
+                                currentSearch()?.sources?.any { it === source } == true) {
+                                retried = retried + source.providerId
+                                controller.retrySearchProvider(source.providerId)
+                            }
+                        }
                     }
                     if (!showCatalogue && sources.isEmpty()) item {
                         AnimeMessage(if (category == 1) "当前没有进行中的查询" else "当前没有需要重试的来源",
@@ -669,31 +769,62 @@ internal fun AnimeSearchProgressSheet(
 
 @Composable
 private fun AnimeSearchSourceProgress(
-    id: String, name: String, count: Int, page: Int, loading: Boolean, queued: Boolean, error: String?, retry: () -> Unit,
+    id: String, name: String, count: Int, page: Int, loading: Boolean, queued: Boolean, error: String?,
+    cached: Boolean, hasMore: Boolean, retried: Boolean, restart: Boolean = false,
+    failedPage: Int? = null, alias: Boolean = false, retry: () -> Unit,
 ) {
+    val next = failedPage?.toLong() ?: (page + 1L)
     val state = when {
         queued -> "等待查询"
+        loading && alias -> "查找别名"
+        loading && restart -> "从首页查找"
+        loading && page > 0 -> "加载第 ${page + 1L} 页"
+        loading && cached -> "更新缓存"
+        loading && retried -> "重试中"
         loading -> "查询中"
+        error != null && restart -> "分页已过期"
+        error != null && alias -> "别名查询失败"
+        error != null && next > 1L -> "第 $next 页失败"
+        error != null && count > 0 -> "未完整返回"
         error != null -> "需重试"
         page == 0 -> "尚未返回"
+        count == 0 && hasMore -> "本页无匹配"
         count == 0 -> "暂无匹配"
-        else -> "已返回"
+        retried -> "已恢复"
+        hasMore -> "还有更多"
+        else -> "已完成"
     }
-    val status = state + if (count > 0) " · $count 条" else ""
-    SearchProviderLine(name, status, error.takeUnless { loading || queued }, onRetry = retry) {
-        AnimeSourceMark(id, name, size = 17.dp)
+    val status = buildList {
+        add(state)
+        if (count > 0) add("$count 条")
+        if (cached && !loading) add(if (count == 0) "缓存" else "含缓存")
+    }.joinToString(" · ")
+    val action = when {
+        restart -> "从首页查找"
+        alias -> "重查别名"
+        else -> "重试"
+    }
+    val announce = if (retried && !loading) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier
+    val busy = rememberDelayedBusy(loading)
+    SearchProviderLine(name, status, error.takeUnless { loading || queued }, modifier = announce,
+        onRetry = retry, actionLabel = action) {
+        if (busy) MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
+        else AnimeSourceMark(id, name, size = 17.dp)
     }
 }
 
 @Composable
-private fun AnimeSearchSheetHeading(title: String, subtitle: String?, dismiss: () -> Unit) {
+private fun AnimeSearchSheetHeading(title: String, subtitle: String?, dismiss: () -> Unit,
+    action: (@Composable () -> Unit)? = null) {
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp), tooltip = "关闭$title") {
+        action?.invoke()
+        MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp), tooltip = "关闭$title") {
             Icon(Icons.Outlined.Close, "关闭$title", Modifier.size(18.dp))
         }
     }

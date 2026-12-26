@@ -71,8 +71,8 @@ class AnimeSourceRepository(context: PlatformContext) {
         reads.latest(provider, page)
 
     internal suspend fun search(provider: AnimeProvider, query: String, page: Int = 1,
-        forceRefresh: Boolean = false, timeoutMillis: Long = 15_000L): List<AnimeSourceTitle> =
-        reads.search(provider, query, page, forceRefresh, timeoutMillis)
+        forceRefresh: Boolean = false, timeoutMillis: Long = 15_000L, onCached: (() -> Unit)? = null): List<AnimeSourceTitle> =
+        reads.search(provider, query, page, forceRefresh, timeoutMillis, onCached)
 
     internal suspend fun catalog(provider: AnimeProvider, title: AnimeSourceTitle,
         forceRefresh: Boolean = false): AnimeSourceCatalog = reads.catalog(provider, title, forceRefresh)

@@ -11,6 +11,11 @@ data class FederatedSearchSource(
     val nextPage: Int? = null,
     val failedPage: Int? = null,
     val coverage: SourceSearchCoverage? = null,
+    /** Index into the bounded, deterministic spelling list for this query and provider.
+     * A continuation must follow the spelling which actually supplied its cursor. */
+    val titleVariant: Int = 0,
+    /** An interrupted refresh of a retained range must be replayed as one unit. */
+    val replayRange: Boolean = false,
 )
 
 data class FederatedSearchPage(

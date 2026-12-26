@@ -41,7 +41,11 @@ internal class EsjNovelSource : NovelSource {
         if (page != 0 || query.isBlank()) return@withContext NovelPage()
         val url = origin.newBuilder().addPathSegment("tags").addPathSegment(query.trim()).addPathSegment("").build()
         val document = html(url, "轻小说搜索")
-        NovelPage(books(document, url))
+        val books = books(document, url)
+        if (books.isEmpty() && document.selectFirst(".card-body .card-title a[href]") != null && !document.hasNovelNoResults()) {
+            throw SourceException("ESJ Zone 书目格式异常。", url.toString())
+        }
+        NovelPage(books)
     }
 
     override suspend fun detail(bookId: String): NovelDetail = withContext(Dispatchers.Default) {
@@ -104,7 +108,7 @@ internal class EsjNovelSource : NovelSource {
             http.request(request, operation, url.toString()).text
         } catch (failure: SourceException) {
             if (failure.httpStatus == 401) {
-                throw NovelAccessException("ESJ Zone 要求在原站登录。")
+                throw NovelAccessException("ESJ Zone 要求在原站登录。", signInRequired = true)
             }
             throw failure
         }

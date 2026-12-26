@@ -278,7 +278,7 @@ internal fun SearchSourceSummary(
 @Composable
 internal fun SearchProviderLine(
     name: String, status: String, issue: String?, modifier: Modifier = Modifier,
-    onRetry: (() -> Unit)? = null, mark: @Composable () -> Unit,
+    onRetry: (() -> Unit)? = null, actionLabel: String = "重试", mark: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     var expanded by remember(name, issue) { mutableStateOf(false) }
@@ -307,8 +307,8 @@ internal fun SearchProviderLine(
                 if (canExpand) Icon(Icons.Outlined.Info, null, Modifier.size(16.dp), tint = colors.error)
             }
             if (issue != null && onRetry != null) MotionTextButton(onRetry, Modifier.heightIn(min = 48.dp)
-                .semantics { contentDescription = "重试$name" }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                Text("重试", style = MaterialTheme.typography.labelMedium)
+                .semantics { contentDescription = "$actionLabel · $name" }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                Text(actionLabel, style = MaterialTheme.typography.labelMedium)
             }
         }
         if (expanded && !issue.isNullOrBlank()) SelectionContainer {
@@ -322,7 +322,7 @@ internal fun SearchProviderLine(
 @Composable
 internal fun SearchSourceProgress(
     search: BrowseState, backdrop: HazeState?, active: Boolean, onRetry: () -> Unit,
-    modifier: Modifier, wide: Boolean,
+    onRetrySource: (key: String, id: String) -> Unit, modifier: Modifier, wide: Boolean,
 ) {
     val sources = search.searchSources.values
     if (sources.isEmpty()) return
@@ -396,17 +396,36 @@ internal fun SearchSourceProgress(
                 val ordered = remember(search.searchSources, openingOrder) {
                     sources.sortedBy { openingOrder[it.sourceId] ?: Int.MAX_VALUE }
                 }
+                // Include versions hidden behind another representative cover, once per
+                // work and site. Only materialize counts while the provider list is open.
+                val counts = remember(search.items, search.sourceMatches) {
+                    val bySite = mutableMapOf<String, Int>()
+                    search.items.forEach { item ->
+                        val matches = search.sourceMatches[item.id].orEmpty()
+                        if (matches.isEmpty()) bySite[item.sourceId] = (bySite[item.sourceId] ?: 0) + 1
+                        else matches.mapTo(mutableSetOf()) { it.sourceId }.forEach { id ->
+                            bySite[id] = (bySite[id] ?: 0) + 1
+                        }
+                    }
+                    bySite
+                }
                 ordered.forEach { lane ->
                     key(lane.sourceId) {
                         val name = lane.sourceName.ifBlank { sourceDisplayName(lane.sourceId) }
+                        val count = counts[lane.sourceId] ?: 0
                         val status = when {
-                            lane.loading -> "查询中"
-                            lane.error != null -> "需重试"
-                            lane.hasMore -> "还有更多"
-                            else -> "已完成"
+                            lane.loading -> if (count > 0) "$count 部 · 更新中" else "查询中"
+                            lane.error != null && count == 0 -> "查询失败"
+                            lane.error != null && (lane.failedPage ?: 0) > 0 && !lane.replayRange -> "$count 部 · 翻页失败"
+                            lane.error != null -> "$count 部 · 更新失败"
+                            lane.hasMore -> "$count 部 · 还有更多"
+                            count == 0 -> "无匹配"
+                            else -> "$count 部"
                         }
+                        val retry: (() -> Unit)? = if (!active || busy || lane.error == null) null
+                            else ({ onRetrySource(search.cacheKey, lane.sourceId) })
                         SearchProviderLine(name, status, lane.error.takeUnless { lane.loading },
-                            Modifier.padding(horizontal = 12.dp)) {
+                            Modifier.padding(horizontal = 12.dp), onRetry = retry) {
                             ChapterSourceLogo(lane.sourceId, name, Modifier.size(17.dp), muted = lane.loading)
                         }
                     }

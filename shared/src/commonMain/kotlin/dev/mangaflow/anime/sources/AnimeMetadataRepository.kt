@@ -39,7 +39,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Official Bangumi v0 contract: bangumi/api/open-api/v0.yaml, read 2026-11-16. */
 data class AnimeMetadataPage(val items: List<AnimeSubject>, val page: Int, val hasMore: Boolean,
-    val error: String? = null)
+    val error: String? = null, val fromCache: Boolean = false)
 data class AnimeMetadataDetailResult(
     val subject: AnimeSubject?,
     val episodes: List<AnimeEpisode>?,
@@ -102,6 +102,7 @@ class AnimeMetadataRepository(context: PlatformContext) {
     suspend fun browse(mode: AnimeBrowseMode = AnimeBrowseMode.POPULAR, query: String = "", page: Int = 1,
         year: Int? = null, tag: String = "", weekday: Int? = null, forceRefresh: Boolean = false,
         route: DownloadRouteSnapshot = DownloadRoutingStore.activeSourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME),
+        onSearchPreview: (suspend (AnimeMetadataPage) -> Unit)? = null,
     ): AnimeMetadataPage = withContext(Dispatchers.Default) {
         require(page > 0 && (page - 1L) * PAGE_SIZE <= Int.MAX_VALUE) { "分页位置无效。" }
         require(year == null || year in 1..9998) { "请输入有效年份。" }
@@ -116,8 +117,16 @@ class AnimeMetadataRepository(context: PlatformContext) {
             mode == AnimeBrowseMode.POPULAR -> ContentCacheKind.RANKING
             else -> ContentCacheKind.DISCOVERY
         }
-        cache.read(key)?.takeIf { !forceRefresh && cache.isFresh(it, kind) }?.let {
-            runCatching { decodePage(it.text) }.getOrNull()?.let { cached -> checkRoute(); return@withContext cached }
+        if (!forceRefresh) cache.read(key)?.let { record ->
+            val fresh = cache.isFresh(record, kind)
+            if (fresh || onSearchPreview != null) {
+                val cached = runCatching { decodePage(record.text) }.getOrNull()
+                if (cached != null && cached.page == page) {
+                    checkRoute()
+                    if (fresh) return@withContext cached.copy(fromCache = true)
+                    if (cached.items.isNotEmpty()) onSearchPreview?.invoke(cached)
+                }
+            }
         }
         val cacheGeneration = cache.generation
         val http = AnimeHttp(BANGUMI_PROVIDER, route)

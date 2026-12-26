@@ -1,6 +1,8 @@
 package dev.mangaflow.novel
 
 import dev.mangaflow.data.titleFragments
+import dev.mangaflow.data.SourceException
+import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.experience.ContentCachePreferences
 import androidx.compose.runtime.getValue
@@ -18,22 +20,31 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 /** The visible workspace owns catalogue operations. Each source owns its own cursor and request. */
 internal class NovelCatalogue(
     val query: String,
     private val feed: NovelFeed,
-    val sources: List<NovelSource>,
+    private val providers: List<NovelSource>,
+    private val versionFor: (String) -> NovelSourceVersion,
 ) {
     private val searchFragments by lazy { titleFragments(query).take(3) }
+    private val fragmentSlots = Semaphore(2)
     private val exactTitle by lazy { novelComparisonText(query) }
     private data class SourcePage(val rows: List<Candidate>, val next: Int?, val lastPage: Int,
         val loadedAt: Long, val term: String, val manualOnly: Boolean)
-    private data class Failure(val page: Int, val message: String, val failedAt: Long)
-    private data class Request(val owner: Any, val job: Job, val refreshing: Boolean)
+    private data class Failure(val issue: NovelSourceFailure, val failedAt: Long)
+    private data class Request(val owner: Any, val job: Job, val page: Int)
 
+    private var sources = emptyList<NovelSource>()
+    private var attached = false
+    private var selected by mutableStateOf<Map<String, NovelSourceVersion>>(emptyMap())
+    private val versions = mutableMapOf<String, NovelSourceVersion>()
     private val pages = mutableMapOf<String, SourcePage>()
     private val failures = mutableMapOf<String, Failure>()
     private val requests = mutableMapOf<String, Request>()
@@ -43,12 +54,64 @@ internal class NovelCatalogue(
     private val projection = Mutex()
     // Maps directly to existing groups. Only a published revision may replace the lookup.
     private var editions: Map<NovelBookKey, List<NovelBook>> = emptyMap()
-    fun groupFor(book: NovelBookKey): List<NovelBook>? = editions[book]
+    fun groupFor(book: NovelBookKey): List<NovelBook>? {
+        val group = editions[book] ?: return null
+        return group.takeIf { row -> row.all { selected[it.sourceId] == versionFor(it.sourceId) } }
+    }
 
-    var state by mutableStateOf(NovelBrowseState(pending = sources.mapTo(linkedSetOf(), NovelSource::id)))
+    var state by mutableStateOf(NovelBrowseState())
         private set
 
-    suspend fun fresh(policy: ContentCachePreferences) = supervisorScope {
+    fun owns(scope: Map<String, NovelSourceVersion>) = selected == scope
+
+    private fun retained(scope: Map<String, NovelSourceVersion>) =
+        selected.filter { (id, version) -> scope[id] == version }.keys
+
+    // Apply the new ownership fence immediately, before the next frame's
+    // request effect. An unrelated route change must not blank the grid.
+    fun presentation(scope: Map<String, NovelSourceVersion>): NovelBrowseState {
+        if (owns(scope)) return state
+        val retained = retained(scope)
+        val groups = state.groups.mapNotNull { group ->
+            group.filter { it.sourceId in retained }.takeIf { it.isNotEmpty() }
+        }
+        return NovelBrowseState(
+            groups = groups,
+            pending = state.pending.intersect(retained) + (scope.keys - retained),
+            errors = state.errors.filterKeys { it in retained },
+            sourceCounts = state.sourceCounts.filterKeys { it in retained },
+            partialTerms = state.partialTerms.filterKeys { it in retained },
+            loadingPages = state.loadingPages.filterKeys { it in retained },
+        )
+    }
+
+    // One query can visit several source selections. Keep inactive pages in this
+    // bounded catalogue, without projecting them or letting their jobs publish.
+    private fun select(scope: Map<String, NovelSourceVersion>) {
+        if (selected == scope) return
+        lifetime++
+        val retained = retained(scope)
+        val visible = presentation(scope).groups
+        for (id in requests.keys - retained) requests.remove(id)?.job?.cancel()
+        for ((id, version) in scope) {
+            if (versions.put(id, version) != version) {
+                pages.remove(id)
+                failures.remove(id)
+            }
+        }
+        selected = scope
+        sources = providers.filter { it.id in scope }
+        // Keep only still-owned editions on screen while the full merged index
+        // is being rebuilt off Main. In particular, never display a prior login.
+        editions = buildMap { for (row in visible) for (book in row) put(book.key, row) }
+        rowRevision++
+        publish(visible)
+    }
+
+    suspend fun fresh(policy: ContentCachePreferences, scope: Map<String, NovelSourceVersion>) = supervisorScope {
+        val unchanged = if (attached) retained(scope) else emptySet()
+        select(scope)
+        attached = true
         val kind = when {
             query.isNotEmpty() -> ContentCacheKind.SEARCH
             feed == NovelFeed.POPULAR -> ContentCacheKind.RANKING
@@ -62,7 +125,10 @@ internal class NovelCatalogue(
             val page = pages[source.id]
             val failed = failures[source.id]
             when {
-                failed != null -> (source to failed.page).takeIf { now - failed.failedAt >= retryAfter }
+                source.id in unchanged && (failed != null || page != null) -> null
+                failed != null -> (source to failed.issue.page).takeIf {
+                    failed.issue.automatic && now - failed.failedAt >= retryAfter
+                }
                 page == null -> source to 0
                 // A background first-page update must not collapse a paged visit on return.
                 page.lastPage == 0 && now - page.loadedAt >= freshFor -> source to 0
@@ -71,10 +137,13 @@ internal class NovelCatalogue(
         })
     }
 
-    suspend fun refresh() {
+    suspend fun refresh() = supervisorScope {
         // Display the last valid rows while the fresh first pages are in flight.
         // Invalidated requests can neither publish nor remove their replacements.
         invalidateRequests()
+        // A previous response may have reached the page cache while its
+        // projection was still in progress. Keep it even if every refresh fails.
+        launch { projectRows() }
         load(sources.map { it to 0 })
     }
 
@@ -85,13 +154,27 @@ internal class NovelCatalogue(
         })
     }
 
-    suspend fun retry(sourceId: String) {
+    suspend fun retry(sourceId: String, offered: NovelSourceFailure) {
         val source = sources.firstOrNull { it.id == sourceId } ?: return
-        val failedPage = failures[sourceId]?.page ?: return
-        load(listOf(source to failedPage))
+        if (failures[sourceId]?.issue !== offered) return
+        load(listOf(source to offered.page))
+    }
+
+    // Repeating the same search keeps successful pages, including sites that
+    // returned a genuine empty result. Recheck empties only if all sites were empty.
+    suspend fun repeatSearch() {
+        if (query.isBlank()) return
+        val failed = sources.mapNotNull { source ->
+            failures[source.id]?.issue?.takeUnless { it.account }?.let { source to it.page }
+        }
+        if (failed.isNotEmpty()) load(failed)
+        else if (requests.isEmpty() && sources.none { it.id in failures || pages[it.id]?.rows?.isNotEmpty() == true }) {
+            load(sources.map { it to 0 })
+        }
     }
 
     fun cancelRequests() {
+        attached = false
         invalidateRequests()
         publish()
     }
@@ -107,22 +190,39 @@ internal class NovelCatalogue(
         val started = candidates.mapNotNull { (source, page) ->
             val id = source.id
             if (id in requests) return@mapNotNull null
+            val version = selected[id]?.takeIf { it == versionFor(id) } ?: return@mapNotNull null
             val owner = Any()
+            fun current() = requests[id]?.owner === owner && versionFor(id) == version
             val prior = if (page == 0) emptyList() else pages[id]?.rows.orEmpty()
             val firstTerm = if (page == 0) query else pages[id]?.term ?: query
             val job = launch(start = CoroutineStart.LAZY) {
+                var tryingFragments = false
                 try {
                     val (term, result) = withContext(Dispatchers.IO) {
                         var used = firstTerm
-                        var found = if (query.isNotBlank()) source.search(used, page) else source.feed(feed, page)
-                        if (page == 0 && query.isNotBlank() && found.books.isEmpty()) {
-                            currentCoroutineContext().ensureActive()
+                        var found = withTimeout(20_000L) {
+                            if (query.isNotBlank()) source.search(used, page) else source.feed(feed, page)
+                        }
+                        if (page == 0 && query.isNotBlank() && found.books.isEmpty() && searchFragments.isNotEmpty()) withTimeout(18_000L) {
+                            tryingFragments = true
+                            var fragmentFailure: Exception? = null
                             for (fragment in searchFragments) {
                                 currentCoroutineContext().ensureActive()
                                 used = fragment
-                                found = source.search(fragment, page)
+                                try {
+                                    found = fragmentSlots.withPermit {
+                                        currentCoroutineContext().ensureActive()
+                                        withTimeout(9_000L) { source.search(fragment, page) }
+                                    }
+                                } catch (failure: Exception) {
+                                    currentCoroutineContext().ensureActive()
+                                    if (!sourceFailure(id, page, failure).automatic) throw failure
+                                    fragmentFailure = failure
+                                }
                                 if (found.books.isNotEmpty()) break
                             }
+                            if (found.books.isEmpty()) fragmentFailure?.let { throw it }
+                            tryingFragments = false
                         }
                         used to found
                     }
@@ -133,9 +233,13 @@ internal class NovelCatalogue(
                                 it.sourceId == id && it.id.isNotBlank() && it.title.isNotBlank() && existing.add(it.key)
                             }?.let(::Candidate)
                         }
+                        if (result.books.isNotEmpty() && appended.isEmpty() &&
+                            result.books.none { it.title.isNotBlank() && it.key in existing }) {
+                            throw SourceException("作品条目格式异常。")
+                        }
                         val next = when {
                             !result.hasMore -> null
-                            appended.isNotEmpty() -> page + 1
+                            appended.isNotEmpty() -> result.confirmedNextPage?.takeIf { it > page } ?: page + 1
                             // Only a known book from this source plus a real advancing link can
                             // keep the manual action alive after a wholly overlapping page.
                             else -> result.confirmedNextPage?.takeIf { cursor ->
@@ -146,18 +250,18 @@ internal class NovelCatalogue(
                         SourcePage(rows, next, page, monotonicTimeMillis(), term,
                             manualOnly = next != null && appended.isEmpty())
                     }
-                    if (requests[id]?.owner === owner) {
+                    if (current()) {
                         val previous = pages.put(id, accepted)
                         failures.remove(id)
                         // Cursor and retry state still publish in finally; unchanged rows need no new grouping.
                         if (previous?.rows !== accepted.rows) rowRevision++
                         projectRows()
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
                 } catch (failure: Exception) {
-                    if (requests[id]?.owner === owner) failures[id] =
-                        Failure(page, failure.novelMessage("来源暂时不可用"), monotonicTimeMillis())
+                    // A transport timeout is a failure of this source. Cancellation of
+                    // this screen or query must still propagate without a failure row.
+                    currentCoroutineContext().ensureActive()
+                    if (current()) failures[id] = Failure(sourceFailure(id, page, failure, tryingFragments), monotonicTimeMillis())
                 } finally {
                     if (requests[id]?.owner === owner) {
                         requests.remove(id)
@@ -165,7 +269,7 @@ internal class NovelCatalogue(
                     }
                 }
             }
-            requests[id] = Request(owner, job, refreshing = page == 0 && pages[id] != null)
+            requests[id] = Request(owner, job, page)
             job
         }
         publish()
@@ -198,14 +302,42 @@ internal class NovelCatalogue(
     }
 
     private fun publish(groups: List<List<NovelBook>> = state.groups) {
-        val available = pages.filter { (id, page) -> page.next != null && id !in requests && id !in failures }.values
+        val displayed = pages.filterKeys { it in selected }
+        val available = displayed.filter { (id, page) -> page.next != null && id !in requests && id !in failures }.values
         state = NovelBrowseState(
-            groups, requests.keys.toSet(), failures.mapValues { it.value.message },
+            groups, requests.keys.toSet(), failures.filterKeys { it in selected }.mapValues { it.value.issue },
             hasMore = available.isNotEmpty(), canLoadOnScroll = available.any { !it.manualOnly },
-            sourceCounts = pages.mapValues { it.value.rows.size }, refreshing = requests.values.any { it.refreshing },
-            partialTerms = pages.filterValues { it.term != query && it.rows.isNotEmpty() }.mapValues { it.value.term },
+            sourceCounts = displayed.mapValues { it.value.rows.size },
+            refreshing = requests.any { (id, request) -> request.page == 0 && id in displayed },
+            partialTerms = displayed.filterValues { it.term != query && it.rows.isNotEmpty() }.mapValues { it.value.term },
+            loadingPages = requests.mapValues { it.value.page },
+            grouping = groups.isEmpty() && rowRevision != publishedRevision && displayed.values.any { it.rows.isNotEmpty() },
         )
     }
+}
+
+private fun sourceFailure(id: String, page: Int, failure: Exception, supplemental: Boolean = false): NovelSourceFailure {
+    val response = failure as? SourceException
+    val status = response?.httpStatus
+    val restricted = failure is NovelAccessException || status == 401 || status == 403
+    val limited = status == 209 || status == 210 || status == 429 || (response?.retryAfterSeconds ?: 0L) > 0L
+    val login = id == "wenku8" && (status == 401 ||
+        failure is NovelAccessException && failure.signInRequired)
+    val message = when {
+        login -> "请检查文库账号连接，登录后会重新查询此来源。"
+        failure is NovelAccessException && failure.signInRequired -> "请前往原站登录后再试。"
+        failure is NovelAccessException -> "请前往原站确认访问或验证要求。"
+        failure is CancellationException && failure !is kotlinx.coroutines.TimeoutCancellationException ->
+            "来源查询中断，请重新尝试。"
+        else -> searchFailureMessage(failure)
+    }
+    val reason = when {
+        restricted || limited -> "受限"
+        failure is kotlinx.coroutines.TimeoutCancellationException -> "超时"
+        else -> "失败"
+    }
+    val detail = if (supplemental) "原词没有匹配，分词检索未完成。$message" else message
+    return NovelSourceFailure(page, detail, automatic = !restricted && !limited, account = login, reason = reason)
 }
 
 private data class Candidate(val book: NovelBook) {

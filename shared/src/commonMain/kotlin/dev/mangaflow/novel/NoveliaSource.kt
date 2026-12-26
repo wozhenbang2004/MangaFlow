@@ -109,6 +109,7 @@ internal class NoveliaSource : NovelSource {
             val row = items.optJSONObject(index) ?: return@mapNotNull null
             book(row, row.optString("providerId"), row.optString("novelId"))
         }.distinctBy { it.id }
+        if (items.length() > 0 && books.isEmpty()) throw SourceException("Novelia 书目格式异常。", url.toString())
         return NovelPage(books, books.isNotEmpty() && page.toLong() + 1 < data.optInt("pageNumber", 0).toLong())
     }
 
@@ -159,7 +160,7 @@ internal class NoveliaSource : NovelSource {
         val response = try {
             http.request(request, operation, url.toString())
         } catch (failure: SourceException) {
-            if (failure.httpStatus == 401) throw NovelAccessException("Novelia 的此项功能需要在原站登录。")
+            if (failure.httpStatus == 401) throw NovelAccessException("Novelia 的此项功能需要在原站登录。", signInRequired = true)
             throw failure
         }
         return runCatching { JSONObject(response.text) }.getOrElse {

@@ -38,6 +38,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 const val DOUBAN_PROVIDER = "anime-douban"
 internal const val DOUBAN_BROWSE_PAGE_SIZE = 20
 
+internal class ExpiredAnimeSearchPage : AnimeSourceException(
+    DOUBAN_PROVIDER, AnimeSourceStage.SEARCH, "搜索分页已过期，请从第一页重新查找。",
+)
+
 /** A Douban subject owns one main view; playable sources are matched by the existing source layer. */
 class DoubanAnimeRepository(context: PlatformContext) {
     init { DownloadRoutingStore.get(context) }
@@ -62,6 +66,11 @@ class DoubanAnimeRepository(context: PlatformContext) {
 
     suspend fun search(query: String, page: Int = 1, forceRefresh: Boolean = false,
         onVerified: (suspend (position: Int, subject: AnimeSubject) -> Unit)? = null): AnimeMetadataPage =
+        searchWithPreview(query, page, forceRefresh, null, onVerified)
+
+    internal suspend fun searchWithPreview(query: String, page: Int, forceRefresh: Boolean,
+        onPreview: (suspend (AnimeMetadataPage) -> Unit)?,
+        onVerified: (suspend (position: Int, subject: AnimeSubject) -> Unit)?): AnimeMetadataPage =
         withContext(Dispatchers.Default) {
             val startedAt = wallTimeMillis()
             val keyword = validateSearch(query, page)
@@ -70,11 +79,14 @@ class DoubanAnimeRepository(context: PlatformContext) {
             val key = searchKey(keyword, page, requestedRoute)
             val requestUrl = searchPageUrl(keyword, page, requestedRoute, generation)
                 ?: return@withContext AnimeMetadataPage(emptyList(), page, false)
-            if (!forceRefresh) readSearch(key, page, freshOnly = true)
-                ?.takeIf { it.requestUrl == requestUrl.toString() && it.value.error == null }?.let {
+            if (!forceRefresh) readSearch(key, page, freshOnly = onPreview == null)
+                ?.takeIf { it.requestUrl == requestUrl.toString() }?.let {
                     checkScope(requestedRoute, generation)
-                    rememberCursor(key, it.nextUrl, generation)
-                    return@withContext it.value
+                    if (it.fresh && it.value.error == null) {
+                        rememberCursor(key, it.nextUrl, generation)
+                        return@withContext it.value
+                    }
+                    if (it.value.items.isNotEmpty()) onPreview?.invoke(it.value)
                 }
             val response = read(requestUrl, AnimeSourceStage.SEARCH, requestedRoute,
                 referer = "https://www.douban.com/", timeoutMillis = 8_000L)
@@ -120,7 +132,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
             val value = AnimeMetadataPage(items, page, document.nextUrl != null,
                 error = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"))
             val encoded = JSONObject().put("page", page).put("url", requestUrl.toString())
-                .put("next", document.nextUrl).put("error", value.error)
+                .put("next", document.nextUrl).put("error", value.error?.let { "部分资料未核实。" })
                 .put("items", JSONArray(items.map(AnimeDocumentCodec::subject))).toString()
             checkScope(requestedRoute, generation)
             cache.write(key, encoded, generation)
@@ -260,7 +272,8 @@ class DoubanAnimeRepository(context: PlatformContext) {
 
     private suspend fun readSearch(key: String, page: Int, freshOnly: Boolean): SearchRecord? {
         val document = cache.read(key) ?: return null
-        if (freshOnly && !cache.isFresh(document, ContentCacheKind.SEARCH)) return null
+        val fresh = cache.isFresh(document, ContentCacheKind.SEARCH)
+        if (freshOnly && !fresh) return null
         return runCatching {
             val json = JSONObject(document.text)
             require(json.getInt("page") == page)
@@ -270,7 +283,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
                 it.tags.any { tag -> tag == "动画" || tag.equals("Animation", ignoreCase = true) } })
             val next = json.optString("next").takeIf { it.isNotBlank() }
             SearchRecord(AnimeMetadataPage(subjects, page, next != null,
-                error = json.optString("error").takeIf { it.isNotBlank() }), json.getString("url"), next)
+                error = json.optString("error").takeIf { it.isNotBlank() }, fromCache = true), json.getString("url"), next, fresh)
         }.getOrNull()
     }
 
@@ -279,14 +292,14 @@ class DoubanAnimeRepository(context: PlatformContext) {
         val previousKey = searchKey(query, page - 1, requestedRoute)
         val previous = cursorMutex.withLock { cursors[previousKey]?.takeIf { it.generation == generation } }
             ?: readSearch(previousKey, page - 1, freshOnly = false)?.let { SearchCursor(it.nextUrl, generation) }
-            ?: throw AnimeSourceException(DOUBAN_PROVIDER, AnimeSourceStage.SEARCH, "豆瓣搜索分页已过期，请从第一页重新搜索。")
+            ?: throw ExpiredAnimeSearchPage()
         checkScope(requestedRoute, generation)
         return previous.nextUrl?.let { value ->
             val url = animePublicUrl(value)
             val start = url.queryParameter("start")?.toLongOrNull()
             if (url.host != "www.douban.com" || url.port != 443 || url.encodedPath.trimEnd('/') != "/search" ||
                 url.queryParameter("q") != query || url.queryParameter("cat") != "1002" || start == null || start <= 0L)
-                throw AnimeSourceException(DOUBAN_PROVIDER, AnimeSourceStage.SEARCH, "豆瓣搜索分页资料已失效，请重新搜索。")
+                throw ExpiredAnimeSearchPage()
             DoubanAnimeParser.searchUrl(query, start)
         }
     }
@@ -337,6 +350,6 @@ class DoubanAnimeRepository(context: PlatformContext) {
         if (query.year != null) ContentCacheKind.DISCOVERY else ContentCacheKind.RANKING
     private fun regionTag(region: String): String = if (region.trim() == "中国大陆") "大陆" else region.trim()
 
-    private data class SearchRecord(val value: AnimeMetadataPage, val requestUrl: String, val nextUrl: String?)
+    private data class SearchRecord(val value: AnimeMetadataPage, val requestUrl: String, val nextUrl: String?, val fresh: Boolean)
     private data class SearchCursor(val nextUrl: String?, val generation: Long)
 }

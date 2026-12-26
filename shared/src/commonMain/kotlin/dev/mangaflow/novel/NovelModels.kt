@@ -54,7 +54,7 @@ internal sealed interface NovelBlock {
     data class Image(val url: String, val referer: String = "") : NovelBlock
 }
 
-internal class NovelAccessException(message: String) : Exception(message)
+internal class NovelAccessException(message: String, val signInRequired: Boolean = false) : Exception(message)
 
 internal interface NovelSource {
     val id: String
@@ -70,13 +70,26 @@ internal interface NovelSource {
 
 internal data class NovelSourceOption(val id: String, val label: String, val available: Boolean)
 
+internal data class NovelSourceVersion(val route: String, val session: Long)
+
+// The exact failed attempt is also the receipt for its retry action.
+internal class NovelSourceFailure(
+    val page: Int,
+    val message: String,
+    val automatic: Boolean,
+    val account: Boolean = false,
+    val reason: String = "失败",
+)
+
 internal data class NovelBrowseState(
     val groups: List<List<NovelBook>> = emptyList(),
     val pending: Set<String> = emptySet(),
-    val errors: Map<String, String> = emptyMap(),
+    val errors: Map<String, NovelSourceFailure> = emptyMap(),
     val hasMore: Boolean = false,
     val canLoadOnScroll: Boolean = false,
     val sourceCounts: Map<String, Int> = emptyMap(),
     val refreshing: Boolean = false,
     val partialTerms: Map<String, String> = emptyMap(),
+    val loadingPages: Map<String, Int> = emptyMap(),
+    val grouping: Boolean = false,
 )

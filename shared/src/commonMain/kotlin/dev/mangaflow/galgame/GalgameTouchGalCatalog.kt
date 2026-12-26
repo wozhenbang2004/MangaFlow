@@ -205,15 +205,17 @@ private fun touchGalFact(label: String, values: List<String>): GalWorkFact? =
 private fun touchGalText(raw: String, limit: Int): String = raw.take(16_384).takeIf(String::isNotEmpty)
     ?.let { Ksoup.parse(it).text().take(limit) }.orEmpty()
 
+internal class GalTouchGalAccessDenied(message: String) : IllegalStateException(message)
+
 private suspend fun readTouchGal(context: PlatformContext, url: HttpUrl, stage: AnimeSourceStage): JSONObject {
-    val token = readGalTouchGalToken(context) ?: error("请先在来源设置中保存 TouchGal API Token。")
+    val token = readGalTouchGalToken(context) ?: throw GalTouchGalAccessDenied("请先在来源设置中保存 TouchGal API Token。")
     return withGalCatalogHttp(context, TOUCHGAL_SOURCE) { http ->
         val response = try {
             http.json(url, stage, token = token, sameOriginRedirects = true)
         } catch (failure: AnimeSourceException) {
             when (failure.httpStatus) {
-                401 -> error("TouchGal API Token 无效、已被撤销或所属应用不可用。")
-                403 -> error("TouchGal 拒绝了当前应用的访问。")
+                401 -> throw GalTouchGalAccessDenied("TouchGal API Token 无效、已被撤销或所属应用不可用。")
+                403 -> throw GalTouchGalAccessDenied("TouchGal 拒绝了当前应用的访问。")
                 else -> throw failure
             }
         }

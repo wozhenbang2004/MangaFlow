@@ -101,7 +101,7 @@ private class NovelReadingDirectory(
     fun hasAdjacent(direction: Int) =
         chapterIndex + direction in chapters.indices || volumeIndex + direction in volumes.indices
 }
-private data class NovelCatalogueKey(val feed: NovelFeed, val query: String, val sourceIds: List<String>)
+private data class NovelCatalogueKey(val feed: NovelFeed, val query: String)
 internal val NovelSourceFilterSaver = Saver<Set<String>, ArrayList<String>>(
     save = { ArrayList(it) }, restore = { it.toSet() },
 )
@@ -112,6 +112,7 @@ private fun rememberNovelSourceFilter(): MutableState<Set<String>> =
 
 private enum class NovelPersonalSheet(val parent: NovelPersonalSheet? = null) {
     TOOLS, SOURCES(TOOLS), COPY_CLOUD(TOOLS), WENKU_SHELF(SOURCES), STATISTICS(TOOLS),
+    BROWSE_ACCOUNT, BROWSE_WENKU(BROWSE_ACCOUNT),
 }
 
 /** Preserve the source boundary even when two providers use the same ID or an ID contains punctuation. */
@@ -258,14 +259,20 @@ internal fun NovelWorkspace(
     val searchOptions = remember(services.online) {
         services.online.map { NovelSourceOption(it.id, it.label, it.canSearch) }
     }
-    val scopeKey = remember(services.online, tab.feed, requestQuery, requestedSources) {
-        // Title searches have the same capabilities no matter which tab opened the editor.
-        val feed = if (requestQuery.isNotBlank()) NovelFeed.DISCOVER else tab.feed ?: NovelFeed.DISCOVER
-        val ids = services.online.mapNotNull { source ->
-            val available = if (requestQuery.isNotBlank()) source.canSearch else feed in source.feeds
-            source.id.takeIf { available && (requestedSources.isEmpty() || it in requestedSources) }
-        }
-        NovelCatalogueKey(feed, requestQuery, ids)
+    val routes by DownloadRoutingStore.get(LocalMangaContext.current).state.collectAsState()
+    val wenkuRevision by services.websiteAccounts.wenkuRevision.collectAsState()
+    // Only the Wenku catalogue attaches an authenticated session. The Copy
+    // title list uses the public anonymous contract, independent of the shelf.
+    fun versionFor(id: String) = NovelSourceVersion(DownloadRoutingStore.sourceRevision(novelRouteId(id)),
+        if (id == "wenku8") services.websiteAccounts.wenkuRevision.value else 0L)
+    val versions = remember(services, routes, wenkuRevision) { services.online.associate { it.id to versionFor(it.id) } }
+    val feed = if (requestQuery.isNotBlank()) NovelFeed.DISCOVER else tab.feed ?: NovelFeed.DISCOVER
+    val scopeKey = NovelCatalogueKey(feed, requestQuery)
+    val selectedVersions = remember(versions, feed, requestQuery.isNotBlank(), requestedSources) {
+        services.online.filter { source ->
+            (if (requestQuery.isNotBlank()) source.canSearch else feed in source.feeds) &&
+                (requestedSources.isEmpty() || source.id in requestedSources)
+        }.associate { it.id to versions.getValue(it.id) }
     }
     val sourceOptions = if (typedQuery.isNotBlank()) searchOptions else remember(services.online, tab.feed) {
         services.online.map { source -> NovelSourceOption(source.id, source.label, tab.feed in source.feeds) }
@@ -283,7 +290,7 @@ internal fun NovelWorkspace(
             val oldest = catalogues.keys.firstOrNull { it.query.isNotBlank() } ?: catalogues.keys.first()
             catalogues.remove(oldest)?.cancelRequests()
         }
-        (cached ?: NovelCatalogue(scopeKey.query, scopeKey.feed, services.online.filter { it.id in scopeKey.sourceIds }))
+        (cached ?: NovelCatalogue(scopeKey.query, scopeKey.feed, services.online, ::versionFor))
             .also { catalogues[scopeKey] = it }
     }
     val readingTarget = reading
@@ -312,12 +319,11 @@ internal fun NovelWorkspace(
     val currentKey = current?.book?.key
     var directoryTarget by remember(currentKey) { mutableStateOf<Pair<String, String>?>(null) }
     val route = if (currentKey != null && currentKey.sourceId != services.local.id) {
-        val routes by DownloadRoutingStore.get(LocalMangaContext.current).state.collectAsState()
         remember(routes, currentKey.sourceId) { DownloadRoutingStore.sourceRevision(novelRouteId(currentKey.sourceId)) }
     } else null
     val account = when (currentKey?.sourceId) {
         "copy" -> copyProfile?.username
-        "wenku8" -> services.websiteAccounts.wenku8Profile.collectAsState().value?.userId
+        "wenku8" -> "wenku8/$wenkuRevision"
         else -> null
     }
     val visit = remember(services, current, route, account) { Any() }
@@ -409,16 +415,23 @@ internal fun NovelWorkspace(
     val catalogueVisible = browseVisible && !readingShelf
     val showRecent by rememberUpdatedState(browseVisible && readingShelf)
     val visibleCatalogue by rememberUpdatedState(catalogue.takeIf { catalogueVisible })
+    val requestedVersions by rememberUpdatedState(selectedVersions)
+    fun ownsCatalogue() = visibleCatalogue === catalogue && requestedVersions == selectedVersions && catalogue.owns(selectedVersions)
     DisposableEffect(catalogue, browseVisible) {
         onDispose { catalogue.cancelRequests() }
     }
     val browseContext = LocalMangaContext.current
-    LaunchedEffect(catalogue, browseVisible) {
+    LaunchedEffect(catalogue, browseVisible, selectedVersions) {
         if (!browseVisible) return@LaunchedEffect
         // A restored reading visit needs no provider requests. Switching back and forth in
         // one visit can still use a recommendation batch that has already started.
         snapshotFlow { visibleCatalogue === catalogue }.first { it }
-        catalogue.fresh(contentCachePreferences(browseContext))
+        // The catalogue cancels only deselected or invalidated providers. An
+        // unchanged source may finish while the user adjusts the scope.
+        scope.launch {
+            if (visibleCatalogue === catalogue && requestedVersions == selectedVersions)
+                catalogue.fresh(contentCachePreferences(browseContext), selectedVersions)
+        }
     }
     LaunchedEffect(active, visit, offlineReader, detailRetry) {
         val work = current?.book ?: return@LaunchedEffect
@@ -983,16 +996,18 @@ internal fun NovelWorkspace(
             }
         } else if (tab.feed != null) {
             saveable.SaveableStateProvider("browse/" + tab.name) {
+                val browse = recentShelf ?: if (catalogueVisible) catalogue.presentation(selectedVersions)
+                    else NovelBrowseState(pending = selectedVersions.keys)
                 val continueFromFeed by rememberUpdatedState<(NovelBookKey, NovelCheckpoint) -> Unit> { row, point ->
                     val key = point.book.key
                     val represented = if (readingShelf) {
                         showRecent && recentShelf?.groups?.any { it.first().key == key } == true
-                    } else visibleCatalogue === catalogue && catalogue.groupFor(key)?.firstOrNull()?.key == row
+                    } else ownsCatalogue() && catalogue.groupFor(key)?.firstOrNull()?.key == row
                     if (active && represented && selection == null && key in resumableBooks) resumeBook(key, point)
                 }
-                val quickRead = remember(catalogue, readingShelf, resumableBooks) {
+                val quickRead = remember(catalogue, selectedVersions, readingShelf, resumableBooks) {
                     NovelBrowseReading(resumableBooks) { row, point ->
-                        val visible = if (readingShelf) showRecent else visibleCatalogue === catalogue
+                        val visible = if (readingShelf) showRecent else ownsCatalogue()
                         if (visible) continueFromFeed(row, point)
                     }
                 }
@@ -1008,6 +1023,9 @@ internal fun NovelWorkspace(
                             }
                         },
                         onSubmitQuery = { submitted ->
+                            if (submitted == catalogue.query && submitted == query.trim() && ownsCatalogue()) {
+                                scope.launch { if (ownsCatalogue()) catalogue.repeatSearch() }
+                            }
                             query = submitted
                             committedQuery = submitted
                         },
@@ -1019,13 +1037,13 @@ internal fun NovelWorkspace(
                         selectedSources = selectedSources,
                         onApplySources = { filter.value = it },
                         onResetSources = { filter.value = emptySet() },
-                        state = recentShelf ?: if (catalogueVisible) catalogue.state else NovelBrowseState(pending = scopeKey.sourceIds.toSet()),
+                        state = browse,
                         resultQuery = catalogue.query,
                         onOpen = { book, offered ->
                             if (readingShelf) {
                                 if (showRecent && selection == null) services.currentProgress()
                                     .firstOrNull { it.book.key == book.key }?.let { openBook(it.book) }
-                            } else if (visibleCatalogue === catalogue) catalogue.groupFor(book.key)?.let { current ->
+                            } else if (ownsCatalogue()) catalogue.groupFor(book.key)?.let { current ->
                                 // Only the exact edition shown in this group may open. A late
                                 // regroup must not redirect an old click to a new representative.
                                 val primary = offered.firstOrNull()?.key
@@ -1033,12 +1051,15 @@ internal fun NovelWorkspace(
                                     current.firstOrNull { it.key == book.key }?.let { openBook(it, current) }
                             }
                         },
-                        onRetry = { id -> scope.launch { if (visibleCatalogue === catalogue) catalogue.retry(id) } },
-                        onLoadMore = { manual -> scope.launch { if (visibleCatalogue === catalogue) catalogue.more(manual) } },
-                        onRefresh = { scope.launch { if (visibleCatalogue === catalogue) catalogue.refresh() } },
+                        onRetry = { id -> browse.errors[id]?.let { issue ->
+                            scope.launch { if (ownsCatalogue()) catalogue.retry(id, issue) }
+                        } },
+                        onSourceAccount = { if (ownsCatalogue()) personalSheet = NovelPersonalSheet.BROWSE_ACCOUNT },
+                        onLoadMore = { manual -> scope.launch { if (ownsCatalogue()) catalogue.more(manual) } },
+                        onRefresh = { scope.launch { if (ownsCatalogue()) catalogue.refresh() } },
                         onNavigation = navigation, searchRequest = pendingBrowseSearch,
                         onSearchRequestHandled = { request -> if (pendingBrowseSearch == request) pendingBrowseSearch = 0 },
-                        onBrowseBackChange = { browseBack = it }, active = pageActive,
+                        onBrowseBackChange = { browseBack = it }, active = pageActive && personalSheet == null,
                     )
                 }
             }
@@ -1125,6 +1146,10 @@ internal fun NovelWorkspace(
     }
 
     when (personalSheet) {
+        NovelPersonalSheet.BROWSE_ACCOUNT -> NovelSourceAccountsSheet(services.websiteAccounts,
+            onOpenWenkuShelf = { personalSheet = NovelPersonalSheet.BROWSE_WENKU }, onDismiss = ::goBack)
+        NovelPersonalSheet.BROWSE_WENKU -> NovelWenkuShelfSheet(services.websiteAccounts,
+            onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.BROWSE_WENKU; openBook(it) }, onDismiss = ::goBack)
         NovelPersonalSheet.TOOLS -> NovelLibraryTools(
             onSync = { personalSheet = null; onOpenLanSync() },
             onSources = { personalSheet = NovelPersonalSheet.SOURCES },

@@ -1,5 +1,8 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.anime.sources.AnimeSourceException
+import dev.mangaflow.data.SourceException
+import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CancellationException
@@ -91,7 +94,49 @@ internal data class GalKungalResolved(
     val extractionCode: String? = null,
     val archivePassword: String? = null,
 )
-internal data class GalSourceResults(val games: List<GalOnlineGame>, val error: String? = null)
+internal data class GalSourceResults(
+    val games: List<GalOnlineGame>,
+    val error: String? = null,
+    val needsAuthorization: Boolean = false,
+    val hint: String? = null,
+)
+
+// Only issue a request when the adapter can search the actual submitted term. A skipped
+// provider must not look like a successful zero-match response or search a truncated prefix.
+internal fun GalSource.queryHint(term: String): String? {
+    if (this == GalSource.TOUCHGAL) {
+        val length = term.count { it.code !in 0xdc00..0xdfff }
+        return "请输入 3 至 100 个字".takeUnless { length in 3..100 }
+    }
+    if (term.isEmpty() && (this == GalSource.BANGUMI || this == GalSource.TWO_D_FAN)) return "输入标题后搜索"
+    val limit = when (this) {
+        GalSource.YMGAL -> 95
+        GalSource.KUNGAL, GalSource.GALZY, GalSource.SHIONLIB, GalSource.SAKUGAL, GalSource.NEXTMOE -> 100
+        GalSource.CNGAL, GalSource.TWO_D_FAN, GalSource.VNDB -> 160
+        GalSource.BANGUMI, GalSource.ITCH -> 200
+        else -> return null
+    }
+    return "请将关键词缩短至 $limit 字以内".takeIf { term.length > limit }
+}
+
+internal fun galSourceFailure(failure: Exception): String {
+    val message = failure.message.orEmpty()
+    // Adapters can include signed URLs, input or protocol details in an exception.
+    // Display only fixed guidance or the shared sanitized network classification.
+    val normalized = if (failure is AnimeSourceException) {
+        SourceException(message, retryAfterSeconds = failure.retryAfterSeconds, httpStatus = failure.httpStatus)
+    } else failure
+    return when {
+        failure is GalTouchGalAccessDenied -> "请检查 TouchGal 授权或更新凭据。"
+        normalized is SourceException && (normalized.httpStatus != null || normalized.retryAfterSeconds > 0L) ->
+            searchFailureMessage(normalized)
+        "过于频繁" in message -> "请求过于频繁，请稍后重试。"
+        "线路已变更" in message -> "线路已变更，请重新读取。"
+        "超时" in message -> "请求超时，请检查线路后重试。"
+        "目录" in message && ("可读取" in message || "可识别" in message) -> "目录格式有变化，可打开原站查看。"
+        else -> searchFailureMessage(normalized)
+    }
+}
 
 private val galNumericId = Regex("[1-9][0-9]{0,17}")
 private val galYmgalId = Regex("GA[1-9][0-9]{0,17}")
@@ -149,34 +194,45 @@ internal suspend fun browseGalSources(
     }
 }
 
-internal suspend fun browseGalSource(context: PlatformContext, source: GalSource, query: String): GalSourceResults =
-    withGalSourceRequest(source) { readGalCatalogPage(context, source, query) }
-
-private suspend fun readGalCatalogPage(context: PlatformContext, source: GalSource, query: String): GalSourceResults = try {
-    val rows = withTimeoutOrNull(18_000L) {
-        when (source) {
-            GalSource.AUTHOR -> browseGalAuthorReleases(query)
-            GalSource.KUNGAL -> browseGalKungal(context, query)
-            GalSource.GALZY -> browseGalGalzy(context, query)
-            GalSource.SHIONLIB -> browseGalShionlib(context, query)
-            GalSource.SAKUGAL -> browseGalSakuGal(context, query)
-            GalSource.TOUCHGAL -> browseGalTouchGal(context, query)
-            GalSource.ITCH -> browseGalItch(context, query)
-            GalSource.CNGAL -> browseGalChinese(context, query)
-            GalSource.NEXTMOE -> browseGalNextMoe(context, query)
-            GalSource.VNDB -> browseGalVndb(context, query)
-            GalSource.BANGUMI -> browseGalBangumi(context, query)
-            GalSource.YMGAL -> browseGalYmgal(context, query)
-            GalSource.TWO_D_FAN -> browseGal2DFan(context, query)
-        }
+internal suspend fun browseGalSource(
+    context: PlatformContext, source: GalSource, query: String, refresh: Boolean = false,
+): GalSourceResults {
+    val term = query.trim()
+    source.queryHint(term)?.let { return GalSourceResults(emptyList(), hint = it) }
+    return try {
+        // Include time queued behind a request from another pane, not just network time.
+        withTimeoutOrNull(18_000L) {
+            withGalSourceRequest(source) { readGalCatalogPage(context, source, term, refresh) }
+        } ?: GalSourceResults(emptyList(), "请求超时，请检查线路后重试。")
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        GalSourceResults(emptyList(), galSourceFailure(failure), needsAuthorization = failure is GalTouchGalAccessDenied)
     }
-    if (rows == null) GalSourceResults(emptyList(), "请求超时")
-    else GalSourceResults(rows.filter { it.source == source && galProviderPage(source, it.pageUrl) != null }
-        .distinctBy(GalOnlineGame::stageId).take(40))
-} catch (cancelled: CancellationException) {
-    throw cancelled
-} catch (_: Exception) {
-    GalSourceResults(emptyList(), "暂时连不上来源")
+}
+
+private suspend fun readGalCatalogPage(
+    context: PlatformContext, source: GalSource, query: String, refresh: Boolean,
+): GalSourceResults {
+    val rows = when (source) {
+        GalSource.AUTHOR -> browseGalAuthorReleases(query)
+        GalSource.KUNGAL -> browseGalKungal(context, query)
+        GalSource.GALZY -> browseGalGalzy(context, query)
+        GalSource.SHIONLIB -> browseGalShionlib(context, query)
+        GalSource.SAKUGAL -> browseGalSakuGal(context, query)
+        GalSource.TOUCHGAL -> browseGalTouchGal(context, query)
+        GalSource.ITCH -> browseGalItch(context, query, refresh)
+        GalSource.CNGAL -> browseGalChinese(context, query)
+        GalSource.NEXTMOE -> browseGalNextMoe(context, query)
+        GalSource.VNDB -> browseGalVndb(context, query)
+        GalSource.BANGUMI -> browseGalBangumi(context, query)
+        GalSource.YMGAL -> browseGalYmgal(context, query)
+        GalSource.TWO_D_FAN -> browseGal2DFan(context, query)
+    }
+    val verified = rows.filter { it.source == source && galProviderPage(source, it.pageUrl) != null }
+        .distinctBy(GalOnlineGame::stageId).take(40)
+    return if (rows.isNotEmpty() && verified.isEmpty()) GalSourceResults(emptyList(), "作品链接无效，可打开原站查看。")
+        else GalSourceResults(verified)
 }
 
 // Editorial starting points from actual publisher/release pages. Shown before the live list is ready.

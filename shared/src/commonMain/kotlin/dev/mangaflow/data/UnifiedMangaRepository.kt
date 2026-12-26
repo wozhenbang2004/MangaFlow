@@ -97,6 +97,7 @@ class UnifiedMangaRepository(
         val feed: SourceBrowseRequest? = null, val options: List<String> = emptyList(),
         val network: String = DownloadRoutingStore.sourceRevision(source))
     private data class CachedSearch(val storedAt: Long, val generation: Long, val page: MangaPage)
+    private class MissingCopySearchTag : Exception()
     private class TitleQuery(text: String) {
         val key = normalizedBodySourceTitle(text)
         val terms = (bodySourceSearchTerms(text) + titleFragments(text).take(3)).distinct()
@@ -147,7 +148,6 @@ class UnifiedMangaRepository(
     private val discoveryCompleted = mutableMapOf<String, Pair<String, Long>>()
     private var discoveryCacheEpoch = 0L
     private val pageCacheGenerations = mutableMapOf<String, Long>()
-    private val searchTerms = LinkedHashMap<String, MutableMap<String, String>>()
 
     init {
         scope.launch {
@@ -251,10 +251,6 @@ class UnifiedMangaRepository(
         synchronized(unifiedMangaRepositoryStateLock) {
             catalogFetchedAt.keys.removeAll { SourceKeys.decodeManga(it).sourceId in changed }
             nativeCatalogIds.removeAll { SourceKeys.decodeManga(it).sourceId in changed }
-        }
-        synchronized(unifiedMangaRepositoryStateLock) {
-            searchTerms.values.forEach { terms -> changed.forEach(terms::remove) }
-            searchTerms.entries.removeAll { it.value.isEmpty() }
         }
         _catalogRevision.update { it + 1L }
     }
@@ -603,7 +599,7 @@ class UnifiedMangaRepository(
     /** Each callback is an immutable cumulative snapshot of this requested batch only. */
     suspend fun searchAll(query: String, pages: Map<String, Int>? = null, forceRefresh: Boolean = false,
         target: SearchTarget = SearchTarget.TITLE, selectedTags: List<MangaTag> = emptyList(),
-        revalidateThrough: Int = 0,
+        revalidateThrough: Int = 0, titleVariants: Map<String, Int> = emptyMap(),
         onUpdate: (FederatedSearchPage) -> Unit = {}): FederatedSearchPage = withContext(Dispatchers.IO) {
         if (target == SearchTarget.TRANSLATION_GROUP)
             throw SourceException("汉化组仅支持拷贝专用检索。")
@@ -631,12 +627,14 @@ class UnifiedMangaRepository(
         ensureEligibility(eligibility)
         onUpdate(snapshot())
         // Unicode folding/transliteration are query work, not per-adapter work.
-        val title = if (target == SearchTarget.TITLE && tags.isEmpty() && 0 in requested.values)
+        val title = if (target == SearchTarget.TITLE && tags.isEmpty())
             TitleQuery(text) else null
         // Different sources start independently; each adapter retains its own request limits.
         supervisorScope {
             requested.map { (sourceId, initialPage) -> async {
                 var page = initialPage
+                // Belongs to this search, never to a mutable repository-wide last request.
+                var variant = if (initialPage > 0) titleVariants[sourceId] ?: 0 else 0
                 var round = 0
                 val found = LinkedHashMap<Pair<String, String>, Manga>()
                 val state = try {
@@ -652,10 +650,13 @@ class UnifiedMangaRepository(
                         ensureEligibility(eligibility, sourceId)
                         val cursor = page
                         val result = withTimeout(15_000L) {
-                            if (target == SearchTarget.TITLE && tags.isEmpty())
-                                searchSourceTerms(sourceId, text, cursor, forceRefresh, target, tags, title)
-                            else listing(SearchKey(sourceId, text, cursor, adult = false, target = target, tags = tags)) {
-                                searchSourceTerms(sourceId, text, cursor, forceRefresh, target, tags)
+                            if (title != null) {
+                                if (cursor == 0) firstTitlePage(sourceId, title, forceRefresh) { variant = it }
+                                else searchSource(sourceId, title.terms.getOrNull(variant)
+                                    ?: throw SourceException("搜索条件已变化，请重新搜索。"),
+                                    cursor, forceRefresh = forceRefresh, adult = false)
+                            } else listing(SearchKey(sourceId, text, cursor, adult = false, target = target, tags = tags)) {
+                                searchSourceFields(sourceId, text, cursor, target, tags)
                             }
                         }
                         next = if (result.hasMore) result.nextPage ?: (cursor + 1) else null
@@ -670,15 +671,18 @@ class UnifiedMangaRepository(
                         round++
                     }
                     FederatedSearchSource(sourceId, infos.getValue(sourceId).name,
-                        hasMore = next != null, nextPage = next)
+                        hasMore = next != null, nextPage = next, titleVariant = variant)
                 } catch (cancel: CancellationException) {
                     currentCoroutineContext().ensureActive()
                     FederatedSearchSource(sourceId, infos[sourceId]?.name ?: sourceDisplayName(sourceId),
                         error = if (cancel is kotlinx.coroutines.TimeoutCancellationException) "该来源搜索超时，请重试。"
-                            else "该来源搜索已中断，请重试。", failedPage = page)
+                            else "该来源搜索已中断，请重试。", failedPage = page,
+                        titleVariant = variant, replayRange = revalidateThrough > 0)
                 } catch (failure: Exception) {
                     FederatedSearchSource(sourceId, infos[sourceId]?.name ?: sourceDisplayName(sourceId),
-                        error = failure.message?.take(300) ?: "该来源暂时无法搜索，请重试。", failedPage = page)
+                        error = if (failure is MissingCopySearchTag) "拷贝未收录所选标签，请调整标签或查看其他来源。"
+                            else searchFailureMessage(failure), failedPage = page,
+                        titleVariant = variant, replayRange = revalidateThrough > 0)
                 }
                 currentCoroutineContext().ensureActive()
                 updateLock.withLock {
@@ -694,54 +698,51 @@ class UnifiedMangaRepository(
         snapshot()
     }
 
-    private suspend fun searchSourceTerms(sourceId: String, query: String, page: Int,
-        forceRefresh: Boolean, target: SearchTarget, selectedTags: List<MangaTag>, title: TitleQuery? = null): MangaPage {
-        if (target != SearchTarget.TITLE || selectedTags.isNotEmpty()) {
-            if (sourceId == "copy") {
-                // Tags from another source carry only a display name, never its foreign path.
-                val mapped = selectedTags.map { tag ->
-                    val boundPath = tag.providerPaths["copy"]
-                    if (boundPath != null) tag.copy(path = boundPath)
-                    else if (tag.path.startsWith("label:")) copyTagForName(tag.name)
-                    else tag.takeIf { it.path.isNotBlank() }
-                }
-                if (target == SearchTarget.TAG && mapped.any { it == null }) {
-                    throw SourceException("拷贝目录缺少部分所选标签的编号；其他来源仍会搜索。")
-                }
-                val copyTags = mapped.filterNotNull().distinctBy(MangaTag::path)
-                if (target == SearchTarget.TAG && copyTags.isEmpty()) {
-                    val mapped = copyTagForName(query)
-                    if (mapped != null) return copy.search("", SearchTarget.TAG, listOf(mapped), page)
-                    throw SourceException("拷贝没有这个标签的有效检索编号；其他来源仍会搜索。")
-                }
-                return copy.search(query, target, copyTags, page)
+    private suspend fun searchSourceFields(sourceId: String, query: String, page: Int,
+        target: SearchTarget, selectedTags: List<MangaTag>): MangaPage {
+        if (sourceId == "copy") {
+            // Tags from another source carry only a display name, never its foreign path.
+            val mapped = selectedTags.map { tag ->
+                val boundPath = tag.providerPaths["copy"]
+                if (boundPath != null) tag.copy(path = boundPath)
+                else if (tag.path.startsWith("label:")) copyTagForName(tag.name)
+                else tag.takeIf { it.path.isNotBlank() }
             }
-            val term = if (target == SearchTarget.TAG)
-                selectedTags.firstOrNull()?.name?.trim().orEmpty().ifBlank { query }
-            else query
-            val adapter = adapter(sourceId)
-            val paths = selectedTags.mapNotNull { it.providerPaths[sourceId] }
-            if (target == SearchTarget.TAG && adapter.supportsNativeGenres &&
-                paths.isNotEmpty() && paths.size == selectedTags.size) {
-                val result = adapter.searchGenres(paths, page)
-                return result.copy(items = result.items.filter { manga -> paths.all { it in manga.tagPaths.values } })
+            if (target == SearchTarget.TAG && mapped.any { it == null }) {
+                throw MissingCopySearchTag()
             }
-            val result = adapter.searchTarget(term, target, page)
-            if (selectedTags.isEmpty()) return result
-            val required = selectedTags.map { tag ->
-                (tag.aliases + tag.name).map(::normalizedBodySourceTitle).filter(String::isNotBlank).toSet()
-            }.filter { it.isNotEmpty() }
-            return result.copy(items = result.items.filter { manga ->
-                val actual = (manga.tags + manga.tagPaths.keys)
-                    .map(::normalizedBodySourceTitle).toSet()
-                required.all { group -> group.any(actual::contains) }
-            })
+            val copyTags = mapped.filterNotNull().distinctBy(MangaTag::path)
+            if (target == SearchTarget.TAG && copyTags.isEmpty()) {
+                val mapped = copyTagForName(query)
+                if (mapped != null) return copy.search("", SearchTarget.TAG, listOf(mapped), page)
+                throw MissingCopySearchTag()
+            }
+            return copy.search(query, target, copyTags, page)
         }
-        val retained = if (page > 0) synchronized(unifiedMangaRepositoryStateLock) {
-            searchTerms[query]?.get(sourceId)
-        } else null
-        if (page > 0) return searchSource(sourceId, retained ?: query, page, forceRefresh = forceRefresh, adult = false)
-        val spelling = requireNotNull(title)
+        val term = if (target == SearchTarget.TAG)
+            selectedTags.firstOrNull()?.name?.trim().orEmpty().ifBlank { query }
+        else query
+        val adapter = adapter(sourceId)
+        val paths = selectedTags.mapNotNull { it.providerPaths[sourceId] }
+        if (target == SearchTarget.TAG && adapter.supportsNativeGenres &&
+            paths.isNotEmpty() && paths.size == selectedTags.size) {
+            val result = adapter.searchGenres(paths, page)
+            return result.copy(items = result.items.filter { manga -> paths.all { it in manga.tagPaths.values } })
+        }
+        val result = adapter.searchTarget(term, target, page)
+        if (selectedTags.isEmpty()) return result
+        val required = selectedTags.map { tag ->
+            (tag.aliases + tag.name).map(::normalizedBodySourceTitle).filter(String::isNotBlank).toSet()
+        }.filter { it.isNotEmpty() }
+        return result.copy(items = result.items.filter { manga ->
+            val actual = (manga.tags + manga.tagPaths.keys)
+                .map(::normalizedBodySourceTitle).toSet()
+            required.all { group -> group.any(actual::contains) }
+        })
+    }
+
+    private suspend fun firstTitlePage(sourceId: String, spelling: TitleQuery, forceRefresh: Boolean,
+        chooseVariant: (Int) -> Unit): MangaPage {
         val titleKey = spelling.key
         var chosen: Pair<String, MangaPage>? = null
         var empty: MangaPage? = null
@@ -751,7 +752,7 @@ class UnifiedMangaRepository(
             currentCoroutineContext().ensureActive()
             val result = try {
                 withTimeoutOrNull(if (index == 0) 8_000L else 2_000L) {
-                    searchSource(sourceId, term, page, forceRefresh = forceRefresh, adult = false)
+                    searchSource(sourceId, term, 0, forceRefresh = forceRefresh, adult = false)
                 } ?: throw SourceException("该来源搜索超时，请重试。")
             } catch (cancel: CancellationException) {
                 if (cancel !is kotlinx.coroutines.TimeoutCancellationException) throw cancel
@@ -792,12 +793,7 @@ class UnifiedMangaRepository(
             failure?.let { throw it }
             return MangaPage(emptyList(), false)
         }
-        synchronized(unifiedMangaRepositoryStateLock) {
-            val selected = searchTerms.remove(query) ?: mutableMapOf()
-            selected[sourceId] = match.first
-            searchTerms[query] = selected
-            while (searchTerms.size > 32) searchTerms.remove(searchTerms.keys.first())
-        }
+        chooseVariant(spelling.terms.indexOf(match.first))
         return match.second
     }
 
@@ -1091,10 +1087,6 @@ class UnifiedMangaRepository(
             nativeCatalogIds.removeAll { SourceKeys.decodeManga(it).sourceId == sourceId }
         }
         synchronized(unifiedMangaRepositoryStateLock) { sourceSearchCache.keys.removeAll { it.source == sourceId } }
-        synchronized(unifiedMangaRepositoryStateLock) {
-            searchTerms.values.forEach { it.remove(sourceId) }
-            searchTerms.entries.removeAll { it.value.isEmpty() }
-        }
         synchronized(unifiedMangaRepositoryStateLock) {
             // Completion TTL is work-wide; an in-flight scan of the former origin
             // must not refill it after this explicit source configuration change.

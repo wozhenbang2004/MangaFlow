@@ -1172,7 +1172,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     /** Restoring a submitted result or matching a catalogue reference is not a new history action. */
     internal fun searchWithoutHistory(term: String, indexOnly: Boolean, provider: AnimeDiscoveryProvider) {
-        unifiedSearch.search(term, indexOnly, provider)
+        unifiedSearch.search(term, indexOnly, provider, resubmit = false)
     }
 
     fun clearSearchHistory() = mutate { library.clearSearchHistory() }
@@ -1187,7 +1187,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal fun loadMoreCatalog() = unifiedSearch.loadMore()
     internal fun retrySearchIndex() = unifiedSearch.retryIndex()
     internal fun retrySearchProvider(sourceId: String) = unifiedSearch.retrySource(sourceId)
-    internal fun retrySearch() = unifiedSearch.retryFailed()
+    internal fun retrySearch(snapshot: AnimeUnifiedSearchState = searchState.value) = unifiedSearch.retryFailed(snapshot)
 
     internal fun newPlaybackCatalogueSearch(panelScope: CoroutineScope): AnimePlaybackCatalogueSearch =
         AnimePlaybackCatalogueSearch(

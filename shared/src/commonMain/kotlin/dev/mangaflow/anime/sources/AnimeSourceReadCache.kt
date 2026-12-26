@@ -40,7 +40,7 @@ internal class AnimeSourceReadCache(
     private val searches = Reads<List<AnimeSourceTitle>>(context, ContentCacheKind.SEARCH)
     private val catalogues = Reads<AnimeSourceCatalog>(context, ContentCacheKind.DETAILS)
 
-    private class ReadTimeout(val budget: Long, message: String) : IllegalStateException(message)
+    internal class ReadTimeout(val budget: Long, message: String) : IllegalStateException(message)
 
     private data class Owner(val sourceId: String, val revision: String,
         val route: DownloadRouteSnapshot, val generation: Long, val restoreEpoch: Long)
@@ -82,12 +82,12 @@ internal class AnimeSourceReadCache(
     }
 
     suspend fun search(provider: AnimeProvider, query: String, page: Int,
-        forceRefresh: Boolean, timeoutMillis: Long): List<AnimeSourceTitle> = withContext(Dispatchers.Default) {
+        forceRefresh: Boolean, timeoutMillis: Long, onCached: (() -> Unit)? = null): List<AnimeSourceTitle> = withContext(Dispatchers.Default) {
         val key = Key(owner(provider), query = query, page = page)
         searches.read(key, forceRefresh, { checkCurrent(key.owner) }, timeoutMillis, { rows ->
             // An empty response can be transient. Share it with concurrent readers only.
             if (rows.isEmpty()) null else rows.sumOf(::titleBytes)
-        }) {
+        }, onCached) {
             fetch(key.owner) {
                 withTimeoutOrNull(timeoutMillis) { provider.search(query, page) }
                     ?: throw ReadTimeout(timeoutMillis, "来源搜索超时，请重试。")
@@ -167,7 +167,7 @@ internal class AnimeSourceReadCache(
         }
 
         suspend fun read(key: Key, forceRefresh: Boolean, checkCurrent: () -> Unit, timeoutMillis: Long,
-            cacheBytes: (T) -> Long?, fetch: suspend () -> T): T {
+            cacheBytes: (T) -> Long?, onCached: (() -> Unit)? = null, fetch: suspend () -> T): T {
             val (gate, requestedVersion) = synchronized(lock) {
                 val policy = contentCachePreferences(context)
                 if (!policy.enabled || generation < key.owner.generation) entries.clear()
@@ -193,6 +193,7 @@ internal class AnimeSourceReadCache(
                     }
                     if (cached != null) {
                         checkCurrent()
+                        onCached?.invoke()
                         return@withLock cached
                     }
                     val result = try { fetch() }

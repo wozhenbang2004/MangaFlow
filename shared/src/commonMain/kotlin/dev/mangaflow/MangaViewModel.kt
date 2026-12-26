@@ -78,6 +78,7 @@ import dev.mangaflow.data.rankedCandidateRelevant
 import dev.mangaflow.data.SourceDiscoveryIdentity
 import dev.mangaflow.data.SourceDiscoveryResult
 import dev.mangaflow.data.SourceDiscoveryStatus
+import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.data.FederatedSearchSource
 import dev.mangaflow.data.FederatedSearchPage
 import dev.mangaflow.data.FederatedSearchGrouper
@@ -185,7 +186,7 @@ data class BrowseState(
         isSearch -> {
             val keyword = searchKeyword
             val prefix = when {
-                isFederatedSearch -> "search-v12-fields:$sourceScope"
+                isFederatedSearch -> "search-v13-cursors:$sourceScope"
                 searchTarget == SearchTarget.TRANSLATION_GROUP -> "copy-translation-v1:$sourceScope"
                 else -> "search-v3-heat"
             }
@@ -643,7 +644,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             return
         }
         if (previous.searchTarget != SearchTarget.TAG || previous.query.isBlank()) {
-            if (previous.hasSearchInput && typingDelay?.complete(Unit) != true) refreshBrowse()
+            if (previous.hasSearchInput && typingDelay?.complete(Unit) != true) {
+                if (previous.searchSources.values.any { it.error != null }) retryBrowse()
+                else refreshBrowse()
+            }
             return
         }
         // Unknown labels are still useful to native TAG endpoints such as JM.
@@ -1033,7 +1037,12 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             typingDelay = null
             _browse.update { it.copy(loading = snapshot == null, refreshing = snapshot != null,
                 emptySearchRecheckPending = false) }
-            loadBrowse(_browse.value, 0, requestId, generation)
+            val visible = _browse.value
+            val failed = visible.searchSources.values.filter { it.error != null }
+            if (snapshot != null && visible.isFederatedSearch && failed.isNotEmpty() &&
+                isFreshSearch(snapshot.updatedAt)) {
+                recoverSearchSources(visible, failed, requestId, generation)
+            } else loadBrowse(visible, 0, requestId, generation)
         }
     }
 
@@ -1190,30 +1199,40 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
     }
 
-    fun retryBrowse() {
+    fun retryBrowse() = retryBrowse(null)
+
+    internal fun retrySearchSource(key: String, id: String) {
+        val state = _browse.value
+        if (state.cacheKey != key || !state.isFederatedSearch || state.searchSources[id]?.error == null) return
+        retryBrowse(id)
+    }
+
+    private suspend fun recoverSearchSources(state: BrowseState, failed: List<FederatedSearchSource>,
+        requestId: Long, generation: Long) {
+        if (state.page > 0 && failed.any { it.replayRange }) {
+            refreshFederatedRange(state, requestId, generation, forceRefresh = true,
+                onlySources = failed.map { it.sourceId }.toSet())
+        } else {
+            val pages = failed.associate { it.sourceId to (it.failedPage ?: 0) }
+            loadFederatedBrowse(state, state.page, requestId, generation, pages, retain = true, forceRefresh = true)
+        }
+    }
+
+    private fun retryBrowse(only: String?) {
         val state = _browse.value
         if (state.loading || state.refreshing || state.loadingMore) return
-        if (state.isFederatedSearch && state.page > 0 && state.fromCache && state.searchSources.values.any { it.error != null }) {
-            val failedSources = state.searchSources.values.filter { it.error != null }.map { it.sourceId }.toSet()
+        val failed = state.searchSources.values.filter { it.error != null && (only == null || only == it.sourceId) }
+        if (state.isFederatedSearch && failed.isNotEmpty()) {
             val requestId = ++browseRequestId
             val generation = browseCache.generation
             browseJob?.cancel()
-            _browse.update { it.copy(refreshing = true, error = null) }
-            browseJob = viewModelScope.launch {
-                refreshFederatedRange(state, requestId, generation, forceRefresh = true, onlySources = failedSources)
-            }
+            typingDelay = null
+            _browse.value = state.copy(loading = state.items.isEmpty(), refreshing = state.items.isNotEmpty(),
+                error = null, failedPage = null, emptySearchRecheckPending = false)
+            browseJob = viewModelScope.launch { recoverSearchSources(state, failed, requestId, generation) }
             return
         }
-        if (state.isFederatedSearch && state.searchSources.values.any { it.error != null }) {
-            val pages = state.searchSources.values.filter { it.error != null }
-                .associate { it.sourceId to (it.failedPage ?: 0) }
-            val requestId = ++browseRequestId
-            browseJob?.cancel()
-            _browse.update { it.copy(loadingMore = true) }
-            browseJob = viewModelScope.launch { loadFederatedBrowse(state, state.page, requestId,
-                browseCache.generation, pages, retain = true, forceRefresh = true) }
-            return
-        }
+        if (only != null) return
         val page = state.failedPage ?: return
         if (!state.isSearch && page > 0 && state.discoveryRevision != discoveryRevision()) {
             refreshBrowse()
@@ -1359,7 +1378,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     val lane = statuses[id]
                     // Appending a failed page does not make the preceding pages stale.
                     val replacing = (requestedPages?.get(id) ?: page) == 0
-                    lane?.error != null && (revalidateThrough > 0 || state.fromCache || lane.failedPage == 0) ||
+                    lane?.error != null && (lane.replayRange || lane.failedPage == 0) ||
                         lane?.loading == true && replacing
                 }
                 // Never splice the first pages of a failed range into the old complete result.
@@ -1380,7 +1399,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 val next = statuses.values.filter { it.error == null && it.hasMore && it.nextPage != null }
                     .associate { it.sourceId to it.nextPage!! }
                 val failedEmpty = !pending && noHits && next.isEmpty() && statuses.values.any { it.error != null }
-                val updatedAt = if (!pending && !stale) wallTimeMillis() else state.updatedAt
+                // A targeted recovery does not make untouched providers newer.
+                val subset = retain && state.searchSources.keys.any { it !in partial.sources }
+                val updatedAt = if (!pending && !stale && !(subset && state.updatedAt > 0L))
+                    wallTimeMillis() else state.updatedAt
                 val visiblePage = when {
                     revalidateThrough <= 0 -> page
                     pending || stale || retain -> maxOf(state.page, partial.lastRound)
@@ -1415,7 +1437,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 try {
                     repository.searchAll(state.searchKeyword, requestedPages, forceRefresh = forceRefresh,
                         target = state.searchTarget, selectedTags = state.selectedTags,
-                        revalidateThrough = revalidateThrough) { snapshots.trySend(it) }
+                        revalidateThrough = revalidateThrough,
+                        titleVariants = state.searchSources.mapValues { it.value.titleVariant }) { snapshots.trySend(it) }
                 } finally { snapshots.close() }
             }
             if (requestId != browseRequestId || generation != browseCache.generation) return
@@ -1428,7 +1451,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             _browse.update { if (requestId != browseRequestId) it else it.copy(loading = false,
-                refreshing = false, loadingMore = false, error = failure.message ?: "来源搜索失败，请重试。", failedPage = page) }
+                refreshing = false, loadingMore = false, error = searchFailureMessage(failure), failedPage = page) }
         }
     }
 

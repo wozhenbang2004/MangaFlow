@@ -85,7 +85,9 @@ internal fun AnimePlayerBrowseRail(
     val previewFocus = remember { FocusRequester() }
     var focusTargetPlaced by remember(preview?.id) { mutableStateOf(false) }
     var appliedFocus by remember { mutableIntStateOf(0) }
-    val list = rememberLazyListState()
+    val resultsList = rememberLazyListState()
+    val draftList = rememberLazyListState()
+    val list = if (ownsResults) resultsList else draftList
 
     LaunchedEffect(catalogue) { catalogue.observeRoutes() }
     LaunchedEffect(previewId, preview?.id) {
@@ -99,12 +101,12 @@ internal fun AnimePlayerBrowseRail(
         val target = if (preview == null) inputFocus else previewFocus
         if (target.requestFocus()) appliedFocus = focusRevision
     }
-    LaunchedEffect(search.query) { list.scrollToItem(0) }
 
     fun ownsLiveResults() = isActive && draft.trim() == term && term.isNotEmpty() &&
         catalogue.state.value.query == term
     fun submit() {
         if (!isActive || draft.isBlank()) return
+        if (catalogue.state.value.query != draft.trim()) resultsList.requestScrollToItem(0)
         catalogue.submit(draft)
     }
 
@@ -212,19 +214,31 @@ internal fun AnimePlayerBrowseRail(
                     if (!ownsResults) item(key = "catalogue-draft") {
                         AnimeQuietLabel("输入作品名查找，不会中断播放。", Modifier.padding(vertical = 8.dp))
                     } else {
-                        if (search.index.loading && rows.isEmpty()) item(key = "catalogue-loading") {
-                            AnimeQuietLabel("正在查找番剧", Modifier.padding(vertical = 12.dp))
-                        }
-                        if (search.index.error != null) item(key = "catalogue-error") {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                AnimeQuietLabel("目录未能完成查找", Modifier.weight(1f))
-                                MotionTextButton(onClick = { if (ownsLiveResults()) catalogue.retry() }, enabled = active) {
-                                    Text("重试")
-                                }
+                        val index = search.index
+                        item(key = "catalogue-status") {
+                            val status = when {
+                                index.loading && index.restartRequired -> "正在从第一页查找"
+                                index.loading && index.page > 0 -> "正在加载更多"
+                                index.loading && index.fromCache -> "已显示缓存，正在更新"
+                                index.loading -> "正在查找番剧"
+                                index.restartRequired -> "搜索分页已过期"
+                                index.error != null && index.fromCache -> "更新失败，已保留缓存"
+                                index.error != null -> "目录未能完成查找"
+                                rows.isEmpty() && index.hasMore -> "本页暂无匹配"
+                                rows.isEmpty() && index.fromCache -> "缓存中暂无匹配"
+                                rows.isEmpty() -> "未找到匹配作品。试试原名或别名。"
+                                index.fromCache -> "已显示 ${rows.size} 部 · 含缓存"
+                                else -> "已显示 ${rows.size} 部"
                             }
-                        }
-                        if (!search.index.loading && search.index.error == null && rows.isEmpty()) item(key = "catalogue-empty") {
-                            AnimeQuietLabel("未找到匹配作品。试试原名或别名。", Modifier.padding(vertical = 12.dp))
+                            val retryEmpty = rows.isEmpty() && index.fromCache && !index.loading && !index.hasMore
+                            AnimeDiscoveryInlineStatus(status, detail = index.error,
+                                retryLabel = if (retryEmpty || index.restartRequired) "重新查找" else "重试",
+                                showIssue = index.error != null,
+                                retry = if (!active || index.error == null && !retryEmpty) null else ({
+                                    if (ownsLiveResults() && catalogue.state.value.index === index) {
+                                        if (retryEmpty) catalogue.submit(term) else catalogue.retry()
+                                    }
+                                }))
                         }
                         items(rows, key = { it.id }, contentType = { "catalogue-result" }) { row ->
                             AnimeSearchWorkRow(row, playbackCatalogueFacts(row),

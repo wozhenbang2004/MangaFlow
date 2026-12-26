@@ -37,14 +37,14 @@ private var itchFeedCache: ItchFeedCache? = null
  * free browser visual novels with phone input. Search filters the fetched catalogue.
  * https://itch.io/docs/api/overview
  */
-internal suspend fun browseGalItch(context: PlatformContext, query: String): List<GalOnlineGame> {
+internal suspend fun browseGalItch(context: PlatformContext, query: String, refresh: Boolean = false): List<GalOnlineGame> {
     val keyword = query.trim()
     require(keyword.length <= 200) { "请输入不超过 200 字的游戏标题。" }
     val routes = DownloadRoutingStore.get(context)
     val entries = itchFeedMutex.withLock {
         val route = routes.sourceSnapshot(ITCH_ROUTE)
         val cached = itchFeedCache
-        if (cached != null && cached.route == route &&
+        if (!refresh && cached != null && cached.route == route &&
             wallTimeMillis() - cached.fetchedAtMillis in 0L until ITCH_CACHE_MILLIS
         ) {
             cached.items

@@ -9,7 +9,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,32 +29,26 @@ import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun GalTouchGalSettings(onChanged: (Boolean) -> Unit) {
+internal fun GalTouchGalSettings(
+    configured: Boolean, loaded: Boolean, failed: Boolean, onRetry: () -> Unit, onChanged: (Boolean) -> Unit,
+) {
     val context = LocalMangaContext.current
     val openWebsite = LocalGalWebsiteOpener.current
     val scope = rememberCoroutineScope()
     val notifyChanged by rememberUpdatedState(onChanged)
-    var loaded by remember(context) { mutableStateOf(false) }
-    var configured by remember(context) { mutableStateOf(false) }
     var editing by remember(context) { mutableStateOf(false) }
     var busy by remember(context) { mutableStateOf(false) }
     var input by remember(context) { mutableStateOf("") }
     var error by remember(context) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(context) {
-        try {
-            configured = hasGalTouchGalToken(context)
-            loaded = true
-            notifyChanged(configured)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            error = "无法读取本机的 TouchGal 配置。"
-        }
+    if (!loaded) {
+        if (failed) MotionTextButton(onClick = onRetry) { Text("配置读取失败 · 重试") }
+        else Text("正在读取本机授权…", style = MaterialTheme.typography.bodySmall)
+        return
     }
 
     fun applyToken(value: String?) {
-        if (!loaded || busy) return
+        if (busy) return
         busy = true
         error = null
         scope.launch {
@@ -65,8 +58,7 @@ internal fun GalTouchGalSettings(onChanged: (Boolean) -> Unit) {
                     if (value == null) clearGalTouchGalToken(context) else saveGalTouchGalToken(context, value)
                     input = ""
                     editing = false
-                    configured = value != null
-                    notifyChanged(configured)
+                    notifyChanged(value != null)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -78,10 +70,8 @@ internal fun GalTouchGalSettings(onChanged: (Boolean) -> Unit) {
         }
     }
 
-    if (loaded) {
-        Text(if (configured) "TouchGal · 本机已保存 API Token" else "TouchGal · 需要开发者 API Token",
-            style = MaterialTheme.typography.bodySmall)
-    }
+    Text(if (configured) "TouchGal · 本机已保存 API Token" else "TouchGal · 需要开发者 API Token",
+        style = MaterialTheme.typography.bodySmall)
     if (editing) {
         MangaFormField(
             value = input,
@@ -104,7 +94,7 @@ internal fun GalTouchGalSettings(onChanged: (Boolean) -> Unit) {
             }
             MotionTextButton(onClick = { input = ""; editing = false }, enabled = !busy) { Text("取消") }
         } else {
-            MotionTextButton(onClick = { editing = true }, enabled = loaded && !busy) {
+            MotionTextButton(onClick = { editing = true }, enabled = !busy) {
                 Text(if (configured) "更换 Token" else "填写 Token")
             }
             if (configured) MotionTextButton(onClick = { applyToken(null) }, enabled = !busy) { Text("移除 Token") }

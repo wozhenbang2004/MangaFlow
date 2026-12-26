@@ -81,7 +81,6 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Leaderboard
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.MoreHoriz
-import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -822,9 +821,11 @@ internal fun GalgameStage(
                 return@Column
             }
             if (current == null) {
-                val manageSources = discover && catalogue.range.sources.isEmpty()
+                val manageSources = discover && (catalogue.range.sources.isEmpty() ||
+                    catalogue.failed > 0 && onRetryEmpty == null)
+                val needsSearch = discover && !showSearch && !manageSources && catalogue.sourceCount == 0
                 GalStageEmpty(view, query, busy, loadingLibrary, emptyMessage, compactLandscape,
-                    if (manageSources) openTools else null,
+                    if (manageSources) openTools else null, if (needsSearch) ::openSearch else null,
                     onImport, { onQuery("") }, { onView(GalView.LIBRARY) }, onRetryEmpty, onClearFilters, clearFiltersLabel, onExpandSearch,
                     Modifier.weight(1f).fillMaxWidth().sceneArrival(stageScene, 2)
                         .windowInsetsPadding(safeBottom).padding(horizontal = side).then(emptyGroup)
@@ -2662,6 +2663,7 @@ private fun GalStageEmpty(
     emptyMessage: String?,
     compactLandscape: Boolean,
     onManageSources: (() -> Unit)?,
+    onSearch: (() -> Unit)?,
     onImport: () -> Unit,
     onClearQuery: () -> Unit,
     onOpenLibrary: () -> Unit,
@@ -2681,7 +2683,8 @@ private fun GalStageEmpty(
         else -> "添加你的第一部 Galgame"
     }
     val action = when {
-        onManageSources != null -> "选择来源"
+        onManageSources != null -> "管理来源"
+        onSearch != null -> "搜索当前来源"
         onExpandSearch != null -> "搜索全部已启用来源"
         onRetry != null -> "重试来源"
         onClearFilters != null -> clearFiltersLabel
@@ -2692,6 +2695,7 @@ private fun GalStageEmpty(
     }
     val onClick = when {
         onManageSources != null -> onManageSources
+        onSearch != null -> onSearch
         onExpandSearch != null -> onExpandSearch
         onRetry != null -> onRetry
         onClearFilters != null -> onClearFilters

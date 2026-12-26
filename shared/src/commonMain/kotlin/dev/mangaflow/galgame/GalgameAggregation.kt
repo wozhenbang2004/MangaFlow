@@ -3,8 +3,6 @@ package dev.mangaflow.galgame
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -75,71 +73,87 @@ internal data class GalRelatedResults(
     val confirmed: List<GalOnlineGame> = emptyList(),
     val candidates: List<GalOnlineGame> = emptyList(),
     val error: String? = null,
+    val hint: String? = null,
+    val needsAuthorization: Boolean = false,
 )
 
-internal suspend fun browseRelatedGalSources(
-    context: PlatformContext,
-    game: GalOnlineGame,
-    sources: List<GalSource>,
-    onResult: (GalSource, GalRelatedResults) -> Unit,
-) = coroutineScope {
-    sources.distinct().filterNot { it == game.source }.forEach { source ->
-        launch {
-            val result = withContext(Dispatchers.Default) { readRelatedGalSource(context, game, source) }
-            onResult(source, result)
-        }
-    }
-}
-
-private suspend fun readRelatedGalSource(context: PlatformContext, game: GalOnlineGame, source: GalSource): GalRelatedResults {
+// One provider owns the complete operation. Timing out a secondary lookup must leave
+// independently identified candidates available for manual inspection.
+internal suspend fun readRelatedGalSource(
+    context: PlatformContext, game: GalOnlineGame, source: GalSource,
+): GalRelatedResults = withContext(Dispatchers.Default) {
     val vndb = normalizedGalVndbId(game.vndbId)
-    if (source in setOf(GalSource.NEXTMOE, GalSource.SHIONLIB) && vndb != null) {
-        val exact = try {
-            withGalSourceRequest(source) {
-                withTimeoutOrNull(10_000L) {
-                    if (source == GalSource.NEXTMOE) readGalNextMoeGame(context, vndb) else readGalShionlibGame(context, vndb)
-                }
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
-        }
-        if (exact != null && exact.source == source && galProviderPage(source, exact.pageUrl) != null && game.sameGalWork(exact)) {
-            return GalRelatedResults(confirmed = listOf(exact))
-        }
-    }
     val titleKeys = game.titleKeys()
-    val terms = (listOf(game.title) + game.aliases).map(String::trim).filter(String::isNotEmpty).distinct().take(2)
+    val terms = (listOf(game.title) + game.aliases).map(String::trim).filter(String::isNotEmpty).distinct()
+    val searchable = terms.filter { source.queryHint(it) == null }.take(2)
     val matches = linkedMapOf<String, GalOnlineGame>()
     var error: String? = null
-    var successfulSearch = false
-    for (term in terms) {
-        val result = browseGalSource(context, source, term)
-        if (result.error == null) successfulSearch = true else error = result.error
-        val useful = result.games.filter { other ->
-            game.sameGalWork(other) || (!game.galCatalogIdentityConflict(other) && other.titleKeys().any(titleKeys::contains))
-        }
-        useful.forEach { other -> matches.getOrPut(other.stageId) { other } }
-        if (matches.values.any(game::sameGalWork)) break
-    }
-
-    // The forum's search lists omit foreign IDs. Read the native work before declaring a match.
-    val enriched = if (source == GalSource.KUNGAL && (vndb != null || game.bangumiId != null)) {
-        matches.values.take(3).map { candidate ->
-            try {
-                withGalSourceRequest(source) {
-                    withTimeoutOrNull(8_000L) { loadGalKungalDetail(context, candidate) }
-                } ?: candidate
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                candidate
+    var needsAuthorization = false
+    try {
+        val finished = withTimeoutOrNull(25_000L) {
+            if (source in setOf(GalSource.NEXTMOE, GalSource.SHIONLIB) && vndb != null) {
+                val exact = try {
+                    withTimeoutOrNull(10_000L) {
+                        withGalSourceRequest(source) {
+                            val work = if (source == GalSource.NEXTMOE) readGalNextMoeGame(context, vndb)
+                                else readGalShionlibGame(context, vndb)
+                            // Distinguish a genuine no-match response from a timeout.
+                            listOfNotNull(work)
+                        }
+                    }.also { if (it == null) error = "作品编号核对超时，请稍后重试。" }?.singleOrNull()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = galSourceFailure(failure)
+                    null
+                }
+                if (exact != null && exact.source == source && galProviderPage(source, exact.pageUrl) != null &&
+                    game.sameGalWork(exact)) {
+                    matches[exact.stageId] = exact
+                    return@withTimeoutOrNull true
+                }
             }
+            for (term in searchable) {
+                val result = browseGalSource(context, source, term)
+                if (result.error != null) {
+                    error = result.error
+                    needsAuthorization = result.needsAuthorization
+                    // Do not immediately repeat a failed or rate-limited request with another alias.
+                    break
+                }
+                for (other in result.games) {
+                    if (game.sameGalWork(other) || (!game.galCatalogIdentityConflict(other) &&
+                        other.titleKeys().any(titleKeys::contains))) matches.getOrPut(other.stageId) { other }
+                }
+                if (matches.values.any(game::sameGalWork)) break
+            }
+            // The forum search omits some foreign IDs. A failed enrichment is not a negative match.
+            if (source == GalSource.KUNGAL && (vndb != null || game.bangumiId != null) && error == null) {
+                for (candidate in matches.values.take(3)) {
+                    if (game.sameGalWork(candidate)) continue
+                    val detail = withTimeoutOrNull(8_000L) {
+                        withGalSourceRequest(source) { loadGalKungalDetail(context, candidate) }
+                    }
+                    if (detail == null || detail.stageId != candidate.stageId) {
+                        error = "作品资料未能核对，请稍后重试。"
+                        break
+                    }
+                    matches[candidate.stageId] = detail
+                }
+            }
+            true
         }
-    } else matches.values.toList()
-    val (confirmed, candidates) = enriched.filterNot(game::galCatalogIdentityConflict).partition(game::sameGalWork)
-    return GalRelatedResults(confirmed.take(4), candidates.take(5), error.takeUnless { successfulSearch })
+        if (finished == null) error = "跨站核对超时，请稍后重试。"
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        error = galSourceFailure(failure)
+    }
+    val (confirmed, candidates) = matches.values.filterNot(game::galCatalogIdentityConflict).partition(game::sameGalWork)
+    val hint = if (searchable.isEmpty() && confirmed.isEmpty() && error == null)
+        terms.firstNotNullOfOrNull { source.queryHint(it) } else null
+    if (needsAuthorization) GalRelatedResults(error = error, needsAuthorization = true)
+    else GalRelatedResults(confirmed.take(4), candidates.take(5), error.takeIf { confirmed.isEmpty() }, hint)
 }
 
 internal fun GalGame.storedGalOnlineGame(): GalOnlineGame? {

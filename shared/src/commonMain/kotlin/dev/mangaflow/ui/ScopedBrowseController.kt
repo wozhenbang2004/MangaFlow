@@ -11,6 +11,7 @@ import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.SourceStage
 import dev.mangaflow.data.sourceFailureSummary
+import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.data.UnifiedMangaRepository
 import dev.mangaflow.data.groupAdultSearch
 import dev.mangaflow.data.sources.*
@@ -57,6 +58,7 @@ internal interface BrowseUiActions {
     )
     fun refresh()
     fun retryBrowse()
+    fun retrySearchSource(key: String, id: String)
     fun loadMore()
     fun browseBackground(selection: BrowseState): BrowseState
 }
@@ -84,6 +86,7 @@ internal class StandardBrowseActions(private val model: MangaViewModel) : Browse
     }
     override fun refresh() { if (active) model.refresh() }
     override fun retryBrowse() { if (active) model.retryBrowse() }
+    override fun retrySearchSource(key: String, id: String) { if (active) model.retrySearchSource(key, id) }
     override fun loadMore() { if (active) model.loadMore() }
     override fun browseBackground(selection: BrowseState): BrowseState = model.browseBackground(selection)
 }
@@ -383,7 +386,7 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
             val pending = pendingLoad
             when {
                 pending != null -> pendingLoad = pending.copy(debounce = false)
-                typingDelay?.complete(Unit) != true -> refresh()
+                typingDelay?.complete(Unit) != true -> retryBrowse()
             }
         }
     }
@@ -466,11 +469,15 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
     override fun retryBrowse() {
         if (!active || disposed || requestJob?.isActive == true) return
         val failed = state.value.searchSources.values.filter { it.error != null }.associate { it.sourceId to (it.failedPage ?: 0) }
-        if (failed.isEmpty()) refresh() else startLoad(state.value, failed)
+        if (failed.isEmpty()) refresh() else startLoad(state.value, failed, force = true)
+    }
+    override fun retrySearchSource(key: String, id: String) {
+        if (state.value.cacheKey == key) retrySource(id)
     }
     fun retrySource(id: String) {
+        if (!active || disposed) return
         val lane = state.value.searchSources[id] ?: return
-        if (lane.error != null && !lane.loading && requestJob?.isActive != true) startLoad(state.value, mapOf(id to (lane.failedPage ?: 0)))
+        if (lane.error != null && !lane.loading && requestJob?.isActive != true) startLoad(state.value, mapOf(id to (lane.failedPage ?: 0)), force = true)
     }
     override fun loadMore() {
         val current = state.value
@@ -544,8 +551,16 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
             prepareControls()
             return
         }
-        if (configured.isSearch && !force && cached != null && cached.updatedAt > 0 && cached.error == null &&
-            cached.searchSources.values.none { it.error != null } && wallTimeMillis() - cached.updatedAt in 0L until 60_000L) return
+        if (configured.isSearch && !force && cached != null && cached.updatedAt > 0 &&
+            wallTimeMillis() - cached.updatedAt in 0L until 60_000L) {
+            val failed = cached.searchSources.values.filter { it.error != null }
+            if (failed.isEmpty() && cached.error == null) return
+            if (failed.isNotEmpty()) {
+                startLoad(state.value, failed.associate { it.sourceId to (it.failedPage ?: 0) },
+                    debounce = debounce, force = true)
+                return
+            }
+        }
         startLoad(state.value, selectedSources().associate { it.id to 0 }, reset = true, debounce = debounce, force = force)
     }
 
@@ -559,6 +574,13 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
         val infos = selectedSources().associateBy { it.id }
         val requested = pages.filterKeys { it in infos }
         if (requested.isEmpty()) return
+        val retrying = !reset && requested.keys.all { value.searchSources[it]?.error != null }
+        val logicalPage = when {
+            reset -> 0
+            retrying -> value.page
+            else -> value.page + 1
+        }
+        val keepAge = retrying && value.updatedAt > 0L && value.searchSources.keys.any { it !in requested }
         val existingRows = if (value.isSearch) value.items.flatMap { manga ->
             value.sourceMatches[manga.id].orEmpty().ifEmpty { listOf(manga) }
         } else value.items
@@ -593,8 +615,9 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
                             MangaTag(name, "label:" + normalizedBodySourceTitle(name))
                         }).distinctBy { computation.ensureActive(); normalizedBodySourceTitle(it.name) }.take(160).toList()
                     publicationBase.copy(items = visible, availableTags = observedTags,
-                        page = if (reset) 0 else value.page + 1, loading = loading && sourceRows.isEmpty(),
-                        refreshing = loading && reset && sourceRows.isNotEmpty(), loadingMore = loading && !reset,
+                        page = logicalPage, loading = loading && sourceRows.isEmpty(),
+                        refreshing = loading && (reset || retrying) && sourceRows.isNotEmpty(),
+                        loadingMore = loading && !reset && !retrying,
                         hasMore = sourceLanes.values.any { it.error == null && it.hasMore },
                         error = if (!loading && !successes && sourceRows.isEmpty()) when {
                             sourceLanes.isNotEmpty() -> "当前来源暂时无法读取，请查看来源状态并重试。"
@@ -610,14 +633,18 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
                 currentCoroutineContext().ensureActive()
                 if (expected == generation && active && owner == scopeKey() && revision == publicationRevision)
                     mutableState.value = merged.copy(query = state.value.query,
-                        updatedAt = if (sourceLanes.values.any { it.loading }) 0L else wallTimeMillis())
+                        updatedAt = when {
+                            sourceLanes.values.any { it.loading } -> 0L
+                            keepAge -> value.updatedAt
+                            else -> wallTimeMillis()
+                        })
             }
         }
         // Mark the request immediately without regrouping already-published content on UI.
         // New source results replace these lanes only after their bounded merge finishes.
         mutableState.value = publicationBase.copy(items = value.items, sourceMatches = value.sourceMatches,
-            sourceChoiceIds = value.sourceChoiceIds, page = if (reset) 0 else value.page + 1,
-            loading = rows.isEmpty(), refreshing = reset && rows.isNotEmpty(), loadingMore = !reset,
+            sourceChoiceIds = value.sourceChoiceIds, page = logicalPage,
+            loading = rows.isEmpty(), refreshing = (reset || retrying) && rows.isNotEmpty(), loadingMore = !reset && !retrying,
             hasMore = lanes.values.any { it.error == null && it.hasMore }, updatedAt = 0L,
             searchSources = lanes.toMap(),
             sourceNextPages = lanes.mapNotNull { (id, lane) -> lane.nextPage?.let { id to it } }.toMap())
@@ -722,8 +749,8 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
                                 publish()
                                 return@async
                             }
-                            val stage = if (value.isSearch) SourceStage.SEARCH else SourceStage.CATALOGUE
-                            val message = sourceFailureSummary(stage, failure).message
+                            val message = if (value.isSearch) searchFailureMessage(failure)
+                                else sourceFailureSummary(SourceStage.CATALOGUE, failure).message
                             lanes[id] = FederatedSearchSource(id, infos.getValue(id).name, error = message, failedPage = page,
                                 coverage = coverage)
                         }

@@ -578,6 +578,7 @@ internal fun DiscoverySearchResults(
     onTarget: (SearchTarget) -> Unit,
     onTag: (MangaTag) -> Unit,
     onRetryTags: () -> Unit,
+    onRetrySource: (key: String, id: String) -> Unit,
     tagsOnly: Boolean = false,
     onTagQuery: ((String) -> Unit)? = null,
     backdrop: HazeState? = null,
@@ -691,10 +692,11 @@ internal fun DiscoverySearchResults(
         } else if (merging) return@LaunchedEffect
         reveal = null
     }
-    LaunchedEffect(retainedResults, resultKeys, followStart, contentActive) {
-        // Keyed incremental results otherwise retain an old item halfway down the viewport
-        // when another source inserts matches above it. A deliberate scroll owns its anchor.
-        if (contentActive && reveal == null && followStart && !retainedResults.isScrollInProgress) retainedResults.requestScrollToItem(0)
+    // Set the target before the next measure. A post-layout correction would flash an
+    // intermediate row when a higher-priority provider replaces the displayed cover.
+    val rows = remember(retainedResults) { MangaResultRows() }
+    SideEffect {
+        rows.update(search, retainedResults, followStart, contentActive && reveal == null && position.visit == null)
     }
     val selectingTags = search.searchTarget == SearchTarget.TAG && search.selectedTags.isEmpty()
     val awaitingKeyword = search.query.isBlank() && search.selectedTags.isEmpty()
@@ -794,7 +796,7 @@ internal fun DiscoverySearchResults(
     if (desktopSearch && federated && resultKeys.isNotEmpty() && firstBatch == null) {
         SideEffect { firstBatch = resultKeys.toSet() }
     }
-    val animateMatches = desktopMotion && federated && firstBatch != null && !retainedResults.isScrollInProgress
+    val animateMatches = desktopMotion && federated && followStart && firstBatch != null && !retainedResults.isScrollInProgress
     // A failed refresh can leave a perfectly usable cached count on screen.
     // Only a confirmed replacement (even at the same count) settles that number.
     val countReceipt = rememberSearchReceipt(searchKey,
@@ -873,7 +875,8 @@ internal fun DiscoverySearchResults(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (showSourceSummary) key(searchKey) {
-                                SearchSourceProgress(search, backdrop, contentActive, onRetry, Modifier.weight(1f), index)
+                                SearchSourceProgress(search, backdrop, contentActive, onRetry, onRetrySource,
+                                    Modifier.weight(1f), index)
                             }
                             else Spacer(Modifier.weight(1f))
                             if (desktopSearch && showResults && search.items.isEmpty() && initialSearchWait) {
@@ -3209,6 +3212,34 @@ internal fun recentReadingLocation(progress: ReadingProgress, caption: String = 
 
 private fun browseUpdatedAt(timestamp: Long): String =
     "列表生成 / 保存于 " + formatInstantMillis(timestamp, "HH:mm")
+
+/** LazyGrid keeps stable keys on its own. Handle only the case where a newly merged
+ * group has replaced the first visible key. Keep the previous list for one merge only. */
+private class MangaResultRows {
+    private var previous: List<Manga> = emptyList()
+
+    fun update(search: BrowseState, grid: LazyGridState, followStart: Boolean, active: Boolean) {
+        if (search.items === previous) return
+        val before = previous
+        previous = search.items
+        if (!active || before.isEmpty() || search.items.isEmpty() || grid.isScrollInProgress) return
+        if (followStart) {
+            grid.requestScrollToItem(0)
+            return
+        }
+        if (!search.isFederatedSearch) return
+        val first = grid.firstVisibleItemIndex
+        val work = before.getOrNull(first) ?: return
+        if (grid.layoutInfo.visibleItemsInfo.none { it.index == first && it.key == work.id } ||
+            search.items.any { it.id == work.id }) return
+        val target = search.items.indices.singleOrNull { i ->
+            search.sourceMatches[search.items[i].id].orEmpty().any {
+                it.id == work.id && it.sourceId == work.sourceId
+            }
+        } ?: return
+        grid.requestScrollToItem(target, grid.firstVisibleItemScrollOffset)
+    }
+}
 
 internal class MangaSearchVisit(val source: String, val id: String, val keyboard: Boolean) {
     fun matches(work: Manga) = work.sourceId == source && work.id == id
