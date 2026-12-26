@@ -131,11 +131,11 @@ internal fun DesktopIndexNote(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-internal fun DesktopIndexWork(manga: Manga, cover: @Composable (Modifier) -> Unit, subtitle: String) {
+internal fun DesktopIndexWork(manga: Manga, cover: @Composable (Modifier) -> Unit, subtitle: String, saved: Boolean = false) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
         cover(Modifier.size(48.dp, 68.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(manga.title, style = browseTitleStyle(16.sp, 21.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            DesktopCardTitle(manga.title, saved, 16.sp, 21.sp)
             if (subtitle.isNotBlank()) DesktopIndexNote(subtitle)
         }
     }
@@ -154,6 +154,7 @@ internal fun DesktopBrowseIndexRow(
     ordinal: @Composable () -> Unit = {},
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    saved: Boolean = false,
     onOpen: () -> Unit,
 ) {
     val interaction = remember(manga.id) { MutableInteractionSource() }
@@ -169,7 +170,7 @@ internal fun DesktopBrowseIndexRow(
         .motionPress(interaction, pressedScale = .997f).padding(vertical = 9.dp), ordinalWidth, ordinal,
         work = { DesktopIndexWork(manga, cover = { frame ->
             MangaCover(manga, repository, frame.mangaSharedCover(manga.id, placement).mangaCoverCard(5.dp))
-        }, subtitle = subtitle) }, detail = detail, figure = figure)
+        }, subtitle = subtitle, saved = saved) }, detail = detail, figure = figure)
 }
 
 /** Native filter options remain available while the independent catalogue is scrolled. */

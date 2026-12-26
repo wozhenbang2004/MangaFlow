@@ -1158,6 +1158,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     fun clearSearchHistory() = mutate { library.clearSearchHistory() }
+    fun removeSearchHistory(query: String) = mutate { library.removeSearchHistory(query) }
     fun dismissResume(subjectId: String) = mutate { library.dismissResume(subjectId) }
     fun setDiscoveryColumns(columns: Int) = mutate { library.setDiscoveryColumns(columns) }
 

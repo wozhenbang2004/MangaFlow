@@ -26,6 +26,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.motion.MotionBottomSheet
+import dev.mangaflow.ui.motion.LocalMotionSheetAcceptsCallbacks
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 
@@ -42,10 +43,12 @@ internal fun AnimeRecentWatchingSheet(
 ) {
     val scroll = rememberLazyListState()
     val recent = remember(entries, unavailable) {
-        if (unavailable) emptyList() else entries.filter { it.resume != null }.sortedByDescending { it.resume?.updatedAt }
+        if (unavailable) emptyList() else entries.filter { it.resume?.belongsToWatchHistory(it.subject.id) == true }
+            .sortedByDescending { it.resume?.updatedAt }
     }
     MotionBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.background,
         backdrop = backdrop, desktopWidth = if (recent.size > 1) 900.dp else 560.dp) { dismiss ->
+        val acceptsCallbacks = LocalMotionSheetAcceptsCallbacks.current
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("最近观看", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
@@ -71,7 +74,12 @@ internal fun AnimeRecentWatchingSheet(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         row.forEach { entry -> key(entry.subject.id) {
                             AnimeLibraryWorkRow(entry, continuationLabel(entry), modifier = Modifier.weight(1f),
-                                onOpen = { onChoose(entry); dismiss() })
+                                onOpen = {
+                                    if (acceptsCallbacks()) {
+                                        onChoose(entry)
+                                        dismiss()
+                                    }
+                                })
                         } }
                         if (row.size < columns) Spacer(Modifier.weight(1f))
                     }
@@ -83,7 +91,12 @@ internal fun AnimeRecentWatchingSheet(
         }
         Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
             horizontalArrangement = Arrangement.End) {
-            MotionTextButton(onClick = { onOpenHistory(); dismiss() }, modifier = Modifier.heightIn(min = 44.dp)) {
+            MotionTextButton(onClick = {
+                if (acceptsCallbacks()) {
+                    onOpenHistory()
+                    dismiss()
+                }
+            }, modifier = Modifier.heightIn(min = 48.dp)) {
                 Icon(Icons.Outlined.History, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("全部观看历史")

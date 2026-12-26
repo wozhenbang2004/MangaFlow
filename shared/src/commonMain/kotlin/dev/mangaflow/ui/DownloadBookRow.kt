@@ -137,7 +137,7 @@ internal fun DownloadBookRow(
     val observedTask = progress.observed
     // Snapshot the status target when the menu opens, even if a sibling takes over the row.
     val menuTarget = if (desktop && onInspect != null) remember { mutableStateOf<DownloadEntry?>(null) } else null
-    val actions = buildList {
+    val actions = if (!desktop) emptyList() else buildList {
         add(DesktopMenuAction(if (resumeLabel != null) "继续阅读" else "阅读",
             icon = Icons.Outlined.AutoStories, onClick = onRead))
         onDetails?.let { add(DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = it)) }
@@ -149,6 +149,8 @@ internal fun DownloadBookRow(
                 if (menuTarget == null) onInspect(observedTask) else menuTarget.value?.let(onInspect)
             }))
         }
+        onLocate?.let { add(DesktopMenuAction("定位续读", icon = Icons.Outlined.MyLocation, onClick = it)) }
+        onFind?.let { add(DesktopMenuAction("查找章节", icon = Icons.Outlined.Search, onClick = it)) }
         add(DesktopMenuAction("选择下载", icon = Icons.Outlined.CheckBox, onClick = onManage))
         onRemove?.let { add(DesktopMenuAction("删除下载", icon = Icons.Outlined.DeleteOutline, destructive = true, onClick = it)) }
     }
@@ -255,6 +257,9 @@ internal fun DownloadBookRow(
                         Text(mangaNumberText(saved), style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant)
                     } else DownloadInlineTransferSummary(entries, progress, active, if (managing) null else onInspect)
+                    if (entries.size > 1 && progress.saved < entries.size && !managing) {
+                        DownloadChapterDistribution(progress, entries.size)
+                    }
                     if (progress.transferring == 1) DownloadProgressLine(observedTask)
                     if (!inspectMode && !managing && resumeLabel != null) Text(mangaNumberText(resumeLabel),
                         style = MaterialTheme.typography.labelMedium, color = colors.primary,
@@ -488,6 +493,34 @@ private fun DownloadEnhancementSummary(entries: List<DownloadEntry>, tasks: Down
                 }
             }
         }
+    }
+}
+
+private val chapterStatusOrder = listOf(DownloadStatus.COMPLETED, DownloadStatus.RUNNING,
+    DownloadStatus.QUEUED, DownloadStatus.WAITING, DownloadStatus.PAUSED, DownloadStatus.FAILED)
+
+/** Chapter counts are independent of the current page byte meter. */
+@Composable
+private fun DownloadChapterDistribution(progress: DownloadWorkProgress, total: Int) {
+    val kinds = chapterStatusOrder.filter { progress.count(it) > 0 }
+    if (kinds.size < 2) return
+    val label = kinds.joinToString("，") { "${downloadDisplayStatusLabel(it)} ${progress.count(it)} 话" }
+    Column(Modifier.fillMaxWidth().padding(vertical = 5.dp).clearAndSetSemantics {
+        contentDescription = "共 $total 话，$label"
+    }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(2.dp)),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            for (status in kinds) {
+                Spacer(Modifier.weight(progress.count(status).toFloat()).height(4.dp)
+                    .background(downloadStatusColor(status)))
+            }
+        }
+        val pending = kinds.filter { it == DownloadStatus.PAUSED || it == DownloadStatus.WAITING ||
+            it == DownloadStatus.QUEUED || it == DownloadStatus.FAILED }
+        if (pending.isNotEmpty()) Text(mangaNumberText(pending.joinToString("  ·  ") {
+            "${downloadDisplayStatusLabel(it)} ${progress.count(it)}"
+        }), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 

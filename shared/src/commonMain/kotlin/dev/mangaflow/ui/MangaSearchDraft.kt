@@ -37,6 +37,11 @@ internal class MangaSearchHistory(
         list.value = ArrayList(listOf(word) + list.value.filterNot { it.equals(word, true) }.take(9))
     }
 
+    fun remove(target: SearchTarget, term: String) {
+        val bucket = bucket(target) ?: return
+        bucket.value = ArrayList(bucket.value.filterNot { it.equals(term, ignoreCase = true) })
+    }
+
     fun clear(target: SearchTarget) {
         bucket(target)?.value = arrayListOf()
     }
@@ -70,6 +75,6 @@ internal fun MangaSearchDraft(
         MediaSearchDraft("", recent, suggestions, if (author) "输入漫画作者名。" else "输入漫画名或别名。",
             if (author) "发现页的作者" else "从发现页找漫画",
             if (author) "清除作者搜索记录" else "清除漫画搜索记录",
-            active, onChoose, onClear = { history.clear(target) })
+            active, onChoose, onClear = { history.clear(target) }, onRemove = { history.remove(target, it) })
     }
 }

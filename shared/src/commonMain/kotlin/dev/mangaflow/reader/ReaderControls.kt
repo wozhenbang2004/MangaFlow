@@ -441,12 +441,13 @@ internal fun ReaderSeekBar(
     val focused by interactions.collectIsFocusedAsState()
     val keyboardFocus = focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val layoutDirection = LocalLayoutDirection.current
-    val lastHoverIndex = (pageCount ?: 0) - 1
-    val desktopRuler = platformKind == PlatformKind.DESKTOP && pageCount != null
+    val stopCount = pageCount ?: paragraphCount
+    val lastHoverIndex = (stopCount ?: 0) - 1
+    val desktopRuler = platformKind == PlatformKind.DESKTOP && stopCount != null
     val floatingRulerLabel = desktopRuler || (platformKind == PlatformKind.ANDROID && pageCount != null)
     val canInspect = enabled && desktopRuler && lastHoverIndex > 0
     var hoverIndex by remember(canInspect, lastHoverIndex, layoutDirection) { mutableIntStateOf(-1) }
-    var hovering by remember(canInspect, lastHoverIndex, layoutDirection) { mutableStateOf(false) }
+    val hovering = hoverIndex >= 0
     val contrast = LocalGlassAccessibilitySettings.current.increaseContrast
     val engaged = enabled && (pressed || dragged)
     val motion = LocalMotionEnabled.current
@@ -458,7 +459,7 @@ internal fun ReaderSeekBar(
     )
     val fraction = ((value - valueRange.start) /
         (valueRange.endInclusive - valueRange.start).coerceAtLeast(.001f)).coerceIn(0f, 1f)
-    val inspect = canInspect && !engaged && hovering && hoverIndex >= 0
+    val inspect = canInspect && !engaged && hovering
     val bubbleFraction = if (inspect) hoverIndex.toFloat() / lastHoverIndex else fraction
     val bubbleShown = enabled && (engaged || hovering || floatingRulerLabel && keyboardFocus)
     val bubbleReveal = animateFloatAsState(if (bubbleShown) 1f else 0f,
@@ -495,8 +496,17 @@ internal fun ReaderSeekBar(
     val previewText = valueLabel?.invoke(previewValue) ?: pageCount?.let { count ->
         "${previewIndex + 1} / $count"
     } ?: "${(fraction * 100f).roundToInt()}%"
-    val previewStatus = remember(previewIndex, originals, collections, lastHoverIndex) {
-        listOfNotNull("已备原图".takeIf { originals.containsPage(previewIndex) },
+    val originIndex = currentPage ?: value.roundToInt()
+    val previewStatus = remember(previewIndex, originals, collections, lastHoverIndex, inspect, originIndex, pageCount) {
+        val offset = previewIndex - originIndex
+        val unit = if (pageCount == null) "段" else "页"
+        val relative = when {
+            !inspect -> null
+            offset == 0 -> "当前位置"
+            offset < 0 -> "回退 ${-offset} $unit"
+            else -> "前进 $offset $unit"
+        }
+        listOfNotNull(relative, "已备原图".takeIf { originals.containsPage(previewIndex) },
             savedAt(previewIndex)).joinToString(" · ")
     }
     // Continuous reading/scrubbing is silent; the preview and release commit are the feedback.
@@ -504,11 +514,14 @@ internal fun ReaderSeekBar(
     val fontScale = density.fontScale.coerceAtLeast(1f)
     val changeValue by rememberUpdatedState(onValueChange)
     val finishChange by rememberUpdatedState(onValueChangeFinished)
+    fun railPosition(x: Float, width: Int, inset: Float): Float {
+        val at = ((x - inset) / (width - 2f * inset).coerceAtLeast(1f)).coerceIn(0f, 1f)
+        return if (layoutDirection == LayoutDirection.Rtl) 1f - at else at
+    }
     val mouseSeek = if (!canInspect) Modifier else Modifier.pointerInput(valueRange, layoutDirection, interactions) {
         val inset = 12.dp.toPx()
         fun seek(x: Float) {
-            val fraction = ((x - inset) / (size.width - 2f * inset).coerceAtLeast(1f)).coerceIn(0f, 1f)
-            val position = if (layoutDirection == LayoutDirection.Rtl) 1f - fraction else fraction
+            val position = railPosition(x, size.width, inset)
             changeValue(valueRange.start + position * (valueRange.endInclusive - valueRange.start))
         }
         awaitEachGesture {
@@ -549,14 +562,11 @@ internal fun ReaderSeekBar(
                 if (event.type == PointerEventType.Exit || mouse == null || mouse.pressed ||
                     mouse.position.x < 0f || mouse.position.x >= size.width ||
                     mouse.position.y < 0f || mouse.position.y >= size.height) {
-                    hovering = false
                     hoverIndex = -1
                     continue
                 }
                 if (event.type != PointerEventType.Enter && event.type != PointerEventType.Move) continue
-                val at = ((mouse.position.x - inset) / (size.width - 2f * inset).coerceAtLeast(1f)).coerceIn(0f, 1f)
-                hoverIndex = ((if (layoutDirection == LayoutDirection.Rtl) 1f - at else at) * lastHoverIndex).roundToInt()
-                hovering = true
+                hoverIndex = (railPosition(mouse.position.x, size.width, inset) * lastHoverIndex).roundToInt()
             }
         }
     }
@@ -747,7 +757,7 @@ internal fun ReaderSeekBar(
             },
         )
         // Avoid competing pointer detectors. Material still owns keyboard and accessibility
-        // semantics, as well as all pointer input on Android and non-page sliders.
+        // semantics, as well as all pointer input on Android and continuous settings sliders.
         if (canInspect) Box(Modifier.matchParentSize().then(mouseSeek))
     }
 }

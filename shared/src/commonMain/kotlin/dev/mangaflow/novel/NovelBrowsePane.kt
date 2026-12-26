@@ -6,6 +6,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -35,6 +36,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -86,6 +88,12 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -114,6 +122,9 @@ import dev.mangaflow.ui.DiscoveryLayoutControl
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.ExpandingSearchBar
 import dev.mangaflow.ui.LocalMangaWindow
+import dev.mangaflow.ui.LocalDesktopSearchFocus
+import dev.mangaflow.ui.desktopSearchResultsGroup
+import dev.mangaflow.ui.desktopSearchPaneKey
 import dev.mangaflow.ui.MangaLayout
 import dev.mangaflow.ui.MediaSearchDraft
 import dev.mangaflow.ui.searchMatchText
@@ -212,6 +223,7 @@ internal class NovelSearchHistory(initial: List<String> = emptyList()) {
     }
 
     fun clear() { recents = emptyList() }
+    fun remove(term: String) { recents = recents.filterNot { it.equals(term.trim(), ignoreCase = true) } }
 
     fun capture(groups: List<List<NovelBook>>) {
         discovery = groups.asSequence().take(40).flatten().take(80)
@@ -259,6 +271,7 @@ internal fun NovelBrowsePane(
     searchRequest: Int = 0,
     searchHistory: NovelSearchHistory = rememberNovelSearchHistory(),
     resultQuery: String = query,
+    onSubmitQuery: (String) -> Unit = onQuery,
     onSearchRequestHandled: (Int) -> Unit = {},
     onBrowseBackChange: ((() -> Unit)?) -> Unit = {},
     active: Boolean = true,
@@ -286,7 +299,6 @@ internal fun NovelBrowsePane(
     var handledResultFocus by remember { mutableIntStateOf(0) }
     val term = query.trim()
     val searchActive = term.isNotEmpty()
-    val android = platformKind == PlatformKind.ANDROID
     LaunchedEffect(tab, active, searchActive, resultQuery, state.groups) {
         if (active && tab == NovelTab.DISCOVER && !searchActive && resultQuery.isBlank() &&
             (state.groups.isNotEmpty() || state.pending.isEmpty())) searchHistory.capture(state.groups)
@@ -342,20 +354,20 @@ internal fun NovelBrowsePane(
         val submitted = value.trim()
         if (!active || !editing || sourcesOpen || submitted.isEmpty()) return
         searchHistory.record(submitted)
-        if (query != submitted) onQuery(submitted)
-        if (android) releaseInput() else finishEditing()
+        onSubmitQuery(submitted)
+        if (!desktop) releaseInput()
     }
     fun rememberResult(book: NovelBook) {
         if (searchActive && term == resultQuery.trim()) {
             searchHistory.record(term)
             chosenSearchBook = novelResultKey(book)
         }
-        if (android && editing && searchActive) {
-            // The search overlay owns its original list position on return. Do not reopen the IME.
-            savedResultFocus = null
+        if (editing && searchActive) {
+            // Keep the result viewport. Only a keyboard user needs focus moved back to the opened row.
+            savedResultFocus = novelResultKey(book).takeIf { desktop && keyboardInput() }
             releaseInput()
         } else {
-            savedResultFocus = novelResultKey(book).takeIf { editing || keyboardInput() }
+            savedResultFocus = novelResultKey(book).takeIf { keyboardInput() }
             finishEditing()
         }
     }
@@ -388,10 +400,9 @@ internal fun NovelBrowsePane(
 
     Box(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
         .onPreviewKeyEvent { event ->
-            if (!active || !desktop || event.key != Key.F6 || !searchActive || state.groups.isEmpty() ||
+            if (!active || !desktop || editing || searchPresent || event.key != Key.F6 || !searchActive || state.groups.isEmpty() ||
                 sourcesOpen) return@onPreviewKeyEvent false
             if (event.type == KeyEventType.KeyDown) {
-                finishEditing()
                 resultFocusRequest++
             }
             true
@@ -471,20 +482,28 @@ internal fun NovelBrowsePane(
                 val suggestions = remember(searchHistory.discovery, searchHistory.recents, selectedSources, term) {
                     searchHistory.suggest(term, selectedSources)
                 }
+                val draftFocus = LocalDesktopSearchFocus.current
                 key(term) {
-                    Column(Modifier.fillMaxWidth().heightIn(max = maxHeight).verticalScroll(rememberScrollState())
+                    Column(Modifier.fillMaxWidth()
+                        .desktopSearchResultsGroup(active && editorReady &&
+                            (term.isNotEmpty() || searchHistory.recents.isNotEmpty() || suggestions.isNotEmpty()))
+                        .heightIn(max = maxHeight).verticalScroll(rememberScrollState())
                         .padding(horizontal = 10.dp, vertical = 8.dp).motionInputGate(active && editorReady)) {
                         MediaSearchDraft(
                             term = term, recents = searchHistory.recents, suggestions = suggestions,
                             hint = "输入轻小说书名", discoverLabel = "从发现页找书", clearLabel = "清除轻小说搜索记录",
-                            active = active && editorReady, onSubmit = ::submit, onClear = searchHistory::clear,
+                            active = active && editorReady,
+                            onSubmit = { value ->
+                                if (desktop) draftFocus?.field?.requestFocus()
+                                submit(value)
+                            }, onClear = searchHistory::clear, onRemove = searchHistory::remove,
                         )
                     }
                 }
                 return@ExpandingSearchBar
             }
             Column(
-                Modifier.fillMaxWidth().heightIn(max = maxHeight).motionInputGate(active),
+                Modifier.fillMaxWidth().heightIn(max = maxHeight).motionInputGate(active && editorReady),
             ) {
                 val sourceHeight = if (maxHeight >= 110.dp) 48.dp else 0.dp
                 if (sourceHeight > 0.dp) NovelSourceStatus(activeSources, state,
@@ -497,7 +516,9 @@ internal fun NovelBrowsePane(
                             NovelBrowseResults(state, names, searching = true, ranked = false, layout = 1,
                                 onOpen = openGroup, onResume = resumeResult, onLoadMore = onLoadMore, onSources = { sourcesOpen = true },
                                 onRefresh = onRefresh, compact = true, selectedUnavailable = selectedUnavailable,
-                                searchTerm = term, selectedResult = chosenSearchBook,
+                                searchTerm = term, selectedResult = chosenSearchBook, panelActive = active && editorReady,
+                                returnFocus = returnFocus.takeIf { active && editorReady && it == chosenSearchBook },
+                                onReturnFocusHandled = { returnFocus = null },
                                 onResetSources = onResetSources)
                         }
                     }
@@ -613,6 +634,7 @@ private fun NovelBrowseResults(
     onSources: () -> Unit,
     onRefresh: () -> Unit,
     compact: Boolean = false,
+    panelActive: Boolean = false,
     searchTerm: String = "",
     latest: Boolean = false,
     selectedResult: String? = null,
@@ -677,29 +699,40 @@ private fun NovelBrowseResults(
                     list.requestScrollToItem(0)
             }
         }
-        NovelLoadNearEnd(groups.size, state.canLoadOnScroll && (!compact || phoneSearch), { onLoadMore(false) }, { list.isScrollInProgress }) {
+        NovelLoadNearEnd(groups.size, state.canLoadOnScroll && (!compact || panelActive), { onLoadMore(false) }, { list.isScrollInProgress }) {
             list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         }
         val rowTargets = remember(list) { mutableMapOf<String, FocusRequester>() }
-        LaunchedEffect(returnFocus, groups, windowFocused) {
-            if (returnFocus == null || compact || !windowFocused) return@LaunchedEffect
+        val searchFocus = if (compact && desktop && panelActive) LocalDesktopSearchFocus.current else null
+        LaunchedEffect(returnFocus, groups, state.pending.isEmpty(), windowFocused, searchFocus) {
+            if (returnFocus == null || !windowFocused) return@LaunchedEffect
             val index = groups.indexOfFirst { novelResultKey(it.first()) == returnFocus }
-            if (index < 0) return@LaunchedEffect
-            if (list.layoutInfo.visibleItemsInfo.none { it.key == returnFocus }) list.scrollToItem(index)
+            if (index < 0 && state.pending.isNotEmpty()) return@LaunchedEffect
+            if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.key == returnFocus }) list.scrollToItem(index)
             withFrameNanos {}
-            if (keyboardInput()) rowTargets[returnFocus]?.requestFocus()
+            if (keyboardInput() && rowTargets[returnFocus]?.requestFocus() != true) searchFocus?.field?.requestFocus()
             onReturnFocusHandled()
+        }
+        val chosen by rememberUpdatedState(selectedResult)
+        fun focusVisible(): Boolean {
+            val layout = list.layoutInfo
+            val visible = layout.visibleItemsInfo
+            val target = chosen?.takeIf { id -> visible.any { it.key == id } }?.let(rowTargets::get)
+                ?: visible.firstNotNullOfOrNull { item ->
+                    if (item.offset >= layout.viewportStartOffset && item.offset + item.size <= layout.viewportEndOffset)
+                        (item.key as? String)?.let(rowTargets::get) else null
+                } ?: visible.firstNotNullOfOrNull { (it.key as? String)?.let(rowTargets::get) }
+            return target?.requestFocus() == true
+        }
+        if (searchFocus != null && groups.isNotEmpty()) DisposableEffect(searchFocus, list) {
+            val enter: () -> Boolean = ::focusVisible
+            searchFocus.results = enter
+            onDispose { if (searchFocus.results === enter) searchFocus.results = null }
         }
         LaunchedEffect(focusRequest) {
             if (focusRequest > 0 && desktop && !compact) {
                 withFrameNanos {}
-                val layoutInfo = list.layoutInfo
-                val items = layoutInfo.visibleItemsInfo
-                val target = items.firstNotNullOfOrNull { item ->
-                    if (item.offset >= layoutInfo.viewportStartOffset &&
-                        item.offset + item.size <= layoutInfo.viewportEndOffset) (item.key as? String)?.let(rowTargets::get) else null
-                } ?: items.firstNotNullOfOrNull { (it.key as? String)?.let(rowTargets::get) }
-                target?.requestFocus()
+                focusVisible()
                 onFocusHandled(focusRequest)
             }
         }
@@ -722,8 +755,10 @@ private fun NovelBrowseResults(
             val fullWidthActions = contentWidth - coverWidth - 12.dp < 232.dp * scale
             val stackActions = contentWidth < 180.dp * scale
             LazyColumn(
-                state = list,
-                modifier = if (desktop) Modifier.focusGroup() else Modifier,
+                state = list, userScrollEnabled = !compact || panelActive,
+                modifier = if (desktop) Modifier.desktopSearchPaneKey(searchFocus?.field?.let { field ->
+                    { field.requestFocus() }
+                }).focusGroup() else Modifier,
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(if (roomy) 14.dp else 8.dp),
             ) {
@@ -736,7 +771,7 @@ private fun NovelBrowseResults(
                         (phoneSearch && (resume != null || group.size > 2))
                     val interaction = remember { MutableInteractionSource() }
                     val focused = if (desktop) interaction.collectIsFocusedAsState().value else false
-                    val targetModifier = if (!compact && (desktop || returnFocus == rowKey)) {
+                    val targetModifier = if (desktop || (!compact && returnFocus == rowKey)) {
                         val target = remember(rowKey) { FocusRequester() }
                         DisposableEffect(rowKey, target) {
                             rowTargets[rowKey] = target
@@ -793,8 +828,9 @@ private fun NovelBrowseResults(
                     NovelPageAction(state.hasMore, state.pending.isNotEmpty()) { onLoadMore(true) }
                 }
             }
-            if (desktop && !compact) DesktopVerticalScrollbar(list,
-                Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
+            if (desktop && (!compact || panelActive)) Box(Modifier.matchParentSize()) {
+                DesktopVerticalScrollbar(list, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
+            }
         }
         return
     }
@@ -944,6 +980,9 @@ private fun NovelDiscoverArtwork(
     val colors = MaterialTheme.colorScheme
     val feedback = rememberFeelFeedback()
     val touch = remember { MutableInteractionSource() }
+    val titleTouch = remember(selectedKey) { MutableInteractionSource() }
+    val titleHovered by titleTouch.collectIsHoveredAsState()
+    val titleFocused by titleTouch.collectIsFocusedAsState()
     val surface = colors.surface.copy(alpha = 1f)
     val wash = remember(surface, colors.primary, colors.secondary) {
         Brush.horizontalGradient(listOf(lerp(surface, colors.primary, .16f),
@@ -956,6 +995,30 @@ private fun NovelDiscoverArtwork(
             feedback.perform(FeelEvent.Selection)
         }
     }
+    val step by rememberUpdatedState<(Int) -> Boolean> { direction ->
+        val target = groups.getOrNull(index + direction)
+        if (target == null) false else {
+            choose(novelResultKey(target.first()))
+            true
+        }
+    }
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val coverGesture = if (LocalTouchExplorationEnabled.current) Modifier else
+        Modifier.pointerInput(selectedKey, rtl) {
+            var distance = 0f
+            val threshold = 24.dp.toPx()
+            detectHorizontalDragGestures(
+                onDragStart = { distance = 0f },
+                onHorizontalDrag = { change, delta ->
+                    change.consume()
+                    distance += if (rtl) -delta else delta
+                },
+                onDragEnd = {
+                    if (distance < -threshold) step(1)
+                    else if (distance > threshold) step(-1)
+                },
+            )
+        }
     val inset = if (compact) 14.dp else 24.dp
     Column(Modifier.fillMaxWidth().sceneArrival(arrival, 2, 10.dp)
         .background(wash, RoundedCornerShape(if (compact) 16.dp else 22.dp))
@@ -963,9 +1026,17 @@ private fun NovelDiscoverArtwork(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 14.dp else 24.dp),
             verticalAlignment = Alignment.CenterVertically) {
             MotionSwap(book, Modifier.size(artworkHeight * (2f / 3f), artworkHeight)
+                .then(coverGesture)
                 .focusRequester(focus)
                 .clickable(touch, indication = null, role = Role.Button, onClickLabel = "查看${book.title}详情") { onOpen(selectedKey) }
-                .semantics { contentDescription = book.title }
+                .semantics {
+                    contentDescription = book.title
+                    stateDescription = "第 ${index + 1} 本，共 ${groups.size} 本"
+                    customActions = buildList {
+                        if (index > 0) add(CustomAccessibilityAction("预览上一本") { step(-1) })
+                        if (index < groups.lastIndex) add(CustomAccessibilityAction("预览下一本") { step(1) })
+                    }
+                }
                 .motionPress(touch).mangaCoverCard(9.dp, 12.dp), scaleContent = false) { artwork ->
                 NovelCover(artwork, Modifier.fillMaxSize(), containerColor = surface)
             }
@@ -973,11 +1044,15 @@ private fun NovelDiscoverArtwork(
                 verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp, Alignment.CenterVertically)) {
                 Text(novelByline(current, names), color = colors.primary, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
-                Text(book.title, Modifier.semantics { heading() }, style = when {
+                Text(book.title, Modifier.semantics { heading() }
+                    .clickable(interactionSource = titleTouch, indication = null, role = Role.Button,
+                        onClickLabel = "查看详情") { onOpen(selectedKey) }
+                    .motionPress(titleTouch), style = when {
                     compact -> browseTitleStyle(19.sp, 25.sp)
                     withIndex -> browseTitleStyle(29.sp, 37.sp)
                     else -> browseTitleStyle(24.sp, 32.sp)
-                }, color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }, color = if (titleHovered || titleFocused) colors.primary else colors.onSurface,
+                    maxLines = if (compact) 3 else 2, overflow = TextOverflow.Ellipsis)
                 if (!compact && book.summary.isNotBlank()) Text(book.summary.trim(), Modifier.widthIn(max = 580.dp),
                     color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1002,15 +1077,30 @@ private fun NovelDiscoverArtwork(
                 Spacer(Modifier.width(1.dp).height(artworkHeight * .86f).background(colors.outlineVariant))
                 Column(Modifier.weight(.6f).focusGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     groups.forEachIndexed { i, group ->
-                        NovelDiscoverChoice(group.first(), i, i == index, true, choose)
+                        NovelDiscoverChoice(group.first(), i, i == index, names, positions, choose)
                     }
                 }
             }
         }
-        if (!withIndex) Row(Modifier.fillMaxWidth().padding(top = 8.dp).focusGroup(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
-            groups.forEachIndexed { i, group ->
-                NovelDiscoverChoice(group.first(), i, i == index, false, choose)
+        if (!withIndex) BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+            val list = rememberLazyListState()
+            val motion = LocalMotionEnabled.current
+            val width = minOf(maxWidth * .72f, 206.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
+            LaunchedEffect(index, selectedKey, width) {
+                val layout = list.layoutInfo
+                val selected = layout.visibleItemsInfo.firstOrNull { it.index == index }
+                if (selected == null || selected.offset < layout.viewportStartOffset ||
+                    selected.offset + selected.size > layout.viewportEndOffset) {
+                    if (motion && selected != null) list.animateScrollToItem(index) else list.scrollToItem(index)
+                }
+            }
+            LazyRow(Modifier.fillMaxWidth().focusGroup(), state = list,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                itemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }) { i, group ->
+                    Box(Modifier.width(width)) {
+                        NovelDiscoverChoice(group.first(), i, i == index, names, positions, choose)
+                    }
+                }
             }
         }
     }
@@ -1018,31 +1108,38 @@ private fun NovelDiscoverArtwork(
 
 @Composable
 private fun NovelDiscoverChoice(
-    book: NovelBook, index: Int, current: Boolean, showTitle: Boolean, choose: (String) -> Unit,
+    book: NovelBook, index: Int, current: Boolean, names: Map<String, String>,
+    positions: Map<NovelBookKey, NovelCheckpoint>, choose: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember(book.key) { MutableInteractionSource() }
     val hover by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
     val highlight = animateFloatAsState(when {
+        focused -> .19f
         current -> .14f
         hover -> .07f
         else -> 0f
     }, if (LocalMotionEnabled.current) tween(MangaMotion.Content) else snap(), label = "novel-choice")
-    val textColor = if (current) colors.primary else colors.onSurfaceVariant
-    val bounds = if (showTitle) Modifier.fillMaxWidth().heightIn(min = 50.dp) else Modifier.size(48.dp)
+    val textColor = if (current || focused) colors.primary else colors.onSurfaceVariant
+    val bounds = Modifier.fillMaxWidth().heightIn(min = 54.dp)
     Row(bounds.background(colors.primary.copy(alpha = highlight.value), RoundedCornerShape(12.dp))
         .clickable(interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = if (current) "查看详情" else "预览", onClick = { choose(novelResultKey(book)) })
         .motionPress(interaction).semantics(mergeDescendants = true) {
             selected = current
-            if (!showTitle) contentDescription = book.title
-        }.padding(horizontal = if (showTitle) 12.dp else 0.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = if (showTitle) Arrangement.spacedBy(12.dp) else Arrangement.Center) {
+        }.padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text((index + 1).toString().padStart(2, '0'), style = mangaMetricValueStyle(), color = textColor)
-        if (showTitle) Text(book.title, Modifier.weight(1f), color = if (current) colors.onSurface else textColor,
-            style = MaterialTheme.typography.bodyMedium, fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(book.title, color = if (current) colors.primary else colors.onSurface,
+                style = MaterialTheme.typography.bodyMedium, fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val progress = positions[book.key]
+            Text(if (progress == null) book.author.ifBlank { names[book.sourceId] ?: book.sourceId }
+                else "读至 · ${progress.browseLocation()}", color = textColor,
+                style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 

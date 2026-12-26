@@ -25,12 +25,13 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import kotlin.math.abs
 
 /** Move only the current surface; a transition never mounts another set of game actions or requests. */
 @Composable
 internal fun galPaneArrival(identity: Any?, index: Int, distance: Dp, enabled: Boolean = true): Modifier {
-    val motion = LocalMotionEnabled.current && enabled
+    val motion = LocalMotionEnabled.current && enabled && !LocalPlatformAccessibilityPreferences.current.touchExploration
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val previous = remember { GalPosition(identity, index) }
     val travel = remember(identity) {
@@ -56,7 +57,7 @@ internal fun galPaneArrival(identity: Any?, index: Int, distance: Dp, enabled: B
 @Composable
 internal fun GalBusyLine(modifier: Modifier, color: Color = MaterialTheme.colorScheme.primary,
     trackColor: Color = MaterialTheme.colorScheme.surfaceVariant) {
-    if (LocalMotionEnabled.current) LinearProgressIndicator(modifier, color = color, trackColor = trackColor)
+    if (LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration) LinearProgressIndicator(modifier, color = color, trackColor = trackColor)
     else Box(modifier.height(2.dp).background(color.copy(alpha = .52f)).semantics {
         progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
     })

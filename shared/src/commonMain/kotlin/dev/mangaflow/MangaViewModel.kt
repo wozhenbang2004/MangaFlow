@@ -603,7 +603,12 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         messages.trySend("本地记录尚未保存，请检查可用存储空间后再关闭应用。")
     }
 
-    fun setQuery(query: String) {
+    fun setQuery(query: String) = changeQuery(query, typing = true)
+
+    // A suggestion is already a committed title or author. Go through cache selection once.
+    fun chooseSearchSuggestion(query: String) = changeQuery(query, typing = false)
+
+    private fun changeQuery(query: String, typing: Boolean) {
         if (query == _browse.value.query) return
         cancelTagLookup()
         val previous = _browse.value
@@ -613,7 +618,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
         showBrowse(BrowseState(query = query, mode = previous.mode, period = previous.period,
             audience = previous.audience, searchTarget = previous.searchTarget, selectedTags = previous.selectedTags),
-            debounce = query.isNotBlank() && previous.searchTarget != SearchTarget.TAG)
+            debounce = typing && query.isNotBlank())
     }
 
     fun setSearchTarget(target: SearchTarget) {

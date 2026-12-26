@@ -13,4 +13,7 @@ internal val LocalDesktopExteriorNavigationHost = compositionLocalOf<DesktopExte
 internal val LocalDesktopExteriorNavigationActive = compositionLocalOf { false }
 
 internal val LocalDesktopExteriorNavigationAbove = staticCompositionLocalOf { false }
-internal val LocalCoreOrbit = compositionLocalOf { false }
+
+/** The AWT peer uses logical pixels. Keep the left target stationary across open and close. */
+internal fun exteriorTriggerWidth(fontScale: Float): Int =
+    76 + (66 * fontScale.coerceIn(1f, 2f)).toInt()

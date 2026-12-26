@@ -196,7 +196,8 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
     workActions: AnimeWorkActions? = null,
     onOpen: () -> Unit) {
     val provider = item.discoveryProvider ?: query.provider
-    val scores = observedAnimeRatingSnapshot(item.subject, animeDiscoverySourceScores(item, provider),
+    val seeds = remember(item, provider) { animeDiscoverySourceScores(item, provider) }
+    val scores = observedAnimeRatingSnapshot(item.subject, seeds,
         enabled = list && onScores != null).scores
     val primaryScore = scores.firstOrNull { it.provider == provider } ?: scores.firstOrNull()
     val schedule = animeDiscoveryMetric(item, query)
@@ -209,12 +210,14 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
         rank != null -> listOfNotNull(item.year?.toString(), length).joinToString(" · ")
         else -> listOfNotNull(schedule, item.year?.toString(), length).take(2).joinToString(" · ")
     }
-    val rated = item.copy(sourceScores = scores)
+    val rated = remember(item, scores) { if (item.sourceScores == scores) item else item.copy(sourceScores = scores) }
     val showScores = onScores?.let { open -> { open(rated) } }
     val sourceBadge: (@Composable () -> Unit)? = if (provider != AnimeDiscoveryProvider.DOUBAN && scores.isEmpty() && showScores != null) {
         {
-            val sources = animeDiscoverySourceProviders(rated, provider).map {
-                animeDiscoverySourceId(it) to animeDiscoveryProviderLabel(it)
+            val sources = remember(rated, provider) {
+                animeDiscoverySourceProviders(rated, provider).map {
+                    animeDiscoverySourceId(it) to animeDiscoveryProviderLabel(it)
+                }
             }
             AnimeSourceBadge(sources, compact = true, onClick = showScores)
         }

@@ -487,6 +487,15 @@ internal fun AnimeDetailPane(
         val dockClearance = if (showDock && !wide) maxOf((38f * fontScale + 10f).coerceAtLeast(56f).dp,
             with(density) { measuredDock.toDp() }) + 16.dp else 0.dp
         val listEnd = 18.dp + bottomInset + dockClearance
+        fun startEpisodeSearch() {
+            if (!episodeSearch && collapsingHero) {
+                headerJump?.cancel()
+                beforeSearch = header.heightOffset
+                header.heightOffset = header.heightOffsetLimit
+            }
+            episodeSearch = true
+            focusEpisodeInput = true
+        }
         fun locateSavedEpisode() {
             val alreadyInCatalogue = detailTab == 0
             savedEpisode?.let { episodeTab = if (native || it.kind == AnimeEpisodeKind.MAIN) 0 else 1 }
@@ -927,7 +936,8 @@ internal fun AnimeDetailPane(
                                     }
                                 }
                             }
-                            else -> Column(Modifier.fillMaxSize()) {
+                            else -> Column(Modifier.fillMaxSize().animeLocalFind(paneActive, episodeSearch,
+                                detail.episodes.size > 1, ::startEpisodeSearch, ::closeEpisodeSearch)) {
                                 if (!episodeSearch) AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                     sourceSearchInProgress, hasSourceIssues, paneActive,
                                     Modifier.padding(horizontal = horizontal).detailEntrance(arrival, DetailBeat.Episodes),
@@ -955,7 +965,15 @@ internal fun AnimeDetailPane(
                                             Modifier.weight(1f), enabled = paneActive, showLabel = false,
                                             inputModifier = Modifier.focusRequester(requester), emptyHint = "查找全部剧集 · 集号或标题",
                                             onSubmit = { focus.clearFocus(); keyboard?.hide() })
-                                        if (search.isNotEmpty() && episodeIndex != null) AnimeQuietLabel("${episodes.size} 集")
+                                        if (episodeQuery.isNotEmpty()) {
+                                            if (search.isNotEmpty() && episodeIndex != null && (wide || fontScale <= 1.25f))
+                                                AnimeQuietLabel("${episodes.size} 集")
+                                            DetailAction(Icons.Outlined.Backspace, "清空查找内容", enabled = paneActive,
+                                                hitSize = 44.dp, onClick = {
+                                                    episodeQuery = ""
+                                                    focusEpisodeInput = true
+                                                })
+                                        }
                                         DetailAction(Icons.Outlined.Close, "收起集数查找", enabled = paneActive,
                                             hitSize = 48.dp, onClick = ::closeEpisodeSearch)
                                     }
@@ -966,26 +984,15 @@ internal fun AnimeDetailPane(
                                         if (desktop && wide) listOf("正片 · ${main.size}", "特别篇 · ${extra.size}") else listOf("正片", "特别篇"),
                                         onSelect = { episodeTab = it }, modifier = Modifier.weight(1f), compact = true,
                                         controlHeight = if (phone) 48.dp else 44.dp, treatment = MotionTabTreatment.Soft)
-                                    else Text(if (selectedEpisodes.isEmpty()) "全部剧集" else if (desktop && wide || phone) "共 ${selectedEpisodes.size} 集"
-                                        else "${selectedEpisodes.size} 集",
-                                        style = if (desktop && wide || phone) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelLarge,
-                                        color = if (desktop && wide || phone) colors.onSurface else colors.onSurfaceVariant,
-                                        modifier = Modifier.weight(1f).semantics { heading() })
+                                    else AnimeEpisodeCount(selectedEpisodes, completed, Modifier.weight(1f))
                                     if (detail.episodes.isNotEmpty() && state.detailError != null)
                                         AnimeDetailRefreshNotice(state.detailError, backdrop, paneActive, controller::retryCurrentDetail)
                                     if (savedProgress != null && !locateInMenu) DetailAction(Icons.Outlined.MyLocation, "定位上次观看集",
                                         enabled = paneActive, hitSize = if (phone) 48.dp else 44.dp, onClick = ::locateSavedEpisode)
                                     if (detail.episodes.size > 1) {
                                         DetailAction(Icons.Outlined.Search, "查找全部剧集",
-                                            enabled = paneActive, hitSize = if (phone) 48.dp else 44.dp, onClick = {
-                                                episodeSearch = true
-                                                focusEpisodeInput = true
-                                                if (collapsingHero) {
-                                                    headerJump?.cancel()
-                                                    beforeSearch = header.heightOffset
-                                                    header.heightOffset = header.heightOffsetLimit
-                                                }
-                                            })
+                                            enabled = paneActive, hitSize = if (phone) 48.dp else 44.dp,
+                                            onClick = ::startEpisodeSearch)
                                         if (compactTools) Box {
                                             var menu by remember { mutableStateOf(false) }
                                             LaunchedEffect(active, detailTab) { if (!active || detailTab != 0) menu = false }
@@ -1660,13 +1667,17 @@ private fun AnimeDetailSourceRow(
         val shortCloud = maxWidth < (if (managementInDock) 286.dp else 340.dp) * scale
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
-                .then(if (compact || phone) Modifier else Modifier.background(colors.surfaceContainerLow))
+            Row(Modifier.weight(1f).clip(RoundedCornerShape(15.dp))
+                .background(when {
+                    problem -> colors.errorContainer
+                    matched -> colors.secondaryContainer
+                    else -> colors.surfaceContainerLow
+                })
                 .clickable(enabled = active, role = Role.Button, interactionSource = interaction, indication = null,
                     onClickLabel = "查看播放来源", onClick = onOpen)
                 .motionPress(interaction, enabled = active)
                 .heightIn(min = if (phone) 48.dp else if (compact) 44.dp else 50.dp)
-                .padding(horizontal = if (compact || phone) 4.dp else 12.dp, vertical = 6.dp)
+                .padding(horizontal = if (compact || phone) 8.dp else 12.dp, vertical = 6.dp)
                 .semantics(mergeDescendants = true) { },
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 when {
@@ -1682,7 +1693,11 @@ private fun AnimeDetailSourceRow(
                 val supporting = listOfNotNull(target?.takeIf { named }, context.takeIf(String::isNotBlank)).joinToString(" · ")
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(primary, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                        fontWeight = FontWeight.Medium, color = if (problem) colors.error else colors.onSurface,
+                        fontWeight = FontWeight.SemiBold, color = when {
+                            problem -> colors.onErrorContainer
+                            matched -> colors.onSecondaryContainer
+                            else -> colors.onSurface
+                        },
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (!inline && supporting.isNotBlank()) Text(supporting, color = colors.onSurfaceVariant,
                         style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)

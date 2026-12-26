@@ -12,6 +12,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CloudSync
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Tune
@@ -121,6 +123,7 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
     }
     val homeScroll = rememberScrollState()
     var advanced by remember { mutableStateOf(false) }
+    var showDisabled by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().weight(1f, fill = embedded).padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (embedded || page != DrivePage.HOME) MotionIconButton(back, Modifier.size(44.dp), enabled, "返回上一级") {
@@ -139,8 +142,22 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
             }
         }
         val message = navigation.error ?: navigation.note
-        if (message != null) Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            color = if (navigation.error != null) colors.error else colors.primary, style = MaterialTheme.typography.bodySmall)
+        if (message != null) {
+            val failed = navigation.error != null
+            val ink = if (failed) colors.onErrorContainer else colors.onPrimaryContainer
+            Row(Modifier.fillMaxWidth().background(if (failed) colors.errorContainer else colors.primaryContainer,
+                RoundedCornerShape(14.dp)).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(message, Modifier.weight(1f).heightIn(max = 88.dp).verticalScroll(rememberScrollState())
+                    .semantics { liveRegion = LiveRegionMode.Polite }.padding(vertical = 8.dp),
+                    color = ink, style = MaterialTheme.typography.bodySmall)
+                MotionIconButton({
+                    navigation.error = null
+                    navigation.note = null
+                }, Modifier.size(44.dp), enabled, "收起提示") {
+                    Icon(Icons.Outlined.Close, "收起提示", Modifier.size(18.dp), tint = ink)
+                }
+            }
+        }
         val bodyMotion = Modifier.mediaSettingsPage(page, true)
         key(page, editing?.id) {
             val scroll = if (page == DrivePage.HOME) homeScroll else rememberScrollState()
@@ -148,18 +165,36 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
                 .padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (page) {
                     DrivePage.HOME -> {
-                        if (accounts.isEmpty()) DriveHint("选中网盘资源后，可在对应网盘页面登录。")
-                        else DriveHint(driveConnectionSummary(accounts))
-                        SettingsLinkRow("连接自有网盘", "已部署的网盘服务 · 开放平台授权", Icons.Outlined.CloudSync,
-                            compact = true, enabled = enabled) { show(DrivePage.ACCOUNT) }
-                        accounts.forEach { account ->
-                            val status = if (!account.enabled) "已停用" else if (account.id == defaultId) "默认启用" else "已启用"
-                            SettingsLinkRow(account.label, "${account.kind.label} · 已配置 · $status",
-                                Icons.Outlined.CloudSync, compact = true, enabled = enabled) {
-                                show(DrivePage.ACCOUNT, account)
+                        val (available, disabled) = remember(accounts) { accounts.partition { it.enabled } }
+                        val summary = remember(accounts) { driveConnectionSummary(accounts) }
+                        Column(Modifier.fillMaxWidth().background(colors.secondaryContainer, RoundedCornerShape(18.dp))
+                            .padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(summary, color = colors.onSecondaryContainer, style = MaterialTheme.typography.titleSmall)
+                            if (accounts.isEmpty()) Text("连接自有网盘后，可以在选择片源时查找网盘资源。",
+                                color = colors.onSecondaryContainer, style = MaterialTheme.typography.bodySmall)
+                            MotionButton({ show(DrivePage.ACCOUNT) }, Modifier.fillMaxWidth(), enabled) {
+                                Icon(Icons.Outlined.CloudSync, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (accounts.isEmpty()) "连接自有网盘" else "添加网盘账号")
                             }
                         }
-                        SettingsLinkRow(if (advanced) "收起高级设置" else "高级设置", "",
+                        val accountRow: @Composable (CloudAccount) -> Unit = { account ->
+                            key(account.id) {
+                                val status = if (!account.enabled) "已停用" else if (account.id == defaultId) "默认启用" else "已启用"
+                                SettingsLinkRow(account.label, "${account.kind.label} · $status",
+                                    Icons.Outlined.CloudSync, compact = true, enabled = enabled) {
+                                    show(DrivePage.ACCOUNT, account)
+                                }
+                            }
+                        }
+                        available.forEach { accountRow(it) }
+                        if (disabled.isNotEmpty() && available.isNotEmpty()) {
+                            SettingsLinkRow("已停用 · ${disabled.size} 个账号", if (showDisabled) "收起" else "查看或重新启用",
+                                if (showDisabled) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                compact = true, enabled = enabled) { showDisabled = !showDisabled }
+                        }
+                        if (showDisabled || available.isEmpty()) disabled.forEach { accountRow(it) }
+                        SettingsLinkRow(if (advanced) "收起高级设置" else "高级设置", "片源偏好 · 自定义搜索",
                             Icons.Outlined.Tune, compact = true, enabled = enabled) { advanced = !advanced }
                         if (advanced) {
                             SettingsLinkRow("片源偏好", if (preference.fast) "优先小文件" else "优先高清片源",

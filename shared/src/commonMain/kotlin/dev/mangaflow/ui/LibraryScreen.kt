@@ -189,6 +189,7 @@ private fun ShelfEntryLayout(
 private enum class LibraryToolDestination { MANAGE, HISTORY, COLLECTIONS, STATS, COPY_SYNC, ACCOUNT }
 private enum class UnifiedShelfScope { LOCAL, COPY, SITE }
 private const val RevisitFilter = 3
+private const val PictureFilter = 4
 private enum class LocalShelfOrder(val title: String) {
     RECENT("最近阅读优先"), ADDED("最近收藏优先"), TITLE("按书名排序"), FEWEST("本章剩余页少的优先"),
     PICTURES("最近收藏画面优先"), DAYS("阅读天数多的优先"), PICKS("为你选 · 未读优先")
@@ -423,7 +424,15 @@ fun LibraryScreen(
             stopIfHidden(historyPosition, showHistory)
         }
     }
-    val progressById = remember(scopedHistory) { scopedHistory.associateBy { it.manga.id } }
+    val progressById = remember(scopedHistory) {
+        val sources = mutableMapOf<String, MutableMap<String, ReadingProgress>>()
+        for (record in scopedHistory) {
+            val entries = sources.getOrPut(record.manga.sourceId) { mutableMapOf() }
+            val previous = entries[record.manga.id]
+            if (previous == null || previous.updatedAt < record.updatedAt) entries[record.manga.id] = record
+        }
+        sources
+    }
     val snackbar = remember { SnackbarHostState() }
     val removalScope = rememberCoroutineScope()
     fun removeSiteBook(book: Manga) {
@@ -453,7 +462,7 @@ fun LibraryScreen(
     fun resumeTarget(book: Manga) = preferredResumeTargets[book.id]?.takeIf {
         book.sourceId == "copy" && it.mangaId == book.id
     }
-    fun savedProgress(book: Manga) = progressById[book.id]?.takeIf { it.manga.sourceId == book.sourceId }
+    fun savedProgress(book: Manga) = progressById[book.sourceId]?.get(book.id)
     fun canContinue(book: Manga) = resumeTarget(book) != null || savedProgress(book)?.chapterId?.isNotBlank() == true
     val addedAt = libraryStore.favoriteAddedTimes.collectAsStateWithLifecycle()
     val pictureTimes = if (localOrder == LocalShelfOrder.PICTURES) remember(picturesByWork) {
@@ -571,7 +580,10 @@ fun LibraryScreen(
             }
         }
     } else emptyList()
-    val slices = remember(localBrowse, ready, books.size, revisit.size) {
+    val illustrated = if (localBrowse && picturesByWork.isNotEmpty()) remember(books, picturesByWork) {
+        books.filter { shelfWorkKey(it) in picturesByWork }
+    } else emptyList()
+    val slices = remember(localBrowse, ready, books.size, revisit.size, illustrated.size) {
         buildList {
             add(0 to "全部 ${books.size}")
             if (localBrowse && ready in 1 until books.size) {
@@ -579,6 +591,7 @@ fun LibraryScreen(
                 add(2 to "从头读 ${books.size - ready}")
             }
             if (revisit.isNotEmpty()) add(RevisitFilter to "回访 ${revisit.size}")
+            if (illustrated.size in 1 until books.size) add(PictureFilter to "有藏图 ${illustrated.size}")
         }
     }
     val showSlices = slices.size > 1
@@ -609,7 +622,8 @@ fun LibraryScreen(
             book.readingSearchText(if (alias != null && alias != indexed) "$indexed\n$alias" else indexed)
         }
     } else books
-    val visibleFavorites = if (revisiting) revisit else remember(matchingBooks, appliedFilter, progressById, preferredResumeTargets) {
+    val visibleFavorites = if (revisiting) revisit else if (localBrowse && appliedFilter == PictureFilter) illustrated
+    else remember(matchingBooks, appliedFilter, progressById, preferredResumeTargets) {
         if (appliedFilter == 0) matchingBooks.orEmpty() else matchingBooks.orEmpty().filter { book ->
             canContinue(book) == (appliedFilter == 1)
         }
@@ -856,7 +870,7 @@ fun LibraryScreen(
                             verticalArrangement = Arrangement.spacedBy(if (desktop) 16.dp else 10.dp),
                         ) {
                             val recent = visibleHistory.take(if (desktop || androidManga) 3 else 1)
-                            if (!findBooks && !revisiting && shelfScope == UnifiedShelfScope.LOCAL && recent.isNotEmpty()) item(
+                            if (!findBooks && !revisiting && appliedFilter != PictureFilter && shelfScope == UnifiedShelfScope.LOCAL && recent.isNotEmpty()) item(
                                 key = "resume-reading", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
@@ -911,17 +925,22 @@ fun LibraryScreen(
                                 val tabsWidth = 104.dp * slices.size * fontScale
                                 val stacked = showSlices && headingWidth < tabsWidth + 260.dp * fontScale
                                 val sliceTabs: @Composable () -> Unit = {
-                                    val scroll = headingWidth < tabsWidth - 16.dp * fontScale
-                                    MotionTabs(sliceIndex, slices.map { it.second }, { index ->
-                                        val choice = slices[index].first
-                                        if (choice != appliedFilter) {
-                                            onCancelOpen()
-                                            shelfFilter = choice
-                                        }
-                                    }, modifier = if (scroll) Modifier.horizontalScroll(rememberScrollState())
-                                        else Modifier.width(if (stacked) headingWidth else tabsWidth),
-                                        enabled = findActive && !showHistory && !managing,
-                                        treatment = MotionTabTreatment.Underline, compact = scroll, controlHeight = 48.dp)
+                                    val enabled = findActive && !showHistory && !managing
+                                    val labels = remember(slices) { slices.map { it.second } }
+                                    SectionTabViewport(sliceIndex, slices.size, tabsWidth,
+                                        Modifier.width(if (stacked) headingWidth else tabsWidth), enabled) { width ->
+                                        MotionTabs(sliceIndex, labels, { index ->
+                                            val choice = slices[index].first
+                                            if (choice != appliedFilter) {
+                                                onCancelOpen()
+                                                shelfFilter = choice
+                                            }
+                                        }, modifier = Modifier.width(width), enabled = enabled,
+                                            treatment = MotionTabTreatment.Underline, controlHeight = 48.dp,
+                                            foreground = MaterialTheme.colorScheme.primary,
+                                            indicator = MaterialTheme.colorScheme.primary,
+                                            selectedFontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                                 Column(Modifier.fillMaxWidth().sceneArrival(scene, 2, 8.dp)) {
                                     Row(Modifier.fillMaxWidth().heightIn(min = 40.dp),

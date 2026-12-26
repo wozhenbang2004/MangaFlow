@@ -2179,15 +2179,17 @@ private fun AnimePlayerEpisodes(
         requestInput = false
         query = ""
     }
+    BackHandler(active && searchVisible && platformKind == PlatformKind.ANDROID) { dismissSearch() }
     val native = subjectId?.startsWith("native:") == true
     val (main, extra) = remember(episodes, native) {
         if (native) episodes to emptyList() else episodes.partition { it.kind == AnimeEpisodeKind.MAIN }
     }
     val selectedGroup = if (main.isEmpty() && extra.isNotEmpty()) 1 else if (extra.isEmpty()) 0 else group
     var rangeChoice by rememberSaveable(subjectId, selectedGroup) { mutableIntStateOf(-1) }
+    val currentEpisode = remember(episodes, currentId) { episodes.firstOrNull { it.id == currentId } }
     LaunchedEffect(currentId, episodes) {
         if (currentId == lastSelectedEpisodeId) return@LaunchedEffect
-        episodes.firstOrNull { it.id == currentId }?.let {
+        currentEpisode?.let {
             group = if (native || it.kind == AnimeEpisodeKind.MAIN) 0 else 1
             rangeChoice = -1
             lastSelectedEpisodeId = it.id
@@ -2217,20 +2219,13 @@ private fun AnimePlayerEpisodes(
     }
     val panelPadding = 16.dp
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    Column(modifier.motionInputGate(active)) {
+    Column(modifier.motionInputGate(active).animeLocalFind(active, searchVisible, episodes.size > 1,
+        onFind = { requestInput = true; searchVisible = true }, onDismiss = ::dismissSearch)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = panelPadding, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (selected.isNotEmpty()) Text(
-                    when {
-                        term.isBlank() -> "${selected.size} 集"
-                        lookup == null -> "查找中"
-                        else -> "${shown.size} / ${episodes.size} 集"
-                    },
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            val currentEpisode = episodes.firstOrNull { it.id == currentId }
+            if (term.isBlank()) AnimeEpisodeCount(selected, completed, Modifier.weight(1f))
+            else Text(if (lookup == null) "查找中" else "${shown.size} / ${episodes.size} 集",
+                Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             if (currentEpisode != null) MotionIconButton(onClick = {
                 if (main.isNotEmpty() && extra.isNotEmpty()) group = if (currentEpisode.kind == AnimeEpisodeKind.MAIN) 0 else 1
                 rangeChoice = -1
@@ -2250,13 +2245,22 @@ private fun AnimePlayerEpisodes(
                     Icon(if (searchVisible) Icons.Outlined.Close else Icons.Outlined.Search, searchLabel, Modifier.size(19.dp))
                 }
                 val orderLabel = if (reversed) "改为正序" else "改为倒序"
-                MotionIconButton(onClick = { reversed = !reversed }, modifier = Modifier.size(44.dp), tooltip = orderLabel) {
-                    Icon(Icons.Outlined.SwapVert, orderLabel, Modifier.size(19.dp))
+                MotionIconButton(onClick = {
+                    reversed = !reversed
+                    scroll.requestScrollToItem(0)
+                }, modifier = Modifier.size(44.dp), tooltip = orderLabel) {
+                    Icon(Icons.Outlined.SwapVert, orderLabel, Modifier.size(19.dp),
+                        tint = if (reversed) MaterialTheme.colorScheme.primary else LocalContentColor.current)
                 }
             }
         }
         if (!searchVisible && main.isNotEmpty() && extra.isNotEmpty()) MotionTabs(selectedGroup, listOf("正片", "特别篇等"),
-            onSelect = { group = it }, modifier = Modifier.padding(horizontal = panelPadding).widthIn(max = 280.dp).fillMaxWidth(),
+            onSelect = {
+                if (group != it) {
+                    group = it
+                    catalogueScroll.requestScrollToItem(0)
+                }
+            }, modifier = Modifier.padding(horizontal = panelPadding).widthIn(max = 280.dp).fillMaxWidth(),
             controlHeight = 44.dp, compact = true, treatment = MotionTabTreatment.Soft)
         if (searchVisible) {
             val requester = remember { FocusRequester() }

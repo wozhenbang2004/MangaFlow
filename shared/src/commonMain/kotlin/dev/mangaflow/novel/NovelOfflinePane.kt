@@ -42,15 +42,17 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.paneChange
 import dev.mangaflow.ui.rememberReadingMatches
+import dev.mangaflow.ui.searchMatchText
 
 private enum class OfflineFilter(val label: String) {
-    ALL("全部"), PENDING("未完成"), SAVED("已下载"), PAUSED("暂停"), FAILED("失败");
+    ALL("全部"), PENDING("未完成"), SAVED("已下载"), PAUSED("暂停"), FAILED("失败"), ACTIVE("进行中");
 
     fun includes(job: NovelDownloadJob): Boolean = when (this) {
         ALL, PENDING -> true
         SAVED -> false
         PAUSED -> job.status == NovelDownloadStatus.PAUSED
         FAILED -> job.status == NovelDownloadStatus.FAILED
+        ACTIVE -> job.isActive
     }
 }
 
@@ -120,6 +122,7 @@ internal fun NovelOfflinePane(
     var index by rememberSaveable { mutableIntStateOf(0) }
     val filter = OfflineFilter.entries[index]
     val labels = remember { OfflineFilter.entries.map { it.label } }
+    val highlight = remember(terms) { terms.joinToString(" ") }
     val listPositions = rememberSaveableStateHolder()
     val colors = MaterialTheme.colorScheme
     // A changing task status never invalidates the archive's search index.
@@ -146,7 +149,9 @@ internal fun NovelOfflinePane(
         listPositions.SaveableStateProvider(filter.name) {
             val unfiltered = rememberLazyListState()
             val list = if (terms.isEmpty()) unfiltered else key(terms) { rememberLazyListState() }
-            var collapsed by rememberSaveable(terms.isNotEmpty()) { mutableStateOf(listOf<String>()) }
+            var collapsed by rememberSaveable(terms) { mutableStateOf(listOf<String>()) }
+            var closedVolumes by rememberSaveable(terms) { mutableStateOf(listOf<String>()) }
+            val foldedVolumes = remember(closedVolumes) { closedVolumes.toSet() }
             val folded = remember(collapsed) { collapsed.toSet() }
             BoxWithConstraints(body.paneChange(index), contentAlignment = Alignment.Center) {
                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -175,7 +180,10 @@ internal fun NovelOfflinePane(
                                     if (works.size > 1) {
                                         val label = if (allFolded) "展开全部" else "收起全部"
                                         OfflineAction(if (allFolded) Icons.Outlined.ExpandMore else Icons.Outlined.ExpandLess,
-                                            label) { collapsed = if (allFolded) emptyList() else works.map { it.key } }
+                                            label) {
+                                            if (allFolded) closedVolumes = emptyList()
+                                            collapsed = if (allFolded) emptyList() else works.map { it.key }
+                                        }
                                     }
                                 }
                             }
@@ -194,24 +202,39 @@ internal fun NovelOfflinePane(
                                 }
                                 if (!expanded) continue
                                 items(work.jobs, key = { "task/$id/" + it.chapter.id }, contentType = { "task" }) { job ->
-                                    OfflineTask(job, compact, { onOpenBook(job.book) },
+                                    OfflineTask(job, compact, highlight, { onOpenBook(job.book) },
                                         { onResumeDownload(job) }, { onPauseDownload(job) },
                                         { onDismissFailure(job) }, { onCancelDownload(job) })
                                 }
                                 for (volume in work.volumes) {
                                     val title = volume.title
-                                    if (title != null) item("volume/$id/" + volume.id, contentType = "volume") {
-                                        Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp).semantics { heading() },
+                                    val volumeKey = "volume/$id/" + volume.id
+                                    val closed = title != null && volumeKey in foldedVolumes
+                                    if (title != null) item(volumeKey, contentType = "volume") {
+                                        val label = if (closed) "展开分卷" else "收起分卷"
+                                        val containsPoint = point != null && point.volumeId == volume.id &&
+                                            volume.entries.any { it.chapter.id == point.chapter.id }
+                                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                            .novelAction(label) {
+                                                closedVolumes = if (closed) closedVolumes - volumeKey else closedVolumes + volumeKey
+                                            }.semantics {
+                                                heading()
+                                                stateDescription = if (closed) "已收起" else "已展开"
+                                            }.padding(horizontal = 10.dp, vertical = 6.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                            Text(title, Modifier.weight(1f, fill = false), maxLines = 2,
+                                            Icon(if (closed) Icons.Outlined.ExpandMore else Icons.Outlined.ExpandLess,
+                                                null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                                            Text(searchMatchText(title, highlight, colors.primary), Modifier.weight(1f), maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge,
                                                 color = colors.primary)
-                                            Spacer(Modifier.weight(1f).height(1.dp).background(colors.outlineVariant))
+                                            if (containsPoint) Icon(Icons.AutoMirrored.Outlined.MenuBook, "读到这卷",
+                                                Modifier.size(16.dp), tint = colors.primary)
                                             Text("${volume.entries.size} 章", style = MaterialTheme.typography.labelMedium,
                                                 color = colors.onSurfaceVariant)
                                         }
                                     }
+                                    if (closed) continue
                                     items(volume.entries, key = { "saved/$id/" + it.chapter.id }, contentType = { "saved" }) { entry ->
                                         val resume = point?.takeIf { it.volumeId == entry.volumeId && it.chapter.id == entry.chapter.id }
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -219,7 +242,8 @@ internal fun NovelOfflinePane(
                                             Column(Modifier.weight(1f).heightIn(min = 48.dp).novelAction(label) {
                                                 if (resume != null) onResume(resume) else onOpenDownload(entry)
                                             }.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.Center) {
-                                                Text(entry.chapter.title, style = MaterialTheme.typography.bodyMedium, maxLines = 3,
+                                                Text(searchMatchText(entry.chapter.title, highlight, colors.primary),
+                                                    style = MaterialTheme.typography.bodyMedium, maxLines = 3,
                                                     color = if (resume != null) colors.primary else colors.onSurface,
                                                     overflow = TextOverflow.Ellipsis)
                                                 Text(if (resume == null) "已下载" else "续读 · 章内位置 ${resume.blockIndex + 1L}",
@@ -279,7 +303,7 @@ private fun OfflineWorkHeader(
 
 @Composable
 private fun OfflineTask(
-    job: NovelDownloadJob, compact: Boolean, onBook: () -> Unit, resume: () -> Unit,
+    job: NovelDownloadJob, compact: Boolean, highlight: String, onBook: () -> Unit, resume: () -> Unit,
     pause: () -> Unit, remove: () -> Unit, cancel: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -299,7 +323,7 @@ private fun OfflineTask(
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).heightIn(min = 48.dp).novelAction("打开作品目录", onBook)
             .padding(horizontal = 10.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(job.chapter.title, style = MaterialTheme.typography.bodyMedium, maxLines = 3,
+            Text(searchMatchText(job.chapter.title, highlight, colors.primary), style = MaterialTheme.typography.bodyMedium, maxLines = 3,
                 overflow = TextOverflow.Ellipsis)
             Text(status, style = MaterialTheme.typography.labelMedium,
                 color = when {

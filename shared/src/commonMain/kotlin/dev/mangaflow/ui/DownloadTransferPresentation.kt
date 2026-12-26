@@ -60,6 +60,8 @@ internal class DownloadWorkProgress(entries: List<DownloadEntry>) {
     val transferring: Int
     val pageProgress: String
     val knownFraction: Float?
+    private val totals = IntArray(DownloadStatus.entries.size)
+    fun count(status: DownloadStatus): Int = totals[status.ordinal]
 
     init {
         var priority = Int.MAX_VALUE
@@ -74,6 +76,7 @@ internal class DownloadWorkProgress(entries: List<DownloadEntry>) {
         var known = true
         var reconciled = true
         for (entry in entries) {
+            totals[downloadDisplayStatus(entry).ordinal]++
             val hasPage = entry.hasObservedDownloadPage()
             if (hasPage) active++
             val rank = when {

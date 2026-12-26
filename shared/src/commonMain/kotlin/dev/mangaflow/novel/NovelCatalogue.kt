@@ -36,6 +36,9 @@ internal class NovelCatalogue(
     private var rowRevision = 0L
     private var publishedRevision = 0L
     private val projection = Mutex()
+    // Maps directly to existing groups. Only a published revision may replace the lookup.
+    private var editions: Map<NovelBookKey, List<NovelBook>> = emptyMap()
+    fun groupFor(book: NovelBookKey): List<NovelBook>? = editions[book]
 
     var state by mutableStateOf(NovelBrowseState(pending = sources.mapTo(linkedSetOf(), NovelSource::id)))
         private set
@@ -163,14 +166,19 @@ internal class NovelCatalogue(
         val owner = lifetime
         val lists = sources.map { pages[it.id]?.rows.orEmpty() }
         val previous = state.groups
-        val groups = withContext(Dispatchers.Default) {
+        val (groups, lookup) = withContext(Dispatchers.Default) {
             val anchors = buildMap<NovelBookKey, Int> {
                 previous.forEachIndexed { index, group -> put(group.first().key, index) }
             }
-            groupNovelResults(lists, anchors)
+            val rows = groupNovelResults(lists, anchors)
+            val index = buildMap<NovelBookKey, List<NovelBook>>(rows.size) {
+                for (row in rows) for (book in row) put(book.key, row)
+            }
+            rows to index
         }
         if (owner == lifetime && revision == rowRevision && publishedRevision != revision) {
             publishedRevision = revision
+            editions = lookup
             publish(groups)
         }
     }
@@ -206,14 +214,26 @@ private fun groupNovelResults(
             if (match != null) match.add(candidate) else groups += mutableListOf(candidate)
         }
     }
-    return byTitle.values.flatMap { groups ->
-        groups.map { group ->
-            val books = group.map(Candidate::book)
-            // A source that arrives late may join this row. Retain the old row's key
-            // so the existing scroll anchor and keyboard focus can keep their object.
-            val former = books.filter { it.key in formerRepresentatives }
-                .minByOrNull { formerRepresentatives.getValue(it.key) }
-            if (former == null || former == books.first()) books else listOf(former) + books.filter { it != former }
+    return buildList(byTitle.size) {
+        for (groups in byTitle.values) for (group in groups) {
+            if (group.size == 1) {
+                add(listOf(group[0].book))
+                continue
+            }
+            // Retain the earliest former anchor, then the source order of all other editions.
+            var first = 0
+            var earliest = Int.MAX_VALUE
+            for (i in group.indices) {
+                val rank = formerRepresentatives[group[i].book.key] ?: continue
+                if (rank < earliest) {
+                    first = i
+                    earliest = rank
+                }
+            }
+            val editions = ArrayList<NovelBook>(group.size)
+            editions.add(group[first].book)
+            for (i in group.indices) if (i != first) editions.add(group[i].book)
+            add(editions)
         }
     }
 }

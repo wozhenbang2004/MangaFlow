@@ -24,6 +24,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -108,11 +109,17 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
     val directory = remember(downloads.entries) {
         downloads.entries.map { AnimeDownloadListItem(it.id, it.subject.id, it.status, it.createdAt) }
     }
+    val counts = remember(directory) {
+        val saved = directory.count { it.status == AnimeDownloadStatus.COMPLETED }
+        val failed = directory.count { it.status == AnimeDownloadStatus.FAILED }
+        listOf(directory.size, directory.size - saved, saved, failed)
+    }
     val rows = remember(directory, filter) {
         directory.filter { entry ->
             when (filter) {
                 1 -> entry.status != AnimeDownloadStatus.COMPLETED
                 2 -> entry.status == AnimeDownloadStatus.COMPLETED
+                3 -> entry.status == AnimeDownloadStatus.FAILED
                 else -> true
             }
         }.sortedByDescending { it.createdAt }
@@ -167,10 +174,22 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                 }
             } else Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MotionTabs(filter, listOf("全部", "待完成", "可离线"), onSelect = { filter = it; selectedSubjectId = null },
-                    modifier = Modifier.weight(1f).motionInputGate(!actionsPresent), controlHeight = 44.dp,
-                treatment = MotionTabTreatment.Soft, fullWidthIndicator = true, hoverLens = true,
-                enabled = !actionsPresent)
+                BoxWithConstraints(Modifier.weight(1f)) {
+                    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                    val compact = maxWidth < 292.dp * scale
+                    val labels = if (compact) listOf("全部", "未完", "离线", "失败")
+                        else listOf("全部", "待完成", "可离线", "失败")
+                    val summaries = remember(counts) {
+                        listOf("全部下载", "待完成", "可离线", "下载失败").mapIndexed { index, name ->
+                            "$name · ${counts[index]} 集"
+                        }
+                    }
+                    MotionTabs(filter, if (maxWidth >= 524.dp * scale) summaries else labels,
+                        onSelect = { filter = it; selectedSubjectId = null },
+                        modifier = Modifier.fillMaxWidth().motionInputGate(!actionsPresent), controlHeight = 44.dp,
+                        treatment = MotionTabTreatment.Soft, fullWidthIndicator = true, hoverLens = true,
+                        tooltips = summaries, enabled = !actionsPresent)
+                }
                 Box {
                     MotionIconButton(onClick = { actionsOpen = true }, enabled = !actionsPresent,
                         modifier = Modifier.size(44.dp), tooltip = "下载选项") {
@@ -278,13 +297,14 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                                 val (title, detail) = when (filter) {
                                     1 -> "没有待完成的下载" to null
                                     2 -> "还没有可离线观看的剧集" to "下载完成的剧集会出现在这里。"
+                                    3 -> "没有失败的下载" to "重试后的任务可以在待完成中查看。"
                                     else -> "还没有离线下载" to "在播放器设置中选择下载当前集。"
                                 }
                                 AnimeMessage(title, detail, icon = Icons.Outlined.Download)
                             }
                         }
                         shownGroups.forEach { (subjectId, episodes) ->
-                            val canCollapse = groupId == null && episodes.size > 1
+                            val canCollapse = filter != 3 && groupId == null && episodes.size > 1
                             val expanded = !canCollapse || subjectId !in collapsedSubjects
                             item(key = "work:$subjectId") {
                                 val subject = entriesById.getValue(episodes.first().id).subject
@@ -309,9 +329,10 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                                         AnimeQuietLabel(listOfNotNull(when (filter) {
                                             1 -> "${episodes.size} 集待完成"
                                             2 -> "$saved 集可离线"
+                                            3 -> "$failed 集下载失败"
                                             else -> "$saved / ${episodes.size} 集可离线"
                                         }, running.takeIf { it > 0 }?.let { "$it 集下载中" },
-                                            failed.takeIf { it > 0 }?.let { "$it 集失败" }).joinToString(" · "))
+                                            failed.takeIf { filter != 3 && it > 0 }?.let { "$it 集失败" }).joinToString(" · "))
                                     }
                                     if (canCollapse) Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
                                         null, Modifier.padding(end = 10.dp).size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -427,7 +448,10 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
     val titleAction = if (completed) Modifier.motionPress(interaction, !menuPresent)
         .clickable(enabled = !menuPresent, interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = actionLabel, onClick = action) else Modifier
-    Column(Modifier.fillMaxWidth().clip(shape).padding(start = 14.dp, end = 3.dp)
+    Column(Modifier.fillMaxWidth().clip(shape)
+        .background(if (entry.status == AnimeDownloadStatus.FAILED) colors.errorContainer.copy(alpha = .32f)
+            else colors.surfaceContainerLow)
+        .padding(start = 14.dp, end = 3.dp)
         .padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp)) {

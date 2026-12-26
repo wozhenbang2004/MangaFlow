@@ -136,6 +136,7 @@ import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import dev.mangaflow.ui.rememberMatchingChapters
 import dev.mangaflow.ui.screenFitContentInsets
+import dev.mangaflow.ui.searchMatchText
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -198,10 +199,10 @@ internal fun NovelDetailPane(
     val checkpoint = resume?.takeIf { it.book.sourceId == book.sourceId && it.book.id == book.id }
     // The shared catalogue matcher uses only display titles and ordinals. The
     // novel controller stays authoritative for opening and downloading chapters.
-    val searchable = remember(chapters, activeVolume?.title) {
+    var query by rememberSaveable(owner, openVolume) { mutableStateOf("") }
+    val searchable = if (query.isBlank()) emptyList() else remember(chapters, activeVolume?.title) {
         chapters.mapIndexed { index, chapter -> Chapter(chapter.id, chapter.title, index, activeVolume?.title.orEmpty()) }
     }
-    var query by rememberSaveable(owner, openVolume) { mutableStateOf("") }
     var searchOpen by rememberSaveable(owner) { mutableStateOf(false) }
     var searchFocus by rememberSaveable(owner) { mutableIntStateOf(0) }
     var consumedFind by remember(owner) { mutableIntStateOf(findRequest) }
@@ -211,12 +212,18 @@ internal fun NovelDetailPane(
         if (sheet == NovelDetailSheet.DOWNLOAD && openVolume != downloadVolume) sheet = null
     }
     val matching = rememberMatchingChapters(searchable, query)
-    val visible = remember(query, matching, chapters) {
+    var offlineOnly by rememberSaveable(owner, openVolume) { mutableStateOf(false) }
+    val canFilter = !localEdition && !offlineDirectory && localCount > 0
+    val filtered = canFilter && offlineOnly
+    val matches = remember(query, matching, chapters) {
         (if (query.isBlank()) chapters else matching.orEmpty().map { chapters[it.index] }).distinctBy(NovelChapter::id)
+    }
+    val visible = if (!filtered) matches else remember(matches, downloaded) {
+        matches.filter { it.id in downloaded }
     }
     val directory = key(owner, openVolume, "chapters") { rememberLazyListState() }
     val catalogueIndex = 1
-    val chapterList = if (searchOpen && query.isNotBlank()) key(owner, openVolume, query) {
+    val chapterList = if (filtered || searchOpen && query.isNotBlank()) key(owner, openVolume, query, filtered) {
         val position = rememberLazyListState(initialFirstVisibleItemIndex = catalogueIndex)
         // Measuring just the header and status must not consume a restored result position.
         if (matching == null || chapterLoading && chapters.isEmpty()) {
@@ -280,6 +287,7 @@ internal fun NovelDetailPane(
             onVolume(id)
         }
         searchOpen = false
+        offlineOnly = false
         query = ""
         jump = NovelDirectoryJump(id, chapterId, keyboardInput())
     }
@@ -347,10 +355,14 @@ internal fun NovelDetailPane(
     }
     val desktop = platformKind == PlatformKind.DESKTOP
     val dismissLayer: () -> Unit = {
-        if (sheet != null) sheet = null else if (searchOpen) chooseSearch()
+        when {
+            sheet != null -> sheet = null
+            searchOpen -> chooseSearch()
+            filtered -> offlineOnly = false
+        }
     }
-    NovelBookBackEffect(sheet != null || searchOpen, onLayerBackChange, dismissLayer)
-    BackHandler(searchOpen && sheet == null && !sourceSheetOpen && canRestoreFocus, dismissLayer)
+    NovelBookBackEffect(sheet != null || searchOpen || filtered, onLayerBackChange, dismissLayer)
+    BackHandler((searchOpen || filtered) && sheet == null && !sourceSheetOpen && canRestoreFocus, dismissLayer)
 
     BoxWithConstraints(
         Modifier.fillMaxSize()
@@ -376,8 +388,6 @@ internal fun NovelDetailPane(
         val wideArtwork = !short && maxWidth >= 664.dp * scale
         val pageWidth = if (split) 1320.dp else MangaLayout.DetailWidth
         val sideWidth = minOf(maxWidth, pageWidth) * .42f
-        val catalogueWidth = minOf(maxWidth, pageWidth) - (if (split) sideWidth else 0.dp) - inset * 2
-        val compactTools = catalogueWidth < 356.dp * scale
         val stackArtwork = (if (split) sideWidth else maxWidth) - inset * 2 < 264.dp * scale
         val coverHeight = when {
             short -> 106.dp
@@ -398,7 +408,7 @@ internal fun NovelDetailPane(
         val tools: @Composable () -> Unit = {
             val count = when {
                 chapterLoading || chapterError != null && chapters.isEmpty() -> null
-                query.isBlank() -> "${chapters.size} 章"
+                query.isBlank() && !filtered -> "${chapters.size} 章"
                 matching == null -> "查找中"
                 else -> "${visible.size} / ${chapters.size} 章"
             }
@@ -407,8 +417,7 @@ internal fun NovelDetailPane(
                 Column(Modifier.weight(1f)) {
                     Text("目录", Modifier.semantics { heading() }, color = DetailForeground,
                         style = browseTitleStyle(20.sp, 26.sp))
-                    if (count != null) Text(if (!compactTools && !localEdition && !offlineDirectory && localCount > 0)
-                        "$count · 离线 $localCount 章" else count,
+                    if (count != null) Text(count,
                         color = DetailSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.labelMedium)
                 }
@@ -424,6 +433,24 @@ internal fun NovelDetailPane(
                         downloadVolume = openVolume
                         sheet = NovelDetailSheet.DOWNLOAD
                     }
+                }
+            }
+            if (canFilter) {
+                val interaction = remember { MutableInteractionSource() }
+                val primary = MaterialTheme.colorScheme.primary
+                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                    .background(primary.copy(alpha = if (filtered) .13f else .05f), RoundedCornerShape(12.dp))
+                    .toggleable(value = filtered, interactionSource = interaction, indication = null,
+                        role = Role.Checkbox, enabled = active) {
+                        offlineOnly = it
+                        feedback.perform(FeelEvent.Selection)
+                    }.motionPress(interaction, enabled = active).padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Icon(if (filtered) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
+                        null, Modifier.size(18.dp), tint = primary)
+                    Text("仅看已下载", Modifier.weight(1f), color = if (filtered) primary else DetailForeground,
+                        style = MaterialTheme.typography.labelLarge)
+                    Text("$localCount 章", color = DetailSecondary, style = MaterialTheme.typography.labelMedium)
                 }
             }
             if (volumes.size > 1) NovelDetailVolumes(volumes, activeVolume?.id, checkpoint?.volumeId,
@@ -561,6 +588,8 @@ internal fun NovelDetailPane(
                                             EmptyMessage("章节读取失败", chapterError, "重试".takeIf { retry != null }) { retry?.invoke() }
                                         }
                                         matching == null -> QuietLoading("正在查找本卷章节")
+                                        filtered -> EmptyMessage("已下载章节中没有匹配项", "保留当前关键词，查找整卷。",
+                                            "查看全部章节") { offlineOnly = false }
                                         query.isNotBlank() -> EmptyMessage("本卷没有匹配的章节", "试试章名、章号或其他关键词。",
                                             "清空查找") { query = ""; searchFocus++ }
                                         detail.volumes.isNotEmpty() && openVolume == null ->
@@ -576,7 +605,7 @@ internal fun NovelDetailPane(
                                 NovelChapterRow(
                                     chapter, isDownloaded, isDownloading, error,
                                     number = ordinals[chapter.id] ?: index + 1,
-                                    savedBlock = checkpoint?.blockIndex,
+                                    searchTerm = query.trim(), savedBlock = checkpoint?.blockIndex,
                                     modifier = Modifier.sceneArrival(if (index < 8) arrival else null, 4 + index / 3, 9.dp),
                                     isCurrent = checkpoint?.volumeId == openVolume && checkpoint?.chapter?.id == chapter.id,
                                     localEdition = localEdition,
@@ -624,7 +653,7 @@ internal fun NovelDetailPane(
                     }
                     NovelDetailSheet.DOWNLOAD -> if (downloadVolume == openVolume && openVolume != null && onDownloadVolume != null) {
                         NovelDetailDownloads(activeVolume?.title.orEmpty(), pendingVolume,
-                            if (query.isBlank()) null else visible, enabled = canRestoreFocus && !sourceSheetOpen) { chosen ->
+                            if (query.isBlank()) null else matches, enabled = canRestoreFocus && !sourceSheetOpen) { chosen ->
                             onDownloadVolume(chosen)
                             dismiss()
                         }
@@ -968,6 +997,7 @@ private fun NovelChapterRow(
     downloading: Boolean,
     downloadError: String?,
     number: Int,
+    searchTerm: String,
     savedBlock: Int?,
     isCurrent: Boolean,
     localEdition: Boolean,
@@ -1007,7 +1037,7 @@ private fun NovelChapterRow(
                 color = DetailSecondary, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                 maxLines = 1)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(chapter.title, color = when {
+                Text(searchMatchText(chapter.title, searchTerm, colors.primary), color = when {
                     !readable -> DetailSecondary
                     isCurrent -> colors.primary
                     else -> DetailForeground

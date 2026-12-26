@@ -2149,7 +2149,8 @@ private fun MangaFlowContent(
                 }
                 true
             } else if (desktopShortcutsActive && event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
-                (event.key == Key.K || event.key == Key.F)) {
+                (event.key == Key.K || event.key == Key.F &&
+                    (desktopSearchOpen || section != Section.ANIME || frame !is Frame.Root))) {
                 if (event.type == KeyEventType.KeyDown) {
                     val findInBook = event.key == Key.F && (frame is Frame.Reader ||
                         frame is Frame.Detail && frame.state.rankedWork == null)
@@ -2176,6 +2177,13 @@ private fun MangaFlowContent(
             val historyKey = desktopShortcutsActive && event.isAltPressed && !event.isCtrlPressed &&
                 !event.isShiftPressed && !event.isMetaPressed
             when {
+                // The focused episode list or library gets Ctrl+F before workspace search.
+                desktopShortcutsActive && section == Section.ANIME && frame is Frame.Root &&
+                    event.key == Key.F && event.isCtrlPressed && !event.isShiftPressed &&
+                    !event.isAltPressed && !event.isMetaPressed -> {
+                    if (event.type == KeyEventType.KeyUp) openWorkspaceSearch()
+                    true
+                }
                 historyKey && event.key == Key.DirectionLeft && desktopHistoryBack != null -> {
                     if (event.type == KeyEventType.KeyUp) desktopHistoryBack()
                     true
@@ -3467,9 +3475,9 @@ private fun MangaFlowContent(
                                 if (draftTarget != null) {
                                     MangaSearchDraft(draftTarget, mangaSearchHistory, displayedDiscovery.items,
                                         searchActive, maxHeight) { term ->
-                                        if (searchActive) {
+                                        if (searchActive && plainSearch && target == draftTarget) {
                                             mangaSearchHistory.record(draftTarget, term)
-                                            browseActions.setQuery(term)
+                                            model.chooseSearchSuggestion(term)
                                             if (desktop) {
                                                 desktopSearchReturnedFromDetail = false
                                                 desktopSearchRequest += 1

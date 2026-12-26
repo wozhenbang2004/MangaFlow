@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -446,7 +447,31 @@ internal fun AnimeSelection(
     }
 }
 
-/** Contextual form field, matching the existing quiet form surfaces; not another search shell. */
+/** When this pane owns focus, handle local find before the desktop workspace fallback. */
+internal fun Modifier.animeLocalFind(
+    active: Boolean,
+    searching: Boolean,
+    canFind: Boolean,
+    onFind: () -> Unit,
+    onDismiss: () -> Unit,
+): Modifier {
+    if (platformKind != PlatformKind.DESKTOP || !active) return this
+    return onPreviewKeyEvent { event ->
+        when {
+            event.isAltPressed || event.isMetaPressed || event.isShiftPressed -> false
+            searching && event.key == Key.Escape -> {
+                if (event.type == KeyEventType.KeyUp) onDismiss()
+                true
+            }
+            canFind && event.isCtrlPressed && event.key == Key.F -> {
+                if (event.type == KeyEventType.KeyUp) onFind()
+                true
+            }
+            else -> false
+        }
+    }
+}
+
 @Composable
 internal fun AnimeTextField(
     value: String,

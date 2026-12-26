@@ -2,64 +2,102 @@ package dev.mangaflow.ui
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.absolutePadding
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.glass.DesktopSkinOrb
-import dev.mangaflow.ui.glass.rememberPersonaCue
-import dev.mangaflow.ui.motion.personaContact
 import dev.mangaflow.ui.glass.LocalInterfaceGradient
-import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
-import dev.mangaflow.ui.motion.MangaMotion
-import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionTabTreatment
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.glass.PersonaLevel
+import dev.mangaflow.ui.glass.rememberPersonaCue
+import dev.mangaflow.ui.motion.*
 
-private val AnchorWidth = 54.dp
-private val CapsuleHeight = 40.dp
-private val EndInset = 7.dp
+/** A folded page forms the two strokes of the K. All paths are cached at display density. */
+@Composable
+private fun KayoMark(contrast: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val paper = colors.onSurface
+    val accent = if (contrast) paper else colors.primary
+    val fold = if (contrast) paper else lerp(colors.primary, colors.tertiary, .75f)
+    Box(Modifier.size(24.dp).drawWithCache {
+        val u = size.minDimension / 24f
+        val spine = Path().apply {
+            moveTo(3*u, 4*u)
+            lineTo(8*u, 2*u)
+            lineTo(8*u, 20*u)
+            lineTo(3*u, 22*u)
+            close()
+        }
+        val upper = Path().apply {
+            moveTo(9*u, 11*u)
+            lineTo(16*u, 3*u)
+            lineTo(22*u, 3*u)
+            lineTo(12*u, 15*u)
+            close()
+        }
+        val lower = Path().apply {
+            moveTo(9*u, 11*u)
+            lineTo(15*u, 12*u)
+            lineTo(22*u, 21*u)
+            lineTo(16*u, 21*u)
+            lineTo(9*u, 14*u)
+            close()
+        }
+        val leaf = Brush.linearGradient(listOf(fold, accent), Offset(9*u, 11*u), Offset(20*u, 21*u))
+        onDrawBehind {
+            drawPath(spine, paper)
+            drawPath(upper, accent)
+            drawPath(lower, leaf)
+        }
+    })
+}
 
 @Composable
 internal fun DesktopExteriorNavigation(
@@ -70,122 +108,217 @@ internal fun DesktopExteriorNavigation(
     dismiss: () -> Unit,
     status: @Composable () -> Unit,
 ) {
-    if (LocalCoreOrbit.current) {
-        KayoCore(zones, onOpenSettings, open, toggle, dismiss, status)
-        return
-    }
-    val towardWindow = if (LocalDesktopExteriorNavigationAbove.current) 4.dp else (-4).dp
-    val motion = LocalMotionEnabled.current
-    val cue = rememberPersonaCue()
-    val accessibility = LocalPlatformAccessibilityPreferences.current
-    val solid = accessibility.increaseContrast || accessibility.reduceTransparency
+    val access = LocalPlatformAccessibilityPreferences.current
+    val motion = LocalMotionEnabled.current && !access.touchExploration && !access.increaseContrast
     val colors = MaterialTheme.colorScheme
-    val base = when {
-        solid -> colors.surface
-        colors.background.luminance() > .5f -> colors.background
-        colors.surface.luminance() > .5f -> colors.surface
-        else -> Color(0xF0101115)
+    val appearance = LocalInterfaceGradient.current
+    val skin = appearance?.tone?.takeIf { it.illustration != null && !access.increaseContrast && !access.reduceTransparency }
+    val follow = skin != null && motion && appearance?.persona?.pointer == true &&
+        appearance.persona.level != PersonaLevel.CLEAN
+    val pointer = remember(follow, skin) { mutableStateOf(Offset.Zero) }
+    val cue = rememberPersonaCue()
+    val index = zones.indexOfFirst { it.selected }
+    val title = zones.getOrNull(index)?.title ?: "Kayo"
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val anchor = exteriorTriggerWidth(scale).dp - 12.dp
+    val towardWindow = if (LocalDesktopExteriorNavigationAbove.current) 2.dp else (-2).dp
+    val travel = animateFloatAsState(if (open) 1f else 0f, if (motion)
+        tween(if (open) 210 else 155, easing = MangaMotion.EnterEasing) else snap(), label = "zone-strip")
+    val painted by remember(travel) { derivedStateOf { travel.value > 0f } }
+    val interactive by remember(open, travel) { derivedStateOf { open && travel.value >= .9f } }
+    val ready = rememberUpdatedState(interactive)
+    val targets = remember(zones.size) { mutableMapOf<Int, Rect>() }
+    var dragged by remember { mutableStateOf<Int?>(null) }
+    val isOpen = rememberUpdatedState(open)
+    val pin = rememberUpdatedState(toggle)
+    val close = rememberUpdatedState(dismiss)
+    val select = rememberUpdatedState<(Int) -> Unit> { item ->
+        val zone = zones.getOrNull(item)
+        dismiss()
+        if (zone?.selected != true) cue()
+        if (zone != null) zone.onOpen() else if (item == zones.size) onOpenSettings()
     }
-    val skin = LocalInterfaceGradient.current?.tone?.takeIf { it.illustration != null && !solid }
-    val surface = if (solid) base else lerp(base, skin?.start ?: colors.onSurface, if (skin != null) .16f else .035f)
-    val selection = (skin?.darkInk ?: colors.onSurface).copy(alpha = if (accessibility.increaseContrast) .26f else .13f)
-    val growth = animateFloatAsState(if (open) 1f else 0f,
-        if (motion) spring(.90f, MangaMotion.NavigationStiffness * .56f) else snap(),
-        label = "exterior-navigation-length")
-    val painted by remember(growth) { derivedStateOf { growth.value > .01f } }
-    val interactive by remember(growth, open) { derivedStateOf { open && growth.value >= .82f } }
-    val zoneTitles = zones.map { it.title }
-    val zoneIndex = zones.indexOfFirst { it.selected }
-    val minimumTabWidth = 58.dp * LocalDensity.current.fontScale.coerceAtLeast(1f) * zoneTitles.size
-
-    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()
-        .semantics { paneTitle = "五大专区" }
-        .drawWithContent {
-            val diameter = CapsuleHeight.toPx().coerceAtMost(size.height)
-            if (diameter <= 0f) return@drawWithContent
-            val radius = diameter / 2f
-            val left = AnchorWidth.toPx() / 2f - radius
-            val y = (size.height - diameter) / 2f + towardWindow.toPx()
-            val target = (size.width - EndInset.toPx() - left).coerceAtLeast(diameter)
-            val progress = growth.value.coerceIn(0f, 1f)
-            val width = diameter + (target - diameter) * progress
-            val outline = exteriorFluidOutline(left, y, width, diameter, progress, 7.dp.toPx(), 26.dp.toPx())
-            if (!solid) translate(top = 2.dp.toPx()) {
-                drawPath(outline, Color.Black.copy(alpha = .12f))
+    val light = if (!follow) Modifier else Modifier.pointerInput(pointer) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Final)
+                val p = event.changes.firstOrNull()?.position ?: continue
+                pointer.value = if (event.type == PointerEventType.Exit) Offset.Zero else
+                    Offset((p.x / size.width - .5f).coerceIn(-.5f, .5f), (p.y / size.height - .5f).coerceIn(-.5f, .5f))
             }
-            drawPath(outline, Brush.verticalGradient(listOf(surface, base), y, y + diameter))
-            clipPath(outline) { this@drawWithContent.drawContent() }
-        }) {
-        MotionIconButton(onClick = { cue(); toggle() }, modifier = Modifier.align(AbsoluteAlignment.CenterLeft)
-            .personaContact(true)
-            .offset(y = towardWindow).size(AnchorWidth, CapsuleHeight)
-            .semantics {
-                contentDescription = "Kayo 工作区导航"
-                stateDescription = if (open) "已展开" else "已收起"
-            }) {
-            if (skin != null) DesktopSkinOrb(skin, growth)
-            else Text("K", color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Box(Modifier.size(CapsuleHeight), contentAlignment = Alignment.Center) { status() }
         }
+    }
+    // Drag from the mark to a visible destination. Use actual clipped positions after
+    // horizontal scrolling, font scaling and per-monitor density changes.
+    val anchorOrigin = remember { mutableStateOf(Offset.Zero) }
+    val gesture = if (access.touchExploration) Modifier else Modifier.pointerInput(targets) {
+        awaitEachGesture {
+            val start = awaitFirstDown(false, PointerEventPass.Initial)
+            if (!currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+            var tracing = false
+            try {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val point = event.changes.firstOrNull { it.id == start.id } ?: break
+                    if (point.isConsumed || event.changes.size != 1) break
+                    val delta = point.position - start.position
+                    if (!tracing && point.pressed && delta.x > viewConfiguration.touchSlop &&
+                        delta.x > kotlin.math.abs(delta.y)) {
+                        tracing = true
+                        if (!isOpen.value) pin.value()
+                    }
+                    if (tracing) {
+                        point.consume()
+                        val p = anchorOrigin.value + point.position
+                        dragged = if (ready.value) targets.entries.firstOrNull { it.value.contains(p) }?.key else null
+                    }
+                    if (!point.pressed) {
+                        if (tracing && point.previousPressed && isOpen.value && ready.value) {
+                            dragged?.let(select.value) ?: close.value()
+                        }
+                        break
+                    }
+                }
+            } finally {
+                dragged = null
+            }
+        }
+    }
+    val source = remember { MutableInteractionSource() }
+    val hover by source.collectIsHoveredAsState()
+    val focus = motionFocusVisible(source.collectIsFocusedAsState().value)
+    val surface = colors.surface.copy(alpha = 1f)
+    val tint = skin?.start ?: colors.primary
+    val start = if (access.increaseContrast) surface else lerp(surface, tint, if (hover || focus) .16f else .09f)
+    val end = if (access.increaseContrast) surface else lerp(surface, colors.onSurface, .025f)
+    val rim = if (access.increaseContrast) colors.onSurface else colors.onSurface.copy(alpha = .17f)
+    val triggerShape = RoundedCornerShape(11.dp)
 
-        if (painted && maxWidth >= 220.dp) {
-            Row(Modifier.align(AbsoluteAlignment.CenterLeft).fillMaxWidth()
-                .offset(y = towardWindow)
-                .absolutePadding(left = AnchorWidth, right = EndInset + 5.dp)
-                .height(CapsuleHeight)
-                .graphicsLayer { alpha = ((growth.value - .48f) / .42f).coerceIn(0f, 1f) }
-                .motionInputGate(interactive),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                SectionTabViewport(zoneIndex, zoneTitles.size, minimumTabWidth,
-                    Modifier.weight(1f), enabled = interactive) { width ->
-                    MotionTabs(zoneIndex.coerceAtLeast(0), zoneTitles, { index ->
-                        dismiss()
-                        zones[index].onOpen()
-                    }, Modifier.width(width), indicator = selection, fullWidthIndicator = true,
-                        selectionVisible = zoneIndex >= 0, controlHeight = 36.dp, fontSize = 13.sp,
-                        treatment = MotionTabTreatment.Soft, enabled = interactive, hoverLens = true)
+    // Physical left anchor shared with the owned AWT window. Measure the expanded
+    // strip once, and reveal only its paint. Labels and pointer targets never slide.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Row(Modifier.fillMaxWidth().offset(y = towardWindow).padding(horizontal = 6.dp)
+            .height(46.dp).semantics { paneTitle = "专区导航" }
+            .drawWithCache {
+                val face = Brush.horizontalGradient(listOf(start, end), endX = anchor.toPx() * 1.6f)
+                val corners = CornerRadius(14.dp.toPx())
+                val stroke = Stroke(if (access.increaseContrast) 1.5.dp.toPx() else 1.dp.toPx())
+                onDrawWithContent {
+                    val fixed = anchor.toPx().coerceAtMost(size.width)
+                    val visibleWidth = fixed + (size.width - fixed) * travel.value
+                    val area = Size(visibleWidth, size.height)
+                    drawRoundRect(face, size = area, cornerRadius = corners)
+                    drawRoundRect(rim, size = area, cornerRadius = corners, style = stroke)
+                    drawContent()
                 }
-                MotionIconButton(onClick = {
-                    dismiss()
-                    onOpenSettings()
-                }, enabled = interactive, modifier = Modifier.size(36.dp), tooltip = "设置",
-                    glyphMotion = dev.mangaflow.ui.motion.GlyphMotion.Rotate) {
-                    Icon(Icons.Outlined.Settings, "设置", Modifier.size(17.dp), tint = colors.onSurface)
+            }, verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.width(anchor).fillMaxHeight()
+                .onGloballyPositioned { anchorOrigin.value = it.boundsInRoot().topLeft }
+                .then(gesture)
+                .semantics {
+                    contentDescription = "Kayo 专区导航，当前$title"
+                    stateDescription = if (open) "已展开" else "已收起"
+                }.personaContact(true)
+                .clickable(interactionSource = source, indication = null, role = Role.Button) {
+                    cue()
+                    toggle()
+                }.padding(4.dp)
+                .then(if (focus) Modifier.border(1.5.dp, colors.primary, triggerShape) else Modifier),
+                verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(36.dp).then(light), contentAlignment = Alignment.Center) {
+                    if (skin != null) {
+                        Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+                            DesktopSkinOrb(skin, travel, pointer.takeIf { follow })
+                        }
+                    } else KayoMark(access.increaseContrast)
+                    status()
                 }
+                Spacer(Modifier.width(4.dp))
+                Box(Modifier.weight(1f).clearAndSetSemantics { }, contentAlignment = Alignment.CenterStart) {
+                    Text(title, Modifier.graphicsLayer { alpha = 1f - travel.value },
+                        color = colors.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (painted) Text("Kayo", Modifier.graphicsLayer { alpha = travel.value },
+                        color = colors.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp).graphicsLayer {
+                    rotationZ = 180f * travel.value
+                }, tint = colors.onSurfaceVariant)
+                Spacer(Modifier.width(4.dp))
+            }
+            if (open || painted) {
+                DisposableEffect(targets) { onDispose { targets.clear() } }
+                val visible = Modifier.graphicsLayer {
+                    alpha = ((travel.value - .8f) * 5f).coerceIn(0f, 1f)
+                }
+                val divider = Modifier.width(1.dp).height(18.dp).then(visible).background(rim)
+                Spacer(divider)
+                val minWidth = (38.dp + 64.dp * scale) * zones.size
+                SectionTabViewport(index, zones.size, minWidth,
+                    Modifier.weight(1f).padding(horizontal = 5.dp), interactive) { width ->
+                    Row(Modifier.width(width), verticalAlignment = Alignment.CenterVertically) {
+                        zones.forEachIndexed { i, zone ->
+                            val reveal = Modifier.graphicsLayer {
+                                val edge = (i + 1f) / (zones.size + .55f)
+                                alpha = ((travel.value - edge * .87f) * 6f).coerceIn(0f, 1f)
+                            }
+                            ExteriorDestination(zone, interactive, motion, dragged == i,
+                                Modifier.weight(1f).then(reveal).onGloballyPositioned {
+                                    targets[i] = it.boundsInRoot()
+                                }) { select.value(i) }
+                        }
+                    }
+                }
+                Spacer(divider)
+                ExteriorDestination(null, interactive, motion, dragged == zones.size,
+                    Modifier.padding(horizontal = 4.dp).width(40.dp).then(visible).onGloballyPositioned {
+                        targets[zones.size] = it.boundsInRoot()
+                    }) { select.value(zones.size) }
             }
         }
     }
 }
 
-/** The advancing cap stretches a short waist out of the K circle before the strip settles flat. */
-private fun exteriorFluidOutline(left: Float, top: Float, width: Float, diameter: Float,
-    progress: Float, maxDip: Float, maxWaistHalfWidth: Float): Path {
-    val bottom = top + diameter
-    val right = left + width
-    val radius = diameter / 2f
-    val start = left + radius
-    val end = right - radius
-    val length = width - diameter
-    val waist = start + length * (.16f + .24f * progress)
-    val half = minOf(maxWaistHalfWidth, waist - start, end - waist).coerceAtLeast(0f)
-    val before = waist - half
-    val after = waist + half
-    val bend = half * .52f
-    val dip = minOf(maxDip, length * .14f) * 4f * progress * (1f - progress)
-    return Path().apply {
-        moveTo(start, top)
-        lineTo(before, top)
-        cubicTo(before + bend, top, waist - bend, top + dip, waist, top + dip)
-        cubicTo(waist + bend, top + dip, after - bend, top, after, top)
-        lineTo(end, top)
-        arcTo(Rect(right - diameter, top, right, bottom), -90f, 180f, false)
-        lineTo(after, bottom)
-        cubicTo(after - bend, bottom, waist + bend, bottom - dip, waist, bottom - dip)
-        cubicTo(waist - bend, bottom - dip, before + bend, bottom, before, bottom)
-        lineTo(start, bottom)
-        arcTo(Rect(left, top, left + diameter, bottom), 90f, 180f, false)
-        close()
+@Composable
+private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Boolean, dragged: Boolean,
+    modifier: Modifier, onOpen: () -> Unit) {
+    val source = remember { MutableInteractionSource() }
+    val hovered by source.collectIsHoveredAsState()
+    val focus = motionFocusVisible(source.collectIsFocusedAsState().value)
+    val active = dragged || enabled && (hovered || focus)
+    val chosen = zone?.selected == true
+    val colors = MaterialTheme.colorScheme
+    val ink = when {
+        chosen -> colors.onPrimaryContainer
+        active -> colors.onSurface
+        else -> colors.onSurfaceVariant
+    }
+    val fill = if (chosen) colors.primaryContainer else colors.onSurface.copy(alpha = .09f)
+    val emphasis = animateFloatAsState(when {
+        chosen || active -> 1f
+        else -> 0f
+    }, if (motion) tween(105) else snap(), label = "destination-emphasis")
+    val shape = RoundedCornerShape(10.dp)
+    Row(modifier.height(38.dp).motionInputGate(enabled)
+        .semantics {
+            if (zone == null) contentDescription = "设置" else selected = chosen
+        }
+        .personaContact(enabled && !chosen)
+        .clickable(enabled = enabled, interactionSource = source, indication = null,
+            role = if (zone == null) Role.Button else Role.Tab, onClick = onOpen)
+        .drawWithContent {
+            drawRoundRect(fill, alpha = emphasis.value, cornerRadius = CornerRadius(10.dp.toPx()))
+            drawContent()
+        }
+        .then(if (focus || dragged) Modifier.border(1.5.dp, colors.primary, shape) else Modifier)
+        .motionPress(source, enabled, feedbackInk = ink),
+        horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+        ZoneGlyph(zone?.icon ?: Icons.Outlined.Settings, active, motion, ink)
+        if (zone != null) {
+            Spacer(Modifier.width(6.dp))
+            Text(zone.title, color = ink, fontSize = 13.sp, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }

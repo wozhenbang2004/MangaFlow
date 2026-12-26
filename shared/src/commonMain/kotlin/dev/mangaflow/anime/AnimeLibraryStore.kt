@@ -302,6 +302,13 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
 
     suspend fun clearSearchHistory() = update { it.copy(searchHistory = emptyList()) }
 
+    suspend fun removeSearchHistory(query: String) = update { before ->
+        val term = query.trim()
+        // Remove the complete case-insensitive entry represented by one chip in MediaSearchDraft.
+        if (term.isEmpty()) before else before.copy(
+            searchHistory = before.searchHistory.filterNot { it.equals(term, ignoreCase = true) })
+    }
+
     suspend fun dismissResume(subjectId: String) = update { before ->
         val progress = before.entries[subjectId]?.resume
         if (progress == null) before else before.copy(dismissedResume = before.dismissedResume + (subjectId to progress.updatedAt))

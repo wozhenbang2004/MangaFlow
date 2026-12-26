@@ -55,7 +55,7 @@ internal fun galLibraryResults(
     filter: GalLibraryFilter,
 ): List<GalGame> {
     if (view == GalView.DISCOVER) return emptyList()
-    val terms = query.trim().split(galLibrarySearchSpace).filter(String::isNotEmpty).take(12)
+    val terms = galSearchTerms(query)
     val matched = items.filter { game ->
         val inView = when (view) {
             GalView.FAVORITES -> game.favorite
@@ -72,8 +72,11 @@ internal fun galLibraryResults(
             (filter.tag == null || game.customTags.any { it.equals(filter.tag, ignoreCase = true) }) &&
             game.matchesLibraryTerms(terms)
     }
+    if (matched.size < 2) return matched
+    val names = matched.associate { it.id to it.title.lowercase() }
+    val byName = compareBy<GalGame> { names.getValue(it.id) }
     val ordering = when (filter.sort) {
-        GalLibrarySort.TITLE -> compareBy<GalGame> { it.title.lowercase() }
+        GalLibrarySort.TITLE -> byName
         GalLibrarySort.RECENT -> compareByDescending<GalGame> { it.lastOpenedAt }
         GalLibrarySort.ADDED -> compareByDescending<GalGame> { it.addedAt }
         GalLibrarySort.TIME -> compareByDescending<GalGame> { it.playtimeMillis }
@@ -81,18 +84,32 @@ internal fun galLibraryResults(
         GalLibrarySort.DEFAULT -> when (view) {
             GalView.STAGE -> compareByDescending<GalGame> { it.lastOpenedAt }.thenByDescending { it.addedAt }
             GalView.RECENT -> compareByDescending<GalGame> { it.lastOpenedAt }
-            else -> compareBy<GalGame> { it.title.lowercase() }.thenByDescending { it.folderUri != null ||
+            else -> byName.thenByDescending { it.folderUri != null ||
                 it.androidPackageName != null || it.pspDocumentUri != null }
         }
     }
-    return matched.sortedWith(ordering.thenBy { it.title.lowercase() }.thenBy { it.id })
+    return matched.sortedWith(ordering.then(byName).thenBy { it.id })
+}
+
+private fun galSearchTerms(query: String) = if (query.isBlank()) emptyList()
+    else query.trim().split(galLibrarySearchSpace).filter(String::isNotEmpty).take(12)
+
+/** Preserve the view's sorted order while the search field changes. */
+internal fun List<GalGame>.filterGalLibraryQuery(query: String): List<GalGame> {
+    if (isEmpty() || query.isBlank()) return this
+    val terms = galSearchTerms(query)
+    return filter { it.matchesLibraryTerms(terms) }
 }
 
 private fun GalGame.matchesLibraryTerms(terms: List<String>): Boolean {
     if (terms.isEmpty()) return true
-    val fields = listOfNotNull(title, engine.title, notes, vndbId, bangumiId?.let { "bgm:$it Bangumi:$it" },
-        onlineSource?.title) + aliases + customTags
-    return terms.all { term -> fields.any { it.contains(term, ignoreCase = true) } }
+    val bangumi = bangumiId?.let { "bgm:$it Bangumi:$it" }
+    return terms.all { term ->
+        title.contains(term, true) || engine.title.contains(term, true) || notes.contains(term, true) ||
+            vndbId?.contains(term, true) == true || bangumi?.contains(term, true) == true ||
+            onlineSource?.title?.contains(term, true) == true || aliases.any { it.contains(term, true) } ||
+            customTags.any { it.contains(term, true) }
+    }
 }
 
 internal fun galTrackedTime(millis: Long): String {

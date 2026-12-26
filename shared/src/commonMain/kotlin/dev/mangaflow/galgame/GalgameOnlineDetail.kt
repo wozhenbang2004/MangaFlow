@@ -1,7 +1,14 @@
 package dev.mangaflow.galgame
 
 import dev.mangaflow.ui.MangaFormField
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -143,16 +150,23 @@ internal fun GalOnlinePanel(
         val cover = game.cover?.takeIf(String::isNotBlank) ?: confirmed.firstNotNullOfOrNull { it.cover?.takeIf(String::isNotBlank) }
         if (artwork == game.artwork && cover == game.cover) game else game.copy(artwork = artwork, cover = cover)
     }
-    val stored = library.onlineEntry(game)
+    val snapshot = library.items
+    val stored = remember(library, snapshot, game) { library.onlineEntry(game) }
     val device = currentGalDownloadPlatform
-    val prelinked = (listOf(anchor) + catalogOrigins.filterNot(anchor::galCatalogIdentityConflict)).distinctBy(GalOnlineGame::stageId)
-    val relatedEditions = prelinked.filter { origin -> game.sameGalWork(origin) ||
-        (chosen.stageId == initial.stageId && !game.galCatalogIdentityConflict(origin)) }
-    val installed = (listOf(game) + relatedEditions).flatMap(library::onlineEditions).distinctBy(GalGame::id)
-        .filter {
-            !it.hidden && (it.hasGalLaunchTarget() || it.folderUri != null && device != null) &&
-                resolveGalRunner(it) != GalRunner.WINLATOR
-        }.sortedByDescending(GalGame::lastOpenedAt)
+    val prelinked = remember(anchor, catalogOrigins) {
+        (listOf(anchor) + catalogOrigins.filterNot(anchor::galCatalogIdentityConflict)).distinctBy(GalOnlineGame::stageId)
+    }
+    val relatedEditions = remember(prelinked, game, chosen.stageId, initial.stageId) {
+        prelinked.filter { origin -> game.sameGalWork(origin) ||
+            (chosen.stageId == initial.stageId && !game.galCatalogIdentityConflict(origin)) }
+    }
+    val installed = remember(library, snapshot, game, relatedEditions, device) {
+        (listOf(game) + relatedEditions).flatMap(library::onlineEditions).distinctBy(GalGame::id)
+            .filter {
+                !it.hidden && (it.hasGalLaunchTarget() || it.folderUri != null && device != null) &&
+                    resolveGalRunner(it) != GalRunner.WINLATOR
+            }.sortedByDescending(GalGame::lastOpenedAt)
+    }
     val playable = mutableListOf<GalGame>()
     for (installation in installed) key(installation.id) {
         if (installation.hasGalLaunchTarget() && galGameReadyToOpen(installation)) playable += installation
@@ -238,6 +252,7 @@ internal fun GalOnlinePanel(
                             Text(if (detailError) "作品资料暂不可用 · 重试" else "重试补充资料")
                         }
                     }
+                    GalDetailSourceLink(game, acceptsDetailInput) { tabName = GalDetailTab.SOURCES.name }
                     GalProfileOverview(game)
                     if (stored != null) {
                         GalLibraryRecordControls(stored, library, canSave)
@@ -286,7 +301,11 @@ internal fun GalOnlinePanel(
                     }
                     GalPublisherEditions(game, editionCatalog)
                     if (!detailLoading && !hasDownloads && !editionCatalog.remote && editionCatalog.editions.isEmpty()) {
-                        Text("可在「来源」中查找其他发行版本。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        MotionTextButton(onClick = { tabName = GalDetailTab.SOURCES.name }, enabled = acceptsDetailInput) {
+                            Icon(Icons.Outlined.Language, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("从其他来源查找版本")
+                        }
                     }
                     GalPatchControls(game.title, game.vndbId, game.aliases, game.bangumiId,
                         game.pageUrl.takeIf { game.source == GalSource.TWO_D_FAN }, guide?.pageUrl)
@@ -301,7 +320,7 @@ internal fun GalOnlinePanel(
                     else GalWalkthroughControls(guide.source, guide.pageUrl)
                 }
                 GalDetailTab.SOURCES -> {
-                    GalSourceChoices(anchor, game, prelinked, enabledSources) { selected ->
+                    GalSourceChoices(anchor, game, prelinked, enabledSources, acceptsDetailInput) { selected ->
                         visitState.choice = selected.takeUnless { it.stageId == anchor.stageId }
                         tabName = GalDetailTab.OVERVIEW.name
                     }
@@ -390,13 +409,29 @@ private fun GalWorkReviewSection(game: GalOnlineGame, forum: GalOnlineGame?) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GalDetailSourceLink(game: GalOnlineGame, enabled: Boolean, onOpen: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    MotionTextButton(onClick = onOpen, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = RoundedCornerShape(14.dp), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+        colors = ButtonDefaults.textButtonColors(containerColor = colors.primary.copy(alpha = .07f),
+            contentColor = colors.onSurface)) {
+        Icon(Icons.Outlined.Language, null, Modifier.size(18.dp), tint = colors.primary)
+        Spacer(Modifier.width(10.dp))
+        Text(game.source.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text("切换来源", color = colors.primary, style = MaterialTheme.typography.labelLarge)
+        Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp), tint = colors.primary)
+    }
+}
+
 @Composable
 private fun GalSourceChoices(
     anchor: GalOnlineGame,
     game: GalOnlineGame,
     known: List<GalOnlineGame>,
     enabledSources: List<GalSource>,
+    active: Boolean,
     onSelect: (GalOnlineGame) -> Unit,
 ) {
     val context = LocalMangaContext.current
@@ -404,39 +439,74 @@ private fun GalSourceChoices(
     var related by remember(anchor.stageId, anchor.vndbId, anchor.bangumiId) { mutableStateOf<Map<GalSource, GalRelatedResults>>(emptyMap()) }
     var retry by remember(anchor.stageId) { mutableStateOf(0) }
     var retryProvider by remember(anchor.stageId) { mutableStateOf<GalSource?>(null) }
-    val knownProviders = known.mapTo(mutableSetOf(), GalOnlineGame::source)
-    val targets = enabledSources.filterNot { it in knownProviders }
+    val targets = remember(enabledSources, known) {
+        val knownProviders = known.mapTo(mutableSetOf(), GalOnlineGame::source)
+        enabledSources.filterNot { it in knownProviders }
+    }
     LaunchedEffect(looking, anchor.stageId, anchor.vndbId, anchor.bangumiId, anchor.aliases, targets, retry) {
         if (!looking) return@LaunchedEffect
         val allowed = targets.filter { it !in related || it == retryProvider }
         retryProvider?.let { related = related - it }
-        browseRelatedGalSources(context, anchor, allowed) { provider, result -> related = related + (provider to result) }
-    }
-
-    val available = (known + related.values.flatMap(GalRelatedResults::confirmed)).distinctBy(GalOnlineGame::stageId)
-        .sortedWith(compareBy<GalOnlineGame> { it.source.ordinal }.thenBy { it.title })
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        for (origin in available) {
-            if (origin.stageId == game.stageId) Text(origin.source.title,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp), style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary)
-            else MotionTextButton(onClick = { onSelect(origin) }) { Text(origin.source.title) }
+        retryProvider = null
+        if (allowed.isNotEmpty()) browseRelatedGalSources(context, anchor, allowed) { provider, result ->
+            if (provider in allowed) related = related + (provider to result)
         }
-        if (targets.isNotEmpty()) MotionTextButton(onClick = { looking = !looking }) { Text(if (looking) "收起跨站搜索" else "跨站找资源") }
     }
-    if (!looking) return
-    if (targets.any { it !in related }) Text("正在核对其他来源…", style = MaterialTheme.typography.bodySmall)
-    val possible = related.values.flatMap(GalRelatedResults::candidates).distinctBy(GalOnlineGame::stageId)
+    val results = remember(related, targets) { related.filterKeys { it in targets } }
+    val available = remember(known, results) {
+        (known + results.values.flatMap(GalRelatedResults::confirmed)).distinctBy(GalOnlineGame::stageId)
+            .sortedWith(compareBy<GalOnlineGame> { it.source.ordinal }.thenBy { it.title })
+    }
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().background(colors.primary.copy(alpha = .08f), RoundedCornerShape(16.dp))
+        .padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("当前来源 · ${game.source.title}", Modifier.semantics { heading() },
+            style = MaterialTheme.typography.labelLarge, color = colors.primary, fontWeight = FontWeight.Bold)
+        Text(game.title, style = MaterialTheme.typography.titleMedium)
+        val byline = listOfNotNull(game.info.developer, game.released, game.source.kind.title)
+            .filter(String::isNotBlank).distinct().joinToString(" · ")
+        if (byline.isNotBlank()) Text(byline, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        if (game.stageId != anchor.stageId) MotionTextButton(onClick = { onSelect(anchor) }, enabled = active) {
+            Text("返回初始来源 · ${anchor.source.title}")
+        }
+    }
+    @Composable
+    fun Origin(origin: GalOnlineGame) {
+        key(origin.stageId) {
+            MotionTextButton(onClick = { onSelect(origin) }, enabled = active,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(listOfNotNull(origin.source.title, origin.released).joinToString(" · "),
+                        style = MaterialTheme.typography.labelLarge)
+                    Text(origin.title, style = MaterialTheme.typography.bodyMedium, color = colors.onSurface,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp))
+            }
+        }
+    }
+    for (origin in available) if (origin.stageId != game.stageId && origin.stageId != anchor.stageId) Origin(origin)
+    if (targets.isNotEmpty()) MotionTextButton(onClick = { looking = !looking }, enabled = active) {
+        Text(if (looking) "收起跨站搜索" else "跨站找资源 · ${targets.size} 个来源")
+    }
+    if (!looking || targets.isEmpty()) return
+    if (results.size < targets.size) Text("正在核对其他来源 · ${results.size} / ${targets.size}",
+        style = MaterialTheme.typography.bodySmall)
+    val possible = remember(results, available, game.stageId) {
+        val seen = available.mapTo(mutableSetOf(), GalOnlineGame::stageId)
+        seen.add(game.stageId)
+        results.values.flatMap(GalRelatedResults::candidates).filter { seen.add(it.stageId) }
+    }
     if (possible.isNotEmpty()) {
-        Text("待核对的条目", style = MaterialTheme.typography.titleSmall)
-        for (candidate in possible) MotionTextButton(onClick = { onSelect(candidate) }) {
-            Text(listOfNotNull(candidate.source.title, candidate.title, candidate.released).joinToString(" · "))
-        }
+        Text("待核对的条目", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+        for (candidate in possible) Origin(candidate)
     }
-    for ((provider, result) in related) if (result.error != null) {
-        MotionTextButton(onClick = { retryProvider = provider; retry++ }) { Text("${provider.title} · 重试") }
+    for ((provider, result) in results) if (result.error != null) {
+        MotionTextButton(onClick = { retryProvider = provider; retry++ }, enabled = active) { Text("${provider.title} · 重试") }
     }
-    if (targets.all { related[it]?.error == null && it in related } && available.size <= 1 && possible.isEmpty()) {
+    if (results.size == targets.size && results.values.none { it.error != null } &&
+        available.size <= 1 && possible.isEmpty() && game.stageId == anchor.stageId) {
         Text("其他来源暂未找到匹配条目。", style = MaterialTheme.typography.bodySmall)
     }
 }

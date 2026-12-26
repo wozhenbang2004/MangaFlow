@@ -9,6 +9,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -76,6 +77,33 @@ internal fun animeEpisodeGridColumns(available: Dp, fontScale: Float, wide: Bool
     val gap = 8.dp
     val minimum = (if (wide) 98.dp else 64.dp) * fontScale.coerceAtLeast(1f)
     return ((available + gap) / (minimum + gap)).toInt().coerceIn(1, if (wide) 7 else 4)
+}
+
+/** Only the selected catalogue participates. A completed special never advances the main series. */
+@Composable
+internal fun AnimeEpisodeCount(
+    episodes: List<AnimeEpisode>,
+    completed: Set<String>,
+    modifier: Modifier = Modifier,
+) {
+    val watched = remember(episodes, completed) {
+        if (completed.isEmpty()) 0 else episodes.count { it.id in completed }
+    }
+    val count = episodes.size
+    val caption = when {
+        count == 0 -> "全部剧集"
+        watched == 0 -> "共 $count 集"
+        else -> "已看 $watched / $count 集"
+    }
+    val colors = MaterialTheme.colorScheme
+    Column(modifier.semantics(mergeDescendants = true) { heading() }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(caption, style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+            color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (watched > 0) Box(Modifier.widthIn(max = 148.dp).fillMaxWidth().height(3.dp)
+            .clip(RoundedCornerShape(50)).background(colors.surfaceVariant)) {
+            Box(Modifier.fillMaxHeight().fillMaxWidth(watched.toFloat() / count).background(colors.primary))
+        }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)

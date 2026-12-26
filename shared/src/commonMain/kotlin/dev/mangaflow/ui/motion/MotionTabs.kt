@@ -218,7 +218,8 @@ internal fun MotionTabs(
     if (labels.isEmpty()) return
     val index = selected.coerceIn(labels.indices)
     val inGlassGroup = selectionBackdrop != null
-    val motion = LocalMotionEnabled.current
+    val preferences = LocalPlatformAccessibilityPreferences.current
+    val motion = LocalMotionEnabled.current && !preferences.touchExploration
     val selectionAlpha = animateFloatAsState(if (selectionVisible) 1f else 0f,
         if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-selection-presence")
     val feedback = rememberFeelFeedback()
@@ -258,7 +259,6 @@ internal fun MotionTabs(
         (desktop || LocalInputModeManager.current.inputMode == InputMode.Keyboard)
     val focusTargets = if (keyNavigation) remember(labels.size) { List(labels.size) { FocusRequester() } } else null
     val direction = LocalLayoutDirection.current
-    val preferences = LocalPlatformAccessibilityPreferences.current
     val contrastMark = preferences.increaseContrast && !pageTabs
     // Standard touch tabs already get immediate contact feedback from motionPress.
     // Keep the local press ink for other surfaces and accessibility/input modes.
@@ -468,8 +468,8 @@ internal fun MotionTabs(
                         val t = arrival.value
                         val rise = if (t < .32f) t / .32f else (1f - t) / .68f
                         val lift = rise * rise * (3f - 2f * rise)
-                        translationY = -2.5.dp.toPx() * lift
-                        scaleX = 1f + .055f * lift
+                        translationY = if (pageTabs) 0f else -1.dp.toPx() * lift
+                        scaleX = 1f + .025f * lift
                         scaleY = scaleX
                     }
                     AnimatedTabLabel(if (emphasized) foreground else inactiveInk, motion) { ink ->

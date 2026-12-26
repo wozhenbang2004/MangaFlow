@@ -121,6 +121,21 @@ internal fun DesktopManagementToolbar(
 internal class DesktopSettingsLink(val category: Int, val title: String, val terms: String,
     val shortcutIcon: androidx.compose.ui.graphics.vector.ImageVector? = null, val open: () -> Unit)
 
+internal val settingsCategoryNames = listOf("阅读", "外观", "数据", "应用")
+
+internal fun matchingSettings(links: List<DesktopSettingsLink>, words: List<String>): List<DesktopSettingsLink> =
+    if (words.isEmpty()) links else links.filter { link ->
+        val text = settingsCategoryNames[link.category] + " " + link.title + " " + link.terms
+        words.all { text.contains(it, ignoreCase = true) }
+    }.sortedBy { link ->
+        // The original category order breaks ties within each group.
+        when {
+            link.title.equals(words.singleOrNull(), ignoreCase = true) -> 0
+            words.all { link.title.contains(it, ignoreCase = true) } -> 1
+            else -> 2
+        }
+    }
+
 @Composable
 internal fun DesktopSettingsLayout(
     selected: Int,
@@ -136,11 +151,9 @@ internal fun DesktopSettingsLayout(
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val colors = MaterialTheme.colorScheme
     var query by remember { mutableStateOf("") }
-    val words = query.trim().split(' ').filter { it.isNotEmpty() }
+    val words = remember(query) { readingTerms(query) }
     val finding = words.isNotEmpty()
-    val matches = if (!finding) emptyList() else links.filter { link ->
-        words.all { (labels[link.category] + " " + link.title + " " + link.terms).contains(it, ignoreCase = true) }
-    }
+    val matches = if (finding) matchingSettings(links, words) else emptyList()
     var resultIndex by remember(query) { mutableIntStateOf(0) }
     val activeResult = resultIndex.coerceIn(0, matches.lastIndex.coerceAtLeast(0))
     val resultList = rememberLazyListState()
@@ -151,7 +164,7 @@ internal fun DesktopSettingsLayout(
             resultList.scrollToItem(activeResult)
     }
     val focus = LocalFocusManager.current
-    fun open(link: DesktopSettingsLink) {
+    fun openSetting(link: DesktopSettingsLink) {
         query = ""
         focus.clearFocus()
         onSelected(link.category)
@@ -185,7 +198,7 @@ internal fun DesktopSettingsLayout(
                         Key.Escape -> { query = ""; true }
                         Key.DirectionDown -> if (matches.isNotEmpty()) { resultIndex = (activeResult + 1).coerceAtMost(matches.lastIndex); true } else false
                         Key.DirectionUp -> if (matches.isNotEmpty()) { resultIndex = (activeResult - 1).coerceAtLeast(0); true } else false
-                        Key.Enter -> matches.getOrNull(activeResult)?.let { open(it); true } ?: false
+                        Key.Enter -> matches.getOrNull(activeResult)?.let { openSetting(it); true } ?: false
                         else -> false
                     }
                 }.semantics {
@@ -194,7 +207,7 @@ internal fun DesktopSettingsLayout(
                 }, singleLine = true, interactionSource = inputInteraction,
                 textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.onSurface),
                 cursorBrush = SolidColor(colors.primary), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { matches.getOrNull(activeResult)?.let(::open) }),
+                keyboardActions = KeyboardActions(onSearch = { matches.getOrNull(activeResult)?.let(::openSetting) }),
                 decorationBox = { input -> Box {
                     if (query.isEmpty()) Text("查找设置", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     input()
@@ -212,7 +225,7 @@ internal fun DesktopSettingsLayout(
         else LazyColumn(Modifier.fillMaxWidth().padding(end = 10.dp), state = resultList) {
           itemsIndexed(matches, key = { _, link -> link.title }) { index, link ->
             val chosen = focused && activeResult == index
-            MotionTextButton(onClick = { open(link) }, modifier = Modifier.fillMaxWidth().semantics { this.selected = chosen },
+            MotionTextButton(onClick = { openSetting(link) }, modifier = Modifier.fillMaxWidth().semantics { this.selected = chosen },
                 shape = RoundedCornerShape(8.dp),
                 colors = ButtonDefaults.textButtonColors(
                     containerColor = if (chosen) colors.primary.copy(alpha = .12f) else Color.Transparent),
@@ -259,7 +272,7 @@ internal fun DesktopSettingsLayout(
                         style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                     links.forEach { link ->
                         link.shortcutIcon?.let { icon ->
-                            MotionTextButton(onClick = { open(link) }, modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                            MotionTextButton(onClick = { openSetting(link) }, modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
                                 shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) {
                                 Icon(icon, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                                 Text(link.title, Modifier.weight(1f).padding(start = 12.dp),

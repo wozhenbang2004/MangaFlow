@@ -140,6 +140,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -190,6 +192,7 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionSwitchThumb
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.update.UpdateManager
 import dev.mangaflow.update.UpdatePhase
@@ -323,7 +326,7 @@ fun SettingsScreen(
     }
     // Keep the first visit's entrance. Real category changes already animate the retained body.
     val settingsScene = if (settingsCategoryChanged) null else rememberSceneArrival(settingsCategory, screenActive)
-    fun searchTarget(key: String): Modifier = if (desktop && key == foundSetting) {
+    fun searchTarget(key: String): Modifier = if (key == foundSetting) {
         Modifier.bringIntoViewRequester(foundHeader)
             .then(if (key in focusableSearchHeaders) Modifier.focusRequester(foundHeaderFocus) else Modifier)
             .drawBehind {
@@ -341,7 +344,7 @@ fun SettingsScreen(
     }, 9.dp)
     LaunchedEffect(findRequest, foundSetting, settingsCategory, screenActive, motion) {
         arrival.snapTo(0f)
-        if (!desktop || !screenActive || foundSetting == null || findRequest <= lastFindArrival) return@LaunchedEffect
+        if (!screenActive || foundSetting == null || findRequest <= lastFindArrival) return@LaunchedEffect
         androidx.compose.runtime.withFrameNanos { }
         foundHeader.bringIntoView()
         lastFindArrival = findRequest
@@ -729,6 +732,15 @@ fun SettingsScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)) { updateHeader() }
                             else updateHeader()
                             if (release != null) {
+                                if (android && phase == UpdatePhase.AVAILABLE) {
+                                    SettingsLinkRow("重新检查版本", "查找比 v${release.versionName} 更新的版本", Icons.Outlined.Refresh,
+                                        compact = true, enabled = updateVisible) {
+                                        val current = updateManager.state.value
+                                        if (current.phase == UpdatePhase.AVAILABLE && current.release == release) {
+                                            updateManager.check()
+                                        }
+                                    }
+                                }
                                 if (release.notes.isNotBlank()) {
                                     SettingsDisclosure("更新说明", release.versionName, Icons.Outlined.Info,
                                         expandedNotes, { expandedNotes = !expandedNotes }, compact = true) {
@@ -762,6 +774,10 @@ fun SettingsScreen(
                                 automatic = it
                                 updateManager.setAutomatic(it)
                             }
+                            if (android && automatic) Text(
+                                "距上次检查满 1 小时，启动时会自动检查。后台约每 6 小时检查一次。",
+                                style = MaterialTheme.typography.bodySmall, color = secondary,
+                                modifier = Modifier.padding(start = 32.dp, end = 12.dp, bottom = 6.dp))
                             SettingsLinkRow(
                                 title = "更新提醒", detail = if (notifications) "已开启" else "未开启",
                                 icon = Icons.Outlined.NotificationsNone,
@@ -772,6 +788,12 @@ fun SettingsScreen(
                                     } else onRequestNotifications()
                                 },
                             )
+                            if (android) SettingsLinkRow("发布记录", "GitHub Releases", Icons.Outlined.Info,
+                                external = true, inlineDetail = true, compact = true) {
+                                if (!openUrl(context, "https://github.com/${UpdateManager.REPOSITORY}/releases")) {
+                                    showPlatformMessage(context, "暂时无法打开发布记录")
+                                }
+                            }
                         }
                     }
                     Box(searchTarget("project").fillMaxWidth().padding(horizontal = if (desktop) 0.dp else 16.dp)) {
@@ -787,35 +809,35 @@ fun SettingsScreen(
         Modifier.align(Alignment.CenterEnd).padding(top = paneTopPadding))
     }
     }
+    val links = buildList {
+        add(DesktopSettingsLink(0, "阅读顺序", "纵向 横向 左右 翻页") { openSetting("mode") })
+        add(DesktopSettingsLink(0, "横向翻页手势", "方向 左滑 右滑 翻页") { openSetting("page-turn") })
+        add(DesktopSettingsLink(0, "阅读底色", "主题 纸白 暖纸 墨黑 背景") { openSetting("paper") })
+        add(DesktopSettingsLink(0, "阅读时保持亮屏", "屏幕 常亮 熄屏") { openSetting("awake") })
+        add(DesktopSettingsLink(0, "图片之间留白", "页面 间距 空隙") { openSetting("page-gap") })
+        add(DesktopSettingsLink(1, "封面氛围", "详情 模糊 亮度 背景") { openSetting("cover-tone") })
+        add(DesktopSettingsLink(1, "主题与配色", "皮肤 佳代子 绫波丽 渐变配色 背景 颜色 纯色 雾蓝 海盐 青松 紫藤 樱霞 琥珀 极光 石墨", Icons.Outlined.Palette) {
+            openSetting("gradient")
+        })
+        if (hasGlassChoice) add(DesktopSettingsLink(1, "玻璃材质", "透光 清透 磨砂 毛玻璃") { openSetting("glass-material") })
+        add(DesktopSettingsLink(1, "字体", "字形 排版 导入") { openSetting("fonts") })
+        add(DesktopSettingsLink(1, "壁纸", "图片 桌面 轮换 背景", Icons.Outlined.Image) { openSetting("wallpaper") })
+        add(DesktopSettingsLink(2, "备份与同步", "恢复 导出 WebDAV 进度", Icons.Outlined.CloudSync) { openSetting("backup") })
+        add(DesktopSettingsLink(2, "存储管理", "缓存 清理 离线 下载 模型", Icons.Outlined.Storage) { showStorage = true })
+        onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 邀请 配对 书签 进度 冲突 WiFi LAN", open = it)) }
+        onOpenMangaTracking?.let { add(DesktopSettingsLink(2, "漫画账号同步", "Bangumi AniList 追踪", open = it)) }
+        if (sourceRegistry != null) add(DesktopSettingsLink(2, "漫画源", "来源 站点 插件", open = openBodySources))
+        if (driveMedia != null) add(DesktopSettingsLink(2, "网盘连接",
+            "自建网盘（高级） 已有外部服务 连接自有网盘 账号 授权 WebDAV OpenList",
+            Icons.Outlined.CloudSync) { showDrives = true })
+        if (animeController != null) add(DesktopSettingsLink(2, "动漫源", "来源 播放") { showAnimeSources = true })
+        add(DesktopSettingsLink(3, "体验策略", "画质 增强 模型 补帧 超分 缓冲 预读 自动 节能 流畅") { showExperience = true })
+        add(DesktopSettingsLink(3, "网络与下载", "线路 代理 网络 下载") { showNetworkDownloads = true })
+        add(DesktopSettingsLink(3, "软件更新", "版本 安装 检查 下载 升级 发布 重新检查") { openSetting("updates") })
+        add(DesktopSettingsLink(3, "自动检查与更新提醒", "通知 提醒 开关 发布记录 更新历史 Releases") { openSetting("update-options") })
+        add(DesktopSettingsLink(3, "项目主页", "GitHub 仓库 源代码") { openSetting("project") })
+    }
     if (desktop) {
-        val links = buildList {
-            add(DesktopSettingsLink(0, "阅读顺序", "纵向 横向 左右 翻页") { openSetting("mode") })
-            add(DesktopSettingsLink(0, "横向翻页手势", "方向 左滑 右滑 翻页") { openSetting("page-turn") })
-            add(DesktopSettingsLink(0, "阅读底色", "主题 纸白 暖纸 墨黑 背景") { openSetting("paper") })
-            add(DesktopSettingsLink(0, "阅读时保持亮屏", "屏幕 常亮 熄屏") { openSetting("awake") })
-            add(DesktopSettingsLink(0, "图片之间留白", "页面 间距 空隙") { openSetting("page-gap") })
-            add(DesktopSettingsLink(1, "封面氛围", "详情 模糊 亮度 背景") { openSetting("cover-tone") })
-            add(DesktopSettingsLink(1, "主题与配色", "皮肤 佳代子 绫波丽 渐变配色 背景 颜色 纯色 雾蓝 海盐 青松 紫藤 樱霞 琥珀 极光 石墨", Icons.Outlined.Palette) {
-                openSetting("gradient")
-            })
-            if (hasGlassChoice) add(DesktopSettingsLink(1, "玻璃材质", "透光 清透 磨砂 毛玻璃") { openSetting("glass-material") })
-            add(DesktopSettingsLink(1, "字体", "字形 排版 导入") { openSetting("fonts") })
-            add(DesktopSettingsLink(1, "壁纸", "图片 桌面 轮换 背景", Icons.Outlined.Image) { openSetting("wallpaper") })
-            add(DesktopSettingsLink(2, "备份与同步", "恢复 导出 WebDAV 进度", Icons.Outlined.CloudSync) { openSetting("backup") })
-            add(DesktopSettingsLink(2, "存储管理", "缓存 清理 离线 下载 模型", Icons.Outlined.Storage) { showStorage = true })
-            onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 邀请 配对 书签 进度 冲突 WiFi LAN", open = it)) }
-            onOpenMangaTracking?.let { add(DesktopSettingsLink(2, "漫画账号同步", "Bangumi AniList 追踪", open = it)) }
-            if (sourceRegistry != null) add(DesktopSettingsLink(2, "漫画源", "来源 站点 插件", open = openBodySources))
-            if (driveMedia != null) add(DesktopSettingsLink(2, "网盘连接",
-                "自建网盘（高级） 已有外部服务 连接自有网盘 账号 授权 WebDAV OpenList",
-                Icons.Outlined.CloudSync) { showDrives = true })
-            if (animeController != null) add(DesktopSettingsLink(2, "动漫源", "来源 播放") { showAnimeSources = true })
-            add(DesktopSettingsLink(3, "体验策略", "画质 增强 模型 补帧 超分 缓冲 预读 自动 节能 流畅") { showExperience = true })
-            add(DesktopSettingsLink(3, "网络与下载", "线路 代理 网络 下载") { showNetworkDownloads = true })
-            add(DesktopSettingsLink(3, "软件更新", "版本 安装 检查 下载") { openSetting("updates") })
-            add(DesktopSettingsLink(3, "自动检查与更新提醒", "通知 提醒 开关") { openSetting("update-options") })
-            add(DesktopSettingsLink(3, "项目主页", "GitHub 仓库 源代码") { openSetting("project") })
-        }
         Box(Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = contentTopPadding + 8.dp, bottom = 12.dp),
             contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = 1_200.dp).fillMaxSize()) {
@@ -825,34 +847,38 @@ fun SettingsScreen(
                 }, 0.dp, links, desktopFindRequest, settingsContent)
             }
         }
-    } else Column(Modifier.fillMaxSize().padding(top = contentTopPadding), horizontalAlignment = Alignment.CenterHorizontally) {
-        val labels = listOf("阅读", "外观", "数据", "应用")
-        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val dataAlert = when {
-            backupFeedback?.kind == PreferenceNoticeKind.ERROR -> "备份需要处理"
-            lanReadingConflictCount > 0 -> "$lanReadingConflictCount 处差异待确认"
-            backupFeedback?.kind == PreferenceNoticeKind.WORKING -> "正在处理备份"
-            else -> null
+    } else MobileSettingsSearch(links, screenActive, storageBackdrop, Modifier.fillMaxSize().padding(top = contentTopPadding),
+        select = { foundSetting = null; selectSettingsCategory(it) }) { reveal ->
+        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+            val labels = settingsCategoryNames
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val dataAlert = when {
+                backupFeedback?.kind == PreferenceNoticeKind.ERROR -> "备份需要处理"
+                lanReadingConflictCount > 0 -> "$lanReadingConflictCount 处差异待确认"
+                backupFeedback?.kind == PreferenceNoticeKind.WORKING -> "正在处理备份"
+                else -> null
+            }
+            SectionTabViewport(settingsCategory, labels.size, 252.dp * scale,
+                Modifier.padding(end = 48.dp).widthIn(max = 640.dp).fillMaxWidth()
+                    .graphicsLayer { alpha = 1f - (reveal?.value ?: 0f) }
+                    .then(if (android) Modifier else Modifier.sceneArrival(settingsScene, 0, (-7).dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)) { rail ->
+                MotionTabs(settingsCategory, labels, onSelect = { foundSetting = null; selectSettingsCategory(it) },
+                    modifier = Modifier.width(rail), track = colors.surfaceContainerHigh,
+                    indicator = colors.surface, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
+                    controlHeight = maxOf(46.dp, 30.dp * scale), selectionBackdrop = sourceBackdrop,
+                    itemContent = { index, selected, ink ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(labels[index], color = ink, style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                            if (index == 2 && dataAlert != null) Icon(Icons.Outlined.Info, dataAlert,
+                                Modifier.size(14.dp), tint = if (backupFeedback?.kind == PreferenceNoticeKind.ERROR)
+                                    colors.error else colors.primary)
+                        }
+                    })
+            }
+            Box(Modifier.weight(1f).widthIn(max = 920.dp).fillMaxWidth()) { settingsContent(6.dp) }
         }
-        SectionTabViewport(settingsCategory, labels.size, 252.dp * scale,
-            Modifier.widthIn(max = 640.dp).fillMaxWidth()
-                .then(if (android) Modifier else Modifier.sceneArrival(settingsScene, 0, (-7).dp))
-                .padding(horizontal = 14.dp, vertical = 6.dp)) { rail ->
-            MotionTabs(settingsCategory, labels, onSelect = ::selectSettingsCategory,
-                modifier = Modifier.width(rail), track = colors.surfaceContainerHigh,
-                indicator = colors.surface, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
-                controlHeight = maxOf(46.dp, 30.dp * scale), selectionBackdrop = sourceBackdrop,
-                itemContent = { index, selected, ink ->
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(labels[index], color = ink, style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-                        if (index == 2 && dataAlert != null) Icon(Icons.Outlined.Info, dataAlert,
-                            Modifier.size(14.dp), tint = if (backupFeedback?.kind == PreferenceNoticeKind.ERROR)
-                                colors.error else colors.primary)
-                    }
-                })
-        }
-        Box(Modifier.weight(1f).widthIn(max = 920.dp).fillMaxWidth()) { settingsContent(6.dp) }
     }
 
     if (showBodySources && sourceRegistry != null) {
@@ -942,6 +968,80 @@ fun SettingsScreen(
         onDownload = { runWebDav("download", it) },
         onClear = { runWebDav("clear") },
     )
+}
+
+/** Search overlays the retained category so imports and each category's scroll position survive. */
+@Composable
+private fun MobileSettingsSearch(
+    links: List<DesktopSettingsLink>, active: Boolean, backdrop: HazeState, modifier: Modifier,
+    select: (Int) -> Unit, body: @Composable (androidx.compose.runtime.State<Float>?) -> Unit,
+) {
+    var expanded by remember(active) { mutableStateOf(false) }
+    var present by remember { mutableStateOf(false) }
+    var pending by remember(active) { mutableStateOf<Pair<Int, String>?>(null) }
+    var query by remember { mutableStateOf("") }
+    var choosing by remember(expanded, query) { mutableStateOf(false) }
+    var reveal by remember { mutableStateOf<androidx.compose.runtime.State<Float>?>(null) }
+    val input = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+    val words = remember(query) { readingTerms(query) }
+    val matches = if (expanded || present) matchingSettings(links, words) else emptyList()
+    fun queueSetting(link: DesktopSettingsLink) {
+        if (!active || !expanded) return
+        input?.hide()
+        focus.clearFocus(force = true)
+        pending = link.category to link.title
+        expanded = false
+    }
+    // The target can accept keyboard focus only after the overlay has fully left.
+    val ready = active && !present && !expanded
+    BackHandler(active && pending != null) { pending = null }
+    LaunchedEffect(ready, pending) {
+        val target = pending ?: return@LaunchedEffect
+        if (!ready) return@LaunchedEffect
+        pending = null
+        val link = links.firstOrNull { it.category == target.first && it.title == target.second } ?: return@LaunchedEffect
+        select(link.category)
+        link.open()
+    }
+    Box(modifier) {
+        Box(Modifier.fillMaxSize().motionInputGate(ready)) { body(reveal) }
+        ExpandingSearchBar(expanded, query, active, backdrop, onExpandedChange = {
+            pending = null
+            if (it) query = ""
+            expanded = it
+        }, onPresenceChange = { present = it }, onForegroundState = { reveal = it },
+            onQuery = { query = it }, onSearch = {
+                val only = matches.singleOrNull()
+                if (only != null) queueSetting(only) else choosing = true
+            },
+            placeholder = "查找设置", showEmptyResults = true,
+            modifier = Modifier.fillMaxSize().padding(top = 7.dp)) { height, enabled ->
+            if (height <= 0.dp) return@ExpandingSearchBar
+            val colors = MaterialTheme.colorScheme
+            val list = key(words, choosing) { rememberLazyListState() }
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = height).motionInputGate(enabled),
+                state = list, userScrollEnabled = enabled, contentPadding = PaddingValues(8.dp)) {
+                if (matches.isEmpty() || choosing && matches.size > 1) item {
+                    Text(if (matches.isEmpty()) "没有匹配的设置，试试「缓存」或「翻页」。"
+                        else "找到 ${matches.size} 项设置，请选择一项",
+                        Modifier.padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                }
+                items(count = matches.size, key = { matches[it].title }) { index ->
+                    val link = matches[index]
+                    TextButton(onClick = { queueSetting(link) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        enabled = enabled, shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text(link.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
+                            color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(settingsCategoryNames[link.category], Modifier.padding(start = 8.dp),
+                            style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
 }
 
 private data class PendingLibraryRestore(

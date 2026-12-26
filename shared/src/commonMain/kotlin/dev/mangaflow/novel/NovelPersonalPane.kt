@@ -128,7 +128,7 @@ internal fun NovelPersonalPane(
                 }
             }
             ReadingQueryField(query, { onQuery(it) },
-                if (tab == NovelTab.SHELF) "查找书名、作者或来源" else "查找书名、作者、来源或章节",
+                if (tab == NovelTab.SHELF) "查找书名、作者、来源或续读章节" else "查找书名、作者、来源或章节",
                 requester, Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset), active)
         }
         Box(Modifier.weight(1f).widthIn(max = contentLimit).fillMaxWidth().mangaHazeSource(backdrop)

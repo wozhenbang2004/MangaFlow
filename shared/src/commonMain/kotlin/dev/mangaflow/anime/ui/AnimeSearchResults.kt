@@ -98,6 +98,7 @@ internal val AnimeUnifiedSearchState.searchLoadingMore: Boolean
 internal fun AnimeSearchDraft(
     term: String, recents: List<String>, discovery: List<AnimeDiscoveryItem>, matchingReference: Boolean,
     active: Boolean, onSubmit: (String) -> Unit, onClear: () -> Unit,
+    onRemove: ((String) -> Unit)? = null,
 ) {
     val suggestions = remember(term, recents, discovery, matchingReference) {
         if (matchingReference) emptyList() else {
@@ -116,6 +117,7 @@ internal fun AnimeSearchDraft(
         hint = if (matchingReference) "输入作品名，在资料目录中核对。" else "输入番剧名或别名。",
         discoverLabel = "从发现页找番", clearLabel = "清除番剧搜索记录",
         active = active, onSubmit = onSubmit, onClear = onClear,
+        onRemove = if (matchingReference) null else onRemove,
     )
 }
 

@@ -38,6 +38,7 @@ import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.paneChange
 import dev.mangaflow.ui.rememberReadingMatches
+import dev.mangaflow.ui.searchMatchText
 
 private enum class NovelShelfOrder(val label: String) {
     RECENT("最近阅读"), ADDED("最近加入"), TITLE("书名顺序"), UPDATED("有更新优先")
@@ -56,15 +57,18 @@ internal fun NovelShelf(
     var sorting by remember(active) { mutableStateOf(false) }
     val order = NovelShelfOrder.valueOf(sort)
     val offline = remember(library.downloads) { library.downloads.groupingBy { it.book.key }.eachCount() }
-    val matches = rememberReadingMatches(library.saved, terms, keepPrevious = false) {
-        it.searchFields(sourceLabel(it.sourceId))
+    val highlight = remember(terms) { terms.joinToString(" ") }
+    val matches = rememberReadingMatches(library.saved, terms, positions, keepPrevious = false) {
+        it.searchFields(sourceLabel(it.sourceId), positions[it.key]?.chapter)
     }
+    val filters = remember { listOf("全部", "续读", "追更", "离线", "有更新") }
     val visible = remember(matches, filter, positions, library.following, offline, order, following) {
         val books = matches.orEmpty().filter { book ->
             when (filter) {
                 1 -> book.key in positions
                 2 -> book.key in library.following
                 3 -> book.sourceId == localId || book.key in offline
+                4 -> book.key in library.following && following[book.key]?.updated == true
                 else -> true
             }
         }
@@ -82,7 +86,7 @@ internal fun NovelShelf(
         return
     }
     Column(Modifier.fillMaxSize()) {
-        NovelCollectionBar(listOf("全部", "续读", "追更", "离线"), filter, { filter = it }, inset) {
+        NovelCollectionBar(filters, filter, { filter = it }, inset) {
             val label = if (list) "切换到封面墙" else "切换到图文列表"
             MotionIconButton({ list = !list }, Modifier.size(44.dp), enabled = active, tooltip = label) {
                 Icon(if (list) Icons.Outlined.GridView else Icons.Outlined.ViewList, label, Modifier.size(20.dp))
@@ -97,7 +101,7 @@ internal fun NovelShelf(
                 }, onDismiss = { sorting = false }, backdrop = backdrop)
             }
         }
-        val positionsByFilter = key(order) { List(4) { rememberLazyGridState() } }
+        val positionsByFilter = key(order) { List(filters.size) { rememberLazyGridState() } }
         val grid = if (terms.isEmpty()) positionsByFilter[filter]
             else key(filter, order, terms) { rememberLazyGridState() }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -107,10 +111,12 @@ internal fun NovelShelf(
                 visible.isEmpty() -> EmptyMessage(when (filter) {
                     1 -> "暂无可续读的作品"
                     2 -> "暂无追更作品"
+                    4 -> "暂无已检测到更新的作品"
                     else -> "暂无离线作品"
                 }, when (filter) {
                     1 -> "阅读后可从这里回到上次的位置。"
                     2 -> "在作品详情里开启追更。"
+                    4 -> "在作品详情里开启追更后，点击书架上方的刷新按钮检查更新。"
                     else -> "导入本地文件，或在目录中下载章节。"
                 }, "查看全部") { filter = 0 }
                 else -> {
@@ -135,7 +141,7 @@ internal fun NovelShelf(
                             val note = when {
                                 check?.checking == true -> "检查更新中"
                                 check?.problem != null -> check.problem
-                                check?.updated == true -> "有更新 · ${book.latest}"
+                                check?.updated == true -> book.latest.takeIf(String::isNotBlank)?.let { "有更新 · $it" } ?: "有更新"
                                 book.sourceId == localId -> "本地导入"
                                 count > 0 -> if (followed) "追更 · 已存 $count 章" else "已存 $count 章"
                                 followed -> "追更中"
@@ -144,8 +150,8 @@ internal fun NovelShelf(
                             val byline = listOf(book.author, sourceLabel(book.sourceId))
                                 .filter(String::isNotBlank).joinToString(" · ")
                             val error = check?.checking != true && check?.problem != null
-                            if (list) NovelShelfLine(book, byline, note, error, position, compact, onOpen, onResume)
-                            else NovelShelfCover(book, byline, note, error, position, wide, onOpen, onResume)
+                            if (list) NovelShelfLine(book, byline, highlight, note, error, position, compact, onOpen, onResume)
+                            else NovelShelfCover(book, byline, highlight, note, error, position, wide, onOpen, onResume)
                         }
                     }
                     if (platformKind == PlatformKind.DESKTOP) DesktopVerticalScrollbar(grid,
@@ -158,7 +164,7 @@ internal fun NovelShelf(
 
 @Composable
 private fun NovelShelfCover(
-    book: NovelBook, byline: String, note: String?, error: Boolean, position: NovelCheckpoint?,
+    book: NovelBook, byline: String, highlight: String, note: String?, error: Boolean, position: NovelCheckpoint?,
     wide: Boolean, onOpen: (NovelBook) -> Unit, onResume: (NovelCheckpoint) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -166,9 +172,9 @@ private fun NovelShelfCover(
         Column(Modifier.fillMaxWidth().novelAction("打开作品目录") { onOpen(book) },
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             NovelCover(book, Modifier.fillMaxWidth().aspectRatio(2f / 3f).mangaCoverCard(10.dp, 6.dp))
-            Text(book.title, Modifier.padding(top = 4.dp), style = if (wide) browseTitleStyle(16.sp, 22.sp)
+            Text(searchMatchText(book.title, highlight, colors.primary), Modifier.padding(top = 4.dp), style = if (wide) browseTitleStyle(16.sp, 22.sp)
                 else browseTitleStyle(14.sp, 19.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(byline, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+            Text(searchMatchText(byline, highlight, colors.primary), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (note != null) Text(note, style = MaterialTheme.typography.labelMedium,
                 color = if (error) colors.error else colors.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -185,7 +191,7 @@ private fun NovelShelfCover(
 
 @Composable
 private fun NovelShelfLine(
-    book: NovelBook, byline: String, note: String?, error: Boolean, position: NovelCheckpoint?,
+    book: NovelBook, byline: String, highlight: String, note: String?, error: Boolean, position: NovelCheckpoint?,
     compact: Boolean, onOpen: (NovelBook) -> Unit, onResume: (NovelCheckpoint) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -194,11 +200,11 @@ private fun NovelShelfLine(
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         NovelCover(book, Modifier.size(cover, cover * 1.5f).mangaCoverCard(9.dp, 5.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(book.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+            Text(searchMatchText(book.title, highlight, colors.primary), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                 maxLines = 3, overflow = TextOverflow.Ellipsis)
-            Text(byline, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+            Text(searchMatchText(byline, highlight, colors.primary), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (position != null) Text(novelChapterLocation(position.chapter, position.blockIndex),
+            if (position != null) Text(searchMatchText(novelChapterLocation(position.chapter, position.blockIndex), highlight, colors.primary),
                 style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (note != null) Text(note, color = if (error) colors.error else colors.primary,
                 style = MaterialTheme.typography.labelMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)

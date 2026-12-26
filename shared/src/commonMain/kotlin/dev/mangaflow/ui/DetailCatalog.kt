@@ -399,18 +399,23 @@ internal fun DetailCatalog(
     val restoreKeyboardFocus = keyboardInput()
     val locateFromKeyboard = remember(mangaId, locateRevision) { keyboardInput() }
     val search = chapterQuery.trim().takeIf { desktop || mobileSearch }.orEmpty()
-    val searching = search.isNotEmpty()
-    val found = rememberMatchingChapters(chapters, search)
-    val canFilterReading = searching && chapterPositions != null
-    // Loading the history again on return must keep the chosen scope, including for multi-select.
-    var readingFilter by rememberSaveable(mangaId, searching) { mutableStateOf(CatalogReading.ALL) }
-    val appliedFilter = if (searching) readingFilter else CatalogReading.ALL
+    var filterOpen by rememberSaveable(mangaId) { mutableStateOf(false) }
+    val canShowFilters = if (desktop) filterOpen || search.isNotEmpty() else mobileSearch
+    // A reading state is a query in its own right. Blank text never needs a title index.
+    var readingFilter by rememberSaveable(mangaId, canShowFilters) { mutableStateOf(CatalogReading.ALL) }
+    val appliedFilter = if (canShowFilters) readingFilter else CatalogReading.ALL
+    val searching = search.isNotEmpty() || appliedFilter != CatalogReading.ALL
+    val textMatches = rememberMatchingChapters(chapters, search)
+    val found = if (search.isEmpty() && searching) chapters else textMatches
+    val canFilterReading = canShowFilters && (chapterPositions != null || appliedFilter != CatalogReading.ALL)
     val waitingForHistory = appliedFilter != CatalogReading.ALL && chapterPositions == null
     val matches = rememberReadingSubset(found, appliedFilter, chapterPositions, progress)
     val searchResults = matches.orEmpty()
     fun chooseReadingFilter(filter: CatalogReading) {
         firstMatchFocus = null
         restoredFocus = null
+        // An explicit status continues to apply to the whole catalogue after clearing text.
+        if (desktop && filter != CatalogReading.ALL) filterOpen = true
         readingFilter = filter
     }
     fun editSearch(value: String) {
@@ -420,6 +425,8 @@ internal fun DetailCatalog(
     }
     fun closeSearch() {
         editSearch("")
+        readingFilter = CatalogReading.ALL
+        filterOpen = false
         mobileSearch = false
         if (!desktop) keyboard?.hide()
         focus.clearFocus()
@@ -447,7 +454,7 @@ internal fun DetailCatalog(
         (locateRevision == liveLocateRevision() && locateSupersededBySearch != locateRevision)
     val locatePending = locateRevision != appliedLocate && resumeId != null && ownsLocate()
     LaunchedEffect(locateRevision, locatePending) {
-        if (locatePending && ownsLocate() && (searching || mobileSearch)) closeSearch()
+        if (locatePending && ownsLocate() && (searching || mobileSearch || filterOpen)) closeSearch()
     }
     val locateChapter = remember(chapters, resumeId, locatePending, preferredResumeRowKey) {
         if (!locatePending || resumeId == null) null
@@ -477,7 +484,7 @@ internal fun DetailCatalog(
     var sourceAnchor by remember(mangaId) { mutableStateOf<Rect?>(null) }
     var sourcePresent by remember(mangaId) { mutableStateOf(false) }
     var sourceCloseRequested by remember(mangaId) { mutableStateOf(false) }
-    BackHandler(active && !sourcePresent && selectedChapterId == null && (mobileSearch || desktop && searching)) { closeSearch() }
+    BackHandler(active && !sourcePresent && selectedChapterId == null && (mobileSearch || desktop && (searching || filterOpen))) { closeSearch() }
     LaunchedEffect(active, chapters, sourceLoading) {
         val selected = sourceChapter
         val current = selected?.let { original ->
@@ -496,7 +503,9 @@ internal fun DetailCatalog(
     Column(Modifier.fillMaxSize()) {
         if (desktop) BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 16.dp, end = 14.dp, bottom = 5.dp)) {
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val roomy = maxWidth >= 390.dp * fontScale
+            val canRevealFilters = search.isEmpty() && chapters.size > 1 &&
+                (chapterPositions != null || filterOpen)
+            val roomy = maxWidth >= 390.dp * fontScale + if (canRevealFilters) 48.dp else 0.dp
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 val single = searchResults.singleOrNull()?.takeUnless { downloadMode }
@@ -512,6 +521,11 @@ internal fun DetailCatalog(
                             },
                         onOpenMatch = single?.let { match -> { readChapter(match) } }, showFindShortcut = roomy,
                         openMatchKey = single, acceptNumpadEnter = true)
+                }
+                if (canRevealFilters) DetailAction(Icons.Outlined.Tune,
+                    if (filterOpen) "收起阅读筛选" else "按阅读状态筛选全部章节",
+                    selected = filterOpen, enabled = active && !sourcePresent) {
+                    if (filterOpen) closeSearch() else filterOpen = true
                 }
                 if (searching && matches != null && !canBatch) Text("${searchResults.size} 章", color = DetailMuted,
                     style = MaterialTheme.typography.labelSmall)
@@ -531,6 +545,7 @@ internal fun DetailCatalog(
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(when {
                     matches == null -> "正在查找"
+                    searching && search.isEmpty() -> "全目录 · ${appliedFilter.label} ${scope.size} 章"
                     searching -> "搜索结果 · ${scope.size} 章"
                     else -> "${group?.let(::chapterGroupLabel) ?: "全部章节"} · ${scope.size} 章"
                 }, Modifier.weight(1f), color = DetailSecondary, style = MaterialTheme.typography.labelMedium,
@@ -608,11 +623,14 @@ internal fun DetailCatalog(
                 enabled = active && !sourcePresent, onClick = ::closeSearch)
         }
         if (canFilterReading && !emptyCatalog) {
-            MotionTabs(appliedFilter.ordinal, CatalogReading.entries.map { it.label },
+            val filterLabels = remember { CatalogReading.entries.map { it.label } }
+            MotionTabs(appliedFilter.ordinal, filterLabels,
                 { chooseReadingFilter(CatalogReading.entries[it]) },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                enabled = active && !sourcePresent, treatment = MotionTabTreatment.Soft,
-                controlHeight = if (desktop) 36.dp else 48.dp)
+                enabled = active && !sourcePresent, treatment = MotionTabTreatment.Underline,
+                foreground = MaterialTheme.colorScheme.primary, indicator = MaterialTheme.colorScheme.primary,
+                selectedFontWeight = FontWeight.SemiBold,
+                controlHeight = maxOf(if (desktop) 40.dp else 48.dp, 30.dp * LocalDensity.current.fontScale))
         }
         if (locatePending && locateChapter == null && !loading && !sourceLoading) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -720,8 +738,11 @@ internal fun DetailCatalog(
                             else -> "暂无章节"
                         }, color = DetailMuted, fontSize = 13.sp, textAlign = TextAlign.Center)
                         if (!found.isNullOrEmpty() && (matches != null || waitingForHistory) && appliedFilter != CatalogReading.ALL) {
-                            TextButton(onClick = { chooseReadingFilter(CatalogReading.ALL) }, enabled = paneActive,
-                                modifier = Modifier.heightIn(min = 48.dp)) { Text("显示全部匹配章节") }
+                            TextButton(onClick = {
+                                if (search.isEmpty()) closeSearch() else chooseReadingFilter(CatalogReading.ALL)
+                            }, enabled = paneActive, modifier = Modifier.heightIn(min = 48.dp)) {
+                                Text(if (search.isEmpty()) "返回原目录" else "显示全部匹配章节")
+                            }
                         } else if (searching && matches != null && !emptyCatalog) {
                             TextButton(onClick = ::closeSearch, enabled = paneActive) {
                                 Text("返回原目录")

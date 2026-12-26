@@ -31,6 +31,8 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalDensity
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.motionInputGate
 import java.awt.Component
 import java.awt.Dialog
@@ -90,13 +92,15 @@ private fun DesktopExteriorNavigationSatellite(
     LaunchedEffect(hovered, controller.canHover, controller.open, controller.hoverSuppressed) {
         if (!hovered) controller.releaseHoverSuppression()
         if (hovered && controller.canHover && !controller.open && !controller.hoverSuppressed) {
-            delay(85L)
+            delay(140L)
             controller.openOnHover()
         }
     }
-    LaunchedEffect(controller.open, controller.expandedBounds) {
+    val access = LocalPlatformAccessibilityPreferences.current
+    val animateClose = LocalMotionEnabled.current && !access.touchExploration && !access.increaseContrast
+    LaunchedEffect(controller.open, controller.expandedBounds, animateClose) {
         if (!controller.open && controller.expandedBounds) {
-            delay(if (placement.orbit) 210L else 370L)
+            if (animateClose) delay(185L)
             controller.finishClose()
         }
     }
@@ -150,7 +154,7 @@ private fun DesktopExteriorNavigationSatellite(
                 .hoverable(interaction, enabled = controller.canHover)
                 .desktopWindowDragAnywhere(controller.owner, controller.canActivate, maximized = false, onRestore = {})
                 .onPreviewKeyEvent { event ->
-                    if (!placement.orbit || !controller.open || !controller.pinned) return@onPreviewKeyEvent false
+                    if (!controller.open || !controller.pinned) return@onPreviewKeyEvent false
                     val direction = when (event.key) {
                         Key.DirectionLeft, Key.DirectionUp -> FocusDirection.Previous
                         Key.DirectionRight, Key.DirectionDown -> FocusDirection.Next
@@ -162,8 +166,7 @@ private fun DesktopExteriorNavigationSatellite(
                 .focusRequester(focus).focusable(controller.pinned),
             contentAlignment = AbsoluteAlignment.CenterLeft,
         ) {
-            CompositionLocalProvider(LocalDesktopExteriorNavigationAbove provides placement.above,
-                LocalCoreOrbit provides placement.orbit) {
+            CompositionLocalProvider(LocalDesktopExteriorNavigationAbove provides placement.above) {
                 content(controller.open, controller::toggle, controller::dismiss)
             }
         }
@@ -239,7 +242,7 @@ private class ExteriorNavigationController(val owner: Window, private val fontSc
         val satelliteFocused = focus === satellite && focus != null
         val focusInFamily = focus.isOwnedBy(owner)
         val lostFocus = focusWithinOwner && !focusInFamily
-        val changedEdge = next?.above != placement?.above || next?.orbit != placement?.orbit
+        val changedEdge = next?.above != placement?.above
         placement = next
         visible = next != null
         focusWithinOwner = focusInFamily
@@ -392,7 +395,6 @@ private data class ExteriorNavigationPlacement(
     val collapsed: Rectangle,
     val expanded: Rectangle,
     val above: Boolean,
-    val orbit: Boolean,
 ) {
     fun bounds(open: Boolean): Rectangle = if (open) expanded else collapsed
 }
@@ -410,9 +412,11 @@ private fun findExteriorNavigationPlacement(owner: Window, fontScale: Float): Ex
     val leftOffset = 47
     val x = if (main.x - leftOffset >= work.x) main.x - leftOffset else maxOf(main.x, work.x)
     val right = minOf(main.x + main.width, work.x + work.width)
-    val availableWidth = minOf(672, right - x)
-    val minimumExpandedWidth = 250
-    val collapsedWidth = 54
+    val collapsedWidth = exteriorTriggerWidth(fontScale)
+    val preferredWidth = collapsedWidth + 68 + (535 * fontScale).roundToInt()
+    val availableWidth = minOf(preferredWidth, right - x)
+    // Keep room for a scrollable section and a dedicated settings target.
+    val minimumExpandedWidth = collapsedWidth + 174
     val height = 56
     val gap = 2
     if (availableWidth < minimumExpandedWidth) return null
@@ -421,14 +425,9 @@ private fun findExteriorNavigationPlacement(owner: Window, fontScale: Float): Ex
         val y = if (above) edge - height else edge
         val closed = Rectangle(x, y, collapsedWidth, height)
         if (!work.contains(closed) || main.intersects(closed)) return null
-        // Keep the orb on its original screen pixel. Expand toward the client, not
-        // toward the nearest monitor edge. The compact strip handles large type.
-        val orbit = Rectangle(x, if (above) y else y + height - 202, 218, 202)
-        if (fontScale <= 1.3f && work.contains(orbit)) {
-            return ExteriorNavigationPlacement(closed, orbit, above, orbit = true)
-        }
+        // Both states must fit outside the workspace, even when the window is below it.
         val open = Rectangle(x, y, width, height)
-        return ExteriorNavigationPlacement(closed, open, above, orbit = false).takeIf {
+        return ExteriorNavigationPlacement(closed, open, above).takeIf {
             work.contains(open) && !main.intersects(open)
         }
     }

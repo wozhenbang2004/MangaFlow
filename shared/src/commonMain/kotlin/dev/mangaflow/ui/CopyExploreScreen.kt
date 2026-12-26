@@ -2,16 +2,17 @@
 
 package dev.mangaflow.ui
 
-import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -29,10 +30,10 @@ import androidx.compose.material.icons.outlined.BookmarkRemove
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RestartAlt
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -49,12 +50,16 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -80,10 +85,10 @@ import dev.mangaflow.data.UnifiedMangaRepository
 import dev.mangaflow.data.copyTagForName
 import dev.mangaflow.experience.readerPageCacheKey
 import dev.mangaflow.experience.sourceNetwork
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.imagePlatformContext
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
@@ -92,10 +97,11 @@ import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabContent
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
+import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.motion.motionPress
 
 /** Native Copy discovery, composed from the adopted Ovio, PANEL and contextual popover controls. */
 @Composable
@@ -116,7 +122,8 @@ internal fun CopyExploreScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     var directoryOpen by rememberSaveable { mutableStateOf(false) }
     var topicQuery by rememberSaveable { mutableStateOf("") }
-    var indexView by rememberSaveable { mutableStateOf(false) }
+    var layout by rememberSaveable { mutableIntStateOf(0) }
+    val topicResults = remember(state.topics, topicQuery) { state.topics.matchTopics(topicQuery) }
     var actionsId by remember { mutableStateOf<String?>(null) }
     val positions = rememberSaveable(saver = CopyExplorePositionsSaver) {
         LinkedHashMap<String, LazyGridState>()
@@ -144,117 +151,62 @@ internal fun CopyExploreScreen(
 
     BoxWithConstraints(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val desktop = platformKind == PlatformKind.DESKTOP
-        val wide = fitsDesktopIndex(maxWidth, 880.dp)
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val inset = if (desktop && maxWidth >= 680.dp) 24.dp else 14.dp
+        val controlsActive = active && !directoryOpen
         val openDirectory = { if (active) { releaseInput(); directoryOpen = true } }
         Column(Modifier.fillMaxSize().screenFitViewport()
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
             .mangaHazeSource(backdrop).motionInputGate(active)
-            .semantics { paneTitle = state.topic?.title ?: "拷贝分类与专题" }) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).heightIn(min = 52.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                MotionIconButton(goBack, Modifier.size(44.dp), enabled = active,
-                    tooltip = if (state.topic != null) "返回专题" else "返回") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack,
-                        if (state.topic != null) "返回专题" else "返回", Modifier.size(21.dp))
-                }
-                BodySourceMark("copy", "拷贝", Modifier.size(18.dp))
-                Spacer(Modifier.width(10.dp))
-                if (state.topic == null) MotionTabs(
-                    selected = if (state.section == CopyExploreSection.CATALOG) 0 else 1,
-                    labels = listOf("分类", "专题"),
-                    onSelect = {
-                        if (active) {
-                            releaseInput()
-                            controller.selectSection(if (it == 0) CopyExploreSection.CATALOG else CopyExploreSection.TOPICS)
-                        }
-                    },
-                    modifier = Modifier.width(156.dp), controlHeight = 40.dp,
-                    fontSize = 13.sp, fullWidthIndicator = true,
-                ) else Text("专题", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.weight(1f))
-                MotionIconButton(onClick = { if (active) controller.refresh() },
-                    modifier = Modifier.size(44.dp),
-                    enabled = active && !state.loading && !state.refreshing && !state.loadingMore,
-                    tooltip = "刷新当前内容") {
-                    if (state.refreshing) MotionBusyIndicator(Modifier.size(18.dp)
-                        .semantics { contentDescription = "正在刷新，保留当前内容" }, strokeWidth = 1.5.dp)
-                    else Icon(Icons.Outlined.Refresh, "刷新当前内容", Modifier.size(20.dp))
-                }
+            .semantics { paneTitle = state.topic?.title ?: "拷贝漫画" }) {
+            CopyExploreHeader(state, backdrop, controlsActive, inset, layout, topicQuery, topicResults.size,
+                onBack = goBack,
+                onSection = { section ->
+                    releaseInput()
+                    if (section == CopyExploreSection.TOPICS && state.topic != null) controller.closeTopic()
+                    else controller.selectSection(section)
+                },
+                onLayout = { actionsId = null; layout = it },
+                onQuery = { topicQuery = it }, onRefresh = controller::refresh)
+            if (state.section == CopyExploreSection.CATALOG) {
+                CopyCatalogControls(state, controller, backdrop, controlsActive, inset, openDirectory)
             }
-            if (state.section == CopyExploreSection.CATALOG && !wide) {
-                CopyCatalogControls(state, controller, backdrop, active,
-                    onDirectory = openDirectory)
-            } else if (state.section == CopyExploreSection.TOPICS && state.topic == null && !wide) {
-                CatalogueKeywordField(topicQuery, { topicQuery = it }, "查找已加载专题",
-                    active, Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
-                Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text("已加载 ${state.topics.size} 个专题", style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.weight(1f))
-                    Text("按拷贝原顺序", style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-
-            Row(Modifier.weight(1f).fillMaxWidth()) {
-            if (wide && state.section == CopyExploreSection.CATALOG) DesktopCopyFilters(state, controller,
-                enabled = active && !directoryOpen, onDirectory = openDirectory,
-                modifier = Modifier.width(214.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)))
-            MotionTabContent(selected = state, modifier = Modifier.weight(1f).fillMaxHeight(),
+            MotionTabContent(selected = state, modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentKey = { it.contentKey }, order = {
                     if (it.section == CopyExploreSection.CATALOG) 0 else if (it.topic == null) 1 else 2
                 }, soft = true) { pane ->
                 val paneActive = active && pane.contentKey == state.contentKey && !directoryOpen
                 val topicList = pane.section == CopyExploreSection.TOPICS && pane.topic == null
                 val query = if (topicList) topicQuery.trim() else ""
-                val topics = remember(pane.topics, query) {
-                    pane.topics.filter { topic ->
-                        query.isEmpty() || listOf(topic.title, topic.brief, topic.period, topic.date)
-                            .any { it.contains(query, ignoreCase = true) }
-                    }
-                }
+                val topics = if (topicList && pane.contentKey != state.contentKey)
+                    remember(pane.topics, query) { pane.topics.matchTopics(query) } else topicResults
                 val positionKey = pane.contentKey + if (topicList) ":query:$query" else ""
                 val savedGrid = remember(positions, positionKey) { positions.positionFor(positionKey) }
                 val initial = pane.loading && (if (topicList) pane.topics.isEmpty() else pane.items.isEmpty())
                 val grid = if (initial) remember(positionKey) { LazyGridState() } else savedGrid
-                Column(Modifier.fillMaxSize()) {
-                val index = wide && !topicList && indexView
-                if (wide) {
-                    Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 20.dp, top = 8.dp, bottom = 9.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(when { topicList -> "专题目录"; pane.topic != null -> pane.topic.title
-                                else -> pane.selection.theme?.name ?: pane.selection.original?.name ?: "分类目录" },
-                                modifier = Modifier.semantics { heading() }, style = browseTitleStyle(26.sp, 34.sp),
-                                maxLines = if (pane.topic == null) 1 else 2, overflow = TextOverflow.Ellipsis)
-                            val count = if (topicList) topics.size else pane.items.size
-                            val summary = when {
-                                topicList && query.isNotEmpty() -> "匹配 $count 个，共 ${pane.topics.size} 个已载入专题"
-                                topicList -> "已载入 $count 个专题 · 来源顺序"
-                                pane.topic != null -> "已载入 $count 部"
-                                else -> listOfNotNull("已载入 $count 部", pane.selection.scope?.name,
-                                    pane.directory.orderings.firstOrNull { pane.topic == null && it.path == pane.selection.ordering }?.name)
-                                    .joinToString(" · ")
-                            }
-                            DesktopIndexNote(summary)
-                        }
-                        if (topicList) Box(Modifier.width(242.dp)) {
-                            CatalogueKeywordField(topicQuery, { if (paneActive) topicQuery = it }, "查找已加载专题", paneActive)
-                        } else MotionTabs(if (indexView) 1 else 0, listOf("封面", "列表"),
-                            onSelect = { if (paneActive) indexView = it == 1 }, modifier = Modifier.width(116.dp).motionInputGate(paneActive),
-                            controlHeight = 36.dp, fullWidthIndicator = true, indicatorHeight = 30.dp,
-                            treatment = MotionTabTreatment.Soft)
+                val list = layout == 2 && !topicList
+                val compact = layout == 1 && !topicList
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val indexed = list && fitsDesktopIndex(maxWidth)
+                    val gap = when {
+                        desktop && !compact -> 18.dp
+                        desktop -> 12.dp
+                        compact -> 8.dp
+                        else -> 10.dp
                     }
-                    if (index) DesktopIndexLabels("最新章节", "热度与评分", modifier = Modifier.padding(start = 16.dp, end = 22.dp))
-                }
-                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                    val gap = if (desktop) 16.dp else 10.dp
-                    val columns = if (desktop) MangaLayout.automaticDesktopColumns(maxWidth, scale, gap, 20.dp)
-                        else MangaLayout.columns(maxWidth, if (maxWidth >= 600.dp) 4 else 3, 83.dp * scale, 10.dp, 16.dp)
-                    val listColumns = if (index) 1 else if (topicList) MangaLayout.columns(maxWidth, 3, 280.dp * scale, gap, 16.dp)
-                        else columns
+                    val minimum = when {
+                        topicList -> 286.dp
+                        desktop -> if (compact) 132.dp else 172.dp
+                        compact -> 76.dp
+                        else -> 98.dp
+                    }
+                    val limit = when {
+                        topicList -> 5
+                        desktop -> if (compact) 14 else 11
+                        compact -> 8
+                        else -> 6
+                    }
+                    val columns = if (list) 1 else MangaLayout.columns(maxWidth, limit, minimum * scale, gap, inset)
                     if (desktop && query.isEmpty()) {
                         val tail = remember(pane.items, topics, topicList) {
                             if (topicList) browsePageTail(topics) { "topic:" + it.path }
@@ -266,15 +218,15 @@ internal fun CopyExploreScreen(
                                 !pane.refreshing && !pane.loadingMore && pane.error == null && pane.failedPage == null,
                             fillViewport = false, onMore = controller::loadMore)
                     }
-                    LazyVerticalGrid(columns = GridCells.Fixed(listColumns), state = grid,
+                    LazyVerticalGrid(columns = GridCells.Fixed(columns), state = grid,
                         modifier = Modifier.fillMaxSize().motionInputGate(paneActive),
-                        contentPadding = PaddingValues(start = 16.dp, end = if (wide) 22.dp else 16.dp, top = if (index) 0.dp else 10.dp,
+                        contentPadding = PaddingValues(start = inset, end = inset, top = if (list) 4.dp else 12.dp,
                             bottom = 28.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
                         horizontalArrangement = Arrangement.spacedBy(gap),
-                        verticalArrangement = Arrangement.spacedBy(if (index) 0.dp else if (topicList) 24.dp else 18.dp)) {
+                        verticalArrangement = Arrangement.spacedBy(if (list) 0.dp else if (compact && !topicList) 14.dp else 22.dp)) {
                         pane.topic?.let { topic ->
                             item(key = "topic-heading", span = { GridItemSpan(maxLineSpan) }) {
-                                CopyTopicHeading(topic, repository, paneActive, titleInHeader = wide)
+                                CopyTopicHeading(topic, repository, paneActive)
                             }
                         }
                         if (initial) {
@@ -293,25 +245,28 @@ internal fun CopyExploreScreen(
                                 Box {
                                     val open = { if (paneActive) { releaseInput(); onOpen(manga) } }
                                     val placement = "copy-explore-${pane.contentKey}"
-                                    val commands = if (wide) listOf(DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = open),
-                                        desktopShelfAction(isFavorite(manga), "加入本机书架", "移出本机书架") {
+                                    val favorite = isFavorite(manga)
+                                    val commands = if (desktop) listOf(DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = open),
+                                        desktopShelfAction(favorite, "加入本机书架", "移出本机书架") {
                                             if (paneActive) onToggleFavorite(manga)
                                         }) else emptyList()
                                     DesktopBrowseActions(commands, paneActive) {
-                                    if (index) DesktopBrowseIndexRow(manga, repository, placement,
-                                        detail = { DesktopIndexNote(manga.latestChapter.ifBlank { "—" }) },
-                                        figure = { MangaMetricBadges(manga, compact = true, plain = true, showMore = false) },
-                                        onLongClick = { if (paneActive) actionsId = manga.id }, onOpen = open)
-                                    else CoverTile(manga, repository, dense = true, narrow = columns >= 4, placement = placement,
-                                        desktopCatalogue = desktop,
-                                        onLongClick = { if (paneActive) actionsId = manga.id },
-                                        onClick = open)
+                                        if (indexed) DesktopBrowseIndexRow(manga, repository, placement, saved = favorite,
+                                            detail = { DesktopIndexNote(manga.latestChapter.ifBlank { "—" }) },
+                                            figure = { MangaMetricBadges(manga, compact = true, plain = true, showMore = false) },
+                                            onLongClick = { if (paneActive) actionsId = manga.id }, onOpen = open)
+                                        else if (list) CopyCompactRow(manga, repository, placement, favorite, open) {
+                                            if (paneActive) actionsId = manga.id
+                                        }
+                                        else CoverTile(manga, repository, dense = true, narrow = compact || columns >= 4,
+                                            placement = placement, desktopCatalogue = desktop, saved = favorite,
+                                            onLongClick = { if (paneActive) actionsId = manga.id },
+                                            onClick = open)
                                     }
                                     CompactGlassPopover(visible = paneActive && actionsId == manga.id,
                                         backdrop = backdrop, onDismiss = { actionsId = null }) {
                                         Text(manga.title, Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                             style = MaterialTheme.typography.bodyMedium)
-                                        val favorite = isFavorite(manga)
                                         CompactMenuAction(
                                             if (favorite) Icons.Outlined.BookmarkRemove else Icons.Outlined.BookmarkAdd,
                                             if (favorite) "移出本机书架" else "加入本机书架",
@@ -340,10 +295,8 @@ internal fun CopyExploreScreen(
                             }
                         }
                     }
-                    if (wide) DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(7.dp))
+                    if (desktop) DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(7.dp))
                 }
-                }
-            }
             }
         }
 
@@ -356,163 +309,234 @@ internal fun CopyExploreScreen(
     }
 }
 
+private fun List<CopyTopic>.matchTopics(query: String): List<CopyTopic> {
+    if (query.isBlank()) return this
+    val words = readingTerms(query)
+    return filter { topic ->
+        words.all { word ->
+            topic.title.contains(word, true) || topic.brief.contains(word, true) ||
+                topic.period.contains(word, true) || topic.date.contains(word, true)
+        }
+    }
+}
+
+private val copyLayouts = listOf("标准", "紧凑", "列表")
+
 @Composable
-private fun DesktopCopyFilters(state: CopyExploreState, controller: CopyExploreController, enabled: Boolean,
-    onDirectory: () -> Unit, modifier: Modifier) {
-    val selection = state.selection
-    DesktopCatalogueSidebar(modifier) {
-        val themes = remember(state.directory.themes, selection.theme) {
-            (state.directory.themes.filter { copyConventionNumber(it) == null }.take(6) + listOfNotNull(selection.theme))
-                .distinctBy { it.path }
+private fun CopyExploreHeader(
+    state: CopyExploreState, backdrop: HazeState, active: Boolean, inset: Dp, layout: Int,
+    query: String, matches: Int, onBack: () -> Unit, onSection: (CopyExploreSection) -> Unit,
+    onLayout: (Int) -> Unit, onQuery: (String) -> Unit, onRefresh: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val topics = state.section == CopyExploreSection.TOPICS && state.topic == null
+    val sections: @Composable (Modifier) -> Unit = { modifier ->
+        MotionTabs(state.section.ordinal, listOf("分类", "专题"), { onSection(CopyExploreSection.entries[it]) },
+            modifier = modifier, enabled = active, controlHeight = 46.dp, fontSize = 15.sp,
+            treatment = MotionTabTreatment.Underline, foreground = colors.primary,
+            indicator = colors.primary, selectedFontWeight = FontWeight.SemiBold)
+    }
+    val keyword: @Composable (Modifier) -> Unit = { modifier ->
+        CatalogueKeywordField(query, onQuery, "查找已加载专题", active, modifier)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = (inset - 10.dp).coerceAtLeast(4.dp))) {
+        val stacked = maxWidth < 132.dp + 212.dp * scale
+        val roomy = maxWidth >= 754.dp * scale
+        val showCount = maxWidth >= 500.dp * scale
+        val count = when {
+            !topics -> "${state.items.size} 部"
+            query.isBlank() -> "$matches 个专题"
+            else -> "$matches / ${state.topics.size} 个专题"
         }
-        Column {
-            if (themes.isNotEmpty()) {
-                val choices = listOf<MangaTag?>(null) + themes
-                DesktopFilterOptions("题材", choices.map { it?.name ?: "全部" },
-                    choices.indexOfFirst { it?.path == selection.theme?.path }, enabled) { controller.selectTheme(choices[it]) }
-            } else DesktopFilterHeading("题材")
-            MotionTextButton(onClick = onDirectory, enabled = enabled, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(15.dp))
-                Text("全部题材与展会", Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium)
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
+                val backLabel = if (state.topic == null) "返回" else "返回专题目录"
+                MotionIconButton(onBack, Modifier.size(44.dp), enabled = active, tooltip = backLabel) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(21.dp))
+                }
+                Column((if (stacked) Modifier.weight(1f) else Modifier.width((if (roomy) 118.dp else 92.dp) * scale))
+                    .padding(end = 8.dp)) {
+                    Text("拷贝漫画", Modifier.semantics { heading() }, style = if (roomy) browseTitleStyle(20.sp, 27.sp)
+                        else browseTitleStyle(17.sp, 23.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (state.section == CopyExploreSection.CATALOG) state.selection.original?.let {
+                        Text("原作 · ${it.name}", style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                            color = colors.onSurfaceVariant, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (!stacked) sections(Modifier.width((if (roomy) 152.dp else 112.dp) * scale))
+                if (!stacked) Spacer(Modifier.weight(1f))
+                if (showCount) {
+                    Text(count, Modifier.padding(end = 12.dp).semantics { contentDescription = "已加载$count" },
+                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 1)
+                }
+                if (topics) {
+                    if (roomy) keyword(Modifier.width(232.dp * scale))
+                } else if (roomy) {
+                    MotionTabs(layout, copyLayouts, onLayout, modifier = Modifier.width(186.dp * scale),
+                        enabled = active, controlHeight = 38.dp, fullWidthIndicator = true, indicatorHeight = 32.dp,
+                        treatment = MotionTabTreatment.Soft, indicator = colors.primary.copy(alpha = .12f),
+                        foreground = colors.primary, selectedFontWeight = FontWeight.SemiBold)
+                } else CopyChoiceMenu("视图", copyLayouts, layout, active, backdrop, Modifier.size(44.dp),
+                    iconOnly = true, onChoose = onLayout)
+                MotionIconButton(onRefresh, Modifier.size(44.dp),
+                    enabled = active && !state.loading && !state.refreshing && !state.loadingMore,
+                    tooltip = "刷新当前内容") {
+                    if (state.refreshing) MotionBusyIndicator(Modifier.size(18.dp)
+                        .semantics { contentDescription = "正在刷新，保留当前内容" }, strokeWidth = 1.5.dp)
+                    else Icon(Icons.Outlined.Refresh, "刷新当前内容", Modifier.size(20.dp))
+                }
             }
-        }
-        if (state.directory.scopes.isNotEmpty()) {
-            val scopes = listOf<MangaTag?>(null) + state.directory.scopes
-            DesktopFilterOptions("漫画范围", scopes.map { it?.name ?: "全部" },
-                scopes.indexOfFirst { it?.path == selection.scope?.path }, enabled) {
-                controller.applyScopeAndOrdering(scopes[it], selection.ordering)
+            if (stacked) sections(Modifier.fillMaxWidth())
+            if (topics && !roomy) Row(Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                keyword(Modifier.weight(1f))
+                if (!showCount) Text(count, Modifier.padding(start = 8.dp).widthIn(max = 112.dp * scale),
+                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-        }
-        if (state.directory.orderings.isNotEmpty()) {
-            val options = state.directory.orderings
-            DesktopFilterOptions("排序", options.map { it.name }, options.indexOfFirst { it.path == selection.ordering },
-                enabled) { controller.applyScopeAndOrdering(selection.scope, options[it].path) }
-        }
-        selection.original?.let { DesktopIndexNote("原作 · " + it.name) }
-        if (state.directoryLoading) QuietLoading("读取分类目录…")
-        state.directoryError?.let { CopyExploreNotice("目录未更新", it, enabled && !state.directoryLoading, controller::refreshDirectory) }
-        if (selection != CopyCatalogSelection()) MotionTextButton(onClick = controller::resetFilters, enabled = enabled) {
-            Icon(Icons.Outlined.RestartAlt, null, Modifier.size(16.dp))
-            Text("重置分类筛选", Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium)
         }
     }
 }
 
 @Composable
-private fun CopyCatalogControls(
-    state: CopyExploreState,
-    controller: CopyExploreController,
-    backdrop: HazeState,
-    active: Boolean,
-    onDirectory: () -> Unit,
+private fun CopyChoiceMenu(
+    title: String, options: List<String>, current: Int, enabled: Boolean, backdrop: HazeState,
+    modifier: Modifier, iconOnly: Boolean = false, onChoose: (Int) -> Unit,
 ) {
-    var optionsOpen by remember { mutableStateOf(false) }
-    val selection = state.selection
-    var draftScope by remember { mutableStateOf(selection.scope) }
-    var draftOrdering by remember { mutableStateOf(selection.ordering) }
-    LaunchedEffect(active) { if (!active) optionsOpen = false }
+    val active = enabled && options.isNotEmpty()
+    var expanded by remember(active) { mutableStateOf(false) }
+    val caption = options.getOrNull(current) ?: title
+    val label = "$title，当前$caption"
     val colors = MaterialTheme.colorScheme
-    val controlColors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface)
-    val ordering = state.directory.orderings.firstOrNull { it.path == selection.ordering }
-    val canReset = selection != CopyCatalogSelection()
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            MotionTextButton(onDirectory, enabled = active && !optionsOpen, modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp), colors = controlColors) {
-                Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(16.dp))
-                Column(Modifier.weight(1f).padding(start = 6.dp)) {
-                    val selectedTheme = selection.theme?.name
-                    if (selectedTheme != null) Text("题材与展会", style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant)
-                    Text(selectedTheme ?: "题材与展会", style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            MotionTextButton(onClick = {
-                draftScope = selection.scope
-                draftOrdering = selection.ordering
-                optionsOpen = true
-            }, enabled = active && !optionsOpen, modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp), colors = controlColors) {
-                Icon(Icons.Outlined.Tune, null, Modifier.size(16.dp))
-                Column(Modifier.weight(1f).padding(start = 6.dp)) {
-                    Text("筛选与排序", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                    Text(listOfNotNull(selection.scope?.name ?: "全部范围", ordering?.name).joinToString(" · "),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                }
-            }
-            if (canReset) MotionIconButton(onClick = controller::resetFilters, enabled = active && !optionsOpen,
-                modifier = Modifier.size(44.dp), tooltip = "重置全部分类筛选") {
-                Icon(Icons.Outlined.RestartAlt, "重置全部分类筛选", Modifier.size(17.dp))
-            }
+    Box(modifier.semantics { stateDescription = if (expanded) "已展开" else "已收起" }) {
+        if (iconOnly) MotionIconButton({ expanded = !expanded }, enabled = active, tooltip = label) {
+            Icon(when (current) {
+                2 -> Icons.Outlined.ViewList
+                1 -> Icons.Outlined.Apps
+                else -> Icons.Outlined.GridView
+            }, label, Modifier.size(19.dp))
+        } else MotionTextButton({ expanded = !expanded }, Modifier.fillMaxWidth().heightIn(min = 44.dp)
+            .semantics { contentDescription = label }, enabled = active,
+            colors = ButtonDefaults.textButtonColors(contentColor = if (expanded) colors.primary else colors.onSurface),
+            contentPadding = PaddingValues(horizontal = 6.dp)) {
+            Text(caption, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(Icons.Outlined.ExpandMore, null, Modifier.padding(start = 3.dp).size(15.dp))
         }
-        selection.original?.let { original ->
-            Text("原作 · ${original.name}", Modifier.padding(start = 6.dp), maxLines = 2,
-                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall,
-                color = colors.onSurfaceVariant)
-        }
-        if (state.directoryLoading) Row(Modifier.fillMaxWidth().heightIn(min = 28.dp).padding(start = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            MotionBusyIndicator(Modifier.size(13.dp).semantics { contentDescription = "正在读取分类目录" },
-                color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
-            Text("读取分类目录", Modifier.padding(start = 7.dp), style = MaterialTheme.typography.labelSmall,
-                color = colors.onSurfaceVariant)
-        }
-        state.directoryError?.let { message ->
-            CopyExploreNotice("分类目录未更新", message, active && !state.directoryLoading,
-                onRetry = controller::refreshDirectory)
+        AnchoredActionMenu(expanded, options.mapIndexed { index, option ->
+            ActionMenuEntry(option, selected = index == current) { if (active && index != current) onChoose(index) }
+        }, onDismiss = { expanded = false }, backdrop = backdrop)
+    }
+}
+
+@Composable
+private fun CopyCatalogControls(
+    state: CopyExploreState, controller: CopyExploreController, backdrop: HazeState, active: Boolean,
+    inset: Dp, onDirectory: () -> Unit,
+) {
+    val selection = state.selection
+    val colors = MaterialTheme.colorScheme
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val ordinary = remember(state.directory.themes, state.themes) {
+        (state.directory.themes.asSequence() + state.themes.asSequence())
+            .filter { it.path.isNotBlank() && it.name.isNotBlank() && copyConventionNumber(it) == null }
+            .distinctBy { it.path }.take(11).toList()
+    }
+    val scopes = remember(state.directory.scopes) { listOf<MangaTag?>(null) + state.directory.scopes }
+    val orders = state.directory.orderings
+    val changed = selection != CopyCatalogSelection()
+    val menus: @Composable RowScope.(Boolean) -> Unit = { stretch ->
+        val width = if (stretch) Modifier.weight(1f) else Modifier.width(104.dp * scale)
+        CopyChoiceMenu("漫画范围", scopes.map { it?.name ?: "全部范围" },
+            scopes.indexOfFirst { it?.path == selection.scope?.path }, active && scopes.size > 1,
+            backdrop, width) { controller.applyScopeAndOrdering(scopes[it], selection.ordering) }
+        CopyChoiceMenu("排序", orders.map { it.name }, orders.indexOfFirst { it.path == selection.ordering },
+            active, backdrop, width) { controller.applyScopeAndOrdering(selection.scope, orders[it].path) }
+        MotionIconButton(controller::resetFilters, Modifier.size(44.dp), enabled = active && changed,
+            tooltip = "重置全部分类筛选") {
+            Icon(Icons.Outlined.RestartAlt, "重置全部分类筛选", Modifier.size(18.dp),
+                tint = if (changed) colors.primary else colors.onSurface.copy(alpha = .32f))
         }
     }
-    MotionDialog(visible = optionsOpen && active, onDismissRequest = { optionsOpen = false },
-        maximumWidth = 420.dp) {
-        BoxWithConstraints {
-            val panelHeight = maxHeight.coerceAtMost(560.dp)
-            FloatingPanel(Modifier.fillMaxWidth().heightIn(max = panelHeight), backdrop, cornerRadius = 24.dp) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = inset)) {
+        val stacked = maxWidth < 554.dp * scale
+        Column {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                BoxWithConstraints(Modifier.weight(1f)) {
+                    val directoryWidth = 126.dp * scale
+                    val slots = ((maxWidth - directoryWidth) / (68.dp * scale)).toInt().coerceIn(0, 12)
+                    val theme = selection.theme
+                    val choices: List<MangaTag?> = remember(ordinary, theme, slots) {
+                        if (slots < 2) emptyList() else {
+                            val first = ordinary.take(slots - 1)
+                            val tags = if (theme == null || first.any { it.path == theme.path }) first
+                                else first.take(slots - 2) + theme
+                            listOf<MangaTag?>(null) + tags
+                        }
+                    }
+                    val quick = choices.size > 1
+                    val moreWidth = if (quick) directoryWidth else maxWidth
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("筛选与排序", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        MotionIconButton(onClick = { optionsOpen = false }, enabled = optionsOpen && active,
-                            modifier = Modifier.size(44.dp), tooltip = "关闭筛选") {
-                            Icon(Icons.Outlined.Close, "关闭筛选", Modifier.size(18.dp))
+                        if (quick) MotionTabs(choices.indexOfFirst { it?.path == theme?.path }.coerceAtLeast(0),
+                            choices.map { it?.name ?: "全部" },
+                            { controller.selectTheme(choices[it]) },
+                            modifier = Modifier.width(68.dp * scale * choices.size), enabled = active,
+                            controlHeight = 44.dp, fontSize = 13.sp, fullWidthIndicator = true, indicatorHeight = 32.dp,
+                            treatment = MotionTabTreatment.Soft, foreground = colors.primary,
+                            indicator = colors.primary.copy(alpha = .11f), selectedFontWeight = FontWeight.SemiBold)
+                        val label = if (quick) "更多题材与展会" else theme?.name ?: "题材与展会"
+                        MotionTextButton(onDirectory, Modifier.width(moreWidth)
+                            .heightIn(min = 44.dp).semantics {
+                                contentDescription = "全部题材与展会，当前${theme?.name ?: "不限题材"}"
+                            }, enabled = active, colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant),
+                            contentPadding = PaddingValues(horizontal = 4.dp)) {
+                            Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.width(4.dp))
+                            if (state.directoryLoading) MotionBusyIndicator(Modifier.size(15.dp)
+                                .semantics { contentDescription = "正在读取分类目录" }, strokeWidth = 1.5.dp)
+                            else Icon(Icons.Outlined.ExpandMore, null, Modifier.size(15.dp))
                         }
-                    }
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                        Text("漫画范围", Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.labelMedium)
-                        Column(Modifier.selectableGroup()) {
-                            RankingMenuChoice("全部范围", draftScope == null, optionsOpen && active) { draftScope = null }
-                            state.directory.scopes.forEach { scope ->
-                                RankingMenuChoice(scope.name, scope.path == draftScope?.path, optionsOpen && active) {
-                                    draftScope = scope
-                                }
-                            }
-                        }
-                        Text("排序", Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.labelMedium)
-                        Column(Modifier.selectableGroup()) {
-                            state.directory.orderings.forEach { option ->
-                                RankingMenuChoice(option.name, option.path == draftOrdering, optionsOpen && active) {
-                                    draftOrdering = option.path
-                                }
-                            }
-                        }
-                        if (state.directoryLoading) Text("正在读取目录", Modifier.padding(vertical = 8.dp),
-                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                        else if (state.directoryError != null || state.directory.orderings.isEmpty())
-                            CopyExploreNotice("目录选项未载入", state.directoryError ?: "暂未读取到排序选项",
-                                optionsOpen && active, onRetry = controller::refreshDirectory)
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        MotionTextButton(onClick = { optionsOpen = false }, enabled = optionsOpen && active,
-                            colors = controlColors) { Text("取消") }
-                        MotionTextButton(onClick = {
-                            controller.applyScopeAndOrdering(draftScope, draftOrdering)
-                            optionsOpen = false
-                        }, enabled = optionsOpen && active && (draftScope?.path != selection.scope?.path ||
-                            draftOrdering != selection.ordering), colors = controlColors) { Text("应用") }
                     }
                 }
+                if (!stacked) menus(false)
             }
+            if (stacked) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { menus(true) }
+            val directoryIssue = state.directoryError ?: when {
+                state.directoryLoading -> null
+                orders.isEmpty() -> "暂未读取到排序选项"
+                scopes.size == 1 -> "暂未读取到漫画范围"
+                else -> null
+            }
+            if (directoryIssue != null) CopyExploreNotice("目录未更新", directoryIssue,
+                active && !state.directoryLoading, controller::refreshDirectory)
+        }
+    }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun CopyCompactRow(
+    manga: Manga, repository: MangaRepository, placement: String, saved: Boolean, onOpen: () -> Unit, onManage: () -> Unit,
+) {
+    val interaction = remember(manga.id) { MutableInteractionSource() }
+    val transition = LocalMangaCoverTransition.current
+    Row(Modifier.fillMaxWidth().catalogueRowFeedback(interaction).browseIntentWarmup(manga, repository, interaction)
+        .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
+            onClickLabel = "查看${manga.title}", onLongClickLabel = "漫画操作", onLongClick = onManage, onClick = {
+                transition?.select?.invoke(MangaCoverKey(manga.id, placement))
+                onOpen()
+            })
+        .motionPress(interaction).padding(vertical = 8.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        MangaCover(manga, repository, Modifier.size(64.dp, 94.dp).mangaSharedCover(manga.id, placement).mangaCoverCard(7.dp))
+        Column(Modifier.weight(1f).padding(end = if (platformKind == PlatformKind.DESKTOP) 36.dp else 0.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            DesktopCardTitle(manga.title, saved, 16.sp, 22.sp)
+            if (manga.authors.isNotEmpty()) DesktopIndexNote(manga.authors.take(3).joinToString(" / "))
+            if (manga.latestChapter.isNotBlank()) DesktopIndexNote(manga.latestChapter)
+            MangaMetricBadges(manga, compact = true, plain = true, showMore = false)
         }
     }
 }
@@ -694,7 +718,7 @@ private fun CopyTopicRow(topic: CopyTopic, repository: MangaRepository, active: 
 }
 
 @Composable
-private fun CopyTopicHeading(topic: CopyTopic, repository: MangaRepository, active: Boolean, titleInHeader: Boolean) {
+private fun CopyTopicHeading(topic: CopyTopic, repository: MangaRepository, active: Boolean) {
     val colors = MaterialTheme.colorScheme
     val description = remember(topic.intro, topic.brief) { copyTopicPlainText(topic.intro.ifBlank { topic.brief }) }
     var expanded by rememberSaveable(topic.path) { mutableStateOf(false) }
@@ -707,7 +731,7 @@ private fun CopyTopicHeading(topic: CopyTopic, repository: MangaRepository, acti
             Column(Modifier.animateContentSize(if (motion)
                 spring(MangaMotion.NavigationDamping, MangaMotion.GestureStiffness) else snap()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!titleInHeader) Text(topic.title, style = browseTitleStyle(25.sp, 32.sp))
+                Text(topic.title, Modifier.semantics { heading() }, style = browseTitleStyle(23.sp, 30.sp))
                 if (description.isNotBlank()) Text(description, style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant, maxLines = if (expanded) Int.MAX_VALUE else 3,
                     overflow = TextOverflow.Ellipsis,
@@ -792,7 +816,8 @@ private fun CopyExploreNotice(title: String, message: String, enabled: Boolean, 
                 Icon(Icons.Outlined.Refresh, "重试", Modifier.size(17.dp))
             }
         }
-        if (expanded) Text(message, Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        if (expanded) Text(message, Modifier.heightIn(max = 86.dp).verticalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 4.dp),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

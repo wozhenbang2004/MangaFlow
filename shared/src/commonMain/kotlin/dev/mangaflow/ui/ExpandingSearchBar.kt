@@ -112,6 +112,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.glass.GlassFinish
 import dev.mangaflow.ui.glass.LocalGlassFinish
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionFocusVisible
@@ -158,8 +159,8 @@ internal fun ExpandingSearchBar(
 ) {
     val access = LocalGlassAccessibilitySettings.current
     val finish = LocalGlassFinish.current
-    val motion = LocalMotionEnabled.current && !access.reduceTransparency && !access.increaseContrast &&
-        finish != GlassFinish.SOLID
+    val motion = LocalMotionEnabled.current && !LocalTouchExplorationEnabled.current &&
+        !access.reduceTransparency && !access.increaseContrast && finish != GlassFinish.SOLID
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     val density = LocalDensity.current

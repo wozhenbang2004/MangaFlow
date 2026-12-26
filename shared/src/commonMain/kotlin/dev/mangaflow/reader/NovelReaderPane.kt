@@ -92,6 +92,9 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -214,7 +217,15 @@ private enum class NovelInspector { SETTINGS, SEARCH, BOOKMARKS }
 
 private data class NovelFindMatch(val index: Int, val start: Int)
 
-private data class NovelFindResults(val query: String, val matches: List<NovelFindMatch>)
+private data class NovelFindResults(val query: String, val matches: List<NovelFindMatch>) {
+    fun neighbour(position: Int, backwards: Boolean): NovelFindMatch? {
+        if (matches.isEmpty()) return null
+        val found = matches.binarySearchBy(position) { it.index }
+        val insertion = if (found < 0) -found - 1 else found
+        return if (backwards) matches.getOrNull(insertion - 1) ?: matches.last()
+            else matches.getOrNull(if (found < 0) insertion else found + 1) ?: matches.first()
+    }
+}
 
 private data class NovelFindOrigin(
     val readingBlock: Int,
@@ -535,6 +546,12 @@ private fun NovelChapterReadingSurface(
         inspector = null
         goToBlock(index)
     }
+    val currentFind = found?.takeIf { it.query == needle && needle.isNotEmpty() }
+    fun visitMatch(backwards: Boolean) {
+        val match = currentFind?.neighbour(readingBlock, backwards) ?: return
+        controlsVisible = true
+        jumpTo(match.index, fromSearch = true)
+    }
     fun returnToSearchStart() {
         val origin = returnAfterFind ?: return
         inspector = null
@@ -607,7 +624,12 @@ private fun NovelChapterReadingSurface(
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(paper).onPreviewKeyEvent { event ->
-        if (desktop && event.key == Key.Escape && inspector != null && selectedImage == null) {
+        if (keyboardReading && event.key == Key.F3 && !event.isCtrlPressed && !event.isAltPressed &&
+            !event.isMetaPressed && selectedImage == null && pendingSeek == null && pendingFindReturn == null &&
+            (inspector == null || inspector == NovelInspector.SEARCH) && !currentFind?.matches.isNullOrEmpty()) {
+            if (event.type == KeyEventType.KeyUp) visitMatch(event.isShiftPressed)
+            true
+        } else if (desktop && event.key == Key.Escape && inspector != null && selectedImage == null) {
             if (event.type == KeyEventType.KeyUp) dismissLayer()
             true
         } else false
@@ -813,9 +835,12 @@ private fun NovelChapterReadingSurface(
                             ReaderDockGroups(spreadChrome, Modifier.motionInputGate(interactive).readerControlContact(chromeContacts),
                                 progress = {
                                     BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                        val cycleMatches = returnAfterFind != null && (currentFind?.matches?.size ?: 0) > 1 &&
+                                            maxWidth >= 272.dp * scale
+                                        // Keep a usable scrub target between the counter and the match buttons.
                                         val showPosition = document.blocks.isNotEmpty() &&
-                                            (lastIndex == 0 || maxWidth >= 184.dp * scale)
-                                        val showReturnLabel = maxWidth >= 368.dp * scale
+                                            (lastIndex == 0 || maxWidth >= (if (cycleMatches) 380.dp else 184.dp) * scale)
+                                        val showReturnLabel = maxWidth >= (if (cycleMatches) 472.dp else 368.dp) * scale
                                         val counterWidth = maxWidth * .36f
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                             if (showPosition) {
@@ -838,10 +863,20 @@ private fun NovelChapterReadingSurface(
                                                     interactions = seekInteraction,
                                                     valueLabel = { "${it.roundToInt() + 1} / ${lastIndex + 1}" })
                                             }
+                                            if (cycleMatches) {
+                                                val canCycle = interactive && pendingSeek == null && pendingFindReturn == null && inspector == null
+                                                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一处匹配", canCycle) {
+                                                    visitMatch(true)
+                                                }
+                                                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一处匹配", canCycle) {
+                                                    visitMatch(false)
+                                                }
+                                            }
                                             if (returnAfterFind != null) {
-                                                if (showReturnLabel) MotionTextButton(onClick = ::returnToSearchStart, enabled = interactive) {
+                                                val canReturn = interactive && pendingSeek == null && pendingFindReturn == null && inspector == null
+                                                if (showReturnLabel) MotionTextButton(onClick = ::returnToSearchStart, enabled = canReturn) {
                                                     Text("返回查找前", maxLines = 1)
-                                                } else NovelReaderAction(Icons.Outlined.Undo, "返回查找前", interactive,
+                                                } else NovelReaderAction(Icons.Outlined.Undo, "返回查找前", canReturn,
                                                     onClick = ::returnToSearchStart)
                                             }
                                         }
@@ -1022,28 +1057,34 @@ private fun NovelFindPanel(
                 true
             })
         val finding = rememberDelayedBusy(query.isNotBlank() && results == null)
+        val matchNumber = remember(results, position) {
+            results?.matches?.binarySearchBy(position) { it.index }?.takeIf { it >= 0 }?.plus(1)
+        }
         val summary = when {
             query.isBlank() -> "输入关键词，查找本章的文字内容"
             results == null -> if (finding) "正在查找" else ""
             results.matches.isEmpty() -> "本章没有匹配的段落"
+            matchNumber != null -> "当前第 $matchNumber 处 · 共 ${results.matches.size} 段"
             else -> "匹配到 ${results.matches.size} 段"
         }
         val matches = results?.matches.orEmpty()
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(summary, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.weight(1f).padding(horizontal = 4.dp, vertical = 4.dp))
-            if (matches.isNotEmpty()) {
-                val location = matches.binarySearchBy(position) { it.index }
-                val insertion = if (location < 0) -location - 1 else location
-                val before = matches.getOrNull(insertion - 1) ?: matches.last()
-                val after = matches.getOrNull(if (location < 0) insertion else location + 1) ?: matches.first()
-                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一处匹配", active) { onJump(before.index) }
-                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一处匹配", active) { onJump(after.index) }
+            if (results != null && matches.isNotEmpty()) {
+                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一处匹配", active) {
+                    results.neighbour(position, true)?.let { onJump(it.index) }
+                }
+                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一处匹配", active) {
+                    results.neighbour(position, false)?.let { onJump(it.index) }
+                }
             }
         }
         if (results != null && results.matches.isNotEmpty()) {
             val list = rememberLazyListState()
-            LaunchedEffect(results.query) { list.scrollToItem(0) }
+            LaunchedEffect(results.query) {
+                list.scrollToItem((matchNumber ?: 1) - 1)
+            }
             LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = list,
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 items(results.matches, key = { it.index }) { match ->

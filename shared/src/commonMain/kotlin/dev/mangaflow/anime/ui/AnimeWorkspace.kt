@@ -123,7 +123,7 @@ private fun AnimeDiscoveryTab.isBroadcastTab(): Boolean =
     this == AnimeDiscoveryTab.CALENDAR || this == AnimeDiscoveryTab.SEASON
 
 private sealed interface AnimeRecentChoice {
-    data class Resume(val subjectId: String) : AnimeRecentChoice
+    data class Resume(val subjectId: String, val episodeId: String) : AnimeRecentChoice
     data object FullHistory : AnimeRecentChoice
 }
 
@@ -305,6 +305,13 @@ private fun AnimeWorkspaceContent(
     var recheckRequest by remember { mutableStateOf<AnimeTrackingReview?>(null) }
     val playing = !compactPlayback && (state.playbackTarget != null || state.resolving ||
         playbackPhase != AnimePlayerPhase.IDLE && playbackPhase != AnimePlayerPhase.RELEASED)
+    // Entering the player can unmount the search shell before its animation reports a final frame.
+    LaunchedEffect(playing) {
+        if (playing) {
+            searchPresent = false
+            searchForeground = null
+        }
+    }
     val browseVisitState = remember(controller) { mutableStateOf<AnimePlayerBrowseVisit?>(null) }
     val browseRequestState = remember(controller) { mutableIntStateOf(0) }
     var playbackBrowseVisit by browseVisitState
@@ -343,8 +350,11 @@ private fun AnimeWorkspaceContent(
     // Keep that row mounted from the first open frame until the last exit frame.
     val searchMounted = searchExpanded || searchPresent
     val nestedRoute = route.depth > 0 || directoryDetailOpen
-    val nestedBack = active && (nestedRoute || overlayVisible || searchMounted)
-    val nestedContent = active && (nestedRoute || (overlayVisible && !searchMounted))
+    val findingInLibrary = pane == AnimeWorkspacePane.LIBRARY && libraryViewState.searchQuery != null
+    val nestedBack = active && (nestedRoute || overlayVisible || searchMounted || findingInLibrary)
+    // Dialogs and search own Back, but none of them replaces the root route.
+    // Removing the navigation row during a dialog-to-search handoff moves the entire content area.
+    val nestedContent = active && nestedRoute
     LaunchedEffect(nestedBack) { nestedBackChange(nestedBack) }
     LaunchedEffect(nestedContent) { nestedContentChange(nestedContent) }
     DisposableEffect(controller) {
@@ -439,6 +449,14 @@ private fun AnimeWorkspaceContent(
                 return@LaunchedEffect
             }
             if (pendingSearchRestore != null) return@LaunchedEffect
+            if (route.depth == 0 && !overlayVisible) {
+                // Preserve the directory, scroll position and any mini player beneath the overlay.
+                // This is the same operation as tapping the inline magnifier on compact screens.
+                focusSearchInput = true
+                tagSearchMode = false
+                searchExpanded = true
+                return@LaunchedEffect
+            }
             layoutFullscreen = false
             if (controller.minimizePlayback()) browseWithMini = true
             else controller.closeDetail()
@@ -801,6 +819,7 @@ private fun AnimeWorkspaceContent(
         selectDiscovery(selected)
     }
     fun selectLibrary(history: Boolean = false) {
+        libraryViewState.searchQuery = null
         directoryOpen = false
         tab = 1
         if (history) libraryViewState.filter = 2
@@ -835,6 +854,7 @@ private fun AnimeWorkspaceContent(
             playing -> closePlayback()
             route.depth == 1 -> exitEpisodeSearch.value?.invoke() ?: returnFromDetail()
             directoryOpen -> returnFromDirectory()
+            findingInLibrary -> libraryViewState.searchQuery = null
             baseDestination != AnimeWorkspaceDestination.HOME -> selectDiscovery(AnimeDiscoveryTab.HOME)
         }
     }
@@ -876,6 +896,7 @@ private fun AnimeWorkspaceContent(
                 openDirectory()
             }
             AnimeWorkspaceDestination.LIBRARY, AnimeWorkspaceDestination.HISTORY -> {
+                libraryViewState.searchQuery = null
                 directoryOpen = false
                 tab = 1
                 libraryViewState.filter = if (destination == AnimeWorkspaceDestination.HISTORY) 2 else 1
@@ -1013,12 +1034,7 @@ private fun AnimeWorkspaceContent(
                             val desktopBar = platformKind == PlatformKind.DESKTOP && !navigationVisible && !artworkHeader
                             val stackDesktopTabs = workspaceTabs && !navigationVisible &&
                                 (headerRoom < tabsWidth || desktopBar && headerRoom < tabsWidth + 100.dp * fontScale)
-                            val controlsAlpha = {
-                                // The desktop trigger is in the navigation row. Its overlay
-                                // borrows the history button's slot without moving that button.
-                                if (desktopSectionNavigation && searchMounted) 0f
-                                else 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f)
-                            }
+                            val controlsAlpha = { 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
                             val returnLabel = when {
                                 shown.depth == 0 && directoryDetailOpen -> "返回片源目录"
                                 rankingPage -> "返回发现"
@@ -1079,7 +1095,11 @@ private fun AnimeWorkspaceContent(
                                         Row(Modifier.heightIn(min = 44.dp)
                                             .motionInputGate(rootActive),
                                             verticalAlignment = Alignment.CenterVertically) {
-                                            MotionIconButton(modifier = Modifier.size(44.dp), enabled = rootActive,
+                                            // Only this slot overlaps the desktop search trigger. Let the title
+                                            // and remaining controls fade in sync with the actual search reveal.
+                                            MotionIconButton(modifier = Modifier.size(44.dp).graphicsLayer {
+                                                alpha = if (desktopSectionNavigation && searchMounted) 0f else 1f
+                                            }, enabled = rootActive,
                                                 tooltip = "最近观看", onClick = {
                                                     pendingRecentChoice = null
                                                     recentWatchingOpen = true
@@ -1237,7 +1257,7 @@ private fun AnimeWorkspaceContent(
                         (search.indexOnly != matchingReference || search.catalogProvider != catalogProvider)) submitSearch(search.query)
                 }
                 if (inputActive && ownsResults) {
-                    val keys = remember(search.groups) { search.groups.map { it.key } }
+                    val firstKey = search.groups.firstOrNull()?.key
                     LaunchedEffect(searchScroll) {
                         snapshotFlow { searchScroll.isScrollInProgress }.collect { scrolling ->
                             if (scrolling) followSearchStart = false
@@ -1245,7 +1265,7 @@ private fun AnimeWorkspaceContent(
                     }
                     // The ordinary manga search follows incrementally inserted exact hits only
                     // while the reader has not deliberately taken over the viewport.
-                    LaunchedEffect(keys, followSearchStart) {
+                    LaunchedEffect(firstKey, search.query, followSearchStart) {
                         if (followSearchStart && !searchScroll.isScrollInProgress) searchScroll.requestScrollToItem(0)
                     }
                 }
@@ -1256,20 +1276,23 @@ private fun AnimeWorkspaceContent(
                     enabled = !desktop && canPage, loading = search.searchLoadingMore,
                     canScrollForward = { searchScroll.canScrollForward }, onLoadMore = controller::loadMoreCatalog,
                     actionLabel = "加载更多番剧")
+                val trailingKeys = remember(desktop, search.groups) {
+                    if (desktop) search.groups.takeLast(4).map { it.key }.toSet() else emptySet()
+                }
                 if (desktop) AnimeBrowsePagination(
                     key = listOf(search.query, search.catalogProvider, search.indexOnly), refreshKey = Unit,
                     itemCount = search.groups.size, enabled = canPage && !search.grouping && !search.searchLoadingFirst,
                     nearEnd = {
                         val info = searchScroll.layoutInfo
-                        val trailingKeys = search.groups.takeLast(4).map { it.key }.toSet()
-                        info.visibleItemsInfo.any { it.key in trailingKeys } &&
-                            (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 5
+                        (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 5 &&
+                            info.visibleItemsInfo.any { it.key in trailingKeys }
                     }, onMore = controller::loadMoreCatalog)
                 BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = height)) {
                 val searchScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val twoColumns = mediaSearchFitsTwoColumns(maxWidth, height, searchScale)
-                val historyBySubject = remember(state.library, state.libraryReadUnavailable, matchingReference) {
-                    if (state.libraryReadUnavailable || matchingReference) emptyMap()
+                val needHistory = ownsResults && !matchingReference && !state.libraryReadUnavailable && search.groups.isNotEmpty()
+                val historyBySubject = remember(state.library, needHistory) {
+                    if (!needHistory) emptyMap()
                     else state.library.asSequence()
                         .filter { it.resume?.belongsToWatchHistory(it.subject.id) == true }
                         .associateBy { it.subject.id }
@@ -1314,7 +1337,8 @@ private fun AnimeWorkspaceContent(
                                     if (desktop) searchFocus?.field?.requestFocus() else releaseSearchInput()
                                     query = keyword
                                     submitSearch(keyword)
-                                }, onClear = controller::clearSearchHistory)
+                                }, onClear = controller::clearSearchHistory,
+                                onRemove = controller::removeSearchHistory)
                         }
                         !ownsResults -> item(key = "search-awaiting-scope") {
                             AnimeDiscoveryLoading("正在查找番剧")
@@ -1373,7 +1397,11 @@ private fun AnimeWorkspaceContent(
 
     if (recentWatchingOpen) AnimeRecentWatchingSheet(state.library, state.libraryReadUnavailable, backdrop,
         continuationLabel = { entry -> animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id)) },
-        onChoose = { if (pendingRecentChoice == null) pendingRecentChoice = AnimeRecentChoice.Resume(it.subject.id) },
+        onChoose = { entry ->
+            val progress = entry.resume
+            if (pendingRecentChoice == null && progress != null && progress.belongsToWatchHistory(entry.subject.id))
+                pendingRecentChoice = AnimeRecentChoice.Resume(entry.subject.id, progress.episodeId)
+        },
         onOpenHistory = { if (pendingRecentChoice == null) pendingRecentChoice = AnimeRecentChoice.FullHistory },
         onDismiss = {
             val choice = pendingRecentChoice
@@ -1382,8 +1410,12 @@ private fun AnimeWorkspaceContent(
             if (active && route.depth == 0) when (choice) {
                 is AnimeRecentChoice.Resume -> {
                     val live = controller.state.value
-                    if (!live.libraryReadUnavailable)
-                        live.library.firstOrNull { it.subject.id == choice.subjectId }?.let(::resume)
+                    val current = live.library.firstOrNull { it.subject.id == choice.subjectId }
+                    val progress = current?.resume
+                    if (!live.libraryReadUnavailable && current != null && progress != null &&
+                        progress.episodeId == choice.episodeId && progress.belongsToWatchHistory(choice.subjectId)) {
+                        resume(current)
+                    } else PlatformNotices.show("观看记录已变化，请重新选择。")
                 }
                 AnimeRecentChoice.FullHistory -> selectLibrary(history = true)
                 null -> Unit

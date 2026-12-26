@@ -5,6 +5,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -24,6 +25,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -94,10 +99,24 @@ internal fun AnimePaneChoice(label: String, selected: Boolean, onSelect: () -> U
     count: String? = null, detail: String? = null, enabled: Boolean = true) {
     val colors = MaterialTheme.colorScheme
     val input = remember { MutableInteractionSource() }
-    val fill = animateColorAsState(if (selected) colors.primary.copy(alpha = .095f) else Color.Transparent,
-        if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(), label = "anime-pane-choice")
-    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(11.dp))
-        .drawBehind { drawRect(fill.value) }
+    val hovered = input.collectIsHoveredAsState()
+    val motion = LocalMotionEnabled.current
+    val fill = animateColorAsState(when {
+        selected -> colors.primary.copy(alpha = .12f)
+        enabled && hovered.value -> colors.onSurface.copy(alpha = .065f)
+        else -> Color.Transparent
+    },
+        if (motion) tween(MangaMotion.Quick) else snap(), label = "anime-pane-choice")
+    val marker = animateColorAsState(if (selected) colors.primary else colors.primary.copy(alpha = 0f),
+        if (motion) tween(MangaMotion.Quick) else snap(), label = "anime-pane-marker")
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+        .drawBehind {
+            drawRect(fill.value)
+            val width = 3.dp.toPx()
+            val x = if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - width
+            drawRoundRect(marker.value, Offset(x, size.height * .26f), Size(width, size.height * .48f),
+                CornerRadius(width / 2f))
+        }
         .selectable(selected, interactionSource = input, indication = null, enabled = enabled,
             role = Role.Tab, onClick = onSelect)
         .motionPress(input, enabled, pressedScale = .985f).padding(horizontal = 9.dp, vertical = 7.dp),

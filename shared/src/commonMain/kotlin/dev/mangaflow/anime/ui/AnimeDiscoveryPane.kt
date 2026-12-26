@@ -305,6 +305,10 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 AnimeHomeCatalogueHeader(query, backdrop, contentActive, refreshing = feed?.loading == true && feed.items.isNotEmpty(),
                     onOrder = { controller.configureDiscovery(AnimeDiscoveryTab.HOME, query.copy(order = it)) },
+                    onResetScope = {
+                        controller.configureDiscovery(AnimeDiscoveryTab.HOME,
+                            query.withTags(emptyList()).copy(year = null, season = null, region = "", format = null))
+                    },
                     onFilter = { showFilters = true },
                     gridActions = {
                         AnimeCatalogueGridActions(gridWidth, state.discoveryColumns, backdrop, contentActive,
@@ -322,10 +326,11 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
 @Composable
 private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeState, active: Boolean,
     refreshing: Boolean, onOrder: (AnimeDiscoveryOrder) -> Unit, onFilter: () -> Unit,
+    onResetScope: () -> Unit,
     gridActions: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val restrictions = animeHomeScope(query)
-    val orders = animeDiscoveryOrders(AnimeDiscoveryProvider.DOUBAN)
+    val restrictions = remember(query) { animeHomeScope(query) }
+    val orders = remember { animeDiscoveryOrders(AnimeDiscoveryProvider.DOUBAN) }
     fun title(order: AnimeDiscoveryOrder): String = when (order) {
         AnimeDiscoveryOrder.NEWEST -> "最近上架"
         AnimeDiscoveryOrder.SCORE -> "高分番剧"
@@ -362,7 +367,22 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
                     filterLabel, Modifier.size(19.dp), tint = colors.onSurfaceVariant)
             }
         }
-        if (restrictions.isNotBlank()) AnimeQuietLabel(restrictions, Modifier.padding(bottom = 2.dp))
+        if (restrictions.isNotBlank()) Row(Modifier.fillMaxWidth()
+            .background(colors.secondaryContainer, RoundedCornerShape(16.dp)),
+            verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
+                .clickable(enabled = active, role = Role.Button, onClickLabel = "调整番剧筛选", onClick = onFilter)
+                .heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Outlined.FilterAlt, null, Modifier.size(17.dp), tint = colors.onSecondaryContainer)
+                Text(restrictions, style = MaterialTheme.typography.labelLarge, color = colors.onSecondaryContainer,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            MotionIconButton(onClick = onResetScope, enabled = active, modifier = Modifier.size(44.dp),
+                tooltip = "清除筛选，保留排序") {
+                Icon(Icons.Outlined.Close, "清除筛选，保留排序", Modifier.size(18.dp), tint = colors.onSecondaryContainer)
+            }
+        }
     }
 }
 

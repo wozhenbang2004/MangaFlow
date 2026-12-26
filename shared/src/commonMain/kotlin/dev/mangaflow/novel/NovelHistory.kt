@@ -8,6 +8,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.ui.semantics.selected
+import dev.mangaflow.ui.searchMatchText
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -52,18 +56,28 @@ internal fun NovelHistory(
     onResume: (NovelCheckpoint) -> Unit, onRemove: (NovelBook) -> Unit,
 ) {
     var scope by rememberSaveable { mutableIntStateOf(if (library.progress.isEmpty() && library.bookmarks.isNotEmpty()) 2 else 0) }
+    fun historyKey(book: NovelBook, chapter: NovelChapter): String {
+        val owner = book.key.homeResumeKey()
+        return "${owner.length}:$owner${chapter.id.length}:${chapter.id}"
+    }
     val records = remember(scope, library.progress, library.chapterProgress, library.bookmarks) {
         if (scope == 2) library.bookmarks.map {
-            NovelHistoryItem("b/" + it.book.key.homeResumeKey() + "/" + it.chapter.id + "/" + it.blockIndex,
+            NovelHistoryItem("b/" + historyKey(it.book, it.chapter) + "/" + it.blockIndex,
                 it.book, it.chapter, it.blockIndex, it.savedAt, bookmark = it)
         } else (if (scope == 1) library.chapterProgress else library.progress).map {
             val prefix = if (scope == 1) "c/" else "h/"
-            NovelHistoryItem(prefix + it.book.key.homeResumeKey() + "/" + it.chapter.id,
+            NovelHistoryItem(prefix + historyKey(it.book, it.chapter),
                 it.book, it.chapter, it.blockIndex, it.updatedAt, point = it)
         }
     }
-    val results = rememberReadingMatches(records, terms, keepPrevious = false) {
+    var savedOnly by rememberSaveable { mutableStateOf(false) }
+    val saved = remember(library.saved) { library.saved.mapTo(hashSetOf()) { it.key } }
+    val highlight = remember(terms) { terms.joinToString(" ") }
+    val matches = rememberReadingMatches(records, terms, keepPrevious = false) {
         it.book.searchFields(sourceLabel(it.book.sourceId), it.chapter)
+    }
+    val results = if (!savedOnly) matches else remember(matches, saved) {
+        matches?.filter { it.book.key in saved }
     }
     val today = localToday()
     val days = remember(results, today) {
@@ -76,7 +90,7 @@ internal fun NovelHistory(
     val chapterList = rememberLazyListState()
     val bookmarkList = rememberLazyListState()
     val list = when {
-        terms.isNotEmpty() -> key(scope, terms) { rememberLazyListState() }
+        terms.isNotEmpty() || savedOnly -> key(scope, terms, savedOnly) { rememberLazyListState() }
         scope == 0 -> recentList
         scope == 1 -> chapterList
         else -> bookmarkList
@@ -84,11 +98,19 @@ internal fun NovelHistory(
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     Column(Modifier.fillMaxSize()) {
-        NovelCollectionBar(listOf("最近", "章节", "书签"), scope, { scope = it }, inset)
+        NovelCollectionBar(listOf("最近", "章节", "书签"), scope, { scope = it }, inset) {
+            val label = if (savedOnly) "取消仅看书架作品" else "仅看书架作品"
+            MotionIconButton({ savedOnly = !savedOnly }, Modifier.size(44.dp).semantics { selected = savedOnly }, tooltip = label) {
+                Icon(if (savedOnly) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder, label, Modifier.size(20.dp),
+                    tint = if (savedOnly) colors.primary else colors.onSurfaceVariant)
+            }
+        }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).paneChange(scope), contentAlignment = Alignment.Center) {
             val wide = maxWidth >= 550.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
             when {
                 results == null -> QuietLoading("正在查找阅读记录")
+                results.isEmpty() && savedOnly -> EmptyMessage("没有匹配的书架作品",
+                    "可保留当前查找条件，查看所有作品。", "查看全部") { savedOnly = false }
                 results.isEmpty() && terms.isNotEmpty() -> NovelNoMatches(clear)
                 results.isEmpty() && scope == 2 -> EmptyMessage("还没有书签", "阅读时添加书签，就能从这里回到原文。")
                 results.isEmpty() -> EmptyMessage("还没有阅读记录", "读过的作品和章节会按日期显示在这里。")
@@ -138,10 +160,11 @@ internal fun NovelHistory(
                                             color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
                                         NovelCover(book, Modifier.size(size, size * 1.48f).mangaCoverCard(8.dp, 4.dp), miniature = true)
                                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Text(book.title, style = if (wide) MaterialTheme.typography.titleMedium
+                                            Text(searchMatchText(book.title, highlight, colors.primary), style = if (wide) MaterialTheme.typography.titleMedium
                                                 else MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
                                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                            Text(novelChapterLocation(row.chapter, row.position), color = colors.primary,
+                                            Text(searchMatchText(novelChapterLocation(row.chapter, row.position), highlight, colors.primary),
+                                                color = if (highlight.isBlank()) colors.primary else colors.onSurface,
                                                 style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                             Text(listOf(if (wide) book.author else time, sourceLabel(book.sourceId))
                                                 .filter(String::isNotBlank).joinToString(" · "),

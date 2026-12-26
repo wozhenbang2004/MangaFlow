@@ -43,6 +43,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import dev.mangaflow.ui.motion.LocalMotionSheetAcceptsCallbacks
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -279,11 +281,13 @@ internal fun NovelWenkuShelfSheet(
     val books = remember(outcome) { outcome?.getOrNull().orEmpty().distinctBy(NovelBook::key) }
     val filtered = remember(books, query) {
         val term = query.trim()
-        if (term.isEmpty()) books else books.filter { it.title.contains(term, true) }
+        if (term.isEmpty()) books else books.filter { it.title.contains(term, true) || it.author.contains(term, true) }
     }
-    val list = rememberLazyListState()
     val shelfOwner = profile?.userId
-    LaunchedEffect(query, shelfOwner) { if (shelfOwner != null) list.scrollToItem(0) }
+    val list = androidx.compose.runtime.key(shelfOwner) { rememberLazyListState() }
+    val results = if (query.isBlank()) list else androidx.compose.runtime.key(shelfOwner, query.trim()) {
+        rememberLazyListState()
+    }
     MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 680.dp) { dismiss ->
         Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight).imePadding()
             .padding(horizontal = 18.dp, vertical = 10.dp)) {
@@ -295,13 +299,13 @@ internal fun NovelWenkuShelfSheet(
                 outcome?.isFailure == true -> EmptyMessage("源站书架读取失败", "可重试，或在来源账号重新连接。", "重试") { retry++ }
                 books.isEmpty() -> EmptyMessage("源站书架为空", "可在官网添加收藏。")
                 else -> {
-                    if (books.size > 5 || query.isNotEmpty()) CatalogueKeywordField(query, { query = it }, "查找书名", true)
-                    LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), state = list) {
+                    if (books.size > 5 || query.isNotEmpty()) CatalogueKeywordField(query, { query = it }, "查找书名或作者", true)
+                    LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), state = results) {
                         if (filtered.isEmpty()) item {
                             MotionTextButton({ query = "" }) { Text("没有匹配作品，清除查找") }
                         }
                         items(filtered, key = { it.key.homeResumeKey() }) { book ->
-                            NovelCloudBookRow(book, "") {
+                            NovelCloudBookRow(book, "", query.trim()) {
                                 if (shelfOwner != null && accounts.wenku8Profile.value?.userId == shelfOwner) onOpen(book)
                             }
                         }
@@ -313,12 +317,15 @@ internal fun NovelWenkuShelfSheet(
 }
 
 @Composable
-internal fun NovelStatsSheet(library: NovelLibraryState, activity: NovelReadingActivity, onDismiss: () -> Unit) {
+internal fun NovelStatsSheet(
+    library: NovelLibraryState, activity: NovelReadingActivity,
+    sourceLabel: (String) -> String, onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit,
+) {
     val duration by activity.duration.collectAsState()
     val minutes = duration / 60_000
     val readingTime = if (minutes >= 60) "${minutes / 60} 小时 ${minutes % 60} 分钟" else "${minutes} 分钟"
-    var mode by remember { mutableIntStateOf(0) }
-    val ranking = remember(library, mode) {
+    var mode by rememberSaveable { mutableIntStateOf(0) }
+    val ranking = remember(library.chapterProgress, library.bookmarks, library.downloads, mode) {
         val records = when (mode) {
             0 -> library.chapterProgress.asSequence().map { it.book }
             1 -> library.bookmarks.asSequence().map { it.book }
@@ -335,6 +342,7 @@ internal fun NovelStatsSheet(library: NovelLibraryState, activity: NovelReadingA
     val labels = listOf("章节", "书签", "离线")
     val colors = MaterialTheme.colorScheme
     MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 566.dp) { dismiss ->
+        val accepts = LocalMotionSheetAcceptsCallbacks.current
         Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight)
             .padding(horizontal = 20.dp, vertical = 10.dp)) {
             NovelPanelHeading("阅读统计", "本机轻小说", onClose = dismiss)
@@ -375,11 +383,15 @@ internal fun NovelStatsSheet(library: NovelLibraryState, activity: NovelReadingA
                         color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
                 items(ranking, key = { it.first.key.homeResumeKey() }) { (book, count) ->
-                    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                    Row(Modifier.fillMaxWidth().novelAction("查看${book.title}目录") {
+                        if (accepts()) onOpen(book)
+                    }.padding(vertical = 4.dp).semantics(mergeDescendants = true) {},
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         NovelCover(book, Modifier.size(36.dp, 52.dp).clip(RoundedCornerShape(6.dp)), miniature = true)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(book.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(sourceLabel(book.sourceId), color = colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(50)).background(colors.surfaceVariant)) {
                                 Spacer(Modifier.fillMaxWidth(count.toFloat() / totals[mode].coerceAtLeast(1))
                                     .height(3.dp).background(colors.primary))
@@ -387,6 +399,7 @@ internal fun NovelStatsSheet(library: NovelLibraryState, activity: NovelReadingA
                         }
                         Text(if (mode == 1) "$count 枚" else "$count 章",
                             style = MaterialTheme.typography.labelLarge, color = colors.primary)
+                        Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                     }
                 }
             }

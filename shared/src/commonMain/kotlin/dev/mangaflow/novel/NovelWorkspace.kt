@@ -195,8 +195,9 @@ internal fun NovelWorkspace(
         }
     }
     LaunchedEffect(typedQuery) {
-        if (typedQuery.isNotBlank() && typedQuery != committedQuery) delay(300)
-        committedQuery = typedQuery
+        if (typedQuery == committedQuery) return@LaunchedEffect
+        if (typedQuery.isNotBlank()) delay(300)
+        if (query.trim() == typedQuery) committedQuery = typedQuery
     }
     val catalogues = remember(services) { linkedMapOf<NovelCatalogueKey, NovelCatalogue>() }
     val catalogue = remember(scopeKey) {
@@ -315,8 +316,8 @@ internal fun NovelWorkspace(
     fun openBook(book: NovelBook, alternatives: List<NovelBook> = emptyList()) {
         val matching = (listOf(book) + alternatives).distinctBy(NovelBook::key)
         if (selection?.book?.key != book.key) volumeId = null
-        val known = catalogues.values.asSequence().flatMap { it.state.groups.asSequence() }
-            .firstOrNull { group -> group.any { it.key == book.key } }.orEmpty()
+        val lookupKey = book.key
+        val known = catalogues.values.firstNotNullOfOrNull { it.groupFor(lookupKey) }.orEmpty()
         selection = NovelSelection(book, (matching + known).distinctBy(NovelBook::key))
         sourceSheetOwner = null
         services.acknowledgeUpdate(book.key)
@@ -677,6 +678,10 @@ internal fun NovelWorkspace(
                 CompositionLocalProvider(LocalNovelBrowseReading provides quickRead) {
                     NovelBrowsePane(
                         searchHistory = searchHistory,
+                        onSubmitQuery = { submitted ->
+                            query = submitted
+                            committedQuery = submitted
+                        },
                         navigationVisible = navigationVisible, navigationRequest = consumedDestination,
                         tab = tab, onTab = selectTab, query = query, onQuery = { query = it },
                         sourceOptions = sourceOptions,
@@ -768,7 +773,15 @@ internal fun NovelWorkspace(
             onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.COPY_CLOUD; openBook(it) }, onDismiss = ::goBack)
         NovelPersonalSheet.WENKU_SHELF -> NovelWenkuShelfSheet(services.websiteAccounts,
             onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.WENKU_SHELF; openBook(it) }, onDismiss = ::goBack)
-        NovelPersonalSheet.STATISTICS -> NovelStatsSheet(library, readingActivity, onDismiss = ::goBack)
+        NovelPersonalSheet.STATISTICS -> saveable.SaveableStateProvider("personal/statistics") {
+            NovelStatsSheet(library, readingActivity, services::label, onOpen = { book ->
+                if (active && personalSheet == NovelPersonalSheet.STATISTICS && selection == null) {
+                    personalSheet = null
+                    bookOriginSheet = NovelPersonalSheet.STATISTICS
+                    openBook(book)
+                }
+            }, onDismiss = ::goBack)
+        }
         null -> Unit
     }
     discussion?.let { book -> NovelCopyDiscussionSheet(book, services.copyAccount, onDismiss = { discussion = null }) }

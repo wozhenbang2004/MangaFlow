@@ -97,7 +97,9 @@ actual class UpdateManager private constructor(private val context: Context) {
             if (PanelRuntimeId.entries.any { id -> runCatching {
                     AndroidTransferIntents.read(context, ApplicationTransferKind.RUNTIME, id.name)?.resumable == true
                 }.getOrDefault(false) }) PanelRuntimeStore.get(context)
-            if (automatic && System.currentTimeMillis() - preferences.getLong("last_check", 0) >= CHECK_INTERVAL) {
+            // A cold start can discover a new publication without scheduling extra wakeups.
+            val sinceCheck = System.currentTimeMillis() - preferences.getLong("last_check", 0)
+            if (automatic && (sinceCheck < 0L || sinceCheck >= STARTUP_CHECK_INTERVAL)) {
                 check(manual = false)
             }
         }
@@ -142,7 +144,10 @@ actual class UpdateManager private constructor(private val context: Context) {
                 val now = System.currentTimeMillis()
                 if (release.versionCode <= versionCode(current)) {
                     metadata.delete()
-                    _state.value = UpdateState(UpdatePhase.CURRENT, message = installationMessage(versionCode(installed()), "已是最新版本"), lastChecked = now)
+                    val published = "公开版本 v${release.versionName}"
+                    val status = if (release.versionCode == versionCode(current)) "已是最新版本" else "当前版本较新"
+                    _state.value = UpdateState(UpdatePhase.CURRENT,
+                        message = installationMessage(versionCode(current), "$status · $published"), lastChecked = now)
                 } else {
                     if (release.minSdk > Build.VERSION.SDK_INT) throw IOException("新版本需要 Android API ${release.minSdk} 或更新系统")
                     val output = metadata.startWrite()
@@ -1093,6 +1098,8 @@ actual class UpdateManager private constructor(private val context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         if (!manager.areNotificationsEnabled()) return
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "应用更新", NotificationManager.IMPORTANCE_DEFAULT))
+        // A muted channel silently drops notify(). Leave this version eligible after the user unmutes it.
+        if (manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
         launch.putExtra("open_updates", true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val pending = PendingIntent.getActivity(context, JOB_ID, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -1116,6 +1123,7 @@ actual class UpdateManager private constructor(private val context: Context) {
     actual companion object {
         actual const val REPOSITORY = "wozhenbang2004/MangaFlow"
         actual const val MANIFEST_URL = "https://github.com/$REPOSITORY/releases/latest/download/latest.json"
+        private const val STARTUP_CHECK_INTERVAL = 60L * 60 * 1000
         private const val CHECK_INTERVAL = 6L * 60 * 60 * 1000
         private const val MAX_MANIFEST_BYTES = 96 * 1024
         private const val MAX_DELTA_APK_BYTES = 32L * 1024 * 1024

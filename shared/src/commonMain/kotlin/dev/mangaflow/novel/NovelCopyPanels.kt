@@ -1,8 +1,6 @@
 package dev.mangaflow.novel
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +26,7 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import dev.mangaflow.ui.searchMatchText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -43,7 +42,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -69,7 +67,6 @@ import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
-import dev.mangaflow.ui.motion.motionPress
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -280,10 +277,10 @@ internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelB
                 MotionTabs(tab.ordinal, CloudTab.entries.map(CloudTab::label), onSelect = { tab = CloudTab.entries[it] },
                     modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
                     controlHeight = 46.dp, underline = true)
-                val scroll = if (tab == CloudTab.SHELF) shelfPosition else historyPosition
+                val scroll = if (query.isNotBlank()) key(lifetime, tab, query.trim()) { rememberLazyListState() }
+                    else if (tab == CloudTab.SHELF) shelfPosition else historyPosition
                 if (pages.items.size > 5 || query.isNotEmpty()) CatalogueKeywordField(query, { value ->
                     if (tab == CloudTab.SHELF) shelfQuery = value else historyQuery = value
-                    scope.launch { scroll.scrollToItem(0) }
                 }, "查找已加载的书名、作者或卷名", enabled = opening == null,
                     modifier = Modifier.padding(top = 6.dp))
                 AccountReviewList(Modifier.weight(1f).fillMaxWidth(), state = scroll,
@@ -295,7 +292,7 @@ internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelB
                     items(visible, key = { "book-" + it.book.key.homeResumeKey() }) { entry ->
                         val caption = if (entry.readVolumeId.isBlank()) ""
                             else entry.readVolumeTitle.takeIf(String::isNotBlank)?.let { "读到 $it" } ?: "有卷级阅读记录"
-                        NovelCloudBookRow(entry.book, caption) {
+                        NovelCloudBookRow(entry.book, caption, query.trim()) {
                             if (current() && opening == null) {
                                 opening = entry.book
                                 dismiss()
@@ -359,22 +356,20 @@ private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentCo
 }
 
 @Composable
-internal fun NovelCloudBookRow(book: NovelBook, caption: String, onOpen: () -> Unit) {
+internal fun NovelCloudBookRow(book: NovelBook, caption: String, highlight: String = "", onOpen: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
     Row(Modifier.fillMaxWidth().heightIn(min = 74.dp).clip(RoundedCornerShape(12.dp))
-        .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-            onClickLabel = "打开${book.title}", onClick = onOpen).motionPress(interaction, pressedScale = .988f)
+        .novelAction("打开${book.title}", onOpen)
         .padding(horizontal = 3.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
         NovelCover(book, Modifier.size(52.dp, 78.dp).clip(RoundedCornerShape(8.dp)), miniature = true)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(book.title, color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
+            Text(searchMatchText(book.title, highlight, colors.primary), color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (book.author.isNotBlank()) Text(book.author, color = colors.onSurfaceVariant,
+            if (book.author.isNotBlank()) Text(searchMatchText(book.author, highlight, colors.primary), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (caption.isNotBlank()) {
-                Text(caption, color = colors.primary, style = MaterialTheme.typography.labelMedium,
+                Text(searchMatchText(caption, highlight, colors.primary), color = colors.primary, style = MaterialTheme.typography.labelMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
