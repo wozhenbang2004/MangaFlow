@@ -16,7 +16,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.updateTransition
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -84,6 +85,7 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onPlaced
@@ -101,6 +103,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.data.SearchTarget
@@ -174,7 +177,9 @@ internal fun ExpandingSearchBar(
     var retainedQuery by remember { mutableStateOf(query) }
     var inputFocused by remember { mutableStateOf(false) }
     var inputPlaced by remember { mutableStateOf(false) }
-    var foregroundHeight by remember { mutableStateOf(44.dp) }
+    // Keep the trigger fixed while allowing room for larger text below it.
+    val inputHeight = with(density) { maxOf(44.dp, 24.sp.toDp() + 12.dp) }
+    var foregroundHeight by remember { mutableStateOf(inputHeight) }
     var scopeExpanded by remember { mutableStateOf(false) }
     val keyboardNavigation = rememberKeyboardNavigation()
     val keyboardFocusVisible = if (platformKind == PlatformKind.DESKTOP) motionFocusVisible(inputFocused)
@@ -188,10 +193,13 @@ internal fun ExpandingSearchBar(
     val hasScope = searchTarget != null
     val inputEndInset = if (hasScope) 88.dp else 44.dp
     val displayedQuery = if (expanded) query else retainedQuery
-    val shell = updateTransition(expanded, label = "search-shell")
+    // Desktop triggers live outside the overlay. Start a newly mounted search at its trigger too.
+    val visibility = remember { MutableTransitionState(false) }
+    visibility.targetState = expanded
+    val shell = rememberTransition(visibility, label = "search-shell")
     val reveal = shell.animateFloat(
         transitionSpec = {
-            if (motion) spring(MangaMotion.SearchDamping, MangaMotion.SearchStiffness) else snap()
+            if (motion) spring(maxOf(1f, MangaMotion.SearchDamping), MangaMotion.SearchStiffness) else snap()
         }, label = "search-morph",
     ) { if (it) 1f else 0f }
     val present = expanded || shell.currentState || shell.targetState || shell.isRunning
@@ -240,26 +248,36 @@ internal fun ExpandingSearchBar(
     MotionBackHandler(active && expanded && scopeExpanded, state = null, onBack = { scopeExpanded = false })
 
     // Only the overlay takes IME insets. The toolbar and browsing content keep their layout.
-    BoxWithConstraints(modifier.imePadding()) {
+    BoxWithConstraints(modifier.imePadding().onKeyEvent { event ->
+        if (platformKind != PlatformKind.DESKTOP || !active || !expanded ||
+            event.key != Key.Escape || event.isAltPressed || event.isMetaPressed || event.isCtrlPressed) {
+            false
+        } else {
+            if (event.type == KeyEventType.KeyUp) {
+                if (scopeExpanded) scopeExpanded = false else dismiss()
+            }
+            true
+        }
+    }) {
         val endInset = 8.dp
         val availableWidth = (maxWidth - endInset).coerceAtLeast(44.dp)
         val minPanelWidth = minOf(availableWidth, inputEndInset + 16.dp + 64.dp)
-        val desktopWorkspace = fitsDesktopIndex(maxWidth, 660.dp)
-        val panelLimit = if (desktopWorkspace) 1000.dp else 448.dp
+        val desktopWorkspace = platformKind == PlatformKind.DESKTOP || fitsDesktopIndex(maxWidth, 660.dp)
+        val panelLimit = if (desktopWorkspace) 1100.dp else 448.dp
         val panelWidth = (maxWidth - 64.dp).coerceIn(minPanelWidth, minOf(availableWidth, panelLimit))
         // Keep the caret and scope in place while typing. The field reclaims the
         // clear slot in small windows and uses the IME's delete action there.
         val clearSlot = panelWidth >= inputEndInset + 60.dp + 74.dp * density.fontScale.coerceAtLeast(1f)
-        val resultsRoom = if (desktopWorkspace)
-            minOf((maxHeight - 64.dp).coerceAtLeast(0.dp), maxHeight * .67f)
-        else (maxHeight - 64.dp).coerceIn(0.dp, 360.dp)
+        val remaining = (maxHeight - inputHeight - 20.dp).coerceAtLeast(0.dp)
+        val resultsRoom = if (desktopWorkspace) minOf(remaining, maxHeight * .67f)
+            else minOf(remaining, 360.dp)
         // An empty title/author query is exactly the toolbar height, without an empty result gutter.
         val inputOnly = expanded && query.isBlank() && searchTarget != SearchTarget.TAG && !scopeCopyOnly && !showEmptyResults
-        val panelHeight = if (inputOnly) 44.dp else foregroundHeight.coerceIn(44.dp, 44.dp + resultsRoom)
+        val panelHeight = if (inputOnly) inputHeight else foregroundHeight.coerceIn(inputHeight, inputHeight + resultsRoom)
         // Only incoming results change the fully open height. A single reversible extension
         // owns the trigger, horizontal opening, lower edge and real pointer clipping.
         val contentHeight = animateDpAsState(panelHeight,
-            if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(),
+            if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
             label = "search-results-height")
         val exposedWidth = remember(progress, panelWidth) {
             derivedStateOf { 44.dp + (panelWidth - 44.dp) * progress.value }
@@ -267,12 +285,9 @@ internal fun ExpandingSearchBar(
         // Measure the glass and its clipped foreground from the same live dimensions.
         val shellBounds = Modifier.layout { measurable, constraints ->
             val w = exposedWidth.value.roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
-            val fraction = progress.value
-            val lowerEdge = searchRevealWindow(fraction, .24f, 1f)
-            // The trigger stays pinned. A shallow shoulder compresses as the results unfurl;
-            // the back gesture retraces this exact path without starting a second animation.
-            val shoulder = if (motion) 12.dp * fraction * (1f - fraction) * (1f - lowerEdge) else 0.dp
-            val h = (44.dp + (contentHeight.value - 44.dp) * lowerEdge + shoulder).roundToPx()
+            // Only the lower edge grows. The field and the close target never bounce with the results.
+            val lowerEdge = searchRevealWindow(progress.value, .24f, 1f)
+            val h = (44.dp + (contentHeight.value - 44.dp) * lowerEdge).roundToPx()
                 .coerceIn(constraints.minHeight, constraints.maxHeight)
             val child = measurable.measure(Constraints.fixed(w, h))
             layout(w, h) { child.place(0, 0) }
@@ -293,7 +308,7 @@ internal fun ExpandingSearchBar(
             }
         }
         val closeScope = { scopeExpanded = false }
-        if (expanded && active) Box(Modifier.fillMaxSize().padding(top = if (scopeExpanded) 0.dp else 44.dp)
+        if (expanded && active) Box(Modifier.fillMaxSize().padding(top = if (scopeExpanded || platformKind == PlatformKind.DESKTOP) 0.dp else 44.dp)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
                 onClickLabel = if (scopeExpanded) "收起搜索范围" else "关闭搜索",
                 onClick = if (scopeExpanded) closeScope else dismiss))
@@ -325,7 +340,7 @@ internal fun ExpandingSearchBar(
                 .layout { measurable, constraints ->
                     val fullWidth = panelWidth.roundToPx()
                     val content = measurable.measure(Constraints(
-                        minWidth = fullWidth, maxWidth = fullWidth, maxHeight = (44.dp + resultsRoom).roundToPx()))
+                        minWidth = fullWidth, maxWidth = fullWidth, maxHeight = (inputHeight + resultsRoom).roundToPx()))
                     val liveWidth = exposedWidth.value.roundToPx().coerceAtMost(constraints.maxWidth)
                     layout(liveWidth, constraints.maxHeight) {
                         // The optical shell may keep settling after the toolbar accepts taps again.
@@ -335,14 +350,14 @@ internal fun ExpandingSearchBar(
                 }
                 .motionInputGate(expanded && active)
                 .graphicsLayer { alpha = visibleForeground.value }) {
-                Column(Modifier.width(panelWidth).heightIn(max = 44.dp + resultsRoom)
+                Column(Modifier.width(panelWidth).heightIn(max = inputHeight + resultsRoom)
                     .onSizeChanged { foregroundHeight = with(density) { it.height.toDp() } }
                     .semantics { paneTitle = placeholder }.pointerInput(Unit) {}) {
                     val colors = MaterialTheme.colorScheme
-                    val hasResults = !inputOnly && foregroundHeight > 44.dp
+                    val hasResults = !inputOnly && foregroundHeight > inputHeight
                     // Scope the persistent keyboard/accessibility focus cue to the input row,
                     // not the results. Other focus feedback still comes from the optical shell.
-                    Row(Modifier.width(panelWidth).height(44.dp)
+                    Row(Modifier.width(panelWidth).height(inputHeight)
                         .then(if (showInputOutline) Modifier.border(
                             if (access.increaseContrast) 2.dp else 1.5.dp,
                             colors.onSurface.copy(alpha = if (motion) .72f else 1f), SearchShellShape)
@@ -369,11 +384,14 @@ internal fun ExpandingSearchBar(
                             cursorBrush = SolidColor(colors.primary),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(onSearch = {
-                                keyboard?.hide()
-                                focus.clearFocus(force = true)
+                                if (platformKind != PlatformKind.DESKTOP) {
+                                    keyboard?.hide()
+                                    focus.clearFocus(force = true)
+                                }
                                 if (expanded && active && query.isNotBlank()) onSearch()
                             }),
-                            modifier = Modifier.weight(1f).fillMaxHeight().focusRequester(requester)
+                            modifier = Modifier.weight(1f).fillMaxHeight().desktopSearchPaneKey(resultFocus.results)
+                                .focusRequester(requester)
                                 .onPreviewKeyEvent { event ->
                                     !imeVisible && expanded && active && !scopeExpanded &&
                                         event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown &&

@@ -149,6 +149,7 @@ internal fun AnimeWorkspace(
     homeResumeId: String? = null,
     onHomeResumeConsumed: () -> Unit = {},
     onFullscreenOrientationChange: (Boolean) -> Unit = {},
+    onNestedContentChange: (Boolean) -> Unit = {},
 ) {
     // Keep a running document scan mounted across search -> detail -> playback.
     // The catalog composes no WebView until the index actually requests a read.
@@ -163,7 +164,7 @@ internal fun AnimeWorkspace(
         AnimeWorkspaceContent(controller, backdrop, navigation, navigationVisible, modifier, active,
             searchRequest, backRequest, browseRequest, onBrowseRequestConsumed, onPlaybackVisibility,
             requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange,
-            homeResumeId, onHomeResumeConsumed, onFullscreenOrientationChange)
+            homeResumeId, onHomeResumeConsumed, onFullscreenOrientationChange, onNestedContentChange)
     }
 }
 
@@ -189,6 +190,7 @@ private fun AnimeWorkspaceContent(
     homeResumeId: String? = null,
     onHomeResumeConsumed: () -> Unit = {},
     onFullscreenOrientationChange: (Boolean) -> Unit = {},
+    onNestedContentChange: (Boolean) -> Unit = {},
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val desktopSectionNavigation = platformKind == PlatformKind.DESKTOP && !navigationVisible
@@ -336,13 +338,25 @@ private fun AnimeWorkspaceContent(
     }
     val currentDestinationChange by rememberUpdatedState(onDestinationChange)
     val nestedBackChange by rememberUpdatedState(onNestedBackChange)
-    val nestedBack = active && (route.depth > 0 || directoryDetailOpen || overlayVisible || searchExpanded || searchPresent)
+    val nestedContentChange by rememberUpdatedState(onNestedContentChange)
+    // A root search owns Back, but its anchor lives below the desktop navigation.
+    // Keep that row mounted from the first open frame until the last exit frame.
+    val searchMounted = searchExpanded || searchPresent
+    val nestedRoute = route.depth > 0 || directoryDetailOpen
+    val nestedBack = active && (nestedRoute || overlayVisible || searchMounted)
+    val nestedContent = active && (nestedRoute || (overlayVisible && !searchMounted))
     LaunchedEffect(nestedBack) { nestedBackChange(nestedBack) }
-    DisposableEffect(controller) { onDispose { nestedBackChange(false) } }
+    LaunchedEffect(nestedContent) { nestedContentChange(nestedContent) }
+    DisposableEffect(controller) {
+        onDispose {
+            nestedBackChange(false)
+            nestedContentChange(false)
+        }
+    }
     LaunchedEffect(active, displayedDestination, navigationRequest, consumedNavigationRequest) {
         if (active && navigationRequest == consumedNavigationRequest) currentDestinationChange(displayedDestination)
     }
-    val rootActive = active && route.depth == 0 && !searchPresent && !overlayVisible
+    val rootActive = active && route.depth == 0 && !searchMounted && !overlayVisible
     LaunchedEffect(active, route.key, page, directoryOpen) {
         searchVersionChoice = null
         searchProgressVisible = false
@@ -418,6 +432,13 @@ private fun AnimeWorkspaceContent(
                 playbackBrowseRequest = searchRequest
                 return@LaunchedEffect
             }
+            // Reuse the open search field. Re-running root navigation here clears
+            // source association, the detail return target and any live tag draft.
+            if (searchExpanded && searchRouteActive) {
+                if (!overlayVisible && !tagSearch) focusSearchInput = true
+                return@LaunchedEffect
+            }
+            if (pendingSearchRestore != null) return@LaunchedEffect
             layoutFullscreen = false
             if (controller.minimizePlayback()) browseWithMini = true
             else controller.closeDetail()
@@ -981,7 +1002,7 @@ private fun AnimeWorkspaceContent(
                             val workspaceTabs = !desktopSectionNavigation && shown.depth == 0 &&
                                 (baseDestination == AnimeWorkspaceDestination.HOME || fromBroadcast)
                             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                            val showSearchSlot = !desktopSectionNavigation || searchExpanded || searchPresent
+                            val showSearchSlot = !desktopSectionNavigation
                             val actionsWidth = if (showSearchSlot) 88.dp else 44.dp
                             val headerRoom = maxWidth - 16.dp - actionsWidth - if (navigationVisible) 56.dp else 6.dp
                             val tabsWidth = headerRoom.coerceIn(112.dp * fontScale, 184.dp * fontScale)
@@ -993,7 +1014,10 @@ private fun AnimeWorkspaceContent(
                             val stackDesktopTabs = workspaceTabs && !navigationVisible &&
                                 (headerRoom < tabsWidth || desktopBar && headerRoom < tabsWidth + 100.dp * fontScale)
                             val controlsAlpha = {
-                                1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f)
+                                // The desktop trigger is in the navigation row. Its overlay
+                                // borrows the history button's slot without moving that button.
+                                if (desktopSectionNavigation && searchMounted) 0f
+                                else 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f)
                             }
                             val returnLabel = when {
                                 shown.depth == 0 && directoryDetailOpen -> "返回片源目录"
@@ -1053,7 +1077,7 @@ private fun AnimeWorkspaceContent(
                                     },
                                     actions = if (shown.depth != 0 || directoryDetailOpen) null else ({
                                         Row(Modifier.heightIn(min = 44.dp)
-                                            .motionInputGate(active && route.depth == 0 && !searchPresent && !overlayVisible),
+                                            .motionInputGate(rootActive),
                                             verticalAlignment = Alignment.CenterVertically) {
                                             MotionIconButton(modifier = Modifier.size(44.dp), enabled = rootActive,
                                                 tooltip = "最近观看", onClick = {
@@ -1179,7 +1203,7 @@ private fun AnimeWorkspaceContent(
                     }
                 },
                 titleAndTagsOnly = true, collapsedLabel = "搜索番剧或标签",
-                showEmptyResults = true, focusInputOnExpand = focusSearchInput,
+                showEmptyResults = true, focusInputOnExpand = focusSearchInput, focusRequest = consumedSearchRequest,
                 modifier = Modifier.fillMaxSize()
                     .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                     .padding(vertical = 2.dp)) { height, inputActive ->
@@ -1243,7 +1267,7 @@ private fun AnimeWorkspaceContent(
                     }, onMore = controller::loadMoreCatalog)
                 BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = height)) {
                 val searchScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                val twoColumns = maxWidth >= 760.dp * searchScale && height >= 246.dp * searchScale
+                val twoColumns = mediaSearchFitsTwoColumns(maxWidth, height, searchScale)
                 val historyBySubject = remember(state.library, state.libraryReadUnavailable, matchingReference) {
                     if (state.libraryReadUnavailable || matchingReference) emptyMap()
                     else state.library.asSequence()
@@ -1266,7 +1290,9 @@ private fun AnimeWorkspaceContent(
                     previousColumns.value = twoColumns
                     anchor?.let { (row, offset) -> searchScroll.requestScrollToItem(row, offset) }
                 }
+                val searchFocus = LocalDesktopSearchFocus.current
                 LazyColumn(Modifier.align(Alignment.TopCenter).widthIn(max = if (twoColumns) 1100.dp else MangaLayout.ListWidth)
+                    .desktopSearchResultsGroup(inputActive && (!ownsResults || search.groups.isNotEmpty()))
                     .fillMaxWidth().heightIn(max = height).motionInputGate(inputActive)
                     .then(if (desktop) Modifier else Modifier.bottomPullLoad(searchPull)),
                     state = searchScroll, userScrollEnabled = inputActive,
@@ -1285,7 +1311,7 @@ private fun AnimeWorkspaceContent(
                             AnimeSearchDraft(term, state.searchHistory,
                                 state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME)]?.items.orEmpty(),
                                 matchingReference, inputActive, onSubmit = { keyword ->
-                                    releaseSearchInput()
+                                    if (desktop) searchFocus?.field?.requestFocus() else releaseSearchInput()
                                     query = keyword
                                     submitSearch(keyword)
                                 }, onClear = controller::clearSearchHistory)

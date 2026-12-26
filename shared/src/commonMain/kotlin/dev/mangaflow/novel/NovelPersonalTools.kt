@@ -1,16 +1,37 @@
 package dev.mangaflow.novel
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudSync
+import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,22 +45,34 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.net.DownloadRouteMode
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.openPlatformUrl
+import dev.mangaflow.ui.CatalogueKeywordField
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.motion.MotionBottomSheet
+import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.NativeSourceWebsiteLogin
 import dev.mangaflow.ui.platform.ReviewedSourceWebsite
 import dev.mangaflow.ui.platform.wenkuWebsiteLoginSupported
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -51,13 +84,16 @@ internal fun NovelLibraryTools(
     onStats: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 520.dp, desktopCloseButton = true) { dismiss ->
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
-            NovelToolsTitle("轻小说书架", dismiss)
-            NovelToolRow("局域网同步", "已配对的设备可同步书架、阅读记录和书签。", onSync)
-            NovelToolRow("来源账号", "连接轻小说文库或打开其他来源官网。", onSources)
-            NovelToolRow("拷贝云书架", "查看账号收藏和在线阅读历史。", onCopyCloud)
-            NovelToolRow("阅读统计", "查看本机书架、阅读记录、书签和离线章节。", onStats)
+    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 500.dp) { dismiss ->
+        Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight)
+            .padding(horizontal = 18.dp, vertical = 10.dp)) {
+            NovelPanelHeading("书架工具", onClose = dismiss)
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                NovelToolRow(Icons.Outlined.BarChart, "阅读统计", "本机阅读时长与作品分布", onClick = onStats)
+                NovelToolRow(Icons.Outlined.Sync, "局域网同步", "在已配对设备间同步书架、记录和书签", onClick = onSync)
+                NovelToolRow(Icons.Outlined.AccountCircle, "来源账号", "轻小说文库、轻之文库与 SF 轻小说", onClick = onSources)
+                NovelToolRow(Icons.Outlined.CloudSync, "拷贝云书架", "查看云收藏与云历史", onClick = onCopyCloud)
+            }
         }
     }
 }
@@ -97,40 +133,75 @@ internal fun NovelSourceAccountsSheet(
 
     val browser = browserRevision
     if (browser == null) {
-        MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 600.dp, desktopCloseButton = true) { dismiss ->
-            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
-                NovelToolsTitle("来源账号", dismiss)
-                notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                Text("轻小说文库", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
-                Text(
-                    profile?.displayName?.let { "已连接 · $it" }
-                        ?: if (systemRoute) "在官网登录后核验会话。" else "内置网页登录需要使用当前系统线路。",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (nativeLogin && systemRoute) MotionTextButton(onClick = {
-                        notice = null
-                        browserRevision = revision
-                    }) { Text(if (profile == null) "登录轻小说文库" else "更换账号") }
-                    else MotionTextButton(onClick = { openPlatformUrl(context, NovelWebsiteAccounts.WENKU_LOGIN_URL) }) {
-                        Text("打开轻小说文库官网")
-                    }
-                    if (profile != null) {
-                        MotionTextButton(onClick = onOpenWenkuShelf) { Text("源站书架") }
-                        MotionTextButton(onClick = {
-                            if (verification?.isActive != true) verification = scope.launch {
-                                novelResult { accounts.disconnectWenku8() }.exceptionOrNull()?.let {
-                                    notice = "无法解除本机连接，请重试。"
+        var confirm by remember(profile?.userId, revision) { mutableStateOf(false) }
+        var disconnecting by remember { mutableStateOf(false) }
+        MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 550.dp) { dismiss ->
+            val colors = MaterialTheme.colorScheme
+            Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight)
+                .padding(horizontal = 18.dp, vertical = 10.dp)) {
+                NovelPanelHeading("来源账号", onClose = dismiss)
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    notice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
+                    Column(Modifier.fillMaxWidth().background(colors.primary.copy(alpha = .07f), RoundedCornerShape(18.dp))
+                        .padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("轻小说文库", style = MaterialTheme.typography.titleMedium)
+                        Text(profile?.displayName?.let { "已连接 · $it" } ?: "尚未连接",
+                            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        if (!systemRoute) Text("请切换到系统线路后再登录或查看源站书架。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        if (profile != null) {
+                            MotionButton(onOpenWenkuShelf, Modifier.fillMaxWidth(), enabled = systemRoute && !disconnecting) {
+                                Text("查看源站书架")
+                            }
+                        }
+                        if (confirm) {
+                            Text("解除后将移除本机的登录信息。", style = MaterialTheme.typography.bodySmall)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                MotionTextButton({ confirm = false }, enabled = !disconnecting) { Text("取消") }
+                                MotionTextButton(onClick = {
+                                    if (verification?.isActive != true && !disconnecting) {
+                                        disconnecting = true
+                                        verification = scope.launch {
+                                            try {
+                                                notice = if (novelResult { accounts.disconnectWenku8() }.isSuccess)
+                                                    "已解除本机连接。" else "无法解除本机连接，请重试。"
+                                            } finally {
+                                                disconnecting = false
+                                                confirm = false
+                                            }
+                                        }
+                                    }
+                                }, enabled = !disconnecting) {
+                                    Text(if (disconnecting) "解除中…" else "确认解除", color = colors.error)
                                 }
                             }
-                        }) { Text("解除连接") }
+                        } else {
+                            val login: () -> Unit = {
+                                if (nativeLogin && systemRoute) {
+                                    notice = null
+                                    browserRevision = revision
+                                } else openPlatformUrl(context, NovelWebsiteAccounts.WENKU_LOGIN_URL)
+                            }
+                            if (profile == null) MotionButton(login, Modifier.fillMaxWidth(), enabled = !disconnecting) {
+                                Text(if (nativeLogin && systemRoute) "登录并验证" else "打开官网")
+                            } else Row(Modifier.fillMaxWidth()) {
+                                MotionTextButton(login, Modifier.weight(1f), enabled = !disconnecting) {
+                                    Text(if (nativeLogin && systemRoute) "更换账号" else "打开官网")
+                                }
+                                MotionTextButton({ confirm = true }, Modifier.weight(1f), enabled = !disconnecting) {
+                                    Text("解除连接")
+                                }
+                            }
+                        }
                     }
-                }
-                NovelToolRow("轻之文库官网", "前往原站使用订阅内容。") {
-                    openPlatformUrl(context, NovelWebsiteAccounts.LINOVEL_LOGIN_URL)
-                }
-                NovelToolRow("SF 轻小说官网", "前往原站使用账号和已购买章节。") {
-                    openPlatformUrl(context, NovelWebsiteAccounts.SF_LOGIN_URL)
+                    NovelToolRow(Icons.Outlined.OpenInNew, "轻之文库", "前往官网查看订阅", external = true) {
+                        openPlatformUrl(context, NovelWebsiteAccounts.LINOVEL_LOGIN_URL)
+                    }
+                    NovelToolRow(Icons.Outlined.OpenInNew, "SF 轻小说", "前往官网查看已购章节", external = true) {
+                        openPlatformUrl(context, NovelWebsiteAccounts.SF_LOGIN_URL)
+                    }
                 }
             }
         }
@@ -145,7 +216,7 @@ internal fun NovelSourceAccountsSheet(
             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 1f)) { _ ->
             val height = (LocalMangaWindow.current.height * .8f).coerceIn(240.dp, 680.dp)
             Column(Modifier.fillMaxWidth().height(height).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                NovelToolsTitle("登录轻小说文库", ::closeBrowser)
+                NovelPanelHeading("登录轻小说文库", onClose = ::closeBrowser)
                 Text(error ?: when {
                     verifying -> "正在核验源站账号…"
                     waiting -> "正在打开官网…"
@@ -182,10 +253,10 @@ internal fun NovelSourceAccountsSheet(
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    if (error != null && !verifying) MotionTextButton(onClick = {
+                    if (error != null && !verifying) MotionButton(onClick = {
                         error = null; ready = false; waiting = true; connectRequest = 0; retry++
                     }) { Text("重新打开") }
-                    MotionButton(onClick = { connectRequest++ }, enabled = ready && !verifying) { Text("验证并连接") }
+                    else MotionButton(onClick = { connectRequest++ }, enabled = ready && !verifying) { Text("验证并连接") }
                 }
             }
         }
@@ -204,18 +275,36 @@ internal fun NovelWenkuShelfSheet(
     LaunchedEffect(profile?.userId, retry) {
         if (profile != null) outcome = novelResult { accounts.wenku8Shelf() }
     }
-    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 680.dp, desktopCloseButton = true) { dismiss ->
-        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)) {
-            NovelToolsTitle("轻小说文库书架", dismiss)
-            val books = outcome?.getOrNull().orEmpty()
+    var query by remember(profile?.userId) { mutableStateOf("") }
+    val books = remember(outcome) { outcome?.getOrNull().orEmpty().distinctBy(NovelBook::key) }
+    val filtered = remember(books, query) {
+        val term = query.trim()
+        if (term.isEmpty()) books else books.filter { it.title.contains(term, true) }
+    }
+    val list = rememberLazyListState()
+    val shelfOwner = profile?.userId
+    LaunchedEffect(query, shelfOwner) { if (shelfOwner != null) list.scrollToItem(0) }
+    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 680.dp) { dismiss ->
+        Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight).imePadding()
+            .padding(horizontal = 18.dp, vertical = 10.dp)) {
+            NovelPanelHeading("轻小说文库书架", profile?.displayName.orEmpty(), profile != null && outcome == null,
+                if (profile == null) null else ({ retry++ }), dismiss)
             when {
                 profile == null -> EmptyMessage("账号连接已结束", "在来源账号重新连接后查看书架。")
                 outcome == null -> QuietLoading("正在读取源站书架")
                 outcome?.isFailure == true -> EmptyMessage("源站书架读取失败", "可重试，或在来源账号重新连接。", "重试") { retry++ }
                 books.isEmpty() -> EmptyMessage("源站书架为空", "可在官网添加收藏。")
-                else -> LazyColumn(Modifier.height((LocalMangaWindow.current.height * .6f).coerceIn(180.dp, 520.dp))) {
-                    items(books.distinctBy(NovelBook::key), key = { it.id }) { book ->
-                        NovelToolRow(book.title, book.author) { onOpen(book) }
+                else -> {
+                    if (books.size > 5 || query.isNotEmpty()) CatalogueKeywordField(query, { query = it }, "查找书名", true)
+                    LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), state = list) {
+                        if (filtered.isEmpty()) item {
+                            MotionTextButton({ query = "" }) { Text("没有匹配作品，清除查找") }
+                        }
+                        items(filtered, key = { it.key.homeResumeKey() }) { book ->
+                            NovelCloudBookRow(book, "") {
+                                if (shelfOwner != null && accounts.wenku8Profile.value?.userId == shelfOwner) onOpen(book)
+                            }
+                        }
                     }
                 }
             }
@@ -228,28 +317,76 @@ internal fun NovelStatsSheet(library: NovelLibraryState, activity: NovelReadingA
     val duration by activity.duration.collectAsState()
     val minutes = duration / 60_000
     val readingTime = if (minutes >= 60) "${minutes / 60} 小时 ${minutes % 60} 分钟" else "${minutes} 分钟"
-    val entries = listOf(
-        "书架作品" to library.saved.size,
-        "正在追更" to library.following.size,
-        "有记录的作品" to library.progress.size,
-        "有记录的章节" to library.chapterProgress.size,
-        "段落书签" to library.bookmarks.size,
-        "离线章节" to library.downloads.size,
-    )
-    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 520.dp, desktopCloseButton = true) { dismiss ->
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
-            NovelToolsTitle("轻小说统计", dismiss)
+    var mode by remember { mutableIntStateOf(0) }
+    val ranking = remember(library, mode) {
+        val records = when (mode) {
+            0 -> library.chapterProgress.asSequence().map { it.book }
+            1 -> library.bookmarks.asSequence().map { it.book }
+            else -> library.downloads.asSequence().map { it.book }
+        }
+        val counts = linkedMapOf<NovelBookKey, Pair<NovelBook, Int>>()
+        for (book in records) {
+            val previous = counts[book.key]
+            counts[book.key] = (previous?.first ?: book) to ((previous?.second ?: 0) + 1)
+        }
+        counts.values.sortedByDescending { it.second }
+    }
+    val totals = listOf(library.chapterProgress.size, library.bookmarks.size, library.downloads.size)
+    val labels = listOf("章节", "书签", "离线")
+    val colors = MaterialTheme.colorScheme
+    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 566.dp) { dismiss ->
+        Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight)
+            .padding(horizontal = 20.dp, vertical = 10.dp)) {
+            NovelPanelHeading("阅读统计", "本机轻小说", onClose = dismiss)
             if (library.readUnavailable) {
                 EmptyMessage("本机记录暂不可读", "恢复读取后会显示真实的统计数据。")
-            } else {
-                Row(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
-                    Text("阅读器前台时长", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    Text(readingTime, style = MaterialTheme.typography.titleMedium)
+            } else LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item("duration") {
+                    Column(Modifier.fillMaxWidth().background(colors.primary.copy(alpha = .07f), RoundedCornerShape(18.dp))
+                        .padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.Schedule, null, Modifier.size(16.dp), tint = colors.primary)
+                            Text("阅读器前台时长", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                        }
+                        Text(if (duration in 1L..59999L) "不足 1 分钟" else readingTime,
+                            color = colors.onSurface, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("书架" to library.saved.size, "追更" to library.following.size,
+                                "有记录" to library.progress.size).forEach { (label, value) ->
+                                Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
+                                    Text(label, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                                    Text("$value 本", style = MaterialTheme.typography.titleMedium)
+                                }
+                            }
+                        }
+                    }
                 }
-                entries.forEach { (label, count) ->
-                    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
-                        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        Text(count.toString(), style = MaterialTheme.typography.titleMedium)
+                item("categories") {
+                    MotionTabs(mode, labels, { mode = it }, modifier = Modifier.fillMaxWidth(), underline = true, controlHeight = 46.dp)
+                    val metric = when (mode) {
+                        0 -> "有记录的章节"
+                        1 -> "段落书签"
+                        else -> "离线章节"
+                    }
+                    Text("$metric · ${totals[mode]}", Modifier.padding(top = 12.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.titleSmall)
+                    if (ranking.isEmpty()) Text("暂无记录", Modifier.padding(vertical = 10.dp),
+                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
+                items(ranking, key = { it.first.key.homeResumeKey() }) { (book, count) ->
+                    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        NovelCover(book, Modifier.size(36.dp, 52.dp).clip(RoundedCornerShape(6.dp)), miniature = true)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(book.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(50)).background(colors.surfaceVariant)) {
+                                Spacer(Modifier.fillMaxWidth(count.toFloat() / totals[mode].coerceAtLeast(1))
+                                    .height(3.dp).background(colors.primary))
+                            }
+                        }
+                        Text(if (mode == 1) "$count 枚" else "$count 章",
+                            style = MaterialTheme.typography.labelLarge, color = colors.primary)
                     }
                 }
             }
@@ -258,19 +395,42 @@ internal fun NovelStatsSheet(library: NovelLibraryState, activity: NovelReadingA
 }
 
 @Composable
-private fun NovelToolsTitle(title: String, onClose: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-        MotionTextButton(onClick = onClose) { Text("关闭") }
+internal fun NovelPanelHeading(
+    title: String, subtitle: String = "", busy: Boolean = false, onRefresh: (() -> Unit)? = null, onClose: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, Modifier.semantics { heading() }, color = colors.onSurface, style = MaterialTheme.typography.titleLarge,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (subtitle.isNotBlank()) Text(subtitle, color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (onRefresh != null) MotionIconButton(onRefresh, enabled = !busy, modifier = Modifier.size(44.dp), tooltip = "刷新") {
+            if (busy) MotionBusyIndicator(Modifier.size(17.dp))
+            else Icon(Icons.Outlined.Refresh, "刷新", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+        }
+        MotionIconButton(onClose, modifier = Modifier.size(44.dp), tooltip = "关闭$title") {
+            Icon(Icons.Outlined.Close, "关闭$title", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+        }
     }
 }
 
 @Composable
-private fun NovelToolRow(title: String, detail: String, onClick: () -> Unit) {
-    Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun NovelToolRow(icon: ImageVector, title: String, detail: String, external: Boolean = false, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(RoundedCornerShape(14.dp))
+        .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+        .motionPress(interaction, pressedScale = .986f).padding(horizontal = 6.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(36.dp).background(colors.primary.copy(alpha = .08f), RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center) { Icon(icon, null, Modifier.size(20.dp), tint = colors.primary) }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        if (!external) Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
     }
 }

@@ -1,27 +1,30 @@
 package dev.mangaflow.novel
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -39,7 +42,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,13 +60,13 @@ import dev.mangaflow.data.ReviewStatus
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.AccountReviewList
+import dev.mangaflow.ui.CatalogueKeywordField
 import dev.mangaflow.ui.CommunityDiscussionComment
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.SourceAccountField
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionButton
-import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
@@ -171,10 +177,11 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
     MotionBottomSheet(onDismissRequest = { stop(); onDismiss() }, desktopWidth = 732.dp) { dismiss ->
         val colors = MaterialTheme.colorScheme
         val desktop = platformKind == PlatformKind.DESKTOP
+        // Keep the active text field mounted when the IME opens. A tall draft scrolls independently.
         val short = LocalMangaWindow.current.height < 490.dp * LocalDensity.current.fontScale
         Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).imePadding()
             .padding(horizontal = if (desktop) 22.dp else 16.dp)) {
-            CopyPanelHeader("小说评论", book.title, pages.busy, { load(refresh = true) }) { stop(); dismiss() }
+            NovelPanelHeading("小说评论", book.title, pages.busy, { load(refresh = true) }) { stop(); dismiss() }
             val editor: @Composable () -> Unit = {
                 CopyDiscussionComposer(profile, composer, draft, posting, feedback, postError,
                     onEdit = { edit(null) }, onChange = { draft = it }, onSend = ::send,
@@ -182,8 +189,8 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
             }
             AccountReviewList(Modifier.weight(1f).fillMaxWidth(), state = commentsList,
                 contentPadding = PaddingValues(bottom = 10.dp)) {
-                if (short && composer != null) item("composer") { editor() }
-                items(pages.items, key = NovelComment::id) { comment ->
+                if (short && composer != null) item("comment:editor") { editor() }
+                items(pages.items, key = { "comment-" + it.id }) { comment ->
                     val revision = changedReplies[comment.id]
                     key(lifetime, revision) {
                         CommunityDiscussionComment(
@@ -210,8 +217,11 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
                 }
                 pagination(pages, "正在读取小说评论…", "暂无评论") { load() }
             }
-            if (!short || composer == null) editor()
-            LaunchedEffect(short, composer != null) {
+            if (!short || composer == null) {
+                Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height * .48f)
+                    .verticalScroll(rememberScrollState())) { editor() }
+            }
+            LaunchedEffect(short, composer) {
                 if (short && composer != null) commentsList.scrollToItem(0)
             }
         }
@@ -229,6 +239,16 @@ internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelB
     var tab by remember(lifetime) { mutableStateOf(CloudTab.SHELF) }
     var opening by remember(lifetime) { mutableStateOf<NovelBook?>(null) }
     val pages = if (tab == CloudTab.SHELF) shelf else history
+    var shelfQuery by remember(lifetime) { mutableStateOf("") }
+    var historyQuery by remember(lifetime) { mutableStateOf("") }
+    val query = if (tab == CloudTab.SHELF) shelfQuery else historyQuery
+    val visible = remember(query, pages.items) {
+        val term = query.trim()
+        if (term.isEmpty()) pages.items else pages.items.filter {
+            it.book.title.contains(term, true) || it.book.author.contains(term, true) ||
+                it.readVolumeTitle.contains(term, true)
+        }
+    }
     val shelfPosition = key(lifetime, CloudTab.SHELF) { rememberLazyListState() }
     val historyPosition = key(lifetime, CloudTab.HISTORY) { rememberLazyListState() }
     fun current(): Boolean = lifetime.isOpen() && owner?.isCurrent(account) == true
@@ -251,20 +271,31 @@ internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelB
         selected?.let(onOpen)
     }, desktopWidth = 736.dp) { dismiss ->
         val desktop = platformKind == PlatformKind.DESKTOP
-        Column(Modifier.fillMaxWidth().fillMaxHeight(.83f).padding(horizontal = if (desktop) 22.dp else 16.dp)) {
-            CopyPanelHeader("拷贝小说云端", profile?.displayName().orEmpty(), pages.busy,
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.83f).imePadding().padding(horizontal = if (desktop) 22.dp else 16.dp)) {
+            NovelPanelHeading("拷贝云书架", profile?.displayName().orEmpty(), pages.busy,
                 if (owner != null) ({ load(refresh = true) }) else null, dismiss)
             if (owner == null) {
                 CopyPanelHint("请先在拷贝账号中登录。")
             } else {
                 MotionTabs(tab.ordinal, CloudTab.entries.map(CloudTab::label), onSelect = { tab = CloudTab.entries[it] },
-                    compact = true, underline = true)
-                AccountReviewList(Modifier.weight(1f).fillMaxWidth(),
-                    state = if (tab == CloudTab.SHELF) shelfPosition else historyPosition,
+                    modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
+                    controlHeight = 46.dp, underline = true)
+                val scroll = if (tab == CloudTab.SHELF) shelfPosition else historyPosition
+                if (pages.items.size > 5 || query.isNotEmpty()) CatalogueKeywordField(query, { value ->
+                    if (tab == CloudTab.SHELF) shelfQuery = value else historyQuery = value
+                    scope.launch { scroll.scrollToItem(0) }
+                }, "查找已加载的书名、作者或卷名", enabled = opening == null,
+                    modifier = Modifier.padding(top = 6.dp))
+                AccountReviewList(Modifier.weight(1f).fillMaxWidth(), state = scroll,
                     contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    items(pages.items, key = { it.book.key.id }) { entry ->
-                        CopyCloudNovelRow(entry) {
+                    if (visible.isEmpty() && pages.items.isNotEmpty()) item("no-match") {
+                        CopyPanelHint("已加载的${tab.label}中没有匹配作品。")
+                    }
+                    items(visible, key = { "book-" + it.book.key.homeResumeKey() }) { entry ->
+                        val caption = if (entry.readVolumeId.isBlank()) ""
+                            else entry.readVolumeTitle.takeIf(String::isNotBlank)?.let { "读到 $it" } ?: "有卷级阅读记录"
+                        NovelCloudBookRow(entry.book, caption) {
                             if (current() && opening == null) {
                                 opening = entry.book
                                 dismiss()
@@ -282,29 +313,45 @@ internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelB
 private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentComposer?, text: String, posting: Boolean,
     feedback: String?, error: String?, onEdit: () -> Unit, onChange: (String) -> Unit, onSend: () -> Unit, onCancel: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        feedback?.let { Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)
+        .background(colors.onSurface.copy(alpha = .045f), RoundedCornerShape(16.dp))
+        .padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        feedback?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
         if (account == null) {
             Text("连接拷贝账号后可以发表评论和回复。", color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall)
         } else if (composer == null) {
-            MotionTextButton(onClick = onEdit, modifier = Modifier.align(Alignment.End)) { Text("写评论") }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(account.displayName(), Modifier.weight(1f), color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                MotionTextButton(onClick = onEdit, enabled = !posting) { Text("写评论") }
+            }
         } else {
             val count = copyNovelCommentLength(text)
             val reply = composer.reply
             Text(if (reply == null) "以 ${composer.displayName} 发表评论" else "以 ${composer.displayName} 回复 ${reply.author}",
                 color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, maxLines = 2,
                 overflow = TextOverflow.Ellipsis)
+            if (reply != null && reply.text.isNotBlank()) Row(Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.size(3.dp, 22.dp).background(colors.primary, RoundedCornerShape(50)))
+                Text(reply.text, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
             SourceAccountField(if (reply == null) "评论" else "回复", text, enabled = !posting, secret = false,
                 singleLine = false) { value -> if (value.length <= 2_000) onChange(value) }
-            error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
+            error?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = colors.error, style = MaterialTheme.typography.bodySmall) }
+            if (count !in 3..200) Text(if (count < 3) "至少输入 3 个字" else "请删减 ${count - 200} 个字",
+                style = MaterialTheme.typography.labelSmall, color = if (count > 200) colors.error else colors.onSurfaceVariant)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text("$count / 200", Modifier.weight(1f), color = if (count > 200) colors.error else colors.onSurfaceVariant,
                     style = MaterialTheme.typography.labelSmall)
                 MotionTextButton(onClick = onCancel, enabled = !posting) { Text("取消") }
                 MotionButton(onClick = onSend, enabled = !posting && count in 3..200) {
-                    Text(if (posting) "发表中…" else if (reply == null) "发表评论" else "发表回复")
+                    Text(if (posting) "发表中…" else if (reply == null) "发表" else "回复")
                 }
             }
         }
@@ -312,26 +359,7 @@ private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentCo
 }
 
 @Composable
-private fun CopyPanelHeader(title: String, subtitle: String, busy: Boolean, onRefresh: (() -> Unit)?, onClose: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, color = colors.onSurface, style = MaterialTheme.typography.titleLarge)
-            if (subtitle.isNotBlank()) Text(subtitle, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        if (onRefresh != null) MotionIconButton(onRefresh, enabled = !busy, modifier = Modifier.size(44.dp), tooltip = "刷新") {
-            Icon(Icons.Outlined.Refresh, "刷新", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
-        }
-        MotionIconButton(onClose, modifier = Modifier.size(44.dp), tooltip = "关闭") {
-            Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-        }
-    }
-}
-
-@Composable
-private fun CopyCloudNovelRow(entry: CopyNovelCloudEntry, onOpen: () -> Unit) {
-    val book = entry.book
+internal fun NovelCloudBookRow(book: NovelBook, caption: String, onOpen: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     Row(Modifier.fillMaxWidth().heightIn(min = 74.dp).clip(RoundedCornerShape(12.dp))
@@ -339,15 +367,14 @@ private fun CopyCloudNovelRow(entry: CopyNovelCloudEntry, onOpen: () -> Unit) {
             onClickLabel = "打开${book.title}", onClick = onOpen).motionPress(interaction, pressedScale = .988f)
         .padding(horizontal = 3.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-        NovelCover(book, Modifier.size(42.dp, 60.dp).clip(RoundedCornerShape(8.dp)))
+        NovelCover(book, Modifier.size(52.dp, 78.dp).clip(RoundedCornerShape(8.dp)), miniature = true)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(book.title, color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (book.author.isNotBlank()) Text(book.author, color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (entry.readVolumeId.isNotBlank()) {
-                val caption = entry.readVolumeTitle.takeIf(String::isNotBlank)?.let { "读到 $it" } ?: "有卷级阅读记录"
-                Text(caption, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
+            if (caption.isNotBlank()) {
+                Text(caption, color = colors.primary, style = MaterialTheme.typography.labelMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -366,7 +393,11 @@ private fun LazyListScope.pagination(pages: PanelPages<*>, loading: String, empt
             }
         }
         pages.loaded && pages.items.isEmpty() -> item("empty") { CopyPanelHint(empty) }
-        pages.loaded && pages.hasMore -> item("more") { MotionTextButton(onClick = onLoad) { Text("加载更多") } }
+        pages.loaded && pages.hasMore -> item("more") {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                MotionTextButton(onClick = onLoad) { Text("加载更多") }
+            }
+        }
     }
 }
 

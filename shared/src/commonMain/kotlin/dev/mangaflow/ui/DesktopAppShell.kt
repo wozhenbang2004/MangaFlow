@@ -1,7 +1,6 @@
 package dev.mangaflow.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -13,36 +12,27 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
-import androidx.compose.material.icons.automirrored.outlined.Label
-import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Source
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ViewSidebar
-import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -59,11 +49,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.Key
@@ -72,7 +59,6 @@ import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
-import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -96,7 +82,6 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -104,25 +89,18 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
-import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
-import dev.mangaflow.ui.glass.GlassFinish
-import dev.mangaflow.ui.glass.LocalGlassFinish
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.GlyphMotion
-import androidx.compose.ui.window.DialogProperties
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.MotionNavigationColumn
 import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.motionInputGate
@@ -161,6 +139,21 @@ internal fun Modifier.desktopSearchPaneKey(target: (() -> Boolean)?): Modifier =
         if (event.key != Key.F6 || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) false
         else if (event.type == KeyEventType.KeyUp) target() else true
     }
+
+/** For panels without a retained per-item focus map, enter the visible focus group. */
+@Composable
+internal fun Modifier.desktopSearchResultsGroup(enabled: Boolean): Modifier {
+    if (!enabled || platformKind != PlatformKind.DESKTOP) return this
+    val focus = LocalDesktopSearchFocus.current ?: return this
+    val requester = remember { FocusRequester() }
+    DisposableEffect(focus, requester) {
+        val enter: () -> Boolean = { requester.requestFocus() }
+        focus.results = enter
+        onDispose { if (focus.results === enter) focus.results = null }
+    }
+    return desktopSearchPaneKey(focus.field?.let { field -> { field.requestFocus() } })
+        .focusRequester(requester).focusGroup()
+}
 
 internal fun desktopNavigationLabelWidth(fontScale: Float): Dp =
     (218.dp + 66.dp * (fontScale - 1f)).coerceIn(218.dp, 276.dp)
@@ -694,29 +687,6 @@ private fun BoxScope.DesktopNavigationRailThumb(scroll: ScrollState, hover: Muta
     }
 }
 
-private val SearchTarget.scopeTitle get() = when (this) {
-    SearchTarget.TITLE -> "作品"
-    SearchTarget.AUTHOR -> "作者"
-    SearchTarget.TAG -> "标签"
-    SearchTarget.TRANSLATION_GROUP -> "汉化组"
-}
-
-private val SearchTarget.scopeIcon get() = when (this) {
-    SearchTarget.TITLE -> Icons.AutoMirrored.Outlined.MenuBook
-    SearchTarget.AUTHOR -> Icons.Outlined.PersonOutline
-    SearchTarget.TAG -> Icons.AutoMirrored.Outlined.Label
-    SearchTarget.TRANSLATION_GROUP -> Icons.Outlined.Translate
-}
-
-@Composable
-private fun DesktopMenuChevron(open: Boolean) {
-    val turn = animateFloatAsState(if (open) 180f else 0f,
-        if (LocalMotionEnabled.current) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
-        label = "desktop-menu-chevron")
-    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(15.dp).graphicsLayer { rotationZ = turn.value },
-        tint = MaterialTheme.colorScheme.onSurfaceVariant)
-}
-
 @Composable
 internal fun Modifier.desktopFieldFocusLine(focused: Boolean, accent: Color): Modifier {
     val amount = animateFloatAsState(if (focused) 1f else 0f,
@@ -746,174 +716,6 @@ internal fun DesktopFieldClear(visible: Boolean, enabled: Boolean, label: String
             MotionIconButton(onClick = onClick, enabled = enabled && visible, tooltip = label,
                 modifier = Modifier.size(extent).motionInputGate(visible)) {
                 Icon(Icons.Outlined.Close, label, Modifier.size(17.dp))
-            }
-        }
-    }
-}
-
-/** The beUI-derived search input remains compact; its actual results belong to the workspace. */
-@Composable
-internal fun DesktopSearchField(
-    query: String,
-    target: SearchTarget,
-    copyOnly: Boolean,
-    active: Boolean,
-    focusRequest: Int,
-    takeFocusRequest: (Int) -> Boolean,
-    onQuery: (String) -> Unit,
-    onSubmit: () -> Unit,
-    onTarget: (SearchTarget) -> Unit,
-    onClear: () -> Unit,
-    modifier: Modifier = Modifier,
-    showScopeSelector: Boolean = true,
-    translationGroupAvailable: Boolean = true,
-) {
-    val requester = remember { FocusRequester() }
-    val searchFocus = LocalDesktopSearchFocus.current
-    DisposableEffect(searchFocus, requester, active) {
-        if (searchFocus != null && active) searchFocus.field = requester
-        onDispose { if (searchFocus != null && searchFocus.field === requester) searchFocus.field = null }
-    }
-    var scopeOpen by remember { mutableStateOf(false) }
-    val inputInteraction = remember { MutableInteractionSource() }
-    val focused by inputInteraction.collectIsFocusedAsState()
-    val colors = MaterialTheme.colorScheme
-    val access = LocalPlatformAccessibilityPreferences.current
-    val glassAccess = LocalGlassAccessibilitySettings.current
-    val finish = LocalGlassFinish.current
-    val highContrast = access.increaseContrast || glassAccess.increaseContrast
-    val solid = finish == GlassFinish.SOLID || highContrast ||
-        access.reduceTransparency || glassAccess.reduceTransparency
-    val glass = LocalDesktopLiveGlass.current && !solid
-    val light = colors.surface.luminance() > .5f
-    val searchShape = remember { RoundedCornerShape(24.dp) }
-    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val height = maxOf(40.dp, 22.dp * fontScale + 13.dp)
-    val searchLabel = if (!showScopeSelector) "搜索漫画标题" else when (target) {
-        SearchTarget.TITLE -> "搜索漫画标题"
-        SearchTarget.AUTHOR -> "搜索作者"
-        SearchTarget.TAG -> "搜索标签"
-        SearchTarget.TRANSLATION_GROUP -> "搜索汉化组名称"
-    }
-    LaunchedEffect(focusRequest, active) {
-        if (active && focusRequest > 0) {
-            withFrameNanos { }
-            if (takeFocusRequest(focusRequest)) requester.requestFocus()
-        }
-    }
-    LaunchedEffect(active, showScopeSelector) { if (!active || !showScopeSelector) scopeOpen = false }
-    val submit = {
-        scopeOpen = false
-        onSubmit()
-        requester.requestFocus()
-    }
-    val toggleScope = { scopeOpen = !scopeOpen }
-    BoxWithConstraints(modifier.height(height)) {
-        val showScopeName = showScopeSelector && maxWidth >= 332.dp * fontScale
-        val hintRoom = maxWidth >= 416.dp * fontScale
-        val keyHint = when {
-            focused && searchFocus?.results != null -> "F6 结果"
-            !focused && query.isBlank() -> "Ctrl+K"
-            else -> null
-        }
-        // The enclosing floating panel owns backdrop capture. Reuse the older SEARCH tint
-        // and capsule geometry over that surface; do not sample a second lens in the dialog.
-        // In opaque/Kayoko panels this is just a local tint, not a separate blur effect.
-        val searchTint = lerp(colors.surface, colors.surfaceContainerHigh, .24f)
-        val fieldPaper by animateColorAsState(
-            if (glass) searchTint.copy(alpha = when {
-                finish == GlassFinish.SOFT -> if (light) .78f else .86f
-                light -> .55f
-                else -> .69f
-            }) else colors.surfaceContainerLow.copy(alpha = 1f),
-            if (LocalMotionEnabled.current && !solid) tween(MangaMotion.Quick) else snap(),
-            label = "desktop-search-paper")
-        val fieldFocused = focused && active
-        val fieldEdge by animateColorAsState(when {
-            highContrast -> colors.onSurface
-            fieldFocused -> colors.primary.copy(alpha = if (solid || glassAccess.showBorders) 1f else .62f)
-            glassAccess.showBorders -> colors.outline
-            else -> colors.onSurface.copy(alpha = if (light) .12f else .16f)
-        }, if (LocalMotionEnabled.current && !solid) tween(MangaMotion.Quick) else snap(),
-            label = "desktop-search-edge")
-        val edgeWidth = when {
-            highContrast && fieldFocused -> 2.dp
-            fieldFocused || highContrast || glassAccess.showBorders -> 1.dp
-            else -> Dp.Hairline
-        }
-        Box(Modifier.matchParentSize().clip(searchShape).background(fieldPaper)
-            .border(edgeWidth, fieldEdge, searchShape))
-        Row(Modifier.fillMaxSize().padding(start = 2.dp, end = 3.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            val searchAction = if (query.isBlank()) "输入关键词" else "搜索"
-            MotionIconButton(onClick = { if (query.isBlank()) requester.requestFocus() else submit() },
-                modifier = Modifier.size(44.dp), enabled = active, tooltip = searchAction, glyphMotion = GlyphMotion.Search) {
-                Icon(Icons.Outlined.Search, searchAction, Modifier.size(19.dp), tint = if (focused) colors.primary else colors.onSurfaceVariant)
-            }
-            BasicTextField(value = query, onValueChange = onQuery,
-                enabled = active, singleLine = true, interactionSource = inputInteraction,
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
-                cursorBrush = SolidColor(colors.primary),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { submit() }),
-                modifier = Modifier.weight(1f).height(height).padding(end = 8.dp)
-                    .desktopSearchPaneKey(searchFocus?.results)
-                    .focusRequester(requester)
-                    .semantics { contentDescription = searchLabel },
-                decorationBox = { input ->
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) Text(searchLabel, style = MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        input()
-                    }
-                })
-            if (hintRoom) Box(Modifier.width(54.dp * fontScale).clearAndSetSemantics {},
-                contentAlignment = Alignment.Center) {
-                MotionSwap(keyHint, scaleContent = false) { hint ->
-                    if (hint != null) DesktopShortcutHint(hint)
-                }
-            }
-            DesktopFieldClear(query.isNotEmpty() || copyOnly, active, "清空搜索", 40.dp) {
-                scopeOpen = false
-                onClear()
-                requester.requestFocus()
-            }
-            if (showScopeSelector) {
-                Box {
-                    if (showScopeName) {
-                        val interaction = remember { MutableInteractionSource() }
-                        Row(Modifier.clip(RoundedCornerShape(9.dp))
-                            .background(if (scopeOpen) colors.primaryContainer
-                                else if (solid) colors.surface else colors.onSurface.copy(alpha = .07f))
-                            .clickable(enabled = active, role = Role.Button, interactionSource = interaction,
-                                indication = null, onClick = toggleScope).motionPress(interaction, enabled = active)
-                            .semantics { contentDescription = "搜索范围，当前" + target.scopeTitle }
-                            .heightIn(min = 32.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            if (copyOnly || target == SearchTarget.TRANSLATION_GROUP) BodySourceMark("copy", "拷贝", Modifier.size(10.dp))
-                            Text(target.scopeTitle, style = MaterialTheme.typography.labelMedium, color = colors.onSurface, maxLines = 1)
-                            DesktopMenuChevron(scopeOpen)
-                        }
-                    } else MotionIconButton(onClick = toggleScope, enabled = active,
-                        modifier = Modifier.size(44.dp).semantics { contentDescription = "搜索范围：" + target.scopeTitle },
-                        tooltip = "搜索范围：" + target.scopeTitle) {
-                        Box(Modifier.size(32.dp).background(
-                            if (scopeOpen) colors.primaryContainer else colors.surface.copy(alpha = 0f), RoundedCornerShape(12.dp)),
-                            contentAlignment = Alignment.Center) {
-                            MotionSwap(target, Modifier.align(Alignment.Center)) { scope ->
-                                Icon(scope.scopeIcon, null, Modifier.size(18.dp))
-                            }
-                            if (copyOnly || target == SearchTarget.TRANSLATION_GROUP)
-                                BodySourceMark("copy", "拷贝", Modifier.align(Alignment.BottomEnd).padding(4.dp).size(8.dp))
-                        }
-                    }
-                    val scopes = SearchTarget.entries.filter { translationGroupAvailable || it != SearchTarget.TRANSLATION_GROUP }
-                    DesktopActionPopup(scopeOpen, scopes.map { scope ->
-                        DesktopMenuAction(scope.scopeTitle, icon = scope.scopeIcon, selected = scope == target) {
-                            onTarget(scope)
-                        }
-                    }, onDismiss = { scopeOpen = false })
-                }
             }
         }
     }
@@ -1033,60 +835,6 @@ internal fun DesktopDiscoveryHeader(
                 recent()
             }
             ranking()
-        }
-    }
-}
-
-/** The field and results share one focus scope above the current page. The field stays at the
- * same height when a query starts or is cleared, including when only source filters are visible. */
-@Composable
-internal fun DesktopSearchOverlay(
-    visible: Boolean,
-    showResults: Boolean,
-    onClose: () -> Unit,
-    input: @Composable (Modifier) -> Unit,
-    results: @Composable (Dp) -> Unit,
-) {
-    MotionDialog(visible, onDismissRequest = onClose, maximumWidth = 840.dp, workspaceSheet = true,
-        workspaceAlignment = Alignment.TopCenter, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        val focus = remember { DesktopSearchFocus() }
-        var closingKey by remember(visible) { mutableStateOf<Key?>(null) }
-        // The dialog lives outside the route's shared-element layout hierarchy.
-        CompositionLocalProvider(
-            LocalDesktopSearchFocus provides focus,
-            LocalMangaCoverTransition provides null,
-        ) {
-            DesktopFloatingSurface(Modifier.padding(horizontal = 12.dp, vertical = 16.dp)
-                .fillMaxWidth().heightIn(max = 620.dp).semantics { paneTitle = "搜索漫画" }
-                .onKeyEvent { event ->
-                    // Let the IME and the source menu dismiss first.
-                    if (event.type == KeyEventType.KeyUp && closingKey == event.key) {
-                        closingKey = null
-                        onClose()
-                        true
-                    } else if (event.type == KeyEventType.KeyDown && !event.isAltPressed &&
-                        !event.isShiftPressed && !event.isMetaPressed &&
-                        (event.key == Key.Escape || event.key == Key.K && event.isCtrlPressed)) {
-                        closingKey = event.key
-                        true
-                    } else if (event.isAltPressed && event.key == Key.DirectionLeft) {
-                        if (event.type == KeyEventType.KeyUp) onClose()
-                        true
-                    } else false
-                }) {
-                Column(Modifier.fillMaxWidth().padding(10.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        input(Modifier.weight(1f))
-                        MotionIconButton(onClick = onClose, enabled = visible, modifier = Modifier.size(38.dp),
-                            tooltip = "收起搜索 · Esc") {
-                            Icon(Icons.Outlined.Close, "收起搜索", Modifier.size(19.dp))
-                        }
-                    }
-                    if (showResults) BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false)
-                        .padding(top = 8.dp)) { results(maxHeight) }
-                }
-            }
         }
     }
 }

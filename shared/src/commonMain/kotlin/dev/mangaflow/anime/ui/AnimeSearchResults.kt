@@ -23,7 +23,6 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.ButtonDefaults
@@ -66,6 +65,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.DesktopContextMenuArea
+import dev.mangaflow.ui.MediaSearchDraft
 import dev.mangaflow.ui.rememberSearchReceipt
 import dev.mangaflow.ui.searchReceipt
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -110,58 +110,13 @@ internal fun AnimeSearchDraft(
                 .distinctBy { it.lowercase() }.take(if (term.isEmpty()) 5 else 4).toList()
         }
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (term.isNotEmpty()) {
-            MotionTextButton(onClick = { onSubmit(term) }, enabled = active,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp), shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp), colors = ButtonDefaults.textButtonColors(
-                    containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .06f),
-                    contentColor = MaterialTheme.colorScheme.onSurface)) {
-                Icon(Icons.Outlined.Search, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("搜索「$term」", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp))
-            }
-        } else if (recents.isEmpty() || matchingReference) {
-            AnimeQuietLabel(if (matchingReference) "输入作品名，在资料目录中核对。" else "输入番剧名或别名。",
-                Modifier.padding(horizontal = 8.dp, vertical = 8.dp))
-        } else {
-            AnimeSearchTerms("最近搜过", recents, active, onSubmit, onClear)
-        }
-        if (suggestions.isNotEmpty()) AnimeSearchTerms(
-            if (term.isEmpty()) "从发现页找番" else "相关搜索", suggestions, active, onSubmit)
-    }
-}
-
-@Composable
-private fun AnimeSearchTerms(
-    title: String, terms: List<String>, active: Boolean, onSubmit: (String) -> Unit, onClear: (() -> Unit)? = null,
-) {
-    Column(Modifier.fillMaxWidth().padding(start = 4.dp)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = if (onClear == null) 26.dp else 44.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (onClear != null) MotionIconButton(onClick = onClear, enabled = active,
-                modifier = Modifier.size(44.dp), tooltip = "清除番剧搜索记录") {
-                Icon(Icons.Outlined.DeleteOutline, "清除番剧搜索记录", Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        LazyRow(Modifier.fillMaxWidth(), userScrollEnabled = active,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(terms, key = { it }) { term ->
-                MotionTextButton(onClick = { onSubmit(term) }, enabled = active,
-                    modifier = Modifier.widthIn(max = 210.dp).heightIn(min = 44.dp), shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.textButtonColors(
-                        containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .045f),
-                        contentColor = MaterialTheme.colorScheme.onSurface),
-                    contentPadding = PaddingValues(horizontal = 10.dp)) {
-                    Text(term, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-        }
-    }
+    MediaSearchDraft(
+        term = term, recents = if (matchingReference) emptyList() else recents,
+        suggestions = suggestions,
+        hint = if (matchingReference) "输入作品名，在资料目录中核对。" else "输入番剧名或别名。",
+        discoverLabel = "从发现页找番", clearLabel = "清除番剧搜索记录",
+        active = active, onSubmit = onSubmit, onClear = onClear,
+    )
 }
 
 /** Shares can be opened even if no catalogue has matched. No automatic episode binding here. */

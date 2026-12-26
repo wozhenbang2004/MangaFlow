@@ -785,13 +785,15 @@ internal fun DiscoverySearchResults(
         }, onMore = onMore)
     CompositionLocalProvider(LocalBrowseWarmupEnabled provides contentActive) {
     BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = maxHeight)) {
-        val index = desktopMainContent && fitsDesktopIndex(maxWidth)
+        val desktopPair = desktopMainContent && !adultProfile &&
+            mediaSearchFitsTwoColumns(maxWidth, this.maxHeight, fontScale)
+        val index = desktopMainContent && !desktopPair && fitsDesktopIndex(maxWidth)
         // Measure the panel itself. Window size can be several times the width of a tool sheet.
         // A single keyed grid keeps the same work anchors across the one/two-column breakpoint.
         val scrollbarRoom = if (desktopSearch) 12.dp else 0.dp
         val gutter = 16.dp
         val minTileWidth = 82.dp + 228.dp * fontScale
-        val paired = tagPanel && maxWidth - scrollbarRoom >= minTileWidth * 2 + gutter
+        val paired = desktopPair || (tagPanel && maxWidth - scrollbarRoom >= minTileWidth * 2 + gutter)
         val inlineSummary = tagPanel && showSummary && search.selectedTags.isNotEmpty() &&
             maxWidth >= 524.dp * fontScale
         val fullRowActions = phoneSearch && maxWidth < 180.dp + 100.dp * fontScale
@@ -817,30 +819,13 @@ internal fun DiscoverySearchResults(
                     .semantics { paneTitle = "搜索结果" }.focusGroup()
                 else Modifier)
             .fillMaxWidth().heightIn(max = this.maxHeight).then(resultSurface)
-            .padding(horizontal = if (desktopMainContent) MangaLayout.sidePadding(maxWidth) else if (tagsOnly) 0.dp else 8.dp,
+            .padding(horizontal = if (desktopMainContent) 12.dp else if (tagsOnly) 0.dp else 8.dp,
                 vertical = if (tagsOnly) 0.dp else 8.dp)
             .motionInputGate(active && expanded && sourceChoices == null && ratingSelection == null)) {
             // Chrome receives a finite share before the result list is measured. Even the
             // expanded tag/source directory can scroll here instead of measuring the list to zero.
             Column(Modifier.fillMaxWidth().heightIn(max = controlsRoom)
                 .verticalScroll(rememberScrollState(), enabled = contentActive)) {
-                if (index && showResults && contentRoom >= 350.dp * fontScale) {
-                    val term = if (search.searchTarget == SearchTarget.TAG && search.selectedTags.isNotEmpty())
-                        search.selectedTags.joinToString(" / ") { it.name } else search.query
-                    val scope = when (search.searchTarget) {
-                        SearchTarget.AUTHOR -> "作者搜索"
-                        SearchTarget.TAG -> "标签搜索"
-                        SearchTarget.TRANSLATION_GROUP -> "汉化组搜索"
-                        SearchTarget.TITLE -> "作品搜索"
-                    }
-                    Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(term, Modifier.weight(1f, fill = false).alignByBaseline().semantics { heading() },
-                            style = browseTitleStyle(30.sp, 38.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(scope, Modifier.alignByBaseline(), style = MaterialTheme.typography.labelMedium,
-                            color = browseNoteColor(), maxLines = 1)
-                    }
-                }
                 // The toolbar keeps its owner's active state while its retained overlays
                 // freeze only the results and search controls beneath them.
                 sourceControls?.invoke { sourceToolsPresent = it }
@@ -988,7 +973,7 @@ internal fun DiscoverySearchResults(
                                             } }
                                         } else null,
                                         desktop = desktopSearch, index = index, query = search.query, phone = phoneSearch,
-                                        tagPanel = tagPanel, windowsSearchRow = windowsSearchRow,
+                                        compactResult = tagPanel || desktopPair, windowsSearchRow = windowsSearchRow,
                                         onRatings = if (desktopSearch && !adultProfile) ({
                                             if (contentActive) ratingSelection = manga
                                         }) else null,
@@ -2157,7 +2142,7 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     alignedSources: List<Manga> = emptyList(), tagSearch: Boolean = false,
     adultProfile: Boolean = false, onSource: ((List<Manga>) -> Unit)? = null,
     desktop: Boolean = false, index: Boolean = false, query: String = "", phone: Boolean = false,
-    tagPanel: Boolean = false, windowsSearchRow: Boolean = false, onRatings: (() -> Unit)? = null,
+    compactResult: Boolean = false, windowsSearchRow: Boolean = false, onRatings: (() -> Unit)? = null,
     phoneRecord: ReadingProgress? = null, resumeSource: String? = null,
     fullRowActions: Boolean = false, lastSelected: Boolean = false,
     resume: (@Composable () -> Unit)? = null, modifier: Modifier = Modifier, onOpen: () -> Unit) {
@@ -2200,7 +2185,7 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     }
     val identity: @Composable () -> Unit = {
         Text(searchMatchText(manga.title, term, accent),
-            style = if (desktop && !tagPanel) browseTitleStyle(18.sp, 24.sp) else browseTitleStyle(16.sp, 21.sp),
+            style = if (desktop && !compactResult) browseTitleStyle(18.sp, 24.sp) else browseTitleStyle(16.sp, 21.sp),
             color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
         if (alias != null) Text(searchMatchText("又名 · $alias", term, accent), style = MaterialTheme.typography.bodySmall,
             color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2217,13 +2202,13 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
         val sources: @Composable () -> Unit = {
             if (!index && adultProfile && bodySources.size <= 1) MangaBrowseSource(manga, foreground = secondary)
             else if (bodySources.isNotEmpty()) SearchSourceMarks(bodySources, Modifier.fillMaxWidth(), onSource,
-                alignedSources, tagSearch, showNames = index || tagPanel,
+                alignedSources, tagSearch, showNames = index || compactResult,
                 labelEachSource = windowsSearchRow && !index)
-            else if (index || tagPanel || windowsSearchRow) MangaBrowseSource(manga, foreground = secondary)
+            else if (index || compactResult || windowsSearchRow) MangaBrowseSource(manga, foreground = secondary)
         }
         val metrics: @Composable () -> Unit = {
             MangaMetricBadges(manga, foreground = secondary, compact = true, plain = true,
-                maxScores = if (tagPanel) 1 else 2, protectSearchHeat = windowsSearchRow, onExpand = onRatings)
+                maxScores = if (compactResult) 1 else 2, protectSearchHeat = windowsSearchRow, onExpand = onRatings)
         }
         val geometry = target.padding(vertical = 8.dp)
         if (index) DesktopIndexColumns(geometry, work = {
@@ -2245,7 +2230,7 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
                     metrics()
                 }
             }
-        } else Row(geometry.padding(start = 8.dp, end = if (tagPanel) 8.dp else 40.dp),
+        } else Row(geometry.padding(start = 8.dp, end = if (compactResult) 8.dp else 40.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             cover()
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)

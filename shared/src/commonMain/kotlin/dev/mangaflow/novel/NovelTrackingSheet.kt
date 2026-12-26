@@ -1,26 +1,30 @@
 package dev.mangaflow.novel
 
-import dev.mangaflow.ui.MangaFormField
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -35,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -53,7 +58,7 @@ import dev.mangaflow.tracking.MangaTrackingStatus
 import dev.mangaflow.ui.AccountReviewList
 import dev.mangaflow.ui.DesktopSectionTabs
 import dev.mangaflow.ui.LocalMangaWindow
-import dev.mangaflow.ui.PreferenceHeading
+import dev.mangaflow.ui.MangaFormField
 import dev.mangaflow.ui.accountReviewRow
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
@@ -64,6 +69,7 @@ import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.settingsInputColors
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NovelTrackingSheet(
     controller: NovelTrackingController,
@@ -107,9 +113,14 @@ internal fun NovelTrackingSheet(
         if (enabled && bound != null && review == null) controller.review(provider)
     }
 
-    var showSearch by remember(book.key, provider, bound?.subject?.id) { mutableStateOf(bound == null) }
+    val scroll = rememberLazyListState()
+    LaunchedEffect(provider, account?.ownerId, version?.token) {
+        if (version != null) scroll.scrollToItem(0)
+    }
+    var showSearch by remember(book.key, provider, account?.ownerId, bound?.subject?.id) { mutableStateOf(bound == null) }
     var query by remember(book.key, provider) { mutableStateOf(book.title) }
-    var subjectId by remember(book.key, provider) { mutableStateOf("") }
+    var subjectId by remember(book.key, provider, account?.ownerId) { mutableStateOf("") }
+    var manualLookup by remember(book.key, provider, account?.ownerId) { mutableStateOf(false) }
     var linkFailure by remember(book.key, provider) { mutableStateOf(false) }
     var chapterText by remember(comparison?.token, bound?.local) { mutableStateOf(bound?.local?.chapters?.toString().orEmpty()) }
     var volumeText by remember(comparison?.token, bound?.local) { mutableStateOf(bound?.local?.volumes?.toString().orEmpty()) }
@@ -128,7 +139,7 @@ internal fun NovelTrackingSheet(
     }
     var anchorId by remember(comparison?.token, volume?.id) { mutableStateOf<String?>(null) }
     var confirmPush by remember(comparison?.token) { mutableStateOf(false) }
-    var confirmUnlink by remember(bound?.subject?.id, provider) { mutableStateOf(false) }
+    var confirmUnlink by remember(book.key, bound?.subject?.id, provider, account?.ownerId) { mutableStateOf(false) }
     var confirmAuto by remember(bound?.subject?.id, provider, account?.ownerId, comparison?.token) { mutableStateOf(false) }
     val anchor = volume?.let { current ->
         availableChapters.firstOrNull { it.id == anchorId }?.let { chapter ->
@@ -150,27 +161,22 @@ internal fun NovelTrackingSheet(
     MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 740.dp,
         containerColor = colors.surface.copy(alpha = 1f)) { dismiss ->
         val window = LocalMangaWindow.current
-        Column(Modifier.fillMaxWidth().heightIn(max = if (desktop) window.height.coerceAtMost(760.dp) else window.panelHeight)) {
-            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 6.dp, top = 6.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    PreferenceHeading("轻小说进度同步")
-                    Text(book.title, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
-                }
-                MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp), tooltip = "关闭轻小说进度同步") {
-                    Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
-                }
+        Column(Modifier.fillMaxWidth().heightIn(max = if (desktop) window.height.coerceAtMost(760.dp) else window.panelHeight)
+            .imePadding()) {
+            Box(Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 6.dp)) {
+                NovelPanelHeading("进度同步", book.title, onClose = dismiss)
             }
-            AccountReviewList(Modifier.weight(1f, fill = false),
+            AccountReviewList(Modifier.weight(1f, fill = false), state = scroll,
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item(key = "provider") {
                     val labels = MangaTrackingProvider.entries.map { it.label }
-                    if (desktop) DesktopSectionTabs(providerIndex, labels, changeProvider, Modifier.fillMaxWidth())
-                    else MotionTabs(providerIndex, labels, onSelect = changeProvider,
-                        modifier = Modifier.fillMaxWidth(), controlHeight = 46.dp, fullWidthIndicator = true,
-                        track = colors.onSurface.copy(alpha = .045f))
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        val rail = Modifier.widthIn(max = 360.dp).fillMaxWidth()
+                        if (desktop) DesktopSectionTabs(providerIndex, labels, changeProvider, rail)
+                        else MotionTabs(providerIndex, labels, onSelect = changeProvider,
+                            modifier = rail, controlHeight = 46.dp, underline = true)
+                    }
                 }
                 if (state.busy) item(key = "busy") {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -223,6 +229,24 @@ internal fun NovelTrackingSheet(
                             NovelTrackingHint("待核对的提交 · " + novelProgressLabel(pending))
                         }
                     }
+                    if (version != null) item(key = "version") {
+                        Column(Modifier.fillMaxWidth().accountReviewRow(selected = true),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text("确认小说版本", style = MaterialTheme.typography.titleSmall)
+                            Text(version.remote.subject.title, style = MaterialTheme.typography.bodyLarge)
+                            NovelTrackingHint(version.remote.subject.subtitle)
+                            NovelTrackingHint("云端 · " + novelProgressLabel(version.remote.progress))
+                            MotionTextButton(onClick = {
+                                linkFailure = runCatching { uri.openUri(version.remote.subject.url) }.isFailure
+                            }) { Text("查看原站条目") }
+                        }
+                        MotionButton(onClick = {
+                            controller.bind(provider, version.token)
+                            showSearch = false
+                        }, enabled = enabled && bound?.pending == null, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                            Text("绑定这本小说与此版本")
+                        }
+                    }
                     if (showSearch || bound == null) {
                         item(key = "lookup") {
                             NovelTrackingInput(query, { query = it.take(200) }, "搜索小说名称", enabled,
@@ -243,9 +267,12 @@ internal fun NovelTrackingSheet(
                             }
                         }
                         item(key = "id") {
+                            MotionTextButton({ manualLookup = !manualLookup }, enabled = enabled) {
+                                Text(if (manualLookup) "收起 ID 查找" else "使用条目 ID 查找")
+                            }
                             val canRead = enabled && subjectId.toIntOrNull()?.let { it > 0 } == true
                             val read: () -> Unit = { if (canRead) controller.review(provider, subjectId) }
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            if (manualLookup) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 NovelTrackingInput(subjectId, { subjectId = it.digits() }, "原站小说条目 ID", enabled,
                                     modifier = Modifier.weight(1f), number = true, submit = read)
@@ -253,61 +280,62 @@ internal fun NovelTrackingSheet(
                             }
                         }
                     }
-                    if (version != null) item(key = "version") {
-                        Column(Modifier.fillMaxWidth().accountReviewRow(selected = true),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Text("确认小说版本", style = MaterialTheme.typography.titleSmall)
-                            Text(version.remote.subject.title, style = MaterialTheme.typography.bodyLarge)
-                            NovelTrackingHint(version.remote.subject.subtitle)
-                            NovelTrackingHint("云端 · " + novelProgressLabel(version.remote.progress))
-                            MotionTextButton(onClick = {
-                                linkFailure = runCatching { uri.openUri(version.remote.subject.url) }.isFailure
-                            }) { Text("查看原站条目") }
-                        }
-                        MotionButton(onClick = {
-                            controller.bind(provider, version.token)
-                            showSearch = false
-                        }, enabled = enabled && bound?.pending == null, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                            Text("绑定这本小说与此版本")
-                        }
-                    }
                     if (bound != null && comparison != null) {
                         item(key = "compare") {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                NovelTrackingComparison("本机追踪", bound.local, Modifier.weight(1f))
-                                NovelTrackingComparison(provider.label + " 云端", comparison.remote.progress, Modifier.weight(1f))
-                            }
+                            NovelTrackingComparison(bound.local, provider.label, comparison.remote.progress)
                             val totals = listOfNotNull(limit?.chapters?.let { "全 $it 章" }, limit?.volumes?.let { "全 $it 卷" })
                             if (totals.isNotEmpty()) NovelTrackingHint(totals.joinToString(" · "))
                         }
                         item(key = "draft") {
-                            Text("所选进度", style = MaterialTheme.typography.titleSmall)
-                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                            Text("编辑进度", style = MaterialTheme.typography.titleMedium)
+                            FlowRow(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 MangaTrackingStatus.entries.filter {
                                     provider != MangaTrackingProvider.BANGUMI || it != MangaTrackingStatus.REPEATING
                                 }.forEach { option ->
                                     MotionTextButton(onClick = { status = option; confirmPush = false }, enabled = enabled,
                                         modifier = Modifier.semantics { selected = status == option },
                                         colors = ButtonDefaults.textButtonColors(
+                                            containerColor = colors.primary.copy(alpha = if (status == option) .12f else 0f),
                                             contentColor = if (status == option) colors.primary else colors.onSurfaceVariant)) {
                                         Text(option.label, fontWeight = if (status == option) FontWeight.SemiBold else FontWeight.Normal)
                                     }
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                NovelTrackingInput(chapterText, { chapterText = it.digits(); confirmPush = false },
-                                    "已读章数", enabled, Modifier.weight(1f), number = true)
-                                NovelTrackingInput(volumeText, { volumeText = it.digits(); confirmPush = false },
-                                    "已读卷数", enabled, Modifier.weight(1f), number = true)
+                            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                val stacked = maxWidth < 286.dp * LocalDensity.current.fontScale
+                                val chapterField: @Composable (Modifier) -> Unit = { layout ->
+                                    NovelTrackingInput(chapterText, { chapterText = it.digits(); confirmPush = false },
+                                        "已读章数", enabled, layout, number = true)
+                                }
+                                val volumeField: @Composable (Modifier) -> Unit = { layout ->
+                                    NovelTrackingInput(volumeText, { volumeText = it.digits(); confirmPush = false },
+                                        "已读卷数", enabled, layout, number = true)
+                                }
+                                if (stacked) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    chapterField(Modifier.fillMaxWidth())
+                                    volumeField(Modifier.fillMaxWidth())
+                                } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    chapterField(Modifier.weight(1f))
+                                    volumeField(Modifier.weight(1f))
+                                }
                             }
-                            if (draft != null && !draftAllowed) NovelTrackingHint("所选进度超过此版本的总章数或总卷数。")
+                            if (!draftAllowed) Text(
+                                when {
+                                    draft == null -> "请填写章数和卷数，尚未阅读可填 0。"
+                                    provider == MangaTrackingProvider.BANGUMI && status == MangaTrackingStatus.REPEATING ->
+                                        "请在当前服务支持的状态中重新选择。"
+                                    else -> "所选进度超过此版本的总章数或总卷数。"
+                                },
+                                Modifier.padding(top = 4.dp), color = colors.error, style = MaterialTheme.typography.bodySmall)
                         }
                         item(key = "anchor") {
                             if (volume != null && availableChapters.isNotEmpty()) {
                                 Text("对应本机章节", style = MaterialTheme.typography.titleSmall)
                                 NovelTrackingHint(volume.title)
                                 if (anchor != null) NovelTrackingHint("所选位置 · " + anchor.title)
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     if (recent != null) MotionTextButton(onClick = {
                                         anchorId = recent.id; selectingAnchor = false; confirmPush = false
                                     }, enabled = enabled) { Text("标记上次阅读") }
@@ -408,7 +436,8 @@ internal fun NovelTrackingSheet(
                             if (!confirmUnlink) confirmUnlink = true
                             else { confirmUnlink = false; controller.unlink(provider) }
                         }, enabled = enabled && bound.pending == null) {
-                            Text(if (confirmUnlink) "确认解除本机绑定" else "解除本机绑定")
+                            Text(if (confirmUnlink) "确认解除本机绑定" else "解除本机绑定",
+                                color = if (confirmUnlink) colors.error else colors.onSurfaceVariant)
                         }
                     }
                 }
@@ -436,10 +465,36 @@ private fun NovelTrackingHint(value: String) {
 }
 
 @Composable
-private fun NovelTrackingComparison(label: String, progress: MangaTrackingProgress, modifier: Modifier) {
-    Column(modifier.accountReviewRow(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        NovelTrackingHint(label)
-        Text(novelProgressLabel(progress), style = MaterialTheme.typography.bodyMedium)
+private fun NovelTrackingComparison(local: MangaTrackingProgress, provider: String, cloud: MangaTrackingProgress) {
+    val colors = MaterialTheme.colorScheme
+    val differences = listOfNotNull(
+        "状态".takeIf { local.status != cloud.status },
+        "章数".takeIf { local.chapters != cloud.chapters },
+        "卷数".takeIf { local.volumes != cloud.volumes },
+    )
+    Column(Modifier.fillMaxWidth().background(colors.primary.copy(alpha = .065f), RoundedCornerShape(16.dp))
+        .padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(if (differences.isEmpty()) "本机与云端一致" else differences.joinToString("、") + "有差异",
+            style = MaterialTheme.typography.titleSmall, color = colors.primary)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val stacked = maxWidth < 352.dp * LocalDensity.current.fontScale
+            if (stacked) Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                NovelTrackingValue("本机追踪", local, Modifier.fillMaxWidth())
+                NovelTrackingValue("$provider 云端", cloud, Modifier.fillMaxWidth())
+            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                NovelTrackingValue("本机追踪", local, Modifier.weight(1f))
+                NovelTrackingValue("$provider 云端", cloud, Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun NovelTrackingValue(label: String, progress: MangaTrackingProgress, modifier: Modifier) {
+    Column(modifier.semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        NovelTrackingHint(label + " · " + (progress.status?.label ?: "未收藏"))
+        Text("${progress.chapters} 章  ·  ${progress.volumes} 卷", style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface)
     }
 }
 
