@@ -161,59 +161,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
-private enum class CatalogReading(val label: String) {
-    ALL("全部"), NEW("未读"), STARTED("在读"), FINISHED("读完"), DOWNLOADED("已下载")
-}
-
-// The reading groups share one snapshot of chapter identity and reading progress. Switching a tab
-// does not rescan variants, and an in-flight projection cannot own taps for the next query.
-private class ChapterBuckets(val rows: List<Chapter>) {
-    val unread = mutableListOf<Chapter>()
-    val started = mutableListOf<Chapter>()
-    val finished = mutableListOf<Chapter>()
-    val downloaded = mutableListOf<Chapter>()
-
-    fun insert(row: Chapter, progress: ReadingProgress?) {
-        when {
-            progress == null -> unread.add(row)
-            detailReadingFraction(progress) == 1f -> finished.add(row)
-            else -> started.add(row)
-        }
-    }
-
-    fun readingRows(filter: CatalogReading): List<Chapter> = when (filter) {
-        CatalogReading.ALL -> rows
-        CatalogReading.DOWNLOADED -> downloaded
-        CatalogReading.NEW -> unread
-        CatalogReading.STARTED -> started
-        CatalogReading.FINISHED -> finished
-    }
-}
-
-@Composable
-private fun rememberChapterBuckets(
-    rows: List<Chapter>?, positions: Map<String, ReadingProgress>?, latest: ReadingProgress?,
-    completeIds: Set<String>,
-): ChapterBuckets? {
-    if (rows == null) return null
-    fun build(context: kotlin.coroutines.CoroutineContext): ChapterBuckets {
-        val groups = ChapterBuckets(rows)
-        for ((index, row) in rows.withIndex()) {
-            if (index % 64 == 0) context.ensureActive()
-            if (positions != null) groups.insert(row, ChapterKeys(row).progress(positions, latest))
-            if (completeIds.isNotEmpty() && (row.id in completeIds || row.variants.any { it.storageId in completeIds }))
-                groups.downloaded.add(row)
-        }
-        return groups
-    }
-    if (rows.size < 256) return remember(rows, positions, latest, completeIds) { build(kotlin.coroutines.EmptyCoroutineContext) }
-    val result = remember(rows, positions, latest, completeIds) { mutableStateOf<ChapterBuckets?>(null) }
-    LaunchedEffect(result) {
-        result.value = withContext(Dispatchers.Default) { build(coroutineContext) }
-    }
-    return result.value
-}
-
 private class CatalogCounts {
     var total = 0
     var finished = 0
@@ -446,12 +393,7 @@ internal fun DetailCatalog(
     val completeIds = remember(downloaded) {
         downloaded.asSequence().filter { it.value.status == DownloadStatus.COMPLETED }.mapTo(hashSetOf()) { it.key }
     }
-    val filters = remember(chapterPositions != null, completeIds.isNotEmpty(), appliedFilter) {
-        CatalogReading.entries.filter { option ->
-            option == CatalogReading.ALL || option == appliedFilter ||
-                if (option == CatalogReading.DOWNLOADED) completeIds.isNotEmpty() else chapterPositions != null
-        }
-    }
+    val filters = chapterReadingOptions(chapterPositions != null, completeIds.isNotEmpty(), appliedFilter)
     val canFilterReading = canShowFilters && filters.size > 1
     val waitingForHistory = appliedFilter != CatalogReading.ALL && appliedFilter != CatalogReading.DOWNLOADED &&
         chapterPositions == null
@@ -710,11 +652,8 @@ internal fun DetailCatalog(
             }
         }
         if (canFilterReading && !emptyCatalog && (!compactSearch || appliedFilter != CatalogReading.ALL)) {
-            val counts = filters.map { rowsFor(it)?.size }
-            CollectionTabs(labels = filters.map { it.label }, selected = filters.indexOf(appliedFilter),
-                onSelect = { index -> chooseReadingFilter(filters[index]) }, enabled = active && !sourcePresent,
-                counts = counts.takeIf { null !in it }?.filterNotNull(), unit = "章",
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
+            ChapterReadingTabs(filters, appliedFilter, active && !sourcePresent, sizeOf = { rowsFor(it)?.size },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), onSelect = ::chooseReadingFilter)
         }
         if (locatePending && locateChapter == null && !loading && !sourceLoading) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1634,71 +1573,6 @@ private fun CatalogSourceEntry(chapter: Chapter, modifier: Modifier = Modifier,
             modifier = anchor.modifier, onOpen = { onOpen(anchor.bounds()) })
     }
 
-}
-
-/** Share encoded variant IDs between the visible row's reading, preparation and transfer states. */
-private class ChapterKeys(private val chapter: Chapter) {
-    private val primary = chapter.id
-    private val variants = if (chapter.variants.isEmpty()) emptyList() else chapter.variants.map { it.storageId }
-
-    fun contains(record: ReadingProgress?): Boolean =
-        record != null && (record.chapterId == primary || record.chapterId in variants)
-
-    fun progress(positions: Map<String, ReadingProgress>?, latest: ReadingProgress?): ReadingProgress? {
-        // The latest source may have a different page count from a previously finished edition.
-        if (contains(latest)) return latest
-        if (positions.isNullOrEmpty()) return null
-        var recent: ReadingProgress? = null
-        for (id in variants) {
-            val record = positions[id] ?: continue
-            if (detailReadingFraction(record) == 1f) return record
-            if (recent == null || record.updatedAt > recent.updatedAt) recent = record
-        }
-        return positions[primary] ?: recent
-    }
-
-    fun localProgress(entry: DownloadEntry, positions: Map<String, ReadingProgress>?, latest: ReadingProgress?): ReadingProgress? =
-        latest?.takeIf { it.chapterId == entry.chapter.id } ?: positions?.get(entry.chapter.id)
-
-    fun completed(entries: Map<String, DownloadEntry>): DownloadEntry? {
-        fun ready(id: String) = entries[id]?.takeIf { it.status == DownloadStatus.COMPLETED }
-        return ready(primary) ?: variants.firstNotNullOfOrNull(::ready)
-    }
-
-    fun download(entries: Map<String, DownloadEntry>): DownloadEntry? {
-        entries[primary]?.let { return it }
-        var first: DownloadEntry? = null
-        for (id in variants) {
-            val entry = entries[id] ?: continue
-            if (entry.status == DownloadStatus.COMPLETED) return entry
-            if (first == null) first = entry
-        }
-        return first
-    }
-
-    /** The ordinary catalogue still opens the default variant when it borrows this badge. */
-    fun alternateDownloadLabel(entries: Map<String, DownloadEntry>, preparations: Map<String, ChapterPreparationState>,
-        entry: DownloadEntry?, downloadMode: Boolean): String? {
-        if (platformKind != PlatformKind.ANDROID || downloadMode || entry == null ||
-            entry.status != DownloadStatus.COMPLETED || entry.chapter.id == primary ||
-            primary in entries || primary in preparations) return null
-        val defaultSource = chapter.variants.firstOrNull { it.storageId == primary }?.sourceId
-            ?.takeIf { it.isNotBlank() } ?: return null
-        return "其他来源已下载".takeIf {
-            chapter.variants.any { it.storageId == entry.chapter.id && it.sourceId.isNotBlank() && it.sourceId != defaultSource }
-        }
-    }
-
-    fun preparation(records: Map<String, ChapterPreparationState>, entry: DownloadEntry?): ChapterPreparationState? {
-        if (records.isEmpty()) return null
-        // An active transfer owns its own progress. Only a retry of the same version may replace
-        // a paused or failed transfer's mark while its new manifest is being prepared.
-        return when (entry?.status) {
-            null -> records[primary] ?: variants.firstNotNullOfOrNull { records[it] }
-            DownloadStatus.FAILED, DownloadStatus.PAUSED -> records[entry.chapter.id]
-            else -> null
-        }
-    }
 }
 
 @Composable

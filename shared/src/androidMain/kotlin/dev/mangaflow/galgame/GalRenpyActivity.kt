@@ -21,6 +21,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -33,6 +34,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
+import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.AndroidLandscapeSystemBars
 import kotlinx.coroutines.CancellationException
@@ -53,7 +56,8 @@ class GalRenpyActivity : ComponentActivity() {
     private var evidenceDevice: GalEvidenceDevice? = null
     private var saves: GalRenpySaveLease? = null
     private var resumed = false
-    private var closing = false
+    private var closing by mutableStateOf(false)
+    private var closeIssue by mutableStateOf<String?>(null)
     private var flushId = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -122,7 +126,13 @@ class GalRenpyActivity : ComponentActivity() {
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding()) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        MotionTextButton(onClick = ::closeGame) { Text(if (folder == null) "返回" else "退出游戏") }
+                        MotionTextButton(onClick = ::closeGame, enabled = !closing) {
+                            Text(when {
+                                closing -> "正在同步存档…"
+                                folder == null -> "返回"
+                                else -> "退出游戏"
+                            })
+                        }
                     }
                     val player = prepared
                     if (player != null && error == null) {
@@ -134,7 +144,9 @@ class GalRenpyActivity : ComponentActivity() {
                                     galWebViewCore("Ren’Py " + release.version), checkNotNull(folder), GalRunner.RENPY, release.version)
                                 session?.setForeground(resumed && hasWindowFocus())
                                 player.connect(view) { reason ->
-                                    if (browser === view && !closing && error == null) {
+                                    if (browser === view && error == null) {
+                                        closeIssue = null
+                                        closing = false
                                         error = reason
                                         session?.finish("渲染进程中断，未取得存档回执")
                                     }
@@ -160,6 +172,33 @@ class GalRenpyActivity : ComponentActivity() {
                         }
                     }
                 }
+                if (closing) CompositionLocalProvider(LocalMangaContext provides this@GalRenpyActivity) {
+                    val issue = closeIssue
+                    GalPanel(if (issue == null) "正在同步存档" else "退出前检查存档", ::continuePlaying,
+                        dismissEnabled = issue != null, maximumWidth = 440.dp) {
+                        if (issue == null) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text("正在确认本次写入和保护快照。")
+                        } else {
+                            Text(issue)
+                            Text("直接退出可能丢失尚未写入的进度。", style = MaterialTheme.typography.bodySmall)
+                            MotionButton(onClick = {
+                                if (closeIssue == issue) browser?.let(::resolveExit)
+                            }, modifier = Modifier.fillMaxWidth()) {
+                                Text("重试同步")
+                            }
+                            MotionTextButton(onClick = ::continuePlaying, modifier = Modifier.fillMaxWidth()) { Text("继续游戏") }
+                            MotionTextButton(onClick = {
+                                if (closeIssue == issue) {
+                                    session?.finish(issue)
+                                    finish()
+                                }
+                            }, modifier = Modifier.fillMaxWidth()) {
+                                Text("直接退出", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -169,15 +208,22 @@ class GalRenpyActivity : ComponentActivity() {
     }
 
     private fun watchFirstFrame(view: WebView, failed: (String) -> Unit) = lifecycleScope.launch {
-        while (browser === view && !closing) {
-            if (resumed) {
+        while (browser === view) {
+            if (resumed && hasWindowFocus() && !closing) {
                 when (view.js("window.kayoRenpy && (kayoRenpy.storageError ? -1 : kayoRenpy.frame ? 1 : 0)")) {
-                    "-1" -> {
+                    "-1" -> if (browser === view && !closing) {
                         session?.finish("原有浏览器存档未能读取，游戏启动已中止")
                         failed("未能读取本版存档。原有进度已保留，可以重试。")
                         return@launch
                     }
-                    "1" -> { session?.firstFrame(); return@launch }
+                    "1" -> if (browser === view && resumed && hasWindowFocus() && !closing) {
+                        session?.firstFrame()
+                        while (browser === view) {
+                            delay(30_000L)
+                            if (browser === view && resumed && !closing) session?.checkpoint()
+                        }
+                        return@launch
+                    }
                 }
             }
             delay(400)
@@ -192,30 +238,56 @@ class GalRenpyActivity : ComponentActivity() {
 
     private fun closeGame() {
         if (closing) return
-        closing = true
-        session?.setForeground(false)
         val view = browser
         if (view == null) { finish(); return }
+        closing = true
+        session?.setForeground(false)
+        resolveExit(view)
+    }
+
+    private fun resolveExit(view: WebView) {
+        closeIssue = null
         lifecycleScope.launch {
             val id = flush(view)
-            val result = withTimeoutOrNull(2200L) {
+            val result = withTimeoutOrNull(6_000L) {
                 var reply: String
                 do {
                     delay(80)
+                    if (browser !== view || !closing) return@withTimeoutOrNull null
                     reply = view.js("window.kayoRenpy && kayoRenpy.result").trim('"')
                 } while (!reply.startsWith("$id:") || reply == "$id:waiting")
                 reply.substringAfter(':')
             }
-            session?.finish(when (result) {
-                "ok" -> try {
-                    val copy = saves?.let { checkpointGalRenpySaves(applicationContext, it) }
-                    if (copy != null) "此版本的浏览器存档已同步并生成保护快照" else "此版本的浏览器存储已同步，暂无存档"
-                } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { "此版本的浏览器存档已同步，保护快照未完成" }
-                "failed" -> "此版本的浏览器存档写入失败"
-                else -> "未取得此版本的浏览器存档回执"
-            })
+            if (browser !== view || !closing || isFinishing || isDestroyed) return@launch
+            if (result != "ok") {
+                closeIssue = when (result) {
+                    "failed" -> "游戏存档写入失败，请检查设备剩余空间。"
+                    "unavailable" -> "存档系统尚未就绪，请继续游戏后再试。"
+                    else -> "未收到本次存档写入回执。"
+                }
+                return@launch
+            }
+            // Only a matching flush can authorize a protection snapshot. A failed copy
+            // still leaves the live game and its storage lease available for retry.
+            val copy = try {
+                checkpointGalRenpySaves(applicationContext, checkNotNull(saves))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (browser === view && closing) closeIssue = "游戏存储已同步，保护快照未完成。"
+                return@launch
+            }
+            if (browser !== view || !closing || isFinishing || isDestroyed) return@launch
+            session?.finish(if (copy != null) "此版本的浏览器存档已同步并生成保护快照" else "此版本的浏览器存储已同步，暂无存档")
             finish()
         }
+    }
+
+    private fun continuePlaying() {
+        if (closeIssue == null) return
+        closeIssue = null
+        closing = false
+        session?.setForeground(resumed && hasWindowFocus())
     }
 
     private fun releaseSession(result: String) {

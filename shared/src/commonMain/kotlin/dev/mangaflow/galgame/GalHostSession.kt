@@ -10,6 +10,9 @@ import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -37,9 +40,18 @@ private const val RECOVERY_PAGE = 16
 private val receiptLock = SynchronizedObject()
 private val liveHosts = mutableMapOf<String, GalHostSession>()
 private val collectLock = Mutex()
+// A companion can return the launcher to RESUMED before its final write-back arrives.
+// The receipt queue remains authoritative if there is no active listener.
+private val hostFinishes = MutableSharedFlow<String>(extraBufferCapacity = RECOVERY_PAGE, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+internal val galHostFinishes = hostFinishes.asSharedFlow()
+
+// Pausing a host stops its clock but does not hand its save files back to the library.
+internal fun hasLiveGalHost(gameId: String): Boolean = synchronized(receiptLock) {
+    liveHosts.values.any { it.gameId == gameId }
+}
 
 /** Drivers report a presented game frame and foreground activity separately from opening a host. */
-internal class GalHostSession(context: PlatformContext, gameId: String, editionId: String, core: String,
+internal class GalHostSession(context: PlatformContext, val gameId: String, editionId: String, core: String,
     evidenceGroup: String? = null, directoryBinding: String? = null) {
     private val prefs = preferences(context, RECEIPTS)
     private var receipt = GalHostReceipt(randomUuid(), gameId, editionId, core, null, 0, null, null,
@@ -102,6 +114,7 @@ internal class GalHostSession(context: PlatformContext, gameId: String, editionI
             since = null
             persist()
             liveHosts.remove(receipt.sessionId)
+            hostFinishes.tryEmit(receipt.gameId)
         }
     }
 
@@ -135,9 +148,11 @@ private fun Preferences.receipt(gameId: String, id: String): GalHostReceipt? =
         }.getOrNull()
     }
 
-internal suspend fun galReceiptForGame(context: PlatformContext, gameId: String): GalHostReceipt? = synchronized(receiptLock) {
-    val prefs = preferences(context, RECEIPTS)
-    prefs.getString("latest/$gameId")?.let { prefs.receipt(gameId, it) }
+internal suspend fun galReceiptForGame(context: PlatformContext, gameId: String): GalHostReceipt? = withContext(Dispatchers.IO) {
+    synchronized(receiptLock) {
+        val prefs = preferences(context, RECEIPTS)
+        prefs.getString("latest/$gameId")?.let { prefs.receipt(gameId, it) }
+    }
 }
 
 /** Read one bounded page per resume. Only retire games with no remaining receipts. Live, unreadable
@@ -173,28 +188,34 @@ internal suspend fun recoverGalHostPage(context: PlatformContext, recover: suspe
     }
 }
 
-internal fun pendingGalHostSessions(context: PlatformContext, gameId: String): Set<String> = synchronized(receiptLock) {
-    preferences(context, RECEIPTS).getStringSet("pending/$gameId").orEmpty().toSet()
-}
-
-/** Keep completed sessions through a direct second launch, process death or a failed library write. */
-internal suspend fun collectGalHostReceipts(context: PlatformContext, gameId: String, record: suspend (GalHostReceipt) -> Unit) {
+/** Commit one library update per game. Only retire terminal entries included in that
+ * exact sample. New sessions or hosts that closed while the write was in flight remain
+ * pending for the next pass. Unreadable rows are never acknowledged. */
+internal suspend fun collectGalHostReceipts(
+    context: PlatformContext, gameId: String,
+    record: suspend (List<GalHostReceipt>, Set<String>) -> Unit,
+) {
     collectLock.withLock {
         val prefs = preferences(context, RECEIPTS)
         val key = "pending/$gameId"
-        val samples = withContext(Dispatchers.IO) {
+        val terminal = mutableSetOf<String>()
+        val (pending, samples) = withContext(Dispatchers.IO) {
             synchronized(receiptLock) {
-                prefs.getStringSet(key).orEmpty().mapNotNull { id ->
-                    prefs.receipt(gameId, id)?.let { it to (id !in liveHosts) }
+                val ids = prefs.getStringSet(key).orEmpty().toSet()
+                ids to ids.mapNotNull { id ->
+                    prefs.receipt(gameId, id)?.also { if (id !in liveHosts) terminal.add(id) }
                 }
-            }.sortedBy { it.first.firstFrameAt ?: 0L }
+            }
         }
-        for ((sample, terminal) in samples) {
-            record(sample)
-            if (terminal) synchronized(receiptLock) {
-                val remaining = prefs.getStringSet(key).orEmpty() - sample.sessionId
+        if (samples.isEmpty()) return@withLock
+        record(samples, pending)
+        if (terminal.isEmpty()) return@withLock
+        withContext(Dispatchers.IO) {
+            synchronized(receiptLock) {
+                val remaining = prefs.getStringSet(key).orEmpty() - terminal
                 val update = prefs.edit().putStringSet(key, remaining)
-                if (prefs.getString("latest/$gameId") != sample.sessionId) update.remove("session/" + sample.sessionId)
+                val latest = prefs.getString("latest/$gameId")
+                terminal.forEach { id -> if (id != latest) update.remove("session/$id") }
                 update.apply()
             }
         }

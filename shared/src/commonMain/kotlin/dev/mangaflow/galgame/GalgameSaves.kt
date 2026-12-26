@@ -1,7 +1,11 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.Deferred
 
 internal class GalRunningSession(
@@ -9,7 +13,11 @@ internal class GalRunningSession(
     val completion: Deferred<Long>,
     val display: (@Composable (title: String, onRelease: () -> Unit) -> Unit)? = null,
 ) {
-    var recordedMillis = 0L
+    val openedAt = wallTimeMillis()
+    var finishing by mutableStateOf(false)
+    // Accessed under the library's accounting mutex. A sample first moves into the
+    // retryable batch, then the batch is removed only after a successful library commit.
+    var sampledMillis = -1L
 }
 
 internal data class GalSaveBackup(

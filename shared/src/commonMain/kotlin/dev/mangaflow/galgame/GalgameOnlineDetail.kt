@@ -89,7 +89,7 @@ internal data class GalSourceIdentity(
 
 internal enum class GalEntryMode(val label: String, val playable: Boolean = false) {
     READY("开始游戏", true), RESUME("回到游戏", true), RUNNING("游戏运行中"),
-    SAVING("正在处理存档"), FINISHING("正在结算游玩"), CHECKING("检查安装中"),
+    STARTING("正在启动游戏"), SAVING("正在处理存档"), FINISHING("正在结算游玩"), CHECKING("检查安装中"),
     MISSING("安装未确认"), CONFIGURE("选择运行方式");
 
     fun title(game: GalGame) = if (this == READY) game.playLabel() else label
@@ -101,6 +101,7 @@ internal fun galEntryMode(game: GalGame, library: GalGameLibrary, checks: GalApp
     return when {
         session?.display != null -> GalEntryMode.RESUME
         session != null -> GalEntryMode.RUNNING
+        library.isStarting(game.id) -> GalEntryMode.STARTING
         library.activeSaveGame == game.id -> GalEntryMode.SAVING
         game.id in library.activeSessions -> GalEntryMode.FINISHING
         !game.hasGalLaunchTarget() && !game.browserPlayable -> GalEntryMode.CONFIGURE
@@ -344,6 +345,10 @@ internal fun GalOnlinePanel(
                     GalDetailSourceLink(game, acceptsDetailInput) { selectTab(GalDetailTab.SOURCES) }
                     GalProfileOverview(game)
                     if (stored != null) {
+                        if (device == GalDownloadPlatform.ANDROID && (stored.requestedRunner != null || stored.lastHostSession != null)) {
+                            GalLastHostDetails(stored)
+                        }
+                        GalLastPlaySummary(stored, library, enabled = canSave && recordSettled())
                         GalLibraryRecordControls(stored, library, record, canSave)
                         if (record.changed && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

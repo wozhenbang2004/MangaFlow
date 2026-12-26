@@ -1,6 +1,7 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.mangaflow.anime.sources.animePublicUrl
@@ -16,11 +17,15 @@ import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.readDocumentText
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -422,7 +427,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     private var sessions by mutableStateOf<Map<String, GalRunningSession>>(emptyMap())
     val activeSessions: Set<String> get() = sessions.keys
 
-    fun runningGame(id: String): GalRunningSession? = sessions[id]?.takeUnless { it.completion.isCompleted }
+    fun runningGame(id: String): GalRunningSession? = sessions[id]?.takeUnless { it.finishing || it.completion.isCompleted }
     var activeSaveGame by mutableStateOf<String?>(null)
         private set
     var autoSnapshotFailures by mutableStateOf<Map<String, String>>(emptyMap())
@@ -463,6 +468,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     fun newGame(title: String) = GalGame(randomUuid(), title.take(200), addedAt = wallTimeMillis())
 
+    fun canChangeLaunchTarget(stored: GalGame, update: GalGame): Boolean =
+        (!isStarting(stored.id) && stored.id !in activeSessions && stored.id != activeSaveGame && !hasLiveGalHost(stored.id)) ||
+            (update.folderUri == stored.folderUri && update.executable == stored.executable &&
+                update.runner == stored.runner && update.localeLauncherUri == stored.localeLauncherUri &&
+                update.androidPackageName == stored.androidPackageName && update.pspDocumentUri == stored.pspDocumentUri)
+
     suspend fun save(game: GalGame) = mutate { current ->
         val packageName = galAndroidPackageName(game.androidPackageName)
         val updated = game.copy(
@@ -473,6 +484,9 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         )
         if (current.none { it.id == game.id }) current + updated
         else current.map { entry ->
+            if (entry.id == game.id) check(canChangeLaunchTarget(entry, updated)) {
+                "请先退出游戏并等待存档处理完成，再修改启动位置或方式。"
+            }
             if (entry.id != game.id) entry else updated.copy(
                 lastOpenedAt = maxOf(game.lastOpenedAt, entry.lastOpenedAt),
                 playtimeMillis = entry.playtimeMillis,
@@ -601,6 +615,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             val alreadyInstalled = current.filter { it.folderUri?.galFolderKey() == folderKey }.findOnline(online)
             if (alreadyInstalled != null) {
                 registered = alreadyInstalled.withOnlineDetails(online).withGalFolder(folder)
+                check(canChangeLaunchTarget(alreadyInstalled, registered)) { "请先退出游戏并等待存档处理完成。" }
                 return@mutate current.map { if (it.id == alreadyInstalled.id) registered else it }
             }
             val original = current.filterNot { it.hasLocalLaunchTarget }.findOnline(online)
@@ -706,24 +721,29 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         current.map { entry -> if (entry.id == id) entry.copy(lastRequestAt = wallTimeMillis(), requestedRunner = runner) else entry }
     }
 
-    suspend fun recordHost(receipt: GalHostReceipt) {
-        val first = receipt.firstFrameAt ?: return
-        val pending = pendingGalHostSessions(context, receipt.gameId)
+    suspend fun recordHosts(samples: List<GalHostReceipt>, pending: Set<String>) {
+        val latest = samples.filter { it.firstFrameAt != null }.maxByOrNull { it.firstFrameAt ?: 0L } ?: return
+        val id = latest.gameId
+        check(samples.all { it.gameId == id && it.sessionId in pending })
         mutate { current ->
-            // A removed record must not acknowledge a pending receipt as persisted.
-            check(current.any { it.id == receipt.gameId }) { "这部游戏已移出游戏库。" }
+            check(current.any { it.id == id }) { "这部游戏已移出游戏库。" }
             current.map { entry ->
-                if (entry.id != receipt.gameId) entry else {
-                    val alreadyCounted = entry.hostCounters[receipt.sessionId] ?:
+                if (entry.id != id) return@map entry
+                val counters = entry.hostCounters.filterKeys { it in pending }.toMutableMap()
+                var total = entry.playtimeMillis
+                for (receipt in samples) {
+                    if (receipt.firstFrameAt == null) continue
+                    val counted = counters[receipt.sessionId] ?:
                         (if (entry.lastHostSession == receipt.sessionId) entry.lastHostMillis else 0L)
-                    val active = maxOf(receipt.activeMillis, alreadyCounted)
-                    // Keep per-session offsets until the receipt store acknowledges the library write.
-                    // This also handles alternating unfinished sessions and a changed device clock.
-                    val counters = entry.hostCounters.filterKeys { it in pending } + (receipt.sessionId to active)
-                    entry.copy(lastOpenedAt = maxOf(entry.lastOpenedAt, first), lastHostSession = receipt.sessionId,
-                        lastHostMillis = active, hostCounters = counters, playtimeMillis = entry.playtimeMillis +
-                            (active - alreadyCounted).coerceAtMost(Long.MAX_VALUE - entry.playtimeMillis))
+                    val active = maxOf(counted, receipt.activeMillis)
+                    total += (active - counted).coerceAtMost(Long.MAX_VALUE - total)
+                    counters[receipt.sessionId] = active
                 }
+                // Counters are committed alongside the total before the receipt store is
+                // acknowledged. A cancelled acknowledgement can safely replay the batch.
+                entry.copy(lastOpenedAt = maxOf(entry.lastOpenedAt, checkNotNull(latest.firstFrameAt)),
+                    lastHostSession = latest.sessionId, lastHostMillis = counters.getValue(latest.sessionId),
+                    hostCounters = counters, playtimeMillis = total)
             }
         }
     }
@@ -736,51 +756,111 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
-    private val starting = mutableSetOf<String>()
+    private val starting = mutableStateMapOf<String, CompletableDeferred<Unit>>()
+    private val settlement = mutableMapOf<String, Job>()
+    fun isStarting(id: String) = id in starting
 
     // The OS can create the game even as navigation cancels the waiting screen.
     // Register the process before crossing that cancellation boundary.
     suspend fun startWindowsGame(game: GalGame, route: GalRunner): GalLaunchResult {
-        check(game.id !in activeSessions && game.id != activeSaveGame && starting.add(game.id)) {
-            "游戏正在启动或运行中。"
+        check(game.id !in activeSessions && game.id != activeSaveGame && !isStarting(game.id)) {
+            "游戏正在启动、运行或处理存档。"
         }
+        val registered = CompletableDeferred<Unit>()
+        starting[game.id] = registered
         try {
+            // Wait out a removal or edit that began before the launch reservation.
+            writeLock.withLock {
+                val stored = items.orEmpty().firstOrNull { it.id == game.id }
+                check(stored != null && stored.folderUri == game.folderUri && stored.executable == game.executable &&
+                    stored.localeLauncherUri == game.localeLauncherUri && stored.preferEmbeddedWindow == game.preferEmbeddedWindow) {
+                    "游戏位置或启动选项已变化，请重新选择作品。"
+                }
+            }
             return withContext(NonCancellable) {
                 val result = launchGalGame(context, game, route)
-                if (result.status == GalLaunchStatus.STARTED) {
-                    trackSession(game.id, result.session)
-                    sessionScope.launch {
-                        try { noteOpened(game.id) }
-                        catch (cancel: CancellationException) { throw cancel }
-                        catch (_: Exception) { PlatformNotices.show("未能保存游戏启动时间。") }
-                    }
-                }
+                if (result.status == GalLaunchStatus.STARTED) trackSession(game.id, result.session)
                 result
             }
         } finally {
             starting.remove(game.id)
+            registered.complete(Unit)
+        }
+    }
+
+    private data class PlayDelta(val openedAt: Long, val millis: Long)
+    private data class LastPlay(val id: String, val openedAt: Long, val duration: Long, val backedUp: Boolean)
+    private var lastPlay by mutableStateOf<LastPlay?>(null)
+
+    fun lastPlayLabel(game: GalGame): String? {
+        if (game.id in failedPlaytimes) return "游玩时长待写入"
+        val last = lastPlay ?: return null
+        if (last.id != game.id || game.id in activeSessions || last.openedAt < game.lastRequestAt ||
+            last.openedAt < game.lastOpenedAt) return null
+        return "上次游玩 ${galTrackedTime(last.duration)}" + when {
+            last.backedUp -> " · 已自动备份"
+            game.id in autoSnapshotFailures -> " · 自动备份失败"
+            else -> ""
         }
     }
 
     private val accounting = Mutex()
+    private val uncommitted = mutableMapOf<String, PlayDelta>()
+    var failedPlaytimes by mutableStateOf<Set<String>>(emptySet())
+        private set
 
-    private suspend fun checkpoint(id: String, session: GalRunningSession, elapsed: Long) = accounting.withLock {
-        val increment = elapsed - session.recordedMillis
-        if (increment <= 0L || sessions[id] !== session) return@withLock
-        mutate { current -> current.map { entry ->
-            if (entry.id != id) entry else entry.copy(playtimeMillis =
-                entry.playtimeMillis + increment.coerceAtMost(Long.MAX_VALUE - entry.playtimeMillis))
-        } }
-        session.recordedMillis = elapsed
+    // Called under accounting. A failed last write survives disposal of the process and
+    // viewport. Retry only the delta, even if a new session starts for the same game.
+    private suspend fun commitPlaytimes() {
+        if (uncommitted.isEmpty()) return
+        try {
+            mutate { current ->
+                val pending = uncommitted.toMutableMap()
+                current.map { game ->
+                    val delta = pending.remove(game.id) ?: return@map game
+                    game.copy(lastOpenedAt = maxOf(game.lastOpenedAt, delta.openedAt),
+                        playtimeMillis = game.playtimeMillis + delta.millis.coerceAtMost(Long.MAX_VALUE - game.playtimeMillis))
+                }.also { check(pending.isEmpty()) { "游戏记录已更改。" } }
+            }
+            uncommitted.clear()
+            failedPlaytimes = emptySet()
+        } catch (failure: Exception) {
+            failedPlaytimes = uncommitted.keys.toSet()
+            throw failure
+        }
     }
 
-    // Closing the launcher is not the end of the game and must not trigger a save snapshot.
-    suspend fun checkpointSessions(): Boolean = try {
-        sessions.forEach { (id, session) ->
-            val elapsed = if (session.completion.isCompleted) session.completion.await() else session.elapsedMillis()
-            checkpoint(id, session, elapsed)
-        }
+    private suspend fun checkpoint(id: String, session: GalRunningSession, elapsed: Long) = accounting.withLock {
+        if (sessions[id] !== session || elapsed <= session.sampledMillis) return@withLock
+        val increment = elapsed - session.sampledMillis.coerceAtLeast(0L)
+        val prior = uncommitted[id]
+        val millis = prior?.millis ?: 0L
+        uncommitted[id] = PlayDelta(maxOf(session.openedAt, prior?.openedAt ?: 0L),
+            millis + increment.coerceAtMost(Long.MAX_VALUE - millis))
+        session.sampledMillis = elapsed
+        commitPlaytimes()
+    }
+
+    suspend fun retryPlaytimes(): Boolean = try {
+        accounting.withLock { commitPlaytimes() }
         true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    }
+
+    // Closing the launcher is not the end of a running game. For an actual process exit,
+    // wait for the existing settlement (including any requested snapshot) rather than
+    // starting another one or tearing the application down mid-copy.
+    suspend fun checkpointSessions(): Boolean = try {
+        starting.values.toList().forEach { it.await() }
+        sessions.forEach { (id, session) ->
+            if (session.completion.isCompleted) settlement[id]?.join()
+            else checkpoint(id, session, session.elapsedMillis())
+        }
+        saveLock.withLock { /* let pending save operations finish */ }
+        retryPlaytimes()
     } catch (cancel: CancellationException) {
         throw cancel
     } catch (_: Exception) {
@@ -793,19 +873,27 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             items.orEmpty().firstOrNull { it.id == id && it.autoSnapshotOnExit && it.saveFolderUri != null }
         } else null
         sessions = sessions + (id to session)
-        sessionScope.launch {
+        val job = sessionScope.launch(start = CoroutineStart.LAZY) {
             try {
+                var first = true
                 while (true) {
-                    val finished = withTimeoutOrNull(30_000L) { session.completion.await() }
+                    val finished = when {
+                        session.completion.isCompleted -> session.completion.await()
+                        first -> null
+                        else -> withTimeoutOrNull(30_000L) { session.completion.await() }
+                    }
+                    if (finished != null) session.finishing = true
                     try {
                         checkpoint(id, session, finished ?: session.elapsedMillis())
                     } catch (failure: CancellationException) {
                         throw failure
                     } catch (_: Exception) {
-                        if (finished != null) PlatformNotices.show("未能保存此次游玩时长。")
+                        if (finished != null) PlatformNotices.show("游玩时长暂未写入，将自动重试。")
                     }
+                    first = false
                     if (finished != null) {
-                        if (autoSnapshot != null) snapshotAfterExit(autoSnapshot)
+                        val backedUp = autoSnapshot != null && snapshotAfterExit(autoSnapshot)
+                        lastPlay = LastPlay(id, session.openedAt, finished, backedUp)
                         break
                     }
                 }
@@ -816,8 +904,17 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 else reportAutoSnapshotFailure(autoSnapshot, "无法确认本地游戏进程已退出。")
             } finally {
                 sessions = sessions - id
+                settlement.remove(id)
+                if (id in failedPlaytimes) sessionScope.launch {
+                    for (wait in listOf(2_000L, 12_000L)) {
+                        delay(wait)
+                        if (id !in failedPlaytimes || retryPlaytimes()) break
+                    }
+                }
             }
         }
+        settlement[id] = job
+        job.start()
     }
 
     suspend fun setSaveFolder(id: String, uri: String?) = withSaveOperation(id) { game ->
@@ -839,21 +936,23 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         autoSnapshotFailures = autoSnapshotFailures - id
     }
 
-    private suspend fun snapshotAfterExit(started: GalGame) = saveLock.withLock {
-        val game = items.orEmpty().firstOrNull { it.id == started.id && it.addedAt == started.addedAt } ?: return@withLock
-        if (!game.autoSnapshotOnExit) return@withLock
+    private suspend fun snapshotAfterExit(started: GalGame): Boolean = saveLock.withLock {
+        val game = items.orEmpty().firstOrNull { it.id == started.id && it.addedAt == started.addedAt } ?: return@withLock false
+        if (!game.autoSnapshotOnExit) return@withLock false
         if (game.saveFolderUri != started.saveFolderUri || game.folderUri != started.folderUri || game.executable != started.executable) {
             reportAutoSnapshotFailure(game, "游戏位置或存档目录已更改。")
-            return@withLock
+            return@withLock false
         }
         runSaveOperation(game.id) {
             try {
                 createGalSaveBackup(context, game)
                 autoSnapshotFailures = autoSnapshotFailures - game.id
+                true
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 reportAutoSnapshotFailure(game, failure.message?.take(150) ?: "请检查存档目录和剩余空间。")
+                false
             }
         }
     }
@@ -870,8 +969,11 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     suspend fun createSaveBackup(gameId: String): GalSaveBackup =
         withSaveOperation(gameId) { createGalSaveBackup(context, it) }
 
-    suspend fun restoreSaveBackup(gameId: String, backupId: String): GalSaveBackup? =
-        withSaveOperation(gameId) { restoreGalSaveBackup(context, it, backupId) }
+    suspend fun restoreSaveBackup(gameId: String, backupId: String, confirmedFolder: String): GalSaveBackup? =
+        withSaveOperation(gameId) {
+            check(it.saveFolderUri == confirmedFolder) { "存档目录已变化，请重新确认恢复位置。" }
+            restoreGalSaveBackup(context, it, backupId)
+        }
 
     suspend fun exportSaveBackup(gameId: String, backupId: String, uri: String) =
         withSaveOperation(gameId) { exportGalSaveBackup(context, it, backupId, uri) }
@@ -880,8 +982,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         withSaveOperation(gameId) { importGalSaveBackup(context, it, uri) }
 
     internal suspend fun <T> withSaveOperation(id: String, operation: suspend (GalGame) -> T): T = saveLock.withLock {
-        check(id !in activeSessions) { "请先退出游戏。" }
-        val game = checkNotNull(items.orEmpty().firstOrNull { it.id == id }) { "找不到此游戏。" }
+        val game = writeLock.withLock {
+            check(!isStarting(id) && id !in activeSessions && !hasLiveGalHost(id)) {
+                "游戏正在启动或运行，请先退出游戏并等待存档写回。"
+            }
+            checkNotNull(items.orEmpty().firstOrNull { it.id == id }) { "找不到此游戏。" }
+        }
         runSaveOperation(id) { operation(game) }
     }
 
@@ -896,10 +1002,14 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     suspend fun remove(id: String) {
         mutate { current ->
-            check(id !in starting && id !in activeSessions) { "请先退出正在运行的游戏，再移出游戏库。" }
+            check(!isStarting(id) && id !in activeSessions && id != activeSaveGame && !hasLiveGalHost(id)) {
+                "请先退出游戏，等待存档处理完成。"
+            }
+            check(id !in failedPlaytimes) { "请先在存档管理中重试保存游玩时长。" }
             current.filterNot { it.id == id }
         }
         autoSnapshotFailures = autoSnapshotFailures - id
+        if (lastPlay?.id == id) lastPlay = null
     }
 
     private suspend fun mutate(transform: (List<GalGame>) -> List<GalGame>) = writeLock.withLock {

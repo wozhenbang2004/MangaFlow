@@ -3,17 +3,25 @@ package dev.mangaflow.galgame
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Fullscreen
+import androidx.compose.material.icons.outlined.FullscreenExit
+import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
@@ -25,14 +33,18 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import com.sun.jna.Pointer
 import dev.mangaflow.platform.LocalWindowFullscreen
+import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
 import dev.mangaflow.ui.platform.PlatformNotices
@@ -45,6 +57,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -261,7 +274,7 @@ internal class GameViewport(
 }
 
 @Composable
-internal fun WindowsGameStage(viewport: GameViewport, title: String, onRelease: () -> Unit) {
+internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: () -> Long, onRelease: () -> Unit) {
     val host = LocalDesktopGameHost.current ?: return
     val fullscreen = LocalWindowFullscreen.current
     val currentFullscreen by rememberUpdatedState(fullscreen)
@@ -271,6 +284,13 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, onRelease: 
     val problem = state.problem
     val fitted = state.fitted
     var leaving by remember(viewport) { mutableStateOf(false) }
+    // Leave the fullscreen presentation before parking the live process.
+    BackHandler {
+        if (!leaving) {
+            if (fullscreen?.active == true) fullscreen.setActive(false)
+            else onRelease()
+        }
+    }
     DisposableEffect(view, host) {
         val startedInWindow = fullscreen?.active == false
         viewport.bind(view)
@@ -283,26 +303,36 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, onRelease: 
     }
     Surface(Modifier.fillMaxSize()) {
         Column {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MotionTextButton(onClick = onRelease, enabled = !leaving) { Text("收起游戏") }
-                Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (fullscreen != null && fitted && problem == null) {
-                    MotionTextButton(onClick = { fullscreen.setActive(!fullscreen.active) }) {
-                        Text(if (fullscreen.active) "退出全屏" else "全屏")
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                val compact = maxWidth < 480.dp * scale
+                val showDuration = maxWidth >= 640.dp * scale
+                Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else 12.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GameWindowAction("收起游戏", Icons.Outlined.ExpandMore, compact, !leaving, onRelease)
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (showDuration) GameElapsedTime(elapsed)
+                    if (fullscreen != null && fitted && problem == null) {
+                        GameWindowAction(if (fullscreen.active) "退出全屏" else "全屏",
+                            if (fullscreen.active) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                            compact = true, enabled = !leaving) { fullscreen.setActive(!fullscreen.active) }
                     }
-                }
-                MotionTextButton(enabled = !leaving, onClick = {
-                    leaving = true
-                    scope.launch {
-                        if (host.popOut(viewport)) onRelease()
-                        else {
-                            leaving = false
-                            PlatformNotices.show("还无法分离窗口，请等待游戏载入后重试。")
+                    GameWindowAction(if (leaving) "正在分离" else "独立窗口", Icons.Outlined.OpenInNew,
+                        compact, !leaving) {
+                        if (!leaving) {
+                            leaving = true
+                            scope.launch {
+                                try {
+                                    if (host.popOut(viewport)) onRelease()
+                                    else PlatformNotices.show("还无法分离窗口，请等待游戏载入后重试。")
+                                } finally {
+                                    leaving = false
+                                }
+                            }
                         }
                     }
-                }) { Text(if (leaving) "正在分离" else "独立窗口") }
+                }
             }
             Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black).onGloballyPositioned {
                 val rect = it.boundsInWindow()
@@ -313,7 +343,7 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, onRelease: 
                     Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(problem.orEmpty(), color = Color.White, style = MaterialTheme.typography.bodyMedium)
-                        MotionTextButton(onClick = { host.resume(viewport) }) { Text("重新连接画面", color = Color.White) }
+                        MotionTextButton(onClick = { host.resume(viewport) }, enabled = !leaving) { Text("重新连接画面", color = Color.White) }
                     }
                 } else if (!fitted) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -324,4 +354,27 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, onRelease: 
             }
         }
     }
+}
+
+@Composable
+private fun GameWindowAction(label: String, icon: ImageVector, compact: Boolean, enabled: Boolean, action: () -> Unit) {
+    if (compact) MotionIconButton(onClick = action, enabled = enabled, tooltip = label) {
+        Icon(icon, label, Modifier.size(20.dp))
+    } else MotionTextButton(onClick = action, enabled = enabled) {
+        Icon(icon, null, Modifier.size(18.dp))
+        Text(label, modifier = Modifier.padding(start = 6.dp), maxLines = 1)
+    }
+}
+
+@Composable
+private fun GameElapsedTime(elapsed: () -> Long) {
+    var duration by remember(elapsed) { mutableStateOf(elapsed()) }
+    LaunchedEffect(elapsed) {
+        while (isActive) {
+            delay(60_000L - duration % 60_000L)
+            duration = elapsed()
+        }
+    }
+    Text("本次 ${galTrackedTime(duration.coerceAtLeast(1L))}", style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
 }

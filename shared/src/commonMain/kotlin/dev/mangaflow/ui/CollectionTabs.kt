@@ -25,7 +25,7 @@ internal fun CollectionTabs(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    counts: List<Int>? = null,
+    counts: List<Int?>? = null,
     unit: String = "部",
     descriptions: List<String> = labels,
     accent: Color = MaterialTheme.colorScheme.primary,
@@ -55,9 +55,11 @@ internal fun CollectionTabs(
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text(labels[index], fontSize = 14.sp, maxLines = 1, color = ink,
                             fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium)
-                        if (withCounts) counts?.getOrNull(index)?.let { n ->
-                            Text(if (n > 999) "999+" else n.toString(), color = if (chosen) accent else muted,
-                                fontSize = 12.sp, maxLines = 1)
+                        if (withCounts) Box(Modifier.width(32.dp * scale), contentAlignment = Alignment.CenterStart) {
+                            counts?.getOrNull(index)?.let { n ->
+                                Text(if (n > 999) "999+" else n.toString(), color = if (chosen) accent else muted,
+                                    fontSize = 12.sp, maxLines = 1)
+                            }
                         }
                     }
                 })

@@ -477,7 +477,7 @@ internal fun ReaderSeekBar(
     val stopCount = pageCount ?: paragraphCount
     val lastHoverIndex = (stopCount ?: 0) - 1
     val desktopRuler = platformKind == PlatformKind.DESKTOP && stopCount != null
-    val floatingRulerLabel = desktopRuler || (platformKind == PlatformKind.ANDROID && pageCount != null)
+    val floatingRulerLabel = desktopRuler || (platformKind == PlatformKind.ANDROID && stopCount != null)
     val canInspect = enabled && desktopRuler && lastHoverIndex > 0
     var hoverIndex by remember(canInspect, lastHoverIndex, layoutDirection) { mutableIntStateOf(-1) }
     val hovering = hoverIndex >= 0
@@ -499,7 +499,7 @@ internal fun ReaderSeekBar(
         if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(), label = "reader-ruler-preview")
     val foreground = if (enabled) colors.primary else colors.onSurface.copy(alpha = .30f)
     val previewValue = if (inspect) hoverIndex.toFloat().coerceIn(valueRange) else value.coerceIn(valueRange)
-    val originals = if (pageCount != null && pageCount > 1) rememberReadyOriginals(pageCount) else RulerOriginals()
+    val originals = if (pageCount != null && pageCount > 1) rememberReadyOriginals(pageCount) else remember { RulerOriginals() }
     val readyOriginals = originals.ranges
     val target = originals.contiguous.toFloat()
     val extension = remember(originals.edge, originals.step, motion) { Animatable(target) }
@@ -520,7 +520,7 @@ internal fun ReaderSeekBar(
     }
     fun savedAt(index: Int): String? = when {
         collections.isEmpty() -> null
-        PageSpread(index) in collections -> "已收藏"
+        PageSpread(index) in collections -> if (paragraphCount != null) "已加书签" else "已收藏"
         (index > 0 && PageSpread(index - 1, index) in collections) ||
             (index < lastHoverIndex && PageSpread(index, index + 1) in collections) -> "已收藏跨页"
         else -> null
@@ -530,11 +530,12 @@ internal fun ReaderSeekBar(
         "${previewIndex + 1} / $count"
     } ?: "${(fraction * 100f).roundToInt()}%"
     val originIndex = currentPage ?: value.roundToInt()
-    val previewStatus = remember(previewIndex, originals, collections, lastHoverIndex, inspect, originIndex, pageCount) {
+    val compareToCurrent = inspect || engaged && currentPage != null
+    val previewStatus = remember(previewIndex, originals, collections, lastHoverIndex, compareToCurrent, originIndex, pageCount) {
         val offset = previewIndex - originIndex
         val unit = if (pageCount == null) "段" else "页"
         val relative = when {
-            !inspect -> null
+            !compareToCurrent -> null
             offset == 0 -> "当前位置"
             offset < 0 -> "回退 ${-offset} $unit"
             else -> "前进 $offset $unit"
@@ -745,7 +746,7 @@ internal fun ReaderSeekBar(
                     }
                     if (fraction > 0f) drawLine(foreground, Offset(start, middle),
                         Offset(start + (end - start) * fraction, middle), width, StrokeCap.Round)
-                if (paragraphCount != null && paragraphCount > 1) {
+                if (paragraphCount != null && paragraphCount > 1 && currentPage == null) {
                     drawInspectionTicks(start, end, fraction, engagement.value, foreground, paragraphCount - 1)
                 }
                 if (lastHoverIndex > 0 && currentPage != null) {

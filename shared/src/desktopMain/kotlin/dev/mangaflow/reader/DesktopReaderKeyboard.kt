@@ -57,8 +57,13 @@ private class DesktopKeyBindings(context: PlatformContext) {
     }.toMap())
         private set
 
-    fun chord(action: ReaderKeyboardAction, rtl: Boolean): DesktopChord = custom[action] ?: DesktopChord(
-        when (action) {
+    private val returnDefault = DesktopChord(AwtKeyEvent.VK_Z, ctrl = true, alt = false, shift = false, meta = false)
+
+    fun chord(action: ReaderKeyboardAction, rtl: Boolean): DesktopChord? {
+        custom[action]?.let { return it }
+        // Preserve a user's existing Ctrl+Z mapping. Leave the new action available for assignment.
+        val code = when (action) {
+            ReaderKeyboardAction.RETURN_POSITION -> return returnDefault.takeUnless { it in custom.values }
             ReaderKeyboardAction.PREVIOUS_PAGE -> if (rtl) AwtKeyEvent.VK_RIGHT else AwtKeyEvent.VK_LEFT
             ReaderKeyboardAction.NEXT_PAGE -> if (rtl) AwtKeyEvent.VK_LEFT else AwtKeyEvent.VK_RIGHT
             ReaderKeyboardAction.SCROLL_UP -> AwtKeyEvent.VK_UP
@@ -67,7 +72,9 @@ private class DesktopKeyBindings(context: PlatformContext) {
             ReaderKeyboardAction.LAST_PAGE -> AwtKeyEvent.VK_END
             ReaderKeyboardAction.TOGGLE_CONTROLS -> AwtKeyEvent.VK_ENTER
             ReaderKeyboardAction.PAGE_NAVIGATOR -> AwtKeyEvent.VK_G
-        }, false, false, false, false)
+        }
+        return DesktopChord(code, false, false, false, false)
+    }
 
     fun action(event: KeyEvent, rtl: Boolean): ReaderKeyboardAction? {
         val pressed = DesktopChord.from(event)
@@ -137,7 +144,7 @@ private fun DesktopShortcutSettings(bindings: DesktopKeyBindings, rtl: Boolean) 
                 }.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(action.label, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
-                Text(if (recording == action) "请按键…" else bindings.chord(action, rtl).label(),
+                Text(if (recording == action) "请按键…" else bindings.chord(action, rtl)?.label() ?: "未设置",
                     color = if (recording == action) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 12.sp)
             }

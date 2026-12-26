@@ -25,7 +25,7 @@ import androidx.compose.material.icons.outlined.FastRewind
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Replay
-import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material.icons.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.MaterialTheme
@@ -89,13 +89,34 @@ import kotlin.math.roundToInt
 
 internal data class AnimeSeekPreview(val originMs: Long, val positionMs: Long)
 
+/** Absolute media times. The slider, hover label and thumbnail must share one transform. */
+internal data class AnimeTimelineWindow(val startMs: Long, val endMs: Long) {
+    val range = startMs.toFloat()..endMs.toFloat()
+
+    fun fraction(timeMs: Long): Float =
+        ((timeMs - startMs).toDouble() / (endMs - startMs).coerceAtLeast(1L)).toFloat().coerceIn(0f, 1f)
+
+    fun at(fraction: Float): Long =
+        startMs + (fraction.coerceIn(0f, 1f).toDouble() * (endMs - startMs)).toLong()
+
+    companion object {
+        const val PRECISION_MS = 60_000L
+
+        fun around(positionMs: Long, durationMs: Long): AnimeTimelineWindow {
+            val span = minOf(PRECISION_MS, durationMs)
+            val start = (positionMs - span / 2).coerceIn(0L, durationMs - span)
+            return AnimeTimelineWindow(start, start + span)
+        }
+    }
+}
+
 /** Hover and scrubbing share a single readout on the actual thumb interval. Scrubbing
  * takes precedence on hybrid devices, while Material still owns all input and semantics. */
 @Composable
-internal fun AnimeTimelineSlot(desktop: Boolean, duration: Long, preview: State<AnimeSeekPreview?>,
+internal fun AnimeTimelineSlot(desktop: Boolean, window: AnimeTimelineWindow, preview: State<AnimeSeekPreview?>,
     modifier: Modifier, loadThumbnail: suspend (Long) -> ImageBitmap?,
     content: @Composable (Modifier) -> Unit) {
-    val pointer = remember(preview, desktop) { mutableStateOf<Float?>(null) }
+    val pointer = remember(preview, desktop, window) { mutableStateOf<Float?>(null) }
     val hover = if (!desktop) Modifier else Modifier.pointerInput(pointer) {
         try {
             awaitPointerEventScope {
@@ -115,36 +136,36 @@ internal fun AnimeTimelineSlot(desktop: Boolean, duration: Long, preview: State<
     }
     Box(modifier.then(hover)) {
         content(Modifier.fillMaxWidth())
-        AnimeTimelineReadout(preview, pointer, duration, loadThumbnail)
+        AnimeTimelineReadout(preview, pointer, window, loadThumbnail)
     }
 }
 
 @Composable
 private fun BoxScope.AnimeTimelineReadout(
-    preview: State<AnimeSeekPreview?>, pointer: State<Float?>, duration: Long,
+    preview: State<AnimeSeekPreview?>, pointer: State<Float?>, window: AnimeTimelineWindow,
     loadThumbnail: suspend (Long) -> ImageBitmap?,
 ) {
     val visible by remember(preview, pointer) { derivedStateOf { preview.value != null || pointer.value != null } }
-    if (!visible || duration <= 0L) return
+    if (!visible || window.endMs <= window.startMs) return
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val physical = remember(preview, pointer, duration, rtl) { derivedStateOf {
+    val physical = remember(preview, pointer, window, rtl) { derivedStateOf {
         preview.value?.let {
-            val logical = (it.positionMs.toDouble() / duration).toFloat().coerceIn(0f, 1f)
+            val logical = window.fraction(it.positionMs)
             if (rtl) 1f - logical else logical
         } ?: pointer.value ?: 0f
     } }
-    val label by remember(preview, pointer, rtl, duration) { derivedStateOf {
+    val label by remember(preview, pointer, rtl, window) { derivedStateOf {
         val edit = preview.value
         val hover = pointer.value ?: 0f
-        val position = edit?.positionMs ?: ((if (rtl) 1f - hover else hover).toDouble() * duration).toLong()
+        val position = edit?.positionMs ?: window.at(if (rtl) 1f - hover else hover)
         val delta = edit?.let { (it.positionMs - it.originMs) / 1_000L } ?: 0L
         if (delta == 0L) animeTime(position)
         else animeTime(position) + "  " + (if (delta > 0L) "+" else "−") + animeTime(abs(delta) * 1_000L)
     } }
-    val hoverSample by remember(preview, pointer, rtl, duration) { derivedStateOf {
+    val hoverSample by remember(preview, pointer, rtl, window) { derivedStateOf {
         pointer.value?.takeIf { preview.value == null }?.let { hover ->
-            val position = ((if (rtl) 1f - hover else hover).toDouble() * duration).toLong()
-            position.coerceIn(0L, duration - 1L) / 1_000L * 1_000L
+            val position = window.at(if (rtl) 1f - hover else hover).coerceAtMost(window.endMs - 1L)
+            position / 1_000L * 1_000L
         }
     } }
     val currentLoader by rememberUpdatedState(loadThumbnail)
@@ -332,7 +353,7 @@ internal fun BoxScope.AnimePlayerFeedback(notice: MutableState<AnimePlayerCue?>,
     val label by remember(cue, observations, desktop) { derivedStateOf {
         when (cue) {
             is AnimePlayerCue.Seek -> when {
-                cue.forward == null -> animeTime(cue.positionMs)
+                cue.forward == null -> "返回 ${animeTime(cue.positionMs)}"
                 cue.atLimit -> if (cue.forward == true) "已在片尾" else "已在片头"
                 else -> seekDistanceLabel(cue.distanceMs, cue.forward == true)
             }
@@ -382,7 +403,7 @@ internal fun BoxScope.AnimePlayerFeedback(notice: MutableState<AnimePlayerCue?>,
                 is AnimePlayerCue.Seek -> when (cue.forward) {
                     true -> Icons.Outlined.FastForward
                     false -> Icons.Outlined.FastRewind
-                    null -> Icons.Outlined.Schedule
+                    null -> Icons.Outlined.Undo
                 }
                 is AnimePlayerCue.Transport -> when {
                     cue.restart -> Icons.Outlined.Replay

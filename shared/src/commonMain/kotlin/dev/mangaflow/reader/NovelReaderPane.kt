@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Undo
@@ -117,6 +118,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -222,7 +224,14 @@ private enum class NovelInspector { SETTINGS, SEARCH, BOOKMARKS }
 
 private data class NovelFindMatch(val index: Int, val start: Int)
 
-private data class NovelFindResults(val query: String, val matches: List<NovelFindMatch>) {
+private class NovelFindResults(val query: String, val matches: List<NovelFindMatch>) {
+    fun at(index: Int): NovelFindMatch? = matches.getOrNull(matches.binarySearchBy(index) { it.index })
+
+    fun nearestIndex(position: Int): Int {
+        val found = matches.binarySearchBy(position) { it.index }
+        return if (found >= 0) found else (-found - 1).takeIf { it < matches.size } ?: 0
+    }
+
     fun neighbour(position: Int, backwards: Boolean): NovelFindMatch? {
         if (matches.isEmpty()) return null
         val found = matches.binarySearchBy(position) { it.index }
@@ -232,15 +241,31 @@ private data class NovelFindResults(val query: String, val matches: List<NovelFi
     }
 }
 
-private data class NovelFindOrigin(
+private data class NovelReadingPosition(
     val readingBlock: Int,
     val visualBlock: Int,
     val visualOffset: Int,
     val viewport: IntSize,
     val appearance: NovelReadingAppearance,
-)
+    val density: Float,
+    val fontScale: Float,
+) {
+    fun sameLayout(other: NovelReadingPosition) = viewport == other.viewport &&
+        density == other.density && fontScale == other.fontScale && appearance.sameTypesetting(other.appearance)
 
-private data class NovelFindReturn(val origin: NovelFindOrigin, val revision: Int)
+    fun sameLocation(other: NovelReadingPosition) = readingBlock == other.readingBlock &&
+        (!sameLayout(other) || visualBlock == other.visualBlock && visualOffset == other.visualOffset)
+}
+
+private class NovelReturnPoint(val position: NovelReadingPosition, val revision: Int)
+
+private class NovelJump(
+    val target: Int,
+    val origin: NovelReadingPosition,
+    val revision: Int,
+    val match: NovelFindMatch? = null,
+    val restoring: Boolean = false,
+)
 
 private class NovelRailInput(val revision: Int, var observedBlock: Int, val viewport: IntSize) {
     var valid = true
@@ -375,9 +400,9 @@ private fun NovelChapterReadingSurface(
     var findFocusRequest by remember { mutableIntStateOf(0) }
     var appliedFindRequest by remember { mutableIntStateOf(findRequest) }
     var findQuery by remember { mutableStateOf("") }
-    var findStart by remember { mutableStateOf<NovelFindOrigin?>(null) }
-    var returnAfterFind by remember { mutableStateOf<NovelFindOrigin?>(null) }
-    var pendingFindReturn by remember { mutableStateOf<NovelFindReturn?>(null) }
+    var inspectorStart by remember { mutableStateOf<NovelReturnPoint?>(null) }
+    var returnPoint by remember { mutableStateOf<NovelReturnPoint?>(null) }
+    var pendingJump by remember { mutableStateOf<NovelJump?>(null) }
     var selectedImage by remember { mutableStateOf<NovelBlock.Image?>(null) }
     val dismissLayer: () -> Unit = {
         when {
@@ -388,12 +413,20 @@ private fun NovelChapterReadingSurface(
     }
     NovelBookBackEffect(toolsExpanded || selectedImage != null || inspector != null, onLayerBackChange, dismissLayer)
     var pendingSeek by remember { mutableStateOf<Float?>(null) }
+    var seekStart by remember { mutableStateOf<NovelReturnPoint?>(null) }
+    fun cancelSeek() {
+        pendingSeek = null
+        seekStart = null
+    }
     val seekInteraction = remember { MutableInteractionSource() }
     val previewBlock by remember { derivedStateOf { pendingSeek?.roundToInt()?.coerceIn(0, lastIndex) } }
     LaunchedEffect(seekInteraction) {
         seekInteraction.interactions.collectLatest { event ->
-            if (event is DragInteraction.Cancel) pendingSeek = null
+            if (event is DragInteraction.Cancel) cancelSeek()
         }
+    }
+    LaunchedEffect(controlsVisible, turning, selectedImage) {
+        if (!controlsVisible || turning || selectedImage != null) cancelSeek()
     }
     val focus = remember { FocusRequester() }
     var bodyFocused by remember { mutableStateOf(false) }
@@ -403,13 +436,16 @@ private fun NovelChapterReadingSurface(
     val chromeContacts = remember { MutableInteractionSource() }
     val needle = findQuery.trim()
     val highlight = if (paper.luminance() > .5f) Color(0xFFF4D98D) else Color(0xFF653F10)
-    val textPositions = remember(document) {
-        document.blocks.indices.filter { document.blocks[it] is NovelBlock.Text }
+    val hasText = remember(document) { document.blocks.any { it is NovelBlock.Text } }
+    val bookmarkMarks = remember(bookmarkedPositions, document) {
+        bookmarkedPositions.asSequence().filter { document.blocks.getOrNull(it) is NovelBlock.Text }
+            .map { PageSpread(it) }.toSet()
     }
-    val currentParagraph = remember(textPositions, readingBlock) {
-        val index = textPositions.binarySearch(readingBlock)
-        if (index >= 0) textPositions[index]
-        else textPositions.getOrNull(-index - 1) ?: textPositions.lastOrNull()
+    val currentParagraph = remember(document, readingBlock) {
+        // Most books are all text. Avoid allocating an index for every paragraph.
+        if (!hasText) return@remember null
+        (readingBlock..lastIndex).firstOrNull { document.blocks[it] is NovelBlock.Text }
+            ?: (readingBlock - 1 downTo 0).firstOrNull { document.blocks[it] is NovelBlock.Text }
     }
     val found by produceState<NovelFindResults?>(null, document, needle) {
         value = if (needle.isEmpty()) NovelFindResults(needle, emptyList())
@@ -429,15 +465,21 @@ private fun NovelChapterReadingSurface(
         }
     }
 
-    fun findOrigin(): NovelFindOrigin? {
+    val currentFind = found?.takeIf { it.query == needle && needle.isNotEmpty() }
+    val matchedLines = remember(needle) { mutableMapOf<Int, Int>() }
+    var firstHeadingHeight by remember { mutableIntStateOf(0) }
+    val layoutDensity = LocalDensity.current
+    fun readingPosition(): NovelReadingPosition? {
         if (list.layoutInfo.visibleItemsInfo.isEmpty()) return null
-        return NovelFindOrigin(readingBlock, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset,
-            list.layoutInfo.viewportSize, appearance)
+        return NovelReadingPosition(readingBlock, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset,
+            list.layoutInfo.viewportSize, appearance, layoutDensity.density, layoutDensity.fontScale)
     }
     fun showInspector(next: NovelInspector) {
-        if (next == NovelInspector.SEARCH && inspector != NovelInspector.SEARCH && returnAfterFind == null) {
-            // Opening the desktop inspector or software keyboard can reflow the reader.
-            findStart = findOrigin()
+        if (selectedImage != null || pendingJump != null || pendingSeek != null) return
+        if (inspector == null) {
+            // Opening the inspector can reflow the page. Navigation inside it
+            // retains the original visual offset until the user moves the body.
+            inspectorStart = readingPosition()?.let { NovelReturnPoint(it, scrollRevision) }
         }
         toolsExpanded = false
         inspector = next
@@ -469,23 +511,6 @@ private fun NovelChapterReadingSurface(
         return viewport.visibleItemsInfo.any { item ->
             item.index == index && item.offset < viewport.viewportEndOffset &&
                 item.offset + item.size > viewport.viewportStartOffset
-        }
-    }
-    fun goToBlock(index: Int, offset: Int = 0, checkpoint: Int = index, onArrival: () -> Unit = {}) {
-        if (index !in document.blocks.indices || checkpoint !in document.blocks.indices) return
-        val revision = ++scrollRevision
-        scope.launch {
-            if (scrollRevision != revision) return@launch
-            list.scrollToItem(index, offset)
-            if (scrollRevision != revision) return@launch
-            if ((index != checkpoint || offset != 0) && !isBlockVisible(checkpoint)) {
-                // A backfilled pixel origin is not allowed to hide the exact saved block.
-                list.scrollToItem(checkpoint)
-            }
-            if (scrollRevision != revision || !isBlockVisible(checkpoint)) return@launch
-            readingBlock = checkpoint
-            saveReadingBlock(checkpoint)
-            onArrival()
         }
     }
     fun moveByUser(delta: Float, animated: Boolean) {
@@ -550,35 +575,65 @@ private fun NovelChapterReadingSurface(
             }
         }
     }
-    fun jumpTo(index: Int, fromSearch: Boolean) {
-        if (index !in document.blocks.indices) return
-        if (fromSearch && returnAfterFind == null) {
-            returnAfterFind = findStart?.takeIf { it.readingBlock == readingBlock } ?: findOrigin()
-        }
-        inspector = null
-        goToBlock(index)
-    }
-    val currentFind = found?.takeIf { it.query == needle && needle.isNotEmpty() }
-    fun visitMatch(backwards: Boolean) {
-        val match = currentFind?.neighbour(readingBlock, backwards) ?: return
+    fun jumpTo(index: Int, match: NovelFindMatch? = null, from: NovelReadingPosition? = null) {
+        if (index !in document.blocks.indices || turning || selectedImage != null || pendingSeek != null ||
+            pendingJump?.restoring == true || railInput != null) return
+        if (match != null && (found?.query != findQuery.trim() || found?.at(index) !== match)) return
+        // Repeated F3, scrubs and bookmark hops form one trip. A physical scroll
+        // changes the revision, so a later trip starts where reading resumed.
+        val origin = pendingJump?.takeIf { it.revision == scrollRevision }?.origin
+            ?: returnPoint?.takeIf { it.revision == scrollRevision }?.position
+            ?: inspectorStart?.takeIf { inspector != null && it.revision == scrollRevision }?.position
+            ?: from ?: readingPosition() ?: return
         controlsVisible = true
-        jumpTo(match.index, fromSearch = true)
-    }
-    fun returnToSearchStart() {
-        val origin = returnAfterFind ?: return
         inspector = null
-        pendingFindReturn = NovelFindReturn(origin, ++scrollRevision)
+        pendingJump = NovelJump(index, origin, ++scrollRevision, match)
     }
-    fun restoreFindOrigin(origin: NovelFindOrigin) {
-        val sameMetrics = origin.viewport == list.layoutInfo.viewportSize &&
-            origin.appearance.sameTypesetting(appearance)
-        val index = if (sameMetrics) origin.visualBlock else origin.readingBlock
-        goToBlock(index, if (sameMetrics) origin.visualOffset else 0, origin.readingBlock) {
-            if (returnAfterFind == origin) {
-                returnAfterFind = null
-                findStart = null
-                findQuery = ""
+    fun adjacentMatch(backwards: Boolean): NovelFindMatch? {
+        val from = pendingJump?.takeIf { it.revision == scrollRevision }?.match?.index ?: readingBlock
+        return currentFind?.neighbour(from, backwards)
+    }
+    fun visitMatch(backwards: Boolean) {
+        val match = adjacentMatch(backwards) ?: return
+        jumpTo(match.index, match)
+    }
+    fun returnToReading() {
+        val origin = returnPoint?.position ?: return
+        if (inspector != null || toolsExpanded || selectedImage != null || turning ||
+            pendingJump != null || pendingSeek != null || railInput != null) return
+        controlsVisible = true
+        pendingJump = NovelJump(origin.readingBlock, origin, ++scrollRevision, restoring = true)
+    }
+    suspend fun landJump(request: NovelJump, contextLine: Float) {
+        fun ownsJump() = pendingJump === request && scrollRevision == request.revision
+        val before = readingPosition() ?: return
+        if (!ownsJump()) return
+        val target = request.target
+        val origin = request.origin
+        if (request.restoring && origin.sameLayout(before)) {
+            list.scrollToItem(origin.visualBlock, origin.visualOffset)
+            if (!ownsJump()) return
+            if (!isBlockVisible(target)) list.scrollToItem(target)
+        } else {
+            list.scrollToItem(target)
+            if (request.match != null && ownsJump()) {
+                // The first match may be many screens into a single paragraph.
+                // Use the visible Text's measured line after the inspector closes.
+                if (target !in matchedLines) withFrameNanos { }
+                if (!ownsJump()) return
+                val y = matchedLines[target]?.let { it + if (target == 0) firstHeadingHeight else 0 } ?: 0
+                if (y > contextLine) list.scrollToItem(target, (y - contextLine).roundToInt())
             }
+        }
+        if (!ownsJump() || !isBlockVisible(target)) return
+        readingBlock = target
+        saveReadingBlock(target)
+        val landed = readingPosition() ?: return
+        if (request.restoring) {
+            returnPoint = null
+            findQuery = ""
+        } else if (!before.sameLocation(landed) || returnPoint?.position === origin) {
+            returnPoint = if (origin.sameLocation(landed)) null else NovelReturnPoint(origin, request.revision)
         }
     }
     fun applyAppearance(next: NovelReadingAppearance) {
@@ -611,7 +666,7 @@ private fun NovelChapterReadingSurface(
             val revision = scrollRevision
             withFrameNanos { }
             if (revision == scrollRevision && !list.isScrollInProgress && railInput == null &&
-                pendingSeek == null && pendingFindReturn == null && readingBlock in document.blocks.indices &&
+                pendingSeek == null && pendingJump == null && readingBlock in document.blocks.indices &&
                 !isBlockVisible(readingBlock)) {
                 list.requestScrollToItem(readingBlock)
             }
@@ -631,7 +686,7 @@ private fun NovelChapterReadingSurface(
     LaunchedEffect(findRequest) {
         if (findRequest != appliedFindRequest) {
             appliedFindRequest = findRequest
-            if (findRequest > 0 && textPositions.isNotEmpty()) showInspector(NovelInspector.SEARCH)
+            if (findRequest > 0 && hasText && !toolsExpanded) showInspector(NovelInspector.SEARCH)
         }
     }
     fun leave(action: () -> Unit) {
@@ -648,17 +703,37 @@ private fun NovelChapterReadingSurface(
                 update = ::applyAppearance, onClose = { inspector = null })
             NovelInspector.SEARCH -> NovelFindPanel(document, findQuery, { findQuery = it }, found?.takeIf { it.query == needle }, findFocusRequest,
                 active = inspector == NovelInspector.SEARCH, position = readingBlock,
-                onJump = { jumpTo(it, fromSearch = true) }, onClose = { inspector = null })
+                onJump = { if (inspector == NovelInspector.SEARCH) jumpTo(it.index, it) }, onClose = { inspector = null })
             NovelInspector.BOOKMARKS -> NovelBookmarkPanel(document, bookmarkedPositions, currentParagraph, onBookmark,
-                onJump = { jumpTo(it, fromSearch = false) }, onClose = { inspector = null })
+                active = inspector == NovelInspector.BOOKMARKS,
+                onJump = { if (inspector == NovelInspector.BOOKMARKS && it in bookmarkedPositions) jumpTo(it) },
+                onClose = { inspector = null })
         }
     }
 
+    var armedReturn by remember(returnPoint, inspector, selectedImage) { mutableStateOf<NovelReturnPoint?>(null) }
+    var armedMatch by remember(currentFind, inspector, selectedImage) { mutableStateOf<NovelFindMatch?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize().background(paper).onPreviewKeyEvent { event ->
-        if (keyboardReading && event.key == Key.F3 && !event.isCtrlPressed && !event.isAltPressed &&
-            !event.isMetaPressed && selectedImage == null && pendingSeek == null && pendingFindReturn == null &&
+        if (keyboardReading && event.key == Key.Z && event.isCtrlPressed && !event.isAltPressed &&
+            !event.isShiftPressed && !event.isMetaPressed && inspector == null && !toolsExpanded &&
+            selectedImage == null && returnPoint != null) {
+            if (event.type == KeyEventType.KeyDown) armedReturn = returnPoint
+            if (event.type == KeyEventType.KeyUp) {
+                val confirmed = armedReturn === returnPoint
+                armedReturn = null
+                if (confirmed) returnToReading()
+            }
+            true
+        } else if (keyboardReading && event.key == Key.F3 && !event.isCtrlPressed && !event.isAltPressed &&
+            !event.isMetaPressed && selectedImage == null && pendingSeek == null && pendingJump?.restoring != true &&
+            !turning && !toolsExpanded &&
             (inspector == null || inspector == NovelInspector.SEARCH) && !currentFind?.matches.isNullOrEmpty()) {
-            if (event.type == KeyEventType.KeyUp) visitMatch(event.isShiftPressed)
+            if (event.type == KeyEventType.KeyDown) armedMatch = adjacentMatch(event.isShiftPressed)
+            if (event.type == KeyEventType.KeyUp) {
+                val match = armedMatch
+                armedMatch = null
+                if (match != null) jumpTo(match.index, match)
+            }
             true
         } else if (desktop && event.key == Key.Escape && (turning || inspector != null) && selectedImage == null) {
             if (event.type == KeyEventType.KeyUp) {
@@ -669,9 +744,14 @@ private fun NovelChapterReadingSurface(
     }) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val windowWidth = maxWidth
+        val windowHeight = maxHeight
         val inspectorWidth = (368.dp * scale).coerceAtMost(480.dp)
         val canDock = desktop && maxWidth >= inspectorWidth + 560.dp * scale
-        val compactLandscape = maxWidth >= 640.dp && maxWidth > maxHeight * 1.15f && maxHeight < 480.dp
+        val compactLandscape = maxWidth > maxHeight * 1.15f && maxHeight < 480.dp
+        val headingSize = maxOf(if (compactLandscape) 22 else 26, appearance.textSize + 4)
+        val headingStyle = MaterialTheme.typography.headlineSmall.copy(
+            fontSize = headingSize.sp, lineHeight = (headingSize * 1.36f).sp,
+            fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold)
         val spreadChrome = (desktop || compactLandscape) && maxWidth >= 420.dp
         val compactTools = maxWidth < 224.dp + 118.dp * scale
         val tiny = maxWidth < 248.dp
@@ -695,14 +775,35 @@ private fun NovelChapterReadingSurface(
             return clear - overlap.coerceIn(clear * .1f, clear * .45f)
         }
         ReaderWorkspace(canDock, inspector != null, inspectorWidth, panel = inspectorContent) { inspectorMounted ->
-            LaunchedEffect(inspectorMounted, inspector, pendingFindReturn) {
-                val request = pendingFindReturn ?: return@LaunchedEffect
+            val request = pendingJump
+            LaunchedEffect(inspectorMounted, inspector, request, turning, selectedImage) {
+                if (pendingJump !== request) return@LaunchedEffect
+                if (turning || selectedImage != null) {
+                    pendingJump = null
+                    return@LaunchedEffect
+                }
                 if (inspectorMounted || inspector != null) return@LaunchedEffect
-                // Wait until the reader regains the space occupied by the desktop inspector.
-                withFrameNanos { }
-                if (pendingFindReturn == request) {
-                    pendingFindReturn = null
-                    if (scrollRevision == request.revision) restoreFindOrigin(request.origin)
+                val entry = inspectorStart
+                inspectorStart = null
+                if (request == null) {
+                    // A cancelled inspector may have shortened or narrowed the page.
+                    // Restore the pre-panel offset only if no reading input intervened.
+                    if (entry == null) return@LaunchedEffect
+                    withFrameNanos { }
+                    val current = readingPosition() ?: return@LaunchedEffect
+                    val original = entry.position
+                    if (scrollRevision == entry.revision && pendingSeek == null && !list.isScrollInProgress &&
+                        original.sameLayout(current) && !original.sameLocation(current)) {
+                        list.scrollToItem(original.visualBlock, original.visualOffset)
+                    }
+                    return@LaunchedEffect
+                }
+                try {
+                    // Both the target and the origin belong to the full reading viewport.
+                    if (entry != null) withFrameNanos { }
+                    landJump(request, overlap)
+                } finally {
+                    if (pendingJump === request) pendingJump = null
                 }
             }
             val edgeReveal = if (desktop && !touchExploration && inspector == null)
@@ -712,19 +813,20 @@ private fun NovelChapterReadingSurface(
                 Box(Modifier.fillMaxSize().then(edgeReveal).mangaHazeSource(backdrop)
                     .focusRequester(focus).onFocusChanged { bodyFocused = it.isFocused }.onPreviewKeyEvent { event ->
                         if (!keyboardReading || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                        if (event.key == Key.F && event.isCtrlPressed && textPositions.isNotEmpty()) {
+                        if (event.key == Key.F && event.isCtrlPressed && hasText) {
                             showInspector(NovelInspector.SEARCH)
                             return@onPreviewKeyEvent true
                         }
-                        if (!bodyFocused || event.isCtrlPressed) return@onPreviewKeyEvent false
+                        if (!bodyFocused || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed ||
+                            turning || pendingSeek != null) return@onPreviewKeyEvent false
                         val viewport = list.novelViewportHeight()
                         val step = when (event.key) {
                             Key.DirectionUp -> -viewport * .12f
                             Key.DirectionDown -> viewport * .12f
                             Key.DirectionLeft, Key.PageUp -> -pageStep()
                             Key.DirectionRight, Key.PageDown, Key.Spacebar -> pageStep()
-                            Key.MoveHome -> { goToBlock(0); return@onPreviewKeyEvent true }
-                            Key.MoveEnd -> { goToBlock(lastIndex); return@onPreviewKeyEvent true }
+                            Key.MoveHome -> { jumpTo(0); return@onPreviewKeyEvent true }
+                            Key.MoveEnd -> { jumpTo(lastIndex); return@onPreviewKeyEvent true }
                             Key.Enter -> {
                                 if (!touchExploration && inspector == null) controlsVisible = !controlsVisible
                                 return@onPreviewKeyEvent true
@@ -758,7 +860,7 @@ private fun NovelChapterReadingSurface(
                     val widthFactor = novelLineWidths[appearance.lineWidth]
                     // On phones even the narrowest desktop measure can exceed the viewport.
                     val sidePadding = (basePadding + 8.dp * (1 - appearance.lineWidth)).coerceAtLeast(14.dp)
-                    val textWidth = (appearance.textSize * widthFactor).dp * scale + sidePadding * 2
+                    val textWidth = with(density) { appearance.textSize.sp.toDp() } * widthFactor + sidePadding * 2
                     val safeTop = headingInsets.asPaddingValues().calculateTopPadding()
                     val safeBottom = dockInsets.asPaddingValues().calculateBottomPadding()
                     val hideOnScroll = appearance.autoHide && !touchExploration && inspector == null && selectedImage == null
@@ -773,27 +875,35 @@ private fun NovelChapterReadingSurface(
                             bottom = safeBottom + if (desktop && bodyWidth >= 680.dp * scale) 84.dp else 124.dp),
                         verticalArrangement = Arrangement.spacedBy((8 + appearance.leading * 4).dp),
                     ) {
-                        itemsIndexed(document.blocks, key = { index, _ -> index }) { index, block ->
+                        itemsIndexed(document.blocks, key = { index, _ -> index },
+                            contentType = { _, block -> block is NovelBlock.Image }) { index, block ->
                             // Keep every scroll, find and bookmark index tied to its original document block.
                             Column(Modifier.fillMaxWidth()) {
                                 val titleInText = index == 0 && chapterTitle.isNotBlank() && block is NovelBlock.Text &&
                                     block.text.trim() == chapterTitle.trim()
                                 if (index == 0 && !titleInText) {
-                                    NovelChapterHeading(chapterTitle, ink, compactLandscape)
+                                    NovelChapterHeading(chapterTitle, ink, compactLandscape, headingStyle,
+                                        Modifier.onSizeChanged { firstHeadingHeight = it.height })
                                 }
                                 when (block) {
                                     is NovelBlock.Text -> Box(Modifier.fillMaxWidth()) {
                                         val style = when {
-                                            titleInText -> MaterialTheme.typography.headlineSmall.copy(
-                                                fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold)
+                                            titleInText -> headingStyle
                                             block.text.firstOrNull()?.isWhitespace() == true -> textStyle
                                             else -> paragraphStyle
                                         }
-                                        if (needle.isEmpty()) {
-                                            Text(block.text, color = ink, style = style, modifier = Modifier.fillMaxWidth())
+                                        val bodyModifier = if (titleInText) Modifier.fillMaxWidth().semantics { heading() }
+                                            else Modifier.fillMaxWidth()
+                                        val match = currentFind?.at(index)
+                                        if (match == null) {
+                                            Text(block.text, color = ink, style = style, modifier = bodyModifier)
                                         } else {
                                             val body = remember(block, needle, highlight) { markedNovelText(block.text, needle, highlight) }
-                                            Text(body, color = ink, style = style, modifier = Modifier.fillMaxWidth())
+                                            DisposableEffect(needle, index) { onDispose { matchedLines.remove(index) } }
+                                            Text(body, color = ink, style = style, modifier = bodyModifier, onTextLayout = { layout ->
+                                                val line = layout.getLineForOffset(match.start)
+                                                matchedLines[index] = layout.getLineTop(line).roundToInt()
+                                            })
                                         }
                                         if (index in bookmarkedPositions) Icon(Icons.Filled.Bookmark, "已加书签",
                                             Modifier.align(Alignment.TopEnd).offset(x = 14.dp, y = 5.dp).size(13.dp),
@@ -866,14 +976,15 @@ private fun NovelChapterReadingSurface(
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }, tools = {
-                            if (!compactTools) NovelReaderAction(Icons.Outlined.Search, "查找章内正文", interactive && textPositions.isNotEmpty(),
+                            if (!compactTools) NovelReaderAction(Icons.Outlined.Search,
+                                if (desktop) "查找章内正文 · Ctrl+F" else "查找章内正文", interactive && hasText,
                                 active = inspector == NovelInspector.SEARCH) {
                                 toggleInspector(NovelInspector.SEARCH)
                             }
                             if (!tiny && onBookmark != null) NovelReaderAction(
                                 if (currentParagraph != null && currentParagraph in bookmarkedPositions) Icons.Filled.Bookmark
                                 else Icons.Outlined.BookmarkBorder,
-                                "段落书签", interactive && textPositions.isNotEmpty(),
+                                "段落书签", interactive && hasText,
                                 active = inspector == NovelInspector.BOOKMARKS ||
                                     (currentParagraph != null && currentParagraph in bookmarkedPositions)
                             ) { toggleInspector(NovelInspector.BOOKMARKS) }
@@ -883,11 +994,11 @@ private fun NovelChapterReadingSurface(
                                         toolsExpanded = !toolsExpanded
                                     }
                                     AnchoredActionMenu(toolsExpanded && interactive, buildList {
-                                        add(ActionMenuEntry("查找章内正文", enabled = textPositions.isNotEmpty(), icon = Icons.Outlined.Search) {
+                                        add(ActionMenuEntry("查找章内正文", enabled = hasText, icon = Icons.Outlined.Search) {
                                             showInspector(NovelInspector.SEARCH)
                                         })
                                         if (tiny && onBookmark != null) add(ActionMenuEntry("段落书签",
-                                            enabled = textPositions.isNotEmpty(), icon = Icons.Outlined.BookmarkBorder) {
+                                            enabled = hasText, icon = Icons.Outlined.BookmarkBorder) {
                                             showInspector(NovelInspector.BOOKMARKS)
                                         })
                                         add(ActionMenuEntry("阅读设置", icon = Icons.Rounded.Tune) { showInspector(NovelInspector.SETTINGS) })
@@ -899,10 +1010,15 @@ private fun NovelChapterReadingSurface(
                         })
                 }
                 ReaderToolPresence(chrome, top = false, modifier = Modifier.align(Alignment.BottomCenter)) { interactive ->
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
                         previewBlock?.let { index ->
+                            // A growing excerpt must never squeeze or move the ruler under a finger.
+                            val clearance = with(density) { dockHeight.toDp() } + 68.dp * scale
+                            val room = windowHeight - with(density) { headingHeight.toDp() } - clearance
                             document.blocks.getOrNull(index)?.let { block ->
-                                NovelSeekPreview(index, block, index in bookmarkedPositions)
+                                if (room >= 56.dp * scale) Box(Modifier.padding(bottom = clearance).heightIn(max = room)) {
+                                    NovelSeekPreview(block, compact = room < 92.dp * scale)
+                                }
                             }
                         }
                         LiquidGlassSurface(backdrop, Modifier.onSizeChanged { dockHeight = it.height }
@@ -913,49 +1029,66 @@ private fun NovelChapterReadingSurface(
                             ReaderDockGroups(spreadChrome, Modifier.motionInputGate(interactive).readerControlContact(chromeContacts),
                                 progress = {
                                     BoxWithConstraints(Modifier.fillMaxWidth()) {
-                                        val cycleMatches = returnAfterFind != null && (currentFind?.matches?.size ?: 0) > 1 &&
-                                            maxWidth >= 272.dp * scale
-                                        // Keep a usable scrub target between the counter and the match buttons.
-                                        val showPosition = document.blocks.isNotEmpty() &&
-                                            (lastIndex == 0 || maxWidth >= (if (cycleMatches) 380.dp else 184.dp) * scale)
-                                        val showReturnLabel = maxWidth >= (if (cycleMatches) 472.dp else 368.dp) * scale
-                                        val counterWidth = maxWidth * .36f
+                                        val origin = returnPoint?.position
+                                        val digits = document.blocks.size.toString().length
+                                        val counterWidth = (36 + digits * 16).dp * scale
+                                        val labelWidth = (92 + digits * 9).dp * scale
+                                        val minRuler = if (lastIndex == 0) 0.dp else 108.dp
+                                        val extra = maxWidth - minRuler - if (origin != null) ReaderDockActionSize else 0.dp
+                                        val cycleMatches = (currentFind?.matches?.size ?: 0) > 1 && extra >= ReaderDockActionSize * 2
+                                        val left = extra - if (cycleMatches) ReaderDockActionSize * 2 else 0.dp
+                                        val showPosition = document.blocks.isNotEmpty() && left >= counterWidth
+                                        val showReturnLabel = left + ReaderDockActionSize >= counterWidth + labelWidth
+                                        val canJump = interactive && pendingSeek == null && pendingJump == null &&
+                                            inspector == null && !turning
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                             if (showPosition) {
                                                 // The seek bubble previews a destination. This counter stays at the saved position.
                                                 Text("${readingBlock + 1} / ${lastIndex + 1}",
-                                                    Modifier.widthIn(max = counterWidth).padding(horizontal = 6.dp)
+                                                    Modifier.width(counterWidth).padding(horizontal = 6.dp)
                                                         .semantics { contentDescription = "第 ${readingBlock + 1} 段，共 ${lastIndex + 1} 段" },
                                                     style = mangaMetricValueStyle(), color = colors.onSurfaceVariant,
                                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                             if (lastIndex > 0) {
-                                                ReaderSeekBar(pendingSeek ?: readingBlock.toFloat(),
-                                                    onValueChange = { pendingSeek = it },
+                                                ReaderSeekBar(pendingSeek ?: (pendingJump?.target ?: readingBlock).toFloat(),
+                                                    onValueChange = {
+                                                        if (pendingSeek == null) seekStart = readingPosition()?.let { position ->
+                                                            NovelReturnPoint(position, scrollRevision)
+                                                        }
+                                                        pendingSeek = it
+                                                    },
                                                     onValueChangeFinished = {
                                                         val destination = pendingSeek?.roundToInt()?.coerceIn(0, lastIndex)
-                                                        pendingSeek = null
-                                                        if (destination != null) goToBlock(destination)
-                                                    }, modifier = Modifier.weight(1f), label = "章内阅读进度", enabled = interactive,
+                                                        val start = seekStart
+                                                        cancelSeek()
+                                                        if (interactive && controlsVisible && destination != null &&
+                                                            destination != readingBlock && start != null && start.revision == scrollRevision &&
+                                                            readingPosition()?.sameLayout(start.position) == true)
+                                                            jumpTo(destination, from = start.position)
+                                                    }, modifier = Modifier.weight(1f), label = "章内阅读进度",
+                                                    enabled = interactive && !turning && pendingJump?.restoring != true,
                                                     valueRange = 0f..lastIndex.toFloat(), paragraphCount = document.blocks.size,
-                                                    interactions = seekInteraction,
+                                                    interactions = seekInteraction, currentPage = readingBlock, collections = bookmarkMarks,
                                                     valueLabel = { "${it.roundToInt() + 1} / ${lastIndex + 1}" })
                                             }
                                             if (cycleMatches) {
-                                                val canCycle = interactive && pendingSeek == null && pendingFindReturn == null && inspector == null
-                                                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一处匹配", canCycle) {
+                                                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                                    if (desktop) "上一匹配段 · Shift+F3" else "上一匹配段", canJump) {
                                                     visitMatch(true)
                                                 }
-                                                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一处匹配", canCycle) {
+                                                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                                    if (desktop) "下一匹配段 · F3" else "下一匹配段", canJump) {
                                                     visitMatch(false)
                                                 }
                                             }
-                                            if (returnAfterFind != null) {
-                                                val canReturn = interactive && pendingSeek == null && pendingFindReturn == null && inspector == null
-                                                if (showReturnLabel) MotionTextButton(onClick = ::returnToSearchStart, enabled = canReturn) {
-                                                    Text("返回查找前", maxLines = 1)
-                                                } else NovelReaderAction(Icons.Outlined.Undo, "返回查找前", canReturn,
-                                                    onClick = ::returnToSearchStart)
+                                            if (origin != null) {
+                                                val label = "回到第 ${origin.readingBlock + 1} 段"
+                                                if (showReturnLabel) MotionTextButton(onClick = ::returnToReading, enabled = canJump,
+                                                    modifier = Modifier.width(labelWidth), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                } else NovelReaderAction(Icons.Outlined.Undo,
+                                                    if (desktop) "$label · Ctrl+Z" else label, canJump, onClick = ::returnToReading)
                                             }
                                         }
                                     }
@@ -1013,13 +1146,11 @@ private fun NovelChapterReadingSurface(
 }
 
 @Composable
-private fun NovelChapterHeading(title: String, ink: Color, compact: Boolean) {
+private fun NovelChapterHeading(title: String, ink: Color, compact: Boolean, style: TextStyle, modifier: Modifier) {
     if (title.isBlank()) return
-    Column(Modifier.fillMaxWidth().padding(top = if (compact) 4.dp else 16.dp, bottom = 12.dp),
+    Column(modifier.fillMaxWidth().padding(top = if (compact) 4.dp else 16.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text(title, Modifier.semantics { heading() }, color = ink, fontFamily = FontFamily.Serif,
-            fontWeight = FontWeight.SemiBold, fontSize = if (compact) 22.sp else 28.sp,
-            lineHeight = if (compact) 30.sp else 38.sp)
+        Text(title, Modifier.semantics { heading() }, color = ink, style = style)
         Spacer(Modifier.width(38.dp).height(2.dp).background(ink.copy(alpha = .52f), RoundedCornerShape(1.dp)))
     }
 }
@@ -1062,7 +1193,7 @@ private fun NovelChapterEnd(
 }
 
 @Composable
-private fun NovelSeekPreview(index: Int, block: NovelBlock, bookmarked: Boolean) {
+private fun NovelSeekPreview(block: NovelBlock, compact: Boolean) {
     val colors = MaterialTheme.colorScheme
     val excerpt = remember(block) {
         when (block) {
@@ -1070,15 +1201,12 @@ private fun NovelSeekPreview(index: Int, block: NovelBlock, bookmarked: Boolean)
             is NovelBlock.Text -> block.text.take(112).trim()
         }
     }
-    Column(Modifier.widthIn(max = 460.dp).fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)
-        .background(colors.surface.copy(alpha = 1f), RoundedCornerShape(16.dp))
-        .border(1.dp, colors.outlineVariant, RoundedCornerShape(16.dp)).padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(if (bookmarked) "第 ${index + 1} 段 · 已加书签" else "第 ${index + 1} 段",
-            style = MaterialTheme.typography.labelMedium, color = colors.primary)
-        Text(excerpt, color = colors.onSurface, style = MaterialTheme.typography.bodyMedium,
-            maxLines = 2, overflow = TextOverflow.Ellipsis)
-    }
+    Text(excerpt, color = colors.onSurface, style = MaterialTheme.typography.bodyMedium,
+        maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = if (compact) 3.dp else 8.dp)
+            .background(colors.surface.copy(alpha = 1f), RoundedCornerShape(16.dp))
+            .border(1.dp, colors.outlineVariant, RoundedCornerShape(16.dp)).padding(horizontal = 16.dp, vertical = 10.dp))
 }
 
 private fun LazyListState.novelViewportHeight(): Float =
@@ -1117,67 +1245,83 @@ private fun NovelFindPanel(
     focusRequest: Int,
     active: Boolean,
     position: Int,
-    onJump: (Int) -> Unit,
+    onJump: (NovelFindMatch) -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val matchHighlight = SpanStyle(color = colors.onTertiaryContainer, background = colors.tertiaryContainer)
+    var pressedMatch by remember(active, results) { mutableStateOf<NovelFindMatch?>(null) }
+    val nearest = results?.nearestIndex(position) ?: 0
+    val matches = results?.matches.orEmpty()
+    val first = matches.getOrNull(nearest)
+    val finding = rememberDelayedBusy(query.isNotBlank() && results == null)
+    val summary = when {
+        query.isBlank() -> "输入关键词，查找本章正文"
+        results == null -> if (finding) "正在查找" else ""
+        matches.isEmpty() -> "本章没有匹配的段落"
+        first?.index == position -> "第 ${nearest + 1} 个匹配段 · 共 ${matches.size} 段"
+        else -> "匹配到 ${matches.size} 段"
+    }
     LaunchedEffect(active, focusRequest) {
         if (active) {
             withFrameNanos { }
-            focus.requestFocus()
-            if (platformKind == PlatformKind.ANDROID) keyboard?.show()
+            if (focus.requestFocus() && platformKind == PlatformKind.ANDROID) keyboard?.show()
         }
     }
-    Column(Modifier.fillMaxWidth().heightIn(max = 530.dp).padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        ReaderPanelHeading("章内查找", "关闭章内查找", onClose)
-        CatalogueKeywordField(query, onQuery, hint = "查找章内正文", enabled = active,
-            modifier = Modifier.focusRequester(focus).onPreviewKeyEvent { event ->
-                if (event.key != Key.Enter || !active) return@onPreviewKeyEvent false
-                val first = results?.matches?.firstOrNull() ?: return@onPreviewKeyEvent false
-                if (event.type == KeyEventType.KeyUp) onJump(first.index)
-                true
-            })
-        val finding = rememberDelayedBusy(query.isNotBlank() && results == null)
-        val matchNumber = remember(results, position) {
-            results?.matches?.binarySearchBy(position) { it.index }?.takeIf { it >= 0 }?.plus(1)
-        }
-        val summary = when {
-            query.isBlank() -> "输入关键词，查找本章的文字内容"
-            results == null -> if (finding) "正在查找" else ""
-            results.matches.isEmpty() -> "本章没有匹配的段落"
-            matchNumber != null -> "当前第 $matchNumber 处 · 共 ${results.matches.size} 段"
-            else -> "匹配到 ${results.matches.size} 段"
-        }
-        val matches = results?.matches.orEmpty()
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(summary, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.weight(1f).padding(horizontal = 4.dp, vertical = 4.dp))
-            if (results != null && matches.isNotEmpty()) {
-                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一处匹配", active) {
-                    results.neighbour(position, true)?.let { onJump(it.index) }
-                }
-                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一处匹配", active) {
-                    results.neighbour(position, false)?.let { onJump(it.index) }
-                }
+    BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = 530.dp)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val short = maxHeight < 300.dp * scale
+        val tight = maxHeight < 188.dp * scale
+        Column(Modifier.fillMaxWidth().padding(horizontal = if (short) 10.dp else 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (short) 4.dp else 8.dp)) {
+            if (!short) ReaderPanelHeading("章内查找", "关闭章内查找", onClose)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                CatalogueKeywordField(query, onQuery, hint = "查找章内正文", enabled = active, focusRequester = focus,
+                    modifier = Modifier.weight(1f).onPreviewKeyEvent { event ->
+                        if ((event.key != Key.Enter && event.key != Key.NumPadEnter) || !active || first == null ||
+                            event.isAltPressed || event.isCtrlPressed || event.isShiftPressed || event.isMetaPressed)
+                            return@onPreviewKeyEvent false
+                        if (event.type == KeyEventType.KeyDown) pressedMatch = first
+                        if (event.type == KeyEventType.KeyUp) {
+                            val confirmed = pressedMatch === first
+                            pressedMatch = null
+                            if (confirmed) onJump(first)
+                        }
+                        true
+                    })
+                if (short) NovelReaderAction(Icons.Outlined.Close, "关闭章内查找", active, onClick = onClose)
             }
-        }
-        if (results != null && results.matches.isNotEmpty()) {
-            val list = rememberLazyListState()
-            LaunchedEffect(results.query) {
-                list.scrollToItem((matchNumber ?: 1) - 1)
-            }
-            LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = list,
-                verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                items(results.matches, key = { it.index }) { match ->
-                    val text = (document.blocks[match.index] as NovelBlock.Text).text
-                    val preview = remember(match, text, results.query, matchHighlight) {
-                        novelMatchPreview(text, match, results.query, matchHighlight)
+            if (!tight || matches.isEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(horizontal = 4.dp, vertical = 4.dp)) {
+                    Text(summary, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        maxLines = if (short) 1 else 2, overflow = TextOverflow.Ellipsis)
+                    if (!short && platformKind == PlatformKind.DESKTOP && first != null) {
+                        Text("回车定位第 ${first.index + 1} 段", color = colors.primary, style = MaterialTheme.typography.labelSmall)
                     }
-                    NovelLocationRow(match.index, preview, active, current = position == match.index) { onJump(match.index) }
+                }
+                if (results != null && matches.size > 1) {
+                    NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一匹配段", active) {
+                        results.neighbour(position, true)?.let(onJump)
+                    }
+                    NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一匹配段", active) {
+                        results.neighbour(position, false)?.let(onJump)
+                    }
+                }
+            }
+            if (results != null && matches.isNotEmpty()) key(results.query) {
+                val list = rememberLazyListState(initialFirstVisibleItemIndex = nearest)
+                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = list,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(matches, key = { it.index }) { match ->
+                        val text = (document.blocks[match.index] as NovelBlock.Text).text
+                        val preview = remember(match, text, results.query, matchHighlight) {
+                            novelMatchPreview(text, match, results.query, matchHighlight)
+                        }
+                        NovelLocationRow(match.index, preview, active, current = position == match.index,
+                            compact = short) { onJump(match) }
+                    }
                 }
             }
         }
@@ -1190,40 +1334,52 @@ private fun NovelBookmarkPanel(
     bookmarkedPositions: Set<Int>,
     currentParagraph: Int?,
     onBookmark: ((Int, Boolean) -> Unit)?,
+    active: Boolean,
     onJump: (Int) -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val bookmarks = remember(document, bookmarkedPositions) {
-        bookmarkedPositions.sorted().mapNotNull { index ->
-            val paragraph = document.blocks.getOrNull(index) as? NovelBlock.Text ?: return@mapNotNull null
-            val sample = paragraph.text.trim()
-            index to (sample.take(100) + if (sample.length > 100) "…" else "")
-        }
+        bookmarkedPositions.filter { document.blocks.getOrNull(it) is NovelBlock.Text }.sorted()
     }
-    Column(Modifier.fillMaxWidth().heightIn(max = 530.dp).padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        ReaderPanelHeading(if (bookmarks.isEmpty()) "段落书签" else "段落书签 · ${bookmarks.size}", "关闭段落书签", onClose)
-        if (currentParagraph != null && onBookmark != null) {
-            val bookmarked = currentParagraph in bookmarkedPositions
-            MotionButton(onClick = { onBookmark(currentParagraph, !bookmarked) },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = colors.primaryContainer,
-                    contentColor = colors.onPrimaryContainer),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
-                Icon(if (bookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
-                    null, Modifier.size(18.dp))
-                Text((if (bookmarked) "移除书签" else "添加书签") + " · 第 ${currentParagraph + 1} 段",
-                    Modifier.padding(start = 6.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+    BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = 530.dp)) {
+        val short = maxHeight < 300.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        Column(Modifier.fillMaxWidth().padding(horizontal = if (short) 10.dp else 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val title = if (bookmarks.isEmpty()) "段落书签" else "段落书签 · ${bookmarks.size}"
+            if (!short) ReaderPanelHeading(title, "关闭段落书签", onClose)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (currentParagraph != null && onBookmark != null) {
+                    val bookmarked = currentParagraph in bookmarkedPositions
+                    MotionButton(onClick = { onBookmark(currentParagraph, !bookmarked) }, enabled = active,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.primaryContainer,
+                            contentColor = colors.onPrimaryContainer),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
+                        Icon(if (bookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                            null, Modifier.size(18.dp))
+                        Text((if (bookmarked) "移除书签" else "添加书签") + " · 第 ${currentParagraph + 1} 段",
+                            Modifier.padding(start = 6.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                } else if (short) Text(title, Modifier.weight(1f))
+                if (short) NovelReaderAction(Icons.Outlined.Close, "关闭段落书签", active, onClick = onClose)
             }
-        }
-        if (bookmarks.isEmpty()) Text("本章还没有书签", color = colors.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
-        else LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false),
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(bookmarks, key = { it.first }) { (index, sample) ->
-                NovelLocationRow(index, AnnotatedString(sample), enabled = true, current = index == currentParagraph) {
-                    onJump(index)
+            if (bookmarks.isEmpty()) Text("本章还没有书签", color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
+            else {
+                val nearby = bookmarks.binarySearch(currentParagraph ?: 0)
+                val start = (if (nearby >= 0) nearby else -nearby - 1).coerceAtMost(bookmarks.lastIndex)
+                val list = rememberLazyListState(initialFirstVisibleItemIndex = start)
+                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = list,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(bookmarks, key = { it }) { index ->
+                        val sample = remember(index) {
+                            val text = (document.blocks[index] as NovelBlock.Text).text
+                            AnnotatedString(text.take(100).trim() + if (text.length > 100) "…" else "")
+                        }
+                        NovelLocationRow(index, sample, enabled = active, current = index == currentParagraph,
+                            compact = short) { onJump(index) }
+                    }
                 }
             }
         }
@@ -1231,18 +1387,19 @@ private fun NovelBookmarkPanel(
 }
 
 @Composable
-private fun NovelLocationRow(index: Int, text: AnnotatedString, enabled: Boolean, current: Boolean = false, onClick: () -> Unit) {
+private fun NovelLocationRow(index: Int, text: AnnotatedString, enabled: Boolean, current: Boolean, compact: Boolean,
+    onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     Column(Modifier.fillMaxWidth().heightIn(min = ReaderDockActionSize).clip(RoundedCornerShape(10.dp))
         .background(if (current) colors.primary.copy(alpha = .095f) else colors.onSurface.copy(alpha = .035f))
         .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
         .motionPress(interaction, enabled = enabled, pressedScale = .99f)
-        .padding(horizontal = 12.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        .padding(horizontal = 12.dp, vertical = if (compact) 6.dp else 12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(if (current) "第 ${index + 1} 段 · 当前" else "第 ${index + 1} 段",
             color = if (current) colors.primary else colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
         Text(text, color = colors.onSurface, style = MaterialTheme.typography.bodyMedium,
-            maxLines = 3, overflow = TextOverflow.Ellipsis)
+            maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -1303,6 +1460,9 @@ private fun NovelReadingSettings(
                     ReaderToggle("屏幕翻页", appearance.screenPaging, "点左右两侧各翻一屏，点中间显示工具栏。") {
                         update(appearance.copy(screenPaging = it))
                     }
+                    if (platformKind == PlatformKind.DESKTOP) Text(
+                        "Ctrl+F 查找正文，F3 查看下一匹配段，Shift+F3 回到上一匹配段。跳转后按 Ctrl+Z 回到原位。",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     if (platformKind == PlatformKind.ANDROID) ReaderToggle("保持常亮", appearance.keepScreenOn) {
                         update(appearance.copy(keepScreenOn = it))
                     }

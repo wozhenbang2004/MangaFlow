@@ -239,7 +239,7 @@ private val GalViewIcons = listOf(Icons.Outlined.Explore, Icons.Outlined.SportsE
 private val KeyEvent.galShortcut: Boolean
     get() = isAltPressed || isCtrlPressed || isMetaPressed || isShiftPressed
 
-internal data class GalStageAction(val label: String, val enabled: Boolean = true)
+internal data class GalStageAction(val label: String, val enabled: Boolean = true, val sessionSummary: String? = null)
 
 private data class GalPreviewArt(val source: String, val painter: Painter, val aspect: Float)
 
@@ -332,6 +332,7 @@ internal fun GalgameStage(
     onStageBackChange: (Boolean) -> Unit = {},
     onControllerBack: () -> Unit = {},
     desktopProfileNavigation: (@Composable () -> Unit)? = null,
+    runningActions: List<ActionMenuEntry> = emptyList(),
     installedRelease: GalGame? = null,
     installedAction: String? = null,
     onPlayInstalled: (GalGame) -> Unit = {},
@@ -734,6 +735,7 @@ internal fun GalgameStage(
                 highContrast = highContrast,
                 sourceToolsLabel = sourceToolsLabel, onSourceTools = openTools,
                 scopeRail = scopeRail,
+                runningActions = runningActions,
                 galleryOpen = galleryOpen,
                 listLayout = listLayout,
                 onSwitchLayout = if (collection && !scenic && !showSearch && games.size > 1) ({
@@ -1205,6 +1207,7 @@ private fun GalStageHeader(
     sourceToolsLabel: String,
     onSourceTools: () -> Unit,
     scopeRail: Boolean,
+    runningActions: List<ActionMenuEntry>,
     galleryOpen: Boolean,
     listLayout: Boolean,
     onSwitchLayout: (() -> Unit)?,
@@ -1537,12 +1540,18 @@ private fun GalStageHeader(
                             moreTrigger.requestFocus()
                             restoreMore = false
                         }
-                        GalStageIcon("更多", { moreOpen = true }, enabled = active, focusColor = ink, expanded = moreOpen,
+                        val moreLabel = if (runningActions.isEmpty()) "更多" else "更多 · ${runningActions.size} 个游戏窗口"
+                        GalStageIcon(moreLabel, { moreOpen = true }, enabled = active, focusColor = ink, expanded = moreOpen,
                             modifier = Modifier.focusRequester(moreTrigger)
                                 .semantics { stateDescription = if (moreOpen) "已展开" else "已收起" }) {
-                            Icon(Icons.Outlined.MoreHoriz, "更多", Modifier.size(glyphSize), tint = ink)
+                            Box {
+                                Icon(Icons.Outlined.MoreHoriz, moreLabel, Modifier.size(glyphSize), tint = ink)
+                                if (runningActions.isNotEmpty()) Spacer(Modifier.align(Alignment.TopEnd)
+                                    .size(6.dp).background(GalAccent, RoundedCornerShape(3.dp)))
+                            }
                         }
                         val entries = if (moreOpen && active) buildList<ActionMenuEntry> {
+                            addAll(runningActions)
                             if (view == GalView.DISCOVER) {
                                 add(ActionMenuEntry("发行日历", icon = Icons.Outlined.CalendarMonth, onClick = onCalendar))
                                 add(ActionMenuEntry("NextMoe 榜单", icon = Icons.Outlined.Leaderboard, onClick = onRankings))
@@ -1776,7 +1785,9 @@ private fun GalStageTitle(
         ).joinToString(" · ")
     }
     val activity = if (discover) null else remember(game.lastOpenedAt, game.playtimeMillis, game.lastRequestAt,
-        game.requestedRunner, activityScope) { galActivityLabel(game, activityScope) }
+        game.requestedRunner, activityScope, primaryAction.sessionSummary) {
+        galActivityLabel(game, activityScope, sessionSummary = primaryAction.sessionSummary)
+    }
     val position = "${gameIndex + 1} / $gameCount"
     @Composable
     fun Title(modifier: Modifier = Modifier) {
@@ -2304,11 +2315,10 @@ private fun GalGameList(
                                     })
                             }
                         }
-                        val activity = remember(game, recentScope) {
-                            if (recentScope != null) galActivityLabel(game, recentScope, compact = true) ?: galLibraryLocationLabel(game)
-                            else listOfNotNull(galLibraryLocationLabel(game), game.playStatus.takeUnless {
-                                it == GalPlayStatus.UNMARKED
-                            }?.title).joinToString(" · ")
+                        val activity = remember(game, recentScope, action.sessionSummary) {
+                            if (recentScope != null) galActivityLabel(game, recentScope, compact = true, sessionSummary = action.sessionSummary)
+                                ?: galLibraryLocationLabel(game) else listOfNotNull(action.sessionSummary ?: galLibraryLocationLabel(game),
+                                game.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title).joinToString(" · ")
                         }
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(game.title, color = GalInk, style = MaterialTheme.typography.titleSmall,
@@ -2366,7 +2376,9 @@ private fun galPrimaryGlyph(label: String) = when {
 }
 
 // A dispatch request is not evidence of a launch. Duration is only shown when the record has it.
-internal fun galActivityLabel(game: GalGame, scope: GalRecentScope, compact: Boolean = false): String? {
+internal fun galActivityLabel(
+    game: GalGame, scope: GalRecentScope, compact: Boolean = false, sessionSummary: String? = null,
+): String? {
     val at = game.activityAt(scope)
     val request = game.showsRequest(scope)
     val event = if (at > 0L) {
@@ -2374,12 +2386,14 @@ internal fun galActivityLabel(game: GalGame, scope: GalRecentScope, compact: Boo
         val time = formatInstantMillis(at, pattern)
         when {
             request -> "已请求 ${game.requestedRunner?.title} 打开 · $time"
+            sessionSummary != null -> time
             compact -> "打开于 $time"
             else -> "上次打开 $time"
         }
     } else null
     val duration = game.playtimeMillis.takeIf { it > 0L && !request }?.let { "累计 ${galTrackedTime(it)}" }
-    return listOfNotNull(event, duration).joinToString(" · ").takeIf(String::isNotBlank)
+    return listOfNotNull(sessionSummary, event, duration.takeUnless { compact && sessionSummary != null })
+        .joinToString(" · ").takeIf(String::isNotBlank)
 }
 
 internal fun galLibraryLocationLabel(game: GalGame): String = when {

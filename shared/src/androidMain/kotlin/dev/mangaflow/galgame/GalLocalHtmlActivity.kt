@@ -99,7 +99,7 @@ class GalLocalHtmlActivity : ComponentActivity() {
                 buildView(saveStore.host, layout.entry.substringAfterLast('/'), resources) {
                     session = device.session(applicationContext, game, copy.identity, galWebViewCore("本地网页 · " + engine.title),
                         folder, GalRunner.LOCAL_HTML, htmlEvidenceEntry(requested, expectedScripts))
-                    session?.setForeground(foreground && menu == null)
+                    updateTiming()
                 }
                 if (!foreground || menu != null) pauseGame()
             } catch (cancelled: CancellationException) {
@@ -205,11 +205,11 @@ class GalLocalHtmlActivity : ComponentActivity() {
         lifecycleScope.launch {
             var foregroundChecks = 0
             while (!gameFrame && gameView === web && !isFinishing) {
-                if (foreground && menu == null) web.evaluateJavascript(checkFrame) { value ->
+                if (foreground && hasWindowFocus() && menu == null) web.evaluateJavascript(checkFrame) { value ->
                     if (value == "true" && !gameFrame && foreground && gameView === web) {
                         web.postVisualStateCallback(1, object : WebView.VisualStateCallback() {
                             override fun onComplete(requestId: Long) {
-                                if (!gameFrame && gameView === web && foreground && menu == null) {
+                                if (!gameFrame && gameView === web && foreground && hasWindowFocus() && menu == null && !leaving) {
                                     gameFrame = true
                                     session?.firstFrame()
                                 }
@@ -228,6 +228,10 @@ class GalLocalHtmlActivity : ComponentActivity() {
                 delay(750)
             }
             watching = false
+            while (gameFrame && gameView === web && !isFinishing) {
+                delay(30_000L)
+                if (gameView === web && foreground && menu == null && !leaving) session?.checkpoint()
+            }
         }
     }
 
@@ -248,7 +252,16 @@ class GalLocalHtmlActivity : ComponentActivity() {
             onResume()
             evaluateJavascript("""(function(){window.__kayoLocalClock?.resume();(window.__kayoPlaying||[]).forEach(e=>e.play().catch(()=>{}));window.__kayoPlaying=[];window.__kayoAudio?.resume();window.__kayoAudio=null})()""", null)
         }
-        session?.setForeground(true)
+        updateTiming()
+    }
+
+    private fun updateTiming() {
+        session?.setForeground(foreground && hasWindowFocus() && menu == null && !paused && !leaving && !failed)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        updateTiming()
     }
 
     override fun onPause() {

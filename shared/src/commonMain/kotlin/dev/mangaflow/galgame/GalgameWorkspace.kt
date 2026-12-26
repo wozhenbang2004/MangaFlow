@@ -91,6 +91,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -394,6 +396,7 @@ internal fun GalgameWorkspace(
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     var lastLaunchedId by rememberSaveable { mutableStateOf<String?>(null) }
     val recordsById = remember(items) { items.associateBy(GalGame::id) }
+    val currentRecords by rememberUpdatedState(recordsById)
     if (active && lifecycle == Lifecycle.State.RESUMED && library.loaded && !library.unreadable &&
         platformKind == PlatformKind.ANDROID) {
         val lastRequest = remember(items) {
@@ -402,9 +405,9 @@ internal fun GalgameWorkspace(
         suspend fun recoverHistory(ids: List<String>) {
             var failed = false
             for (id in ids.distinct()) {
-                if (id !in recordsById) continue
+                if (id !in currentRecords) continue
                 try {
-                    collectGalHostReceipts(context, id, library::recordHost)
+                    collectGalHostReceipts(context, id, library::recordHosts)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -412,6 +415,9 @@ internal fun GalgameWorkspace(
                 }
             }
             if (failed) PlatformNotices.show("部分游玩记录尚未写入，已保留会话以便下次恢复。")
+        }
+        LaunchedEffect(library) {
+            galHostFinishes.collect { id -> recoverHistory(listOf(id)) }
         }
         // Finish other interrupted sessions without rescanning every game when keyboard focus moves.
         LaunchedEffect(library, lastLaunchedId, lastRequest) {
@@ -549,11 +555,12 @@ internal fun GalgameWorkspace(
         return null
     }
 
+    val workspaceActive by rememberUpdatedState(active)
     fun play(
         game: GalGame, runner: GalRunner = resolveGalRunner(game),
         windowsEntry: String? = null, showWindowsChoices: Boolean = false,
     ) {
-        if (working) return
+        if (working || !workspaceActive || library.isStarting(game.id)) return
         if (library.runningGame(game.id)?.display != null) {
             playingId = game.id
             return
@@ -579,7 +586,7 @@ internal fun GalgameWorkspace(
         scope.launch {
             try {
                 if (platformKind == PlatformKind.ANDROID) {
-                    collectGalHostReceipts(context, game.id, library::recordHost)
+                    collectGalHostReceipts(context, game.id, library::recordHosts)
                     val prior = game.requestedRunner?.takeIf { it.inKayo } ?: resolveGalRunner(game)
                     if (prior.inKayo && prior != runner) protectGalCoreSwitch(context, game.copy(runner = prior))
                 }
@@ -593,16 +600,20 @@ internal fun GalgameWorkspace(
                     if (route == GalRunner.AUTO || windowsEntry != null) route = resolveGalRunner(target)
                 }
                 launching = game.title to route
-                suspend fun startTarget() = if (route == GalRunner.WINDOWS)
-                    library.startWindowsGame(target, route) else launchGalGame(context, target, route)
-                var result = startTarget()
+                suspend fun startTarget(): GalLaunchResult? {
+                    currentCoroutineContext().ensureActive()
+                    if (!workspaceActive || platformKind == PlatformKind.ANDROID && lifecycle != Lifecycle.State.RESUMED) return null
+                    return if (route == GalRunner.WINDOWS) library.startWindowsGame(target, route)
+                        else launchGalGame(context, target, route)
+                }
+                var result = startTarget() ?: return@launch
                 if (target.hasWindowsFolder && result.status == GalLaunchStatus.INVALID_ENTRY && windowsEntry == null) {
                     val recovered = resolveWindowsEntry(target) ?: return@launch
                     if (recovered.executable != target.executable) {
                         target = recovered
                         route = resolveGalRunner(recovered)
                         launching = game.title to route
-                        result = startTarget()
+                        result = startTarget() ?: return@launch
                     }
                 }
                 ensureActive()
@@ -854,7 +865,7 @@ internal fun GalgameWorkspace(
     val installationChecks = remember(context, lifecycle, active) { GalAppChecks(context) }
     val quickLaunch = if (installed != null && galInstallationState(installed, installationChecks) == true &&
         (installed.id !in library.activeSessions || library.runningGame(installed.id)?.display != null) &&
-        installed.id != library.activeSaveGame) installed else null
+        installed.id != library.activeSaveGame && !library.isStarting(installed.id)) installed else null
     LaunchedEffect(library, acceptsStageInput, working, discover, selected?.id, selected?.folderUri, selected?.executable) {
         val game = selected ?: return@LaunchedEffect
         if (!acceptsStageInput || working || discover || !game.hasWindowsFolder || game.executable != null) return@LaunchedEffect
@@ -941,7 +952,6 @@ internal fun GalgameWorkspace(
         if (destination == null || !openWebsite(destination, online.title)) notify("无法打开这个来源的发行页。")
     }
 
-    val workspaceActive by rememberUpdatedState(active)
     fun openLocalOrDetail(game: GalGame, launch: Boolean) {
         if (working) return
         val online = game.storedGalOnlineGame()
@@ -1002,6 +1012,19 @@ internal fun GalgameWorkspace(
             !openGalInspectedApk(context, app)) notify("已入库。系统暂时无法打开 APK 安装器。")
     }
 
+    // The overflow menu can return to a parked process from any tab. A stale click only
+    // targets its original live window, never a new launch or a replacement session.
+    val stageAvailable by rememberUpdatedState(acceptsStageInput)
+    val runningActions = library.activeSessions.mapNotNull { id ->
+        val game = recordsById[id]?.takeUnless { it.hidden } ?: return@mapNotNull null
+        val live = library.runningGame(id)?.takeIf { it.display != null } ?: return@mapNotNull null
+        ActionMenuEntry("回到游戏 · ${game.title}", enabled = !working, icon = Icons.Outlined.SportsEsports) {
+            if (stageAvailable && !working) {
+                if (library.runningGame(id) === live && currentRecords[id]?.hidden == false) playingId = id
+                else notify("原游戏窗口已关闭。")
+            }
+        }
+    }
     val websiteOpener = LocalGalWebsiteOpener provides ::openWebsite
     Box(modifier.fillMaxSize()) {
         GalgameStage(stageItems, selected, view, if (discover) discoverQuery else query, working || (!discover && !library.loaded),
@@ -1019,6 +1042,7 @@ internal fun GalgameWorkspace(
                 else if (queryText.isEmpty()) selectedDiscoverId = onlineById[id]?.main?.stageId
                 else selectedSearchId = onlineById[id]?.main?.stageId
             },
+            runningActions = runningActions,
             installedRelease = quickLaunch,
             installedAction = quickLaunch?.let { if (library.runningGame(it.id)?.display != null) "回到游戏" else it.playLabel() },
             onPlayInstalled = { game ->
@@ -1050,11 +1074,12 @@ internal fun GalgameWorkspace(
                 else -> null
             },
             primaryAction = { game ->
-                val session = if (discover) null else library.runningGame(game.id)
-                when {
+                val running = if (discover) null else library.runningGame(game.id)
+                val action = when {
                     discover -> GalStageAction("查看详情")
-                    session?.display != null -> GalStageAction("回到游戏")
-                    session != null -> GalStageAction("游戏运行中", enabled = false)
+                    running?.display != null -> GalStageAction("回到游戏")
+                    running != null -> GalStageAction("游戏运行中", enabled = false)
+                    library.isStarting(game.id) -> GalStageAction("正在启动游戏", enabled = false)
                     library.activeSaveGame == game.id -> GalStageAction("正在处理存档", enabled = false)
                     game.id in library.activeSessions -> GalStageAction("正在结算游玩", enabled = false)
                     game.androidPackageName != null && game.onlinePage != null -> when (galInstallationState(game, installationChecks)) {
@@ -1068,6 +1093,9 @@ internal fun GalgameWorkspace(
                     game.onlinePage != null -> GalStageAction(if (game.storedGalOnlineGame() != null) "查看资源" else "查找资源")
                     else -> GalStageAction("关联游戏目录")
                 }
+                val summary = if (discover || view == GalView.RECENT && recentScope == GalRecentScope.REQUESTS) null
+                    else library.lastPlayLabel(game)
+                if (summary != null) action.copy(sessionSummary = summary) else action
             },
             sourceToolsLabel = when {
                 discover -> (if (searching) "搜索来源" else "目录来源") + " · " + range.title
@@ -1166,7 +1194,9 @@ internal fun GalgameWorkspace(
             }
         }
         if (active && gameSurface != null && playingGame != null) key(playingSession) {
-            val release: () -> Unit = { playingId = null }
+            val release: () -> Unit = {
+                if (playingId == playingGame.id && library.runningGame(playingGame.id) === playingSession) playingId = null
+            }
             BackHandler(true, onBack = release)
             gameSurface(playingGame.title, release)
         }
@@ -1413,6 +1443,10 @@ internal fun GalgameWorkspace(
                         draft.inputs.committing = true
                         try {
                             val existing = library.items.orEmpty().firstOrNull { it.id == game.id }
+                            if (existing != null && !library.canChangeLaunchTarget(existing, game)) {
+                                notify("请先退出游戏并等待存档处理完成，再修改启动位置或方式。")
+                                return@launch
+                            }
                             if (existing != null && platformKind == PlatformKind.ANDROID) {
                                 val prior = existing.requestedRunner?.takeIf { it.inKayo } ?: resolveGalRunner(existing)
                                 if (prior.inKayo && (existing.folderUri != game.folderUri || prior != resolveGalRunner(game)))
@@ -1439,7 +1473,11 @@ internal fun GalgameWorkspace(
                 }
             },
             onRemove = {
-                if (current.game.id in library.activeSessions) notify("请先退出游戏，再移出游戏库。")
+                if (current.game.id in library.activeSessions || library.isStarting(current.game.id) ||
+                    current.game.id == library.activeSaveGame || hasLiveGalHost(current.game.id)) {
+                    notify("请先退出游戏，等待存档处理完成。")
+                }
+                else if (current.game.id in library.failedPlaytimes) notify("请先返回作品详情，重试保存游玩时长。")
                 else if (!working) {
                     working = true
                     scope.launch {
@@ -1857,8 +1895,25 @@ internal fun GalLastHostDetails(game: GalGame) {
     val context = LocalMangaContext.current
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     var receipt by remember(context, game.id) { mutableStateOf<GalHostReceipt?>(null) }
+    var unreadable by remember(context, game.id) { mutableStateOf(false) }
     LaunchedEffect(context, game.id, lifecycle) {
-        if (lifecycle == Lifecycle.State.RESUMED) receipt = galReceiptForGame(context, game.id)
+        if (lifecycle == Lifecycle.State.RESUMED) {
+            galHostFinishes.onSubscription { emit(game.id) }.collect { id ->
+                if (id != game.id) return@collect
+                try {
+                    receipt = galReceiptForGame(context, id)
+                    unreadable = false
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    unreadable = true
+                }
+            }
+        }
+    }
+    if (unreadable) {
+        Text("暂时无法读取最近的游玩回执。", style = MaterialTheme.typography.bodySmall)
+        return
     }
     val last = receipt
     val route = game.requestedRunner

@@ -19,7 +19,6 @@ import dev.mangaflow.storage.swipeRightForNext
 
 import dev.mangaflow.typography.MangaFontScene
 import dev.mangaflow.ui.mangaFontFamily
-import dev.mangaflow.ui.chapterGroupLabel
 import dev.mangaflow.ui.mangaNumberText
 import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.enhancement.*
@@ -44,8 +43,6 @@ import dev.mangaflow.data.plugins.discardFailedScriptImage
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.MangaLayout
 import dev.mangaflow.ui.DesktopVerticalScrollbar
-import dev.mangaflow.ui.ChapterSearchField
-import dev.mangaflow.ui.rememberMatchingChapters
 import dev.mangaflow.ui.rememberPagerItems
 import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.platform.PlatformKind
@@ -62,7 +59,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionBackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.updateTransition
@@ -78,7 +74,6 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectable
@@ -146,7 +141,6 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Pause
@@ -178,7 +172,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -273,7 +266,6 @@ import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.Page
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.storage.DownloadEntry
-import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.storage.BodySourceRegistry
 import dev.mangaflow.storage.DownloadStorageException
 import dev.mangaflow.storage.DownloadStatus
@@ -294,14 +286,7 @@ import dev.mangaflow.storage.ReaderTheme
 import dev.mangaflow.storage.ReadingMode
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.LibraryRestoreStatus
-import dev.mangaflow.ui.ChapterReadMark
 import dev.mangaflow.ui.PopupAnchor
-import dev.mangaflow.ui.ChapterDownloadMark
-import dev.mangaflow.ui.chapterDownloadLabel
-import dev.mangaflow.ui.chapterTitlesNeedRoom
-import dev.mangaflow.ui.detailReadingFraction
-import dev.mangaflow.ui.detailReadingPage
-import dev.mangaflow.ui.detailReadingPercent
 import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.ChapterSourcePicker
 import dev.mangaflow.ui.ReaderSourceStack
@@ -344,7 +329,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -486,6 +470,7 @@ fun ReaderScreen(
         chapters.firstOrNull { it.id == chapterId }
             ?: Chapter(chapterId, libraryStore.progressFor(manga.id)?.takeIf { it.chapterId == chapterId }?.chapterTitle ?: "正在阅读", 0)
     }
+    val sourceIdentity = chapter.readerSourceIdentity()
     val chapterRead = downloadedRead?.takeIf { it.appliesTo(manga, chapter) }
     val latestChapterRead by rememberUpdatedState(chapterRead)
     val chapterDownload = remember(downloadStore, manga.id, chapterId) { downloadStore.observeChapter(manga.id, chapterId) }
@@ -525,10 +510,10 @@ fun ReaderScreen(
     // Pixel offsets are a resume cursor, not UI state. Publishing every scroll delta
     // here used to recompose ReaderScreen and ChapterPages for every animation frame.
     val cursor = remember(chapterId) { ReaderCursor() }
-    var targetLocation by remember(chapterId) { mutableStateOf<ReaderReturnLocation?>(null) }
-    var deferredStripJump by remember(chapterId) { mutableStateOf<ReaderDeferredStripJump?>(null) }
+    var targetLocation by remember(manga.id, sourceIdentity) { mutableStateOf<ReaderReturnLocation?>(null) }
+    var deferredStripJump by remember(manga.id, sourceIdentity) { mutableStateOf<ReaderDeferredStripJump?>(null) }
     val targetPage = targetLocation?.pageIndex
-    var returnLocation by remember(chapterId) { mutableStateOf<ReaderReturnLocation?>(null) }
+    var returnLocation by remember(manga.id, sourceIdentity) { mutableStateOf<ReaderReturnLocation?>(null) }
     var showPageNavigator by remember(chapterId) { mutableStateOf(false) }
     var numbersOnly by rememberSaveable(manga.id) { mutableStateOf(false) }
     var pageFocusRequest by remember(chapterId) { mutableIntStateOf(0) }
@@ -677,7 +662,6 @@ fun ReaderScreen(
         }
     }
     val scope = rememberCoroutineScope()
-    val sourceIdentity = chapter.readerSourceIdentity()
     val enhancementContent = if (adultProfile) EnhancementContent.ADULT_MANGA else EnhancementContent.MANGA
     // A catalogue projection can refresh the selected work's source metadata in this same session.
     // Only exact local ownership authorizes cached pixels; losing it must not start live inference.
@@ -1127,7 +1111,7 @@ fun ReaderScreen(
     }
 
     fun requestReadingPosition(target: ReaderReturnLocation, from: ReaderReturnLocation) {
-        if (targetLocation == target) return
+        if (targetLocation == target || (targetLocation == null && target == from)) return
         if (preferences.mode == ReadingMode.VERTICAL && preferences.panelEngine == PanelEngine.OFF) {
             // At the end of a strip, a different thumbnail can already share this viewport.
             // Commit one return point only after a real move, even if another scrub supersedes it.
@@ -1142,6 +1126,8 @@ fun ReaderScreen(
 
     fun returnToReadingPosition() {
         val previous = returnLocation ?: return
+        if (!readerForeground || leavingReader || sourceLoading || chapterChangeRequested || targetLocation != null ||
+            chapterId != chapter.id || previous.pageIndex !in pages.indices || latestReadingIdentity != (manga.id to sourceIdentity)) return
         val spreadOwner = if (presentedCollection == null && preferences.panelEngine == PanelEngine.OFF &&
             preferences.mode != ReadingMode.VERTICAL && preferences.doublePage && modeHandoff.matches(pages, headers))
             modeHandoff.activeSpreadResume?.owner else null
@@ -1254,7 +1240,9 @@ fun ReaderScreen(
             downloadStore = downloadStore, loading = chaptersLoading, error = chaptersError, onRetry = onRetryChapters,
             embedded = embedded,
             query = chaptersQuery, onQuery = { chaptersQuery = it }, focusRequest = handledFindRequest,
-            onSelect = {
+            onSelect = selectChapter@{
+                if (!active || !showChapters || leavingReader || chapterChangeRequested || sourcePickerBlocking ||
+                    chapterId != chapter.id) return@selectChapter
                 onCancelSourceSelection()
                 if (it != chapterId) { chapterChangeRequested = true; chapterId = it }
                 if (!dockedPanels) showChapters = false
@@ -1466,7 +1454,7 @@ fun ReaderScreen(
             focusReadingAfterSelection = false
         }
     }
-    var heldToolKey by remember(sourceIdentity, keyboardReady) { mutableStateOf<Pair<Key, ReaderKeyboardAction>?>(null) }
+    var heldToolKey by remember(sourceIdentity, keyboardReady) { mutableStateOf<ReaderHeldTool?>(null) }
     val handleReadingKey by rememberUpdatedState<(KeyEvent) -> Boolean>(handle@{ event ->
         if (keyboard == null || !keyboardReady) return@handle false
         if (originalFocused.value && (event.key == Key.Spacebar || event.key == Key.Enter ||
@@ -1476,16 +1464,22 @@ fun ReaderScreen(
             preferences.swipeRightForNext(desktop = true))
         val held = heldToolKey
         if (event.type == KeyEventType.KeyUp) {
-            if (held == null || held.first != event.key) return@handle false
+            if (held == null || held.key != event.key) return@handle false
             heldToolKey = null
-            if (action == held.second) {
-                if (action == ReaderKeyboardAction.TOGGLE_CONTROLS) controlsVisible = !controlsVisible
-                else if (pages.isNotEmpty() && !chapterChangeRequested) openPageNavigator()
+            if (action == held.action) when (action) {
+                ReaderKeyboardAction.TOGGLE_CONTROLS -> controlsVisible = !controlsVisible
+                ReaderKeyboardAction.PAGE_NAVIGATOR -> if (pages.isNotEmpty() && !chapterChangeRequested) openPageNavigator()
+                ReaderKeyboardAction.RETURN_POSITION -> if (keyboardTurnOwned && !inspectorOpen &&
+                    held.origin != null && held.origin === returnLocation) returnToReadingPosition()
+                else -> Unit
             }
             true
         } else if (event.type != KeyEventType.KeyDown || action == null) false
-        else if (action == ReaderKeyboardAction.TOGGLE_CONTROLS || action == ReaderKeyboardAction.PAGE_NAVIGATOR) {
-            if (held == null) heldToolKey = event.key to action
+        else if (action == ReaderKeyboardAction.TOGGLE_CONTROLS || action == ReaderKeyboardAction.PAGE_NAVIGATOR ||
+            action == ReaderKeyboardAction.RETURN_POSITION) {
+            if (action == ReaderKeyboardAction.RETURN_POSITION &&
+                (!keyboardTurnOwned || inspectorOpen || targetLocation != null || returnLocation == null)) return@handle false
+            if (held == null) heldToolKey = ReaderHeldTool(event.key, action, returnLocation)
             true
         } else if (keyboardTurnOwned) {
             // An image waiting on a slow source must not lock navigation. Reading
@@ -3152,7 +3146,8 @@ private fun ChapterPages(
                             if (keyboardMotion && singleKeyTurn) list.animateScrollBy(step) else list.scrollBy(step)
                         } else if (!forward || atEnd) keyboardEdge(request, forward)
                     }
-                    ReaderKeyboardAction.TOGGLE_CONTROLS, ReaderKeyboardAction.PAGE_NAVIGATOR -> Unit
+                    ReaderKeyboardAction.TOGGLE_CONTROLS, ReaderKeyboardAction.PAGE_NAVIGATOR,
+                    ReaderKeyboardAction.RETURN_POSITION -> Unit
                 }
             } finally { onKeyboardConsumed(request.serial, 1) }
         }
@@ -5851,6 +5846,8 @@ private data class ReaderStripObservation(val location: ReaderReturnLocation, va
         else copy(location = location.copy(viewportWidth = 0))
 }
 
+private class ReaderHeldTool(val key: Key, val action: ReaderKeyboardAction, val origin: ReaderReturnLocation?)
+
 private data class ReaderReturnLocation(val pageIndex: Int, val scrollOffset: Int, val viewportWidth: Int = 0,
     val explicitSpreadOwner: Any? = null) {
     fun offsetAtWidth(width: Int): Int = if (viewportWidth > 0 && width > 0)
@@ -6779,405 +6776,6 @@ private fun ReaderSpreadDialog(
     }
 }
 
-private fun DownloadEntry.readerCatalogDownload(): String {
-    val phase = when (status) {
-        DownloadStatus.PAUSED -> "下载暂停"
-        DownloadStatus.WAITING -> "等待恢复"
-        DownloadStatus.FAILED -> "下载失败"
-        else -> return chapterDownloadLabel(this, null)
-    }
-    return if (completedPages > 0 && totalPages > 0) "$phase · 已存 $completedPages/$totalPages 页" else phase
-}
-
-private class ReaderDirectoryDownloads(entries: List<DownloadEntry>) {
-    val byChapter = entries.associateBy { it.chapter.id }
-    val completed = buildSet<String> {
-        for ((id, entry) in byChapter) if (entry.status == DownloadStatus.COMPLETED) add(id)
-    }
-}
-
-/** Keep changes to the current or downloading chapter local to the affected row. */
-@Composable
-private fun ReaderChapterCell(
-    chapter: Chapter, selected: Boolean, active: Boolean, list: Boolean, expanded: Boolean,
-    groupLabel: String?, progress: ReadingProgress?, historyKnown: Boolean, download: DownloadEntry?,
-    highlight: Modifier, onSelect: (String) -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val desktop = platformKind == PlatformKind.DESKTOP
-    val interaction = remember(chapter.id) { MutableInteractionSource() }
-    val hovered = desktop && interaction.collectIsHoveredAsState().value
-    val reading = when {
-        selected -> "正在读"
-        !list && !expanded -> null
-        detailReadingFraction(progress) == 1f -> "已读完"
-        progress != null && list -> detailReadingPage(progress)?.let { "读至 $it/${progress.pageCount} 页" }
-        else -> detailReadingPercent(progress)?.let { "$it%" }
-    }
-    val metadata = remember(groupLabel, reading, download, list) {
-        val saved = if (list) download?.readerCatalogDownload() else null
-        listOfNotNull(groupLabel, reading, saved).joinToString(" · ")
-    }
-    val fill = when {
-        selected -> colors.primary.copy(alpha = if (hovered) .18f else .13f)
-        hovered -> colors.onSurface.copy(alpha = .075f)
-        list -> Color.Transparent
-        else -> colors.onSurface.copy(alpha = .042f)
-    }
-    Row(Modifier.fillMaxWidth().heightIn(min = if (list && !desktop) 56.dp else 48.dp)
-        .clip(RoundedCornerShape(12.dp)).background(fill).then(highlight)
-        .selectable(selected = selected, enabled = active, role = Role.RadioButton,
-            interactionSource = interaction, indication = null, onClick = { onSelect(chapter.id) })
-        .motionPress(interaction, enabled = active, pressedScale = .985f)
-        .padding(start = if (list) 5.dp else 3.dp, end = if (list) 12.dp else 6.dp,
-            top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(if (list) 12.dp else 6.dp), contentAlignment = Alignment.CenterStart) {
-            if (selected) Spacer(Modifier.size(3.dp, 19.dp).background(colors.primary, CircleShape))
-        }
-        Column(Modifier.weight(1f)) {
-            Text(mangaNumberText(chapter.title), color = if (selected) colors.primary else colors.onSurface,
-                fontSize = if (list) 15.sp else 13.sp, lineHeight = if (list) 21.sp else 18.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = if (list) 3 else 2, overflow = TextOverflow.Ellipsis)
-            if ((list || expanded) && metadata.isNotEmpty()) Text(mangaNumberText(metadata),
-                color = colors.onSurfaceVariant, fontSize = 11.sp, lineHeight = 16.sp,
-                maxLines = if (list) 2 else 1, overflow = TextOverflow.Ellipsis)
-        }
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            ChapterReadMark(progress, known = historyKnown)
-            if (download != null) ChapterDownloadMark(download, showDownload = false, size = 13.dp)
-        }
-        if (list && !desktop) Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null,
-            Modifier.padding(start = 8.dp).size(18.dp), tint = colors.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun ReaderChaptersDialog(
-    visible: Boolean,
-    details: Boolean,
-    onDetails: (Boolean) -> Unit,
-    backdrop: HazeState,
-    manga: Manga,
-    library: LibraryStore,
-    chapters: List<Chapter>,
-    currentId: String,
-    downloadStore: DownloadStore,
-    loading: Boolean,
-    error: String?,
-    onRetry: () -> Unit,
-    onSelect: (String) -> Unit,
-    embedded: Boolean = false,
-    query: String,
-    onQuery: (String) -> Unit,
-    focusRequest: Int,
-    onDismiss: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val desktop = platformKind == PlatformKind.DESKTOP
-    val android = platformKind == PlatformKind.ANDROID
-    val groupPositions = key(manga.id, if (embedded) null else currentId) { rememberSaveableStateHolder() }
-    val positions = rememberChapterPositions(manga, library, active = visible)
-    val catalogBusy = rememberDelayedBusy(visible && loading)
-    var searchExpanded by rememberSaveable(manga.id) { mutableStateOf(false) }
-    var mobileFindRequest by rememberSaveable(manga.id) { mutableIntStateOf(0) }
-    val searchVisible = desktop || android && searchExpanded
-    val search = query.trim().takeIf { searchVisible }.orEmpty()
-    val searching = search.isNotEmpty()
-    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val panel: @Composable () -> Unit = {
-        // Project only while the catalog is mounted. A group switch reuses membership
-        // and only orders the groups that are actually displayed.
-        val grouped = remember(chapters) { chapters.groupBy(Chapter::group) }
-        val groups = remember(chapters) { grouped.keys.toList() }
-        val groupLabels = remember(groups) { groups.map(::chapterGroupLabel) }
-        val currentGroup = remember(chapters, currentId) { chapters.firstOrNull { it.id == currentId }?.group }
-        val results = rememberMatchingChapters(chapters, search)
-        val openMatch = if (desktop) results?.singleOrNull() else null
-        val focus = LocalFocusManager.current
-        val keyboard = LocalSoftwareKeyboardController.current
-        val stackHeading = android && (LocalMangaWindow.current.width < 390.dp || fontScale > 1.2f)
-        val headingActionSize = if (embedded) 36.dp else if (desktop) 40.dp else 48.dp
-        var selectedGroup by rememberSaveable(manga.id, currentId) { mutableStateOf<String?>(null) }
-        var locateCurrent by remember(manga.id, currentId, currentGroup, visible) { mutableStateOf<Any?>(null) }
-        val group = selectedGroup?.takeIf { it in groups } ?: currentGroup ?: groups.firstOrNull().orEmpty()
-        var completedOnly by remember(manga.id, visible, group) { mutableStateOf(false) }
-        val downloadFlow = remember(downloadStore, manga.id) {
-            // This read-only list displays chapter state and saved pages. Byte ticks and
-            // speed samples still reach the download tools without rebuilding this grid.
-            downloadStore.observeManga(manga.id).distinctUntilChanged { before, after ->
-                before.size == after.size && before.indices.all { index ->
-                    val old = before[index]
-                    val new = after[index]
-                    old === new || old.chapter.id == new.chapter.id && old.status == new.status &&
-                        old.completedPages == new.completedPages && old.totalPages == new.totalPages
-                }
-            }.map { ReaderDirectoryDownloads(it) }.flowOn(Dispatchers.Default)
-        }
-        val initialDownloads = remember(downloadStore, manga.id) {
-            ReaderDirectoryDownloads(downloadStore.mangaEntries(manga.id))
-        }
-        val downloads by downloadFlow.collectAsStateWithLifecycle(initialValue = initialDownloads)
-        val saved = downloads.byChapter
-        val completedIds = downloads.completed
-        val members = grouped[group].orEmpty()
-        val completedCount = remember(members, completedIds) {
-            if (completedIds.isEmpty()) 0 else members.count { it.id in completedIds }
-        }
-        val visibleCount = if (completedOnly) completedCount else members.size
-        val surface = if (embedded) Modifier.fillMaxSize().motionInputGate(visible)
-            else Modifier.padding(horizontal = 16.dp).widthIn(max = 600.dp).fillMaxWidth()
-        ReaderDialogSurface(surface, backdrop, dialogWindow = !embedded) {
-            Column((if (embedded) Modifier.fillMaxSize() else Modifier.heightIn(max = LocalMangaWindow.current.panelHeight))
-                .padding(horizontal = if (embedded) 14.dp else 16.dp, vertical = if (embedded) 2.dp else 10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val countLabel = when {
-                        chapters.isEmpty() && loading -> "正在读取"
-                        chapters.isEmpty() && error != null -> "读取失败"
-                        results == null -> "正在查找"
-                        searching && loading && results.isEmpty() -> "正在补全目录"
-                        android && searching -> "找到 ${results.size} 章"
-                        searching -> "${results.size} 章"
-                        else -> "$visibleCount 章"
-                    }
-                    if (embedded) Text(mangaNumberText(countLabel), Modifier.weight(1f).padding(start = 2.dp),
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    else if (stackHeading) Column(Modifier.weight(1f).padding(end = 4.dp)) {
-                        Text("章节", style = MaterialTheme.typography.titleLarge, maxLines = 1)
-                        Text(countLabel, color = colors.onSurfaceVariant, fontSize = 11.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    } else {
-                        Text("章节", Modifier.semantics { heading() },
-                            style = if (desktop) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
-                            fontWeight = if (desktop) FontWeight.SemiBold else null)
-                        Text(mangaNumberText(countLabel), Modifier.weight(1f).padding(start = 8.dp),
-                            color = colors.onSurfaceVariant, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    if ((!desktop && !android) || catalogBusy) Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-                        if (catalogBusy) CircularProgressIndicator(Modifier.size(13.dp)
-                            .semantics { contentDescription = "正在补全章节目录" }, color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
-                    }
-                    if (android && (chapters.isNotEmpty() || searchExpanded)) {
-                        val searchLabel = if (searchExpanded) "收起章节搜索" else "查找章节"
-                        ReaderIcon(if (searchExpanded) Icons.Rounded.ExpandLess else Icons.Outlined.Search,
-                            searchLabel, interactive = visible) {
-                            if (searchExpanded) {
-                                keyboard?.hide()
-                                focus.clearFocus(force = true)
-                                onQuery("")
-                                searchExpanded = false
-                            } else {
-                                searchExpanded = true
-                                mobileFindRequest++
-                            }
-                        }
-                    }
-                    ReaderIcon(Icons.Outlined.MyLocation, "定位当前话", enabled = currentGroup != null,
-                        interactive = visible, buttonSize = headingActionSize) {
-                        if (android && searchExpanded) {
-                            keyboard?.hide()
-                            focus.clearFocus(force = true)
-                            searchExpanded = false
-                        }
-                        onQuery("")
-                        completedOnly = false
-                        selectedGroup = null
-                        locateCurrent = Any()
-                    }
-                    ReaderIcon(Icons.Rounded.Refresh, "刷新目录", enabled = !loading, interactive = visible,
-                        buttonSize = headingActionSize, onClick = onRetry)
-                    if (!embedded) ReaderIcon(Icons.Rounded.Close, "关闭目录", buttonSize = headingActionSize, onClick = onDismiss)
-                }
-                if (searchVisible) ChapterSearchField(
-                    query, { locateCurrent = null; onQuery(it) }, if (android) mobileFindRequest else focusRequest, visible,
-                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    onOpenMatch = openMatch?.let { match -> { onSelect(match.id) } },
-                    openMatchKey = openMatch,
-                    showKeyboardOnOpen = android,
-                    acceptNumpadEnter = desktop,
-                )
-                if (groups.size > 1 && !searching) MotionTabs(
-                    selected = groups.indexOf(group), labels = groupLabels, enabled = visible, onSelect = {
-                        locateCurrent = null
-                        selectedGroup = groups[it]
-                    },
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    compact = true, controlHeight = 48.dp, underline = true,
-                    indicator = colors.onSurface.copy(alpha = .75f), fontSize = 12.sp,
-                )
-                if (!searching && chapters.isNotEmpty()) Row(Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    MotionTabs(selected = if (details) 1 else 0,
-                        labels = listOf("网格", "列表"), enabled = visible,
-                        tooltips = listOf("紧凑章节网格", "列表显示阅读和下载进度"),
-                        compact = true, controlHeight = 48.dp, fontSize = 12.sp,
-                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                        onSelect = { choice ->
-                            locateCurrent = null
-                            onDetails(choice == 1)
-                        })
-                    if (completedCount > 0 || completedOnly) {
-                        val label = if (completedOnly) "显示本组全部章节" else "只看本组已下载的 $completedCount 章"
-                        TextButton(onClick = { locateCurrent = null; completedOnly = !completedOnly },
-                            enabled = visible, modifier = Modifier.heightIn(min = 48.dp)
-                                .semantics { contentDescription = label },
-                            contentPadding = PaddingValues(horizontal = 8.dp)) {
-                            Icon(if (completedOnly) Icons.Rounded.Check else Icons.Rounded.Download,
-                                null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (completedOnly) "显示全部" else "已下载 $completedCount",
-                                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-                if (!loading && error != null) Text(error, Modifier.padding(vertical = 6.dp),
-                    color = colors.onSurfaceVariant, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                MotionTabContent(
-                    selected = group,
-                    modifier = (if (embedded) Modifier.weight(1f).fillMaxWidth()
-                        else Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = 450.dp)),
-                    contentKey = { it }, order = { groups.indexOf(it) },
-                    fillContent = embedded,
-                ) { targetGroup -> groupPositions.SaveableStateProvider(targetGroup) {
-                    val active = visible && targetGroup == group
-                    val groupChapters = remember(grouped[targetGroup]) {
-                        val members = grouped[targetGroup].orEmpty()
-                        if ((1 until members.size).any { members[it - 1].index > members[it].index })
-                            members.sortedBy(Chapter::index)
-                        else members
-                    }
-                    // Search stays global. A filter is local to the group and never
-                    // changes the source, variant or chapter opened by a row.
-                    val targetChapters = when {
-                        searching -> results
-                        completedOnly -> remember(groupChapters, completedIds) {
-                            groupChapters.filter { it.id in completedIds }
-                        }
-                        else -> groupChapters
-                    }
-                    // Both layouts share one keyed grid, so changing the density
-                    // keeps the visible chapter instead of returning to the current one.
-                    val listResults = searching || details
-                    val longTitles = !listResults && remember(groupChapters) {
-                        chapterTitlesNeedRoom(groupChapters.asSequence())
-                    }
-                    val precedingItems = if (listResults || longTitles) 2 else 6
-                    val initialIndex = remember(groupChapters, currentId) { groupChapters.indexOfFirst { it.id == currentId } }
-                    val catalogPosition = rememberLazyGridState(
-                        initialFirstVisibleItemIndex = (initialIndex - precedingItems).coerceAtLeast(0))
-                    val searchPosition = rememberLazyGridState()
-                    val completedPosition = rememberLazyGridState()
-                    val state = when {
-                        searching -> searchPosition
-                        completedOnly -> completedPosition
-                        else -> catalogPosition
-                    }
-                    var positioned by rememberSaveable { mutableStateOf(initialIndex >= 0) }
-                    var appliedSearch by rememberSaveable { mutableStateOf("") }
-                    val currentIndex by rememberUpdatedState(initialIndex)
-                    val motion = LocalMotionEnabled.current
-                    val request = locateCurrent
-                    val highlight = remember(request, active, searching) { Animatable(0f) }
-                    LaunchedEffect(active, request, searching, completedOnly, motion) {
-                        if (!active) {
-                            state.stopScroll()
-                        } else if (completedOnly) {
-                            // The full-directory anchor belongs only to catalogPosition.
-                            return@LaunchedEffect
-                        } else if (!searching && request != null && currentIndex >= 0) {
-                            positioned = true
-                            val layout = state.layoutInfo
-                            val row = layout.visibleItemsInfo.firstOrNull { it.key == currentId && it.index == currentIndex }
-                            if (state.isScrollInProgress || row == null || row.offset.y < layout.viewportStartOffset ||
-                                row.offset.y + row.size.height > layout.viewportEndOffset) {
-                                state.requestScrollToItem(currentIndex)
-                            }
-                            highlight.snapTo(1f)
-                            if (motion) highlight.animateTo(0f, tween(640, easing = MangaMotion.ExitEasing))
-                            else delay(420)
-                            if (locateCurrent === request) locateCurrent = null
-                        } else if (!searching && !positioned) {
-                            // Locate a chapter that arrives late only while the reader is still at the top.
-                            // After this first placement the keyed grid owns its scroll anchor.
-                            val (moved, index) = snapshotFlow {
-                                val moved = state.isScrollInProgress || state.firstVisibleItemIndex != 0 ||
-                                    state.firstVisibleItemScrollOffset != 0
-                                moved to currentIndex
-                            }.first { (moved, index) -> moved || index >= 0 }
-                            positioned = true
-                            if (moved) {
-                                if (selectedGroup == null) selectedGroup = targetGroup
-                            } else state.requestScrollToItem((index - precedingItems).coerceAtLeast(0))
-                        }
-                    }
-                    LaunchedEffect(active, search, targetChapters != null) {
-                        if (active && targetChapters != null && search != appliedSearch) {
-                            appliedSearch = search
-                            if (searching) searchPosition.requestScrollToItem(0)
-                        }
-                    }
-                    // Keep the input still and the previous scroll state detached while matching.
-                    Box(if (searching) Modifier.fillMaxSize() else Modifier.fillMaxWidth()) {
-                    if (targetChapters == null) return@Box
-                    LazyVerticalGrid(
-                        columns = if (listResults) GridCells.Fixed(1) else
-                            GridCells.Adaptive((if (longTitles) 126.dp else 72.dp) * fontScale), state = state,
-                        modifier = Modifier.fillMaxWidth().padding(end = if (desktop) 10.dp else 0.dp),
-                        userScrollEnabled = active,
-                        contentPadding = PaddingValues(top = 10.dp, bottom = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(if (desktop && listResults) 2.dp else 6.dp),
-                    ) {
-                        if (searching && targetChapters.isEmpty() && !loading && (error == null || chapters.isNotEmpty())) item(span = {
-                            androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
-                        }) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text("没有符合条件的章节", color = colors.onSurfaceVariant, fontSize = 12.sp,
-                                    modifier = Modifier.weight(1f).padding(vertical = 12.dp))
-                                TextButton(onClick = { onQuery("") }, enabled = active) { Text("清除搜索") }
-                            }
-                        }
-                        if (!searching && targetChapters.isEmpty() && !loading && error == null) item(span = {
-                            androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
-                        }) {
-                            Text(if (completedOnly) "本组暂无已下载的章节" else "暂无章节",
-                                color = colors.onSurfaceVariant, fontSize = 13.sp,
-                                modifier = Modifier.padding(vertical = 12.dp))
-                        }
-                        items(targetChapters, key = Chapter::id, span = if (listResults) {
-                            { _ -> androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }
-                        } else null) { chapter ->
-                            val selected = chapter.id == currentId
-                            ReaderChapterCell(
-                                chapter = chapter, selected = selected, active = active,
-                                list = listResults, expanded = longTitles,
-                                groupLabel = if (searching && groups.size > 1) chapterGroupLabel(chapter.group) else null,
-                                progress = positions?.get(chapter.id), historyKnown = positions != null,
-                                download = saved[chapter.id],
-                                highlight = if (selected && request != null && active && !searching) Modifier.drawBehind {
-                                    drawRect(colors.primary.copy(alpha = .16f * highlight.value))
-                                } else Modifier,
-                                onSelect = onSelect,
-                            )
-                        }
-                    }
-                    DesktopVerticalScrollbar(state, Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
-                    }
-                } }
-            }
-        }
-    }
-    if (embedded) panel()
-    else MotionDialog(visible = visible, onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-        onClosed = if (android) ({
-            searchExpanded = false
-            onQuery("")
-        }) else null,
-        content = panel)
-}
-
 @Composable
 internal fun ReaderPanelHeading(title: String, closeLabel: String, onDismiss: () -> Unit) {
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -7224,7 +6822,7 @@ private fun ReaderDownloadAction(
 }
 
 @Composable
-private fun ReaderIcon(icon: ImageVector, label: String, enabled: Boolean = true, interactive: Boolean = true,
+internal fun ReaderIcon(icon: ImageVector, label: String, enabled: Boolean = true, interactive: Boolean = true,
     emphasis: Float = .82f, buttonSize: Dp = 48.dp, onClick: () -> Unit) {
     // MotionIconButton supplies the disabled opacity for the entire glyph.
     val tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled && interactive) emphasis else 1f)

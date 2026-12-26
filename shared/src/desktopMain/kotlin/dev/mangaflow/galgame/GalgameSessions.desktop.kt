@@ -11,7 +11,8 @@ internal fun desktopGalRunningSession(viewport: GameViewport): GalRunningSession
         if (failure == null) completion.complete(started.elapsedNow().inWholeMilliseconds)
         else completion.completeExceptionally(failure)
     }
-    return GalRunningSession({ started.elapsedNow().inWholeMilliseconds }, completion) { title, release ->
-        WindowsGameStage(viewport, title, release)
+    val elapsed = { started.elapsedNow().inWholeMilliseconds }
+    return GalRunningSession(elapsed, completion) { title, release ->
+        WindowsGameStage(viewport, title, elapsed, release)
     }
 }
