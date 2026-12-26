@@ -1399,10 +1399,13 @@ internal fun AnimeDetailPane(
                 playDock(Modifier.fillMaxWidth(), true)
             }
         }
-        val profileCover: (@Composable (Modifier) -> Unit)? = if (art.visible) ({ slot -> art.ProfilePoster(slot) }) else null
+        val profileCover: @Composable (Modifier) -> Unit = { slot ->
+            if (art.image != null) art.ProfilePoster(slot)
+            else art.Placeholder(subject.title.ifBlank { subject.originalTitle }, active, slot.clip(RoundedCornerShape(8.dp)))
+        }
         when (overlay) {
             AnimeDetailOverlay.INFORMATION -> AnimeDetailInformation(subject, canonicalInfo, synopsisInfo,
-                tagOwner, state, entry, savedEpisode, liveScores, backdrop, profileCover,
+                tagOwner, state, entry, savedEpisode, liveScores, backdrop, if (art.visible) profileCover else null,
                 onDismiss = { overlay = null },
                 onHistory = if (hasHistory) ::showHistory else null,
                 onMetadata = if (!supportsMetadataLink || state.libraryReadUnavailable) null else ({
@@ -1421,7 +1424,7 @@ internal fun AnimeDetailPane(
                             controller.dismissNotice()
                             controller.resumeEpisode(subject.id, progress.episodeId)
                         }
-                    }, cover = { slot -> if (art.visible) art.ProfilePoster(slot) })
+                    }, cover = profileCover)
             }
             null -> Unit
         }
@@ -1708,8 +1711,8 @@ private fun AnimeDetailHero(
                 if (posterPanel) 7.dp else 12.dp, shadowRadius = if (posterPanel) 5.dp else 8.dp)
                 .background(hue?.takeUnless { opaque }?.let { lerp(surface, it, .18f) } ?: colors.surfaceContainerLow),
                 contentAlignment = Alignment.Center) {
-                if (art.image == null) Icon(Icons.Outlined.Tv, null, Modifier.size(26.dp), tint = colors.onSurfaceVariant)
-                Image(art.painter, contentDescription = null,
+                if (art.image == null) art.Placeholder(title, active, Modifier.fillMaxSize())
+                else Image(art.painter, contentDescription = null,
                     contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().mangaHazeSource(backdrop))
             }
         }

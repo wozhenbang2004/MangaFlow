@@ -160,7 +160,7 @@ internal fun NovelPersonalPane(
                 tab == NovelTab.SHELF -> NovelShelf(library, resumableBooks, following, localSourceId,
                     sourceLabel, terms, inset, backdrop, active, clear, onImport, canImport,
                     imports.revision.takeUnless { imports.running },
-                    onOpenBook, onResume, onRetryFollowing)
+                    onOpenBook, onResume, onRetryFollowing, onRepairLocal.takeIf { canImport })
                 tab == NovelTab.HISTORY -> NovelHistory(library, resumableBooks, sourceLabel, terms, inset,
                     clear, onOpenBook, onOpenBookmark, onOpenChapterHistory, onResume, onRemoveHistory,
                     onRemoveBookmark, historyBook, onHistoryBook, collectionQuery, active, backdrop)

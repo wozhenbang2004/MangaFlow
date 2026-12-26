@@ -938,7 +938,8 @@ internal fun GalgameWorkspace(
     val pending = results.pending
     val onlineById = remember(groups) { groups.associateBy(GalCatalogGroup::id) }
     val lookup = remember(library, items) { library.DiscoveryLookup(items) }
-    val stageItems = if (discover) rememberGalCatalogCards(groups, lookup, catalogueScope, queryText) else libraryDisplay
+    val catalogCards = if (discover) rememberGalCatalogCards(groups, lookup, catalogueScope, queryText) else null
+    val stageItems = catalogCards?.games ?: libraryDisplay
     val discoverySelection = if (queryText.isEmpty()) selectedDiscoverId else selectedSearchId
     val groupsByOrigin = remember(groups) {
         buildMap {
@@ -948,22 +949,17 @@ internal fun GalgameWorkspace(
         }
     }
     val activeSelection = if (discover) discoverySelection?.let(groupsByOrigin::get)?.id else selectedId
-    val stageById = remember(stageItems) { stageItems.associateBy(GalGame::id) }
+    val localStageById: Map<String, GalGame> = if (discover) emptyMap() else
+        remember(stageItems) { stageItems.associateBy(GalGame::id) }
+    val currentDisplay by rememberUpdatedState(localStageById)
+    val currentOnline by rememberUpdatedState(onlineById)
     val initial = remember(stageItems, discover, searching) {
         if (discover && !searching) stageItems.firstOrNull { it.hasDiscoveryArt } ?: stageItems.firstOrNull()
         else stageItems.firstOrNull()
     }
-    val selected = activeSelection?.let(stageById::get) ?: initial
-    val selectedGroup = if (discover) selected?.let { onlineById[it.id] } else null
-    val installed = remember(lookup, selectedGroup) {
-        selectedGroup?.origins.orEmpty().flatMap(lookup::exactEditions).distinctBy(GalGame::id).filter {
-            !it.hidden && it.hasGalLaunchTarget() && resolveGalRunner(it) != GalRunner.WINLATOR
-        }.singleOrNull()
-    }
+    val selected = activeSelection?.let { catalogCards?.byId?.get(it)?.game ?: localStageById[it] } ?: initial
     val installationChecks = remember(context, lifecycle, active) { GalAppChecks(context) }
-    val quickLaunch = if (installed != null && galInstallationState(installed, installationChecks) == true &&
-        (installed.id !in library.activeSessions || library.runningGame(installed.id)?.display != null) &&
-        installed.id != library.activeSaveGame && !library.isStarting(installed.id)) installed else null
+    val currentShortcut by rememberUpdatedState(selected?.let { catalogCards?.byId?.get(it.id)?.quickLaunch })
     // Windows launchers are inspected only on request. Browsing a tile never changes its entry.
     val inspectionGame = (editor?.game ?: selected?.takeUnless { discover })?.takeIf {
         platformKind == PlatformKind.ANDROID && it.folderUri != null &&
@@ -1098,12 +1094,17 @@ internal fun GalgameWorkspace(
         }
     }
 
-    fun openStageGame(game: GalGame, launch: Boolean) {
-        if (!discover) return openLocalOrDetail(game, launch)
-        val online = onlineById[game.id]?.main ?: return
+    fun openStageGame(game: GalGame, launch: Boolean, tab: GalDetailTab = GalDetailTab.OVERVIEW) {
+        if (!discover) {
+            val current = currentDisplay[game.id]?.takeIf { it.sameLaunchSettings(game) && it.hidden == game.hidden } ?: return
+            return openLocalOrDetail(current, launch)
+        }
+        val online = currentOnline[game.id]?.main?.takeIf {
+            it.source == game.onlineSource && it.pageUrl == game.onlinePage
+        } ?: return
         if (queryText.isNotEmpty()) selectedSearchId = online.stageId
         recordQuery(queryText)
-        openDetail(online)
+        openDetail(online, tab)
     }
 
     suspend fun addDownloadedApk(owner: GalOnlineGame?, key: String, file: GalDownloadedFile) {
@@ -1155,19 +1156,39 @@ internal fun GalgameWorkspace(
                 else selectedSearchId = onlineById[id]?.main?.stageId
             },
             runningActions = runningActions,
-            installedRelease = quickLaunch,
-            installedAction = quickLaunch?.let { if (library.runningGame(it.id)?.display != null) "回到游戏" else it.playLabel() },
+            catalogCards = catalogCards,
+            onVersions = { game -> openStageGame(game, launch = false, tab = GalDetailTab.EDITIONS) },
+            // Check the APK only while this card actually has a visible action strip.
+            installedAction = { installed ->
+                val running = library.runningGame(installed.id)
+                when {
+                    installed.id == library.activeSaveGame || library.isStarting(installed.id) -> null
+                    running?.display != null -> "回到游戏"
+                    running != null || installed.id in library.activeSessions -> null
+                    galInstallationState(installed, installationChecks) == true -> installed.playLabel()
+                    else -> null
+                }
+            },
             onPlayInstalled = { game ->
-                if (library.items?.any { it == game } == true) openLocalOrDetail(game, launch = true)
+                if (stageAvailable && !working && currentShortcut == game && currentRecords[game.id] == game &&
+                    game.id != library.activeSaveGame && !library.isStarting(game.id) &&
+                    (game.id !in library.activeSessions || library.runningGame(game.id)?.display != null)) {
+                    openLocalOrDetail(game, launch = true)
+                }
             },
             onPlay = { game -> openStageGame(game, launch = true) },
             onDetails = { game -> openStageGame(game, launch = false) },
             onToggleFavorite = { game -> scope.launch { library.load(); save {
-                val group = onlineById[game.id].takeIf { discover }
-                if (discover && group == null) return@save
+                val group = currentOnline[game.id].takeIf { discover }
+                if (discover && (group == null || group.main.source != game.onlineSource || group.main.pageUrl != game.onlinePage))
+                    return@save
                 val online = group?.main
                 val known = group?.origins.orEmpty().mapNotNull(library::onlineEntry).distinctBy(GalGame::id)
-                val existing = known.firstOrNull { it.favorite } ?: known.firstOrNull()
+                val existing = known.firstOrNull { !it.hidden && it.favorite } ?: known.firstOrNull { !it.hidden }
+                if (online != null && existing == null && known.isNotEmpty()) {
+                    notify("请先在游戏库中确认作品的可见性。")
+                    return@save
+                }
                 if (online != null && existing == null) library.addOnline(online, favorite = true)
                 else library.toggleFavorite(existing?.id ?: game.id)
             } } }, modifier = Modifier.fillMaxSize().then(if (visit == null) routeArrival else Modifier),

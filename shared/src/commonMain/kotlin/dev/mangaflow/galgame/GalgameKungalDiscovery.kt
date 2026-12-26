@@ -33,10 +33,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
 import dev.mangaflow.anime.sources.AnimeSourceException
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.animePublicUrl
@@ -392,10 +390,7 @@ private fun KungalBrowseResult(game: GalOnlineGame, onOpen: () -> Unit) {
     MotionTextButton(onClick = onOpen, modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            (game.cover ?: game.artwork)?.let { image ->
-                AsyncImage(model = image, contentDescription = null, modifier = Modifier.size(40.dp, 54.dp)
-                    .clip(RoundedCornerShape(7.dp)), contentScale = ContentScale.Crop)
-            }
+            GalOnlineThumb(game, Modifier.size(40.dp, 54.dp).clip(RoundedCornerShape(7.dp)))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(game.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val subtitle = listOfNotNull(game.info.developer, game.released).joinToString(" · ")

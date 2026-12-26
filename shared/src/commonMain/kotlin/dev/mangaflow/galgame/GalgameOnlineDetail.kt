@@ -97,6 +97,9 @@ internal enum class GalEntryMode(val label: String, val playable: Boolean = fals
     fun title(game: GalGame) = if (this == READY) game.playLabel() else label
 }
 
+internal fun GalGame.isListedGalEdition(device: GalDownloadPlatform?): Boolean =
+    (hasGalLaunchTarget() || folderUri != null && device != null) && resolveGalRunner(this) != GalRunner.WINLATOR
+
 @Composable
 internal fun galEntryMode(game: GalGame, library: GalGameLibrary, checks: GalAppChecks): GalEntryMode {
     val session = library.runningGame(game.id)
@@ -185,12 +188,6 @@ internal fun GalOnlinePanel(
     }
     val anchor = visitState.details[initial.stageId] ?: initial
     val game = visitState.details[chosen.stageId] ?: chosen
-    val stagedWork = remember(game, catalogOrigins) {
-        val confirmed = catalogOrigins.filter(game::sameGalWork)
-        val artwork = game.artwork?.takeIf(String::isNotBlank) ?: confirmed.firstNotNullOfOrNull { it.artwork?.takeIf(String::isNotBlank) }
-        val cover = game.cover?.takeIf(String::isNotBlank) ?: confirmed.firstNotNullOfOrNull { it.cover?.takeIf(String::isNotBlank) }
-        if (artwork == game.artwork && cover == game.cover) game else game.copy(artwork = artwork, cover = cover)
-    }
     val summary = remember(game) { GalProfileSummary(game) }
     var description by remember(game.stageId) { mutableStateOf<GalWorkDescription?>(null) }
     val synopsis = description?.takeIf { it in summary.descriptions } ?: summary.descriptions.firstOrNull()
@@ -212,10 +209,7 @@ internal fun GalOnlinePanel(
             .flatMap(lookup::editions).distinctBy(GalGame::id).filterNot(GalGame::hidden)
     }
     val installed = remember(records, device) {
-        records.filter {
-            (it.hasGalLaunchTarget() || it.folderUri != null && device != null) &&
-                resolveGalRunner(it) != GalRunner.WINLATOR
-        }.sortedByDescending { it.activityAt(GalRecentScope.ALL) }
+        records.filter { it.isListedGalEdition(device) }.sortedByDescending { it.activityAt(GalRecentScope.ALL) }
     }
     // The edition chosen in the library or on this visit owns both the launch and the record.
     // A package check finishing earlier or a new most-recent edition must never retarget either.
@@ -232,6 +226,11 @@ internal fun GalOnlinePanel(
             else -> lookup.entry(game)
         }
     }
+    val imageOwner = if (needsChoice) null else stored?.takeIf { it in records }
+    val images = remember(game, catalogOrigins, imageOwner) {
+        galCoverImages(game, catalogOrigins.filter(game::sameGalWork), imageOwner)
+    }
+    val picture = remember(game.stageId, images) { GalCoverState(images, wide = true) }
     val savingRecord = record.saving
     var pendingTab by remember(stored?.id) { mutableStateOf<GalDetailTab?>(null) }
     var leaving by remember(stored?.id) { mutableStateOf(false) }
@@ -306,11 +305,11 @@ internal fun GalOnlinePanel(
             }
         },
     ) {
-        GalWorkDetailLayout(stagedWork, initial.stageId, initialTab, tab, ::selectTab, ::dismissDetail,
+        GalWorkDetailLayout(game, picture, initial.stageId, initialTab, tab, ::selectTab, ::dismissDetail,
             active && entity == null, detailLoading, state, modifier,
             profileVisible = showProfile && active, onProfile = ::openProfile, stageActivity = activity,
             profileSheet = { art ->
-                GalProfileDataSheet(game, summary, synopsis, { description = it }, art, onDismiss = { showProfile = false })
+                GalProfileDataSheet(game, summary, synopsis, { description = it }, art, picture, onDismiss = { showProfile = false })
             },
             primary = { editionsVisible, openEditions ->
                 val action = stageAction(editionsVisible)

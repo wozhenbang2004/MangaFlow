@@ -9,11 +9,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class GalCatalogGroup(val id: String, val origins: List<GalOnlineGame>) {
     val main: GalOnlineGame get() = origins.first()
-    fun stageGame(): GalGame = main.asGame().copy(
-        id = id,
-        cover = origins.firstNotNullOfOrNull { it.cover },
-        artwork = origins.firstNotNullOfOrNull { it.artwork },
-    )
+    fun stageGame(images: GalCoverImages = galCoverImages(main, origins, null), favorite: Boolean = false): GalGame =
+        main.asGame().copy(id = id, cover = images.cover, artwork = images.artwork, favorite = favorite)
 }
 
 internal fun groupGalCatalog(games: List<GalOnlineGame>): List<GalCatalogGroup> {

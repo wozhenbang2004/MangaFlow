@@ -34,6 +34,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.MangaLayout
+import dev.mangaflow.ui.catalogueRowFeedback
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopMenuAction
 import dev.mangaflow.ui.detailMetricScore
@@ -198,6 +199,7 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
     modifier: Modifier = Modifier, list: Boolean = false, showPoster: Boolean = true, ranking: Boolean = false,
     onScores: ((AnimeDiscoveryItem) -> Unit)? = null,
     workActions: AnimeWorkActions? = null,
+    active: Boolean = true, progress: AnimeWatchProgress? = null, fitsSecondFact: Boolean = true,
     onOpen: () -> Unit) {
     val provider = item.discoveryProvider ?: query.provider
     val seeds = remember(item, provider) { animeDiscoverySourceScores(item, provider) }
@@ -219,21 +221,26 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
     }
     val rated = remember(item, scores) { if (item.sourceScores == scores) item else item.copy(sourceScores = scores) }
     val showScores = onScores?.let { open -> { open(rated) } }
-    val sourceBadge: (@Composable () -> Unit)? = if (provider != AnimeDiscoveryProvider.DOUBAN && scores.isEmpty() && showScores != null) {
+    val sourceBadge: (@Composable () -> Unit)? = if (provider != AnimeDiscoveryProvider.DOUBAN && scores.isEmpty() && (showScores != null || !active)) {
         {
             val sources = remember(rated, provider) {
                 animeDiscoverySourceProviders(rated, provider).map {
                     animeDiscoverySourceId(it) to animeDiscoveryProviderLabel(it)
                 }
             }
-            AnimeSourceBadge(sources, compact = true, onClick = showScores)
+            AnimeSourceBadge(sources, compact = true, enabled = active && showScores != null) { showScores?.invoke() }
         }
     } else null
-    val artworkProvider = item.coverProvider ?: provider
-    val gridCaption = if (!ranking && platformKind != PlatformKind.DESKTOP && !list && primaryScore != null && schedule == null &&
-        !query.calendar && query.season == null) "" else caption
-    AnimeCompactCoverCard(item.key, item.title, item.coverUrl, gridCaption, animeDiscoverySourceId(artworkProvider),
-        fallbackCover = item.subject?.coverUrl?.takeIf { artworkProvider == AnimeDiscoveryProvider.BANGUMI },
+    val posters = remember(item, provider) { item.posterChoices(provider) }
+    val compactFacts = !ranking && !list && platformKind != PlatformKind.DESKTOP && primaryScore != null &&
+        schedule == null && !query.calendar && query.season == null
+    val gridCaption = when {
+        !compactFacts -> caption
+        fitsSecondFact -> item.year?.takeIf { it > 0 }?.toString() ?: length.orEmpty()
+        else -> ""
+    }
+    AnimeCompactCoverCard(item.key, item.title, posters, gridCaption, active = active,
+        compactFacts = compactFacts, progress = progress,
         ratings = primaryScore?.let { score -> {
             if (list) AnimeRatingBadges(item.key, scores, Modifier.fillMaxWidth(), onExpand = showScores)
             else AnimeDiscoveryPrimaryScore(score, onScores = showScores)
@@ -254,7 +261,8 @@ internal fun AnimeDiscoveryPrimaryScore(score: AnimeSourceScore,
     val value = if (score.scale == 10) detailMetricScore(score.rating) else animeDiscoveryScoreText(score)
     Row(Modifier.then(if (onScores != null) Modifier.clickable(role = Role.Button,
         onClickLabel = "查看全部来源评分", onClick = onScores) else Modifier)
-        .heightIn(min = 24.dp).semantics(mergeDescendants = true) {
+        .sizeIn(minWidth = 44.dp, minHeight = 36.dp)
+        .semantics(mergeDescendants = true) {
             contentDescription = "$source 评分 " + animeDiscoveryScoreText(score)
         }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         AnimeSourceMark(animeDiscoveryScoreSourceId(score.provider), source,
@@ -288,7 +296,10 @@ internal fun AnimeSourceDiscoveryCard(title: AnimeSourceTitle, modifier: Modifie
         { AnimeSourceBadge(listOf(title.sourceId to (sourceLabel ?: animeSourceName(title.sourceId))),
             compact = true, onClick = open) }
     }
-    AnimeCompactCoverCard(cardKey, title.title, title.coverUrl, caption, title.sourceId,
+    val posters = remember(title.coverUrl, title.sourceId) {
+        buildList<AnimeCover> { addCover(title.coverUrl, title.sourceId) }
+    }
+    AnimeCompactCoverCard(cardKey, title.title, posters, caption,
         ratings = null, captionBadge = sourceBadge,
         description = listOfNotNull(title.title, sourceLabel, update?.let { "来源标注：$it" },
             metadata.takeIf(String::isNotBlank)).joinToString("，"),
@@ -303,8 +314,15 @@ internal fun AnimeSourceGroupDiscoveryCard(group: AnimeSearchGroup, sources: Lis
         AnimeSourceDiscoveryCard(title, modifier = modifier, list = list, sourceLabel = sources.firstOrNull()?.second,
             cardKey = group.key, onSources = onSources, onOpen = onOpen)
     } else {
-        val artwork = group.sources.firstOrNull { it.coverUrl.isNotBlank() } ?: title
-        AnimeCompactCoverCard(group.key, title.title, artwork.coverUrl, "", artwork.sourceId,
+        val posters = remember(group.sources) {
+            buildList<AnimeCover> {
+                for (source in group.sources) {
+                    if (size >= 3) break
+                    addCover(source.coverUrl, source.sourceId)
+                }
+            }
+        }
+        AnimeCompactCoverCard(group.key, title.title, posters, "",
             ratings = null, captionBadge = { AnimeSourceBadge(sources, compact = true, onClick = onSources) },
             description = title.title, modifier = modifier,
             list = list, onOpen = onOpen)
@@ -313,17 +331,36 @@ internal fun AnimeSourceGroupDiscoveryCard(group: AnimeSearchGroup, sources: Lis
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AnimeCompactCoverCard(key: String, title: String, cover: String, caption: String, sourceId: String,
+private fun AnimeCompactCoverCard(key: String, title: String, posters: List<AnimeCover>, caption: String,
     ratings: (@Composable () -> Unit)?, description: String, modifier: Modifier,
-    list: Boolean, captionBadge: (@Composable () -> Unit)? = null, fallbackCover: String? = null, showPoster: Boolean = true,
+    list: Boolean, captionBadge: (@Composable () -> Unit)? = null, showPoster: Boolean = true,
     captionLines: Int = 1, rank: Int? = null, onManage: (() -> Unit)? = null,
+    active: Boolean = true, compactFacts: Boolean = false, progress: AnimeWatchProgress? = null,
     desktopActions: List<DesktopMenuAction> = emptyList(), onOpen: () -> Unit) {
     val interaction = remember(key) { MutableInteractionSource() }
-    val click = modifier.motionPress(interaction, pressedScale = .98f)
-        .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
+    val location = remember(progress) {
+        progress?.let { saved ->
+            val number = saved.episodeNumber?.takeIf { it.isFinite() && it > 0 && saved.episodeKind == AnimeEpisodeKind.MAIN }
+            val episode = number?.let { "第 ${animeEpisodeNumber(it)} 集" } ?: saved.episodeTitle.takeIf(String::isNotBlank)
+            listOfNotNull("看至 ${animeTime(saved.positionMs)}", episode).joinToString(" · ")
+        }
+    }
+    val target = if (platformKind == PlatformKind.DESKTOP) modifier else modifier.catalogueRowFeedback(interaction)
+    val click = target.motionPress(interaction, enabled = active, pressedScale = .98f)
+        .combinedClickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = "查看$title", onLongClickLabel = "番剧操作".takeIf { onManage != null },
             onLongClick = onManage, onClick = onOpen)
-        .semantics(mergeDescendants = true) { contentDescription = description }
+        .semantics(mergeDescendants = true) {
+            contentDescription = if (location != null) "$description，$location" else description
+        }
+    val progressLine: @Composable () -> Unit = {
+        if (location != null) Row(Modifier.fillMaxWidth().clearAndSetSemantics { },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (animeWatchFraction(progress) != null) AnimeWatchProgressMark(progress, completed = false, size = 13.dp)
+            Text(location, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.primary, maxLines = if (list) 2 else 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
     DesktopContextMenuArea(desktopActions) {
     if (list) {
         Row(click.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp, horizontal = 2.dp),
@@ -332,11 +369,11 @@ private fun AnimeCompactCoverCard(key: String, title: String, cover: String, cap
             if (rank != null) Text(rank.toString(), Modifier.widthIn(min = 25.dp).clearAndSetSemantics { },
                 style = mangaMetricValueStyle(16.sp, 21.sp), color = MaterialTheme.colorScheme.primary,
                 maxLines = 1)
-            if (showPoster) AnimePoster(cover, Modifier.width(58.dp).height(84.dp).clearAndSetSemantics { },
-                sourceId, fallbackCover, title)
+            if (showPoster) AnimePoster(posters, title, Modifier.width(58.dp).height(84.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(title, Modifier.clearAndSetSemantics { }, style = animeWorkTitleStyle(), maxLines = 2,
                     overflow = TextOverflow.Ellipsis)
+                progressLine()
                 ratings?.invoke()
                 AnimeCompactCardCaption(caption, captionBadge, captionLines)
             }
@@ -344,13 +381,13 @@ private fun AnimeCompactCoverCard(key: String, title: String, cover: String, cap
     } else {
         val desktop = platformKind == PlatformKind.DESKTOP
         Column(click) {
-            if (showPoster) Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clearAndSetSemantics { }) {
-                AnimePoster(cover, Modifier.matchParentSize(), sourceId, fallbackCover, title)
+            if (showPoster) Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f)) {
+                AnimePoster(posters, title, Modifier.matchParentSize(), credit = caption, retry = active)
                 // A provider's actual place in the chart stays with the artwork, even after filtering.
                 if (rank != null) {
                     val colors = MaterialTheme.colorScheme
                     val leading = rank <= 3
-                    Text(rank.toString(), Modifier.align(Alignment.TopStart).padding(6.dp)
+                    Text(rank.toString(), Modifier.align(Alignment.TopStart).padding(6.dp).clearAndSetSemantics { }
                         .background(if (leading) colors.primary else colors.surface, RoundedCornerShape(7.dp))
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                         color = if (leading) colors.onPrimary else colors.onSurface,
@@ -363,7 +400,15 @@ private fun AnimeCompactCoverCard(key: String, title: String, cover: String, cap
                     lineHeight = if (desktop) 22.sp else 20.sp,
                     lineBreak = LineBreak.Heading), fontWeight = FontWeight.Medium,
                 maxLines = 2, minLines = 2, overflow = TextOverflow.Ellipsis)
-            if (desktop && ratings != null && caption.isNotBlank() && captionBadge == null) {
+            progressLine()
+            if (compactFacts && ratings != null && caption.isNotBlank()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 1.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ratings()
+                    Text(caption, Modifier.weight(1f).clearAndSetSemantics { }, style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            } else if (desktop && ratings != null && caption.isNotBlank() && captionBadge == null) {
                 BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 1.dp)) {
                     if (maxWidth >= 152.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,

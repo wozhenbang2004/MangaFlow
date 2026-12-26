@@ -7,7 +7,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.StarOutline
-import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -45,6 +44,11 @@ import dev.mangaflow.anime.canonicalDoubanId
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.MediaDetailTitle
+import dev.mangaflow.ui.MediaCoverLoading
+import dev.mangaflow.ui.MediaCoverFallback
+import dev.mangaflow.ui.MediaCoverRetry
+import dev.mangaflow.ui.MediaCoverSection
+import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.MediaDetailSynopsis
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -122,7 +126,20 @@ internal class AnimeDetailArt(
     val image: coil3.Image?,
     val visible: Boolean,
     val hue: Color?,
+    val retry: (() -> Unit)?,
 )
+
+@Composable
+internal fun AnimeDetailArt.Placeholder(title: String, active: Boolean, modifier: Modifier = Modifier) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        if (retry == null && visible) MediaCoverLoading()
+        else {
+            MediaCoverFallback(title, MediaCoverSection.ANIME)
+            if (retry != null) MediaCoverRetry(Modifier.align(Alignment.BottomEnd), title,
+                enabled = active, onRetry = retry)
+        }
+    }
+}
 
 @Composable
 internal fun rememberAnimeDetailArt(
@@ -132,26 +149,38 @@ internal fun rememberAnimeDetailArt(
     compact: Boolean,
     phone: Boolean,
 ): AnimeDetailArt {
-    val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
-    val source = animePosterSourceId(artwork)
-    val url = artwork.coverUrl
+    val choices = remember(subject, metadata) {
+        buildList<AnimeCover> {
+            addCover(subject)
+            addCover(metadata)
+        }
+    }
+    val session = remember(subject.id, choices.firstOrNull()) { AnimeCoverSession() }
+    val cover = session.current(choices)
+    val revision = session.revision
     val context = LocalMangaContext.current
     val density = LocalDensity.current
     val posterPixels = with(density) { (if (phone) 140.dp else 192.dp).roundToPx().coerceIn(240, 640) }
     val width = if (!stage) posterPixels else if (compact) 1120 else 1600
     val height = if (!stage) width * 3 / 2 else if (compact) 720 else 1080
     val motion = LocalMotionEnabled.current && !stage
-    val request = remember(context, source, url, width, height, motion) {
-        if (url.isBlank()) null else ImageRequest.Builder(imagePlatformContext(context))
-            .animeArtwork(url, source).softwareBitmap().size(width, height)
+    val request = remember(context, cover, revision, width, height, motion) {
+        if (cover == null) null else ImageRequest.Builder(imagePlatformContext(context))
+            .animePosterRequest(cover, revision).softwareBitmap().size(width, height)
             .crossfade(if (motion) MangaMotion.Quick else 0).build()
     }
-    val painter = key(source, url) { rememberAsyncImagePainter(request, contentScale = ContentScale.Fit) }
+    val painter = key(cover, revision) { rememberAsyncImagePainter(request, contentScale = ContentScale.Fit) }
     val state by painter.state.collectAsState()
-    val image = (state as? AsyncImagePainter.State.Success)?.result?.image
-    val hue = rememberAnimePosterTint(url, source, image)
-    val visible = url.isNotBlank() && state !is AsyncImagePainter.State.Error
-    return remember(painter, image, visible, hue) { AnimeDetailArt(painter, image, visible, hue) }
+    val decoded = (state as? AsyncImagePainter.State.Success)?.result?.image
+    val image = decoded?.takeIf { mediaCoverUsable(it.width, it.height) }
+    if (cover != null && (state is AsyncImagePainter.State.Error || decoded != null && image == null))
+        LaunchedEffect(session, cover, revision) { session.reject(cover, revision) }
+    val hue = rememberAnimePosterTint(cover?.url.orEmpty(), cover?.sourceId, image)
+    // Keep the same measured slot when a slow request ends in a fallback.
+    val failed = choices.isNotEmpty() && cover == null
+    return remember(session, painter, image, failed, hue) {
+        AnimeDetailArt(painter, image, choices.isNotEmpty(), hue, if (failed) session::retry else null)
+    }
 }
 
 /** The provider can supply a poster or a landscape image. Keep faces clear of the controls in either case. */
@@ -191,8 +220,9 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
                         .fillMaxWidth(if (landscape && !opaque) .60f else 1f).fillMaxHeight()
                         .padding(top = topInset + 4.dp, end = if (compact) 16.dp else 28.dp, bottom = 14.dp)
                     Box(artSlot.detailEntrance(arrival, DetailBeat.Title), contentAlignment = Alignment.Center) {
-                        if (image == null) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
-                        Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
+                        if (image == null) art.Placeholder(subject.title.ifBlank { subject.originalTitle },
+                            active && !collapsed, Modifier.aspectRatio(2f / 3f, matchHeightConstraintsFirst = true))
+                        else Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
                             alignment = if (bleed) BiasAlignment(0f, -.24f) else Alignment.Center,
                             contentScale = if (bleed) ContentScale.Crop else ContentScale.Fit)
                     }

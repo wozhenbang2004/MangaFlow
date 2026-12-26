@@ -84,6 +84,7 @@ internal fun DesktopContextMenuArea(
     backdrop: HazeState? = null,
     onMenuOpened: (() -> Unit)? = null,
     onMenuPresenceChange: ((Boolean) -> Unit)? = null,
+    enabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     if (platformKind != PlatformKind.DESKTOP || actions.isEmpty()) {
@@ -92,7 +93,10 @@ internal fun DesktopContextMenuArea(
     }
     var visible by remember { mutableStateOf(false) }
     var anchor by remember { mutableStateOf<IntOffset?>(null) }
-    val latestActions by rememberUpdatedState(actions)
+    // A child popover can briefly own input. Keep the same content slot and its focus
+    // and image requests while disabling the secondary pointer and keyboard menu.
+    val latestActions by rememberUpdatedState(if (enabled) actions else emptyList())
+    if (!enabled && visible) androidx.compose.runtime.SideEffect { visible = false }
     val latestOnMenuOpened by rememberUpdatedState(onMenuOpened)
     Box(Modifier
         .onPreviewKeyEvent { event ->
@@ -128,7 +132,7 @@ internal fun DesktopContextMenuArea(
             }
         }) {
         content()
-        AnchoredActionMenu(visible, actions, { visible = false }, backdrop, pointerAnchor = anchor,
+        AnchoredActionMenu(enabled && visible, actions, { visible = false }, backdrop, pointerAnchor = anchor,
             onPresenceChange = onMenuPresenceChange ?: {})
     }
 }

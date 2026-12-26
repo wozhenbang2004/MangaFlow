@@ -159,6 +159,8 @@ import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
+import coil3.request.CachePolicy
+import coil3.size.Scale as DecodeScale
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import dev.mangaflow.BrowseState
@@ -2221,7 +2223,7 @@ internal fun DesktopBrowseActions(
     val hovered by interaction.collectIsHoveredAsState()
     var focused by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
-    DesktopContextMenuArea(if (enabled) actions else emptyList()) {
+    DesktopContextMenuArea(actions, enabled = enabled && !menuOpen) {
         Box(Modifier.fillMaxWidth()
             .hoverable(interactionSource = interaction, enabled = enabled)
             .onFocusChanged { focused = it.hasFocus }.focusGroup()) {
@@ -2502,7 +2504,9 @@ private fun DesktopShelfCard(manga: Manga, repository: MangaRepository, placemen
     val currentSize by rememberUpdatedState(decodeSize)
     // The catalogue can put credits beside or below the same cover during a single window drag.
     val artwork = remember(repository, manga.sourceId, manga.id) {
-        movableContentOf { frame: Modifier -> MangaCover(currentBook, repository, frame, decodeSize = currentSize) }
+        movableContentOf { frame: Modifier ->
+            MangaCoverImage(currentBook, repository, frame, decodeSize = currentSize, canRetry = true)
+        }
     }
     if (!wide) {
         CoverTile(manga, repository, dense = true, narrow = narrow, desktopCatalogue = true,
@@ -2976,6 +2980,7 @@ internal fun CoverTile(
     desktopCatalogue: Boolean = false,
     artwork: (@Composable (Modifier) -> Unit)? = null,
     saved: Boolean = false,
+    reserveTitle: Boolean = false,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -2995,11 +3000,12 @@ internal fun CoverTile(
                 desktopCatalogue -> 6.dp
                 else -> BrowseTileCoverRadius
             }, shadowRadius = if (desktopCatalogue) 4.dp else if (narrow) 7.dp else 9.dp)
-        if (artwork == null) MangaCover(manga, repository, frame, onReady = onCoverReady)
+        if (artwork == null) MangaCoverImage(manga, repository, frame, decodeSize = null,
+            onReady = onCoverReady, canRetry = true)
         else artwork(frame)
         if (desktopCatalogue) {
             DesktopCoverCaption(manga, narrow, showChapter, showSource, showMetrics, bodySources, onRatings,
-                compact = dense, saved = saved)
+                compact = dense, saved = saved, reserveTitle = reserveTitle)
             return@Column
         }
         Column(BrowseTileCaption) {
@@ -3026,11 +3032,13 @@ internal fun CoverTile(
 @Composable
 internal fun DesktopCardTitle(
     title: String, saved: Boolean, size: TextUnit, leading: TextUnit, modifier: Modifier = Modifier,
+    reserveTitle: Boolean = false,
 ) {
     val style = browseTitleStyle(size, leading)
     val colors = MaterialTheme.colorScheme
     if (!saved) {
-        Text(title, modifier, style = style, color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(title, modifier, style = style, color = colors.onSurface, minLines = if (reserveTitle) 2 else 1,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
         return
     }
     // Align the bookmark to the first line even when a long title wraps. It is part
@@ -3039,19 +3047,19 @@ internal fun DesktopCardTitle(
     val mark = (lineHeight * .72f).coerceIn(14.dp, 20.dp)
     Row(modifier.fillMaxWidth().semantics { stateDescription = "已在书架" },
         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(title, Modifier.weight(1f), style = style, color = colors.onSurface, maxLines = 2,
-            overflow = TextOverflow.Ellipsis)
+        Text(title, Modifier.weight(1f), style = style, color = colors.onSurface,
+            minLines = if (reserveTitle) 2 else 1, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Icon(Icons.Filled.Bookmark, null, Modifier.padding(top = ((lineHeight - mark) / 2).coerceAtLeast(0.dp))
             .size(mark), tint = colors.primary)
     }
 }
 
-/** Let the grid align the next row. One-line titles do not reserve an empty second line above the ratings. */
+/** Reserve a common baseline only when a row of actions follows the caption. */
 @Composable
 private fun DesktopCoverCaption(
     manga: Manga?, narrow: Boolean, showChapter: Boolean, showSource: Boolean, showMetrics: Boolean,
     bodySources: List<Manga> = emptyList(), onRatings: (() -> Unit)? = null,
-    compact: Boolean = false, saved: Boolean = false,
+    compact: Boolean = false, saved: Boolean = false, reserveTitle: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -3074,8 +3082,8 @@ private fun DesktopCoverCaption(
             if (showSource || showMetrics) Spacer(Modifier.height(22.dp * scale)
                 .placeholderLines(note.copy(alpha = .09f), .37f))
         } else {
-            DesktopCardTitle(manga.title, saved, size, leading)
-            if (credits.isNotEmpty()) Text(credits, style = MaterialTheme.typography.bodySmall, color = note,
+            DesktopCardTitle(manga.title, saved, size, leading, reserveTitle = reserveTitle)
+            if (credits.isNotEmpty() || reserveTitle) Text(credits, style = MaterialTheme.typography.bodySmall, color = note,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (bodySources.isNotEmpty()) SearchSourceMarks(bodySources, Modifier.fillMaxWidth())
             if (showSource) {
@@ -3115,12 +3123,18 @@ internal val LocalMangaCoverFade = staticCompositionLocalOf { true }
 
 @Composable
 internal fun MangaCover(manga: Manga, repository: MangaRepository, modifier: Modifier,
-    scale: ContentScale = ContentScale.Crop, onReady: (() -> Unit)? = null) =
+    scale: ContentScale = MediaJacketScale, onReady: (() -> Unit)? = null) =
     MangaCover(manga, repository, modifier, decodeSize = null, scale = scale, onReady = onReady)
 
 @Composable
 internal fun MangaCover(manga: Manga, repository: MangaRepository, modifier: Modifier,
-    decodeSize: IntSize?, scale: ContentScale = ContentScale.Crop, onReady: (() -> Unit)? = null) {
+    decodeSize: IntSize?, scale: ContentScale = MediaJacketScale, onReady: (() -> Unit)? = null) =
+    MangaCoverImage(manga, repository, modifier, decodeSize, scale, onReady, canRetry = false)
+
+@Composable
+private fun MangaCoverImage(manga: Manga, repository: MangaRepository, modifier: Modifier,
+    decodeSize: IntSize?, scale: ContentScale = MediaJacketScale, onReady: (() -> Unit)? = null,
+    canRetry: Boolean) {
     val context = LocalContext.current
     val desktop = platformKind == PlatformKind.DESKTOP
     val fade = !desktop && LocalMangaCoverFade.current && LocalMotionEnabled.current
@@ -3132,15 +3146,23 @@ internal fun MangaCover(manga: Manga, repository: MangaRepository, modifier: Mod
         if (next != largest) SideEffect { largest = next }
         next
     } else null
-    val request = remember(context, source, identity, fade, target) {
+    val fit = scale === MediaJacketScale || scale == ContentScale.Fit
+    var retry by remember(context, manga.id, source, identity) { mutableStateOf(0) }
+    val retrySize = remember(source, identity, retry) { target }
+    val request = remember(context, source, identity, fade, target, fit, retry) {
         identity.url.takeIf(String::isNotBlank)?.let { url ->
             val memoryKey = "manga-cover:" + identity.cacheKey
             ImageRequest.Builder(imagePlatformContext(context)).data(url)
                 .sourceNetwork(source)
                 .memoryCacheKey(memoryKey)
-                .placeholderMemoryCacheKey(memoryKey)
                 .apply {
                     if (target != null) size(target.width, target.height)
+                    if (fit) this.scale(DecodeScale.FIT)
+                    // A user retry bypasses just the failed size. A subsequent resize can use the repaired disk image.
+                    if (retry > 0 && target == retrySize) {
+                        memoryCachePolicy(CachePolicy.WRITE_ONLY)
+                        diskCachePolicy(CachePolicy.WRITE_ONLY)
+                    } else placeholderMemoryCacheKey(memoryKey)
                 }
                 .diskCacheKey(identity.cacheKey)
                 .httpHeaders(NetworkHeaders.Builder().apply {
@@ -3148,14 +3170,14 @@ internal fun MangaCover(manga: Manga, repository: MangaRepository, modifier: Mod
                 }.build()).crossfade(if (fade) MangaMotion.Quick else 0).build()
         }
     }
-    Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
-        var needsPlaceholder by remember(context, manga.id, source, identity) { mutableStateOf(true) }
-        if (needsPlaceholder) Icon(Icons.AutoMirrored.Outlined.MenuBook, null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .35f), modifier = Modifier.size(25.dp))
-        if (request == null) return@Box
-        key(manga.id, source, identity) {
+    Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
+        key(manga.id, source, identity, retry) {
             var displayed by remember { mutableStateOf<Painter?>(null) }
-            AsyncImage(model = request, contentDescription = null, contentScale = scale, modifier = Modifier.fillMaxSize(),
+            var missing by remember { mutableStateOf(request == null) }
+            var waiting by remember { mutableStateOf(request != null) }
+            if (waiting) MediaCoverLoading()
+            if (request != null) AsyncImage(model = request, contentDescription = null, contentScale = scale,
+                modifier = Modifier.fillMaxSize(),
                 transform = { state ->
                     when (state) {
                         is AsyncImagePainter.State.Loading -> displayed?.let { state.copy(painter = it) } ?: state
@@ -3163,12 +3185,34 @@ internal fun MangaCover(manga: Manga, repository: MangaRepository, modifier: Mod
                         else -> state
                     }
                 }, onState = { state ->
-                    needsPlaceholder = state.painter == null
-                    if (state is AsyncImagePainter.State.Success) {
-                        if (desktop) displayed = state.painter
-                        onReady?.invoke()
+                    when (state) {
+                        is AsyncImagePainter.State.Success -> {
+                            val image = state.result.image
+                            waiting = false
+                            missing = !mediaCoverUsable(image.width, image.height)
+                            if (!missing) {
+                                if (desktop) displayed = state.painter
+                                onReady?.invoke()
+                            }
+                        }
+                        is AsyncImagePainter.State.Error -> {
+                            waiting = false
+                            missing = state.painter == null
+                        }
+                        else -> {
+                            waiting = state.painter == null
+                            missing = false
+                        }
                     }
                 })
+            if (missing) {
+                MediaCoverFallback(manga.title, MediaCoverSection.MANGA,
+                    credit = manga.authors.firstOrNull(String::isNotBlank).orEmpty())
+                if (request != null && canRetry) BoxWithConstraints(Modifier.matchParentSize()) {
+                    if (maxWidth >= 86.dp && maxHeight >= 126.dp)
+                        MediaCoverRetry(Modifier.align(Alignment.BottomEnd), title = manga.title) { retry++ }
+                }
+            }
         }
     }
 }

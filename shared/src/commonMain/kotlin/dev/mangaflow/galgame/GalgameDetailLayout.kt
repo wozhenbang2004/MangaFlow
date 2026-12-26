@@ -74,7 +74,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
@@ -99,7 +98,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
-import coil3.request.crossfade
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.MediaDetailTitle
@@ -181,6 +179,7 @@ internal class GalWorkVisitState {
 @Composable
 internal fun GalWorkDetailLayout(
     game: GalOnlineGame,
+    picture: GalCoverState,
     visitId: String,
     initialTab: GalDetailTab,
     tab: GalDetailTab,
@@ -296,7 +295,7 @@ internal fun GalWorkDetailLayout(
         // draws this painter too, so it never needs to fetch a second copy of the same picture.
         val sceneHeight = (usableHeight * .39f).coerceIn(
             minOf(174.dp * fontScale, usableHeight * .44f, 266.dp), 364.dp)
-        val artwork = rememberGalDetailArt(game.stageId, game.artwork, game.cover, maxWidth,
+        val artwork = rememberGalDetailArt(picture, maxWidth,
             if (landscape) maxHeight else sceneHeight)
         Surface(Modifier.fillMaxSize().motionInputGate(active && !profileVisible), color = DetailSceneNight) {
             CompositionLocalProvider(LocalGalCompactDetail provides compact) {
@@ -582,38 +581,29 @@ internal class GalDetailArt(val painter: Painter, val ratio: Float, val opacity:
 }
 
 @Composable
-internal fun rememberGalDetailArt(
-    owner: String, preferred: String?, fallback: String?, width: Dp, height: Dp,
-): GalDetailArt? {
+internal fun rememberGalDetailArt(picture: GalCoverState, width: Dp, height: Dp): GalDetailArt? {
+    val source = picture.source ?: return null
     val context = LocalMangaContext.current
-    val artwork = preferred?.takeUnless(String::isBlank)
-    val cover = fallback?.takeUnless(String::isBlank)
-    var artworkFailed by remember(owner, artwork) { mutableStateOf(false) }
-    val source = artwork?.takeUnless { artworkFailed } ?: cover ?: return null
     val density = LocalDensity.current
     val targetWidth = with(density) { coverDecodeSize(width, 1f).width }
         .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 1088 else 1600)
     val targetHeight = with(density) { coverDecodeSize(height, 1f).height }
         .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 896 else 1200)
-    val request = remember(context, source, targetWidth, targetHeight) {
-        ImageRequest.Builder(imagePlatformContext(context)).data(source)
-            .size(targetWidth, targetHeight).crossfade(0).build()
+    val revision = picture.revision
+    val request = remember(context, picture, source, targetWidth, targetHeight, revision) {
+        picture.request(ImageRequest.Builder(imagePlatformContext(context)).size(targetWidth, targetHeight), source)
     }
-    return key(owner, request) {
-        var decoded by remember { mutableStateOf(false) }
-        val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit,
-            onSuccess = { decoded = true }, onError = {
-                decoded = false
-                if (source == artwork && cover != source) artworkFailed = true
-            })
-        val size = painter.intrinsicSize
-        val ratio = if (decoded && size.isSpecified && size.width > 0f && size.height > 0f &&
-            size.width.isFinite() && size.height.isFinite()) size.width / size.height else 0f
-        val motion = LocalMotionEnabled.current
-        val opacity = animateFloatAsState(if (ratio > 0f) 1f else 0f, if (motion)
-            tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(), label = "gal-detail-artwork")
-        if (ratio > 0f) remember(painter, ratio, opacity) { GalDetailArt(painter, ratio, opacity) } else null
+    key(picture, request, revision) {
+        rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = { result ->
+            val image = result.result.image
+            picture.accept(source, revision, result.painter, image.width, image.height)
+        }, onError = { picture.reject(source, revision) })
     }
+    val image = picture.decoded
+    val motion = LocalMotionEnabled.current
+    val opacity = animateFloatAsState(if (image == null) 0f else 1f, if (motion)
+        tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(), label = "gal-detail-artwork")
+    return if (image == null) null else remember(image, opacity) { GalDetailArt(image.painter, image.aspect, opacity) }
 }
 
 @Composable

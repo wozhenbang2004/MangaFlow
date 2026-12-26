@@ -41,11 +41,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.animePublicUrl
 import dev.mangaflow.anime.sources.objects
@@ -352,11 +350,7 @@ private fun GalRankRow(row: GalRankWork, query: GalRankQuery, page: GalRankPage,
         .clickable(role = Role.Button, onClickLabel = "查看作品详情") { onWork(row.game) }
         .padding(vertical = 7.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(66.dp, 90.dp).clip(RoundedCornerShape(9.dp)).background(colors.surfaceVariant)) {
-            val cover = row.game.cover?.takeIf(String::isNotBlank)
-            var failed by remember(cover) { mutableStateOf(false) }
-            val art = if (failed || cover == null) row.game.artwork?.takeUnless { it == cover } else cover
-            if (art != null) AsyncImage(art, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit,
-                onError = { failed = true })
+            GalOnlineThumb(row.game, Modifier.fillMaxSize())
             Text("#${row.rank}", modifier = Modifier.background(if (top) colors.primary else colors.surface,
                 RoundedCornerShape(bottomEnd = 9.dp)).padding(horizontal = 7.dp, vertical = 3.dp),
                 style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold,

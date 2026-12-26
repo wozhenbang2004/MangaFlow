@@ -9,7 +9,6 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -26,6 +25,10 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.mangaflow.ui.MediaCoverFallback
+import dev.mangaflow.ui.MediaCoverLoading
+import dev.mangaflow.ui.MediaCoverRetry
+import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.MediaDetailNames
 import dev.mangaflow.ui.MediaDetailSheet
 import dev.mangaflow.ui.MediaDetailSynopsis
@@ -159,14 +162,24 @@ internal fun GalLocalIdentity(
         val hasCover = !game.cover.isNullOrBlank() || !game.artwork.isNullOrBlank()
         val showCover = hasCover && maxWidth >= 264.dp * scale
         val width = if (compact) 68.dp else 92.dp
-        val art = if (showCover) rememberGalDetailArt(game.id, game.cover, game.artwork, 104.dp, 150.dp) else null
+        val picture = remember(game.id, game.cover, game.artwork) {
+            GalCoverState(GalCoverImages(game.cover, game.artwork), wide = false)
+        }
+        val art = if (showCover) rememberGalDetailArt(picture, 104.dp, 150.dp) else null
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 if (showCover) Box(Modifier.size(width, width * 1.42f).clip(RoundedCornerShape(10.dp))
                     .background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
-                    if (art != null) art.Draw(Modifier.fillMaxSize(), ContentScale.Fit, "作品封面")
-                    else Icon(Icons.Outlined.SportsEsports, null, Modifier.size(24.dp), tint = colors.onSurfaceVariant)
+                    when {
+                        art != null -> art.Draw(Modifier.fillMaxSize(), ContentScale.Fit, "作品封面")
+                        picture.source != null -> MediaCoverLoading()
+                        else -> {
+                            MediaCoverFallback(game.title, MediaCoverSection.GALGAME, miniature = true)
+                            MediaCoverRetry(Modifier.align(Alignment.BottomEnd), game.title,
+                                enabled = enabled && !profileVisible, onRetry = picture::retry)
+                        }
+                    }
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(byline, style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)

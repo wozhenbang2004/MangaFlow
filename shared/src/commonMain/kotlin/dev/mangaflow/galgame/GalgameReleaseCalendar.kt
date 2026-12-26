@@ -46,7 +46,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -56,7 +55,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
-import coil3.compose.AsyncImage
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.animePublicUrl
 import dev.mangaflow.anime.sources.objects
@@ -479,10 +477,8 @@ private fun GalCalendarWorkRow(entry: GalCalendarWork, today: LocalDate?, showDa
         .clickable(interaction, indication = null, role = Role.Button, onClickLabel = "查看作品") { onWork(game) }
         .motionPress(interaction, pressedScale = .99f).padding(vertical = 5.dp, horizontal = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        game.cover?.let { image ->
-            AsyncImage(model = image, contentDescription = null, modifier = Modifier.width(41.dp).height(56.dp)
-                .clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh), contentScale = ContentScale.Crop)
-        }
+        GalOnlineThumb(game, Modifier.width(41.dp).height(56.dp).clip(RoundedCornerShape(6.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(game.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val details = listOfNotNull(game.info.developer?.takeIf(String::isNotBlank), label.takeIf(String::isNotBlank)).joinToString(" · ")

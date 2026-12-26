@@ -54,6 +54,7 @@ import dev.mangaflow.ui.storageBytes
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.MangaSnackbarHost
 import dev.mangaflow.ui.PageTitleHeader
+import dev.mangaflow.ui.platform.showPlatformMessage
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.screenFitContentInsets
@@ -1069,8 +1070,20 @@ internal fun NovelWorkspace(
                     } else ownsCatalogue() && catalogue.groupFor(key)?.firstOrNull()?.key == row
                     if (active && represented && selection == null && key in resumableBooks) resumeBook(key, point)
                 }
-                val quickRead = remember(catalogue, selectedVersions, readingShelf, resumableBooks) {
-                    NovelBrowseReading(resumableBooks) { row, point ->
+                val savedEditions = remember(library.saved) { library.saved.mapTo(mutableSetOf()) { it.key } }
+                val canAdd = libraryReady && !library.readUnavailable && !readingShelf
+                val quickRead = remember(catalogue, selectedVersions, readingShelf, resumableBooks, savedEditions, canAdd, browseContext) {
+                    NovelBrowseReading(resumableBooks, savedEditions, add = if (canAdd) ({ offered ->
+                        if (activeNow && selection == null && reading == null && ownsCatalogue()) {
+                            val edition = catalogue.groupFor(offered.key)?.firstOrNull()
+                            if (edition != null && edition.key == offered.key && edition.sourceId != services.local.id) {
+                                runWork("加入书架失败") {
+                                    services.library.addFromCatalogue(edition)
+                                    if (activeNow) showPlatformMessage(browseContext, "已加入书架 · ${services.label(edition.sourceId)}")
+                                }
+                            }
+                        }
+                    }) else null) { row, point ->
                         val visible = if (readingShelf) showRecent else ownsCatalogue()
                         if (visible) continueFromFeed(row, point)
                     }

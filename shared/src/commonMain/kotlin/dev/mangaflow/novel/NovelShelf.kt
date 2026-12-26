@@ -1,13 +1,19 @@
 package dev.mangaflow.novel
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Sort
-import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.Icon
@@ -17,8 +23,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -30,6 +36,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.CompactSearchResumeButton
+import dev.mangaflow.ui.CompactSearchWorkLayout
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.MangaLayout
@@ -54,6 +61,7 @@ internal fun NovelShelf(
     clear: () -> Unit, onImport: () -> Unit, canImport: Boolean, importRevision: Int?,
     onOpen: (NovelBook) -> Unit, onResume: (NovelCheckpoint) -> Unit,
     onRetryFollowing: (Map<NovelBookKey, NovelFollowResult>) -> Unit,
+    onRepairLocal: ((String) -> Unit)? = null,
 ) {
     var filter by rememberSaveable { mutableIntStateOf(0) }
     var sort by rememberSaveable { mutableStateOf(NovelShelfOrder.RECENT.name) }
@@ -95,7 +103,7 @@ internal fun NovelShelf(
             var failures = 0
             for (book in books) {
                 val key = book.key
-                if (key in positions) reading++
+                if (key in positions && key !in missing) reading++
                 if (book.sourceId != localId && key in library.following) {
                     tracked++
                     if (key in updated) updates++
@@ -108,11 +116,11 @@ internal fun NovelShelf(
         }
     }
     val visible = remember(matches, filter, order, positions.takeIf { filter == 1 || order == NovelShelfOrder.RECENT },
-        library.following.takeIf { filter == 2 }, offline.takeIf { filter == 3 }, missing.takeIf { filter == 3 }, localId,
+        library.following.takeIf { filter == 2 }, offline.takeIf { filter == 3 }, missing.takeIf { filter == 1 || filter == 3 }, localId,
         updated.takeIf { filter == 5 || order == NovelShelfOrder.UPDATED }, failed.keys.takeIf { filter == 6 }) {
         val books = if (filter == 0) matches.orEmpty() else matches.orEmpty().filter { book ->
             when (filter) {
-                1 -> book.key in positions
+                1 -> book.key in positions && book.key !in missing
                 2 -> book.sourceId != localId && book.key in library.following
                 3 -> (book.sourceId == localId && book.key !in missing) || book.key in offline
                 4 -> book.sourceId == localId
@@ -200,13 +208,14 @@ internal fun NovelShelf(
                     } else MangaLayout.columns(maxWidth, 8,
                         (if (room >= 640.dp) 146.dp else 90.dp) * scale, gap, inset)
                     val compact = room < 480.dp * scale
-                    val wide = room >= 600.dp
+                    val wide = platformKind == PlatformKind.DESKTOP || room >= 640.dp
                     LazyVerticalGrid(GridCells.Fixed(columns), modifier = Modifier.fillMaxSize().paneChange(filter),
                         state = grid, contentPadding = PaddingValues(horizontal = inset, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(gap),
                         verticalArrangement = Arrangement.spacedBy(if (list) 6.dp else 18.dp)) {
                         items(visible, key = { it.key.homeResumeKey() }, contentType = { list }) { book ->
-                            val position = positions[book.key]
+                            val unavailable = book.key in missing
+                            val position = positions[book.key]?.takeUnless { unavailable }
                             val followed = book.key in library.following
                             val check = checks[book.key]
                             val count = offline[book.key] ?: 0
@@ -214,17 +223,28 @@ internal fun NovelShelf(
                                 check?.checking == true -> "检查更新中"
                                 check?.problem != null -> check.problem
                                 check?.updated == true -> book.latest.takeIf(String::isNotBlank)?.let { "有更新 · $it" } ?: "有更新"
-                                book.key in missing -> "需重新选择原件"
-                                book.sourceId == localId -> "本地导入"
+                                unavailable -> "本机副本缺失"
+                                book.sourceId == localId -> null
                                 count > 0 -> if (followed) "追更 · 已存 $count 章" else "已存 $count 章"
                                 followed -> "追更中"
                                 else -> null
                             }
-                            val byline = listOf(book.author, sourceLabel(book.sourceId))
+                            val byline = listOf(book.author, sourceLabel(book.sourceId)).distinct()
                                 .filter(String::isNotBlank).joinToString(" · ")
-                            val error = book.key in missing || check?.checking != true && check?.problem != null
-                            if (list) NovelShelfLine(book, byline, highlight, note, error, position, compact, onOpen, onResume)
-                            else NovelShelfCover(book, byline, highlight, note, error, position, wide, onOpen, onResume)
+                            val failure = failed[book.key]
+                            val error = unavailable || failure != null
+                            val action = when {
+                                unavailable && onRepairLocal != null ->
+                                    ActionMenuEntry("重选原件", icon = Icons.Outlined.FileOpen) { onRepairLocal(book.id) }
+                                failure != null -> ActionMenuEntry("重试追更", icon = Icons.Outlined.Refresh) {
+                                    onRetryFollowing(mapOf(book.key to failure))
+                                }
+                                else -> null
+                            }
+                            if (list) NovelShelfLine(book, byline, highlight, note, error, position, compact,
+                                active, action, onOpen, onResume)
+                            else NovelBookCard(book, byline, note, position, wide, active, { onOpen(book) }, onResume,
+                                highlight = highlight, accent = check?.updated == true, error = error, action = action)
                         }
                     }
                     if (platformKind == PlatformKind.DESKTOP) DesktopVerticalScrollbar(grid,
@@ -236,55 +256,55 @@ internal fun NovelShelf(
 }
 
 @Composable
-private fun NovelShelfCover(
-    book: NovelBook, byline: String, highlight: String, note: String?, error: Boolean, position: NovelCheckpoint?,
-    wide: Boolean, onOpen: (NovelBook) -> Unit, onResume: (NovelCheckpoint) -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Column(Modifier.fillMaxWidth().novelAction("打开作品目录") { onOpen(book) },
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            NovelCover(book, Modifier.fillMaxWidth().aspectRatio(2f / 3f).mangaCoverCard(10.dp, 6.dp))
-            Text(searchMatchText(book.title, highlight, colors.primary), Modifier.padding(top = 4.dp), style = if (wide) browseTitleStyle(16.sp, 22.sp)
-                else browseTitleStyle(14.sp, 19.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(searchMatchText(byline, highlight, colors.primary), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (note != null) Text(note, style = MaterialTheme.typography.labelMedium,
-                color = if (error) colors.error else colors.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        if (position != null) Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
-            .novelAction("继续阅读，" + novelChapterLocation(position.chapter, position.blockIndex)) { onResume(position) },
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Icon(Icons.Outlined.AutoStories, "续读", Modifier.size(16.dp), tint = colors.primary)
-            Text(position.chapter.title, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                color = colors.primary, style = MaterialTheme.typography.labelMedium)
-        }
-    }
-}
-
-@Composable
 private fun NovelShelfLine(
     book: NovelBook, byline: String, highlight: String, note: String?, error: Boolean, position: NovelCheckpoint?,
-    compact: Boolean, onOpen: (NovelBook) -> Unit, onResume: (NovelCheckpoint) -> Unit,
+    compact: Boolean, active: Boolean, action: ActionMenuEntry?, onOpen: (NovelBook) -> Unit,
+    onResume: (NovelCheckpoint) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val cover = if (compact) 68.dp else 84.dp
-    Row(Modifier.fillMaxWidth().novelAction("打开作品目录") { onOpen(book) }.padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        NovelCover(book, Modifier.size(cover, cover * 1.5f).mangaCoverCard(9.dp, 5.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(searchMatchText(book.title, highlight, colors.primary), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-                maxLines = 3, overflow = TextOverflow.Ellipsis)
-            Text(searchMatchText(byline, highlight, colors.primary), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (position != null) Text(searchMatchText(novelChapterLocation(position.chapter, position.blockIndex), highlight, colors.primary),
-                style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (note != null) Text(note, color = if (error) colors.error else colors.primary,
-                style = MaterialTheme.typography.labelMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            if (compact && position != null) CompactSearchResumeButton(
-                novelChapterLocation(position.chapter, position.blockIndex), book.title, true, null) { onResume(position) }
-        }
-        if (!compact && position != null) CompactSearchResumeButton(
-            novelChapterLocation(position.chapter, position.blockIndex), book.title, true, null) { onResume(position) }
+    val input = remember(book.key) { MutableInteractionSource() }
+    val focused by input.collectIsFocusedAsState()
+    val hover = if (platformKind == PlatformKind.DESKTOP) input.collectIsHoveredAsState().value else false
+    val fill = when {
+        focused -> colors.primary.copy(alpha = .12f)
+        hover -> colors.onSurface.copy(alpha = .06f)
+        else -> Color.Transparent
+    }
+    val open = { onOpen(book) }
+    NovelBookCommands(book, active, false, open, position, null, onResume, action, null, showButton = false) { manage, more ->
+        CompactSearchWorkLayout(modifier = Modifier.fillMaxWidth().background(fill, RoundedCornerShape(10.dp))
+            .novelWorkClick(input, active, "打开作品目录", open, manage).padding(vertical = 6.dp),
+            cover = {
+                NovelCover(book, Modifier.size(cover, cover * 1.5f).mangaCoverCard(9.dp, 5.dp), canRetry = active)
+            },
+            identity = {
+                Text(searchMatchText(book.title, highlight, colors.primary), style = browseTitleStyle(16.sp, 21.sp),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(searchMatchText(byline, highlight, colors.primary), style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            },
+            details = {
+                if (position != null) Text(searchMatchText(novelChapterLocation(position.chapter, position.blockIndex),
+                    highlight, colors.primary), style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (note != null) Text(note, color = if (error) colors.error else colors.primary,
+                    style = MaterialTheme.typography.labelMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            },
+            actions = {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (action != null) MotionTextButton(action.onClick,
+                        modifier = Modifier.weight(1f, fill = false).heightIn(min = 44.dp),
+                        enabled = active && action.enabled, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text(action.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (position != null) CompactSearchResumeButton(
+                        novelChapterLocation(position.chapter, position.blockIndex), book.title, active, null,
+                    ) { onResume(position) }
+                    more()
+                }
+            },
+            hasContinuation = position != null, manyActions = position != null && action != null,
+        )
     }
 }

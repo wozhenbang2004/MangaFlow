@@ -14,7 +14,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
-import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ButtonDefaults
@@ -230,7 +229,7 @@ private fun PhoneDiscoveryPages(
                             .background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
                             if (picture.ready || picture.hasPreview) Image(picture.painter, null,
                                 Modifier.fillMaxSize().graphicsLayer { alpha = arrival.value }, contentScale = ContentScale.Fit)
-                            else Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(24.dp), tint = colors.onSurfaceVariant)
+                            else FeaturedCoverFallback(work, picture, active && visible && current && !pager.isScrollInProgress)
                         }
                     }
                 }

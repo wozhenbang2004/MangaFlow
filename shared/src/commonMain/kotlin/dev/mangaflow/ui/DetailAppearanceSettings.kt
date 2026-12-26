@@ -147,7 +147,8 @@ private fun CoverAtmospherePreview(manga: Manga?, repository: MangaRepository?, 
         val background = Modifier.matchParentSize().graphicsLayer { alpha = appearance.strength }
             .then(if (modernPlatformBlur && appearance.blur > 0f)
                 Modifier.blur(appearance.blur.dp, BlurredEdgeTreatment.Unbounded) else Modifier)
-        if (manga != null && repository != null) MangaCover(manga, repository, background)
+        if (manga != null && repository != null) MangaCover(manga, repository, background,
+            scale = androidx.compose.ui.layout.ContentScale.Crop)
         else Box(background.background(Brush.linearGradient(listOf(colors.tertiaryContainer,
             colors.tertiary, colors.secondaryContainer, colors.primary))))
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(

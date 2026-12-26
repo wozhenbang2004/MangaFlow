@@ -23,7 +23,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.AnimeLibraryEntry
@@ -72,6 +71,7 @@ internal fun AnimeRecentWatchingSheet(
         BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = 480.dp).weight(1f, fill = false)) {
             val desktop = platformKind == PlatformKind.DESKTOP
             val columns = if (recent.size > 1 && maxWidth >= 700.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) 2 else 1
+            val rowWidth = ((maxWidth - 24.dp - 16.dp * (columns - 1)) / columns).coerceAtLeast(0.dp)
             var lastColumns by rememberSaveable { mutableIntStateOf(columns) }
             val rows = remember(recent, columns) { recent.chunked(columns) }
             val anchor = remember(columns) {
@@ -97,7 +97,7 @@ internal fun AnimeRecentWatchingSheet(
                         row.forEach { entry -> key(entry.subject.id) {
                             val progress = entry.resume
                             val generation = progress?.let { queue.generation(entry.subject.id, it) }
-                            AnimeLibraryWorkRow(entry, continuationLabel(entry), modifier = Modifier.weight(1f),
+                            AnimeLibraryWorkRow(entry, continuationLabel(entry), modifier = Modifier.weight(1f), rowWidth = rowWidth,
                                 historySource = progress?.let { queue.source(entry.subject.id, it, state) },
                                 onOpen = {
                                     if (acceptsCallbacks()) {

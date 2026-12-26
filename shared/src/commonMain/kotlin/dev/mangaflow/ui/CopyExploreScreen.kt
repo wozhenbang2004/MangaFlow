@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -25,8 +26,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
-import androidx.compose.material.icons.outlined.BookmarkAdd
-import androidx.compose.material.icons.outlined.BookmarkRemove
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ExpandMore
@@ -85,6 +87,7 @@ import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.MangaTag
 import dev.mangaflow.data.Page
+import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.data.UnifiedMangaRepository
 import dev.mangaflow.data.copyTagForName
 import dev.mangaflow.experience.readerPageCacheKey
@@ -121,6 +124,8 @@ internal fun CopyExploreScreen(
     onOpen: (Manga) -> Unit,
     isFavorite: (Manga) -> Boolean,
     onToggleFavorite: (Manga) -> Unit,
+    history: List<ReadingProgress>,
+    onContinue: (ReadingProgress) -> Unit,
     modifier: Modifier = Modifier,
     active: Boolean = true,
     visitActive: Boolean = active,
@@ -128,6 +133,16 @@ internal fun CopyExploreScreen(
     onNestedBack: (((() -> Unit)?) -> Unit)? = null,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
+    val context = LocalMangaContext.current
+    val progress = remember(history) {
+        buildMap<Pair<String, String>, ReadingProgress> {
+            for (record in history) {
+                val key = record.manga.sourceId to record.manga.id
+                if (key !in this && record.chapterId.isNotBlank()) put(key, record)
+            }
+        }
+    }
+    var ratings by remember(state.contentKey, active) { mutableStateOf<Manga?>(null) }
     val backdrop = rememberHazeState()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -178,9 +193,10 @@ internal fun CopyExploreScreen(
         if (findRequest > 0 && handledFind != findRequest) startFind()
         handledFind = findRequest
     }
-    val nested = active && (directoryOpen || actionsId != null || finding)
+    val nested = active && (ratings != null || directoryOpen || actionsId != null || finding)
     val dismissLayer by rememberUpdatedState<() -> Unit> {
         when {
+            ratings != null -> ratings = null
             directoryOpen -> { directoryOpen = false; releaseInput() }
             actionsId != null -> actionsId = null
             finding -> finishFind()
@@ -210,14 +226,14 @@ internal fun CopyExploreScreen(
     }
     LaunchedEffect(state.contentKey) { actionsId = null }
     // An inner topic return keeps this route alive; do not complete the outer frame's back state.
-    MotionBackHandler(enabled = active && state.topic != null && !directoryOpen && !finding, state = null, onBack = goBack)
-    SearchLayerBackHandler(active && !directoryOpen && actionsId == null && finding, finishFind)
+    MotionBackHandler(enabled = active && state.topic != null && ratings == null && !directoryOpen && !finding, state = null, onBack = goBack)
+    SearchLayerBackHandler(active && ratings == null && !directoryOpen && actionsId == null && finding, finishFind)
 
     BoxWithConstraints(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val desktop = platformKind == PlatformKind.DESKTOP
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val inset = if (desktop && maxWidth >= 680.dp) 24.dp else 14.dp
-        val controlsActive = active && !directoryOpen
+        val controlsActive = active && !directoryOpen && ratings == null
         val openDirectory = {
             if (active) {
                 releaseInput()
@@ -252,7 +268,7 @@ internal fun CopyExploreScreen(
                 contentKey = { it.contentKey }, order = {
                     if (it.section == CopyExploreSection.CATALOG) 0 else if (it.topic == null) 1 else 2
                 }, soft = true) { pane ->
-                val paneActive = active && pane.contentKey == state.contentKey && !directoryOpen
+                val paneActive = controlsActive && pane.contentKey == state.contentKey
                 val topicList = pane.section == CopyExploreSection.TOPICS && pane.topic == null
                 val current = pane.contentKey == state.contentKey
                 val positionKey = pane.contentKey
@@ -340,7 +356,12 @@ internal fun CopyExploreScreen(
                             contentPadding = PaddingValues(start = inset, end = inset, top = if (list) 4.dp else 12.dp,
                                 bottom = 28.dp),
                             horizontalArrangement = Arrangement.spacedBy(gap),
-                            verticalArrangement = Arrangement.spacedBy(if (list) 0.dp else if (compact && !topicList) 14.dp else 22.dp)) {
+                            verticalArrangement = Arrangement.spacedBy(when {
+                                list -> 0.dp
+                                topicList -> 20.dp
+                                compact -> 8.dp
+                                else -> 12.dp
+                            })) {
                             pane.topic?.takeUnless { current && query.isNotEmpty() }?.let { topic ->
                                 item(key = "topic-heading", span = { GridItemSpan(maxLineSpan) }) {
                                     CopyTopicHeading(topic, repository, paneActive)
@@ -368,36 +389,69 @@ internal fun CopyExploreScreen(
                                         val open = { if (paneActive) { releaseInput(); onOpen(manga) } }
                                         val placement = "copy-explore-${pane.contentKey}"
                                         val favorite = isFavorite(manga)
-                                        val commands = if (desktop) listOf(DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = open),
-                                            desktopShelfAction(favorite, "加入本机书架", "移出本机书架") {
-                                                if (paneActive) onToggleFavorite(manga)
-                                            }) else emptyList()
+                                        val record = progress[manga.sourceId to manga.id]
+                                        val continueBook: () -> Unit = {
+                                            if (record != null && liveActive && controller.state.value.contentKey == positionKey) {
+                                                releaseInput()
+                                                onContinue(record)
+                                            }
+                                        }
+                                        val showRatings: () -> Unit = {
+                                            if (liveActive && controller.state.value.contentKey == positionKey) {
+                                                releaseInput()
+                                                ratings = manga
+                                            }
+                                        }
+                                        val menuOpen = paneActive && actionsId == manga.id
+                                        val commands = if (desktop || menuOpen) buildList<DesktopMenuAction> {
+                                            add(DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = open))
+                                            if (record != null) add(DesktopMenuAction("续读 · " + record.phoneResumeLocation(),
+                                                icon = Icons.Outlined.PlayArrow, onClick = continueBook))
+                                            add(DesktopMenuAction("查看各站评分", icon = Icons.Outlined.StarOutline, onClick = showRatings))
+                                            add(desktopShelfAction(favorite, "加入本机书架", "移出本机书架") {
+                                                if (liveActive) onToggleFavorite(manga)
+                                            })
+                                            if (manga.title.isNotBlank()) add(DesktopMenuAction("复制作品名",
+                                                icon = Icons.Outlined.ContentCopy) {
+                                                if (liveActive) copyMediaName(context, manga.title)
+                                            })
+                                            val author = manga.authors.firstOrNull(String::isNotBlank)?.trim()
+                                            if (author != null && !finding) add(DesktopMenuAction("本页查找 · $author",
+                                                icon = Icons.Outlined.Search) {
+                                                if (liveActive && controller.state.value.contentKey == positionKey) {
+                                                    releaseInput()
+                                                    requestInput = false
+                                                    comicQuery = author
+                                                    editing = true
+                                                }
+                                            })
+                                        } else emptyList()
                                         DesktopBrowseActions(commands, paneActive) {
                                             if (indexed) DesktopBrowseIndexRow(manga, repository, placement, saved = favorite,
-                                                detail = { DesktopIndexNote(manga.latestChapter.ifBlank { "—" }) },
-                                                figure = { MangaMetricBadges(manga, compact = true, plain = true, showMore = false) },
+                                                detail = {
+                                                    if (record != null) CopyResumeAction(record, paneActive, continueBook)
+                                                    else DesktopIndexNote(manga.latestChapter.ifBlank { "—" })
+                                                },
+                                                figure = { MangaMetricBadges(manga, compact = true, plain = true,
+                                                    showMore = false, onExpand = showRatings) },
                                                 onLongClick = { if (paneActive) actionsId = manga.id }, onOpen = open)
-                                            else if (list) CopyCompactRow(manga, repository, placement, favorite, open) {
+                                            else if (list) CopyCompactRow(manga, repository, placement, favorite, open,
+                                                record, paneActive, continueBook, showRatings) {
                                                 if (paneActive) actionsId = manga.id
                                             }
-                                            else CoverTile(manga, repository, dense = true, narrow = compact || columns >= 4,
-                                                placement = placement, desktopCatalogue = desktop, saved = favorite,
-                                                onLongClick = { if (paneActive) actionsId = manga.id },
-                                                onClick = open)
-                                        }
-                                        CompactGlassPopover(visible = paneActive && actionsId == manga.id,
-                                            backdrop = backdrop, onDismiss = { actionsId = null }) {
-                                            Text(manga.title, Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                                style = MaterialTheme.typography.bodyMedium)
-                                            CompactMenuAction(
-                                                if (favorite) Icons.Outlined.BookmarkRemove else Icons.Outlined.BookmarkAdd,
-                                                if (favorite) "移出本机书架" else "加入本机书架",
-                                                enabled = paneActive,
-                                            ) {
-                                                if (paneActive) onToggleFavorite(manga)
-                                                actionsId = null
+                                            else Column(Modifier.fillMaxWidth()) {
+                                                CoverTile(manga, repository, dense = compact || !desktop,
+                                                    narrow = compact || !desktop && columns >= 4,
+                                                    placement = placement, desktopCatalogue = desktop, saved = favorite,
+                                                    reserveTitle = true, showMetrics = false,
+                                                    onLongClick = { if (paneActive) actionsId = manga.id }, onClick = open)
+                                                if (record != null) key(record.chapterId, record.updatedAt) {
+                                                    CopyResumeAction(record, paneActive, continueBook)
+                                                } else CopyCatalogMetrics(manga, paneActive, showRatings)
                                             }
                                         }
+                                        AnchoredActionMenu(menuOpen, commands,
+                                            onDismiss = { actionsId = null }, backdrop = backdrop)
                                     }
                                 }
                                 val empty = if (topicList) topics.isEmpty() else books.isNullOrEmpty()
@@ -427,6 +481,7 @@ internal fun CopyExploreScreen(
             }
         }
 
+        ratings?.let { work -> DetailRatingSheet(work, backdrop) { ratings = null } }
         CopyDirectoryDialog(visible = directoryOpen && active, state = state,
             backdrop = backdrop, onDismiss = { directoryOpen = false; releaseInput() },
             onChoose = { selection ->
@@ -672,10 +727,57 @@ private fun CopyCatalogControls(
     }
 }
 
+/** Keep the whole caption actionable even while the first remote score is still pending. */
+@Composable
+private fun CopyCatalogMetrics(manga: Manga, active: Boolean, onOpen: () -> Unit) {
+    val metrics = observedMangaMetrics(manga)
+    val hasScore = metrics.any { metric -> metric.score?.let { it.isFinite() && it > 0 } == true }
+    val hasHeat = manga.popularity != null || manga.rank == null && (
+        manga.totalPopularity != null || metrics.any { it.sourceId == "copy" && it.popularity != null })
+    val ink = MaterialTheme.colorScheme.onSurfaceVariant
+    val interaction = remember(manga.id) { MutableInteractionSource() }
+    Box(Modifier.fillMaxWidth().heightIn(min = 44.dp)
+        .clickable(interactionSource = interaction, indication = null, enabled = active, role = Role.Button,
+            onClickLabel = "查看《${manga.title}》各站评分", onClick = onOpen)
+        .motionPress(interaction, enabled = active), contentAlignment = Alignment.CenterStart) {
+        if (hasScore || hasHeat) SourceMetricBadges(manga.id, metrics, foreground = ink,
+            popularity = manga.popularity, totalPopularity = manga.totalPopularity, periodHeat = manga.rank != null,
+            compact = true, maxScores = 1, showMore = false, plain = true)
+        else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(Icons.Outlined.StarOutline, null, Modifier.size(16.dp), tint = ink)
+            Text("各站评分", color = ink, style = MaterialTheme.typography.labelMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun CopyResumeAction(record: ReadingProgress, enabled: Boolean, onContinue: () -> Unit) {
+    val interaction = remember(record.manga.id, record.chapterId) { MutableInteractionSource() }
+    val ink = MaterialTheme.colorScheme.primary
+    val label = record.phoneResumeLocation()
+    Column(Modifier.fillMaxWidth().heightIn(min = 44.dp)
+        .clickable(interactionSource = interaction, indication = null, role = Role.Button,
+            enabled = enabled, onClickLabel = "续读《${record.manga.title}》，$label", onClick = onContinue)
+        .motionPress(interaction, enabled = enabled).padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp), tint = ink)
+            Text(mangaNumberText(label), Modifier.weight(1f), color = ink, style = MaterialTheme.typography.labelMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        detailReadingFraction(record)?.let { fraction ->
+            ManagementProgressTrack(fraction, "本章阅读进度", ink, Modifier.fillMaxWidth().height(2.dp), interpolateSteps = false)
+        }
+    }
+}
+
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun CopyCompactRow(
-    manga: Manga, repository: MangaRepository, placement: String, saved: Boolean, onOpen: () -> Unit, onManage: () -> Unit,
+    manga: Manga, repository: MangaRepository, placement: String, saved: Boolean, onOpen: () -> Unit,
+    record: ReadingProgress?, active: Boolean, onContinue: () -> Unit, onRatings: () -> Unit, onManage: () -> Unit,
 ) {
     val interaction = remember(manga.id) { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
@@ -692,8 +794,9 @@ private fun CopyCompactRow(
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             DesktopCardTitle(manga.title, saved, 16.sp, 22.sp)
             if (manga.authors.isNotEmpty()) DesktopIndexNote(manga.authors.take(3).joinToString(" / "))
-            if (manga.latestChapter.isNotBlank()) DesktopIndexNote(manga.latestChapter)
-            MangaMetricBadges(manga, compact = true, plain = true, showMore = false)
+            if (record != null) CopyResumeAction(record, active, onContinue)
+            else if (manga.latestChapter.isNotBlank()) DesktopIndexNote(manga.latestChapter)
+            MangaMetricBadges(manga, compact = true, plain = true, showMore = false, onExpand = onRatings)
         }
     }
 }

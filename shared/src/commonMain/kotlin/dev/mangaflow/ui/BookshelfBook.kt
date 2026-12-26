@@ -51,7 +51,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -134,7 +133,7 @@ internal fun BookshelfBook(
             else Modifier.fillMaxSize().mangaSharedCover(manga.id, coverPlacement)
         // Use the shared single-layer thumbnail shadow for repeated grid covers.
         MangaCover(manga, repository, coverBounds.mangaCoverCard(12.dp, shadowRadius = 5.dp),
-            decodeSize = decodeSize, scale = ContentScale.Crop)
+            decodeSize = decodeSize, scale = MediaJacketScale)
         if (focused && !dragging) Box(Modifier.fillMaxSize()
             .border(2.dp, colors.primary, RoundedCornerShape(12.dp)).padding(2.dp)
             .border(1.dp, colors.surface, RoundedCornerShape(10.dp)))

@@ -28,9 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Pause
-import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -78,7 +76,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
-import coil3.compose.AsyncImagePainter
 import coil3.compose.rememberAsyncImagePainter
 import coil3.Image as CoilImage
 import coil3.memory.MemoryCache
@@ -90,6 +87,11 @@ import dev.mangaflow.anime.AnimeDiscoveryItem
 import dev.mangaflow.anime.discoveryProvider
 import dev.mangaflow.platform.*
 import dev.mangaflow.ui.DiscoveryFrame
+import dev.mangaflow.ui.MediaCoverFallback
+import dev.mangaflow.ui.MediaCoverLoading
+import dev.mangaflow.ui.MediaCoverRetry
+import dev.mangaflow.ui.MediaCoverSection
+import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.anime.AnimeLibraryEntry
 import dev.mangaflow.ui.rememberPagerItems
@@ -116,7 +118,7 @@ import kotlin.math.abs
 internal data class AnimeFeaturedEntry(
     val key: String,
     val title: String,
-    val coverUrl: String,
+    val posters: List<AnimeCover>,
     val sourceId: String,
     val caption: String,
     val discoveryItem: AnimeDiscoveryItem,
@@ -124,7 +126,7 @@ internal data class AnimeFeaturedEntry(
     val continuationLabel: String = "",
 )
 
-private data class FeaturedPosterInfo(val cacheKey: MemoryCache.Key?)
+private data class FeaturedPosterInfo(val cover: AnimeCover, val cacheKey: MemoryCache.Key?)
 
 private const val DESKTOP_ANIME_FEATURED_INTERVAL_MILLIS = 6_000L
 
@@ -265,10 +267,10 @@ internal fun AnimeFeaturedCarousel(
             derivedStateOf { (state.currentPage + state.currentPageOffsetFraction)
                 .coerceIn(0f, entries.lastIndex.toFloat()) }
         }
-        val artworkKeys = remember(entries) { entries.map { it.sourceId to it.coverUrl } }
-        val readyCovers = remember { mutableStateMapOf<Pair<String, String>, FeaturedPosterInfo>() }
-        val failedCovers = remember(artworkKeys) { mutableStateMapOf<Pair<String, String>, Boolean>() }
-        val coverTints = remember { mutableStateMapOf<Pair<String, String>, Color>() }
+        val artworkKeys = remember(entries) { entries.map { it.posters } }
+        val readyCovers = remember { mutableStateMapOf<List<AnimeCover>, FeaturedPosterInfo>() }
+        val failedCovers = remember(artworkKeys) { mutableStateMapOf<List<AnimeCover>, Boolean>() }
+        val coverTints = remember { mutableStateMapOf<List<AnimeCover>, Color>() }
         LaunchedEffect(artworkKeys) {
             val current = artworkKeys.toSet()
             readyCovers.keys.filterNot { it in current }.forEach { readyCovers.remove(it) }
@@ -299,17 +301,16 @@ internal fun AnimeFeaturedCarousel(
             snapshotFlow { !state.isScrollInProgress }.first { it }
             delay(DESKTOP_ANIME_FEATURED_INTERVAL_MILLIS)
             val next = (settledPage + 1) % pageKeys.size
-            // Let the adjacent decode finish briefly, then continue even on a failed image.
-            if (artworkKeys[next] !in readyCovers) withTimeoutOrNull(1_500L) {
-                snapshotFlow { artworkKeys[next] in readyCovers }.first { it }
+            // A failed jacket is usable as a title page. Do not starve that work
+            // just because the next recommendation already has a cached image.
+            val nextCover = artworkKeys[next]
+            if (nextCover !in readyCovers && nextCover !in failedCovers) withTimeoutOrNull(1_500L) {
+                snapshotFlow { nextCover in readyCovers || nextCover in failedCovers }.first { it }
             }
             if (state.isScrollInProgress || requestedKey != null || state.settledPage != settledPage) return@LaunchedEffect
-            val target = if (artworkKeys[next] in readyCovers) next else
-                (2 until pageKeys.size).asSequence().map { (settledPage + it) % pageKeys.size }
-                    .firstOrNull { artworkKeys[it] in readyCovers } ?: next
-            if (target == settledPage + 1) state.animateScrollToPage(target, animationSpec =
+            if (next == settledPage + 1) state.animateScrollToPage(next, animationSpec =
                 tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing))
-            else state.scrollToPage(target)
+            else state.scrollToPage(next)
         }
         val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         fun decodePixels(size: Dp): Int = with(density) {
@@ -364,7 +365,7 @@ internal fun AnimeFeaturedCarousel(
                 val item = pages.itemAt(index, entries) ?: return@HorizontalPager
                 val enabled = active && visible && state.settledPage == index && !state.isScrollInProgress
                 fun acceptsTap() = enabled && !state.isScrollInProgress && settledKey() == item.key
-                val artworkKey = item.sourceId to item.coverUrl
+                val artworkKey = item.posters
                 val subject = item.discoveryItem.subject
                 val open: () -> Unit = { if (acceptsTap()) onOpen(item) }
                 val actions = workActions.forCurrent { if (acceptsTap()) it else null }
@@ -374,7 +375,14 @@ internal fun AnimeFeaturedCarousel(
                         readyCovers[artworkKey], arrival, enabled,
                         modifier = Modifier.fillMaxSize().clip(shape).then(
                             if (index == returnIndex && restore?.keyboard == true) Modifier.focusRequester(returnFocus) else Modifier),
-                        onReady = { readyCovers[artworkKey] = it }, onError = { failedCovers[artworkKey] = true },
+                        onReady = {
+                            failedCovers.remove(artworkKey)
+                            readyCovers[artworkKey] = it
+                        }, onError = {
+                            readyCovers.remove(artworkKey)
+                            coverTints.remove(artworkKey)
+                            failedCovers[artworkKey] = true
+                        },
                         onTint = { coverTints[artworkKey] = it },
                         onOpenScores = { if (acceptsTap()) onOpenScores(it) },
                         onOpen = open, onManage = subject?.let { owner -> { actions.showSheet(owner) } },
@@ -523,38 +531,54 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
     val interaction = remember(entry.key) { MutableInteractionSource() }
     val latestOnReady by rememberUpdatedState(onReady)
     val latestOnError by rememberUpdatedState(onError)
-    var decoded by remember(entry.sourceId, entry.coverUrl) { mutableStateOf<CoilImage?>(null) }
-    var deliveredPainter by remember(entry.sourceId, entry.coverUrl) { mutableStateOf<Painter?>(null) }
-    var fadeFirstDelivery by remember(entry.sourceId, entry.coverUrl) { mutableStateOf(false) }
-    // Only a new request needs a placeholder. Receiving its own cache key must not restart it.
-    val request = remember(context, entry.coverUrl, entry.sourceId, imageWidthPx, imageHeightPx) {
-        ImageRequest.Builder(imagePlatformContext(context)).animeArtwork(entry.coverUrl, entry.sourceId)
-            .softwareBitmap().size(imageWidthPx, imageHeightPx)
-            .placeholderMemoryCacheKey(previousPoster?.cacheKey).crossfade(false).build()
+    val session = remember(entry.posters) { AnimeCoverSession(previousPoster?.cover) }
+    val cover = session.current(entry.posters)
+    val revision = session.revision
+    val cached = previousPoster?.takeIf { revision == 0 && it.cover == cover }
+    var decoded by remember(session) { mutableStateOf<CoilImage?>(null) }
+    var deliveredPainter by remember(session) { mutableStateOf<Painter?>(null) }
+    var fadeFirstDelivery by remember(session) { mutableStateOf(false) }
+    // Keep the exact source and size with the request. A cached receipt for
+    // another candidate must not show while the current one is being verified.
+    val request = remember(context, cover, revision, imageWidthPx, imageHeightPx) {
+        cover?.let {
+            ImageRequest.Builder(imagePlatformContext(context)).animePosterRequest(it, revision)
+                .softwareBitmap().size(imageWidthPx, imageHeightPx)
+                .placeholderMemoryCacheKey(cached?.cacheKey).crossfade(false).build()
+        }
     }
-    var retry by remember(entry.sourceId, entry.coverUrl) { mutableIntStateOf(0) }
-    val painter = key(entry.sourceId, entry.coverUrl, retry) {
-        rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onError = { latestOnError() }, onSuccess = {
-            val image = it.result.image
-            if (deliveredPainter == null) fadeFirstDelivery = it.result.dataSource != DataSource.MEMORY_CACHE && previousPoster == null
-            deliveredPainter = it.painter
-            decoded = image
-            latestOnReady(FeaturedPosterInfo(it.result.memoryCacheKey))
-        })
+    val token = remember(session, request) { Any() }
+    val currentToken by rememberUpdatedState(token)
+    val painter = if (cover == null || request == null) null else key(session, cover, revision) {
+        fun failed() {
+            // Resizing can start a second decode. A failure there never replaces
+            // the already delivered version of the same jacket.
+            if (token === currentToken && deliveredPainter == null) session.reject(cover, revision)
+        }
+        rememberAsyncImagePainter(request, contentScale = ContentScale.Fit,
+            onError = { failed() }, onSuccess = { result ->
+                val image = result.result.image
+                if (!mediaCoverUsable(image.width, image.height)) failed()
+                else if (token === currentToken && session.revision == revision && session.current(entry.posters) == cover) {
+                    if (deliveredPainter == null)
+                        fadeFirstDelivery = result.result.dataSource != DataSource.MEMORY_CACHE && cached == null
+                    deliveredPainter = result.painter
+                    decoded = image
+                    latestOnReady(FeaturedPosterInfo(cover, result.result.memoryCacheKey))
+                }
+            })
     }
-    val imageState by painter.state.collectAsState()
+    LaunchedEffect(session, cover) { if (cover == null) latestOnError() }
     val artwork = deliveredPainter ?: painter
-    val showPlaceholder = deliveredPainter == null && imageState.painter == null &&
-        (previousPoster == null || imageState != AsyncImagePainter.State.Empty)
     val colors = MaterialTheme.colorScheme
-    val artworkAlpha = key(entry.sourceId, entry.coverUrl) {
-        animateFloatAsState(if (deliveredPainter != null || previousPoster != null) 1f else 0f,
+    val artworkAlpha = key(session, cover) {
+        animateFloatAsState(if (deliveredPainter != null || cached != null) 1f else 0f,
             if (fadeFirstDelivery && motion && !solidCaption) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
             label = "featured-art-arrival")
     }
-    val hue = rememberAnimePosterTint(entry.coverUrl, entry.sourceId, decoded)
+    val hue = rememberAnimePosterTint(cover?.url.orEmpty(), cover?.sourceId, decoded)
     val reportTint by rememberUpdatedState(onTint)
-    LaunchedEffect(entry.key, hue) { hue?.let(reportTint) }
+    LaunchedEffect(entry.key, cover, hue) { hue?.let(reportTint) }
     val paperTarget = hue?.takeUnless { solidCaption }?.let {
         lerp(colors.surfaceContainerLow, it, .13f)
     } ?: colors.surfaceContainerLow
@@ -564,9 +588,12 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val short = frame.height < 184.dp * scale
     val provider = item.discoveryProvider?.let(::animeDiscoveryProviderLabel) ?: animeProviderName(entry.sourceId)
-    val description = listOf(entry.title, entry.caption, provider).filter(String::isNotBlank).joinToString("，")
-    val canResume = onResume != null && entry.continuation != null
-    val detail = entry.continuation?.takeIf { canResume }?.let { animeWatchLocation(it) }
+    val continuation = entry.continuation?.takeIf { onResume != null }
+    val location = remember(continuation) { continuation?.let { animeWatchLocation(it) } }
+    val partial = continuation?.resume?.takeIf { !it.completed && it.positionMs > 0L }
+    val description = listOfNotNull(entry.title, entry.caption, provider, location)
+        .filter(String::isNotBlank).joinToString("，")
+    val detail = location
         ?: listOfNotNull(
             primaryScore?.ratingCount?.takeIf { it > 0 }?.let { "${animeCompactCount(it.toLong())} 人评分" },
             item.popularity?.takeIf { it > 0L }?.let { "人气 ${animeCompactCount(it)}" },
@@ -586,16 +613,15 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
         verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(jacketWidth, jacketHeight).sceneArrival(arrival, 0, 8.dp)
             .clip(RoundedCornerShape(if (frame.compact) 9.dp else 13.dp)), contentAlignment = Alignment.Center) {
-            if (showPlaceholder) {
-                Spacer(Modifier.matchParentSize().background(colors.surfaceContainerHigh))
-                if (imageState is AsyncImagePainter.State.Error) {
-                    MotionIconButton(onClick = { retry++ }, modifier = Modifier.size(44.dp), enabled = enabled, tooltip = "重试封面") {
-                        Icon(Icons.Outlined.Refresh, "重试封面", Modifier.size(20.dp))
-                    }
-                } else Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
+            if (artwork == null) {
+                MediaCoverFallback(entry.title, MediaCoverSection.ANIME, credit = provider)
+                if (entry.posters.isNotEmpty()) MediaCoverRetry(Modifier.align(Alignment.BottomEnd), entry.title,
+                    enabled = enabled, onRetry = session::retry)
+            } else {
+                if (deliveredPainter == null) MediaCoverLoading()
+                Image(artwork, null, Modifier.matchParentSize().graphicsLayer { alpha = artworkAlpha.value },
+                    contentScale = ContentScale.Fit)
             }
-            Image(artwork, null, Modifier.matchParentSize().graphicsLayer { alpha = artworkAlpha.value },
-                contentScale = ContentScale.Fit)
         }
         Column(Modifier.weight(1f).sceneArrival(arrival, 1),
             verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else if (frame.compact) 6.dp else 9.dp)) {
@@ -611,8 +637,12 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
                     }.sizeIn(minWidth = 44.dp, minHeight = 40.dp), contentAlignment = Alignment.CenterStart) {
                     AnimeDiscoveryPrimaryScore(primaryScore, foreground = colors.onSurface, onScores = null)
                 }
-                val caption = if (primaryScore == null && (frame.compact || short))
-                    listOf(provider, entry.caption).filter(String::isNotBlank).joinToString(" · ") else entry.caption
+                val caption = when {
+                    partial != null && frame.height < 285.dp * scale -> "看至 ${animeTime(partial.positionMs)}"
+                    primaryScore == null && (frame.compact || short) ->
+                        listOf(provider, entry.caption).filter(String::isNotBlank).joinToString(" · ")
+                    else -> entry.caption
+                }
                 if (caption.isNotEmpty()) Text(caption, Modifier.weight(1f, fill = false).clearAndSetSemantics { },
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)

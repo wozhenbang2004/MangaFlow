@@ -60,6 +60,7 @@ import dev.mangaflow.anime.AnimeSearchGroup
 import dev.mangaflow.anime.AnimeSourceTitle
 import dev.mangaflow.anime.AnimeSourceResult
 import dev.mangaflow.anime.AnimeSubject
+import dev.mangaflow.anime.AnimeWatchProgress
 import dev.mangaflow.anime.AnimeUnifiedSearchState
 import dev.mangaflow.anime.canLoadMoreSearch
 import dev.mangaflow.anime.cloud.IndexState
@@ -71,6 +72,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.DesktopContextMenuArea
+import dev.mangaflow.ui.DesktopMenuAction
 import dev.mangaflow.ui.CompactSearchWorkLayout
 import dev.mangaflow.ui.MediaSearchDraft
 import dev.mangaflow.ui.SearchProviderLine
@@ -441,14 +443,32 @@ internal fun LazyListScope.animeSearchResults(
                 canonical?.tags.orEmpty().asSequence().map(String::trim).filter(String::isNotBlank).distinct().take(2).toList())
                 .joinToString(" · ")
         }
-        val versions = if (onBrowseVersions == null) group.sources else controller.currentVideoCandidates(group.sources)
+        val versions = controller.currentVideoCandidates(group.sources)
+        // Borrow artwork, never a source's subject ID or playback identity. An extension
+        // may have changed or disappeared since the search result was first published.
+        val posters = remember(canonical, versions) {
+            buildList<AnimeCover> {
+                addCover(canonical)
+                for (hit in versions) {
+                    if (size >= 3) break
+                    addCover(hit.coverUrl, hit.sourceId)
+                }
+            }
+        }
         val sources = remember(versions, providerNames) {
             versions.mapNotNull { hit -> providerNames[hit.sourceId]?.let { hit.sourceId to it } }.distinctBy { it.first }
         }
-        DesktopContextMenuArea(managed?.let { workActions.desktopMenu(it) }.orEmpty(), backdrop) {
+        val choose: (() -> Unit)? = if (onBrowseVersions == null || versions.isEmpty()) null else ({ onBrowseVersions(group) })
+        val commands: List<DesktopMenuAction> = if (!active || platformKind != PlatformKind.DESKTOP) emptyList() else buildList {
+            if (managed != null) addAll(workActions.desktopMenu(managed))
+            if (choose != null) add(DesktopMenuAction("查看 ${versions.size} 个版本", icon = Icons.Outlined.Public, onClick = choose))
+        }
+        DesktopContextMenuArea(commands, backdrop) {
             AnimeSearchWorkRow(subject, facts, original, sources, active, { onOpenGroup(group) },
                 if (matchingReference) "选择这部番剧" else "查看番剧详情",
-                managed?.let { { workActions.showSheet(it) } }, ratings, showSourceNames = twoColumns,
+                if (managed != null) ({ workActions.showSheet(managed) }) else choose, ratings, showSourceNames = twoColumns,
+                longClickLabel = if (managed != null) "番剧操作" else "选择番剧版本",
+                posters = posters, resumeProgress = entry?.resume,
                 versionCount = versions.size, catalogueResult = true,
                 resumeLabel = entry?.let {
                     val action = animeContinuationLabel(it, controller)
@@ -458,7 +478,7 @@ internal fun LazyListScope.animeSearchResults(
                 splitVersionFacts = splitVersionFacts, matchedQuery = search.query,
                 modifier = if (focusTarget != null && focusTarget.first == group.key)
                     Modifier.focusRequester(focusTarget.second) else Modifier,
-                onVersions = if (onBrowseVersions == null || versions.isEmpty()) null else ({ onBrowseVersions(group) }))
+                onVersions = choose)
         }
     }
     if (twoColumns) {
@@ -516,6 +536,9 @@ internal fun AnimeSearchWorkRow(
     onResume: (() -> Unit)? = null,
     splitVersionFacts: Boolean = false,
     matchedQuery: String = "",
+    posters: List<AnimeCover>? = null,
+    resumeProgress: AnimeWatchProgress? = null,
+    longClickLabel: String = "番剧操作",
     modifier: Modifier = Modifier,
     onVersions: (() -> Unit)? = null,
 ) {
@@ -526,10 +549,10 @@ internal fun AnimeSearchWorkRow(
         .motionPress(interaction, enabled = active, pressedScale = .985f)
         .combinedClickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = openLabel, onClick = onOpen, onLongClick = onLongClick,
-            onLongClickLabel = if (onLongClick == null) null else "番剧操作")
+            onLongClickLabel = longClickLabel.takeIf { onLongClick != null })
         .padding(horizontal = 4.dp, vertical = 8.dp)
     val identity: @Composable () -> Unit = {
-        Text(searchMatchText(subject.title, matchedQuery, colors.primary), style = animeWorkTitleStyle(),
+        Text(searchMatchText(subject.title.ifBlank { subject.originalTitle }, matchedQuery, colors.primary), style = animeWorkTitleStyle(),
             maxLines = 2, overflow = TextOverflow.Ellipsis)
         if (!original.isNullOrBlank()) Text(searchMatchText(original, matchedQuery, colors.primary),
             style = MaterialTheme.typography.bodySmall, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -546,7 +569,9 @@ internal fun AnimeSearchWorkRow(
                 Row(Modifier.background(colors.primary.copy(alpha = .09f), RoundedCornerShape(9.dp))
                     .padding(horizontal = 9.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp), tint = colors.primary)
+                    if (resumeProgress != null && !resumeProgress.completed && animeWatchFraction(resumeProgress) != null)
+                        AnimeWatchProgressMark(resumeProgress, completed = false, modifier = Modifier.clearAndSetSemantics { }, size = 16.dp)
+                    else Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp), tint = colors.primary)
                     Text(resumeLabel, Modifier.weight(1f, fill = false), maxLines = 2, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                         color = colors.primary)
@@ -591,8 +616,9 @@ internal fun AnimeSearchWorkRow(
     }
     if (catalogueResult) {
         CompactSearchWorkLayout(target, cover = {
-            AnimePoster(subject, if (LocalDensity.current.fontScale <= 1.4f) Modifier.size(72.dp, 108.dp)
-                else Modifier.size(54.dp, 81.dp))
+            val slot = if (LocalDensity.current.fontScale <= 1.4f) Modifier.size(72.dp, 108.dp) else Modifier.size(54.dp, 81.dp)
+            if (posters == null) AnimePoster(subject, slot)
+            else AnimePoster(posters, subject.title.ifBlank { subject.originalTitle }, slot)
         }, identity = identity, details = details, actions = versions,
             hasContinuation = onResume != null && resumeLabel != null, manyActions = sources.size > 2)
     } else {
@@ -652,16 +678,10 @@ private fun AnimeSearchVersionTrigger(
 
 /** Keep whichever artwork the visible work actually owns, including the native request context. */
 private fun animeSearchDisplaySubject(group: AnimeSearchGroup, controller: AnimeController): AnimeSubject? {
-    val subject = group.subject
-    if (subject != null && subject.coverUrl.isNotBlank()) return subject
-    val cover = group.sources.firstOrNull { it.coverUrl.isNotBlank() }
-    if (subject != null) return if (cover == null) subject else subject.copy(
-        coverUrl = cover.coverUrl, externalIds = subject.externalIds + ("native-source" to cover.sourceId))
+    group.subject?.let { return it }
     val primary = group.sources.firstOrNull() ?: return null
     return controller.sourceSubject(primary).copy(
-        coverUrl = cover?.coverUrl.orEmpty(),
         episodeCount = group.sources.mapNotNull { it.episodeCount?.takeIf { count -> count > 0 } }.distinct().singleOrNull(),
-        externalIds = primary.externalIds + ("native-source" to (cover?.sourceId ?: primary.sourceId)),
     )
 }
 

@@ -202,7 +202,7 @@ internal fun AnimeDesktopLibraryPreview(entry: AnimeLibraryEntry, subjectRecords
             item(key = "work") {
                 Row(Modifier.fillMaxWidth().padding(bottom = 7.dp), horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    AnimePoster(subject, Modifier.size(88.dp, 132.dp))
+                    AnimePoster(entry, Modifier.size(88.dp, 132.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(subject.title, Modifier.semantics { heading() }, style = animeWorkTitleStyle(large = true),
                             maxLines = 3, overflow = TextOverflow.Ellipsis)
@@ -292,7 +292,7 @@ internal fun AnimeEpisodeHistorySheet(
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 val poster = Modifier.width(38.dp).height(54.dp)
-                if (cover != null) cover(poster) else AnimePoster(entry.subject, poster)
+                if (cover != null) cover(poster) else AnimePoster(entry, poster)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("逐集观看记录", style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.semantics { heading() })

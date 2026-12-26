@@ -4,7 +4,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.gestures.snapping.SnapPosition
@@ -23,18 +23,15 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
@@ -44,18 +41,12 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
-import coil3.decode.DataSource
-import coil3.request.ImageRequest
-import coil3.request.crossfade
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.anime.AnimeLibraryEntry
-import dev.mangaflow.anime.canonicalBangumiId
-import dev.mangaflow.anime.canonicalDoubanId
-import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.DesktopContextMenuArea
+import dev.mangaflow.ui.DesktopMenuAction
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -107,7 +98,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val wide = maxWidth >= 600.dp * scale
-        val phone = !wide && platformKind == PlatformKind.ANDROID
+        val phone = !wide && platformKind != PlatformKind.DESKTOP
         val gap = if (wide) 14.dp else 10.dp
         val targetWidth = (if (wide) 200.dp else 264.dp) * scale
         val across = ((maxWidth + gap) / (targetWidth + gap)).toInt().coerceAtLeast(1)
@@ -153,9 +144,16 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
                 horizontalArrangement = Arrangement.spacedBy(gap), contentPadding = PaddingValues(bottom = 3.dp)) {
                 items(entries, key = { it.subject.id }) { entry ->
                     Box(Modifier.width(cardWidth)) {
-                        AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide, solo = wide && entries.size == 1,
-                            reflow = cardWidth < 220.dp * scale, onEpisodeHistory = { onEpisodeHistory(entry) },
-                            onResume = { onResume(entry) })
+                        val action = continuationLabel(entry)
+                        val commands = if (active && platformKind == PlatformKind.DESKTOP) listOf(
+                            DesktopMenuAction(action, icon = Icons.Filled.PlayArrow) { onResume(entry) },
+                            DesktopMenuAction("逐集观看记录", icon = Icons.Outlined.History) { onEpisodeHistory(entry) },
+                        ) else emptyList()
+                        DesktopContextMenuArea(commands) {
+                            AnimeDiscoveryResumeCard(entry, action, active, wide, solo = wide && entries.size == 1,
+                                reflow = cardWidth < 220.dp * scale, onEpisodeHistory = { onEpisodeHistory(entry) },
+                                onResume = { onResume(entry) })
+                        }
                     }
                 }
             }
@@ -163,7 +161,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, active: Boolean,
     wide: Boolean, solo: Boolean, reflow: Boolean, onEpisodeHistory: () -> Unit, onResume: () -> Unit) {
@@ -175,8 +173,9 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
     val motion = LocalMotionEnabled.current
     val title = entry.subject.title.ifBlank { entry.subject.originalTitle.ifBlank { "未命名番剧" } }
     val click = Modifier.fillMaxWidth().clip(RoundedCornerShape(if (wide) 12.dp else 16.dp))
-        .clickable(interactionSource = interaction, indication = null,
-            enabled = active, role = Role.Button, onClickLabel = action, onClick = onResume)
+        .combinedClickable(interactionSource = interaction, indication = null,
+            enabled = active, role = Role.Button, onClickLabel = action, onClick = onResume,
+            onLongClickLabel = "逐集观看记录", onLongClick = onEpisodeHistory)
         .motionPress(interaction, enabled = active, pressedScale = .985f)
     val historyButton: @Composable () -> Unit = {
         MotionIconButton(onClick = onEpisodeHistory, enabled = active, modifier = Modifier.size(44.dp),
@@ -211,7 +210,7 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
         }
         return
     }
-    if (!wide && platformKind == PlatformKind.ANDROID) {
+    if (!wide && platformKind != PlatformKind.DESKTOP) {
         val savedEpisode = animeWatchedEpisodeName(entry, progress)
         val position = animeWatchPosition(progress)
         Row(click.background(colors.surfaceContainerLow).semantics(mergeDescendants = true) {
@@ -332,58 +331,6 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
 
 @Composable
 private fun AnimeResumePoster(entry: AnimeLibraryEntry, title: String, modifier: Modifier, wide: Boolean) {
-    val subject = entry.subject
-    val detail = entry.catalogDetail?.takeIf { it.subject.id == subject.id }
-    val candidates = remember(subject, detail?.subject, entry.nativeMetadata, detail?.metadataSubject, entry.metadataAutoMatchDisabled) {
-        val linked = if ("native-source" in subject.externalIds || subject.canonicalDoubanId() != null)
-            entry.nativeMetadata ?: detail?.metadataSubject?.takeUnless { entry.metadataAutoMatchDisabled }
-        else null
-        listOfNotNull(subject, detail?.subject, linked?.takeIf { it.canonicalBangumiId() != null })
-            .filter { it.coverUrl.isNotBlank() }.map { it.coverUrl to animePosterSourceId(it) }.distinct()
-    }
-    var selection by remember(candidates) { mutableIntStateOf(0) }
-    var imageVisible by remember(candidates) { mutableStateOf(false) }
-    var freshImage by remember(candidates) { mutableStateOf(false) }
-    val access = LocalGlassAccessibilitySettings.current
-    val fade = LocalMotionEnabled.current && !access.increaseContrast && !access.reduceTransparency
-    val imageAlpha = key(candidates) {
-        animateFloatAsState(if (imageVisible) 1f else 0f,
-            if (fade && freshImage) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
-            label = "resume-art-arrival")
-    }
-    val colors = MaterialTheme.colorScheme
-    val initial = remember(title) { title.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() }
-    Box(modifier.clearAndSetSemantics { }
-        .clip(RoundedCornerShape(if (wide) 11.dp else 9.dp)).background(colors.secondaryContainer), contentAlignment = Alignment.Center) {
-        val placeholder by remember(imageAlpha) { derivedStateOf { imageAlpha.value < 1f } }
-        if (placeholder) Box(Modifier.matchParentSize().graphicsLayer { alpha = 1f - imageAlpha.value },
-            contentAlignment = Alignment.Center) {
-            if (initial != null) Text(initial, style = animeWorkTitleStyle(large = true), color = colors.onSecondaryContainer,
-                maxLines = 1)
-            else Icon(Icons.Outlined.Movie, null, Modifier.size(22.dp), tint = colors.onSecondaryContainer)
-        }
-        val index = selection
-        candidates.getOrNull(index)?.let { (url, source) ->
-            val context = LocalMangaContext.current
-            val request = remember(context, source, url) {
-                ImageRequest.Builder(imagePlatformContext(context)).animeArtwork(url, source).crossfade(false).build()
-            }
-            key(request) {
-                AsyncImage(request, null, Modifier.fillMaxSize().graphicsLayer { alpha = imageAlpha.value }, contentScale = ContentScale.Crop,
-                    alignment = if (wide) BiasAlignment(0f, -.56f) else Alignment.Center,
-                    onSuccess = {
-                        if (selection == index) {
-                            if (!imageVisible) freshImage = it.result.dataSource != DataSource.MEMORY_CACHE
-                            imageVisible = true
-                        }
-                    },
-                    onError = {
-                        if (selection == index) {
-                            imageVisible = false
-                            selection = index + 1
-                        }
-                    })
-            }
-        }
-    }
+    AnimeCoverImage(rememberLibraryPosters(entry), title, modifier.clearAndSetSemantics { }
+        .clip(RoundedCornerShape(if (wide) 11.dp else 9.dp)), fade = true)
 }

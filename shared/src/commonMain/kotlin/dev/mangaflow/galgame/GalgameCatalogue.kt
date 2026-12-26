@@ -184,31 +184,56 @@ internal fun rememberGalCatalogue(
     return GalCatalogResults(sourceList, groups, feeds, pending, suggestions, ::retryDiscover, ::forget)
 }
 
-private class GalCardCache {
-    var previous = emptyMap<String, Pair<GalCatalogGroup, GalGame>>()
+internal data class GalCatalogCard(
+    val game: GalGame,
+    val images: GalCoverImages,
+    val editions: Int,
+    val quickLaunch: GalGame?,
+    val providerCount: Int,
+)
+
+internal class GalCatalogCards(cards: List<GalCatalogCard>) {
+    val games = cards.map(GalCatalogCard::game)
+    val byId = cards.associateBy { it.game.id }
 }
 
-/** Each source may arrive separately. Only remap new or merged works, without repeating
- * alias normalization and library identity lookups for unchanged origins. */
+private class GalCardCache {
+    var previous = emptyMap<String, Pair<GalCatalogGroup, GalCatalogCard>>()
+}
+
+private fun GalCatalogGroup.card(lookup: GalGameLibrary.DiscoveryLookup): GalCatalogCard {
+    val records = if (origins.none(lookup::mayContain)) emptyList() else
+        origins.flatMap(lookup::editions).distinctBy(GalGame::id).filterNot(GalGame::hidden)
+    val installed = records.filter { it.isListedGalEdition(currentGalDownloadPlatform) }
+    // Never promote a different provider's matching VNDB ID straight to a launch shortcut.
+    // A second version, including one awaiting configuration, must always expose the picker.
+    val shortcut = installed.singleOrNull()?.takeIf { local ->
+        local.hasGalLaunchTarget() && origins.any { it.source == local.onlineSource && it.pageUrl == local.onlinePage }
+    }
+    val images = galCoverImages(main, origins, records.singleOrNull())
+    val favorite = records.any(GalGame::favorite) &&
+        origins.any { lookup.entry(it)?.let { entry -> !entry.hidden && entry.favorite } == true }
+    val game = stageGame(images, favorite)
+    val providers = if (origins.size == 1) 1 else origins.distinctBy(GalOnlineGame::source).size
+    return GalCatalogCard(game, images, installed.size, shortcut, providers)
+}
+
+/** Only project new or merged works when another provider finishes. All library associations
+ * use the already indexed snapshot; the catalogue holds no painters or installation checks. */
 @Composable
 internal fun rememberGalCatalogCards(
     groups: List<GalCatalogGroup>, lookup: GalGameLibrary.DiscoveryLookup, scope: Any, term: String,
-): List<GalGame> {
+): GalCatalogCards {
     val cache = remember(scope, term, lookup) { GalCardCache() }
     val cards = remember(groups, cache) {
         groups.map { group ->
             val known = cache.previous[group.id]
-            if (known != null && known.first == group) known
-            else {
-                val game = group.stageGame()
-                val favorite = group.origins.any { lookup.entry(it)?.favorite == true }
-                group to if (favorite) game.copy(favorite = true) else game
-            }
+            if (known != null && known.first == group) known else group to group.card(lookup)
         }
     }
     val indexed = remember(cards) { cards.associateBy { it.first.id } }
     SideEffect { cache.previous = indexed }
-    return remember(cards) { cards.map { it.second } }
+    return remember(cards) { GalCatalogCards(cards.map { it.second }) }
 }
 
 // Only lightweight anchors live beyond the visible search. A retained LazyGridState would also

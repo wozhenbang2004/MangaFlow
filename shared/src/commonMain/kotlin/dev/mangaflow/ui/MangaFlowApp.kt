@@ -2580,6 +2580,11 @@ private fun MangaFlowContent(
                         val interactive = visibleVisit && !currentBack.gesturing && !currentBack.completed
                         CopyExploreScreen(
                             controller = model.copyExplore, repository = model.repository,
+                            history = if (restrictedMode) emptyList() else ordinaryHistory,
+                            onContinue = { record ->
+                                if (interactive && !restrictedMode && model.library.progressFor(record.manga.id) == record)
+                                    model.continueReading(record)
+                            },
                             findRequest = copyFindRequest,
                             onNestedBack = { copyLayerBack = it },
                             active = interactive,

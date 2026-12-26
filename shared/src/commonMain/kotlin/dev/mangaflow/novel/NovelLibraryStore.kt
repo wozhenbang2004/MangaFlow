@@ -237,6 +237,13 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
+    // A catalogue card is less complete than an opened edition. Check under
+    // the writer lock so a concurrent save or follow keeps the richer entry.
+    suspend fun addFromCatalogue(book: NovelBook) = change { before ->
+        if (before.saved.any { it.key == book.key }) before
+        else before.copy(saved = listOf(book) + before.saved)
+    }
+
     suspend fun setSaved(book: NovelBook, saved: Boolean) = change { before ->
         if (saved) {
             val entries = before.saved

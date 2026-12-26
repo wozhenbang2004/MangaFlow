@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.typography.MangaFontScene
 import dev.mangaflow.ui.motion.MotionBottomSheet
@@ -54,15 +55,15 @@ import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.platform.showPlatformMessage
 
+internal fun copyMediaName(context: PlatformContext, title: String, label: String = "作品名") {
+    val copied = copyText(context, label, title)
+    showPlatformMessage(context, if (copied) "已复制$label" else "复制失败，可在作品资料中选中文字")
+}
+
 @Composable
 private fun rememberCopyTitle(title: String, label: String = "作品名"): () -> Unit {
     val context = LocalMangaContext.current
-    return remember(context, title, label) {
-        {
-            val copied = copyText(context, label, title)
-            showPlatformMessage(context, if (copied) "已复制$label" else "复制失败，可在作品资料中选中文字")
-        }
-    }
+    return remember(context, title, label) { { copyMediaName(context, title, label) } }
 }
 
 @Composable

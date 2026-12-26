@@ -47,6 +47,7 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.CornerRadius
@@ -60,6 +61,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -363,7 +366,9 @@ internal fun AnimeLibrary(
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val split = !state.libraryReadUnavailable && maxWidth >= 825.dp * scale && maxHeight >= 385.dp * scale
         val previewWidth = (minOf(maxWidth, 1400.dp) * .43f).coerceIn(330.dp, 516.dp * scale)
-        val compactFilters = (if (split) maxWidth - previewWidth - 20.dp else maxWidth) < 440.dp * scale
+        val listWidth = if (split) minOf(maxWidth, 1400.dp) - previewWidth - 20.dp else minOf(maxWidth, MangaLayout.ListWidth)
+        val compactFilters = listWidth < 440.dp * scale
+        val rowWidth = (listWidth - 28.dp).coerceAtLeast(0.dp)
         val preview = if (split) remember(entries, viewState.previewId, viewState.previewEpisode, perEpisode, continuation) {
             entries.firstOrNull { it.subject.id == viewState.previewId &&
                 (!perEpisode || it.resume?.episodeId == viewState.previewEpisode) } ?: continuation ?: entries.firstOrNull()
@@ -506,7 +511,7 @@ internal fun AnimeLibrary(
                                     onActivate = ({ onResume(continuation) }).takeIf { split },
                                     modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
                                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null),
-                                    featured = !split, active = contentActive,
+                                    featured = !split, active = contentActive, rowWidth = rowWidth,
                                     previewSelected = if (split) preview?.subject?.id == continuation.subject.id else null,
                                     onManage = { selectedEpisode = null; entryPresent = true; selectedId = continuation.subject.id })
                             }
@@ -606,6 +611,7 @@ internal fun AnimeLibrary(
                                             selectedId = entry.subject.id
                                         },
                                         showRatings = !showingHistory && !split, active = contentActive, historyPlayback = historyPlayback,
+                                        rowWidth = rowWidth,
                                         historySource = historyRecord?.let { queue.source(entry.subject.id, it, state) },
                                         hiddenResume = historyRecord != null && history.owners[entry.subject.id]?.resume == historyRecord &&
                                             historyRecord.updatedAt <=
@@ -703,11 +709,18 @@ internal fun AnimeLibraryWorkRow(
     onActivate: (() -> Unit)? = null,
     hiddenResume: Boolean = false,
     historySource: String? = null,
+    rowWidth: Dp = MangaLayout.ListWidth,
 ) {
     val colors = MaterialTheme.colorScheme
     val resume = entry.resume
     val interaction = remember(entry.subject.id) { MutableInteractionSource() }
     val shape = RoundedCornerShape(if (featured) 22.dp else 14.dp)
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val stackActions = onManage != null && onHistory != null && rowWidth < 302.dp * scale
+    val buttons = if (stackActions) 1 else (if (onManage != null) 1 else 0) + (if (onHistory != null) 1 else 0)
+    val textRoom = rowWidth - 44.dp * buttons - 20.dp
+    val includePoster = textRoom >= 62.dp + 106.dp * scale
+    val prominent = featured && textRoom >= 82.dp + 128.dp * scale
     val location = remember(entry.subject.id, entry.catalogDetail, resume) {
         resume?.let { animeWatchLocation(entry, it) }
     }
@@ -725,29 +738,46 @@ internal fun AnimeLibraryWorkRow(
             else -> Modifier
         }),
         verticalAlignment = Alignment.CenterVertically) {
-        val keyboard = if (onActivate == null) Modifier else Modifier
-            .onFocusChanged { if (it.isFocused && active && previewSelected == false) onOpen() }
-            .onPreviewKeyEvent { event ->
-                if (active && event.key == Key.Enter && !event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed) {
+        var rowFocused by remember(entry.subject.id) { mutableStateOf(false) }
+        val keyboard = Modifier.onFocusChanged {
+            rowFocused = it.isFocused
+            if (it.isFocused && active && previewSelected == false) onOpen()
+        }.onPreviewKeyEvent { event ->
+            if (!active || !rowFocused || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed) false
+            else when {
+                onManage != null && (event.key == Key.Menu || event.key == Key.F10 && event.isShiftPressed) -> {
+                    if (event.type == KeyEventType.KeyDown) onManage()
+                    true
+                }
+                onActivate != null && event.key == Key.Enter -> {
                     if (event.type == KeyEventType.KeyUp) onActivate()
                     true
-                } else false
+                }
+                else -> false
             }
-        Row(Modifier.weight(1f).clip(shape).then(keyboard).motionPress(interaction, enabled = active, pressedScale = .99f)
+        }
+        Row(Modifier.weight(1f).clip(shape).then(keyboard).catalogueRowFeedback(interaction)
+            .motionPress(interaction, enabled = active, pressedScale = .99f)
             .combinedClickable(enabled = active, interactionSource = interaction, indication = null,
                 role = if (previewSelected == null) Role.Button else Role.Tab,
                 onClickLabel = if (previewSelected == null) actionLabel else "预览这部番剧", onClick = onOpen,
                 onDoubleClick = onActivate,
                 onLongClickLabel = if (onManage != null) "管理番剧" else null, onLongClick = onManage)
-            .then(if (previewSelected == null) Modifier else Modifier.semantics { selected = previewSelected })
+            .then(if (previewSelected == null) Modifier else Modifier.semantics {
+                selected = previewSelected
+                if (active && onActivate != null) customActions = listOf(CustomAccessibilityAction(actionLabel) {
+                    onActivate()
+                    true
+                })
+            })
             .padding(start = if (featured) 8.dp else 4.dp, end = 4.dp,
                 top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (featured) {
+            if (prominent) {
                 // Only the lead poster supplies pixels to its own play lens.
                 val artwork = rememberHazeState()
                 Box(Modifier.size(70.dp, 105.dp), contentAlignment = Alignment.BottomEnd) {
-                    AnimePoster(entry.subject, Modifier.fillMaxSize().mangaHazeSource(artwork))
+                    AnimePoster(entry, Modifier.fillMaxSize().mangaHazeSource(artwork))
                     LiquidGlassSurface(artwork, Modifier.padding(4.dp).size(28.dp),
                         cornerRadius = 14.dp, role = GlassSurfaceRole.ARTWORK,
                         trackPointer = true, elevation = 0.dp, preferSource = true,
@@ -755,11 +785,11 @@ internal fun AnimeLibraryWorkRow(
                         Icon(Icons.Outlined.PlayArrow, null, Modifier.align(Alignment.Center).size(19.dp))
                     }
                 }
-            } else AnimePoster(entry.subject, Modifier.size(50.dp, 75.dp))
+            } else if (includePoster) AnimePoster(entry, Modifier.size(50.dp, 75.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 if (featured) Text(actionLabel, style = MaterialTheme.typography.labelMedium,
                     color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(entry.subject.title, style = animeWorkTitleStyle(large = featured),
+                Text(entry.subject.title.ifBlank { entry.subject.originalTitle }, style = animeWorkTitleStyle(large = prominent),
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (location != null && resume != null) {
                     Text(location, style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
@@ -782,17 +812,20 @@ internal fun AnimeLibraryWorkRow(
                 if (showRatings) AnimeSubjectRatings(entry.subject, enabled = active)
             }
         }
-        if (onHistory != null) {
-            val historyLabel = if (hiddenResume) "已从继续观看隐藏，查看逐集记录并恢复" else "逐集观看记录"
-            MotionIconButton(onClick = onHistory, enabled = active, modifier = Modifier.size(44.dp), tooltip = historyLabel) {
-                if (hiddenResume) Icon(Icons.Outlined.VisibilityOff, historyLabel, Modifier.size(20.dp), tint = colors.primary)
-                else HistoryActionIcon(active = false, description = historyLabel, modifier = Modifier.size(20.dp))
+        val actions: @Composable () -> Unit = {
+            if (onHistory != null) {
+                val historyLabel = if (hiddenResume) "已从继续观看隐藏，查看逐集记录并恢复" else "逐集观看记录"
+                MotionIconButton(onClick = onHistory, enabled = active, modifier = Modifier.size(44.dp), tooltip = historyLabel) {
+                    if (hiddenResume) Icon(Icons.Outlined.VisibilityOff, historyLabel, Modifier.size(20.dp), tint = colors.primary)
+                    else HistoryActionIcon(active = false, description = historyLabel, modifier = Modifier.size(20.dp))
+                }
+            }
+            if (onManage != null) MotionIconButton(onClick = onManage, enabled = active,
+                modifier = Modifier.size(44.dp), tooltip = "管理这部番剧") {
+                Icon(Icons.Outlined.MoreHoriz, "管理番剧", Modifier.size(19.dp))
             }
         }
-        if (onManage != null) MotionIconButton(onClick = onManage, enabled = active,
-            modifier = Modifier.size(44.dp), tooltip = "管理这部番剧") {
-            Icon(Icons.Outlined.MoreHoriz, "管理番剧", Modifier.size(19.dp))
-        }
+        if (stackActions) Column { actions() } else actions()
     }
 }
 
@@ -844,7 +877,7 @@ private fun AnimeLibraryEntryPanel(entry: AnimeLibraryEntry?, controller: AnimeC
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.width(54.dp), contentAlignment = Alignment.CenterStart) {
                         MotionSwap(section == 0, Modifier.size(44.dp, 62.dp)) { root ->
-                            if (root) AnimePoster(shown.subject, Modifier.width(42.dp).height(62.dp))
+                            if (root) AnimePoster(shown, Modifier.width(42.dp).height(62.dp))
                             else MotionIconButton(onClick = { section = 0 }, modifier = Modifier.size(44.dp), tooltip = "返回管理") {
                                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
                             }

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,14 +37,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.MediaCoverRetry
 import dev.mangaflow.ui.SearchProviderLine
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -189,7 +189,7 @@ private fun GalMatchRow(candidate: GalOnlineGame, chosen: Boolean, onChoose: () 
             .clickable(interaction, indication = null, role = Role.Button, onClick = onChoose)
             .motionPress(interaction, pressedScale = .99f).padding(7.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            GalRecordPreview(candidate.cover, "条目封面", Modifier.size(52.dp, 72.dp), alternative = candidate.artwork)
+            GalOnlineThumb(candidate, Modifier.size(52.dp, 72.dp).clip(RoundedCornerShape(8.dp)))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(candidate.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val facts = listOfNotNull(candidate.released, candidate.info.developer,
@@ -214,20 +214,16 @@ private fun GalMatchRow(candidate: GalOnlineGame, chosen: Boolean, onChoose: () 
 }
 
 @Composable
-internal fun GalRecordPreview(model: String?, label: String, modifier: Modifier, alternative: String? = null) {
+internal fun GalRecordPreview(model: String?, label: String, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
-    var failed by remember(model, alternative) { mutableStateOf(false) }
-    val preview = if (!failed && !model.isNullOrBlank()) model else alternative?.takeUnless { it == model || it.isBlank() }
+    // These are independent editor fields. Never present the other field as the current URL.
+    val image = remember(model) { GalCoverState(GalCoverImages(model, null), wide = false) }
     Box(modifier.clip(RoundedCornerShape(8.dp)).background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
-        var unavailable by remember(preview) { mutableStateOf(false) }
-        if (preview == null || unavailable) {
-            val missing = if (model.isNullOrBlank() && alternative.isNullOrBlank()) "未设置" else "加载失败"
-            Icon(Icons.Outlined.SportsEsports, "$label$missing", Modifier.size(21.dp), tint = colors.onSurfaceVariant)
-        } else {
-            AsyncImage(model = preview, contentDescription = label, contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize(), onError = {
-                    if (preview == model) failed = true else unavailable = true
-                })
+        when {
+            model.isNullOrBlank() -> Icon(Icons.Outlined.SportsEsports, "${label}未设置",
+                Modifier.size(21.dp), tint = colors.onSurfaceVariant)
+            image.source == null -> MediaCoverRetry(title = label, onRetry = image::retry)
+            else -> GalCoverPicture(image, label, Modifier.semantics { contentDescription = label }, contentScale = ContentScale.Fit)
         }
     }
 }

@@ -74,7 +74,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.StarOutline
@@ -147,6 +146,7 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.rememberAsyncImagePainter
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import dev.chrisbanes.haze.HazeInput
@@ -672,9 +672,9 @@ private fun DesktopFeaturedSpread(
                 Box(Modifier.size(w, w / ratio).mangaSharedCover(manga.id, placement)
                     .mangaCoverCard(9.dp, shadowRadius = 12.dp).background(colors.surfaceVariant),
                     contentAlignment = Alignment.Center) {
-                    if (!artwork.ready) Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(26.dp),
-                        tint = colors.onSurfaceVariant)
-                    Image(artwork.painter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    if (artwork.ready || artwork.hasPreview)
+                        Image(artwork.painter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    else FeaturedCoverFallback(manga, artwork, enabled)
                 }
             }
         }
@@ -736,7 +736,23 @@ internal data class FeaturedArtwork(
     val ready: Boolean,
     val hasPreview: Boolean = false,
     val immediateArrival: Boolean = false,
+    val failed: Boolean = false,
+    val retry: (() -> Unit)? = null,
 )
+
+@Composable
+internal fun FeaturedCoverFallback(manga: Manga, artwork: FeaturedArtwork, allowRetry: Boolean) {
+    if (!artwork.failed) {
+        MediaCoverLoading()
+        return
+    }
+    MediaCoverFallback(manga.title, MediaCoverSection.MANGA, credit = manga.authors.firstOrNull(String::isNotBlank).orEmpty())
+    if (artwork.retry != null && allowRetry) BoxWithConstraints(Modifier.fillMaxSize()) {
+        if (maxWidth >= 86.dp && maxHeight >= 126.dp) {
+            MediaCoverRetry(Modifier.align(Alignment.BottomEnd), manga.title, onRetry = artwork.retry)
+        }
+    }
+}
 
 private val emptyArtwork = ColorPainter(Color.Transparent)
 
@@ -781,7 +797,10 @@ internal fun rememberFeaturedArtwork(
     val context = LocalContext.current
     val motion = LocalMotionEnabled.current && animateDecode
     val identity = sourceIdentity ?: mangaCoverIdentity(manga, repository)
-    if (identity.url.isBlank()) return FeaturedArtwork(emptyArtwork, ready = false)
+    if (identity.url.isBlank()) return FeaturedArtwork(emptyArtwork, ready = false, failed = true)
+    var revision by remember(manga.id, identity) { mutableStateOf(0) }
+    val attempted = revision
+    var failed by remember(manga.id, identity, attempted) { mutableStateOf(false) }
     var decoded by remember(manga.id, identity) { mutableStateOf<Image?>(null) }
     var deliveredPainter by remember(manga.id, identity) { mutableStateOf<Painter?>(null) }
     var previewShown by remember(manga.id, identity) { mutableStateOf(false) }
@@ -803,30 +822,51 @@ internal fun rememberFeaturedArtwork(
         val cache = SingletonImageLoader.get(platformContext).memoryCache
         val value = cache?.get(MemoryCache.Key("featured-cover:" + identity.cacheKey))
             ?: cache?.get(MemoryCache.Key("manga-cover:" + identity.cacheKey))
-        value?.image?.asPainter(platformContext)
+        value?.image?.takeIf { mediaCoverUsable(it.width, it.height) }?.asPainter(platformContext)
     }
     if (!requestEnabled && !animateDecode && decoded == null)
         return FeaturedArtwork(cached ?: emptyArtwork, ready = false, hasPreview = cached != null)
-    val request = remember(context, manga.id, manga.coverUrl, manga.sourceUrl, repository, identity, imageWidthPx, imageHeightPx, motion) {
+    val request = remember(context, manga.id, manga.coverUrl, manga.sourceUrl, repository, identity, imageWidthPx,
+        imageHeightPx, motion, attempted) {
         ImageRequest.Builder(imagePlatformContext(context)).data(identity.url)
             .sourceNetwork(dev.mangaflow.data.SourceKeys.decodeManga(manga.id).sourceId).softwareBitmap()
             .size(imageWidthPx, imageHeightPx)
             .memoryCacheKey("featured-cover:" + identity.cacheKey)
-            .placeholderMemoryCacheKey("manga-cover:" + identity.cacheKey)
+            .apply {
+                if (attempted == 0) placeholderMemoryCacheKey("manga-cover:" + identity.cacheKey)
+                else {
+                    memoryCachePolicy(CachePolicy.WRITE_ONLY)
+                    diskCachePolicy(CachePolicy.WRITE_ONLY)
+                }
+            }
             .diskCacheKey(identity.cacheKey)
             .httpHeaders(NetworkHeaders.Builder().apply {
                 identity.headers.forEach { (name, value) -> set(name, value) }
             }.build()).crossfade(if (motion) MangaMotion.Quick else 0).build()
     }
     // The peek and fitted poster share one bounded Coil decode and the original request headers.
-    val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = {
-        if (!animateDecode) {
-            if (deliveredPainter == null) immediateArrival = cached != null || previewShown || it.result.dataSource == DataSource.MEMORY_CACHE
-            deliveredPainter = it.painter
-        }
-        decoded = it.result.image
-        latestOnReady()
-    })
+    val painter = key(manga.id, identity, attempted) {
+        rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = { success ->
+            val image = success.result.image
+            if (!mediaCoverUsable(image.width, image.height)) {
+                failed = true
+            } else {
+                failed = false
+                if (deliveredPainter == null)
+                    immediateArrival = cached != null || previewShown || success.result.dataSource == DataSource.MEMORY_CACHE
+                deliveredPainter = success.painter
+                decoded = image
+                latestOnReady()
+            }
+        }, onError = { failed = true })
+    }
+    if (failed) {
+        val retained = deliveredPainter ?: cached
+        return FeaturedArtwork(retained ?: emptyArtwork, ready = decoded != null, hasPreview = retained != null,
+            immediateArrival = true, failed = true, retry = {
+                if (failed && revision == attempted) revision++
+            })
+    }
     if (animateDecode) return FeaturedArtwork(painter, decoded != null)
     val imageState by painter.state.collectAsState()
     val preview = cached != null || imageState.painter != null
@@ -989,7 +1029,7 @@ private fun EditorialSpread(
                     if (artwork.ready || artwork.hasPreview)
                         Image(artwork.painter, null, Modifier.fillMaxSize().graphicsLayer { alpha = artworkArrival.value },
                             contentScale = ContentScale.Fit)
-                    else Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(26.dp), tint = muted)
+                    else FeaturedCoverFallback(selected, artwork, active)
                 }
             }
         }
@@ -1407,10 +1447,10 @@ private fun FeaturedManga(
                 }
             }.mangaSharedCover(manga.id, "discovery-featured").clip(RoundedCornerShape(16.dp)),
                 contentAlignment = Alignment.Center) {
-                if (!artwork.ready) Icon(Icons.AutoMirrored.Outlined.MenuBook, null,
-                    tint = ink.copy(alpha = .22f), modifier = Modifier.size(28.dp))
-                Image(painter, contentDescription = null, modifier = Modifier.matchParentSize(),
-                    contentScale = if (motion) travelingPoster else if (settled) ContentScale.Fit else ContentScale.Crop)
+                if (artwork.ready || artwork.hasPreview)
+                    Image(painter, contentDescription = null, modifier = Modifier.matchParentSize(),
+                        contentScale = if (motion) travelingPoster else if (settled) ContentScale.Fit else ContentScale.Crop)
+                else FeaturedCoverFallback(manga, artwork, settled && acceptsTap)
             }
             val titleSize = when {
                 !inlineInformation -> 18.sp

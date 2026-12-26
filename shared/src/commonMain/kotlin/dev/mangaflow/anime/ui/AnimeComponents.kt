@@ -32,7 +32,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -45,7 +44,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import coil3.Image
 import coil3.request.ImageRequest
 import dev.mangaflow.anime.*
@@ -58,10 +56,7 @@ import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
-import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.normalizeNfkc
-import dev.mangaflow.platform.imagePlatformContext
-import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.FeaturedCoverColors
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import kotlinx.coroutines.Dispatchers
@@ -202,10 +197,6 @@ internal fun ImageRequest.Builder.animeArtwork(url: String, sourceId: String?): 
     return this
 }
 
-@Composable
-internal fun AnimePoster(subject: AnimeSubject, modifier: Modifier = Modifier) =
-    AnimePoster(subject.coverUrl, modifier, animePosterSourceId(subject))
-
 /** A programme title keeps its own typeface in the catalogue, library and search results. */
 @Composable
 internal fun animeWorkTitleStyle(large: Boolean = false): TextStyle =
@@ -228,41 +219,6 @@ internal fun rememberAnimePosterTint(url: String, source: String?, image: Image?
         }
     }
     return hue
-}
-
-@Composable
-internal fun AnimePoster(
-    url: String, modifier: Modifier = Modifier, sourceId: String? = null,
-    fallbackUrl: String? = null, title: String? = null,
-    contentScale: ContentScale = ContentScale.Crop,
-) {
-    val alternate = fallbackUrl?.takeIf { it.isNotBlank() && it != url }
-    var imageUrl by remember(url, alternate, sourceId) { mutableStateOf(url.ifBlank { alternate.orEmpty() }) }
-    var unavailable by remember(imageUrl, sourceId) { mutableStateOf(imageUrl.isBlank()) }
-    Box(modifier.mangaCoverCard(10.dp, shadowRadius = 6.dp).background(MaterialTheme.colorScheme.surfaceContainerLow),
-        contentAlignment = Alignment.Center) {
-        if (unavailable && !title.isNullOrBlank()) {
-            Text(title, Modifier.padding(8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
-                style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        } else {
-            Icon(Icons.Outlined.Tv, null, Modifier.size(24.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .3f))
-        }
-        if (imageUrl.isNotBlank()) key(sourceId, imageUrl) {
-            val context = LocalMangaContext.current
-            val request = remember(context, imageUrl, sourceId) {
-                ImageRequest.Builder(imagePlatformContext(context)).animeArtwork(imageUrl, sourceId).build()
-            }
-            AsyncImage(model = request, contentDescription = null,
-                onError = {
-                    if (alternate != null && imageUrl != alternate) imageUrl = alternate
-                    else unavailable = true
-                },
-                onSuccess = { unavailable = false },
-                contentScale = contentScale, modifier = Modifier.fillMaxSize())
-        }
-    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)

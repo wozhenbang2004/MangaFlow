@@ -592,6 +592,9 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         private val byPage = rows.filter { it.onlinePage != null }.groupBy { it.onlinePage }
         private val byVndb = rows.filter { it.vndbId != null }.groupBy { it.vndbId }
 
+        fun mayContain(game: GalOnlineGame): Boolean = game.stageId in byId || game.pageUrl in byPage ||
+            (game.vndbId != null && normalizedGalVndbId(game.vndbId) in byVndb)
+
         fun entry(game: GalOnlineGame): GalGame? {
             val vndb = normalizedGalVndbId(game.vndbId)
             return (listOfNotNull(byId[game.stageId]) + byPage[game.pageUrl].orEmpty() + byVndb[vndb].orEmpty())

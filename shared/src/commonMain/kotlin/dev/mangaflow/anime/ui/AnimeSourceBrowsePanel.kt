@@ -252,12 +252,12 @@ private fun AnimeSourcePreviewHeading(title: AnimeSourceTitle, sourceName: Strin
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 14.dp)) {
         if (side && !compact) {
-            AnimePoster(title.coverUrl, Modifier.size(144.dp, 216.dp), title.sourceId, contentScale = ContentScale.Fit)
+            AnimePoster(title.coverUrl, Modifier.size(144.dp, 216.dp), title.sourceId, title = title.title, contentScale = ContentScale.Fit)
             Column(verticalArrangement = Arrangement.spacedBy(7.dp)) { identity() }
         } else Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             AnimePoster(title.coverUrl, if (compact) Modifier.size(72.dp, 108.dp) else Modifier.size(104.dp, 156.dp),
-                title.sourceId, contentScale = ContentScale.Fit)
+                title.sourceId, title = title.title, contentScale = ContentScale.Fit)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) { identity() }
         }
         MotionButton(onClick = onChoose, modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().heightIn(min = 48.dp)) {

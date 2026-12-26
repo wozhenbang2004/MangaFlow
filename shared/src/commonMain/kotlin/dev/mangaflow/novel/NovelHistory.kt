@@ -1,6 +1,7 @@
 package dev.mangaflow.novel
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -12,6 +13,7 @@ import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.MoreHoriz
@@ -35,17 +37,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.AnchoredActionMenu
+import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.MangaSnackbarHost
 import dev.mangaflow.ui.PhoneHistoryDate
 import dev.mangaflow.ui.QuietLoading
+import dev.mangaflow.ui.browseTitleStyle
+import dev.mangaflow.ui.copyMediaName
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.paneChange
@@ -371,62 +378,68 @@ private fun HistoryTimeline.HistoryList(
                             val chosen = selectedBook == book.key
                             val tint = if (chosen) Modifier.background(colors.primary.copy(alpha = .10f),
                                 RoundedCornerShape(12.dp)).semantics { selected = true } else Modifier
-                            Row(Modifier.fillMaxWidth().then(tint), verticalAlignment = Alignment.CenterVertically) {
-                                Row(Modifier.weight(1f).novelAction(reading) {
-                                    if (active) when {
-                                        bookmark != null -> onBookmark(bookmark)
-                                        point != null && view == HistoryView.CHAPTERS -> onChapter(point)
-                                        selectedBook != null -> inspect()
-                                        point != null && resumable -> onResume(point)
-                                        else -> onOpen(book)
-                                    }
-                                }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(if (wide) 12.dp else 8.dp)) {
-                                    if (wide && time.isNotBlank()) Text(time, Modifier.widthIn(min = 52.dp),
-                                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
-                                    if (owner != null) {
-                                        Column(Modifier.weight(1f).heightIn(min = 48.dp), verticalArrangement = Arrangement.Center) {
-                                            Text(searchMatchText(row.chapter.title, highlight, colors.primary),
-                                                style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium,
-                                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                            val stamp = if (wide || time.isBlank()) "" else "$time  ·  "
-                                            Text("${stamp}章内位置 ${row.position + 1L}", color = colors.primary,
-                                                style = MaterialTheme.typography.labelMedium)
-                                        }
-                                    } else {
-                                        val size = if (wide) 64.dp else 50.dp
-                                        NovelCover(book, Modifier.size(size, size * 1.48f).mangaCoverCard(8.dp, 4.dp), miniature = true)
-                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Text(searchMatchText(book.title, highlight, colors.primary),
-                                                style = if (wide) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                            Text(searchMatchText(novelChapterLocation(row.chapter, row.position), highlight, colors.primary),
-                                                color = if (highlight.isBlank()) colors.primary else colors.onSurface,
-                                                style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                            Text(listOf(if (wide) book.author else time, sourceLabel(book.sourceId))
-                                                .filter(String::isNotBlank).joinToString(" · "),
-                                                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        }
-                                    }
+                            val visit: () -> Unit = {
+                                if (active) when {
+                                    bookmark != null -> onBookmark(bookmark)
+                                    point != null && view == HistoryView.CHAPTERS -> onChapter(point)
+                                    selectedBook != null -> inspect()
+                                    point != null && resumable -> onResume(point)
+                                    else -> onOpen(book)
                                 }
-                                val tools: @Composable () -> Unit = {
-                                    if (view == HistoryView.RECENT && point != null) {
-                                        if (selectedBook == null) MotionIconButton(inspect, Modifier.size(44.dp),
-                                            enabled = active, tooltip = "查看本书章节记录和书签") {
-                                            Icon(Icons.Outlined.History, "查看本书章节记录和书签", Modifier.size(19.dp))
-                                        } else if (resumable) MotionIconButton({ onResume(point) },
-                                            Modifier.size(44.dp), enabled = active, tooltip = "继续阅读") {
-                                            Icon(Icons.Outlined.AutoStories, "继续阅读", Modifier.size(19.dp))
+                            }
+                            RecordCommands(point.takeIf { view == HistoryView.RECENT }, resumable, inspect) { manage, menu ->
+                                val target = if (manage != null) Modifier.novelWorkClick(
+                                    remember(book.key) { MutableInteractionSource() }, active, reading, visit, manage,
+                                ) else Modifier.novelAction(reading, visit)
+                                Row(Modifier.fillMaxWidth().then(tint), verticalAlignment = Alignment.CenterVertically) {
+                                    Row(Modifier.weight(1f).then(target).padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(if (wide) 12.dp else 8.dp)) {
+                                        if (wide && time.isNotBlank()) Text(time, Modifier.widthIn(min = 52.dp),
+                                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                                        if (owner != null) {
+                                            Column(Modifier.weight(1f).heightIn(min = 48.dp), verticalArrangement = Arrangement.Center) {
+                                                Text(searchMatchText(row.chapter.title, highlight, colors.primary),
+                                                    style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium,
+                                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                val stamp = if (wide || time.isBlank()) "" else "$time  ·  "
+                                                Text("${stamp}章内位置 ${row.position + 1L}", color = colors.primary,
+                                                    style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        } else {
+                                            val size = if (wide) 64.dp else 50.dp
+                                            NovelCover(book, Modifier.size(size, size * 1.5f).mangaCoverCard(8.dp, 4.dp), miniature = true)
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Text(searchMatchText(book.title, highlight, colors.primary),
+                                                    style = if (wide) browseTitleStyle(16.sp, 22.sp) else browseTitleStyle(14.sp, 19.sp),
+                                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                Text(searchMatchText(row.chapter.title, highlight, colors.primary),
+                                                    color = if (highlight.isBlank()) colors.primary else colors.onSurface,
+                                                    style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                Text(listOf("章内位置 ${row.position + 1L}", sourceLabel(book.sourceId), if (wide) book.author else time)
+                                                    .filter(String::isNotBlank).joinToString(" · "),
+                                                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                                                    maxLines = if (stackActions) 2 else 1, overflow = TextOverflow.Ellipsis)
+                                            }
                                         }
-                                        RecentMenu(point, library.chapterProgress, active, backdrop, onOpen, onRemove)
-                                    } else if (owner == null) DirectoryButton(book, active, onOpen)
-                                    if (bookmark != null) MotionIconButton({ onRemoveBookmark(bookmark) }, Modifier.size(44.dp),
-                                        enabled = active, tooltip = "移除书签") {
-                                        Icon(Icons.Outlined.DeleteOutline, "移除书签", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
                                     }
+                                    val tools: @Composable () -> Unit = {
+                                        if (view == HistoryView.RECENT && point != null) {
+                                            if (selectedBook == null) MotionIconButton(inspect, Modifier.size(44.dp),
+                                                enabled = active, tooltip = "查看本书章节记录和书签") {
+                                                Icon(Icons.Outlined.History, "查看本书章节记录和书签", Modifier.size(19.dp))
+                                            } else if (resumable) MotionIconButton({ onResume(point) },
+                                                Modifier.size(44.dp), enabled = active, tooltip = "继续阅读") {
+                                                Icon(Icons.Outlined.AutoStories, "继续阅读", Modifier.size(19.dp))
+                                            }
+                                            menu()
+                                        } else if (owner == null) DirectoryButton(book, active, onOpen)
+                                        if (bookmark != null) MotionIconButton({ onRemoveBookmark(bookmark) }, Modifier.size(44.dp),
+                                            enabled = active, tooltip = "移除书签") {
+                                            Icon(Icons.Outlined.DeleteOutline, "移除书签", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+                                        }
+                                    }
+                                    if (stackActions) Column { tools() } else tools()
                                 }
-                                if (stackActions) Column { tools() } else tools()
                             }
                         }
                     }
@@ -444,26 +457,51 @@ private fun DirectoryButton(book: NovelBook, active: Boolean, onOpen: (NovelBook
     }
 }
 
+/** Capture the exact deletion scope on menu opening, never during a lazy row bind
+ * or after a sync changed what this menu was opened for. */
 @Composable
-private fun RecentMenu(
-    point: NovelCheckpoint, chapters: List<NovelCheckpoint>, active: Boolean, backdrop: HazeState,
-    onOpen: (NovelBook) -> Unit, onRemove: (NovelHistorySelection) -> Unit,
+private fun HistoryTimeline.RecordCommands(
+    point: NovelCheckpoint?, resumable: Boolean, inspect: () -> Unit,
+    content: @Composable (manage: (() -> Unit)?, menu: @Composable () -> Unit) -> Unit,
 ) {
+    if (point == null) {
+        content(null, {})
+        return
+    }
+    val context = LocalMangaContext.current
+    val desktop = platformKind == PlatformKind.DESKTOP
     var captured by remember(point, active) { mutableStateOf<NovelHistorySelection?>(null) }
-    Box {
-        MotionIconButton({
-            captured = if (captured != null) null else NovelHistorySelection(point,
-                chapters.filter { it.book.key == point.book.key })
-        }, Modifier.size(44.dp), enabled = active, tooltip = "更多阅读操作") {
-            Icon(Icons.Outlined.MoreHoriz, "更多阅读操作", Modifier.size(19.dp))
+    var anchored by remember(point, active) { mutableStateOf(false) }
+    fun capture(trigger: Boolean) {
+        if (!active) return
+        captured = NovelHistorySelection(point, library.chapterProgress.filter { it.book.key == point.book.key })
+        anchored = trigger
+    }
+    val target = captured
+    val actions: List<ActionMenuEntry> = if (!desktop && (!active || target == null)) emptyList() else buildList {
+        if (resumable) add(ActionMenuEntry("继续阅读", icon = Icons.Outlined.AutoStories) { onResume(point) })
+        add(ActionMenuEntry("查看作品目录", icon = Icons.AutoMirrored.Outlined.MenuBook) { onOpen(point.book) })
+        add(ActionMenuEntry("章节记录和书签", icon = Icons.Outlined.History, onClick = inspect))
+        if (point.book.title.isNotBlank()) add(ActionMenuEntry("复制书名", icon = Icons.Outlined.ContentCopy) {
+            copyMediaName(context, point.book.title, "书名")
+        })
+        if (target != null) add(ActionMenuEntry("删除本书阅读历史", icon = Icons.Outlined.DeleteOutline,
+            destructive = true) { onRemove(target) })
+    }
+    val dismiss = {
+        anchored = false
+        captured = null
+    }
+    DesktopContextMenuArea(if (desktop) actions else emptyList(), backdrop, enabled = active && !anchored,
+        onMenuOpened = { capture(false) }, onMenuPresenceChange = { if (!it && !anchored) captured = null }) {
+        content({ capture(true) }) {
+            Box {
+                MotionIconButton({ if (anchored) dismiss() else capture(true) },
+                    Modifier.size(44.dp), enabled = active, tooltip = "更多阅读操作") {
+                    Icon(Icons.Outlined.MoreHoriz, "更多阅读操作", Modifier.size(19.dp))
+                }
+                AnchoredActionMenu(anchored && active, actions, onDismiss = dismiss, backdrop = backdrop)
+            }
         }
-        val actions = captured?.let { target ->
-            listOf(
-                ActionMenuEntry("查看作品目录", icon = Icons.AutoMirrored.Outlined.MenuBook) { onOpen(target.book) },
-                ActionMenuEntry("删除本书阅读历史", icon = Icons.Outlined.DeleteOutline,
-                    destructive = true) { onRemove(target) },
-            )
-        }.orEmpty()
-        AnchoredActionMenu(captured != null && active, actions, onDismiss = { captured = null }, backdrop = backdrop)
     }
 }
