@@ -320,6 +320,9 @@ internal fun NovelWorkspace(
     } else null
     val current = selection
     val currentKey = current?.book?.key
+    // Switching editions keeps the visit and the user's chosen volume for each
+    // source. A new book visit retires these temporary choices.
+    val editionVolumes = remember(current?.alternatives) { mutableMapOf<NovelBookKey, String>() }
     var directoryTarget by remember(currentKey) { mutableStateOf<Pair<String, String>?>(null) }
     val route = if (currentKey != null && currentKey.sourceId != services.local.id) {
         remember(routes, currentKey.sourceId) { DownloadRoutingStore.sourceRevision(novelRouteId(currentKey.sourceId)) }
@@ -906,8 +909,9 @@ internal fun NovelWorkspace(
                 ) }
             }
         } else if (current != null) {
-            val openSources: (() -> Unit)? = if (current.alternatives.size > 1)
-                ({ sourceSheetOwner = current.book.key }) else null
+            val openSources: (() -> Unit)? = if (current.alternatives.size > 1) ({
+                if (activeNow && selection === current && reading == null) sourceSheetOwner = current.book.key
+            }) else null
             if (detail != null) saveable.SaveableStateProvider("detail/" + detail.book.sourceId + "/" + detail.book.id) {
                 val resume = resumableBooks[detail.book.key]
                 val workTransfers = remember(transfers, detail.book.key, volumeId) {
@@ -921,15 +925,28 @@ internal fun NovelWorkspace(
                     library.damaged.asSequence().filter { it.book.key == detail.book.key && it.volumeId == volumeId }
                         .associate { it.chapter.id to "离线文件不完整" }
                 }
-                val chapterPositions = remember(detail.book.key, volumeId, library.chapterProgress, recent, library.readUnavailable) {
-                    if (volumeId == null || library.readUnavailable) emptyMap() else services.readingSnapshot().chapterProgress
-                        .asSequence().filter { it.book.key == detail.book.key && it.volumeId == volumeId && it.blockIndex >= 0 }
-                        .associate { it.chapter.id to it.blockIndex }
+                val volumeHistory = remember(detail.book.key, volumeId, library.chapterProgress, recent, library.readUnavailable) {
+                    if (volumeId == null || library.readUnavailable) emptyList() else services.readingSnapshot().chapterProgress
+                        .filter { it.book.key == detail.book.key && it.volumeId == volumeId && it.blockIndex >= 0 }
+                }
+                val chapterPositions = remember(volumeHistory) { volumeHistory.associate { it.chapter.id to it.blockIndex } }
+                val bookmarkCount = remember(library.bookmarks, detail.book.key) {
+                    library.bookmarks.count { it.book.key == detail.book.key }
                 }
                 val intent = chosenVolume
                 fun ownsDirectory() = activeNow && selection === current && reading == null &&
                     liveDirectory === directoryToken && chosenVolume == intent
                 val directoryRows = remember(directoryToken) { chapters.associateBy(NovelChapter::id) }
+                val explicitVolume = intent != null && intent == volumeId
+                val volumeResume = if (explicitVolume && resume != null && resume.volumeId != volumeId)
+                    remember(volumeHistory, directoryRows, offline) {
+                        // The position queue prepends the newest unsaved cursor. Only
+                        // choose a chapter this specific live volume can still open.
+                        volumeHistory.firstOrNull { point ->
+                            val row = directoryRows[point.chapter.id]
+                            row != null && (!row.locked || row.id in offline)
+                        }
+                    } else null
                 fun ownsChapter(chapter: NovelChapter) = ownsDirectory() && directoryRows[chapter.id] == chapter
                 // Provider detail responses sometimes omit the artwork and byline already
                 // present on the search result. Keep them for display only, never as locators.
@@ -942,6 +959,11 @@ internal fun NovelWorkspace(
                         latest = book.latest.ifBlank { seed.latest }, updated = book.updated.ifBlank { seed.updated },
                     ))
                 }
+                val editionTitles = remember(current.alternatives, current.book.key, displayDetail.book.title) {
+                    val title = displayDetail.book.title.trim()
+                    current.alternatives.asSequence().filter { it.key != current.book.key }.map { it.title.trim() }
+                        .filter { it.isNotBlank() && it != title }.distinct().toList()
+                }
                 val detailError = detailResult?.exceptionOrNull()?.novelMessage("作品加载失败")
                 val volumeError = chapterResult?.exceptionOrNull()?.novelMessage("目录加载失败")
                 val pendingDetail = detailResult == null || (!libraryReady && volume == null)
@@ -951,12 +973,14 @@ internal fun NovelWorkspace(
                 val retryLabel = if (local) repairLabel(detail.book) else "重试"
                 NovelDetailPane(
                     detail = displayDetail, sourceCount = current.alternatives.size, openVolume = volumeId, chapters = chapters,
+                    editionTitles = editionTitles,
                     chapterLoading = chapters.isEmpty() && (pendingDetail || pendingRows),
                     directoryRefreshPending = pendingDetail || pendingRows,
                     chapterError = failure?.takeIf { chapters.isEmpty() },
                     refreshError = failure?.takeIf { chapters.isNotEmpty() && !offlineDirectory },
                     retryLabel = retryLabel,
-                    chapterPositions = chapterPositions,
+                    chapterPositions = chapterPositions, bookmarkCount = bookmarkCount,
+                    explicitVolume = explicitVolume, volumeResume = volumeResume,
                     offlineDirectory = offlineDirectory, offlineVolumesOnly = usingOffline,
                     onRetryDirectory = when {
                         local && failure != null -> ({ if (ownsDirectory()) repairLocal(detail.book) })
@@ -1194,13 +1218,47 @@ internal fun NovelWorkspace(
     }
 
     if (current != null && sourceSheetOwner == current.book.key && readingTarget == null) {
+        val notes = remember(current.alternatives, library.saved, library.downloads) {
+            val shelf = library.saved.mapTo(mutableSetOf(), NovelBook::key)
+            val files = library.downloads.groupingBy { it.book.key }.eachCount()
+            current.alternatives.associate { item ->
+                item.key to listOfNotNull("书架".takeIf { item.key in shelf },
+                    files[item.key]?.let { "已存 $it 章" }).joinToString(" · ")
+            }
+        }
+        fun switchTo(edition: NovelBook) {
+            if (edition.key == current.book.key) return
+            chosenVolume?.let { editionVolumes[current.book.key] = it }
+            chosenVolume = editionVolumes[edition.key]
+            selection = current.copy(book = edition)
+        }
         NovelBookSourceSheet(
             book = detail?.book?.takeIf { it.key == current.book.key } ?: current.book,
             sources = current.alternatives,
             sourceLabel = services::label,
             backdrop = bookBackdrop,
-            onSource = { openBook(it, current.alternatives) },
-            onDismiss = { sourceSheetOwner = null },
+            currentEdition = current.book.key, progress = resumableBooks, notes = notes,
+            ownsSelection = {
+                activeNow && selection === current && reading == null && sourceSheetOwner == current.book.key
+            },
+            onSource = { chosen ->
+                if (activeNow && selection === current && reading == null && chosen in current.alternatives)
+                    switchTo(chosen)
+            },
+            onResumeEdition = { point ->
+                if (activeNow && selection === current && reading == null) {
+                    val candidate = current.alternatives.firstOrNull { it.key == point.book.key }
+                    val latest = services.currentProgress().firstOrNull { it.book.key == point.book.key }
+                    if (candidate == null || latest != point ||
+                        services.readableCheckpoints(services.library.state.value, listOf(point)).isEmpty()) {
+                        problem = "此版本的阅读位置已变化，请重新选择。"
+                    } else {
+                        switchTo(candidate)
+                        read(point.book, point.volumeId, point.chapter, point.blockIndex, NovelReaderOrigin.DIRECTORY)
+                    }
+                }
+            },
+            onDismiss = { if (selection === current) sourceSheetOwner = null },
         )
     }
 

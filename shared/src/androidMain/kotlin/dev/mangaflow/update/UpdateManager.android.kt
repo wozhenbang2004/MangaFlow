@@ -87,6 +87,7 @@ actual class UpdateManager private constructor(private val context: Context) {
     @Volatile private var scheduledWork: String? = null
     @Volatile private var queuedRequest: String? = null
     private val checkLock = Any()
+    private val reminderLock = Any()
     private var checkToken: String? = null
     private var checkJob: Job? = null
     private val installLock = Any()
@@ -115,7 +116,7 @@ actual class UpdateManager private constructor(private val context: Context) {
             }.getOrDefault(false)
             if (automatic && (installedChanged || updateCheckDue(lastCheck))) {
                 check(manual = false)
-            }
+            } else retryDeferredReminder()
         }
     }
 
@@ -123,13 +124,18 @@ actual class UpdateManager private constructor(private val context: Context) {
         if (!started.get() || !automatic) return
         // Some devices drop pending jobs when background activity is restricted. Repair
         // the existing ID, leaving the independent network cooldown intact.
-        scope.launch { schedule() }
-        if (foregroundCheck.due(_state.value)) check(manual = false)
+        scope.launch {
+            schedule()
+            if (foregroundCheck.due(_state.value)) check(manual = false) else retryDeferredReminder()
+        }
     }
 
     actual fun setAutomatic(enabled: Boolean) {
         preferences.edit().putBoolean("automatic", enabled).apply()
-        scope.launch { schedule() }
+        scope.launch {
+            schedule()
+            if (!enabled) clearUpdateReminder(onlyIfDisabled = true)
+        }
         if (enabled) check(manual = false)
     }
 
@@ -198,6 +204,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                 }
                 if (release.versionCode <= versionCode(current)) {
                     metadata.delete()
+                    clearUpdateReminder()
                     val published = "公开版本 v${release.versionName}"
                     val status = if (release.versionCode == versionCode(current)) "已是最新版本" else "当前版本较新"
                     _state.value = UpdateState(UpdatePhase.CURRENT,
@@ -296,6 +303,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                 }
                 queuedRequest = accepted.requestId
                 _state.value = before.copy(phase = UpdatePhase.DOWNLOADING, message = "等待网络或系统调度")
+                clearUpdateReminder()
                 accepted
             } catch (failure: Exception) {
                 _state.value = before.copy(message = failure.message ?: "后台下载未能排队，请重试")
@@ -1274,15 +1282,43 @@ actual class UpdateManager private constructor(private val context: Context) {
         true
     }.getOrDefault(false)
 
-    private fun notifyAvailable(release: AppRelease) {
-        if (preferences.getLong("last_notified", 0) == release.versionCode) return
-        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        if (!manager.areNotificationsEnabled()) return
+    private fun clearUpdateReminder(onlyIfDisabled: Boolean = false) = synchronized(reminderLock) {
+        if (onlyIfDisabled && automatic) return@synchronized
+        preferences.edit().remove(DEFERRED_REMINDER).apply()
+        runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(JOB_ID) }
+        Unit
+    }
+
+    // The permission UI can return during the normal check cooldown. Reuse only the exact
+    // verified offer that missed an automatic alert, without another network request.
+    private fun retryDeferredReminder() {
+        if (!automatic || operation.get()) return
+        val offer = _state.value.takeIf { it.phase == UpdatePhase.AVAILABLE } ?: return
+        val release = offer.release ?: return
+        if (preferences.getString(DEFERRED_REMINDER, null) != release.sha256) return
+        runCatching {
+            val task = AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk")
+            if (task?.matches(release) == true || pendingInstallRequest() != null) return
+            if (!operation.get() && _state.value === offer && versionCode(installed()) < release.versionCode)
+                notifyAvailable(release)
+        }
+    }
+
+    private fun notifyAvailable(release: AppRelease): Unit = synchronized(reminderLock) {
+        val current = _state.value
+        if (!automatic || current.phase != UpdatePhase.AVAILABLE || current.release != release ||
+            preferences.getLong("last_notified", 0) == release.versionCode) return@synchronized
+        fun defer() {
+            if (preferences.getString(DEFERRED_REMINDER, null) != release.sha256)
+                preferences.edit().putString(DEFERRED_REMINDER, release.sha256).apply()
+        }
+        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED) return@synchronized defer()
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return@synchronized defer()
+        if (!manager.areNotificationsEnabled()) return@synchronized defer()
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "应用更新", NotificationManager.IMPORTANCE_DEFAULT))
-        // A muted channel silently drops notify(). Leave this version eligible after the user unmutes it.
-        if (manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return
-        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
+        if (manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return@synchronized defer()
+        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return@synchronized
         launch.putExtra("open_updates", true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val pending = PendingIntent.getActivity(context, JOB_ID, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         manager.notify(
@@ -1295,7 +1331,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                 .setAutoCancel(true)
                 .build(),
         )
-        preferences.edit().putLong("last_notified", release.versionCode).apply()
+        preferences.edit().putLong("last_notified", release.versionCode).remove(DEFERRED_REMINDER).apply()
     }
 
     private fun complete(callback: (() -> Unit)?) {
@@ -1311,6 +1347,7 @@ actual class UpdateManager private constructor(private val context: Context) {
         private const val MAX_APK_BYTES = 512L * 1024 * 1024
         private const val JOB_ID = 84217
         internal const val CHANNEL = "app_updates"
+        private const val DEFERRED_REMINDER = "muted_update_sha256"
         private val ALLOWED_HOSTS = setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com")
         @Volatile private var instance: UpdateManager? = null
 

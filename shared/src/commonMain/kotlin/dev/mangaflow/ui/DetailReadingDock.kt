@@ -88,6 +88,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+internal data class DetailNextChapter(val chapter: Chapter, val position: ReadingProgress?)
+
 @Composable
 internal fun DetailReadingDock(
     mangaId: String,
@@ -111,18 +113,20 @@ internal fun DetailReadingDock(
     onAdoptCloudProgress: (() -> Unit)? = null,
     onRetryCloudProgress: (() -> Unit)? = null,
     onBookLayout: (() -> Unit)? = null,
-    nextUnread: Chapter? = null,
+    nextChapter: DetailNextChapter? = null,
 ) {
     val preferred = preferredResumeChapter?.takeIf { onContinuePreferred != null }
-    val successor = nextUnread?.takeIf { preferred == null && resume != null }
-    val displayedResume = resume?.takeIf { successor == null && (preferred == null || it.chapterId == preferred.id) }
+    val successor = nextChapter?.takeIf { preferred == null && resume != null }
+    val displayedResume = if (successor != null) successor.position
+        else resume?.takeIf { preferred == null || it.chapterId == preferred.id }
     val canRead = preferred != null || resume != null || firstChapter != null
     // The catalogue already shows loading and retry while there is no actual reading target.
     if (platformKind == PlatformKind.ANDROID && !canRead) return
-    val chapterTitle = successor?.title ?: preferred?.title?.ifBlank { "拷贝章节" }
+    val chapterTitle = successor?.chapter?.title ?: preferred?.title?.ifBlank { "拷贝章节" }
         ?: if (resume != null) resume.chapterTitle.ifBlank { "上次章节" } else firstChapter?.title.orEmpty()
     val resuming = preferred != null || resume != null
     val actionTitle = when {
+        successor?.position != null -> "续读下一话"
         successor != null -> "阅读下一话"
         resuming -> "继续阅读"
         else -> "开始阅读"
@@ -130,6 +134,7 @@ internal fun DetailReadingDock(
     val percent = detailReadingPercent(displayedResume)
     val savedPage = displayedResume?.let(::detailReadingPage)
     val subtitle = when {
+        successor != null && savedPage != null -> "上一话已读完，下一话读至第 $savedPage 页"
         successor != null -> "上一话已读完"
         preferred != null -> "已采用拷贝章节"
         savedPage != null && displayedResume != null -> "上次读至第 $savedPage 页，共 ${displayedResume.pageCount} 页"
@@ -143,12 +148,17 @@ internal fun DetailReadingDock(
             "回到上次阅读位置", desktopIcon = Icons.Outlined.RestartAlt) { onContinue(resume) })
         if (resuming && firstChapter != null) add(DetailDockOption("从第一话开始", "从头阅读",
             desktopIcon = Icons.Outlined.RestartAlt) { onRestart(firstChapter) })
-        add(DetailDockOption(if (resuming) "定位续读章节" else "查看章节目录",
+        add(DetailDockOption(when {
+            successor != null -> "定位下一话"
+            resuming -> "定位续读章节"
+            else -> "查看章节目录"
+        },
             desktopIcon = Icons.Outlined.ViewList, onClick = onContents))
         if (onBookLayout != null) add(DetailDockOption("本书排版", opensSheet = true, onClick = onBookLayout))
     }
     // A release may target only the chapter that was shown when the press began.
-    key(mangaId, preferred?.id ?: resume?.chapterId ?: firstChapter?.id, preferred != null, resuming, successor?.id) {
+    key(mangaId, preferred?.id ?: resume?.chapterId ?: firstChapter?.id,
+        preferred != null, resuming, successor?.chapter?.id, displayedResume?.updatedAt) {
         DetailActionDock(mangaId, backdrop, DetailDockContent(
             title = if (canRead) actionTitle else subtitle,
             compactTitle = when {
@@ -164,7 +174,10 @@ internal fun DetailReadingDock(
         ), canActivate = canRead, active = active, hidden = hidden, collapseProgress = collapseProgress,
             persistent = persistent, modifier = modifier, onHeightChanged = onHeightChanged,
             optionsLabel = "阅读选项", options = options, onActivate = {
-                if (successor != null) onRead(successor)
+                if (successor != null) {
+                    val position = successor.position
+                    if (position == null) onRead(successor.chapter) else onContinue(position)
+                }
                 else if (preferred != null) onContinuePreferred?.invoke()
                 else if (resume != null) onContinue(resume)
                 else firstChapter?.let(onRead)

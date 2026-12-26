@@ -1,5 +1,6 @@
 package dev.mangaflow.novel
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
+import coil3.compose.rememberAsyncImagePainter
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
@@ -76,6 +79,33 @@ internal fun NovelCover(
                 },
             )
             if (jacket) NovelJacket(book, miniature)
+        }
+    }
+}
+
+// One bounded painter survives catalogue scrolling and is shared with
+// the overlaid information sheet. Its request never follows window drags.
+@Composable
+internal fun rememberNovelDetailCover(book: NovelBook): @Composable (Modifier) -> Unit {
+    val pixels = if (LocalDensity.current.density >= 2.25f) 576 else 384
+    val image = rememberNovelCoverRequest(book, detailWidth = pixels)
+    val painter = if (image == null) null else key(book.key, image) {
+        rememberAsyncImagePainter(model = image, contentScale = ContentScale.Fit)
+    }
+    return { placement ->
+        Box(placement.clipToBounds().background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center) {
+            if (painter == null) NovelJacket(book, miniature = false)
+            else {
+                val state by painter.state.collectAsState()
+                val show = when (val held = state) {
+                    is AsyncImagePainter.State.Success -> held.result.image.let { it.width !in 0..7 && it.height !in 0..7 }
+                    is AsyncImagePainter.State.Loading -> held.painter != null
+                    else -> false
+                }
+                if (show) Image(painter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                else NovelJacket(book, miniature = false)
+            }
         }
     }
 }
@@ -159,17 +189,22 @@ private fun NovelJacket(book: NovelBook, miniature: Boolean) {
 }
 
 @Composable
-private fun rememberNovelCoverRequest(book: NovelBook, animate: Boolean = LocalMotionEnabled.current): ImageRequest? {
+private fun rememberNovelCoverRequest(
+    book: NovelBook, animate: Boolean = LocalMotionEnabled.current, detailWidth: Int? = null,
+): ImageRequest? {
     val context = LocalMangaContext.current
     val url = remember(book.sourceId, book.cover) { novelCoverUrl(book) }
-    return remember(context, book.key, book.url, url, animate) {
+    val origin = remember(book.sourceId, book.url, url) {
+        if (url?.startsWith("https://") == true) novelCoverOrigin(book) else null
+    }
+    return remember(context, book.key, origin, url, animate, detailWidth) {
         url?.let { address ->
             val cacheKey = "novel-cover:${novelResultKey(book)}:$address"
             ImageRequest.Builder(imagePlatformContext(context)).data(address).sourceNetwork(novelRouteId(book.sourceId))
                 .memoryCacheKey(cacheKey).placeholderMemoryCacheKey(cacheKey)
                 .apply {
+                    if (detailWidth != null) size(detailWidth, detailWidth * 3 / 2)
                     if (address.startsWith("https://")) {
-                        val origin = novelCoverOrigin(book)
                         httpHeaders(NetworkHeaders.Builder().apply {
                             set("Accept", "image/*")
                             if (origin != null) set("Referer", origin)

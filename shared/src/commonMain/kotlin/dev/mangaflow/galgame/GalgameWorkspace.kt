@@ -1280,7 +1280,7 @@ internal fun GalgameWorkspace(
                 val tabUiState = rememberSaveableStateHolder()
                 CompositionLocalProvider(websiteOpener) {
                     GalOnlinePanel(online, visit.openingTab, catalogOrigins, enabledSources, library, library.loaded && !library.unreadable,
-                        checks = installationChecks, preferredGameId = visit.preferredGameId,
+                        checks = installationChecks, lookup = lookup, preferredGameId = visit.preferredGameId,
                         active = active && !storageOpen && gameSurface == null && editor == null && launchIssue == null && website == null &&
                             !downloadQueueOpen && !runtimePanelOpen && !appPickerOpen && windowsEntryChoice == null && !working,
                         state = tabUiState, visitState = visit.state, modifier = routeArrival,
@@ -1301,8 +1301,8 @@ internal fun GalgameWorkspace(
                         onSave = { owner -> scope.launch {
                             if (save { library.addOnline(owner) }) notify("已加入游戏库。")
                         } },
-                        onArtwork = { owner, image -> scope.launch {
-                            if (save { library.setOnlineArtwork(owner, image) })
+                        onArtwork = { owner, image, edition -> scope.launch {
+                            if (save { library.setOnlineArtwork(owner, image, edition) })
                                 notify(if (image.kind == GalWorkImageKind.COVER) "已设为库封面。" else "已设为库横版图。")
                         } })
                 }

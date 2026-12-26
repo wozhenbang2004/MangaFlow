@@ -4,7 +4,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.StarOutline
@@ -20,16 +19,14 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -47,6 +44,8 @@ import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.anime.canonicalDoubanId
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
+import dev.mangaflow.ui.MediaDetailTitle
+import dev.mangaflow.ui.MediaDetailSynopsis
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
@@ -116,29 +115,57 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
     }
 }
 
+/** Shared across the hero, work profile and episode history. Neither scrolling nor
+ * opening a sheet creates another image request or restarts palette extraction. */
+internal class AnimeDetailArt(
+    val painter: AsyncImagePainter,
+    val image: coil3.Image?,
+    val visible: Boolean,
+    val hue: Color?,
+)
+
+@Composable
+internal fun rememberAnimeDetailArt(
+    subject: AnimeSubject,
+    metadata: AnimeSubject?,
+    stage: Boolean,
+    compact: Boolean,
+    phone: Boolean,
+): AnimeDetailArt {
+    val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
+    val source = animePosterSourceId(artwork)
+    val url = artwork.coverUrl
+    val context = LocalMangaContext.current
+    val density = LocalDensity.current
+    val posterPixels = with(density) { (if (phone) 140.dp else 192.dp).roundToPx().coerceIn(240, 640) }
+    val width = if (!stage) posterPixels else if (compact) 1120 else 1600
+    val height = if (!stage) width * 3 / 2 else if (compact) 720 else 1080
+    val motion = LocalMotionEnabled.current && !stage
+    val request = remember(context, source, url, width, height, motion) {
+        if (url.isBlank()) null else ImageRequest.Builder(imagePlatformContext(context))
+            .animeArtwork(url, source).softwareBitmap().size(width, height)
+            .crossfade(if (motion) MangaMotion.Quick else 0).build()
+    }
+    val painter = key(source, url) { rememberAsyncImagePainter(request, contentScale = ContentScale.Fit) }
+    val state by painter.state.collectAsState()
+    val image = (state as? AsyncImagePainter.State.Success)?.result?.image
+    val hue = rememberAnimePosterTint(url, source, image)
+    val visible = url.isNotBlank() && state !is AsyncImagePainter.State.Error
+    return remember(painter, image, visible, hue) { AnimeDetailArt(painter, image, visible, hue) }
+}
+
 /** The provider can supply a poster or a landscape image. Keep faces clear of the controls in either case. */
 @Composable
 internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, summary: String, scores: List<AnimeSourceScore>,
     backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
     play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, arrival: State<Float>?,
-    onSummary: () -> Unit) {
-    val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
-    val source = animePosterSourceId(artwork)
-    val url = artwork.coverUrl
-    val context = LocalMangaContext.current
-    // One bounded request per height regime; never decode as the collapsing header animates.
-    val request = remember(context, source, url, compact) {
-        if (url.isBlank()) null else ImageRequest.Builder(imagePlatformContext(context))
-            .animeArtwork(url, source).softwareBitmap().size(if (compact) 1120 else 1600, if (compact) 720 else 1080)
-            .crossfade(false).build()
-    }
-    val painter = key(source, url) { rememberAsyncImagePainter(request, contentScale = ContentScale.Fit) }
-    val imageState by painter.state.collectAsState()
-    val image = (imageState as? AsyncImagePainter.State.Success)?.result?.image
+    art: AnimeDetailArt, onSummary: () -> Unit) {
+    val image = art.image
+    val painter = art.painter
     val aspect = image?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width.toFloat() / it.height }
     val landscape = aspect != null && aspect >= 1.18f
-    val expectsArtwork = url.isNotBlank() && imageState !is AsyncImagePainter.State.Error
-    val hue = rememberAnimePosterTint(url, source, image)
+    val expectsArtwork = art.visible
+    val hue = art.hue
     val accessibility = LocalGlassAccessibilitySettings.current
     val colors = MaterialTheme.colorScheme
     val opaque = accessibility.reduceTransparency || accessibility.increaseContrast
@@ -189,10 +216,10 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
             .padding(start = if (compact) 22.dp else 30.dp, end = 14.dp,
                 top = topInset + if (compact) 8.dp else 22.dp, bottom = if (compact) 13.dp else 23.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 7.dp)) {
-            Text(subject.title.ifBlank { subject.originalTitle }, Modifier.detailEntrance(arrival, DetailBeat.Title).semantics { heading() }, color = colors.onSurface,
-                style = animeWorkTitleStyle(large = true).copy(fontSize = if (compact) 28.sp else 34.sp,
-                    lineHeight = if (compact) 34.sp else 41.sp),
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            MediaDetailTitle(subject.title.ifBlank { subject.originalTitle }, Modifier.detailEntrance(arrival, DetailBeat.Title),
+                style = animeWorkTitleStyle(large = true).copy(fontSize = if (compact) 27.sp else 33.sp,
+                    lineHeight = if (compact) 33.sp else 40.sp),
+                enabled = active && !collapsed, maxLines = 2, onOpen = onSummary)
             if (!compact && alternate != null) Text(alternate, Modifier.detailEntrance(arrival, DetailBeat.Title), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(Modifier.fillMaxWidth().detailEntrance(arrival, DetailBeat.Title), verticalAlignment = Alignment.CenterVertically,
@@ -209,11 +236,8 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
                 }
                 follow()
             }
-            if (!compact && summary.isNotBlank()) Text(summary,
-                Modifier.detailEntrance(arrival, DetailBeat.Episodes).clickable(enabled = active && !collapsed, role = Role.Button,
-                    onClickLabel = "查看完整简介", onClick = onSummary).padding(vertical = 4.dp),
-                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (!compact) MediaDetailSynopsis(summary, Modifier.detailEntrance(arrival, DetailBeat.Episodes),
+                enabled = active && !collapsed, onOpen = onSummary)
         }
     }
 }

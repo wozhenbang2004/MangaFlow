@@ -1238,6 +1238,7 @@ private fun AnimeWorkspaceContent(
                     val shownState = if (shown.depth == 1 && shown.key == route.key) state else shown.detailState
                     val shownDetail = shownState?.detail
                     var heroCollapsed by remember(shown.key) { mutableStateOf(false) }
+                    var openInformation by remember(shown.key) { mutableStateOf<(() -> Unit)?>(null) }
                     AnimeHeaderViewport(header = {
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
                             val root = shown.depth == 0 && !directoryDetailOpen
@@ -1245,7 +1246,9 @@ private fun AnimeWorkspaceContent(
                             val wide = maxWidth >= 600.dp * scale && maxHeight >= 230.dp * scale
                             val showSearchSlot = !desktopSectionNavigation
                             val title = when {
-                                shown.depth != 0 -> shownDetail?.subject?.title ?: openingSubject?.title ?: "番剧详情"
+                                shown.depth != 0 -> (shownDetail?.subject ?: openingSubject)?.let {
+                                    it.title.ifBlank { it.originalTitle }
+                                }?.takeIf(String::isNotBlank) ?: "番剧详情"
                                 directoryDetailOpen -> sourceBrowseState.selectedTitle?.title.orEmpty()
                                 !desktopSectionNavigation -> "番剧 · ${baseDestination.label}"
                                 baseDestination == AnimeWorkspaceDestination.HOME -> "发现番剧"
@@ -1263,6 +1266,8 @@ private fun AnimeWorkspaceContent(
                             AnimeWorkspaceHeader(root = root, title = title, backdrop = backdrop,
                                 navigationVisible = navigationVisible, artworkHeader = shownDetail != null && wide,
                                 showTitle = shownDetail == null || heroCollapsed,
+                                onInformation = openInformation?.takeIf { shownDetail != null && active && shown.key == route.key },
+                                isDetail = shownDetail != null,
                                 selectedTab = if (root && !desktopSectionNavigation)
                                     animePrimaryDestinations.indexOf(baseDestination) else -1,
                                 tabEnabled = rootActive,
@@ -1339,6 +1344,7 @@ private fun AnimeWorkspaceContent(
                                         onTracking = { trackingVisible = true }, modifier = Modifier.fillMaxSize(),
                                         onHeroCollapsed = { heroCollapsed = it }, contentTopPadding = headerInset,
                                         registerEpisodeSearchExit = { exitEpisodeSearch.value = it },
+                                        registerInformationOpen = { openInformation = it },
                                         active = active && shown.key == route.key && !overlayVisible && !searchExpanded && !searchPresent)
                                 }
                             }
@@ -1768,7 +1774,8 @@ private fun AnimeHeaderViewport(header: @Composable () -> Unit, content: @Compos
 @Composable
 private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeState,
     navigationVisible: Boolean, artworkHeader: Boolean, navigation: @Composable () -> Unit,
-    showTitle: Boolean, selectedTab: Int, tabEnabled: Boolean, onTab: (Int) -> Unit,
+    showTitle: Boolean, isDetail: Boolean, onInformation: (() -> Unit)?,
+    selectedTab: Int, tabEnabled: Boolean, onTab: (Int) -> Unit,
     actionsWidth: Dp, controlsAlpha: () -> Float,
     quietDiscoveryInk: Boolean, actions: (@Composable () -> Unit)?) {
     val headerModifier = Modifier.windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
@@ -1806,8 +1813,9 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
             HeaderGlassSurface(backdrop, Modifier.align(Alignment.CenterStart), quietShadow = true) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     navigation()
-                    if (showTitle) Text(title, Modifier.widthIn(max = 320.dp).padding(end = 16.dp),
-                        style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (showTitle) MediaDetailTitle(title, Modifier.widthIn(max = 320.dp).padding(end = 16.dp),
+                        style = MaterialTheme.typography.titleSmall, maxLines = 1,
+                        enabled = onInformation != null, onOpen = { onInformation?.invoke() })
                 }
             }
         }
@@ -1821,14 +1829,18 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!root) navigation()
             Box(Modifier.weight(1f).graphicsLayer { alpha = controlsAlpha() }) {
-                if (root || showTitle) DesktopPageHeading(title)
+                if (isDetail && showTitle) MediaDetailTitle(title, style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1, enabled = onInformation != null, onOpen = { onInformation?.invoke() })
+                else if (root || showTitle) DesktopPageHeading(title)
             }
             if (actions != null) Box(Modifier.graphicsLayer { alpha = controlsAlpha() }) { actions() }
         }
         return
     }
     val heading: @Composable () -> Unit = {
-        if (showTitle) Text(title,
+        if (isDetail && showTitle) MediaDetailTitle(title, style = MaterialTheme.typography.titleSmall,
+            maxLines = 1, enabled = onInformation != null, onOpen = { onInformation?.invoke() })
+        else if (showTitle) Text(title,
             style = if (root) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
     }

@@ -33,28 +33,40 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import dev.mangaflow.anime.sources.animeMediaUrl
 import dev.mangaflow.ui.ManagementResultFilter
+import dev.mangaflow.ui.MediaDetailName
+import dev.mangaflow.ui.MediaDetailSheet
+import dev.mangaflow.ui.MediaDetailSynopsis
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 
 internal val LocalGalProfileLinkHandler = staticCompositionLocalOf<((String) -> Boolean)?> { null }
 
-@Composable
-internal fun GalProfileOverview(game: GalOnlineGame) {
-    val profile = game.profile
+/** Projection for the compact overview and the full profile. No gallery or related images here. */
+internal class GalProfileSummary(game: GalOnlineGame) {
+    private val profile = game.profile
     val descriptions = profile.descriptions.filter { it.text.isNotBlank() }.distinct().ifEmpty {
         listOfNotNull(game.synopsis.takeIf(String::isNotBlank)?.let { GalWorkDescription(it, source = game.source.title) })
+    }.sortedBy { it.machine }
+    val descriptionLabels = descriptions.map(GalWorkDescription::provenance).let { labels ->
+        val counts = labels.groupingBy { it }.eachCount()
+        labels.mapIndexed { index, label ->
+            when {
+                label.isBlank() -> "简介 ${index + 1}"
+                counts[label] == 1 -> label
+                else -> "${index + 1} · $label"
+            }
+        }
     }
     val titles = (profile.titles + game.aliases.map { GalWorkTitle(it) })
         .filter { it.name.isNotBlank() && !it.name.trim().equals(game.title.trim(), ignoreCase = true) }
         .distinctBy { it.name.trim().lowercase() }
-    val device = currentGalDownloadPlatform
+    private val device = currentGalDownloadPlatform
     val links = profile.links.filter(GalWorkLink::visibleOnGalDevice)
-    val facts = buildList {
+    val facts = buildList<GalWorkFact> {
         addAll(profile.facts.mapNotNull { fact ->
             when {
                 fact.label.isBlank() || fact.value.isBlank() -> null
@@ -72,67 +84,69 @@ internal fun GalProfileOverview(game: GalOnlineGame) {
     }
     val tags = profile.tags.filter { it.name.isNotBlank() }.ifEmpty { game.info.tags.filter(String::isNotBlank).map { GalWorkTag(it) } }
     val warnings = profile.warnings.filter(String::isNotBlank).distinct()
-
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (LocalGalCompactDetail.current) 14.dp else 22.dp)) {
-        if (descriptions.isNotEmpty()) {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                GalProfileDescriptions(game.stageId, descriptions)
-            }
-        }
-        if (facts.isNotEmpty()) GalProfileGroup("作品信息") {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                facts.forEach { fact ->
-                    Column(Modifier.widthIn(min = 96.dp, max = 324.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        GalProfileNote(fact.label)
-                        Text(fact.value, style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
-            }
-        }
-        if (titles.isNotEmpty()) GalProfileGroup("其他标题") {
-            titles.groupBy { it.language?.let(::galLanguageLabel) ?: "其他" }.forEach { (language, values) ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    GalProfileNote(language, Modifier.widthIn(min = 54.dp, max = 112.dp))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        values.forEach { title ->
-                            Text(title.name, style = MaterialTheme.typography.bodyMedium)
-                            title.role?.takeIf(String::isNotBlank)?.let { GalProfileNote(it) }
-                        }
-                    }
-                }
-            }
-        }
-        if (tags.isNotEmpty()) GalProfileGroup("标签") { GalProfileTags(game.stageId, tags) }
-        if (warnings.isNotEmpty()) GalProfileGroup("补充资料") {
-            warnings.forEach { warning -> Text(warning, style = MaterialTheme.typography.bodyMedium) }
-        }
-        if (links.isNotEmpty()) GalProfileGroup("相关链接") { GalProfileLinkList(links) }
-        if (descriptions.isEmpty() && titles.isEmpty() && facts.isEmpty() && tags.isEmpty() && warnings.isEmpty() &&
-            links.isEmpty()) GalProfileNote("暂无作品简介或资料。")
-    }
 }
 
 @Composable
-private fun GalProfileDescriptions(workId: String, descriptions: List<GalWorkDescription>) {
-    val ordered = remember(descriptions) { descriptions.sortedBy { it.machine } }
-    var choice by remember(workId) { mutableStateOf<GalWorkDescription?>(null) }
-    val selected = choice?.takeIf { it in ordered } ?: ordered.first()
-    if (ordered.size > 1) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            ordered.forEach { description ->
-                ManagementResultFilter(description.provenance().ifBlank { "原文" }, selected = description == selected,
-                    enabled = true) { choice = description }
+internal fun GalProfileSynopsis(
+    synopsis: GalWorkDescription?, alternatives: Int, active: Boolean, onProfile: () -> Unit,
+) {
+    if (synopsis != null && (synopsis.machine || alternatives > 1)) {
+        GalProfileNote(listOfNotNull(synopsis.provenance().takeIf(String::isNotBlank),
+            "可选择 $alternatives 份简介".takeIf { alternatives > 1 }).joinToString(" · "))
+    }
+    MediaDetailSynopsis(synopsis?.text.orEmpty(), lines = if (LocalGalCompactDetail.current) 2 else 3,
+        enabled = active, onOpen = onProfile)
+}
+
+@Composable
+internal fun GalProfileOverview(workId: String, summary: GalProfileSummary) {
+    if (summary.tags.isNotEmpty()) GalProfileGroup("标签") { GalProfileTags(workId, summary.tags) }
+    if (summary.warnings.isNotEmpty()) GalProfileGroup("补充资料") {
+        summary.warnings.forEach { warning -> Text(warning, style = MaterialTheme.typography.bodyMedium) }
+    }
+    if (summary.links.isNotEmpty()) GalProfileGroup("相关链接") { GalProfileLinkList(summary.links) }
+}
+
+@Composable
+internal fun GalProfileDataSheet(
+    work: GalOnlineGame, summary: GalProfileSummary, selected: GalWorkDescription?,
+    onSelect: (GalWorkDescription) -> Unit, art: GalDetailArt?, onDismiss: () -> Unit,
+) {
+    val cover: (@Composable (Modifier) -> Unit)? = if (art == null || art.wide) null else ({ frame ->
+        art.Draw(frame.clip(RoundedCornerShape(9.dp)), ContentScale.Fit, "作品封面")
+    })
+    MediaDetailSheet(work.title, selected?.text.orEmpty(), onDismiss, byline = work.source.title,
+        cover = cover, identityExtra = {
+            val byline = listOfNotNull(work.info.developer, work.released).filter(String::isNotBlank).distinct()
+                .filterNot { value -> summary.facts.any { it.value == value } }
+            if (byline.isNotEmpty()) GalProfileNote(byline.joinToString(" · "))
+            if (summary.descriptions.size > 1) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    summary.descriptions.forEachIndexed { index, description ->
+                        ManagementResultFilter(summary.descriptionLabels[index],
+                            selected = description == selected, enabled = true) { onSelect(description) }
+                    }
+                }
+            } else selected?.provenance()?.takeIf { it.isNotEmpty() && it != work.source.title }?.let { GalProfileNote(it) }
+        }) {
+        if (summary.facts.isNotEmpty()) GalProfileGroup("作品信息") {
+            summary.facts.forEach { fact ->
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    GalProfileNote(fact.label)
+                    Text(fact.value, style = MaterialTheme.typography.bodyMedium)
+                }
             }
         }
-    } else selected.provenance().takeIf(String::isNotEmpty)?.let { GalProfileNote(it) }
-    var expanded by remember(workId, selected) { mutableStateOf(false) }
-    var cropped by remember(workId, selected) { mutableStateOf(false) }
-    Text(selected.text, style = MaterialTheme.typography.bodyLarge,
-        maxLines = if (expanded) Int.MAX_VALUE else 9,
-        overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
-        onTextLayout = { layout -> if (!expanded) cropped = layout.hasVisualOverflow })
-    if (expanded || cropped) MotionTextButton(onClick = { expanded = !expanded }) {
-        Text(if (expanded) "收起简介" else "展开简介")
+        if (summary.titles.isNotEmpty()) GalProfileGroup("其他标题") {
+            val groups = remember(summary.titles) { summary.titles.groupBy { it.language?.let(::galLanguageLabel) ?: "其他" } }
+            groups.forEach { (language, values) ->
+                GalProfileNote(language)
+                values.forEach { title ->
+                    MediaDetailName(title.name)
+                    title.role?.takeIf(String::isNotBlank)?.let { GalProfileNote(it) }
+                }
+            }
+        }
     }
 }
 

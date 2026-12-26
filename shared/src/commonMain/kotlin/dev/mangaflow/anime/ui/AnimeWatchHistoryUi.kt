@@ -259,6 +259,7 @@ internal fun AnimeEpisodeHistorySheet(
     onContinue: (AnimeWatchProgress) -> Unit,
     shownRecords: List<AnimeWatchProgress>? = null,
     shownQueue: AnimeHistoryQueue? = null,
+    cover: (@Composable (Modifier) -> Unit)? = null,
 ) {
     val progress = state.episodeProgress
     val currentDetail = state.detail
@@ -290,7 +291,8 @@ internal fun AnimeEpisodeHistorySheet(
         Column(Modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                AnimePoster(entry.subject, Modifier.width(38.dp).height(54.dp))
+                val poster = Modifier.width(38.dp).height(54.dp)
+                if (cover != null) cover(poster) else AnimePoster(entry.subject, poster)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("逐集观看记录", style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.semantics { heading() })

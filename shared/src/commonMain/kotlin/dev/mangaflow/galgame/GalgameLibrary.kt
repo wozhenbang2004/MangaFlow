@@ -600,17 +600,26 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
         fun exactEditions(game: GalOnlineGame): List<GalGame> =
             byPage[game.pageUrl].orEmpty().filter { it.isSameProviderWork(game) }
+
+        fun editions(game: GalOnlineGame): List<GalGame> {
+            val matching = byVndb[normalizedGalVndbId(game.vndbId)].orEmpty().filter { it.isSameVndbWork(game) }
+            return (exactEditions(game) + matching).distinctBy(GalGame::id)
+        }
     }
 
-    fun onlineEditions(game: GalOnlineGame): List<GalGame> = items.orEmpty().filter { entry ->
-        entry.isSameProviderWork(game) || entry.isSameVndbWork(game)
-    }
-
-    suspend fun setOnlineArtwork(online: GalOnlineGame, chosen: GalWorkImage) {
+    suspend fun setOnlineArtwork(online: GalOnlineGame, chosen: GalWorkImage, expected: GalGame?) {
         val url = checkNotNull(galPublicWorkUrl(chosen.url)) { "无法使用这张图片。" }
         mutate { current ->
-            val existing = current.findOnline(online)
-            val base = existing?.withOnlineDetails(online) ?: online.newOnlineEntry(current)
+            // The selected build can belong to a linked source. Never redirect artwork to
+            // another build or add a replacement if the selected record changed meanwhile.
+            val matched = current.findOnline(online)
+            val existing = if (expected == null) matched else current.firstOrNull { it.id == expected.id }
+            check(existing == expected) { "游戏库记录已变化，请重新选择版本后再更换图片。" }
+            val base = when {
+                existing == null -> online.newOnlineEntry(current)
+                matched?.id == existing.id -> existing.withOnlineDetails(online)
+                else -> existing
+            }
             val updated = if (chosen.kind == GalWorkImageKind.COVER) {
                 base.copy(cover = url, lockedMetadata = base.lockedMetadata + GalMetadataField.COVER)
             } else {

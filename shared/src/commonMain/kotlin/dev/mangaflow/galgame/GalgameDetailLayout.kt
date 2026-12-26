@@ -57,6 +57,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -86,7 +87,6 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -102,6 +102,7 @@ import coil3.request.ImageRequest
 import coil3.request.crossfade
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
+import dev.mangaflow.ui.MediaDetailTitle
 import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.isCompactLandscapeViewport
@@ -140,13 +141,15 @@ internal fun measureGalCompactTabs(
     val measure = rememberTextMeasurer()
     val density = LocalDensity.current
     val style = LocalTextStyle.current.copy(fontSize = fontSize, fontWeight = FontWeight.Medium)
-    return labels.map { label ->
-        val pixels = maxOf(
-            measure.measure(label, style, maxLines = 1).size.width,
-            measure.measure(label, style.copy(fontWeight = selectedWeight), maxLines = 1).size.width,
-        )
-        // Each cell adds 3dp of outer and 2dp of text padding to both sides.
-        with(density) { pixels.toDp() } + 10.dp
+    return remember(measure, labels, density, style, selectedWeight) {
+        val selectedStyle = style.copy(fontWeight = selectedWeight)
+        labels.map { label ->
+            val normal = measure.measure(label, style, maxLines = 1).size.width
+            val pixels = if (selectedStyle == style) normal else maxOf(normal,
+                measure.measure(label, selectedStyle, maxLines = 1).size.width)
+            // Each cell adds 3dp of outer and 2dp of text padding to both sides.
+            with(density) { pixels.toDp() } + 10.dp
+        }
     }
 }
 
@@ -163,6 +166,7 @@ internal enum class GalDetailTab(val title: String, val icon: ImageVector) {
 
 internal class GalWorkVisitState {
     val record = GalRecordState()
+    val selectedBuilds = mutableStateMapOf<String, String>()
     var choice by mutableStateOf<GalOnlineGame?>(null)
     var details by mutableStateOf<Map<String, GalOnlineGame>>(emptyMap())
     var completed by mutableStateOf<Set<String>>(emptySet())
@@ -186,6 +190,10 @@ internal fun GalWorkDetailLayout(
     loading: Boolean,
     state: SaveableStateHolder,
     modifier: Modifier,
+    profileVisible: Boolean,
+    onProfile: () -> Unit,
+    profileSheet: @Composable (GalDetailArt?) -> Unit,
+    stageActivity: String?,
     primary: @Composable (editionsVisible: Boolean, openEditions: () -> Unit) -> Unit,
     secondary: @Composable (asMenu: Boolean, editionsVisible: Boolean) -> Unit,
     body: @Composable () -> Unit,
@@ -201,14 +209,15 @@ internal fun GalWorkDetailLayout(
     val currentSecondary by rememberUpdatedState(secondary)
     val placeSecondary = remember { movableContentOf<Boolean, Boolean> { menu, visible -> currentSecondary(menu, visible) } }
     val currentTabs by rememberUpdatedState<@Composable (Boolean, Boolean) -> Unit> { landscape, interactive ->
-        GalDetailTabs(tab, { if (active && interactive) onSelectTab(it) }, loading, landscape, active && interactive)
+        val enabled = active && interactive && !profileVisible
+        GalDetailTabs(tab, { if (enabled) onSelectTab(it) }, loading, landscape, enabled)
     }
     val placeTabs = remember { movableContentOf<Boolean, Boolean> { landscape, interactive -> currentTabs(landscape, interactive) } }
     val tabArrival = galPaneArrival(tab, tab.ordinal, 9.dp, active)
     val currentWorkspace by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
         state.SaveableStateProvider("${game.stageId}:${tab.name}") {
             val compact = LocalGalCompactDetail.current
-        Column(frame.then(tabArrival).sceneArrival(entrance, 4).verticalScroll(rememberScrollState()).padding(
+            Column(frame.then(tabArrival).sceneArrival(entrance, 4).verticalScroll(rememberScrollState()).padding(
                 top = if (compact) 9.dp else 16.dp, bottom = if (compact) 14.dp else 24.dp,
             ), verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 12.dp)) {
                 CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) { body() }
@@ -216,74 +225,80 @@ internal fun GalWorkDetailLayout(
         }
     }
     val placeWorkspace = remember { movableContentOf<Modifier> { frame -> currentWorkspace(frame) } }
-    Surface(modifier.fillMaxSize().motionInputGate(active), color = DetailSceneNight) {
-        BoxWithConstraints(Modifier.fillMaxSize()) {
-            val insets = screenFitContentInsets()
-            val padding = screenFitSceneInsets().asPaddingValues()
-            val direction = LocalLayoutDirection.current
-            val startInset = padding.calculateStartPadding(direction)
-            val usableWidth = (maxWidth - startInset - padding.calculateEndPadding(direction)).coerceAtLeast(0.dp)
-            val usableHeight = (maxHeight - padding.calculateTopPadding() - padding.calculateBottomPadding()).coerceAtLeast(0.dp)
-            val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val landscape = usableWidth >= 360.dp && usableHeight > 0.dp && usableWidth >= usableHeight * 1.12f
-            val defaultPane = initialTab != GalDetailTab.OVERVIEW || usableWidth >= 960.dp && usableHeight >= 430.dp
-            val paneOpen = landscape && (paneChoice ?: defaultPane)
-            var paneVisited by rememberSaveable(visitId) { mutableStateOf(false) }
-            SideEffect { if ((paneOpen || !landscape) && !paneVisited) paneVisited = true }
-            val focus = LocalFocusManager.current
-            var paneFocused by remember(visitId) { mutableStateOf(false) }
-            val keyboardInput = rememberKeyboardNavigation()
-            val expandFocus = remember { FocusRequester() }
-            val collapseFocus = remember { FocusRequester() }
-            var pendingFocus by remember(visitId) { mutableStateOf<Boolean?>(null) }
-            fun setPane(open: Boolean) {
-                if (active && landscape && open != paneOpen) {
-                    if (keyboardInput()) {
-                        pendingFocus = open
-                    }
-                    if (!open && paneFocused) focus.clearFocus(force = true)
-                    paneChoice = open
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val insets = screenFitContentInsets()
+        val padding = screenFitSceneInsets().asPaddingValues()
+        val direction = LocalLayoutDirection.current
+        val startInset = padding.calculateStartPadding(direction)
+        val usableWidth = (maxWidth - startInset - padding.calculateEndPadding(direction)).coerceAtLeast(0.dp)
+        val usableHeight = (maxHeight - padding.calculateTopPadding() - padding.calculateBottomPadding()).coerceAtLeast(0.dp)
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val landscape = usableWidth >= 360.dp && usableHeight > 0.dp && usableWidth >= usableHeight * 1.12f
+        val defaultPane = initialTab != GalDetailTab.OVERVIEW || usableWidth >= 960.dp && usableHeight >= 430.dp
+        val paneOpen = landscape && (paneChoice ?: defaultPane)
+        var paneVisited by rememberSaveable(visitId) { mutableStateOf(false) }
+        SideEffect { if ((paneOpen || !landscape) && !paneVisited) paneVisited = true }
+        val focus = LocalFocusManager.current
+        var paneFocused by remember(visitId) { mutableStateOf(false) }
+        val keyboardInput = rememberKeyboardNavigation()
+        val expandFocus = remember { FocusRequester() }
+        val collapseFocus = remember { FocusRequester() }
+        var pendingFocus by remember(visitId) { mutableStateOf<Boolean?>(null) }
+        fun setPane(open: Boolean) {
+            if (active && !profileVisible && landscape && open != paneOpen) {
+                if (keyboardInput()) {
+                    pendingFocus = open
+                }
+                if (!open && paneFocused) focus.clearFocus(force = true)
+                paneChoice = open
+            }
+        }
+        LaunchedEffect(landscape, paneOpen) {
+            if (landscape && !paneOpen && paneFocused) focus.clearFocus(force = true)
+        }
+        val openEditions: () -> Unit = {
+            if (active && !profileVisible) {
+                setPane(true)
+                onSelectTab(GalDetailTab.EDITIONS)
+            }
+        }
+        LaunchedEffect(pendingFocus, paneOpen, active, landscape) {
+            val target = pendingFocus
+            if (active && landscape && target != null && target == paneOpen) {
+                withFrameNanos { }
+                if (keyboardInput()) {
+                    val requester = if (target) collapseFocus else expandFocus
+                    runCatching { requester.requestFocus() }
                 }
             }
-            LaunchedEffect(landscape, paneOpen) {
-                if (landscape && !paneOpen && paneFocused) focus.clearFocus(force = true)
+            pendingFocus = null
+        }
+        val closesPane = paneOpen && paneChoice == true
+        val back: () -> Unit = {
+            if (active && !profileVisible) {
+                if (closesPane) setPane(false) else onBack()
             }
-            val openEditions: () -> Unit = {
-                if (active) {
-                    setPane(true)
-                    onSelectTab(GalDetailTab.EDITIONS)
-                }
-            }
-            LaunchedEffect(pendingFocus, paneOpen, active, landscape) {
-                val target = pendingFocus
-                if (active && landscape && target != null && target == paneOpen) {
-                    withFrameNanos { }
-                    if (keyboardInput()) {
-                        val requester = if (target) collapseFocus else expandFocus
-                        runCatching { requester.requestFocus() }
-                    }
-                }
-                pendingFocus = null
-            }
-            val closesPane = paneOpen && paneChoice == true
-            val back: () -> Unit = {
-                if (active) {
-                    if (closesPane) setPane(false) else onBack()
-                }
-            }
-            BackHandler(enabled = active, onBack = back)
-            val compact = isCompactLandscapeViewport(usableWidth, usableHeight)
-            val short = usableHeight < 350.dp
-            val typography = MaterialTheme.typography
-            val bodyTypography = remember(typography, compact) {
-                if (compact) typography.copy(
-                    headlineSmall = typography.headlineSmall.copy(fontSize = 20.sp, lineHeight = 25.sp),
-                    titleLarge = typography.titleLarge.copy(fontSize = 18.sp, lineHeight = 23.sp),
-                    titleMedium = typography.titleMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
-                    bodyLarge = typography.bodyLarge.copy(fontSize = 14.sp, lineHeight = 20.sp),
-                    labelLarge = typography.labelLarge.copy(fontSize = 12.sp, lineHeight = 17.sp),
-                ) else typography
-            }
+        }
+        BackHandler(enabled = active && !profileVisible, onBack = back)
+        val compact = isCompactLandscapeViewport(usableWidth, usableHeight)
+        val short = usableHeight < 350.dp
+        val typography = MaterialTheme.typography
+        val bodyTypography = remember(typography, compact) {
+            if (compact) typography.copy(
+                headlineSmall = typography.headlineSmall.copy(fontSize = 20.sp, lineHeight = 25.sp),
+                titleLarge = typography.titleLarge.copy(fontSize = 18.sp, lineHeight = 23.sp),
+                titleMedium = typography.titleMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
+                bodyLarge = typography.bodyLarge.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                labelLarge = typography.labelLarge.copy(fontSize = 12.sp, lineHeight = 17.sp),
+            ) else typography
+        }
+        // Keep one image request alive through tab and keyboard changes. The profile sheet
+        // draws this painter too, so it never needs to fetch a second copy of the same picture.
+        val sceneHeight = (usableHeight * .39f).coerceIn(
+            minOf(174.dp * fontScale, usableHeight * .44f, 266.dp), 364.dp)
+        val artwork = rememberGalDetailArt(game.stageId, game.artwork, game.cover, maxWidth,
+            if (landscape) maxHeight else sceneHeight)
+        Surface(Modifier.fillMaxSize().motionInputGate(active && !profileVisible), color = DetailSceneNight) {
             CompositionLocalProvider(LocalGalCompactDetail provides compact) {
                 MaterialTheme(typography = bodyTypography) {
                     val edge = when {
@@ -294,7 +309,6 @@ internal fun GalWorkDetailLayout(
                     }
                     val showMetadata = usableHeight >= 255.dp && (!short || fontScale <= 1.35f)
                     if (landscape) {
-                        val artwork = rememberGalDetailArt(game, maxWidth, maxHeight)
                         val largeType = fontScale - 1f
                         val minReader = 260.dp + 102.dp * largeType
                         val minStage = 210.dp + 68.dp * largeType
@@ -309,18 +323,20 @@ internal fun GalWorkDetailLayout(
                             modifier = Modifier.fillMaxSize().windowInsetsPadding(insets),
                             paneOpen = paneOpen, paneVisited = paneVisited, fullReader = fullReader, readerWidth = readerWidth,
                             stage = {
-                    Column(Modifier.fillMaxSize().sceneArrival(entrance, 0, 5.dp).padding(
-                        start = edge, end = if (compact) edge else 24.dp,
+                                Column(Modifier.fillMaxSize().sceneArrival(entrance, 0, 5.dp).padding(
+                                    start = edge, end = if (compact) edge else 24.dp,
                                     top = if (compact) 2.dp else 12.dp, bottom = if (compact) 4.dp else 20.dp,
                                 )) {
                                     GalDetailStageControls(back, closesPane, compact, paneOpen, solid, expandFocus, { setPane(true) }) {
                                         placeSecondary(true, paneOpen && tab == GalDetailTab.EDITIONS)
                                     }
-                                    GalLandscapeDetailStage(game, artwork, compact, short, showMetadata,
+                                    GalLandscapeDetailStage(game, artwork, compact, short || usableHeight < 370.dp * fontScale,
+                                        showMetadata, active && !profileVisible, onProfile,
+                                        stageActivity.takeIf { !paneOpen && usableHeight >= 300.dp * fontScale },
                                         Modifier.fillMaxWidth().weight(1f)) {
-                            Box(Modifier.sceneArrival(entrance, 2, 4.dp)) {
-                                placePrimary(paneOpen && tab == GalDetailTab.EDITIONS, openEditions)
-                            }
+                                        Box(Modifier.sceneArrival(entrance, 2, 4.dp)) {
+                                            placePrimary(paneOpen && tab == GalDetailTab.EDITIONS, openEditions)
+                                        }
                                     }
                                 }
                             },
@@ -333,15 +349,19 @@ internal fun GalWorkDetailLayout(
                                     compact = compact, solid = solid, collapseFocus = collapseFocus,
                                     onCollapse = { setPane(false) }, historyBack = back.takeIf { fullReader && !closesPane },
                                     tabs = { placeTabs(true, paneOpen) }, workspace = placeWorkspace,
+                                    title = if (fullReader && !typing && usableHeight >= 270.dp * fontScale) ({
+                                        MediaDetailTitle(game.title, compact = true, maxLines = 1,
+                                            enabled = active && paneOpen && !profileVisible,
+                                            style = MaterialTheme.typography.titleMedium, onOpen = onProfile)
+                                    }) else null,
                                 )
                             },
                         )
                     } else {
                         val narrow = usableWidth - edge * 2 < 330.dp * fontScale
                         val reading = tab != GalDetailTab.OVERVIEW
-                        val sceneHeight = (usableHeight * if (reading) .31f else .39f)
-                            .coerceIn(minOf(174.dp * fontScale, usableHeight * .44f, 266.dp),
-                                if (reading) 270.dp else 364.dp)
+                        val stageHeight = if (reading) minOf(sceneHeight, 270.dp,
+                            maxOf(usableHeight * .29f, minOf(154.dp * fontScale, usableHeight * .4f))) else sceneHeight
                         Column(Modifier.fillMaxSize().windowInsetsPadding(insets)) {
                             Row(Modifier.fillMaxWidth().background(DetailSceneNight).padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
@@ -355,8 +375,9 @@ internal fun GalWorkDetailLayout(
                             }
                             // Give the active editor the full remaining height. The workspace and
                             // its scroll state stay mounted throughout the IME animation.
-                            if (!typing) GalDetailScene(game, compact, short || narrow || reading, showMetadata, edge,
-                                modifier = Modifier.fillMaxWidth().height(sceneHeight).sceneArrival(entrance, 0, 5.dp)) {
+                            if (!typing) GalDetailScene(game, artwork, compact, short || narrow || reading,
+                                showMetadata && stageHeight >= 177.dp * fontScale, edge, active && !profileVisible, onProfile,
+                                modifier = Modifier.fillMaxWidth().height(stageHeight).sceneArrival(entrance, 0, 5.dp)) {
                                 Row(Modifier.sceneArrival(entrance, 2, 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                     placePrimary(tab == GalDetailTab.EDITIONS, openEditions)
                                     if (!narrow) placeSecondary(false, tab == GalDetailTab.EDITIONS)
@@ -372,6 +393,7 @@ internal fun GalWorkDetailLayout(
                 }
             }
         }
+        if (profileVisible) profileSheet(artwork)
     }
 }
 
@@ -444,7 +466,7 @@ private fun GalDetailStageControls(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp)) {
                 Icon(Icons.Outlined.Info, null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("作品资料", maxLines = 1)
+                Text("详情与版本", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         Box(contentAlignment = Alignment.Center) {
@@ -464,8 +486,9 @@ private fun GalDetailPanel(
     historyBack: (() -> Unit)?,
     tabs: @Composable () -> Unit,
     workspace: @Composable (Modifier) -> Unit,
+    title: (@Composable () -> Unit)?,
 ) {
-    Surface(modifier.semantics { paneTitle = "作品资料" }, shape = RoundedCornerShape(if (compact) 15.dp else 22.dp),
+    Surface(modifier.semantics { paneTitle = "作品详情" }, shape = RoundedCornerShape(if (compact) 15.dp else 22.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = if (solid) 1f else .97f),
         contentColor = MaterialTheme.colorScheme.onSurface) {
         Column(Modifier.fillMaxSize()) {
@@ -478,9 +501,12 @@ private fun GalDetailPanel(
                 }
                 Box(Modifier.weight(1f)) { tabs() }
                 MotionIconButton(onClick = onCollapse, modifier = Modifier.focusRequester(collapseFocus),
-                    tooltip = "收起作品资料") {
-                    Icon(Icons.Outlined.Close, "收起作品资料", Modifier.size(18.dp))
+                    tooltip = "收起作品详情") {
+                    Icon(Icons.Outlined.Close, "收起作品详情", Modifier.size(18.dp))
                 }
+            }
+            if (title != null) Box(Modifier.fillMaxWidth().padding(horizontal = if (compact) 13.dp else 22.dp)) {
+                title()
             }
             Spacer(Modifier.height(4.dp))
             workspace(Modifier.fillMaxWidth().weight(1f).padding(horizontal = if (compact) 13.dp else 22.dp))
@@ -491,17 +517,19 @@ private fun GalDetailPanel(
 @Composable
 private fun GalDetailScene(
     game: GalOnlineGame,
+    art: GalDetailArt?,
     compact: Boolean,
     short: Boolean,
     showMetadata: Boolean,
     edge: Dp,
+    active: Boolean,
+    onProfile: () -> Unit,
     modifier: Modifier,
     actions: @Composable () -> Unit,
 ) {
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val solid = accessibility.increaseContrast || accessibility.reduceTransparency
     BoxWithConstraints(modifier.clipToBounds().background(DetailSceneNight), contentAlignment = Alignment.BottomStart) {
-        val art = rememberGalDetailArt(game, maxWidth, maxHeight)
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         // Keep a portrait cover intact. A landscape scene can carry a shaded caption below.
         if (art != null && !art.wide && maxWidth >= 284.dp * scale && maxHeight >= 162.dp * scale) {
@@ -513,9 +541,9 @@ private fun GalDetailScene(
                     art.Draw(Modifier.width(posterWidth).fillMaxHeight(), ContentScale.Fit)
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(game.title, Modifier.semantics { heading() }, color = DetailSceneInk,
-                            maxLines = 3, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold,
-                            style = if (short) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall)
+                        MediaDetailTitle(game.title, color = DetailSceneInk, enabled = active, maxLines = if (short) 2 else 3,
+                            style = (if (short) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall)
+                                .copy(fontWeight = FontWeight.SemiBold), onOpen = onProfile)
                         if (showMetadata) Text(galWorkByline(game), color = DetailSceneInk.copy(alpha = .85f),
                             maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                     }
@@ -539,26 +567,28 @@ private fun GalDetailScene(
         )).verticalScroll(rememberScrollState(), reverseScrolling = true).padding(
             start = edge, end = edge, top = if (short) 18.dp else 36.dp,
             bottom = if (compact || short) 8.dp else 22.dp,
-        ), short, showMetadata)
+        ), short, showMetadata, active, onProfile, null)
     }
 }
 
-private class GalDetailArt(val painter: Painter, val ratio: Float, val opacity: State<Float>) {
+internal class GalDetailArt(val painter: Painter, val ratio: Float, val opacity: State<Float>) {
     val wide get() = ratio >= 1.35f
 
     @Composable
-    fun Draw(modifier: Modifier, scale: ContentScale) {
-        Image(painter, contentDescription = null, modifier = modifier.graphicsLayer { alpha = opacity.value },
+    fun Draw(modifier: Modifier, scale: ContentScale, description: String? = null) {
+        Image(painter, contentDescription = description, modifier = modifier.graphicsLayer { alpha = opacity.value },
             contentScale = scale)
     }
 }
 
 @Composable
-private fun rememberGalDetailArt(game: GalOnlineGame, width: Dp, height: Dp): GalDetailArt? {
+internal fun rememberGalDetailArt(
+    owner: String, preferred: String?, fallback: String?, width: Dp, height: Dp,
+): GalDetailArt? {
     val context = LocalMangaContext.current
-    val artwork = game.artwork?.takeUnless(String::isBlank)
-    val cover = game.cover?.takeUnless(String::isBlank)
-    var artworkFailed by remember(game.stageId, artwork) { mutableStateOf(false) }
+    val artwork = preferred?.takeUnless(String::isBlank)
+    val cover = fallback?.takeUnless(String::isBlank)
+    var artworkFailed by remember(owner, artwork) { mutableStateOf(false) }
     val source = artwork?.takeUnless { artworkFailed } ?: cover ?: return null
     val density = LocalDensity.current
     val targetWidth = with(density) { coverDecodeSize(width, 1f).width }
@@ -569,7 +599,7 @@ private fun rememberGalDetailArt(game: GalOnlineGame, width: Dp, height: Dp): Ga
         ImageRequest.Builder(imagePlatformContext(context)).data(source)
             .size(targetWidth, targetHeight).crossfade(0).build()
     }
-    return key(game.stageId, request) {
+    return key(owner, request) {
         var decoded by remember { mutableStateOf(false) }
         val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit,
             onSuccess = { decoded = true }, onError = {
@@ -612,6 +642,9 @@ private fun GalLandscapeDetailStage(
     compact: Boolean,
     short: Boolean,
     showMetadata: Boolean,
+    active: Boolean,
+    onProfile: () -> Unit,
+    activity: String?,
     modifier: Modifier,
     primary: @Composable () -> Unit,
 ) {
@@ -621,7 +654,7 @@ private fun GalLandscapeDetailStage(
         val footer: @Composable (Modifier) -> Unit = { frame ->
             GalDetailSceneFooter(game, primary,
                 frame.verticalScroll(rememberScrollState(), reverseScrolling = true)
-                    .padding(bottom = if (compact) 3.dp else 10.dp), short, showMetadata)
+                    .padding(bottom = if (compact) 3.dp else 10.dp), short, showMetadata, active, onProfile, activity)
         }
         when {
             poster == null -> footer(Modifier.widthIn(max = 760.dp).fillMaxWidth().align(Alignment.BottomStart))
@@ -632,7 +665,7 @@ private fun GalLandscapeDetailStage(
                     ContentScale.Fit)
             }
             else -> {
-                val titleHeight = maxHeight * if (short) .61f else .50f
+                val titleHeight = maxHeight * if (short) .75f else .56f
                 Column(Modifier.fillMaxSize()) {
                     poster.Draw(Modifier.fillMaxWidth().weight(1f).padding(vertical = if (compact) 3.dp else 10.dp),
                         ContentScale.Fit)
@@ -665,13 +698,13 @@ private fun GalDetailTabs(
     active: Boolean,
 ) {
     val tabs = GalDetailTab.entries
-    val labels = tabs.map(GalDetailTab::title)
+    val labels = remember { tabs.map(GalDetailTab::title) }
     val selected = tabs.indexOf(tab)
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val ink = LocalContentColor.current
     Column(Modifier.fillMaxWidth()) {
         if (landscape || useLandscapeDestinationTabs()) {
-            GalgameIconRail(selected, labels, tabs.map(GalDetailTab::icon), { onSelectTab(tabs[it]) },
+            GalgameIconRail(selected, labels, remember { tabs.map(GalDetailTab::icon) }, { onSelectTab(tabs[it]) },
                 enabled = active, foreground = ink, muted = ink.copy(alpha = .70f))
         } else {
             val compact = LocalGalCompactDetail.current
@@ -699,7 +732,7 @@ private fun GalDetailTabs(
                         muted = ink.copy(alpha = if (highContrast) .94f else .70f),
                         treatment = MotionTabTreatment.Underline, indicator = ink,
                         selectedFontWeight = FontWeight.Bold, fontSize = tabSize,
-                        controlHeight = if (compact) 44.dp else 48.dp)
+                        controlHeight = maxOf(if (compact) 44.dp else 48.dp, 24.dp * density.fontScale))
                 }
             }
         }
@@ -722,16 +755,24 @@ private fun GalDetailSceneFooter(
     modifier: Modifier,
     short: Boolean,
     showMetadata: Boolean,
+    active: Boolean,
+    onProfile: () -> Unit,
+    activity: String?,
 ) {
     val compact = LocalGalCompactDetail.current
     Column(modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 7.dp)) {
-        val titleStyle = if (short) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineLarge
-        Text(game.title, Modifier.semantics { heading() }, color = DetailSceneInk, maxLines = 2,
-            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = titleStyle.copy(
-                shadow = Shadow(DetailSceneNight, Offset(0f, 2f), 9f),
-            ))
+        val titleStyle = when {
+            short -> MaterialTheme.typography.titleLarge
+            compact -> MaterialTheme.typography.headlineSmall
+            else -> MaterialTheme.typography.headlineMedium
+        }
+        MediaDetailTitle(game.title, color = DetailSceneInk, enabled = active, maxLines = 2,
+            style = titleStyle.copy(fontWeight = FontWeight.SemiBold, shadow = Shadow(DetailSceneNight, Offset(0f, 2f), 9f)),
+            onOpen = onProfile)
         if (showMetadata) Text(galWorkByline(game), color = DetailSceneInk.copy(alpha = .85f), maxLines = 1,
             overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+        if (activity != null) Text(activity, color = DetailSceneInk, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
         Box(Modifier.heightIn(min = 48.dp).horizontalScroll(rememberScrollState())) {
             CompositionLocalProvider(LocalContentColor provides DetailSceneInk) { actions() }
         }

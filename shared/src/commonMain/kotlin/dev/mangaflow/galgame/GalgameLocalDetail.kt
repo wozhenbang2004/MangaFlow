@@ -2,13 +2,12 @@ package dev.mangaflow.galgame
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
@@ -30,6 +29,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -49,7 +49,8 @@ internal fun GalLocalOverview(
     val recordChanged = record.changed
     val savingRecord = record.saving
     var confirm by remember(game.id) { mutableStateOf(false) }
-    val enabled = !busy && !savingRecord && !recordChanged
+    var showProfile by remember(game.id) { mutableStateOf(false) }
+    val enabled = !busy && !savingRecord && !recordChanged && !showProfile
     val retryInstall = mode == GalEntryMode.MISSING && game.storedGalOnlineGame() != null
     val configure = mode == GalEntryMode.CONFIGURE || mode == GalEntryMode.MISSING && !retryInstall
     val launchLabel = when {
@@ -59,9 +60,10 @@ internal fun GalLocalOverview(
         else -> mode.title(game)
     }
     GalPanel("本机作品", onDismiss = { if (record.changed) confirm = true else if (!record.saving) onDismiss() },
-        dismissEnabled = !busy && !savingRecord, maximumWidth = 920.dp,
+        dismissEnabled = !busy && !savingRecord && !showProfile, maximumWidth = 920.dp,
         supportingContent = {
-            GalLibraryRecordControls(game, library, record, enabled = !busy)
+            Text("游玩与存档", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+            GalLibraryRecordControls(game, library, record, enabled = !busy && !showProfile)
             if (recordChanged && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             GalSaveControls(game, library, enabled = !busy && !savingRecord)
@@ -69,58 +71,45 @@ internal fun GalLocalOverview(
             GalTrackingControls(game, library, enabled = !busy && !savingRecord)
         },
         footer = {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp),
-                itemVerticalAlignment = Alignment.CenterVertically) {
-                MotionButton(onClick = if (configure) onEdit else onPlay,
-                    enabled = enabled && (mode.playable || configure || retryInstall)) {
-                    if (mode.playable) {
-                        Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(5.dp))
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                val tight = maxWidth < 328.dp * scale
+                val roomForIcon = maxWidth >= 223.dp * scale
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    MotionButton(onClick = if (configure) onEdit else onPlay,
+                        modifier = if (tight) Modifier.weight(1f) else Modifier,
+                        contentPadding = PaddingValues(horizontal = if (tight) 10.dp else 20.dp, vertical = 9.dp),
+                        enabled = enabled && (mode.playable || configure || retryInstall)) {
+                        if (mode.playable && roomForIcon) {
+                            Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(5.dp))
+                        }
+                        Text(launchLabel, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    Text(launchLabel, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-                if (!configure) MotionTextButton(onClick = onEdit, enabled = enabled) {
-                    Icon(Icons.Outlined.Edit, null, Modifier.size(17.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("编辑作品")
+                    if (!configure && tight) {
+                        MotionIconButton(onClick = onEdit, enabled = enabled, tooltip = "编辑作品") {
+                            Icon(Icons.Outlined.Edit, "编辑作品", Modifier.size(20.dp))
+                        }
+                    } else if (!configure) MotionTextButton(onClick = onEdit, enabled = enabled) {
+                        Icon(Icons.Outlined.Edit, null, Modifier.size(17.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("编辑作品")
+                    }
                 }
             }
         }) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val showCover = !game.cover.isNullOrBlank() || !game.artwork.isNullOrBlank()
-            val wide = maxWidth >= 292.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                if (showCover && wide) GalRecordPreview(game.cover, "作品封面",
-                    Modifier.width(96.dp).height(136.dp), game.artwork)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(game.title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                    Text(listOfNotNull("已隐藏".takeIf { game.hidden }, galLibraryLocationLabel(game),
-                        game.engine.takeUnless { it == GalEngine.UNKNOWN }?.title,
-                        resolveGalRunner(game).takeUnless { it == GalRunner.AUTO }?.title).distinct().joinToString(" · "),
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    galActivityLabel(game, GalRecentScope.ALL)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                    if (mode == GalEntryMode.MISSING) Text(mode.label, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
+        GalLocalIdentity(game, mode, profileVisible = showProfile, enabled = !busy && !confirm && !savingRecord,
+            onOpen = { showProfile = true },
+            onDismiss = { showProfile = false })
         if (game.folderUri != null) {
-            Text(listOfNotNull(game.locationTitle(), game.onlineSource?.title).joinToString(" · "),
+            Text("启动位置",
                 style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
             Text(game.locationDetail(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             game.executable?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
             MotionTextButton(onClick = onRelocate, enabled = enabled && !library.isStarting(game.id) &&
                 game.id !in library.activeSessions && !hasLiveGalHost(game.id)) {
                 Text(if (game.hasWindowsFolder) "重新定位游戏目录" else "重新授权或定位目录")
-            }
-        }
-        if (game.synopsis.isNotBlank()) {
-            var expanded by remember(game.id) { mutableStateOf(false) }
-            var clipped by remember(game.id, game.synopsis) { mutableStateOf(false) }
-            Text(game.synopsis, style = MaterialTheme.typography.bodyMedium, maxLines = if (expanded) Int.MAX_VALUE else 4,
-                overflow = TextOverflow.Ellipsis, onTextLayout = { if (!expanded) clipped = it.hasVisualOverflow })
-            if (clipped || expanded) MotionTextButton(onClick = { expanded = !expanded }) {
-                Text(if (expanded) "收起简介" else "展开简介")
             }
         }
         if (game.requestedRunner != null || game.lastHostSession != null) GalLastHostDetails(game)

@@ -6,6 +6,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
@@ -85,14 +87,23 @@ internal fun AnimeWatchProgressMark(progress: AnimeWatchProgress?, completed: Bo
 
 internal enum class AnimeDetailOffline { CHECKING, READY, MISSING }
 
-/** This read never opens a file. The existing download owner validates bytes again at playback. */
-internal fun animeDetailOffline(snapshot: AnimeDownloadsState, subjectId: String, progress: AnimeWatchProgress): AnimeDetailOffline = when {
-    snapshot.loading -> AnimeDetailOffline.CHECKING
-    snapshot.entries.any { row -> row.id == progress.localDownloadId && row.status == AnimeDownloadStatus.COMPLETED &&
-        row.subject.id == subjectId && row.episode.subjectId == subjectId && row.episode.id == progress.episodeId &&
-        row.assetId == progress.assetId && row.sourceId == progress.sourceId } -> AnimeDetailOffline.READY
-    else -> AnimeDetailOffline.MISSING
+/** A stable ID can be downloaded again. Keep the displayed completion generation
+ * through a click; the download owner still checks its files when opening the lease. */
+internal data class AnimeDetailDownload(val availability: AnimeDetailOffline, val generation: String? = null)
+
+internal fun animeDetailDownload(snapshot: AnimeDownloadsState, subjectId: String, progress: AnimeWatchProgress): AnimeDetailDownload {
+    if (snapshot.loading) return AnimeDetailDownload(AnimeDetailOffline.CHECKING)
+    val generation = snapshot.entries.singleOrNull { row ->
+        row.id == progress.localDownloadId && row.status == AnimeDownloadStatus.COMPLETED &&
+            row.subject.id == subjectId && row.episode.subjectId == subjectId && row.episode.id == progress.episodeId &&
+            row.assetId == progress.assetId && row.sourceId == progress.sourceId
+    }?.completedGeneration
+    return if (generation == null) AnimeDetailDownload(AnimeDetailOffline.MISSING)
+    else AnimeDetailDownload(AnimeDetailOffline.READY, generation)
 }
+
+internal fun animeDetailOffline(snapshot: AnimeDownloadsState, subjectId: String,
+    progress: AnimeWatchProgress): AnimeDetailOffline = animeDetailDownload(snapshot, subjectId, progress).availability
 
 internal enum class AnimeDetailPlayMode { PLAY, FIND, SOURCES, UPCOMING, WAIT }
 
@@ -142,19 +153,26 @@ internal fun animeDetailPlayControl(episode: AnimeEpisode?, previous: AnimeWatch
     availability: AnimeEpisodeAvailability?, checking: Boolean, canRetry: Boolean,
     offline: AnimeDetailOffline?, resumeCheckpoint: AnimeWatchProgress?, savedLineOffered: Boolean,
     followsCompleted: Boolean = previous?.completed == true && episode != null && episode.id != previous.episodeId,
+    successorCheckpoint: AnimeWatchProgress? = null,
 ): AnimeDetailPlayControl? {
     // The catalogue already owns the empty/loading view. A saved record, however, stays discoverable.
     if (episode == null && previous == null) return null
     val next = followsCompleted && previous?.completed == true && episode != null
-    val replay = !next && previous?.completed == true
-    val progress = previous.takeUnless { next }
+    // The most recently completed row can point to a successor watched earlier.
+    // Display that successor's own clock and fill. Never reuse the previous episode's duration.
+    val progress = if (next) successorCheckpoint?.takeIf { episode != null &&
+        it.episodeId == episode.id && it.subjectId == episode.subjectId } else previous
+    val checkpoint = if (next) progress else resumeCheckpoint
+    val replay = progress?.completed == true
     val episodeLabel = episode?.let(::animeEpisodeLabel)
         ?: progress?.episodeTitle?.takeIf(String::isNotBlank) ?: "上次观看集"
-    val resuming = progress != null && !replay && resumeCheckpoint != null
+    val resuming = progress != null && !replay && checkpoint != null
     val time = progress?.positionMs?.takeIf { resuming && it > 0L }?.let(::animeTime)
-    val caption = listOfNotNull(episodeLabel, time?.let { "看至 $it" },
+    val caption = listOfNotNull(time?.let { "看至 $it" }, episodeLabel,
         "上次位置未确认".takeIf { progress != null && !replay && !resuming && episode != null }).joinToString(" · ")
     val playback = when {
+        next && resuming -> "继续下一集"
+        next && replay -> "重看下一集"
         next -> "播放下一集"
         replay -> "重看本集"
         resuming -> "继续观看"
@@ -162,6 +180,8 @@ internal fun animeDetailPlayControl(episode: AnimeEpisode?, previous: AnimeWatch
         else -> "播放"
     }
     val compactPlayback = when {
+        next && resuming -> "继续"
+        next && replay -> "重看"
         next -> "下一集"
         replay -> "重看"
         resuming -> "继续"
@@ -175,7 +195,7 @@ internal fun animeDetailPlayControl(episode: AnimeEpisode?, previous: AnimeWatch
             AnimeDetailPlayMode.UPCOMING -> "未放送"
             AnimeDetailPlayMode.WAIT -> "核对中"
         }, listOfNotNull(caption, note).joinToString(" · "), mode,
-        animeWatchFraction(resumeCheckpoint.takeIf {
+        animeWatchFraction(checkpoint.takeIf {
             resuming && (mode == AnimeDetailPlayMode.PLAY || mode == AnimeDetailPlayMode.FIND)
         }),
     )
@@ -197,6 +217,7 @@ internal fun animeDetailPlayControl(episode: AnimeEpisode?, previous: AnimeWatch
             }, AnimeDetailPlayMode.PLAY)
         else control("查看本集来源", AnimeDetailPlayMode.SOURCES, "来源暂不可用")
         else -> control(when {
+            next && resuming -> "找片源后续看"
             next -> "找片源后看下一集"
             replay -> "找片源后重看"
             resuming -> "找片源后续看"
@@ -218,6 +239,9 @@ internal fun AnimeDetailPlayAction(
     onHeightChanged: (Int) -> Unit,
     onActivate: () -> Unit,
     onEpisodes: () -> Unit,
+    episodeActionLabel: String,
+    onInformation: () -> Unit,
+    onHistory: (() -> Unit)?,
     onWorkSources: (() -> Unit)?,
     onLines: (() -> Unit)?,
 ) {
@@ -242,6 +266,8 @@ internal fun AnimeDetailPlayAction(
         optionsLabel = "播放选项", options = listOfNotNull(
             onLines?.let { DetailDockOption("本集来源", desktopIcon = Icons.Outlined.Link, onClick = it) },
             onWorkSources?.let { DetailDockOption("管理作品来源", desktopIcon = Icons.Outlined.Tune, onClick = it) },
-            DetailDockOption("集数列表", desktopIcon = Icons.Outlined.ViewList, onClick = onEpisodes),
+            DetailDockOption(episodeActionLabel, desktopIcon = Icons.Outlined.ViewList, onClick = onEpisodes),
+            onHistory?.let { DetailDockOption("逐集观看记录", desktopIcon = Icons.Outlined.History, opensSheet = true, onClick = it) },
+            DetailDockOption("作品资料", desktopIcon = Icons.Outlined.Info, opensSheet = true, onClick = onInformation),
         ), onActivate = onActivate)
 }
