@@ -346,7 +346,7 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 // Reserve the counter even while the index is working. Digits must not move the caret.
                 val beside = maxWidth >= 48.dp + 282.dp * scale
-                val count = if (visible != null && records != null) mangaNumberText("${visible.size} 条") else null
+                val count = if (visible != null && records != null) "${visible.size} 条" else null
                 Row(Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically) {
                     MotionIconButton(onClick = ::closeFind, enabled = active, modifier = Modifier.size(48.dp),
@@ -360,7 +360,7 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
                         showFindShortcut = shortcut,
                         placeholder = "章名、来源或 12-20")
                     if (beside) Box(Modifier.width(76.dp * scale), contentAlignment = Alignment.CenterEnd) {
-                        if (count != null) Text(count, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        if (count != null) Text(mangaNumberText(count), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             color = secondary, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     }
                 }
