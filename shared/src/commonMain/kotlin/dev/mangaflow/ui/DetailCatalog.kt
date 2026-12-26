@@ -631,6 +631,7 @@ internal fun DetailCatalog(
             BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val compact = maxWidth < 344.dp * scale
+                val iconOnlySearch = maxWidth < 232.dp * scale
                 val useGroupRow = !desktop && groups.size > 1 && !mobileSearch &&
                     maxWidth < 128.dp * scale + 96.dp + (if (resumeId == null) 0.dp else 48.dp) +
                     (if (canBatch) 76.dp * scale else 0.dp)
@@ -668,7 +669,7 @@ internal fun DetailCatalog(
                             val inlineGroups = groups.size > 1 && !useGroupRow
                             if (inlineGroups) groupPicker(Modifier.weight(1f))
                             if (chapters.size > 1) {
-                                if (inlineGroups || canBatch && compact || maxWidth < 232.dp * scale)
+                                if (inlineGroups || canBatch && compact || iconOnlySearch)
                                     DetailAction(Icons.Outlined.Search, "查找章节", enabled = canAct, onClick = openSearch)
                                 else TextButton(onClick = openSearch, enabled = canAct,
                                     modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
