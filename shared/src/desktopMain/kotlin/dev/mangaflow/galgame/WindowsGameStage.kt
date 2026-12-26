@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Fullscreen
@@ -21,7 +23,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
@@ -49,6 +50,7 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
 import dev.mangaflow.ui.platform.PlatformNotices
 import java.awt.Window
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
@@ -57,7 +59,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -148,6 +149,7 @@ internal class GameViewport(
 ) {
     val presentation = MutableStateFlow(GamePresentation())
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val reconnect = AtomicBoolean(false)
     private var mount: GameMount? = null
     private var window: WindowsGameWindow? = null
     private var watcher: Job? = null
@@ -163,31 +165,55 @@ internal class GameViewport(
         if (view.bounds == next) return
         view.bounds = next
         if (mount !== view) return
-        if (next == null) port?.present(null)
+        if (next == null) hide()
         wake.trySend(Unit)
     }
 
     @Synchronized fun park(view: GameMount) {
         if (mount !== view) return
         mount = null
-        port?.present(null)
+        hide()
         wake.trySend(Unit)
+    }
+
+    private fun hide() {
+        port?.present(null)
+        if (presentation.value.fitted) presentation.value = GamePresentation()
     }
 
     @Synchronized private fun target() = mount?.bounds
 
-    @Synchronized private fun present(bounds: IntRect, surface: WindowsGamePort) {
-        if (mount?.bounds == bounds && port === surface) surface.present(bounds)
+    // A placement issued before park() may finish afterwards. Publish only for the current mount.
+    @Synchronized private fun present(bounds: IntRect, surface: WindowsGamePort, fitted: Boolean): Boolean {
+        if (mount?.bounds != bounds || port !== surface) return false
+        surface.present(bounds)
+        val shown = fitted && surface.visibleAt == bounds
+        if (presentation.value.fitted != shown || presentation.value.problem != null) {
+            presentation.value = GamePresentation(fitted = shown)
+        }
+        return shown
     }
 
     fun begin(scope: CoroutineScope) {
-        if (watcher?.isActive == true) return
+        if (watcher?.isActive == true) {
+            // A delayed Unity launch stays attached while the player completes its own startup.
+            if (presentation.value.problem != null) {
+                reconnect.set(true)
+                wake.trySend(Unit)
+            }
+            return
+        }
+        reconnect.set(false)
         presentation.value = GamePresentation()
         watcher = scope.launch {
             try {
                 val surface = port ?: WindowsGamePort.create(owner).also { port = it }
                 var searching = System.nanoTime()
                 while (isActive && process.isAlive) {
+                    if (reconnect.getAndSet(false)) {
+                        searching = System.nanoTime()
+                        presentation.value = GamePresentation()
+                    }
                     val live = window
                     if (live != null && live.replaced()) {
                         surface.present(null)
@@ -203,8 +229,8 @@ internal class GameViewport(
                             if (System.nanoTime() - searching > 20_000_000_000L) {
                                 presentation.value = GamePresentation(problem = "未找到可嵌入的画面。若游戏有启动设置，请先在游戏窗口完成。")
                                 // Keep a delayed Unity player reachable during a long load.
-                                if (!delayed) return@launch
-                                withTimeoutOrNull(700L) { wake.receive() }
+                                if (delayed) withTimeoutOrNull(700L) { wake.receive() }
+                                else wake.receive()
                             } else withTimeoutOrNull(55L) { wake.receive() }
                             continue
                         }
@@ -220,9 +246,7 @@ internal class GameViewport(
                         continue
                     }
                     val fitted = checkNotNull(window).place(bounds)
-                    present(bounds, surface)
-                    val shown = fitted && surface.visibleAt == bounds
-                    if (shown) presentation.value = GamePresentation(fitted = true)
+                    val shown = present(bounds, surface, fitted)
                     // Geometry comes from Compose. Only check for an engine replacing its window at rest.
                     withTimeoutOrNull(if (shown) 750L else 48L) { wake.receive() }
                 }
@@ -309,9 +333,13 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                 val showDuration = maxWidth >= 640.dp * scale
                 Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    GameWindowAction("收起游戏", Icons.Outlined.ExpandMore, compact, !leaving, onRelease)
-                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    GameWindowAction(if (compact) "收起游戏，保持运行" else "收起游戏",
+                        Icons.Outlined.ExpandMore, compact, !leaving, onRelease)
+                    Column(Modifier.weight(1f)) {
+                        Text(title, style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!showDuration) GameElapsedTime(elapsed)
+                    }
                     if (showDuration) GameElapsedTime(elapsed)
                     if (fullscreen != null && fitted && problem == null) {
                         GameWindowAction(if (fullscreen.active) "退出全屏" else "全屏",
@@ -340,7 +368,8 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                     rect.right.roundToInt(), rect.bottom.roundToInt()))
             }, contentAlignment = Alignment.Center) {
                 if (problem != null) {
-                    Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(problem.orEmpty(), color = Color.White, style = MaterialTheme.typography.bodyMedium)
                         MotionTextButton(onClick = { host.resume(viewport) }, enabled = !leaving) { Text("重新连接画面", color = Color.White) }
@@ -368,13 +397,6 @@ private fun GameWindowAction(label: String, icon: ImageVector, compact: Boolean,
 
 @Composable
 private fun GameElapsedTime(elapsed: () -> Long) {
-    var duration by remember(elapsed) { mutableStateOf(elapsed()) }
-    LaunchedEffect(elapsed) {
-        while (isActive) {
-            delay(60_000L - duration % 60_000L)
-            duration = elapsed()
-        }
-    }
-    Text("本次 ${galTrackedTime(duration.coerceAtLeast(1L))}", style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+    Text("本次运行 ${rememberGalElapsed(elapsed)}", style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }

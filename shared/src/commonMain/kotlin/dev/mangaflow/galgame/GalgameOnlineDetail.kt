@@ -382,8 +382,9 @@ internal fun GalOnlinePanel(
                         GalLibraryRecordControls(stored, library, record, canSave && acceptsDetailInput)
                         if (record.changed && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (device == GalDownloadPlatform.ANDROID && (stored.requestedRunner != null || stored.lastHostSession != null)) {
-                            GalLastHostDetails(stored)
+                        if (device == GalDownloadPlatform.ANDROID && (stored.requestedRunner != null ||
+                            stored.lastHostSession != null || stored.id in library.pendingHostWrites)) {
+                            GalLastHostDetails(stored, library)
                         }
                     }
                     GalProfileOverview(game.stageId, summary)

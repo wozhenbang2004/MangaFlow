@@ -118,6 +118,14 @@ internal class GalHostSession(context: PlatformContext, val gameId: String, edit
         }
     }
 
+    // Menus pause the clock before reading. Opening a host or waiting for its first
+    // presentation is not playtime, including after a failed launch.
+    fun timeLabel(): String = synchronized(receiptLock) {
+        val sample = current()
+        if (sample.firstFrameAt == null) "等待游戏画面，尚未开始计时"
+        else "本次前台游玩 ${galTrackedTime(sample.activeMillis)}"
+    }
+
     internal fun current() = receipt.copy(activeMillis = receipt.activeMillis +
         (since?.elapsedNow()?.inWholeMilliseconds ?: 0L).coerceIn(0, Long.MAX_VALUE - receipt.activeMillis))
 
@@ -148,10 +156,16 @@ private fun Preferences.receipt(gameId: String, id: String): GalHostReceipt? =
         }.getOrNull()
     }
 
-internal suspend fun galReceiptForGame(context: PlatformContext, gameId: String): GalHostReceipt? = withContext(Dispatchers.IO) {
+internal suspend fun galReceiptForGame(
+    context: PlatformContext, gameId: String, reportUnreadable: Boolean = false,
+): GalHostReceipt? = withContext(Dispatchers.IO) {
     synchronized(receiptLock) {
         val prefs = preferences(context, RECEIPTS)
-        prefs.getString("latest/$gameId")?.let { prefs.receipt(gameId, it) }
+        prefs.getString("latest/$gameId")?.let { id ->
+            val sample = prefs.receipt(gameId, id)
+            if (reportUnreadable) checkNotNull(sample) { "无法读取本次游玩记录。" }
+            sample
+        }
     }
 }
 
@@ -194,8 +208,8 @@ internal suspend fun recoverGalHostPage(context: PlatformContext, recover: suspe
 internal suspend fun collectGalHostReceipts(
     context: PlatformContext, gameId: String,
     record: suspend (List<GalHostReceipt>, Set<String>) -> Unit,
-) {
-    collectLock.withLock {
+): Boolean {
+    return collectLock.withLock {
         val prefs = preferences(context, RECEIPTS)
         val key = "pending/$gameId"
         val terminal = mutableSetOf<String>()
@@ -207,9 +221,10 @@ internal suspend fun collectGalHostReceipts(
                 }
             }
         }
-        if (samples.isEmpty()) return@withLock
+        val readable = samples.size == pending.size
+        if (samples.isEmpty()) return@withLock readable
         record(samples, pending)
-        if (terminal.isEmpty()) return@withLock
+        if (terminal.isEmpty()) return@withLock readable
         withContext(Dispatchers.IO) {
             synchronized(receiptLock) {
                 val remaining = prefs.getStringSet(key).orEmpty() - terminal
@@ -219,5 +234,6 @@ internal suspend fun collectGalHostReceipts(
                 update.apply()
             }
         }
+        readable
     }
 }

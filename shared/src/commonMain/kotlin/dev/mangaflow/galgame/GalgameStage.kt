@@ -352,7 +352,7 @@ internal fun GalgameStage(
     onStageBackChange: (Boolean) -> Unit = {},
     onControllerBack: () -> Unit = {},
     desktopProfileNavigation: (@Composable () -> Unit)? = null,
-    runningActions: List<ActionMenuEntry> = emptyList(),
+    runningActions: List<GalWindowLink> = emptyList(),
     installedAction: @Composable (GalGame) -> String?,
     onPlayInstalled: (GalGame) -> Unit = {},
     onExpandSearch: (() -> Unit)? = null,
@@ -1336,7 +1336,7 @@ private fun GalStageHeader(
     sourceToolsLabel: String,
     onSourceTools: () -> Unit,
     scopeRail: Boolean,
-    runningActions: List<ActionMenuEntry>,
+    runningActions: List<GalWindowLink>,
     galleryOpen: Boolean,
     listLayout: Boolean,
     onSwitchLayout: (() -> Unit)?,
@@ -1420,6 +1420,9 @@ private fun GalStageHeader(
     }
     val railWidth = minOf(naturalRailWidth, (availableWidth - side * 2 - controlsWidth - 12.dp).coerceAtLeast(0.dp))
     val inlineTabs = !showSearch && railWidth >= (if (iconNavigation) 48.dp * GalViews.size else naturalRailWidth)
+    // Only use spare space. Starting or finishing a process cannot move the tab row.
+    val windowSpace = availableWidth - side * 2 - controlsWidth - (if (inlineTabs) railWidth else 0.dp) - 24.dp
+    val quickWindow = runningActions.singleOrNull()?.takeIf { !showSearch && windowSpace >= 124.dp * scale }
     val fieldRoom = (room - toolsWidth - 64.dp).coerceAtLeast(0.dp)
     val fixedSearchWidth = if (discover) fieldRoom >= 600.dp * scale
         else wide && !compactLandscape && fieldRoom >= 320.dp * scale
@@ -1620,6 +1623,9 @@ private fun GalStageHeader(
                         Icon(Icons.Outlined.Close, "关闭搜索", Modifier.size(glyphSize), tint = ink)
                     }
                 } else {
+                    if (quickWindow != null) key(quickWindow.session) {
+                        GalResumeAction(quickWindow, active, windowSpace, ink)
+                    }
                     if (directLayout && changeLayout != null) {
                         val label = if (galleryOpen) "返回作品舞台" else if (discover) "浏览全部作品" else "切换到$layoutLabel"
                         if (labelGallery) {
@@ -1675,12 +1681,16 @@ private fun GalStageHeader(
                                 .semantics { stateDescription = if (moreOpen) "已展开" else "已收起" }) {
                             Box {
                                 Icon(Icons.Outlined.MoreHoriz, moreLabel, Modifier.size(glyphSize), tint = ink)
-                                if (runningActions.isNotEmpty()) Spacer(Modifier.align(Alignment.TopEnd)
+                                if (quickWindow == null && runningActions.isNotEmpty()) Spacer(Modifier.align(Alignment.TopEnd)
                                     .size(6.dp).background(GalAccent, RoundedCornerShape(3.dp)))
                             }
                         }
                         val entries = if (moreOpen && active) buildList<ActionMenuEntry> {
-                            addAll(runningActions)
+                            for (window in runningActions) {
+                                val duration = galTrackedTime(window.session.elapsedMillis().coerceAtLeast(1L))
+                                add(ActionMenuEntry("回到游戏 · $duration · ${window.title}", enabled = window.enabled,
+                                    icon = Icons.Outlined.SportsEsports, onClick = window.resume))
+                            }
                             if (view == GalView.DISCOVER) {
                                 add(ActionMenuEntry("发行日历", icon = Icons.Outlined.CalendarMonth, onClick = onCalendar))
                                 add(ActionMenuEntry("NextMoe 榜单", icon = Icons.Outlined.Leaderboard, onClick = onRankings))
@@ -1715,6 +1725,25 @@ private fun GalStageHeader(
             withFrameNanos { }
             if (input.inputMode == InputMode.Keyboard && window.isWindowFocused) runCatching { searchTrigger.requestFocus() }
         }
+    }
+}
+
+@Composable
+private fun GalResumeAction(link: GalWindowLink, active: Boolean, space: Dp, ink: Color) {
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val time = rememberGalElapsed(link.session.elapsedMillis)
+    val showTime = space >= 214.dp * scale
+    val label = if (space >= 330.dp * scale) "回到游戏 · ${link.title}" else "回到游戏"
+    MotionTextButton(onClick = link.resume, enabled = active && link.enabled,
+        modifier = Modifier.widthIn(max = minOf(space, 410.dp * scale)).heightIn(min = 48.dp)
+            .semantics { contentDescription = "回到游戏 · ${link.title} · 本次运行 $time" },
+        contentPadding = PaddingValues(horizontal = 10.dp)) {
+        Icon(Icons.Outlined.SportsEsports, null, Modifier.size(19.dp), tint = ink)
+        Spacer(Modifier.width(6.dp))
+        Text(label, modifier = Modifier.weight(1f, fill = false), color = ink,
+            style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (showTime) Text(time, modifier = Modifier.padding(start = 8.dp), color = GalMuted,
+            style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
 }
 

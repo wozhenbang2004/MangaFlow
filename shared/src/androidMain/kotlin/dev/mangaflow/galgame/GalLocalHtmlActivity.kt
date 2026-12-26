@@ -294,7 +294,9 @@ class GalLocalHtmlActivity : ComponentActivity() {
         val choices = mutableListOf("继续游戏")
         if (gameFrame && web != null) choices.add("打开游戏自带菜单")
         choices.add("退出并返回作品")
-        menu = AlertDialog.Builder(this).setTitle(intent.getStringExtra("title") ?: "游戏菜单")
+        // The platform alert title is line-limited. Put session status ahead of long edition names.
+        val heading = listOfNotNull(session?.timeLabel(), intent.getStringExtra("title") ?: "游戏菜单").joinToString("\n")
+        menu = AlertDialog.Builder(this).setTitle(heading)
             .setItems(choices.toTypedArray()) { _, choice ->
                 when (choices[choice]) {
                     "打开游戏自带菜单" -> web?.post { web.evaluateJavascript("(function(){$gameMenu;return false})()") {

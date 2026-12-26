@@ -232,9 +232,9 @@ class GalgameWebActivity : ComponentActivity() {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(gameTitle, style = MaterialTheme.typography.titleMedium)
-                Text(if (saving) "正在等待游戏存储写入本机"
-                    else if (frame) "游戏已暂停" else "尚未收到游戏首帧",
-                    style = MaterialTheme.typography.bodySmall)
+                session?.let { Text(it.timeLabel(), style = MaterialTheme.typography.bodySmall) }
+                if (saving || frame) Text(if (saving) "正在等待游戏存储写入本机"
+                    else "游戏已暂停，退出前请先在游戏内存档。", style = MaterialTheme.typography.bodySmall)
                 saveIssue?.let { Text(it.message, color = MaterialTheme.colorScheme.error) }
                 MotionButton(onClick = { showMenu(false) }, enabled = !saving,
                     modifier = Modifier.focusRequester(focus)) { Text("返回游戏") }

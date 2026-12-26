@@ -195,6 +195,7 @@ import dev.mangaflow.ui.motion.MotionSwitchThumb
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.update.UpdateInterruption
 import dev.mangaflow.update.UpdateManager
 import dev.mangaflow.update.UpdatePhase
 import dev.mangaflow.update.UpdateState
@@ -766,7 +767,7 @@ fun SettingsScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)) { updateHeader() }
                             else updateHeader()
                             if (release != null) {
-                                if (android && (phase == UpdatePhase.AVAILABLE || phase == UpdatePhase.READY)) {
+                                if ((android || desktop) && (phase == UpdatePhase.AVAILABLE || phase == UpdatePhase.READY)) {
                                     SettingsLinkRow("重新检查版本", "查找比 v${release.versionName} 更新的版本", Icons.Outlined.Refresh,
                                         compact = true, enabled = updateVisible) {
                                         val current = updateManager.state.value
@@ -1756,7 +1757,11 @@ private fun SettingsUpdateAction(manager: UpdateManager, update: UpdateState, de
     val label = when (update.phase) {
         UpdatePhase.CHECKING -> "检查中"
         UpdatePhase.VERIFYING -> "核对中"
-        UpdatePhase.AVAILABLE -> if (update.downloaded > 0L) "继续下载更新" else "下载更新"
+        UpdatePhase.AVAILABLE -> when {
+            update.interruption == UpdateInterruption.FAILED -> "重试下载"
+            update.interruption == UpdateInterruption.PAUSED || update.downloaded > 0L -> "继续下载"
+            else -> "下载更新"
+        }
         UpdatePhase.DOWNLOADING -> "暂停下载"
         UpdatePhase.READY -> if (platformKind == PlatformKind.IOS) "打开更新" else "安装更新"
         UpdatePhase.ERROR -> "重试检查更新"

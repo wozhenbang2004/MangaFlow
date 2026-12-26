@@ -352,6 +352,10 @@ data class AnimePlayerState(
     val completedReplayTimeline: Long? = null,
     /** Last accepted explicit seek target; a native backend rebuild is not a user seek. */
     internal val lastUserSeekPositionMs: Long? = null,
+    /** A seek from this exact timeline, distinct from a carried recovery target. */
+    internal val userSeekTimeline: Long? = null,
+    /** Requested positions paint immediately. Checkpoints wait for the native command. */
+    internal val awaitingSeek: Boolean = false,
 ) {
     val ended: Boolean get() = phase == AnimePlayerPhase.ENDED
     val isPlaying: Boolean get() = phase == AnimePlayerPhase.READY && playWhenReady && !isBuffering
@@ -541,8 +545,7 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
                 current.positionMs, current.durationMs).takeIf {
                 isNearAnimeEpisodeEnd(current.positionMs, current.durationMs, request?.catalogueDurationMs)
             }
-            beginPlaybackSeek(0L, playWhenReady = true)
-            seekNative(0L)
+            submitSeek(0L, playWhenReady = true, explicit = false)
             setPlayingNative(true)
         } else if (request != null) {
             mutableState.value = current.copy(playWhenReady = true)
@@ -577,24 +580,37 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
         val current = state.value
         val duration = current.durationMs
         val target = if (duration > 0L) positionMs.coerceIn(0L, duration) else positionMs.coerceAtLeast(0L)
+        submitSeek(target, current.playWhenReady,
+            explicit = userInitiated && (current.phase == AnimePlayerPhase.READY || current.ended))
+    }
+
+    protected open val waitingForNativeSeek: Boolean get() = false
+
+    private fun submitSeek(target: Long, playWhenReady: Boolean, explicit: Boolean) {
         val generation = nativeGeneration
-        val timeline = current.timelineGeneration + 1
-        beginPlaybackSeek(target)
+        val timeline = state.value.timelineGeneration + 1
+        beginPlaybackSeek(target, playWhenReady, awaitingSeek = true)
         seekNative(target)
-        if (userInitiated && (current.phase == AnimePlayerPhase.READY || current.ended)) publish(generation) {
-            if (it.timelineGeneration == timeline && it.phase != AnimePlayerPhase.ERROR)
-                it.copy(lastUserSeekPositionMs = target) else it
+        publish(generation) {
+            if (it.timelineGeneration != timeline || it.phase == AnimePlayerPhase.ERROR) it
+            else it.copy(
+                awaitingSeek = waitingForNativeSeek,
+                lastUserSeekPositionMs = if (explicit) target else it.lastUserSeekPositionMs,
+                userSeekTimeline = timeline.takeIf { explicit },
+            )
         }
     }
 
     /** Application and native media controls start the same timeline before consuming its frames. */
     protected fun beginPlaybackSeek(positionMs: Long, playWhenReady: Boolean = state.value.playWhenReady,
-        confirmedUserSeek: Boolean = false) {
+        confirmedUserSeek: Boolean = false, awaitingSeek: Boolean = false) {
         val current = state.value
         mutableState.value = current.copy(
             positionMs = positionMs, playWhenReady = playWhenReady,
             timelineGeneration = current.timelineGeneration + 1,
             lastUserSeekPositionMs = if (confirmedUserSeek) positionMs else current.lastUserSeekPositionMs,
+            userSeekTimeline = (current.timelineGeneration + 1).takeIf { confirmedUserSeek },
+            awaitingSeek = awaitingSeek,
             bufferedMs = -1L, bufferMetrics = null, nativeVideoStatistics = null,
             sourceFps = null, decoderOutputFrames = null, droppedFrames = null,
             presentedFps = null, presentedFrames = null, frameMetrics = null,
@@ -813,7 +829,7 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
     protected fun fail(generation: Long, failure: Throwable, sourceRecoveryAllowed: Boolean = true,
         refreshSourceOnStartupFailure: Boolean = false, prematureEnd: Boolean = false) {
         publish(generation) {
-            it.copy(phase = AnimePlayerPhase.ERROR, isBuffering = false, error = readablePlayerError(failure),
+            it.copy(phase = AnimePlayerPhase.ERROR, isBuffering = false, awaitingSeek = false, error = readablePlayerError(failure),
                 enhancementProtection = null,
                 sourceRecoveryAllowed = sourceRecoveryAllowed, refreshSourceOnStartupFailure = refreshSourceOnStartupFailure,
                 prematureEnd = prematureEnd)

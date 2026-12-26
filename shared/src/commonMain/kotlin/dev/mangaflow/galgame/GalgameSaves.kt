@@ -1,12 +1,16 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 internal class GalRunningSession(
     val elapsedMillis: () -> Long,
@@ -18,6 +22,23 @@ internal class GalRunningSession(
     // Accessed under the library's accounting mutex. A sample first moves into the
     // retryable batch, then the batch is removed only after a successful library commit.
     var sampledMillis = -1L
+}
+
+internal class GalWindowLink(
+    val session: GalRunningSession, val title: String, val enabled: Boolean, val resume: () -> Unit,
+)
+
+/** A local minute clock. It observes the process without scheduling any storage writes. */
+@Composable
+internal fun rememberGalElapsed(elapsed: () -> Long): String {
+    var duration by remember(elapsed) { mutableStateOf(elapsed().coerceAtLeast(0L)) }
+    LaunchedEffect(elapsed) {
+        while (isActive) {
+            delay(60_000L - duration % 60_000L)
+            duration = elapsed().coerceAtLeast(0L)
+        }
+    }
+    return galTrackedTime(duration.coerceAtLeast(1L))
 }
 
 internal data class GalSaveBackup(

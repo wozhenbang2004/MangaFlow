@@ -4,7 +4,11 @@ import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.net.DownloadRouteSnapshot
 
 /** A verified plan for the latest file set, independent of how many releases were skipped. */
-internal data class NativeIncrementalPlan(val token: String, val bytes: Long)
+internal interface NativeIncrementalFiles
+
+internal class NativeIncrementalPlan(
+    val files: NativeIncrementalFiles, val bytes: Long, val verifiedBytes: Long,
+)
 
 internal expect suspend fun planNativeIncrementalUpdate(
     context: PlatformContext, release: AppRelease, releaseMetadata: String, route: DownloadRouteSnapshot,

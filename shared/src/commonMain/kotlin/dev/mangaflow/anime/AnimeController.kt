@@ -7333,6 +7333,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         snapshot.ended && isNearAnimeEpisodeEnd(snapshot.positionMs, snapshot.durationMs, owner.episode.durationMs)
 
     private fun maySavePlaybackPosition(owner: ActivePlayback, snapshot: AnimePlayerState): Boolean {
+        // A requested position is optimistic until the same player has taken the seek.
+        if (snapshot.awaitingSeek) return false
         // Local bookmarks are kept outside the watch library, including at handoff.
         if (owner.asset.sourceId == LOCAL_VIDEO_SOURCE) return true
         val previous = owner.preservedTimeline ?: return true
@@ -7481,7 +7483,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 observeSustainedLineHealth(owner, snapshot, now)
                 if (owner.playbackStarted) {
                     if (playbackIntent === owner.intent) playbackIntent = null
-                    if (snapshot.phase == AnimePlayerPhase.READY && hasPlaybackOutput(snapshot)) {
+                    if (snapshot.phase == AnimePlayerPhase.READY && !snapshot.awaitingSeek && hasPlaybackOutput(snapshot)) {
                         owner.lastReadyTimeline = snapshot.timelineGeneration
                         owner.lastReadyPositionMs = snapshot.positionMs.coerceAtLeast(0L)
                         if (owner.preservedTimeline != null && maySavePlaybackPosition(owner, snapshot))
@@ -7525,6 +7527,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     if (!owner.recoveryHandled) { owner.recoveryHandled = true; recoverPlayback(owner) }
                 }
                 val playingSteadily = snapshot.isPlaying && !snapshot.playbackSuppressed && !snapshot.isBuffering &&
+                    !snapshot.awaitingSeek &&
                     snapshot.phase == AnimePlayerPhase.READY &&
                     hasPlaybackOutput(snapshot)
                 val steady = if (playingSteadily) owner.steadyPlayback?.takeIf {
@@ -7570,18 +7573,30 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             phase = AnimePreparationPhase.WAITING, detail = "优先当前播放，已准备的下一集内容保留。")) }
                     }
                 }
-                if (snapshot.isPlaying) {
+                if (snapshot.isPlaying && !snapshot.awaitingSeek) {
                     val settings = mutableState.value.settings
+                    val explicit = snapshot.lastUserSeekPositionMs?.takeIf {
+                        snapshot.userSeekTimeline == snapshot.timelineGeneration
+                    }
+                    // Honour deliberate visits to the opening or credits (including Undo).
+                    // A natural arrival at the credits after a mid-episode seek still skips.
+                    if (explicit != null) owner.openingSkipped = true
                     if (!owner.openingSkipped && settings.skipOpeningSeconds > 0 && snapshot.durationMs > 0) {
                         owner.openingSkipped = true
                         val target = settings.skipOpeningSeconds * 1_000L
-                        if (target < snapshot.durationMs && snapshot.positionMs < target) engine.seekTo(target, userInitiated = false)
+                        if (target < snapshot.durationMs && snapshot.positionMs < target) {
+                            engine.seekTo(target, userInitiated = false)
+                            return@collect
+                        }
                     }
                     val endingSkip = (settings.skipEndingSeconds * 1_000L).takeIf { it in 1L until snapshot.durationMs } ?: 0L
                     val remaining = snapshot.durationMs - endingSkip - snapshot.positionMs
                     if (!owner.endingSkipped && endingSkip > 0L && remaining <= 0L) {
                         owner.endingSkipped = true
-                        engine.seekTo(snapshot.durationMs, userInitiated = false)
+                        if (explicit == null || explicit < snapshot.durationMs - endingSkip) {
+                            engine.seekTo(snapshot.durationMs, userInitiated = false)
+                            return@collect
+                        }
                     }
                     if (stableFor >= 2_000L && foreground && owner.localMedia == null && settings.prepareNextEpisode &&
                         now >= owner.nextPreparationNotBefore && !mutableState.value.resolving &&
@@ -7593,7 +7608,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     }
                 }
                 val completedReplay = snapshot.completedReplayTimeline
-                if (confirmedEpisodeEnd(owner, snapshot) && hasPlaybackOutput(snapshot) &&
+                if (!snapshot.awaitingSeek && confirmedEpisodeEnd(owner, snapshot) && hasPlaybackOutput(snapshot) &&
                     (!owner.endActionHandled || completedReplay != null && completedReplay != owner.handledReplayTimeline)) {
                     owner.endActionHandled = true
                     owner.handledReplayTimeline = completedReplay
@@ -7642,20 +7657,22 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             snapshot.phase != AnimePlayerPhase.READY && snapshot.phase != AnimePlayerPhase.ENDED && !interrupted) return
         val now = wallTimeMillis()
         if (!force && now - lastCheckpointAt < 5_000L) return
-        val ended = confirmedEpisodeEnd(owner, snapshot) && !owner.endedSaved
+        val completed = confirmedEpisodeEnd(owner, snapshot)
+        val ended = completed && !owner.endedSaved
+        // Do not mark an optimistic, still-buffering local seek as written. Paused
+        // players often deliver the same millisecond when buffering finally clears.
+        val localKey = if (selectedVideo) {
+            if (!completed && (snapshot.isBuffering || snapshot.phase != AnimePlayerPhase.READY ||
+                    !owner.playbackStarted || snapshot.positionMs <= 0L && snapshot.lastUserSeekPositionMs != 0L)) return
+            owner.localMedia?.downloadId ?: return
+        } else null
         if (!ended && snapshot.positionMs == lastSavedPosition && snapshot.phase == lastSavedPhase) return
         lastCheckpointAt = now
         lastSavedPosition = snapshot.positionMs
         lastSavedPhase = snapshot.phase
-        if (selectedVideo) {
-            val key = owner.localMedia?.downloadId ?: return
-            if (confirmedEpisodeEnd(owner, snapshot)) {
-                owner.endedSaved = true
-                localVideos.save(key, LOCAL_VIDEO_FINISHED)
-            } else if (!snapshot.isBuffering && snapshot.phase == AnimePlayerPhase.READY && owner.playbackStarted &&
-                (snapshot.positionMs > 0 || snapshot.lastUserSeekPositionMs == 0L)) {
-                localVideos.save(key, snapshot.positionMs.coerceAtLeast(0L))
-            }
+        if (localKey != null) {
+            if (completed) owner.endedSaved = true
+            localVideos.save(localKey, if (completed) LOCAL_VIDEO_FINISHED else snapshot.positionMs.coerceAtLeast(0L))
             return
         }
         val progress = progress(owner, snapshot)

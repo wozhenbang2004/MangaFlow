@@ -66,6 +66,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+private val ApplicationTransferStatus.interruption: UpdateInterruption?
+    get() = when (this) {
+        ApplicationTransferStatus.FAILED -> UpdateInterruption.FAILED
+        ApplicationTransferStatus.PAUSED -> UpdateInterruption.PAUSED
+        else -> null
+    }
+
 internal actual suspend fun UpdateManager.backgroundSchedule(): UpdateSchedule =
     withContext(Dispatchers.IO) { schedule() }
 
@@ -234,7 +241,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                     _state.value = if (stopped != null) {
                         // A successful recheck of the same APK should not erase why the task stopped.
                         beforeCheck.copy(phase = UpdatePhase.AVAILABLE, release = release, lastChecked = now,
-                            message = stopped.message.ifBlank { beforeCheck.message })
+                            interruption = stopped.status.interruption, message = stopped.message.ifBlank { beforeCheck.message })
                     } else UpdateState(
                         phase = if (cached || pending != null) UpdatePhase.READY else UpdatePhase.AVAILABLE,
                         release = release,
@@ -302,11 +309,11 @@ actual class UpdateManager private constructor(private val context: Context) {
                             .put("sha256", release.sha256).put("versionCode", release.versionCode))
                 }
                 queuedRequest = accepted.requestId
-                _state.value = before.copy(phase = UpdatePhase.DOWNLOADING, message = "等待网络或系统调度")
+                _state.value = before.copy(phase = UpdatePhase.DOWNLOADING, interruption = null, message = "等待网络或系统调度")
                 clearUpdateReminder()
                 accepted
             } catch (failure: Exception) {
-                _state.value = before.copy(message = failure.message ?: "后台下载未能排队，请重试")
+                _state.value = before.copy(interruption = UpdateInterruption.FAILED, message = failure.message ?: "后台下载未能排队，请重试")
                 return@launch
             } finally {
                 operation.set(false)
@@ -358,7 +365,7 @@ actual class UpdateManager private constructor(private val context: Context) {
         _state.update { state ->
             if (queuedRequest == task.requestId && state.release?.let { task.matches(it) } == true &&
                 (state.phase == UpdatePhase.DOWNLOADING || state.phase == UpdatePhase.VERIFYING)) {
-                state.copy(phase = UpdatePhase.AVAILABLE, message = task.message)
+                state.copy(phase = UpdatePhase.AVAILABLE, interruption = task.status.interruption, message = task.message)
             } else state
         }
     }
@@ -563,7 +570,8 @@ actual class UpdateManager private constructor(private val context: Context) {
                 if (owned.resumable || terminal && owned.status == ApplicationTransferStatus.FAILED && owned.message == reason) {
                     queuedRequest = task.requestId
                     _state.value = UpdateState(if (terminal) UpdatePhase.AVAILABLE else UpdatePhase.DOWNLOADING,
-                        release, total = release.bytes, message = reason, lastChecked = _state.value.lastChecked)
+                        release, total = release.bytes, message = reason, lastChecked = _state.value.lastChecked,
+                        interruption = if (terminal) UpdateInterruption.FAILED else null)
                 }
             }
         } catch (_: Exception) {
@@ -589,7 +597,8 @@ actual class UpdateManager private constructor(private val context: Context) {
                 _state.update { current ->
                     if (queuedRequest == expected && current.release == state.release &&
                         current.phase == UpdatePhase.DOWNLOADING)
-                        current.copy(phase = UpdatePhase.AVAILABLE, message = "暂停记录未能保存，请重新检查更新")
+                        current.copy(phase = UpdatePhase.AVAILABLE, interruption = UpdateInterruption.FAILED,
+                            message = "暂停记录未能保存，请重新检查更新")
                     else current
                 }
             }
@@ -713,6 +722,7 @@ actual class UpdateManager private constructor(private val context: Context) {
             else if (versionCode(current) >= expected.versionCode)
                 UpdateState(UpdatePhase.CURRENT, message = "当前已安装 ${current.versionName}", lastChecked = state.lastChecked)
             else if (unusable != null) state.copy(phase = UpdatePhase.AVAILABLE, downloaded = 0,
+                interruption = UpdateInterruption.FAILED,
                 total = expected.bytes, message = unusable)
             else state
         }
@@ -1014,6 +1024,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                     queuedRequest = owned.requestId
                     _state.value = available.copy(
                         phase = if (owned.resumable) UpdatePhase.DOWNLOADING else UpdatePhase.AVAILABLE,
+                        interruption = owned.status.interruption,
                         message = owned.message.ifBlank {
                             if (owned.resumable) "等待系统恢复后台下载" else available.message
                         },

@@ -180,9 +180,9 @@ jobs:
   ios:
     name: iOS application (unsigned)
     runs-on: macos-26-intel
-    # The device archive alone took 55 minutes in run 43996522079. Allow
-    # both real builds, packaging and cache upload without a 60-minute cutoff.
-    timeout-minutes: 180
+    # Run 51924115806 uploaded both applications at minute 177, then timed
+    # out saving Gradle state. Include the native and Gradle cache uploads.
+    timeout-minutes: 240
     env:
       # The simulator does not run the whole-program release optimizer.
       MANGAFLOW_IOS_GRADLE_JVMARGS: '-Xmx8g -Dfile.encoding=UTF-8'

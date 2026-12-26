@@ -25,7 +25,6 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.HexFormat
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.swing.SwingUtilities
 
@@ -38,8 +37,7 @@ private data class UpdateFile(val path: String, val bytes: Long, val sha256: Str
 private data class DesktopPlan(
     val root: File, val work: File, val version: String, val protocol: Int,
     val files: List<UpdateFile>, val changed: List<UpdateFile>,
-)
-private val plans = ConcurrentHashMap<String, DesktopPlan>()
+) : NativeIncrementalFiles
 private val hashPattern = Regex("[a-f0-9]{64}")
 private const val RELEASE_PREFIX = "https://github.com/wozhenbang2004/MangaFlow/releases/download/"
 private const val MAX_FILE_BYTES = 2L * 1024 * 1024 * 1024
@@ -104,18 +102,29 @@ internal actual suspend fun planNativeIncrementalUpdate(
         !local.isFile || local.length() != entry.bytes || hash(local) != entry.sha256
     }
     val total = changed.sumOf { it.bytes }
-    if (changed.isEmpty() || total >= release.bytes) return@withContext null
+    if (total <= 0L || total >= release.bytes) return@withContext null
     val work = File(cacheDirectory(context).path, "updates/incremental/" + digest)
     check(work.isDirectory || work.mkdirs()) { "无法创建增量更新目录" }
     val plan = DesktopPlan(root, work, release.versionName, protocol, files, changed)
-    plans[digest] = plan
-    NativeIncrementalPlan(digest, total)
+    // Bind the file list to this offer, not a process-wide map of every past release.
+    // A restart freshly validates both the release manifest and the staged payload.
+    val payload = File(work, "payload")
+    val ready = if (payload.isDirectory) changed.sumOf { entry ->
+        currentCoroutineContext().ensureActive()
+        if (stagedFileMatches(payload, entry)) entry.bytes else 0L
+    } else 0L
+    NativeIncrementalPlan(plan, total, ready)
+}
+
+private fun stagedFileMatches(payload: File, entry: UpdateFile): Boolean {
+    val file = safeInstallFile(payload, entry.path)
+    return file.isFile && file.length() == entry.bytes && hash(file) == entry.sha256
 }
 
 internal actual suspend fun downloadNativeIncrementalUpdate(
     context: PlatformContext, plan: NativeIncrementalPlan, route: DownloadRouteSnapshot, onProgress: (Long, Long) -> Unit,
 ) = withContext(Dispatchers.IO) {
-    val state = plans[plan.token] ?: error("增量计划已失效，请重新检查更新")
+    val state = plan.files as? DesktopPlan ?: error("增量计划已失效，请重新检查更新")
     val cancellation = currentCoroutineContext()
     val payload = File(state.work, "payload")
     check(payload.isDirectory || payload.mkdirs()) { "无法创建增量暂存目录" }
@@ -123,8 +132,7 @@ internal actual suspend fun downloadNativeIncrementalUpdate(
     // Partial bytes are never trusted, and the plan is keyed by the immutable manifest digest.
     val missing = state.changed.filter { entry ->
         cancellation.ensureActive()
-        val staged = safeInstallFile(payload, entry.path)
-        !staged.isFile || staged.length() != entry.bytes || hash(staged) != entry.sha256
+        !stagedFileMatches(payload, entry)
     }
     val remainingBytes = missing.sumOf { it.bytes }
     val retainedBytes = plan.bytes - remainingBytes
@@ -174,24 +182,25 @@ internal actual suspend fun downloadNativeIncrementalUpdate(
     }
     state.changed.forEach { entry ->
         cancellation.ensureActive()
-        val file = safeInstallFile(payload, entry.path)
-        require(file.isFile && file.length() == entry.bytes && hash(file) == entry.sha256) { "增量暂存不完整，请重新下载" }
+        require(stagedFileMatches(payload, entry)) { "增量暂存不完整，请重新下载" }
     }
-    // Only verified files enter the install plan. The external helper checks SHA-256 again after shutdown.
+    archive.delete()
+    onProgress(plan.bytes, plan.bytes)
+}
+
+internal actual fun installNativeIncrementalUpdate(context: PlatformContext, plan: NativeIncrementalPlan): Boolean {
+    val state = plan.files as? DesktopPlan ?: return false
+    val payload = File(state.work, "payload")
+    // Construct the handoff from the selected manifest in memory, including after restart.
+    // A cleaned or modified payload must be caught before asking the app to close.
+    require(state.changed.all { stagedFileMatches(payload, it) }) { "增量暂存不完整，请重新下载" }
     val install = JSONObject().put("Mode", "incremental").put("InstallRoot", state.root.canonicalPath)
         .put("TargetVersion", state.version).put("Protocol", state.protocol).put("PayloadRoot", payload.canonicalPath)
         .put("Files", JSONArray(state.files.map { JSONObject().put("Path", it.path).put("Size", it.bytes).put("Sha256", it.sha256) }))
         .put("ChangedPaths", JSONArray(state.changed.map { it.path }))
         .put("LocalAppData", desktopLauncherLocalAppData())
         .put("ResultPath", File(cacheDirectory(context).path, "updates/last-result.json").canonicalPath)
-    File(state.work, "install.json").writeText(install.toString(), Charsets.UTF_8)
-    archive.delete()
-    onProgress(plan.bytes, plan.bytes)
-}
-
-internal actual fun installNativeIncrementalUpdate(context: PlatformContext, plan: NativeIncrementalPlan): Boolean {
-    val state = plans[plan.token] ?: return false
-    return launchDesktopHandoff(state.work, File(state.work, "install.json").readText(Charsets.UTF_8))
+    return launchDesktopHandoff(state.work, install.toString())
 }
 
 internal fun launchNativeInstaller(context: PlatformContext, path: String): Boolean {

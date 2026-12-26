@@ -3,7 +3,11 @@ package dev.mangaflow.galgame
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
+import android.view.View
 import android.webkit.WebView
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -56,6 +60,8 @@ class GalRenpyActivity : ComponentActivity() {
     private var evidenceDevice: GalEvidenceDevice? = null
     private var saves: GalRenpySaveLease? = null
     private var resumed = false
+    private var menuOpen by mutableStateOf(false)
+    private var webPaused = false
     private var closing by mutableStateOf(false)
     private var closeIssue by mutableStateOf<String?>(null)
     private var flushId = 0
@@ -68,7 +74,7 @@ class GalRenpyActivity : ComponentActivity() {
         val gameId = intent.getStringExtra(GAL_RENPY_GAME).orEmpty()
         val title = intent.getStringExtra(GAL_RENPY_TITLE) ?: "Ren’Py 核心"
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = closeGame()
+            override fun handleOnBackPressed() = toggleMenu()
         })
         setContent {
             AndroidLandscapeSystemBars()
@@ -126,11 +132,12 @@ class GalRenpyActivity : ComponentActivity() {
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding()) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        MotionTextButton(onClick = ::closeGame, enabled = !closing) {
+                        MotionTextButton(onClick = ::toggleMenu, enabled = !closing) {
                             Text(when {
-                                closing -> "正在同步存档…"
-                                folder == null -> "返回"
-                                else -> "退出游戏"
+                                closing -> "正在确认存档…"
+                                folder == null || error != null -> "返回"
+                                prepared == null -> "取消准备"
+                                else -> "菜单"
                             })
                         }
                     }
@@ -142,16 +149,25 @@ class GalRenpyActivity : ComponentActivity() {
                                 val edition = "renpy:" + release.version + ":" + checkNotNull(payload).fingerprint
                                 session = checkNotNull(evidenceDevice).session(applicationContext, gameId, edition,
                                     galWebViewCore("Ren’Py " + release.version), checkNotNull(folder), GalRunner.RENPY, release.version)
-                                session?.setForeground(resumed && hasWindowFocus())
+                                webPaused = false
+                                updatePlayer()
                                 player.connect(view) { reason ->
                                     if (browser === view && error == null) {
+                                        browser = null
+                                        menuOpen = false
                                         closeIssue = null
                                         closing = false
                                         error = reason
-                                        session?.finish("渲染进程中断，未取得存档回执")
+                                        session?.finish("游戏画面中断，未取得存档回执")
                                     }
                                 }
-                                watchFirstFrame(view) { reason -> if (!closing && browser === view) error = reason }
+                                watchFirstFrame(view) { reason ->
+                                    if (!closing && browser === view) {
+                                        browser = null
+                                        menuOpen = false
+                                        error = reason
+                                    }
+                                }
                             }
                         }, modifier = Modifier.fillMaxSize(), onReset = null, onRelease = { view ->
                             if (browser === view) browser = null
@@ -169,6 +185,18 @@ class GalRenpyActivity : ComponentActivity() {
                                 releaseSession("重试前未取得存档回执")
                                 attempt++
                             }) { Text("重试") }
+                        }
+                    }
+                }
+                if (menuOpen && !closing) CompositionLocalProvider(LocalMangaContext provides this@GalRenpyActivity) {
+                    GalPanel("游戏菜单", ::dismissMenu, maximumWidth = 440.dp) {
+                        Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        session?.let { Text(it.timeLabel(), style = MaterialTheme.typography.bodySmall) }
+                        Text("退出前请先在游戏里存档。同步会保存已有的存档文件。",
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        MotionButton(onClick = ::dismissMenu, modifier = Modifier.fillMaxWidth()) { Text("继续游戏") }
+                        MotionTextButton(onClick = ::closeGame, modifier = Modifier.fillMaxWidth()) {
+                            Text("同步存档并返回作品")
                         }
                     }
                 }
@@ -209,18 +237,18 @@ class GalRenpyActivity : ComponentActivity() {
 
     private fun watchFirstFrame(view: WebView, failed: (String) -> Unit) = lifecycleScope.launch {
         while (browser === view) {
-            if (resumed && hasWindowFocus() && !closing) {
+            if (resumed && hasWindowFocus() && !closing && !menuOpen) {
                 when (view.js("window.kayoRenpy && (kayoRenpy.storageError ? -1 : kayoRenpy.frame ? 1 : 0)")) {
                     "-1" -> if (browser === view && !closing) {
                         session?.finish("原有浏览器存档未能读取，游戏启动已中止")
                         failed("未能读取本版存档。原有进度已保留，可以重试。")
                         return@launch
                     }
-                    "1" -> if (browser === view && resumed && hasWindowFocus() && !closing) {
+                    "1" -> if (browser === view && resumed && hasWindowFocus() && !closing && !menuOpen) {
                         session?.firstFrame()
                         while (browser === view) {
                             delay(30_000L)
-                            if (browser === view && resumed && !closing) session?.checkpoint()
+                            if (browser === view && resumed && !closing && !menuOpen) session?.checkpoint()
                         }
                         return@launch
                     }
@@ -236,17 +264,60 @@ class GalRenpyActivity : ComponentActivity() {
         return id
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (browser != null && (event.keyCode == KeyEvent.KEYCODE_BUTTON_START ||
+                event.keyCode == KeyEvent.KEYCODE_MENU || (menuOpen && event.keyCode == KeyEvent.KEYCODE_ESCAPE))) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) toggleMenu()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun toggleMenu() {
+        if (closing || isFinishing || isDestroyed) return
+        if (browser == null) { finish(); return }
+        if (menuOpen) dismissMenu() else {
+            menuOpen = true
+            updatePlayer()
+        }
+    }
+
+    private fun dismissMenu() {
+        if (!menuOpen || closing) return
+        menuOpen = false
+        updatePlayer()
+        browser?.requestFocus()
+    }
+
+    private fun updatePlayer() {
+        if (isDestroyed) return
+        val view = browser ?: return
+        val active = resumed && hasWindowFocus() && !closing && !menuOpen && !isFinishing
+        session?.setForeground(active)
+        view.importantForAccessibility = if (menuOpen || closing) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        view.isFocusable = !menuOpen && !closing
+        view.isFocusableInTouchMode = !menuOpen && !closing
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) WebViewCompat.setAudioMuted(view, !active)
+        // The exit transaction needs the JS event loop until its matching flush is acknowledged.
+        val pause = !resumed || menuOpen || closeIssue != null
+        if (pause != webPaused) {
+            webPaused = pause
+            if (pause) view.onPause() else view.onResume()
+        }
+    }
+
     private fun closeGame() {
-        if (closing) return
-        val view = browser
-        if (view == null) { finish(); return }
+        if (closing || !menuOpen) return
+        val view = browser ?: return
         closing = true
-        session?.setForeground(false)
+        menuOpen = false
         resolveExit(view)
     }
 
     private fun resolveExit(view: WebView) {
         closeIssue = null
+        updatePlayer()
         lifecycleScope.launch {
             val id = flush(view)
             val result = withTimeoutOrNull(6_000L) {
@@ -265,6 +336,7 @@ class GalRenpyActivity : ComponentActivity() {
                     "unavailable" -> "存档系统尚未就绪，请继续游戏后再试。"
                     else -> "未收到本次存档写入回执。"
                 }
+                updatePlayer()
                 return@launch
             }
             // Only a matching flush can authorize a protection snapshot. A failed copy
@@ -274,7 +346,10 @@ class GalRenpyActivity : ComponentActivity() {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (browser === view && closing) closeIssue = "游戏存储已同步，保护快照未完成。"
+                if (browser === view && closing) {
+                    closeIssue = "游戏存储已同步，保护快照未完成。"
+                    updatePlayer()
+                }
                 return@launch
             }
             if (browser !== view || !closing || isFinishing || isDestroyed) return@launch
@@ -287,7 +362,8 @@ class GalRenpyActivity : ComponentActivity() {
         if (closeIssue == null) return
         closeIssue = null
         closing = false
-        session?.setForeground(resumed && hasWindowFocus())
+        updatePlayer()
+        browser?.requestFocus()
     }
 
     private fun releaseSession(result: String) {
@@ -303,18 +379,17 @@ class GalRenpyActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        session?.setForeground(resumed && hasFocus && !closing)
+        updatePlayer()
     }
     override fun onResume() {
         super.onResume()
         resumed = true
-        browser?.onResume()
-        session?.setForeground(hasWindowFocus() && !closing)
+        updatePlayer()
     }
     override fun onPause() {
         resumed = false
-        session?.setForeground(false)
-        browser?.let { view -> if (!closing) flush(view); view.onPause() }
+        browser?.let { view -> if (!closing) flush(view) }
+        updatePlayer()
         super.onPause()
     }
     override fun onDestroy() {

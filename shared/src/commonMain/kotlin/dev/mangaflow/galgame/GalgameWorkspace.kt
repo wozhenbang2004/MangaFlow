@@ -59,10 +59,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.preferences
-import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionButton
@@ -446,7 +446,7 @@ internal fun GalgameWorkspace(
             for (id in ids.distinct()) {
                 if (id !in currentRecords) continue
                 try {
-                    collectGalHostReceipts(context, id, library::recordHosts)
+                    if (!library.syncHostHistory(id)) failed = true
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -484,10 +484,10 @@ internal fun GalgameWorkspace(
     val playingSession = playingGame?.let { library.runningGame(it.id) }
     val gameSurface = playingSession?.display
     LaunchedEffect(playingId, playingSession, library.loaded) {
-        if (library.loaded && playingId != null) {
-            playingSession?.completion?.join()
-            playingId = null
-        }
+        if (!library.loaded) return@LaunchedEffect
+        val displayed = playingId ?: return@LaunchedEffect
+        playingSession?.completion?.join()
+        if (playingId == displayed && library.runningGame(displayed) == null) playingId = null
     }
     val storageOpen = rootNavigation.storageRequested
     val baseAvailable = gameSurface == null && !importing && batchReview == null && editor == null && launchIssue == null && windowsEntryChoice == null &&
@@ -671,7 +671,7 @@ internal fun GalgameWorkspace(
         scope.launch {
             try {
                 if (platformKind == PlatformKind.ANDROID) {
-                    collectGalHostReceipts(context, game.id, library::recordHosts)
+                    library.syncHostHistory(game.id)
                     val prior = game.requestedRunner?.takeIf { it.inKayo } ?: resolveGalRunner(game)
                     if (prior.inKayo && prior != runner) protectGalCoreSwitch(context, game.copy(runner = prior))
                 }
@@ -1130,7 +1130,8 @@ internal fun GalgameWorkspace(
     val runningActions = library.activeSessions.mapNotNull { id ->
         val game = recordsById[id]?.takeUnless { it.hidden } ?: return@mapNotNull null
         val live = library.runningGame(id)?.takeIf { it.display != null } ?: return@mapNotNull null
-        ActionMenuEntry("回到游戏 · ${game.title}", enabled = !working, icon = Icons.Outlined.SportsEsports) {
+        val identity = listOfNotNull(game.title, game.libraryBuildLabel()).joinToString(" · ")
+        GalWindowLink(live, identity, enabled = !working) {
             if (stageAvailable && !working) {
                 if (library.runningGame(id) === live && currentRecords[id]?.hidden == false) playingId = id
                 else notify("原游戏窗口已关闭。")
@@ -1235,8 +1236,13 @@ internal fun GalgameWorkspace(
                     game.onlinePage != null -> GalStageAction(if (game.storedGalOnlineGame() != null) "查看资源" else "查找资源")
                     else -> GalStageAction("关联游戏目录")
                 }
-                val summary = if (discover || view == GalView.RECENT && recentScope == GalRecentScope.REQUESTS) null
-                    else library.lastPlayLabel(game)
+                val summary = when {
+                    discover -> null
+                    game.id in library.pendingHostWrites || game.id in library.failedPlaytimes -> "游玩记录待同步"
+                    view == GalView.RECENT && recentScope == GalRecentScope.REQUESTS -> null
+                    running != null -> "本次运行 ${rememberGalElapsed(running.elapsedMillis)}"
+                    else -> library.lastPlayLabel(game)
+                }
                 if (summary != null) action.copy(sessionSummary = summary) else action
             },
             sourceToolsLabel = when {
@@ -1346,7 +1352,10 @@ internal fun GalgameWorkspace(
                 }
             }
         }
-        if (active && gameSurface != null && playingGame != null) key(playingSession) {
+        if (active && gameSurface != null && playingGame != null && playingSession != null) key(playingSession) {
+            DisposableEffect(library, playingGame.id, playingSession) {
+                onDispose { library.checkpointParked(playingGame.id, playingSession) }
+            }
             val release: () -> Unit = {
                 if (playingId == playingGame.id && library.runningGame(playingGame.id) === playingSession) playingId = null
             }
@@ -1515,7 +1524,8 @@ internal fun GalgameWorkspace(
             GalPanel("本机作品", { editor = null }) {
                 Text(if (!library.loaded) "正在读取游戏库…" else "暂时无法读取这条游戏记录。")
             }
-        } else GalgameEditor(current, storedGame, items, working || current.inputs.committing, metadataLocks = storedGame?.lockedMetadata.orEmpty(),
+        } else GalgameEditor(current, storedGame, library, items, working || current.inputs.committing,
+            metadataLocks = storedGame?.lockedMetadata.orEmpty(),
             onUseExisting = { existing, bind ->
                 if (!working && editor?.inputs === current.inputs && !current.inputs.committing &&
                     library.items.orEmpty().any { it == existing } && !existing.hidden) {
@@ -1787,6 +1797,7 @@ private fun GalWindowsEntryPicker(
 private fun GalgameEditor(
     draft: GalEditor,
     storedGame: GalGame?,
+    library: GalGameLibrary,
     records: List<GalGame>,
     busy: Boolean,
     onUseExisting: (GalGame, Boolean) -> Unit,
@@ -1985,7 +1996,7 @@ private fun GalgameEditor(
 
         if (device == GalDownloadPlatform.ANDROID) {
             GalCompatibilityInfo(preview)
-            if (stored) GalLastHostDetails(draft.game)
+            if (storedGame != null) GalLastHostDetails(storedGame, library)
         }
         if (availableRunners.isNotEmpty()) {
             Text("启动方式", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
@@ -2030,42 +2041,77 @@ private fun GalgameEditor(
 }
 
 @Composable
-internal fun GalLastHostDetails(game: GalGame) {
+internal fun GalLastHostDetails(game: GalGame, library: GalGameLibrary) {
+    if (platformKind != PlatformKind.ANDROID) return
     val context = LocalMangaContext.current
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    var receipt by remember(context, game.id) { mutableStateOf<GalHostReceipt?>(null) }
-    var unreadable by remember(context, game.id) { mutableStateOf(false) }
-    LaunchedEffect(context, game.id, lifecycle) {
+    val scope = rememberCoroutineScope()
+    val id = game.id
+    val pending = id in library.pendingHostWrites
+    var receipt by remember(context, id) { mutableStateOf<GalHostReceipt?>(null) }
+    var unreadable by remember(context, id) { mutableStateOf(false) }
+    var retrying by remember(context, id) { mutableStateOf(false) }
+    var refresh by remember(context, id) { mutableStateOf(0) }
+    var resolved by remember(context, id) { mutableStateOf(false) }
+    LaunchedEffect(context, id, lifecycle, refresh) {
         if (lifecycle == Lifecycle.State.RESUMED) {
-            galHostFinishes.onSubscription { emit(game.id) }.collect { id ->
-                if (id != game.id) return@collect
+            galHostFinishes.onSubscription { emit(id) }.collect { finished ->
+                if (finished != id) return@collect
                 try {
-                    receipt = galReceiptForGame(context, id)
+                    receipt = galReceiptForGame(context, id, reportUnreadable = true)
                     unreadable = false
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                     unreadable = true
                 }
+                resolved = true
             }
         }
     }
-    if (unreadable) {
-        Text("暂时无法读取最近的游玩回执。", style = MaterialTheme.typography.bodySmall)
-        return
+    if (unreadable || pending) {
+        Text(if (unreadable) "暂时无法读取最近的游玩记录。" else "部分游玩时长尚未写入游戏库，原记录已保留。",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        MotionTextButton(enabled = !retrying && lifecycle == Lifecycle.State.RESUMED, onClick = {
+            if (!retrying) {
+                retrying = true
+                scope.launch {
+                    try {
+                        if (!library.syncHostHistory(id)) PlatformNotices.show("仍有记录无法读取，已保留以便稍后再试。")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        PlatformNotices.show("游玩记录尚未写入，请检查可用空间。")
+                    } finally {
+                        retrying = false
+                        refresh++
+                    }
+                }
+            }
+        }) { Text(if (retrying) "正在核对…" else "重试同步游玩记录") }
     }
+    if (unreadable || !resolved) return
     val last = receipt
     val route = game.requestedRunner
-    if (route != null && !route.inKayo && game.lastRequestAt >= (last?.closedAt ?: 0L)) {
-        Text("上次已请求 ${route.title} 打开；游玩和存档由外部应用管理。", style = MaterialTheme.typography.bodySmall)
-    } else if (route?.inKayo == true && game.lastRequestAt > (last?.closedAt ?: last?.firstFrameAt ?: 0L) &&
-        (last == null || last.closedAt != null)) {
+    val recent = last?.closedAt ?: last?.firstFrameAt ?: 0L
+    if (route != null && !route.inKayo && game.lastRequestAt >= recent) {
+        Text("上次已请求 ${route.title} 打开，游玩和存档由外部应用管理。", style = MaterialTheme.typography.bodySmall)
+    } else if (route?.inKayo == true && game.lastRequestAt > recent && (last == null || last.closedAt != null)) {
         Text("已请求启动 ${route.title}，尚未收到本次游戏画面。", style = MaterialTheme.typography.bodySmall)
     }
     if (last != null) {
         val name = GalRunner.entries.firstOrNull { it.name == last.core }?.title ?: last.core
-        val status = if (last.firstFrameAt == null) "未收到首帧" else "已出首帧 · 前台 ${galTrackedTime(last.activeMillis)}"
-        Text("最近的游戏会话 · $name\n$status", style = MaterialTheme.typography.bodySmall)
+        val whenPlayed = last.firstFrameAt?.let { formatInstantMillis(it, "M/d HH:mm") }
+        val duration = galTrackedTime(last.activeMillis)
+        val status = when {
+            last.firstFrameAt == null -> "尚未收到游戏画面，未计时"
+            last.closedAt == null && last.saveResult != null -> "中断前已记录前台游玩 $duration"
+            last.closedAt == null -> "游戏尚未退出 · 前台 $duration"
+            else -> "本次前台游玩 $duration"
+        }
+        Text(listOfNotNull("最近的内置游戏会话", whenPlayed, name).joinToString(" · "),
+            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(status, style = MaterialTheme.typography.bodySmall)
         last.saveResult?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     }
 }

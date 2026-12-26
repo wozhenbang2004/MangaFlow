@@ -112,7 +112,8 @@ internal fun GalLocalOverview(
                 Text(if (game.hasWindowsFolder) "重新定位游戏目录" else "重新授权或定位目录")
             }
         }
-        if (game.requestedRunner != null || game.lastHostSession != null) GalLastHostDetails(game)
+        if (game.requestedRunner != null || game.lastHostSession != null || game.id in library.pendingHostWrites)
+            GalLastHostDetails(game, library)
         MotionTextButton(onClick = onFind, enabled = enabled) { Text("查找资源与其他版本") }
     }
     if (confirm) GalDiscardChanges("游玩记录", onCancel = { confirm = false }, onDiscard = {

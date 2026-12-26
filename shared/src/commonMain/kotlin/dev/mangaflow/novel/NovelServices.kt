@@ -59,7 +59,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     val following = mutableFollowing.asStateFlow()
     private sealed interface ProgressAction
     private class Save(val point: NovelCheckpoint) : ProgressAction {
-        val key = NovelChapterKey(point.book.key, point.chapter.id)
+        val key = point.location
     }
     private class Remove(val target: NovelHistorySelection, val done: CompletableDeferred<Unit>) : ProgressAction
 
@@ -135,7 +135,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         return stored.copy(
             progress = mergeRecent(chapters, stored.progress),
             chapterProgress = chapters + stored.chapterProgress.filterNot { old ->
-                NovelChapterKey(old.book.key, old.chapter.id) in keys
+                old.location in keys
             },
         )
     }

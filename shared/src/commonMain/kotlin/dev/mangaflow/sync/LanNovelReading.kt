@@ -35,7 +35,12 @@ internal fun captureNovelReading(
         val work = LanReadingBook.fromNovel(book)
         if (!work.allowed(sources)) return
         val known = books.getOrPut(work.id) { work }
-        if (item.allowed(mapOf(known.id to known), sources)) items[item.key] = item
+        if (!item.allowed(mapOf(known.id to known), sources)) return
+        // The v1 wire key omits the volume. Expose the newest compatible
+        // record, not whichever older volume happens to be iterated last.
+        val key = item.key
+        val existing = items[key]
+        if (existing == null || item.at > existing.at) items[key] = item
     }
 
     fun position(kind: LanReadingKind, book: NovelBook, volume: String, chapter: NovelChapter, block: Int, at: Long) {
@@ -101,21 +106,29 @@ internal fun projectNovelReading(
         key(LanReadingKind.NOVEL_RECENT, it.book, it.chapter, it.blockIndex) in managed
     } + next.values.filter { it.kind == LanReadingKind.NOVEL_RECENT }.map(::checkpoint)).sortedByDescending { it.updatedAt }
 
-    val existingChapters = state.chapterProgress.associateBy {
-        key(LanReadingKind.NOVEL_CHAPTER, it.book, it.chapter, it.blockIndex)
+    // A peer may name a different volume for the same legacy chapter key.
+    // Update only the incoming volume. A deletion can retire only the volume
+    // this device actually exported, leaving other local records unchanged.
+    fun replaced(id: String, volume: String): Boolean {
+        val incoming = next[id]
+        val prior = previous.items[id]
+        if ((incoming ?: prior)?.novelPosition?.volume != volume) return false
+        return incoming == null || !incoming.sameContent(prior)
     }
-    val chapters = (existingChapters.filterKeys { it !in managed }.values +
-        next.values.filter { it.kind == LanReadingKind.NOVEL_CHAPTER }.map { value ->
-            val old = existingChapters[value.key]
-            if (old != null && value.sameContent(previous.items[value.key])) old else checkpoint(value)
+    fun changes(kind: LanReadingKind) = next.values.filter { value ->
+        value.kind == kind && !value.sameContent(previous.items[value.key])
+    }
+    val chapters = (changes(LanReadingKind.NOVEL_CHAPTER).map(::checkpoint) +
+        state.chapterProgress.filterNot {
+            replaced(key(LanReadingKind.NOVEL_CHAPTER, it.book, it.chapter, it.blockIndex), it.volumeId)
         }).sortedByDescending { it.updatedAt }
 
-    val bookmarks = (state.bookmarks.filterNot {
-        key(LanReadingKind.NOVEL_BOOKMARK, it.book, it.chapter, it.blockIndex) in managed
-    } + next.values.filter { it.kind == LanReadingKind.NOVEL_BOOKMARK }.map { value ->
+    val bookmarks = (changes(LanReadingKind.NOVEL_BOOKMARK).map { value ->
         val position = requireNotNull(value.novelPosition)
         NovelBookmark(book(value.workId), position.volume,
             NovelChapter(value.chapterId, value.chapterTitle, position.locator), position.block, value.at)
+    } + state.bookmarks.filterNot {
+        replaced(key(LanReadingKind.NOVEL_BOOKMARK, it.book, it.chapter, it.blockIndex), it.volumeId)
     }).sortedByDescending { it.savedAt }
 
     return state.copy(saved = nextSaved, following = following, progress = progress, chapterProgress = chapters,

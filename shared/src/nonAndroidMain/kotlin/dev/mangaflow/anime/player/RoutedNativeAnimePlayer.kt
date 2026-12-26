@@ -69,6 +69,7 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
     private var localLease: AnimeLocalMediaLease? = null
     private var observers: CoroutineScope? = null
     private var bufferSeekCompletion: Job? = null
+    override val waitingForNativeSeek: Boolean get() = bufferSeekCompletion?.isActive == true
     private var loadingNative: Any? = null
     private var startupWait: Job? = null
     private var recovery: Job? = null
@@ -437,6 +438,8 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
                     }
                     previous.copy(
                         phase = phase,
+                        awaitingSeek = previous.awaitingSeek && (waitingForNativeSeek ||
+                            phase == AnimePlayerPhase.READY && observedPosition == null),
                         positionMs = observedPosition ?: previous.positionMs,
                         durationMs = if (phase == AnimePlayerPhase.ENDED) maxOf(longestDurationMs, previous.durationMs)
                             else previous.durationMs,
@@ -458,7 +461,7 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
             native.currentPositionMillis.collect {
                 if (native.state.value.mediaStatus != MediaStatus.Ready || state.value.ended) return@collect
                 val position = playbackPosition() ?: return@collect
-                publish(generation) { it.copy(positionMs = position,
+                publish(generation) { it.copy(positionMs = position, awaitingSeek = false,
                     completedReplayTimeline = confirmEndReplay(generation, position, routed = true)
                         ?: it.completedReplayTimeline) }
             }
@@ -724,25 +727,39 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
     override fun seekNative(positionMs: Long) {
         cancelStartupWait()
         val native = engine.value ?: return
+        val superseding = waitingForNativeSeek
         bufferSeekCompletion?.cancel()
         val generation = nativeGeneration
         val timeline = state.value.timelineGeneration
         // Opening only updates the requested start position and need not emit SeekCompleted.
-        // Subscribe before an actual seek; a replacement subscription cannot consume an older
-        // queued completion. Keep the buffer collector alive, without replaying its last value.
+        // Subscribe before an actual seek. Keep the buffer collector alive,
+        // without replaying its last value.
         val pending = when (native.state.value.mediaStatus) {
             MediaStatus.Ready, MediaStatus.Ended -> playerScope.launch(
                 Dispatchers.Main.immediate, start = CoroutineStart.UNDISPATCHED,
             ) {
-                val landing = native.events.first { it is PlaybackEvent.SeekCompleted } as PlaybackEvent.SeekCompleted
-                if (landing.positionMillis >= 0L && isCurrent(generation) && engine.value === native &&
-                    native.mediaData.value != null && state.value.timelineGeneration == timeline &&
-                    state.value.phase != AnimePlayerPhase.ERROR) {
-                    // A rejected seek may report a landing without advancing playback.
-                    if (native.state.value.mediaStatus == MediaStatus.Ready)
-                        noteRoutedReplayLanding(generation, landing.positionMillis)
-                    publish(generation) { it.copy(positionMs = landing.positionMillis) }
+                // Some backends coalesce seeks and do not send a completion for
+                // the final request. Never hold the clock or buffering collectors
+                // indefinitely. Overlapping requests share an untagged event stream.
+                val landing = withTimeoutOrNull(5_000L) {
+                    native.events.first { event ->
+                        event is PlaybackEvent.SeekCompleted && event.positionMillis >= 0L &&
+                            (!superseding || kotlin.math.abs(event.positionMillis - positionMs) <= 3_000L)
+                    } as PlaybackEvent.SeekCompleted
                 }
+                if (!isCurrent(generation) || engine.value !== native || state.value.timelineGeneration != timeline ||
+                    state.value.phase == AnimePlayerPhase.ERROR) return@launch
+                val ready = native.state.value.mediaStatus == MediaStatus.Ready
+                val clock = native.currentPositionMillis.value.takeIf {
+                    ready && it >= (positionMs - 3_000L).coerceAtLeast(0L) && !native.state.value.isBuffering &&
+                        it <= positionMs + (5_000L * state.value.speed.coerceAtLeast(1f)).toLong() + 3_000L
+                }
+                val position = (landing?.positionMillis ?: clock)?.takeIf { native.mediaData.value != null }
+                if (ready && position != null) noteRoutedReplayLanding(generation, position)
+                // A timeout releases the collectors. If the clock is still stale,
+                // wait for a real sample before persisting the requested position.
+                publish(generation) { it.copy(positionMs = position ?: it.positionMs,
+                    awaitingSeek = position == null && it.phase == AnimePlayerPhase.READY) }
             }
             else -> null
         }

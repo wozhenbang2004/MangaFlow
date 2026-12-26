@@ -98,6 +98,23 @@ internal class ReaderPreparationTracker(private val sourceId: String, private va
     private val mutableState = MutableStateFlow(snapshot)
     val state = mutableState.asStateFlow()
 
+    // The chapter owns only keys of real decodes. A hover may use one still-resident
+    // image. It must never resolve a URL, warm a second cache, or retain a bitmap.
+    private val decodedPreviews = linkedMapOf<Int, coil3.memory.MemoryCache.Key>()
+
+    fun decodedPreview(index: Int) = synchronized(lock) { decodedPreviews[index] }
+
+    fun recordPreview(index: Int, key: coil3.memory.MemoryCache.Key?) {
+        if (index !in 0 until pageCount) return
+        synchronized(lock) {
+            decodedPreviews.remove(index)
+            if (key != null) {
+                if (decodedPreviews.size >= 96) decodedPreviews.remove(decodedPreviews.keys.first())
+                decodedPreviews[index] = key
+            }
+        }
+    }
+
     private var activeNetwork: Set<Int>? = null
     private var activeDecode: Set<Int>? = null
     private var activeAhead: List<Int>? = null

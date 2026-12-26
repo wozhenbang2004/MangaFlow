@@ -136,6 +136,8 @@ internal fun KayoMark(contrast: Boolean, unfold: State<Float>? = null, pointer: 
 internal fun DesktopExteriorNavigation(
     zones: List<DesktopZone>,
     onOpenSettings: () -> Unit,
+    update: UpdateShortcut?,
+    onOpenUpdates: () -> Unit,
     open: Boolean,
     toggle: () -> Unit,
     dismiss: () -> Unit,
@@ -179,7 +181,12 @@ internal fun DesktopExteriorNavigation(
         val zone = zones.getOrNull(item)
         dismiss()
         if (zone?.selected != true) cue()
-        if (zone != null) zone.onOpen() else if (item == zones.size) onOpenSettings()
+        when {
+            zone != null -> zone.onOpen()
+            item == zones.size -> onOpenSettings()
+            item == zones.size + 1 && update != null -> onOpenUpdates()
+            else -> Unit
+        }
     }
     val light = if (!follow) Modifier else Modifier.pointerInput(pointer) {
         awaitPointerEventScope {
@@ -270,7 +277,8 @@ internal fun DesktopExteriorNavigation(
                 .onGloballyPositioned { anchorOrigin.value = it.boundsInRoot().topLeft }
                 .then(gesture)
                 .semantics {
-                    contentDescription = "Kayo，当前$title，切换专区 · Alt+N"
+                    contentDescription = "Kayo，当前$title，切换专区 · Alt+N" +
+                        (update?.let { "，${it.description}" } ?: "")
                     stateDescription = if (open) "已展开" else "已收起"
                 }.personaContact(true)
                 .clickable(interactionSource = source, indication = null, role = Role.Button) {
@@ -292,9 +300,16 @@ internal fun DesktopExteriorNavigation(
                         color = colors.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp).graphicsLayer {
-                    rotationZ = 180f * travel.value
-                }, tint = colors.onSurfaceVariant)
+                Box(Modifier.size(16.dp).drawWithContent {
+                    drawContent()
+                    if (update != null && !open) drawCircle(
+                        if (access.increaseContrast) colors.onSurface else colors.primary,
+                        radius = 2.5.dp.toPx(), center = Offset(size.width - 1.dp.toPx(), -1.dp.toPx()))
+                }) {
+                    Icon(Icons.Outlined.ChevronRight, null, Modifier.fillMaxSize().graphicsLayer {
+                        rotationZ = 180f * travel.value
+                    }, tint = colors.onSurfaceVariant)
+                }
                 Spacer(Modifier.width(4.dp))
             }
             if (open || painted) {
@@ -304,7 +319,10 @@ internal fun DesktopExteriorNavigation(
                 }
                 val divider = Modifier.width(1.dp).height(18.dp).then(visible).background(rim)
                 Spacer(divider)
-                val minWidth = (38.dp + 64.dp * scale) * zones.size
+                // A check can finish while the pointer is crossing the strip. Freeze all hit
+                // regions for this opening and expose a newly arrived offer on the next one.
+                val updateSlot = remember(targets) { update != null }
+                val minWidth = (38.dp + (if (updateSlot) 56.dp else 64.dp) * scale) * zones.size
                 SectionTabViewport(index, zones.size, minWidth,
                     Modifier.weight(1f).padding(horizontal = 5.dp), interactive, centerSelection = true) { width ->
                     Row(Modifier.width(width), verticalAlignment = Alignment.CenterVertically) {
@@ -321,6 +339,16 @@ internal fun DesktopExteriorNavigation(
                     }
                 }
                 Spacer(divider)
+                if (updateSlot) {
+                    val slot = zones.size + 1
+                    if (update == null) Spacer(Modifier.width(40.dp)) else {
+                        DisposableEffect(targets, slot) { onDispose { targets.remove(slot) } }
+                        ExteriorDestination(null, interactive, motion, dragged == slot,
+                            Modifier.width(40.dp).then(visible).onGloballyPositioned {
+                                targets[slot] = it.boundsInRoot()
+                            }, update = update) { select.value(slot) }
+                    }
+                }
                 ExteriorDestination(null, interactive, motion, dragged == zones.size,
                     Modifier.padding(horizontal = 4.dp).width(40.dp).then(visible).onGloballyPositioned {
                         targets[zones.size] = it.boundsInRoot()
@@ -332,7 +360,7 @@ internal fun DesktopExteriorNavigation(
 
 @Composable
 private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Boolean, dragged: Boolean,
-    modifier: Modifier, onOpen: () -> Unit) {
+    modifier: Modifier, update: UpdateShortcut? = null, onOpen: () -> Unit) {
     val source = remember { MutableInteractionSource() }
     val hovered by source.collectIsHoveredAsState()
     val focus = motionFocusVisible(source.collectIsFocusedAsState().value)
@@ -350,7 +378,7 @@ private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Bo
     val shape = RoundedCornerShape(10.dp)
     Row(modifier.height(38.dp).motionInputGate(enabled)
         .semantics {
-            if (zone == null) contentDescription = "设置" else selected = chosen
+            if (zone == null) contentDescription = update?.description ?: "设置" else selected = chosen
         }
         .personaContact(enabled && !chosen)
         .clickable(enabled = enabled, interactionSource = source, indication = null,
@@ -368,7 +396,11 @@ private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Bo
         .then(if (focus || dragged) Modifier.border(1.5.dp, colors.primary, shape) else Modifier)
         .motionPress(source, enabled, feedbackInk = ink),
         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-        ZoneGlyph(zone?.icon ?: Icons.Outlined.Settings, active, motion, if (chosen) accent else ink)
+        if (update == null) ZoneGlyph(zone?.icon ?: Icons.Outlined.Settings, active, motion, if (chosen) accent else ink)
+        else Box(contentAlignment = Alignment.Center) {
+            ZoneGlyph(update.icon, active, motion, accent)
+            DesktopIconTooltip(update.description, source, enabled)
+        }
         if (zone != null) {
             Spacer(Modifier.width(6.dp))
             Text(zone.title, color = ink, fontSize = 13.sp, fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium,

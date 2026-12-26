@@ -538,10 +538,10 @@ private val SidebarDestination.isAppShortcut: Boolean
     get() = module == null && anime == null && !experience && section == Section.SETTINGS
 
 @Composable
-private fun UpdateDrawerLink(version: String, ready: Boolean, enabled: Boolean, onOpen: () -> Unit) {
+private fun UpdateDrawerLink(update: UpdateShortcut, sample: State<dev.mangaflow.update.UpdateState>,
+    enabled: Boolean, onOpen: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val ink = MaterialTheme.colorScheme.primary
-    val label = if (ready) "已下载" else "发现新版本"
     Row(Modifier.fillMaxWidth().padding(top = 6.dp)
         .clip(RoundedCornerShape(14.dp)).background(ink.copy(alpha = .09f))
         .clickable(interactionSource = interaction, indication = null, enabled = enabled,
@@ -549,10 +549,20 @@ private fun UpdateDrawerLink(version: String, ready: Boolean, enabled: Boolean, 
         .motionPress(interaction, enabled = enabled, pressedScale = .985f)
         .padding(horizontal = 14.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Icon(Icons.Outlined.FileDownload, null, Modifier.size(18.dp), tint = ink)
-        Text("$label $version", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+        Icon(update.icon, null, Modifier.size(18.dp), tint = ink)
+        Text("${update.status} ${update.version}", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Text(if (ready) "去安装" else "查看", color = ink, style = MaterialTheme.typography.labelLarge)
+        val action = if (update.phase == UpdatePhase.DOWNLOADING) {
+            val percent by remember(sample) {
+                derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy<String?>()) {
+                    val state = sample.value
+                    if (state.phase == UpdatePhase.DOWNLOADING && state.total > 0L && state.downloaded > 0L)
+                        "${measuredTransferPercent(state.downloaded, state.total)}%" else null
+                }
+            }
+            percent ?: "查看"
+        } else "查看"
+        Text(action, color = ink, style = MaterialTheme.typography.labelLarge)
     }
 }
 
@@ -1041,13 +1051,8 @@ private fun MangaFlowContent(
     // A changing byte counter belongs to the transfer meter, never to the whole navigation shell.
     val updateSample = model.updates.state.collectAsStateWithLifecycle()
     val updateOffer by remember(updateSample) {
-        derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy<Pair<String, Boolean>?>()) {
-            val state = updateSample.value
-            when (state.phase) {
-                UpdatePhase.AVAILABLE, UpdatePhase.READY, UpdatePhase.CHECKING ->
-                    state.release?.let { it.versionName to (state.phase == UpdatePhase.READY) }
-                else -> null
-            }
+        derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy<UpdateShortcut?>()) {
+            updateSample.value.navigationShortcut()
         }
     }
     var openUpdateSettings by rememberSaveable { mutableStateOf(false) }
@@ -2121,6 +2126,15 @@ private fun MangaFlowContent(
             }
         }
     }
+    val openDesktopUpdates: () -> Unit = {
+        if (desktopShortcutsActive && updateOffer != null) {
+            rootTrail.cancelReplay()
+            tagSearchVisible = false
+            recentReadingSelection = null
+            model.closeDetail()
+            if (section == Section.SETTINGS) openUpdateSettings = true else showUpdates()
+        }
+    }
     val openDesktopSettings: () -> Unit = {
         val index = desktopSections.indexOfFirst { it.section == Section.SETTINGS && !it.experience }
         if (index >= 0) navigateDesktop(index, false) else changeSection(Section.SETTINGS)
@@ -2150,6 +2164,7 @@ private fun MangaFlowContent(
         @Composable {
             host(desktopShortcutsActive) { open, toggle, dismiss ->
                 DesktopExteriorNavigation(desktopZones, onOpenSettings = openDesktopSettings, open = open,
+                    update = updateOffer, onOpenUpdates = openDesktopUpdates,
                     toggle = toggle, dismiss = dismiss)
             }
         }
@@ -2193,6 +2208,7 @@ private fun MangaFlowContent(
         localNavigation = localDesktopNavigation,
         topNavigation = {
             DesktopEditorialNavigation(desktopZones, onOpenSettings = openDesktopSettings, backdrop = desktopWorkspaceBackdrop,
+                update = updateOffer, onOpenUpdates = openDesktopUpdates,
                 keyboardRequest = zoneKeyboardRequest, enabled = desktopShortcutsActive)
         },
         // DesktopPerformance already observes the window's wheel, drag and key events.
@@ -2394,8 +2410,8 @@ private fun MangaFlowContent(
                                 }
                             }
                             val toolsRow: @Composable () -> Unit = {
-                                if (!desktop) updateOffer?.let { (version, ready) ->
-                                    UpdateDrawerLink(version, ready, drawerCanSelect && !rootHandoff) {
+                                if (!desktop) updateOffer?.let { offer ->
+                                    UpdateDrawerLink(offer, updateSample, drawerCanSelect && !rootHandoff) {
                                         if (canSelectDrawer()) {
                                             rootTrail.cancelReplay()
                                             showUpdates()
@@ -3011,7 +3027,7 @@ private fun MangaFlowContent(
                             val navigation: @Composable () -> Unit = {
                                 if (!desktopNavigationVisible && exteriorNavigationHost == null) Box {
                                     val showUpdate = hasUpdate && current.section != Section.SETTINGS
-                                    val description = if (showUpdate) "打开导航，有新版本" else "打开导航"
+                                    val description = if (showUpdate) "打开导航，${updateOffer?.description.orEmpty()}" else "打开导航"
                                     MotionIconButton(modifier = Modifier.size(44.dp).focusRequester(toolsFocus),
                                         tooltip = description, onClick = openNavigation) {
                                         Icon(Icons.Outlined.Menu, description, Modifier.size(22.dp))

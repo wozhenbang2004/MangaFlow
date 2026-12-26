@@ -87,7 +87,9 @@ import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-internal data class AnimeSeekPreview(val originMs: Long, val positionMs: Long)
+internal data class AnimeSeekPreview(
+    val originMs: Long, val positionMs: Long, val fine: Boolean = false, val keyboard: Boolean = false,
+)
 
 /** Absolute media times. The slider, hover label and thumbnail must share one transform. */
 internal data class AnimeTimelineWindow(val startMs: Long, val endMs: Long) {
@@ -158,10 +160,18 @@ private fun BoxScope.AnimeTimelineReadout(
         val edit = preview.value
         val hover = pointer.value ?: 0f
         val position = edit?.positionMs ?: window.at(if (rtl) 1f - hover else hover)
-        val delta = edit?.let { (it.positionMs - it.originMs) / 1_000L } ?: 0L
-        if (delta == 0L) animeTime(position)
-        else animeTime(position) + "  " + (if (delta > 0L) "+" else "−") + animeTime(abs(delta) * 1_000L)
+        val delta = edit?.let { it.positionMs - it.originMs } ?: 0L
+        val fine = edit?.fine == true
+        val time = animeSeekTime(position, fine)
+        if (abs(delta) < (if (fine) 100L else 1_000L)) time
+        else time + (if (delta > 0L) "  +" else "  −") + animeSeekTime(abs(delta), fine)
     } }
+    val keyboard by remember(preview) { derivedStateOf { preview.value?.keyboard } }
+    if (keyboard != null) {
+        AnimeTimelineThumbnail(null, label, physical,
+            hint = if (keyboard == true) "松键定位 · Esc 取消" else "松开定位 · 上滑取消")
+        return
+    }
     val hoverSample by remember(preview, pointer, rtl, window) { derivedStateOf {
         pointer.value?.takeIf { preview.value == null }?.let { hover ->
             val position = window.at(if (rtl) 1f - hover else hover).coerceAtMost(window.endMs - 1L)
@@ -205,7 +215,7 @@ private fun BoxScope.AnimeTimelineReadout(
 }
 
 @Composable
-private fun AnimeTimelineThumbnail(image: ImageBitmap?, time: String, position: State<Float>) {
+private fun AnimeTimelineThumbnail(image: ImageBitmap?, time: String, position: State<Float>, hint: String? = null) {
     val density = LocalDensity.current
     val provider = remember(density, position) {
         val insetPx = with(density) { 14.dp.toPx() }
@@ -231,13 +241,15 @@ private fun AnimeTimelineThumbnail(image: ImageBitmap?, time: String, position: 
             color = Color(0xFF10151F), shape = RoundedCornerShape(10.dp), shadowElevation = 8.dp,
         ) {
             Column(Modifier.padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.width(176.dp).height(99.dp).background(Color(0xFF07090D)), contentAlignment = Alignment.Center) {
+                if (hint == null) Box(Modifier.width(176.dp).height(99.dp).background(Color(0xFF07090D)), contentAlignment = Alignment.Center) {
                     if (image != null) Image(image, contentDescription = null, contentScale = ContentScale.Fit,
                         modifier = Modifier.matchParentSize())
                     else CircularProgressIndicator(Modifier.size(16.dp), color = Color(0xFFB7C4D8), strokeWidth = 1.5.dp)
                 }
-                Text(time, Modifier.padding(top = 4.dp, bottom = 2.dp), color = Color(0xFFF1F4FA),
-                    style = mangaMetricValueStyle(12.sp, 16.sp), maxLines = 1)
+                Text(time, Modifier.padding(top = 4.dp, bottom = 2.dp, start = 6.dp, end = 6.dp), color = Color(0xFFF1F4FA),
+                    style = mangaMetricValueStyle(if (hint == null) 12.sp else 14.sp, 18.sp), maxLines = 1)
+                if (hint != null) Text(hint, Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    color = Color(0xFFB7C4D8), style = MaterialTheme.typography.labelSmall, maxLines = 1)
             }
         }
     }

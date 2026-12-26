@@ -37,6 +37,11 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun GalLastPlaySummary(game: GalGame, library: GalGameLibrary, enabled: Boolean) {
+    val live = library.runningGame(game.id)
+    if (live != null) {
+        Text("本次运行 ${rememberGalElapsed(live.elapsedMillis)} · 收起窗口后继续计时",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+    }
     if (game.id in library.failedPlaytimes) {
         val scope = rememberCoroutineScope()
         var retrying by remember(game.id) { mutableStateOf(false) }

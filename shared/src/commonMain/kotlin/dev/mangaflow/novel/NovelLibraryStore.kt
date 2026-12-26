@@ -61,6 +61,7 @@ internal data class NovelArchiveCheck(val checked: Int, val damaged: Int)
 internal data class NovelReadingLocation(val owner: NovelBookKey, val volumeId: String, val chapterId: String)
 internal val NovelDownload.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
 internal val NovelCheckpoint.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
+internal val NovelBookmark.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
 
 /** The source catalogue owns reading order. Retries and single chapter downloads can finish out of order. */
 internal data class NovelOfflineOrder(val volume: Int, val chapter: Int, val volumeTitle: String) {
@@ -315,7 +316,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         require(point.blockIndex >= 0)
         before.checkLocalWrite(point.book, point.chapter)
         val chapters = listOf(point) + before.chapterProgress.filterNot {
-            it.book.key == point.book.key && it.chapter.id == point.chapter.id
+            it.book.key == point.book.key && it.volumeId == point.volumeId && it.chapter.id == point.chapter.id
         }
         before.copy(progress = listOf(point) + before.progress.filterNot { it.book.key == point.book.key },
             chapterProgress = chapters)
@@ -342,15 +343,13 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     ) = change { before ->
         require(blockIndex >= 0)
         before.checkLocalWrite(book, chapter)
-        val match = before.bookmarks.any {
-            it.book.key == book.key && it.chapter.id == chapter.id && it.blockIndex == blockIndex
+        val mark = before.bookmarks.firstOrNull {
+            it.book.key == book.key && it.volumeId == volumeId && it.chapter.id == chapter.id && it.blockIndex == blockIndex
         }
-        if (saved == match) before
+        if (saved == (mark != null)) before
         else if (saved) before.copy(bookmarks =
             listOf(NovelBookmark(book, volumeId, chapter, blockIndex, wallTimeMillis())) + before.bookmarks)
-        else before.copy(bookmarks = before.bookmarks.filterNot {
-            it.book.key == book.key && it.chapter.id == chapter.id && it.blockIndex == blockIndex
-        })
+        else before.copy(bookmarks = before.bookmarks - checkNotNull(mark))
     }
 
     suspend fun installDownload(
@@ -587,7 +586,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             NovelCheckpoint(decodeBook(it.getJSONObject("book"), portable), it.getString("volume"),
                 decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"))
         val progress = rows(document, "progress").map(::checkpoint)
-            .sortedByDescending(NovelCheckpoint::updatedAt).distinctBy { ChapterKey(it.book.key, it.chapter.id) }
+            .sortedByDescending(NovelCheckpoint::updatedAt).distinctBy { it.location }
         // The v1 document derived the recent chapter from each chapter's history. A selected
         // cross-device recent branch can differ, so retain that separate projection once recorded.
         val recent = (if (document.has("recent")) rows(document, "recent").map(::checkpoint) else progress)
@@ -595,7 +594,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val bookmarks = rows(document, "bookmarks").map {
             NovelBookmark(decodeBook(it.getJSONObject("book"), portable), it.getString("volume"),
                 decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"))
-        }.sortedByDescending(NovelBookmark::savedAt).distinctBy { Triple(it.book.key, it.chapter.id, it.blockIndex) }
+        }.sortedByDescending(NovelBookmark::savedAt).distinctBy { it.location to it.blockIndex }
         return NovelLibraryState(saved = saved, progress = recent, following = following,
             chapterProgress = progress, bookmarks = bookmarks)
     }

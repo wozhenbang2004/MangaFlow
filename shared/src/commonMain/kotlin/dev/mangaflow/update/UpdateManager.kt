@@ -20,6 +20,10 @@ data class AppRelease(
     val sourceCommit: String,
 )
 
+/** A queued or interrupted transfer can have zero bytes. Keep its reason separate
+ * from byte counters and platform-localized messages. */
+enum class UpdateInterruption { PAUSED, FAILED }
+
 data class UpdateState(
     val phase: UpdatePhase = UpdatePhase.IDLE,
     val release: AppRelease? = null,
@@ -27,6 +31,7 @@ data class UpdateState(
     val total: Long = 0,
     val message: String = "检查 $APP_DISPLAY_NAME 的新版本",
     val lastChecked: Long = 0,
+    val interruption: UpdateInterruption? = null,
 ) {
     val busy: Boolean get() = phase in setOf(UpdatePhase.CHECKING, UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING)
     val progress: Float get() = if (total > 0) (downloaded.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f

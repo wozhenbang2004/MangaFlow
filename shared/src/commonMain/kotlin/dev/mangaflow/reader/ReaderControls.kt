@@ -467,6 +467,8 @@ internal fun ReaderSeekBar(
     currentPage: Int? = null,
     collections: Set<PageSpread> = emptySet(),
     paragraphCount: Int? = null,
+    spreads: List<PageSpread> = emptyList(),
+    previewContent: (@Composable (Int) -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val pressed by interactions.collectIsPressedAsState()
@@ -495,6 +497,8 @@ internal fun ReaderSeekBar(
     val inspect = canInspect && !engaged && hovering
     val bubbleFraction = if (inspect) hoverIndex.toFloat() / lastHoverIndex else fraction
     val bubbleShown = enabled && (engaged || hovering || floatingRulerLabel && keyboardFocus)
+    val showContent = previewContent != null && (engaged || inspect) && floatingRulerLabel &&
+        dev.mangaflow.ui.LocalMangaWindow.current.height >= 340.dp && LocalDensity.current.fontScale < 1.65f
     val bubbleReveal = animateFloatAsState(if (bubbleShown) 1f else 0f,
         if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(), label = "reader-ruler-preview")
     val foreground = if (enabled) colors.primary else colors.onSurface.copy(alpha = .30f)
@@ -526,13 +530,16 @@ internal fun ReaderSeekBar(
         else -> null
     }
     val previewIndex = if (inspect) hoverIndex else value.roundToInt().coerceIn(0, lastHoverIndex.coerceAtLeast(0))
+    val pair = remember(previewIndex, spreads) {
+        if (spreads.isEmpty()) null else spreads.getOrNull(spreads.indexOfReaderPage(previewIndex))?.takeIf { it.second != null }
+    }
     val previewText = valueLabel?.invoke(previewValue) ?: pageCount?.let { count ->
-        "${previewIndex + 1} / $count"
+        if (pair == null) "${previewIndex + 1} / $count" else "${pair.first + 1}–${pair.last + 1} / $count"
     } ?: "${(fraction * 100f).roundToInt()}%"
     val originIndex = currentPage ?: value.roundToInt()
     val compareToCurrent = inspect || engaged && currentPage != null
-    val previewStatus = remember(previewIndex, originals, collections, lastHoverIndex, compareToCurrent, originIndex, pageCount) {
-        val offset = previewIndex - originIndex
+    val previewStatus = remember(previewIndex, pair, originals, collections, lastHoverIndex, compareToCurrent, originIndex, pageCount) {
+        val offset = if (pair?.contains(originIndex) == true) 0 else (pair?.first ?: previewIndex) - originIndex
         val unit = if (pageCount == null) "段" else "页"
         val relative = when {
             !compareToCurrent -> null
@@ -540,8 +547,9 @@ internal fun ReaderSeekBar(
             offset < 0 -> "回退 ${-offset} $unit"
             else -> "前进 $offset $unit"
         }
-        listOfNotNull(relative, "已备原图".takeIf { originals.containsPage(previewIndex) },
-            savedAt(previewIndex)).joinToString(" · ")
+        val ready = if (pair == null) originals.containsPage(previewIndex)
+            else originals.containsPage(pair.first) && originals.containsPage(pair.last)
+        listOfNotNull(relative, "已备原图".takeIf { ready }, savedAt(previewIndex)).joinToString(" · ")
     }
     // Continuous reading/scrubbing is silent; the preview and release commit are the feedback.
     val density = LocalDensity.current
@@ -638,6 +646,7 @@ internal fun ReaderSeekBar(
             val caption: @Composable () -> Unit = {
                 Column(Modifier.padding(horizontal = 10.dp, vertical = if (floatingRulerLabel) 5.dp else 2.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (showContent) previewContent?.invoke(previewIndex)
                     Text(mangaNumberText(previewText), color = colors.onSurface,
                         style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                         fontSize = if (floatingRulerLabel) 15.sp else 12.sp,

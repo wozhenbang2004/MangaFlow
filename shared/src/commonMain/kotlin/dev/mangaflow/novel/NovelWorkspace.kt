@@ -536,8 +536,12 @@ internal fun NovelWorkspace(
     LaunchedEffect(active, readingTarget, readerRetry) {
         val requested = readingTarget ?: return@LaunchedEffect
         // Returning from another workspace must not replace the open text or reset its scroll position.
-        if (active && documentResult?.isSuccess != true) documentResult = novelResult {
-            loadChapter(requested.book, requested.volumeId, requested.chapter, requested.position, requested.archive)
+        if (active && documentResult?.isSuccess != true) {
+            val result = novelResult {
+                loadChapter(requested.book, requested.volumeId, requested.chapter, requested.position, requested.archive)
+            }
+            ensureActive()
+            if (reading === requested) documentResult = result
         }
     }
 
@@ -775,7 +779,7 @@ internal fun NovelWorkspace(
     val launchAdjacent: (Int) -> Unit = adjacent@ { direction ->
         val target = readingTarget ?: return@adjacent
         val directory = readingDirectory ?: return@adjacent
-        if (reading === target && pendingTurn == null && directory.hasAdjacent(direction)) {
+        if (activeNow && reading === target && pendingTurn == null && directory.hasAdjacent(direction)) {
             pendingTurn = NovelChapterTurn(directory, direction)
         }
     }
@@ -833,6 +837,7 @@ internal fun NovelWorkspace(
         val job = transfers[NovelChapterKey(book.key, chapter.id)]
         when {
             job == null -> queueChapters(book, fromVolume, listOf(chapter))
+            job.volumeId != fromVolume -> Unit
             job.status == NovelDownloadStatus.PAUSED -> services.changeDownloads(NovelDownloadCommand.RESUME, listOf(job))
             job.status == NovelDownloadStatus.FAILED -> services.changeDownloads(NovelDownloadCommand.RETRY, listOf(job))
             else -> Unit
@@ -873,14 +878,27 @@ internal fun NovelWorkspace(
                 val canComplete = remember(trackingState, target.book.key, target.volumeId, target.chapter.id) {
                     tracking.canAutoCompleteChapter(target.book.key, target.volumeId, target.chapter.id)
                 }
+                val chapterMarks = remember(library.bookmarks, target.book.key, target.volumeId, target.chapter.id) {
+                    library.bookmarks.asSequence().filter {
+                        it.book.key == target.book.key && it.volumeId == target.volumeId && it.chapter.id == target.chapter.id
+                    }.associateBy(NovelBookmark::blockIndex)
+                }
+                val downloadKey = NovelChapterKey(target.book.key, target.chapter.id)
+                val chapterJob = transfers[downloadKey]
+                val readerReady by rememberUpdatedState(pageActive && !dialogOpen && lifecycleState.isAtLeast(Lifecycle.State.RESUMED))
+                fun ownsChapter() = readerReady && reading === target
                 key(target) { NovelReaderPane(
                     bookTitle = target.book.title, chapterTitle = target.chapter.title, document = opened.document,
+                    active = readerReady,
                     sourceId = target.book.sourceId,
-                    onChapterRead = if (canComplete) ({ tracking.completeChapter(target.book.key, target.volumeId, target.chapter.id) }) else null,
+                    onChapterRead = if (canComplete) ({
+                        if (ownsChapter()) tracking.completeChapter(target.book.key, target.volumeId, target.chapter.id)
+                    }) else null,
                     position = if (restartChapter) 0 else opened.position,
+                    // The disposal checkpoint still belongs to the outgoing chapter.
                     onPosition = { services.saveProgress(target.book, target.volumeId, target.chapter, it) },
-                    onBack = { if (reading === target) goBack() }, onDirectory = {
-                        if (reading === target) {
+                    onBack = { if (ownsChapter()) goBack() }, onDirectory = {
+                        if (ownsChapter()) {
                             directoryTarget = target.volumeId to target.chapter.id
                             reading = null
                         }
@@ -894,18 +912,25 @@ internal fun NovelWorkspace(
                     onNext = if (next) ({ launchAdjacent(1) }) else null,
                     loadingChapterDirection = turn?.direction ?: 0,
                     offlineDirectory = readingDirectory?.offline == true,
-                    onDownload = { requestDownload(target.book, target.volumeId, target.chapter) },
+                    onDownload = {
+                        if (ownsChapter() && services.downloads.value[downloadKey] === chapterJob)
+                            requestDownload(target.book, target.volumeId, target.chapter)
+                    },
                     canDownload = !offlineReader && target.book.sourceId != services.local.id &&
                         library.downloads.none { it.book.key == target.book.key && it.chapter.id == target.chapter.id } &&
-                        transfers[NovelChapterKey(target.book.key, target.chapter.id)]?.isActive != true,
-                    bookmarkedPositions = remember(library.bookmarks, target.book.key, target.chapter.id) {
-                        library.bookmarks.asSequence().filter {
-                            it.book.key == target.book.key && it.chapter.id == target.chapter.id
-                        }.mapTo(mutableSetOf()) { it.blockIndex }
+                        (chapterJob == null || chapterJob.volumeId == target.volumeId && !chapterJob.isActive),
+                    bookmarkedPositions = chapterMarks.keys,
+                    onBookmark = { index, marked ->
+                        // A late button release or LAN replacement must not remove a
+                        // different chapter's bookmark, even at an identical block.
+                        if (ownsChapter() && opened.document.blocks.getOrNull(index) is NovelBlock.Text) {
+                            val original = chapterMarks[index]
+                            runWork("无法保存书签") {
+                                if (marked) services.library.setBookmark(target.book, target.volumeId, target.chapter, index, true)
+                                else if (original != null) services.library.removeBookmark(original)
+                            }
+                        }
                     },
-                    onBookmark = { index, marked -> runWork("无法保存书签") {
-                        services.library.setBookmark(target.book, target.volumeId, target.chapter, index, marked)
-                    } },
                     findRequest = findRequest,
                 ) }
             }

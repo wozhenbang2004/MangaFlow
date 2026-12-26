@@ -451,6 +451,8 @@ internal fun DesktopProfileNavigation(
 internal fun DesktopEditorialNavigation(
     zones: List<DesktopZone>,
     onOpenSettings: () -> Unit,
+    update: UpdateShortcut?,
+    onOpenUpdates: () -> Unit,
     backdrop: HazeState,
     keyboardRequest: MutableState<Boolean>,
     enabled: Boolean,
@@ -473,6 +475,12 @@ internal fun DesktopEditorialNavigation(
             DesktopProfileNavigation(zones, backdrop, keyboardRequest,
                 compact = usableWidth < 190.dp * fontScale, dismissRequest = dismissZones, enabled = enabled)
             DesktopWindowDragArea(Modifier.weight(1f).height(41.dp))
+            if (update != null && usableWidth >= 238.dp * fontScale) {
+                DesktopUpdateButton(update, enabled, Modifier.size(actionSize)) {
+                    dismissZones++
+                    onOpenUpdates()
+                }
+            }
             MotionIconButton(onClick = {
                 dismissZones++
                 onOpenSettings()

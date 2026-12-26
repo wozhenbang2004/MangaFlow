@@ -799,6 +799,25 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
+    var pendingHostWrites by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** Partial reads keep unreadable rows queued. A real storage failure is still propagated
+     * to launch callers so they can retain the existing handover and save protections. */
+    suspend fun syncHostHistory(id: String): Boolean {
+        val complete = try {
+            collectGalHostReceipts(context, id, ::recordHosts)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            pendingHostWrites = pendingHostWrites + id
+            throw failure
+        }
+        if (complete && id in pendingHostWrites) pendingHostWrites = pendingHostWrites - id
+        else if (!complete) pendingHostWrites = pendingHostWrites + id
+        return complete
+    }
+
     suspend fun recordHosts(samples: List<GalHostReceipt>, pending: Set<String>) {
         val latest = samples.filter { it.firstFrameAt != null }.maxByOrNull { it.firstFrameAt ?: 0L } ?: return
         val id = latest.gameId
@@ -867,13 +886,14 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     }
 
     private data class PlayDelta(val openedAt: Long, val millis: Long)
-    private data class LastPlay(val id: String, val openedAt: Long, val duration: Long, val backedUp: Boolean)
-    private var lastPlay by mutableStateOf<LastPlay?>(null)
+    private data class LastPlay(val openedAt: Long, val duration: Long, val backedUp: Boolean)
+    // Concurrent games finish independently. A later exit cannot clear a different edition's result.
+    private val lastPlays = mutableStateMapOf<String, LastPlay>()
 
     fun lastPlayLabel(game: GalGame): String? {
         if (game.id in failedPlaytimes) return "游玩时长待写入"
-        val last = lastPlay ?: return null
-        if (last.id != game.id || game.id in activeSessions || last.openedAt < game.lastRequestAt ||
+        val last = lastPlays[game.id] ?: return null
+        if (game.id in activeSessions || last.openedAt < game.lastRequestAt ||
             last.openedAt < game.lastOpenedAt) return null
         return "上次游玩 ${galTrackedTime(last.duration)}" + when {
             last.backedUp -> " · 已自动备份"
@@ -908,15 +928,33 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
-    private suspend fun checkpoint(id: String, session: GalRunningSession, elapsed: Long) = accounting.withLock {
+    private suspend fun checkpoint(
+        id: String, session: GalRunningSession, elapsed: Long, minimumAdvance: Long = 0L,
+    ) = accounting.withLock {
         if (sessions[id] !== session || elapsed <= session.sampledMillis) return@withLock
         val increment = elapsed - session.sampledMillis.coerceAtLeast(0L)
+        if (increment < minimumAdvance) return@withLock
         val prior = uncommitted[id]
         val millis = prior?.millis ?: 0L
         uncommitted[id] = PlayDelta(maxOf(session.openedAt, prior?.openedAt ?: 0L),
             millis + increment.coerceAtMost(Long.MAX_VALUE - millis))
         session.sampledMillis = elapsed
         commitPlaytimes()
+    }
+
+    // A hidden or detached window keeps running. Publish its current progress to the
+    // library without awaiting IO in the surface's disposal callback or ending a session.
+    fun checkpointParked(id: String, owner: GalRunningSession) {
+        if (runningGame(id) !== owner) return
+        sessionScope.launch {
+            try {
+                checkpoint(id, owner, owner.elapsedMillis(), minimumAdvance = 1_000L)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (id in failedPlaytimes) PlatformNotices.show("本次时长尚未写入，游戏仍在运行时会自动重试。")
+            }
+        }
     }
 
     suspend fun retryPlaytimes(): Boolean = try {
@@ -933,12 +971,26 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     // starting another one or tearing the application down mid-copy.
     suspend fun checkpointSessions(): Boolean = try {
         starting.values.toList().forEach { it.await() }
-        sessions.forEach { (id, session) ->
-            if (session.completion.isCompleted) settlement[id]?.join()
-            else checkpoint(id, session, session.elapsedMillis())
+        val observed = sessions.map { (id, session) -> Triple(id, session, settlement[id]) }
+        // One failed library write must not skip the later sessions or let the close
+        // barrier race their exit snapshots. The sampled deltas remain retryable.
+        var sampled = true
+        for ((id, session, _) in observed) {
+            if (session.completion.isCompleted) continue
+            try {
+                checkpoint(id, session, session.elapsedMillis())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Only failures after a successful sample can be retried by commitPlaytimes.
+                if (id !in failedPlaytimes) sampled = false
+            }
         }
         saveLock.withLock { /* let pending save operations finish */ }
-        retryPlaytimes()
+        // A process can exit during the IO above. Join its own settlement, not a new
+        // session that might happen to have the same library id.
+        for ((_, session, job) in observed) if (session.completion.isCompleted) job?.join()
+        retryPlaytimes() && sampled
     } catch (cancel: CancellationException) {
         throw cancel
     } catch (_: Exception) {
@@ -971,7 +1023,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                     first = false
                     if (finished != null) {
                         val backedUp = autoSnapshot != null && snapshotAfterExit(autoSnapshot)
-                        lastPlay = LastPlay(id, session.openedAt, finished, backedUp)
+                        lastPlays[id] = LastPlay(session.openedAt, finished, backedUp)
                         break
                     }
                 }
@@ -1089,7 +1141,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             current.filterNot { it.id == id }
         }
         autoSnapshotFailures = autoSnapshotFailures - id
-        if (lastPlay?.id == id) lastPlay = null
+        lastPlays.remove(id)
+        if (id in pendingHostWrites) pendingHostWrites = pendingHostWrites - id
     }
 
     private suspend fun mutate(transform: (List<GalGame>) -> List<GalGame>) = writeLock.withLock {
