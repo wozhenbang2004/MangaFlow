@@ -67,7 +67,8 @@ internal fun NovelCover(
                     jacket = when (state) {
                         is AsyncImagePainter.State.Success -> {
                             val source = state.result.image
-                            source.width in 0..1 || source.height in 0..1
+                            // A decoded spacer or tracking pixel can be a successful image request.
+                            source.width in 0..7 || source.height in 0..7
                         }
                         is AsyncImagePainter.State.Loading -> state.painter == null
                         else -> true
@@ -87,16 +88,19 @@ private fun NovelJacket(book: NovelBook, miniature: Boolean) {
         0 -> colors.primary
         1 -> colors.tertiary
         2 -> colors.secondary
-        else -> colors.onSurfaceVariant
+        else -> lerp(colors.primary, colors.tertiary, .5f)
     }
-    val paper = colors.surface
+    val paper = colors.surface.copy(alpha = 1f)
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     // Parent rows and the cover action already announce the full title. Keep a monogram
     // decorative so that a truncated visual title never replaces the actual book name.
     BoxWithConstraints(Modifier.fillMaxSize().clearAndSetSemantics { }.drawWithCache {
         val w = size.width
         val h = size.height
-        val page = Brush.verticalGradient(listOf(lerp(paper, ink, .045f), lerp(paper, ink, .16f)))
+        val page = Brush.linearGradient(
+            listOf(lerp(paper, ink, .06f), lerp(paper, ink, .12f), lerp(paper, ink, .27f)),
+            start = Offset(w, 0f), end = Offset(0f, h),
+        )
         val fold = Brush.horizontalGradient(
             listOf(ink.copy(alpha = .24f), paper.copy(alpha = .32f), Color.Transparent),
             endX = (w * .08f).coerceAtLeast(1f),

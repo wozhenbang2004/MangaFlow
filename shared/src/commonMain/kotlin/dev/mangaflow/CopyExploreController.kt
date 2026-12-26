@@ -90,7 +90,11 @@ class CopyExploreController(
     fun ensureDirectory() {
         updateRoute()
         if (directoryJob?.isActive == true) return
-        if (fresh(directoryAttemptedAt)) return
+        val last = _state.value
+        // A failed directory request should not poison discovery for the entire cache TTL.
+        if (last.directoryError == null && last.directory.scopes.isNotEmpty() && last.directory.orderings.isNotEmpty()) {
+            if (fresh(last.directoryUpdatedAt)) return
+        } else if (directoryAttemptedAt > 0 && wallTimeMillis() - directoryAttemptedAt in 0L until 15_000L) return
         refreshDirectory()
     }
 
@@ -123,11 +127,18 @@ class CopyExploreController(
                     val counts = themes?.associateBy(MangaTag::path).orEmpty()
                     val entries = (old.themes + filters?.themes.orEmpty() + themes.orEmpty())
                         .associateBy(MangaTag::path).values.map { tag -> counts[tag.path] ?: tag }
-                    val failures = listOfNotNull(results.first.exceptionOrNull()?.message,
-                        results.second.exceptionOrNull()?.message).distinct()
-                    old.copy(themes = entries, directory = filters ?: old.directory,
+                    val themeFailure = results.first.exceptionOrNull()?.let { it.message ?: "题材目录读取失败" }
+                    val failures = listOfNotNull(themeFailure,
+                        results.second.exceptionOrNull()?.let { it.message ?: "筛选项读取失败" },
+                        if (filters != null && filters.scopes.isEmpty()) "来源未返回漫画范围" else null,
+                        if (filters != null && filters.orderings.isEmpty()) "来源未返回排序方式" else null).distinct()
+                    val directory = filters?.copy(
+                        scopes = filters.scopes.ifEmpty { old.directory.scopes },
+                        orderings = filters.orderings.ifEmpty { old.directory.orderings },
+                    ) ?: old.directory
+                    old.copy(themes = entries, directory = directory,
                         directoryLoading = false, directoryError = failures.takeIf { it.isNotEmpty() }?.joinToString("；"),
-                        themeError = results.first.exceptionOrNull()?.message,
+                        themeError = themeFailure,
                         directoryUpdatedAt = if (themes != null || filters != null) wallTimeMillis() else old.directoryUpdatedAt)
                 }
             } catch (cancel: CancellationException) {
@@ -142,8 +153,10 @@ class CopyExploreController(
 
     private suspend fun <T> directoryResult(block: suspend () -> T): Result<T> = try {
         Result.success(foregroundRequest("拷贝分类") { block() })
-    } catch (cancel: CancellationException) { throw cancel }
-      catch (failure: Exception) { Result.failure(failure) }
+    } catch (failure: Exception) {
+        currentCoroutineContext().ensureActive()
+        Result.failure(if (failure is CancellationException) SourceException("分类请求中断，请重试。") else failure)
+    }
 
     fun selectSection(section: CopyExploreSection) {
         val old = _state.value
@@ -158,6 +171,7 @@ class CopyExploreController(
         it.copy(scope = scope, ordering = ordering)
     }
     fun resetFilters() = changeCatalog { CopyCatalogSelection() }
+    internal fun applyCatalogFilters(selection: CopyCatalogSelection) = changeCatalog { selection }
 
     fun openGeneral() {
         val saved = generalNavigation ?: return
@@ -182,6 +196,7 @@ class CopyExploreController(
 
     private fun changeCatalog(change: (CopyCatalogSelection) -> CopyCatalogSelection) {
         val old = _state.value
+        if (old.section != CopyExploreSection.CATALOG) return
         val selected = change(old.selection)
         val next = CopyExploreState(section = CopyExploreSection.CATALOG, selection = selected)
         if (old.contentKey != next.contentKey) show(next)
@@ -217,11 +232,13 @@ class CopyExploreController(
     }
 
     fun retry() {
+        updateRoute()
         val failed = _state.value.failedPage
         if (failed == null || failed == 0) refresh() else load(failed, replaceRange = false)
     }
 
     fun loadMore() {
+        if (route != DownloadRoutingStore.sourceRevision("copy")) return start()
         val current = _state.value
         if (!current.hasMore || current.loading || current.refreshing || current.loadingMore || current.error != null) return
         load(current.page + 1, replaceRange = false)
@@ -286,11 +303,12 @@ class CopyExploreController(
                     refreshing = false, error = null, failedPage = null,
                     updatedAt = if (page == 0) wallTimeMillis() else current.updatedAt) }
                 retain(_state.value)
-            } catch (cancel: CancellationException) { throw cancel }
-              catch (failure: Exception) {
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
                 if (token == request && key == _state.value.contentKey) _state.update { it.copy(
                     loading = false, refreshing = false, loadingMore = false,
-                    error = failure.message ?: "内容暂时无法读取，请重试。", failedPage = page) }
+                    error = if (failure is CancellationException) "内容请求中断，请重试。"
+                        else failure.message ?: "内容暂时无法读取，请重试。", failedPage = page) }
             }
         }
     }

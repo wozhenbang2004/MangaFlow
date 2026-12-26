@@ -90,6 +90,11 @@ internal fun NovelPersonalPane(
         NovelWorkspaceHeader(tab, onTab, navigation, navigationVisible = navigationVisible,
             modifier = Modifier.widthIn(max = contentLimit).padding(
                 horizontal = if (navigationVisible) 8.dp else inset, vertical = 2.dp),
+            actionsWidth = when {
+                tab != NovelTab.SHELF -> 44.dp
+                library.following.isEmpty() -> 132.dp
+                else -> 176.dp
+            },
             backdrop = backdrop, arrival = arrival, actions = {
             if (tab == NovelTab.SHELF) {
                 MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp), tooltip = "导入 EPUB 或 TXT") {

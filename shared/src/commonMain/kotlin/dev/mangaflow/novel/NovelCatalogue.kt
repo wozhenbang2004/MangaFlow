@@ -27,7 +27,7 @@ internal class NovelCatalogue(
     private data class SourcePage(val rows: List<Candidate>, val next: Int?, val lastPage: Int,
         val loadedAt: Long, val term: String, val manualOnly: Boolean)
     private data class Failure(val page: Int, val message: String, val failedAt: Long)
-    private data class Request(val owner: Any, val job: Job)
+    private data class Request(val owner: Any, val job: Job, val refreshing: Boolean)
 
     private val pages = mutableMapOf<String, SourcePage>()
     private val failures = mutableMapOf<String, Failure>()
@@ -151,7 +151,7 @@ internal class NovelCatalogue(
                     }
                 }
             }
-            requests[id] = Request(owner, job)
+            requests[id] = Request(owner, job, refreshing = page == 0 && pages[id] != null)
             job
         }
         publish()
@@ -188,6 +188,7 @@ internal class NovelCatalogue(
         state = NovelBrowseState(
             groups, requests.keys.toSet(), failures.mapValues { it.value.message },
             hasMore = available.isNotEmpty(), canLoadOnScroll = available.any { !it.manualOnly },
+            sourceCounts = pages.mapValues { it.value.rows.size }, refreshing = requests.values.any { it.refreshing },
         )
     }
 }

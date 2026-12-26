@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -26,6 +27,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -79,6 +81,14 @@ private class NovelReadingDirectory(
         chapterIndex + direction in chapters.indices || volumeIndex + direction in volumes.indices
 }
 private data class NovelCatalogueKey(val feed: NovelFeed, val query: String, val sourceIds: List<String>)
+internal val NovelSourceFilterSaver = Saver<Set<String>, ArrayList<String>>(
+    save = { ArrayList(it) }, restore = { it.toSet() },
+)
+
+@Composable
+private fun rememberNovelSourceFilter(): MutableState<Set<String>> =
+    rememberSaveable(stateSaver = NovelSourceFilterSaver) { mutableStateOf(emptySet<String>()) }
+
 private enum class NovelPersonalSheet(val parent: NovelPersonalSheet? = null) {
     TOOLS, SOURCES(TOOLS), COPY_CLOUD(TOOLS), WENKU_SHELF(SOURCES), STATISTICS(TOOLS),
 }
@@ -172,7 +182,11 @@ internal fun NovelWorkspace(
     var bookOriginSheet by remember { mutableStateOf<NovelPersonalSheet?>(null) }
     var discussion by remember { mutableStateOf<NovelBook?>(null) }
     var trackingBook by remember { mutableStateOf<NovelBook?>(null) }
-    var selectedSources by remember { mutableStateOf(emptySet<String>()) }
+    // A reading site may offer search and updates but have no popularity feed.
+    val discoverySources = rememberNovelSourceFilter()
+    val updateSources = rememberNovelSourceFilter()
+    val rankingSources = rememberNovelSourceFilter()
+    val searchSources = rememberNovelSourceFilter()
     var selection by remember { mutableStateOf<NovelSelection?>(null) }
     var sourceSheetOwner by remember { mutableStateOf<NovelBookKey?>(null) }
     var volumeId by remember { mutableStateOf<String?>(null) }
@@ -187,11 +201,19 @@ internal fun NovelWorkspace(
 
     val typedQuery = query.trim()
     val requestQuery = if (typedQuery.isBlank()) "" else committedQuery
-    val scopeKey = remember(services.online, tab.feed, requestQuery, selectedSources) {
+    val feedFilter = when (tab.feed) {
+        NovelFeed.LATEST -> updateSources
+        NovelFeed.POPULAR -> rankingSources
+        else -> discoverySources
+    }
+    val filter = if (typedQuery.isNotEmpty()) searchSources else feedFilter
+    val selectedSources = filter.value
+    val requestedSources = if (requestQuery.isNotEmpty()) searchSources.value else feedFilter.value
+    val scopeKey = remember(services.online, tab.feed, requestQuery, requestedSources) {
         val feed = tab.feed ?: NovelFeed.DISCOVER
         val ids = services.online.mapNotNull { source ->
             val available = if (requestQuery.isNotBlank()) source.canSearch else feed in source.feeds
-            source.id.takeIf { available && (selectedSources.isEmpty() || it in selectedSources) }
+            source.id.takeIf { available && (requestedSources.isEmpty() || it in requestedSources) }
         }
         NovelCatalogueKey(feed, requestQuery, ids)
     }
@@ -206,11 +228,15 @@ internal fun NovelWorkspace(
         if (query.trim() == typedQuery) committedQuery = typedQuery
     }
     val catalogues = remember(services) { linkedMapOf<NovelCatalogueKey, NovelCatalogue>() }
-    val catalogue = remember(scopeKey) {
-        catalogues.getOrPut(scopeKey) {
-            if (catalogues.size >= 12) catalogues.remove(catalogues.keys.first())?.cancelRequests()
-            NovelCatalogue(scopeKey.query, scopeKey.feed, services.online.filter { it.id in scopeKey.sourceIds })
+    val catalogue = remember(services, scopeKey) {
+        // Prefer evicting an old search over the paged discovery visit behind the editor.
+        val cached = catalogues.remove(scopeKey)
+        if (cached == null && catalogues.size >= 12) {
+            val oldest = catalogues.keys.firstOrNull { it.query.isNotBlank() } ?: catalogues.keys.first()
+            catalogues.remove(oldest)?.cancelRequests()
         }
+        (cached ?: NovelCatalogue(scopeKey.query, scopeKey.feed, services.online.filter { it.id in scopeKey.sourceIds }))
+            .also { catalogues[scopeKey] = it }
     }
     val readingTarget = reading
     val offlineReader = readingTarget?.origin == NovelReaderOrigin.OFFLINE
@@ -266,6 +292,7 @@ internal fun NovelWorkspace(
     var remoteFavorite by remember(currentKey, copyProfile?.username) { mutableStateOf<Boolean?>(null) }
     var remoteFavoriteLoading by remember(currentKey, copyProfile?.username) { mutableStateOf(false) }
     val catalogueVisible = active && tab.feed != null && current == null && typedQuery == requestQuery
+    val visibleCatalogue by rememberUpdatedState(catalogue.takeIf { catalogueVisible })
     DisposableEffect(catalogue, catalogueVisible) {
         onDispose { catalogue.cancelRequests() }
     }
@@ -350,7 +377,10 @@ internal fun NovelWorkspace(
         val matching = (listOf(book) + alternatives).distinctBy(NovelBook::key)
         if (selection?.book?.key != book.key) volumeId = null
         val lookupKey = book.key
-        val known = catalogues.values.firstNotNullOfOrNull { it.groupFor(lookupKey) }.orEmpty()
+        // A filtered result carries its complete edition list. Never append excluded sites
+        // from another query. Personal entries can still use the most recent cached match.
+        val known = if (alternatives.isNotEmpty()) emptyList() else
+            catalogues.values.toList().asReversed().firstNotNullOfOrNull { it.groupFor(lookupKey) }.orEmpty()
         selection = NovelSelection(book, (matching + known).distinctBy(NovelBook::key))
         sourceSheetOwner = null
         services.acknowledgeUpdate(book.key)
@@ -738,9 +768,12 @@ internal fun NovelWorkspace(
         } else if (tab.feed != null) {
             saveable.SaveableStateProvider("browse/" + tab.name) {
                 val continueFromFeed by rememberUpdatedState<(NovelBookKey) -> Unit> { key ->
-                    if (active && selection == null && key in resumableBooks) resumeBook(key)
+                    if (active && selection == null && key in resumableBooks && visibleCatalogue === catalogue &&
+                        catalogue.groupFor(key)?.firstOrNull()?.key == key) resumeBook(key)
                 }
-                val quickRead = remember(resumableBooks) { NovelBrowseReading(resumableBooks) { continueFromFeed(it) } }
+                val quickRead = remember(catalogue, resumableBooks) {
+                    NovelBrowseReading(resumableBooks) { if (visibleCatalogue === catalogue) continueFromFeed(it) }
+                }
                 CompositionLocalProvider(LocalNovelBrowseReading provides quickRead) {
                     NovelBrowsePane(
                         searchHistory = searchHistory,
@@ -752,21 +785,18 @@ internal fun NovelWorkspace(
                         tab = tab, onTab = selectTab, query = query, onQuery = { query = it },
                         sourceOptions = sourceOptions,
                         selectedSources = selectedSources,
-                        onSelectSource = { id ->
-                            selectedSources = when {
-                                selectedSources.isEmpty() -> sourceOptions.filter(NovelSourceOption::available)
-                                    .mapTo(linkedSetOf()) { it.id }.minus(id)
-                                id !in selectedSources -> selectedSources + id
-                                selectedSources.size > 1 -> selectedSources - id
-                                else -> selectedSources
+                        onApplySources = { filter.value = it },
+                        onResetSources = { filter.value = emptySet() },
+                        state = if (catalogueVisible) catalogue.state else NovelBrowseState(pending = scopeKey.sourceIds.toSet()),
+                        resultQuery = catalogue.query,
+                        onOpen = { book, _ ->
+                            if (visibleCatalogue === catalogue) catalogue.groupFor(book.key)?.let { current ->
+                                if (current.first().key == book.key) openBook(current.first(), current)
                             }
                         },
-                        onResetSources = { selectedSources = emptySet() },
-                        state = if (catalogueVisible) catalogue.state else NovelBrowseState(pending = scopeKey.sourceIds.toSet()),
-                        resultQuery = catalogue.query, onOpen = { book, alternatives -> openBook(book, alternatives) },
-                        onRetry = { id -> scope.launch { catalogue.retry(id) } },
-                        onLoadMore = { manual -> scope.launch { catalogue.more(manual) } },
-                        onRefresh = { scope.launch { catalogue.refresh() } },
+                        onRetry = { id -> scope.launch { if (visibleCatalogue === catalogue) catalogue.retry(id) } },
+                        onLoadMore = { manual -> scope.launch { if (visibleCatalogue === catalogue) catalogue.more(manual) } },
+                        onRefresh = { scope.launch { if (visibleCatalogue === catalogue) catalogue.refresh() } },
                         onNavigation = navigation, searchRequest = pendingBrowseSearch,
                         onSearchRequestHandled = { request -> if (pendingBrowseSearch == request) pendingBrowseSearch = 0 },
                         onBrowseBackChange = { browseBack = it }, active = active,

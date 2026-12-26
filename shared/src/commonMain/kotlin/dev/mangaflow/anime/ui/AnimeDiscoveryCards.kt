@@ -44,16 +44,20 @@ import dev.mangaflow.typography.MangaFontScene
 import kotlinx.coroutines.flow.collect
 import kotlin.math.roundToInt
 
+internal class AnimeDiscoveryReturn(val itemKey: String, val keyboard: Boolean)
+
 /** Root-retained positions belong to the visible feed, never to an unrelated search request. */
 internal class AnimeDiscoveryScrolls {
     private val grids = linkedMapOf<Any, LazyGridState>()
     var featuredKey: String? = null
+    // A nested detail-to-tag visit may open another work before the first grid returns.
+    val returnTargets = mutableMapOf<LazyGridState, AnimeDiscoveryReturn>()
     val watchHistory = LazyListState()
     fun grid(key: String, query: AnimeDiscoveryQuery? = null): LazyGridState {
         val identity = if (query == null) key else key to query
         val state = grids.remove(identity) ?: LazyGridState()
         grids[identity] = state
-        while (grids.size > 48) grids.remove(grids.keys.first())
+        while (grids.size > 48) grids.remove(grids.keys.first())?.let { returnTargets.remove(it) }
         return state
     }
 }

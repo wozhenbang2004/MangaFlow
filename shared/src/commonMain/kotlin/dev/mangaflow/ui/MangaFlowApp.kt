@@ -1035,8 +1035,11 @@ private fun MangaFlowContent(
         copyExploreOpen = false
         if (returnManga != null) model.openManga(returnManga)
     }
+    var copyLayerBack by remember(model, copyExploreOpen) { mutableStateOf<(() -> Unit)?>(null) }
     val backFromCopyExplore: () -> Unit = {
-        if (model.copyExplore.state.value.topic != null) model.copyExplore.closeTopic()
+        val nested = copyLayerBack
+        if (nested != null) nested()
+        else if (model.copyExplore.state.value.topic != null) model.copyExplore.closeTopic()
         else closeCopyExplore()
     }
     LaunchedEffect(restrictedMode) { if (restrictedMode) model.starterSources.start() }
@@ -2160,12 +2163,16 @@ private fun MangaFlowContent(
                 zoneShortcutDown = event.type != KeyEventType.KeyUp
                 if (!zoneShortcutDown) zoneKeyboardRequest.value = true
                 true
-            } else if (desktopShortcutsActive && frame is Frame.Root && !copyExploreOpen && !desktopSearchOpen &&
-                (section == Section.DISCOVER || section == Section.BOARDS && !restrictedMode) &&
+            } else if (desktopShortcutsActive && !desktopSearchOpen &&
+                (frame is Frame.CopyExplore && copyLayerBack == null ||
+                    frame is Frame.Root && !copyExploreOpen && (section == Section.DISCOVER || section == Section.BOARDS && !restrictedMode)) &&
                 !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
                 (event.key == Key.F5 && !event.isCtrlPressed || event.key == Key.R && event.isCtrlPressed)) {
                 if (event.type == KeyEventType.KeyUp) {
-                    if (section == Section.BOARDS) model.siteRankings.refresh() else browseActions.refresh()
+                    if (frame is Frame.CopyExplore) {
+                        val pane = model.copyExplore.state.value
+                        if (!pane.loading && !pane.loadingMore && !pane.refreshing) model.copyExplore.refresh()
+                    } else if (section == Section.BOARDS) model.siteRankings.refresh() else browseActions.refresh()
                 }
                 true
             } else if (desktopShortcutsActive && event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
@@ -2513,6 +2520,7 @@ private fun MangaFlowContent(
                         CopyExploreScreen(
                             controller = model.copyExplore, repository = model.repository,
                             findRequest = copyFindRequest,
+                            onNestedBack = { copyLayerBack = it },
                             active = interactive,
                             // An Android back preview blocks input but does not open a new visit when cancelled.
                             visitActive = if (platformKind == PlatformKind.ANDROID) visibleVisit else interactive,
@@ -2732,7 +2740,7 @@ private fun MangaFlowContent(
                                     if (!restrictedMode && original.path.isNotBlank()) {
                                         if (!copyExploreOpen) copyExploreReturnManga = current.state.manga
                                         model.copyExplore.openOriginal(original,
-                                            preserveGeneralNavigation = platformKind == PlatformKind.ANDROID)
+                                            preserveGeneralNavigation = true)
                                         copyExploreOpen = true
                                         selectedCover = null
                                         model.closeDetail()
@@ -3003,7 +3011,7 @@ private fun MangaFlowContent(
                                                 {
                                                     selectedCover = null
                                                     copyExploreReturnManga = null
-                                                    if (platformKind == PlatformKind.ANDROID) model.copyExplore.openGeneral()
+                                                    model.copyExplore.openGeneral()
                                                     copyExploreOpen = true
                                                     searchExpanded = false
                                                 }

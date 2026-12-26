@@ -1,0 +1,250 @@
+package dev.mangaflow.galgame
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.monotonicTimeMillis
+import dev.mangaflow.ui.CollectionTabs
+import dev.mangaflow.ui.DesktopVerticalScrollbar
+import dev.mangaflow.ui.MediaSearchDraft
+import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
+import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTextButton
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+
+/** Existing preferences contain a provider name or "all". A type is an explicit, narrower selection. */
+internal class GalCatalogScope(enabled: List<GalSource>, val name: String) {
+    val provider = GalSource.entries.firstOrNull { it.name == name }
+    val kind = GalSourceKind.entries.firstOrNull { it.name == name }
+    val all = provider == null && kind == null
+    val title = provider?.title ?: kind?.title ?: "全部来源"
+    val sources = enabled.filter { (provider == null || it == provider) && (kind == null || it.kind == kind) }
+
+    // Keep the current scope visible even when its last provider is disabled. Widening is explicit.
+    val choices = buildList<Pair<String, String>> {
+        if (provider != null) add(provider.name to provider.title)
+        add("all" to "全部")
+        for (type in GalSourceKind.entries) {
+            if (kind == type || enabled.any { it.kind == type }) add(type.name to type.title)
+        }
+    }
+}
+
+private data class GalBrowseBatch(
+    val results: Map<GalSource, GalSourceResults> = emptyMap(),
+    val pending: Set<GalSource> = emptySet(),
+    val completedAt: Map<GalSource, Long> = emptyMap(),
+)
+private const val GAL_BROWSE_FRESH_MS = 5 * 60_000L
+private const val GAL_BROWSE_HISTORY = 6
+
+internal class GalCatalogResults(
+    val groups: List<GalCatalogGroup>,
+    val feeds: Map<GalSource, GalSourceResults>,
+    val pending: Set<GalSource>,
+    val suggestions: List<String>,
+    val retry: (GalSource?, Boolean) -> Unit,
+)
+
+@Composable
+internal fun rememberGalCatalogue(
+    context: PlatformContext, catalogueScope: Any, range: GalCatalogScope,
+    queryText: String, drafting: Boolean, active: Boolean,
+    recents: List<String>, highlightsBySource: Map<GalSource, List<GalOnlineGame>>,
+): GalCatalogResults {
+    val sourceList = range.sources
+    var browseHistory by remember(catalogueScope) { mutableStateOf(emptyMap<String, GalBrowseBatch>()) }
+    // Requests are per provider, independent of the other visible filters. Switching between all,
+    // a category and a single site keeps completed results and in-flight work for intersecting sites.
+    val batch = browseHistory[queryText] ?: GalBrowseBatch()
+    val feeds: Map<GalSource, GalSourceResults> = remember(batch.results, range, drafting) {
+        if (drafting) emptyMap() else batch.results.filterKeys { it in sourceList }
+    }
+    val pending: Set<GalSource> = remember(batch.pending, feeds, range, drafting) {
+        if (drafting) emptySet() else sourceList.filterTo(mutableSetOf()) { it !in feeds || it in batch.pending }
+    }
+    var retries by remember(catalogueScope, queryText) { mutableStateOf(emptyMap<GalSource, Int>()) }
+    fun publishBatch(next: GalBrowseBatch) {
+        val history = (browseHistory - queryText).toMutableMap()
+        if (history.size >= GAL_BROWSE_HISTORY) {
+            // The blank-query catalogue remains available on back even after many searches.
+            history.keys.firstOrNull(String::isNotEmpty)?.let { history.remove(it) }
+        }
+        browseHistory = history + (queryText to next)
+    }
+    if (active && !drafting) for (provider in sourceList) key(provider) {
+        LaunchedEffect(catalogueScope, queryText, retries[provider]) {
+            val last = browseHistory[queryText] ?: GalBrowseBatch()
+            val completed = last.completedAt[provider]
+            if (completed != null && provider !in last.pending && last.results[provider]?.error == null &&
+                monotonicTimeMillis() - completed < GAL_BROWSE_FRESH_MS) return@LaunchedEffect
+            // Missing results are already pending. Avoid writing a cache entry for every keystroke.
+            if (completed != null && provider !in last.pending) publishBatch(last.copy(pending = last.pending + provider))
+            if (queryText.isNotEmpty() && completed == null) delay(280)
+            val result = browseGalSource(context, provider, queryText)
+            currentCoroutineContext().ensureActive()
+            val current = browseHistory[queryText] ?: GalBrowseBatch()
+            val preserved = current.results[provider]?.games.orEmpty()
+            val next = if (result.error != null) result.copy(games = preserved) else result
+            publishBatch(current.copy(results = current.results + (provider to next), pending = current.pending - provider,
+                completedAt = current.completedAt + (provider to monotonicTimeMillis())))
+        }
+    }
+    val suggestions = if (drafting) remember(range, browseHistory[""], recents) {
+        val catalogue = browseHistory[""]?.results.orEmpty()
+        sourceList.asSequence().flatMap { provider ->
+            (highlightsBySource[provider].orEmpty() + catalogue[provider]?.games.orEmpty()).asSequence().take(3)
+        }.map { it.title.trim() }.filter { title ->
+            title.isNotEmpty() && title.length <= 160 && recents.none { it.equals(title, true) }
+        }.distinctBy { it.lowercase() }.take(8).toList()
+    } else emptyList()
+    val rows: List<List<GalOnlineGame>> = if (drafting) emptyList() else sourceList.map { provider ->
+        key(provider) {
+            remember(queryText, highlightsBySource, feeds[provider]?.games) {
+                val entries = highlightsBySource[provider].orEmpty()
+                val initial = if (queryText.isEmpty()) entries else entries.filter { game ->
+                    game.title.contains(queryText, ignoreCase = true) || game.aliases.any { it.contains(queryText, ignoreCase = true) }
+                }
+                val live = feeds[provider]?.games.orEmpty().associateBy(GalOnlineGame::stageId)
+                val highlights = initial.map { seed ->
+                    live[seed.stageId]?.let { fresh ->
+                        fresh.copy(cover = seed.cover ?: fresh.cover, artwork = seed.artwork ?: fresh.artwork,
+                            synopsis = fresh.synopsis.ifBlank { seed.synopsis }, platformNote = fresh.platformNote ?: seed.platformNote)
+                    } ?: seed
+                }
+                (highlights + live.values).distinctBy(GalOnlineGame::stageId)
+            }
+        }
+    }
+    val discoveredGames = remember(rows) {
+        buildList {
+            repeat(rows.maxOfOrNull { it.size } ?: 0) { index ->
+                rows.forEach { list -> list.getOrNull(index)?.let { add(it) } }
+            }
+        }
+    }
+    val groups = remember(discoveredGames) { groupGalCatalog(discoveredGames) }
+    fun retryDiscover(option: GalSource?, failuresOnly: Boolean) {
+        val latest = browseHistory[queryText] ?: return
+        val wanted = sourceList.filter {
+            it !in latest.pending && (option == null || it == option) && (!failuresOnly || latest.results[it]?.error != null)
+        }
+        if (wanted.isEmpty() || drafting) return
+        publishBatch(latest.copy(pending = latest.pending + wanted))
+        retries = retries + wanted.associateWith { (retries[it] ?: 0) + 1 }
+    }
+    return GalCatalogResults(groups, feeds, pending, suggestions, ::retryDiscover)
+}
+
+internal class GalCatalogControls(
+    val range: GalCatalogScope,
+    val catalogueName: String,
+    val searching: Boolean,
+    val failed: Int,
+    val waiting: Int,
+    val selectedOrigin: String?,
+    val onChoose: (String) -> Unit,
+    val onSearch: (Boolean) -> Unit,
+    val recents: List<String>,
+    val suggestions: List<String>,
+    val onSubmit: (String) -> Unit,
+    val onRemove: (String) -> Unit,
+    val onClear: () -> Unit,
+)
+
+@Composable
+internal fun GalCatalogueRail(
+    controls: GalCatalogControls, count: Int, status: String?, onStatus: () -> Unit,
+    onRefresh: (() -> Unit)?, enabled: Boolean, modifier: Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val range = controls.range
+    val choices = range.choices
+    val labels = remember(range) { choices.map { it.second } }
+    val selected = choices.indexOfFirst { it.first == range.name }.coerceAtLeast(0)
+    val problem = controls.failed > 0 || range.sources.isEmpty()
+    val ink = if (problem) colors.error else colors.onSurfaceVariant
+    val description = listOfNotNull(range.title, "$count 部作品".takeIf { count > 0 }, status, "管理来源").joinToString("，")
+    val total = range.sources.size
+    val summary = when {
+        total == 0 -> "来源"
+        controls.waiting > 0 -> "${total - controls.waiting}/$total"
+        controls.failed > 0 -> "${controls.failed} 异常"
+        count > 0 -> "$count 部"
+        else -> "$total 源"
+    }
+    BoxWithConstraints(modifier) {
+        val roomy = maxWidth >= 660.dp * scale
+        val compactStatus = maxWidth >= 300.dp * scale
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            CollectionTabs(labels, selected, { index -> controls.onChoose(choices[index].first) },
+                modifier = Modifier.weight(1f), enabled = enabled)
+            // A stable end slot keeps source progress, retries and late results from shifting the tabs.
+            if (compactStatus) {
+                MotionTextButton(onClick = onStatus, enabled = enabled,
+                    modifier = Modifier.width((if (roomy) 218.dp else 88.dp) * scale).heightIn(min = 44.dp)
+                        .semantics { contentDescription = description },
+                    contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    Icon(Icons.Outlined.Language, null, Modifier.size(16.dp), tint = ink)
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (roomy) listOfNotNull("$count 部".takeIf { count > 0 }, status).joinToString(" · ") else summary,
+                        color = ink, style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            } else {
+                MotionIconButton(onClick = onStatus, enabled = enabled, tooltip = description) {
+                    Icon(Icons.Outlined.Language, description, Modifier.size(19.dp), tint = ink)
+                }
+            }
+            if (roomy) {
+                val label = if (controls.failed > 0) "重试异常来源" else "刷新所选来源"
+                if (onRefresh != null && count > 0) MotionIconButton(onClick = onRefresh, enabled = enabled,
+                    modifier = Modifier.size(44.dp), tooltip = label) {
+                    Icon(Icons.Outlined.Refresh, label, Modifier.size(18.dp), tint = ink)
+                } else Spacer(Modifier.width(44.dp))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun GalCatalogueDraft(
+    controls: GalCatalogControls, enabled: Boolean, onSubmit: (String) -> Unit, modifier: Modifier,
+) {
+    val scroll = rememberScrollState()
+    Box(modifier.dismissSearchKeyboardOnScroll(enabled), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = 960.dp).fillMaxWidth().verticalScroll(scroll).padding(vertical = 10.dp)) {
+            MediaSearchDraft(
+                term = "", recents = controls.recents, suggestions = controls.suggestions,
+                hint = "输入游戏名，搜索${controls.range.title}中的作品",
+                discoverLabel = "从目录中探索", clearLabel = "清空本次游戏搜索记录",
+                active = enabled, onSubmit = onSubmit, onRemove = controls.onRemove, onClear = controls.onClear,
+            )
+        }
+        DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
+    }
+}

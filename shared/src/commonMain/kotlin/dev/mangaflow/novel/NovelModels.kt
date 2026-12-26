@@ -76,4 +76,6 @@ internal data class NovelBrowseState(
     val errors: Map<String, String> = emptyMap(),
     val hasMore: Boolean = false,
     val canLoadOnScroll: Boolean = false,
+    val sourceCounts: Map<String, Int> = emptyMap(),
+    val refreshing: Boolean = false,
 )
