@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.sp
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.ui.platform.localToday
+import dev.mangaflow.ui.platform.localDateAt
 import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.typography.MangaFontScene
@@ -100,8 +101,10 @@ internal fun DesktopResumeShelf(
     BoxWithConstraints(Modifier.fillMaxWidth().then(controls?.modifier ?: Modifier)) {
         val density = LocalDensity.current
         val split = recent.size > 1 && maxWidth >= 660.dp * density.fontScale.coerceAtLeast(1f)
-        val gap = 18.dp
-        val secondaryWidth = if (split) (maxWidth - gap) / 2.35f else maxWidth
+        val gap = if (maxWidth >= 980.dp) 28.dp else 18.dp
+        val secondaryWidth = if (split) ((maxWidth - gap) * .40f)
+            .coerceIn(256.dp * density.fontScale.coerceAtLeast(1f), 448.dp * density.fontScale.coerceAtLeast(1f))
+            else maxWidth
         val totalWidthPx = constraints.maxWidth
         val leadWidth = if (split) with(density) {
             (totalWidthPx - gap.roundToPx() - secondaryWidth.roundToPx()).toDp()
@@ -137,8 +140,27 @@ internal fun DesktopResumeShelf(
                         DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { onDetails(progress.manga) },
                         DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { onHistory(progress.manga) })
                         else emptyList(), controls) {
-                        ContinueRow(progress, repository, { if (active) onContinue(it) }, namedHistory = true,
-                            onHistory = { if (active) onHistory(progress.manga) })
+                        val selectedWork = controls != null && progress.historyBookKey() == latest.historyBookKey()
+                        val accent = animateFloatAsState(if (selectedWork) 1f else 0f,
+                            if (active && LocalMotionEnabled.current) spring(MangaMotion.SwitchDamping, MangaMotion.SwitchStiffness)
+                            else snap(), label = "resume-rail")
+                        Box(Modifier.fillMaxWidth().drawBehind {
+                            val amount = accent.value.coerceIn(0f, 1f)
+                            if (amount > 0f) {
+                                val edge = 3.dp.toPx()
+                                val height = size.height * .62f * amount
+                                val x = if (layoutDirection == LayoutDirection.Rtl) size.width - edge else 0f
+                                drawRoundRect(colors.primary,
+                                    topLeft = androidx.compose.ui.geometry.Offset(x, center.y - height / 2),
+                                    size = androidx.compose.ui.geometry.Size(edge, height),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(edge / 2))
+                            }
+                        }.padding(start = if (controls == null) 0.dp else 10.dp).semantics {
+                            if (controls != null) selected = selectedWork
+                        }) {
+                            ContinueRow(progress, repository, { if (active) onContinue(it) }, namedHistory = true,
+                                onHistory = { if (active) onHistory(progress.manga) })
+                        }
                     }
                 } }
             }
@@ -158,29 +180,30 @@ internal fun ReadingShelfLead(
     val access = LocalPlatformAccessibilityPreferences.current
     // Reuse the discovery palette only when already available. Opening the shelf never decodes a second cover.
     val paper = if (!prominent) Modifier else {
-        val shape = RoundedCornerShape(17.dp)
+        val shape = RoundedCornerShape(22.dp)
         val pigment = remember(progress.manga.coverUrl) { FeaturedCoverColors.get(progress.manga.coverUrl) }
         val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         val tones = remember(colors.surface, colors.surfaceContainerLow, colors.primary, pigment, rtl) {
-            val nearCover = lerp(colors.surface, pigment ?: colors.primary, .13f)
-            val stops = listOf(nearCover, colors.surfaceContainerLow, colors.surface)
+            val ink = pigment ?: colors.primary
+            val stops = listOf(lerp(colors.surface, ink, .34f), lerp(colors.surface, ink, .095f),
+                colors.surfaceContainerLow, colors.surfaceContainerLow)
             Brush.horizontalGradient(if (rtl) stops.reversed() else stops)
         }
         val surface = if (access.increaseContrast || access.reduceTransparency)
             Modifier.background(colors.surface, shape) else Modifier.background(tones, shape)
-        surface.padding(if (workbench) 18.dp else 13.dp)
+        surface.padding(if (workbench) 18.dp else 16.dp)
     }
     BoxWithConstraints(Modifier.fillMaxWidth().then(paper)) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val narrow = maxWidth < 318.dp * scale
         val spacious = maxWidth >= 550.dp * scale
         val coverWidth = when {
-            workbench && spacious -> 148.dp
-            workbench && !narrow -> 108.dp
-            !prominent || narrow -> 68.dp
-            maxWidth < 440.dp * scale -> 94.dp
-            else -> 114.dp
-        }.coerceAtMost(maxWidth * if (workbench) .30f else .27f)
+            !prominent -> 68.dp
+            narrow -> 74.dp
+            spacious -> 166.dp
+            maxWidth >= 420.dp * scale -> 137.dp
+            else -> 104.dp
+        }.coerceAtMost(maxWidth * if (prominent) .32f else .27f)
         val cover: @Composable () -> Unit = {
             val interaction = remember { MutableInteractionSource() }
             val action = if (onDetails == null) "继续阅读" else "详情与目录"
@@ -191,14 +214,22 @@ internal fun ReadingShelfLead(
                     if (onDetails != null) onDetails(progress.manga) else onContinue(progress)
                 }
                 .motionPress(interaction, active)
-                .mangaCoverCard(8.dp, shadowRadius = 5.dp))
+                .mangaCoverCard(if (prominent) 12.dp else 8.dp,
+                    shadowRadius = if (prominent) 8.dp else 5.dp))
         }
         val information: @Composable () -> Unit = {
             val titleStyle = when {
-                workbench && spacious -> browseTitleStyle(32.sp, 40.sp)
+                prominent && spacious -> browseTitleStyle(32.sp, 40.sp)
                 prominent && !narrow -> browseTitleStyle(25.sp, 32.sp)
                 prominent -> browseTitleStyle(21.sp, 27.sp)
                 else -> MaterialTheme.typography.titleLarge
+            }
+            if (prominent && progress.updatedAt > 0L) {
+                val day = readingHistoryDay(localDateAt(progress.updatedAt), localToday())
+                val source = progress.manga.sourceName
+                Text(mangaNumberText(if (source.isBlank()) "$day 阅读" else "$day · $source"),
+                    color = colors.primary, style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Text(progress.manga.title, Modifier.semantics { heading() }, style = titleStyle,
                 fontWeight = FontWeight.SemiBold, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
@@ -209,7 +240,7 @@ internal fun ReadingShelfLead(
                 if (caption.isNotBlank()) Text(mangaNumberText(caption),
                     style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Column(Modifier.widthIn(max = if (workbench) 340.dp else 258.dp).fillMaxWidth()) {
+                Column(Modifier.widthIn(max = 360.dp).fillMaxWidth()) {
                     val left = progress.pageCount - page
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                         verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -231,9 +262,13 @@ internal fun ReadingShelfLead(
         val actions: @Composable () -> Unit = {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 MotionButton(onClick = { onContinue(progress) }, enabled = active, shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                     contentPadding = PaddingValues(horizontal = 13.dp, vertical = 5.dp)) {
                     Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp))
-                    Text("继续阅读", Modifier.padding(start = 5.dp), maxLines = 1)
+                    val page = if (prominent && spacious && progress.remainingChapterPages() != null)
+                        progress.pageIndex + 1 else null
+                    Text(mangaNumberText(if (page != null) "继续第 $page 页" else "继续阅读"),
+                        Modifier.padding(start = 5.dp), maxLines = 1)
                 }
                 if (onDetails != null) MotionTextButton(onClick = { onDetails(progress.manga) }, enabled = active,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) { Text("详情", maxLines = 1) }

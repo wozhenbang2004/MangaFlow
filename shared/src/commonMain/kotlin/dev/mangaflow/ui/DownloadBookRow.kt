@@ -51,6 +51,7 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.MyLocation
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -129,6 +130,7 @@ internal fun DownloadBookRow(
     onFind: (() -> Unit)? = null,
     commandEntries: List<DownloadEntry> = entries,
     resumeLabel: String? = null,
+    onLocate: (() -> Unit)? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val progress = remember(entries) { DownloadWorkProgress(entries) }
@@ -278,7 +280,7 @@ internal fun DownloadBookRow(
                     secondaryTools()
                 }
             }
-            if (mixedFailure != null || !desktop && onFind != null) FlowRow(
+            if (mixedFailure != null || !desktop && onFind != null || onLocate != null) FlowRow(
                 Modifier.fillMaxWidth().padding(start = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
                 if (mixedFailure != null && onInspect != null) key(DownloadRunIdentity(mixedFailure)) {
@@ -289,6 +291,11 @@ internal fun DownloadBookRow(
                         Text("$count 话失败 · 查看原因", Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium,
                             color = colors.error)
                     }
+                }
+                if (onLocate != null) MotionTextButton(onClick = onLocate, enabled = active,
+                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 5.dp)) {
+                    Icon(Icons.Outlined.MyLocation, null, Modifier.size(17.dp))
+                    Text("定位续读", Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelLarge)
                 }
                 if (!desktop && onFind != null) MotionTextButton(onClick = onFind, enabled = active,
                     modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 5.dp)) {
@@ -331,6 +338,7 @@ internal fun DownloadChapterRow(
     alignedStatus: Boolean = false,
     statusFocus: FocusRequester? = null,
     onContextSelect: ((DownloadEntry) -> Unit)? = null,
+    resumePage: Int? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val chapter = listOf(entry)
@@ -371,6 +379,8 @@ internal fun DownloadChapterRow(
                 verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(entry.chapter.title, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
                     color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (resumePage != null) Text(mangaNumberText("上次读到第 $resumePage 页"),
+                    style = MaterialTheme.typography.labelMedium, color = colors.primary)
                 val source = dev.mangaflow.data.sourceDisplayName(
                     dev.mangaflow.data.SourceKeys.decodeChapter(chapterSourceMangaId(entry.manga.id, entry.chapter), entry.chapter.id).sourceId)
                 if (alignedStatus) Text(source, style = MaterialTheme.typography.bodySmall,

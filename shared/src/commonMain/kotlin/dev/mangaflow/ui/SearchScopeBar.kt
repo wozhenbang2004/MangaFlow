@@ -33,6 +33,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.key
+import dev.mangaflow.platform.normalizeNfkc
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -124,7 +126,8 @@ internal fun SearchScopeBar(
     val selectedPaths = remember(selectedTags) { selectedTags.mapTo(mutableSetOf()) { it.path } }
     val tagChoices = remember(availableTags) {
         availableTags.distinctBy { it.path }.map { tag ->
-            tag to (listOf(tag.name) + tag.aliases).map(::simplifiedTagQuery)
+            tag to (listOf(tag.name, tag.path) + tag.aliases)
+                .map { simplifiedTagQuery(normalizeNfkc(it)).lowercase() }.distinct()
         }
     }
     var tagsExpanded by rememberSaveable(target, tagsOnly) { mutableStateOf(false) }
@@ -240,11 +243,10 @@ internal fun SearchScopeBar(
                     }
                 }
                 val (themes, events) = remember(tagChoices, query) {
-                    val term = simplifiedTagQuery(query.trim())
-                    val resolvedPath = dev.mangaflow.data.copyTagForName(query, availableTags)?.path
+                    val terms = readingTerms(simplifiedTagQuery(query))
+                    val resolvedPath = if (terms.isEmpty()) null else dev.mangaflow.data.copyTagForName(query, availableTags)?.path
                     val matches = tagChoices.filter { (tag, names) ->
-                        term.isEmpty() || names.any { it.contains(term, ignoreCase = true) } ||
-                            tag.path.contains(term, ignoreCase = true) || tag.path == resolvedPath
+                        tag.path == resolvedPath || terms.all { word -> names.any { word in it } }
                     }.map { it.first }
                     val (conventions, genres) = matches.partition(::searchConventionTag)
                     genres to conventions.sortedWith(compareByDescending<MangaTag> { copyEventNumber(it) }
@@ -263,13 +265,14 @@ internal fun SearchScopeBar(
                     if (translationGroupAvailable) choices.flatMap { it.providerPaths.keys }.distinct() else emptyList()
                 }
                 if (hasEvents || origins.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    if (hasEvents) MotionTabs(if (showEvents) 1 else 0, listOf("题材", "展会"),
+                    if (hasEvents) MotionTabs(if (showEvents) 1 else 0,
+                        if (query.isBlank()) listOf("题材", "展会") else listOf("题材 ${themes.size}", "展会 ${events.size}"),
                         onSelect = {
                             choseTabForQuery = true
                             eventTab = it == 1
-                        }, modifier = Modifier.width(154.dp), controlHeight = 44.dp, indicatorHeight = 34.dp,
+                        }, modifier = Modifier.weight(1f).widthIn(max = 208.dp), controlHeight = 48.dp, indicatorHeight = 34.dp,
                         treatment = MotionTabTreatment.Soft, fullWidthIndicator = true, fontSize = 12.sp)
-                    Spacer(Modifier.weight(1f))
+                    if (!hasEvents) Spacer(Modifier.weight(1f))
                     if (origins.isNotEmpty()) MotionTextButton(onClick = { showTagSources = !showTagSources }) {
                         Text(if (showTagSources) "收起来源" else "标签来源", fontSize = 11.sp)
                     }
@@ -304,8 +307,10 @@ internal fun SearchScopeBar(
                                 color = colors.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.padding(vertical = 8.dp))
                             else -> FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 choices.forEach { tag ->
-                                    SearchTagChoice(tag, tag.path in selectedPaths,
-                                        includeProvenance = translationGroupAvailable, showOrigins = showTagSources) { chooseTag(tag) }
+                                    key(tag.path) {
+                                        SearchTagChoice(tag, tag.path in selectedPaths,
+                                            includeProvenance = translationGroupAvailable, showOrigins = showTagSources) { chooseTag(tag) }
+                                    }
                                 }
                             }
                         }
@@ -390,7 +395,7 @@ private fun SearchTagChoice(tag: MangaTag, selected: Boolean, remove: Boolean = 
     val interaction = remember(tag.path) { MutableInteractionSource() }
     val origins = if (includeProvenance && !remove) tag.providerPaths.keys else emptySet()
     val copyCount = tag.count?.takeIf { it >= 0 && "copy" in origins }
-    Box(Modifier.heightIn(min = if (desktop) 36.dp else 44.dp)
+    Box(Modifier.heightIn(min = if (desktop) 36.dp else 48.dp)
         .toggleable(selected, interactionSource = interaction, indication = null, role = Role.Checkbox,
             onValueChange = { onClick() })
         .motionPress(interaction, pressedScale = .97f)

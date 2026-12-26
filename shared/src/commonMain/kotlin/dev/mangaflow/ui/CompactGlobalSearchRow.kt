@@ -33,11 +33,14 @@ internal fun CompactGlobalSearchRow(
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val fullSupplement = maxWidth < 76.dp + 172.dp * scale
+        val fullSupplement = maxWidth < 88.dp + 172.dp * scale
         val showFullSources = fullSupplement || sourceCount > 2
         val supplement: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (progress != null && resume != null) {
+                    val colors = MaterialTheme.colorScheme
+                    Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -54,6 +57,14 @@ internal fun CompactGlobalSearchRow(
                         }
                         resume()
                     }
+                    detailReadingFraction(progress)?.let { fraction ->
+                        Box(Modifier.fillMaxWidth().height(3.dp)
+                            .background(colors.onSurface.copy(alpha = .08f), RoundedCornerShape(2.dp))) {
+                            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight()
+                                .background(colors.primary, RoundedCornerShape(2.dp)))
+                        }
+                    }
+                    }
                 }
                 metrics()
             }
@@ -63,12 +74,12 @@ internal fun CompactGlobalSearchRow(
                 cover()
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { identity() }
-                    if (!fullSupplement) supplement()
-                    if (!showFullSources) sources()
+                    if (!fullSupplement && progress == null) supplement()
+                    if (!showFullSources && progress == null) sources()
                 }
             }
-            if (fullSupplement) supplement()
-            if (showFullSources) sources()
+            if (fullSupplement || progress != null) supplement()
+            if (showFullSources || progress != null) sources()
         }
     }
 }

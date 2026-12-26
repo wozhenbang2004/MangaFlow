@@ -1,6 +1,7 @@
 package dev.mangaflow.ui
 
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Search
 import dev.mangaflow.experience.sourceNetwork
 
 import dev.mangaflow.typography.MangaFontScene
@@ -193,6 +194,9 @@ import dev.mangaflow.ui.motion.GlyphMotion
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -220,7 +224,7 @@ private fun List<ReadingProgress>.discoveryProgressIndex(): Map<Pair<String, Str
 }
 
 /** Only an existing exact source record can resume; visual grouping is not a chapter association. */
-private fun searchResumeRecord(
+internal fun searchResumeRecord(
     representative: Manga, direct: List<Manga>, history: Map<Pair<String, String>, ReadingProgress>,
 ): ReadingProgress? {
     history[representative.sourceId to representative.id]?.let { return it }
@@ -254,6 +258,40 @@ private class SearchReadingIndex(search: BrowseState, history: Map<Pair<String, 
                 buried.add(SearchReadingShortcut(manga.id, record))
         }
         shortcuts = buried.apply { sortByDescending { it.record.updatedAt } }
+    }
+}
+
+@Composable
+private fun LocalSearchHistory(
+    query: String, history: Map<Pair<String, String>, ReadingProgress>, repository: MangaRepository,
+    active: Boolean, onRead: (ReadingProgress) -> Unit,
+) {
+    val term = remember(query) { compactReadingName(normalizeNfkc(query).lowercase().trim()) }
+    if (term.length !in 2..64 || !term.any(Char::isLetter)) return
+    val state = remember(term, history) { mutableStateOf<Pair<Boolean, List<SearchReadingShortcut>>?>(null) }
+    LaunchedEffect(state) {
+        state.value = withContext(Dispatchers.Default) {
+            val exact = mutableListOf<SearchReadingShortcut>()
+            val nearby = mutableListOf<SearchReadingShortcut>()
+            for (record in history.values) {
+                ensureActive()
+                val book = record.manga
+                val sameTitle = (sequenceOf(book.title) + book.alternativeTitles.asSequence()).any {
+                    compactReadingName(normalizeNfkc(it).lowercase().trim()) == term
+                }
+                if (sameTitle) exact.add(SearchReadingShortcut(book.id, record))
+                else if (exact.isEmpty() && book.nearbyReadingTitle(term) != null)
+                    nearby.add(SearchReadingShortcut(book.id, record))
+            }
+            exact.isNotEmpty() to exact.ifEmpty { nearby }.sortedByDescending { it.record.updatedAt }.take(5)
+        }
+    }
+    val (direct, books) = state.value ?: return
+    if (books.isEmpty()) return
+    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+        Text(if (direct) "本机读过的同名作品" else "本机读过的相似书名",
+            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        SearchReadingChooser(books, repository, active) { _, record -> onRead(record) }
     }
 }
 
@@ -314,7 +352,8 @@ private fun SearchReadingStrip(record: ReadingProgress, repository: MangaReposit
         .motionPress(interaction, pressedScale = .99f)
         .heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (!compact) Icon(Icons.Outlined.History, null, Modifier.size(20.dp), tint = colors.onSecondaryContainer)
+        if (!compact) MangaCover(record.manga, repository,
+            Modifier.size(36.dp, 50.dp).mangaCoverCard(5.dp, shadowRadius = 2.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(record.manga.title, style = browseTitleStyle(16.sp, 21.sp), color = colors.onSecondaryContainer,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -322,7 +361,9 @@ private fun SearchReadingStrip(record: ReadingProgress, repository: MangaReposit
                 style = MaterialTheme.typography.bodySmall, color = colors.onSecondaryContainer,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text("续读", color = colors.onSecondaryContainer, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        val page = detailReadingPage(record)
+        Text(if (page == null || compact) "续读" else "续读 · 第 ${page} 页", color = colors.onSecondaryContainer,
+            style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (!compact) Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp), tint = colors.onSecondaryContainer)
     }
 }
@@ -581,12 +622,16 @@ internal fun DiscoverySearchResults(
     val keyboardNavigation = rememberKeyboardNavigation()
     var sourceToolsPresent by remember { mutableStateOf(false) }
     var ratingSelection by remember(searchKey) { mutableStateOf<Manga?>(null) }
-    val contentActive = active && expanded && sourceChoices == null && ratingSelection == null && !sourceToolsPresent
+    var refining by remember(searchKey) { mutableStateOf(false) }
+    var reveal by remember(searchKey) { mutableStateOf<Pair<String, String>?>(null) }
+    val contentActive = active && expanded && !refining && sourceChoices == null && ratingSelection == null && !sourceToolsPresent
     val transition = LocalMangaCoverTransition.current
     LaunchedEffect(active, expanded, searchKey) {
         if (!active || !expanded) {
             sourceChoices = null
             ratingSelection = null
+            refining = false
+            reveal = null
         }
     }
     val openResult: (Manga) -> Unit = { manga ->
@@ -629,10 +674,26 @@ internal fun DiscoverySearchResults(
         }
     }
     val resultKeys = remember(search.items) { search.items.map(Manga::id) }
+    LaunchedEffect(reveal, contentActive, search.items, search.sourceMatches) {
+        val target = reveal ?: return@LaunchedEffect
+        if (!contentActive) return@LaunchedEffect
+        fun ownsTarget(work: Manga) = work.sourceId == target.first && work.id == target.second
+        val direct = search.items.indexOfFirst(::ownsTarget)
+        // A later provider can replace the displayed representative during sheet dismissal.
+        val index = if (direct >= 0) direct else search.items.indices.asSequence().filter { i ->
+            search.sourceMatches[search.items[i].id].orEmpty().any(::ownsTarget)
+        }.singleOrNull()
+        if (index != null) {
+            followStart = false
+            selectedResultId = search.items[index].id
+            retainedResults.requestScrollToItem(index)
+        }
+        reveal = null
+    }
     LaunchedEffect(retainedResults, resultKeys, followStart, contentActive) {
         // Keyed incremental results otherwise retain an old item halfway down the viewport
         // when another source inserts matches above it. A deliberate scroll owns its anchor.
-        if (contentActive && followStart && !retainedResults.isScrollInProgress) retainedResults.requestScrollToItem(0)
+        if (contentActive && reveal == null && followStart && !retainedResults.isScrollInProgress) retainedResults.requestScrollToItem(0)
     }
     val selectingTags = search.searchTarget == SearchTarget.TAG && search.selectedTags.isEmpty()
     val awaitingKeyword = search.query.isBlank() && search.selectedTags.isEmpty()
@@ -810,6 +871,14 @@ internal fun DiscoverySearchResults(
                                 Text("正在查找作品…", modifier = Modifier.semantics {
                                     liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
                                 }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else if (!adultProfile && !tagsOnly && showResults && search.items.size >= 2) {
+                                TextButton(onClick = { refining = true }, enabled = contentActive,
+                                    modifier = Modifier.heightIn(min = 48.dp).searchReceipt(countReceipt)
+                                        .semantics(mergeDescendants = true) { contentDescription = "在已载入的${search.items.size}部中查找" },
+                                    contentPadding = PaddingValues(horizontal = 6.dp)) {
+                                    Icon(Icons.Outlined.Search, null, Modifier.size(16.dp))
+                                    Text(" ${search.items.size} 部", style = MaterialTheme.typography.labelMedium)
+                                }
                             } else if (showResults && search.items.isNotEmpty()) Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -846,6 +915,17 @@ internal fun DiscoverySearchResults(
                     if (showSummary && !inlineSummary) summary()
                     if (readingIndex != null && readingIndex.shortcuts.isNotEmpty() && shortcutFits) key(searchKey) {
                         SearchReadingChooser(readingIndex.shortcuts, repository, contentActive, ::continueResult)
+                    }
+                    if (offerReading && shortcutFits && historyByWork.isNotEmpty() && search.items.isEmpty() &&
+                        !initialSearchWait && !search.emptySearchRecheckPending && search.searchSources.values.none { it.loading }) {
+                        key(searchKey) {
+                            LocalSearchHistory(search.query, historyByWork, repository, contentActive) { record ->
+                                if (contentActive && historyByWork[record.manga.sourceId to record.manga.id] === record) {
+                                    transition?.select?.invoke(null)
+                                    onContinue?.invoke(record)
+                                }
+                            }
+                        }
                     }
                     if (selectingCopyGroup && (recentCopyGroupTerms.isNotEmpty() || awaitingKeyword)) {
                         RecentCopyGroupSearches(recentCopyGroupTerms, search.query, onCopyGroupTerm, onClearCopyGroupTerms)
@@ -973,6 +1053,11 @@ internal fun DiscoverySearchResults(
                     }
                 }
             }
+        }
+    }
+    if (refining && expanded && active && !adultProfile) key(searchKey) {
+        SearchWithinResults(search, repository, historyByWork, backdrop, onDismiss = { refining = false }) { book ->
+            reveal = book.sourceId to book.id
         }
     }
     ratingSelection?.let { DetailRatingSheet(it, backdrop, onDismiss = { ratingSelection = null }) }
@@ -1538,7 +1623,7 @@ private fun DiscoveryPane(
                 if (androidManga && phoneStage) {
                     PhoneMangaHighlights(
                         featured, selectedFeature, repository, stageWindow, inset, topPadding,
-                        active = active && !layoutPresent, visible = heroVisible, history = history,
+                        active = active && !layoutPresent, visible = heroVisible, history = progressIndex,
                         onSelect = onSelectFeatured, onOpen = onOpen, onRatings = onRatings,
                         onContinue = onContinue, scene = paneClock,
                     )
@@ -2002,11 +2087,15 @@ private fun searchMatchText(value: String, term: String, accent: Color): Annotat
             append(value)
             if (term.isNotEmpty()) {
                 val style = SpanStyle(color = accent, fontWeight = FontWeight.Bold)
-                var start = value.indexOf(term, ignoreCase = true)
-                while (start >= 0) {
-                    val end = start + term.length
-                    addStyle(style, start, end)
-                    start = value.indexOf(term, startIndex = end, ignoreCase = true)
+                // Source spelling and UTF-16 offsets belong to the displayed string.
+                val parts = if (value.contains(term, ignoreCase = true)) listOf(term) else readingTerms(term).take(8)
+                for (part in parts) {
+                    var start = value.indexOf(part, ignoreCase = true)
+                    while (start >= 0) {
+                        val end = start + part.length
+                        addStyle(style, start, end)
+                        start = value.indexOf(part, startIndex = end, ignoreCase = true)
+                    }
                 }
             }
         }
@@ -2067,7 +2156,7 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
         .motionPress(interaction, pressedScale = if (desktop) .996f else .985f)
     val secondary = browseNoteColor()
     val cover: @Composable () -> Unit = {
-        MangaCover(manga, repository, (if (phone && !adultProfile) Modifier.size(64.dp, 92.dp)
+        MangaCover(manga, repository, (if (phone && !adultProfile) Modifier.size(72.dp, 104.dp)
             else if (phone) PhoneSearchCoverFrame else SearchResultCoverFrame)
             .mangaSharedCover(manga.id, placement)
             .desktopGlyphMotion(interaction, desktop, GlyphMotion.Cover)
@@ -2075,13 +2164,18 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     }
     val accent = MaterialTheme.colorScheme.primary
     val term = query.trim().takeUnless { tagSearch }.orEmpty()
-    val alias = remember(manga.title, manga.alternativeTitles, term) {
-        if (term.isEmpty() || manga.title.contains(term, ignoreCase = true)) null
-        else manga.alternativeTitles.firstOrNull { it.contains(term, ignoreCase = true) }
+    val words = remember(term) { readingTerms(term).take(8) }
+    val alias = remember(manga.title, manga.alternativeTitles, words) {
+        val missing = words.filterNot { manga.title.contains(it, ignoreCase = true) }
+        if (missing.isEmpty()) null else manga.alternativeTitles.firstOrNull { name ->
+            missing.all { name.contains(it, ignoreCase = true) }
+        } ?: manga.alternativeTitles.firstOrNull { name -> missing.any { name.contains(it, ignoreCase = true) } }
     }
-    val authors = remember(manga.authors, term, desktop) {
+    val authors = remember(manga.authors, manga.authorAliases, words, desktop) {
         val names = manga.authors.filter(String::isNotBlank).distinct()
-        val match = names.firstOrNull { term.isNotEmpty() && it.contains(term, ignoreCase = true) }
+        val match = if (words.isEmpty()) null else (names + manga.authorAliases).firstOrNull { name ->
+            words.any { name.contains(it, ignoreCase = true) }
+        }
         val shown = if (match == null) names else listOf(match) + (names - match)
         shown.take(if (desktop) 3 else 2).joinToString(" / ")
     }
@@ -2089,7 +2183,7 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
         Text(searchMatchText(manga.title, term, accent),
             style = if (desktop && !tagPanel) browseTitleStyle(18.sp, 24.sp) else browseTitleStyle(16.sp, 21.sp),
             color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        if (alias != null) Text(searchMatchText(alias, term, accent), style = MaterialTheme.typography.bodySmall,
+        if (alias != null) Text(searchMatchText("又名 · $alias", term, accent), style = MaterialTheme.typography.bodySmall,
             color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (authors.isNotEmpty()) Text(searchMatchText(authors, term, accent), style = MaterialTheme.typography.bodySmall,
             color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)

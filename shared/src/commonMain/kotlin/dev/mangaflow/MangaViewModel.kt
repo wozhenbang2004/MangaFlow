@@ -236,7 +236,7 @@ data class DetailState(
 )
 
 data class ChapterSourceOperation(val loading: Boolean = false, val error: String? = null,
-    val targetSource: String = "")
+    val targetSource: String = "", val requestId: Long = 0L)
 
 data class SourceResumeChoice(val workId: String, val chapter: Chapter, val variant: ChapterVariant,
     val fromPageIndex: Int, val fromPageCount: Int = 0)
@@ -2822,7 +2822,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         if (currentChapter == null || currentVariant == null ||
             currentVariant.sourceId != work.sourceId && !repository.sharesSourceProfile(work.sourceId, currentVariant.sourceId)) {
             _chapterSourceOperation.value = ChapterSourceOperation(
-                error = "章节来源已更新，请重新选择。", targetSource = variant.sourceName)
+                error = "章节来源已更新，请重新选择。", targetSource = variant.sourceName, requestId = request)
             return
         }
         val selected = resolveChapter(currentChapter, currentVariant)
@@ -2850,7 +2850,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 (automaticKey == null || ExperiencePolicyStore.get(application).state.value.recovery.let {
                     it.autoSwitch && !it.sourceLocked
                 })
-        _chapterSourceOperation.value = ChapterSourceOperation(loading = true, targetSource = variant.sourceName)
+        _chapterSourceOperation.value = ChapterSourceOperation(loading = true, targetSource = variant.sourceName, requestId = request)
         // Keep the old readable page mounted until the target manifest is ready.
         // The source returns only URLs/metadata: no preceding images are fetched.
         sourceReadJob = viewModelScope.launch {
@@ -2957,7 +2957,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 currentCoroutineContext().ensureActive()
                 if (request == sourceReadRequest) {
                     val error = "目标来源图片清单等待超时，仍保留当前阅读版本。"
-                    _chapterSourceOperation.value = ChapterSourceOperation(error = error, targetSource = variant.sourceName)
+                    _chapterSourceOperation.value = ChapterSourceOperation(error = error, targetSource = variant.sourceName, requestId = request)
                     messages.send(error)
                 }
             } catch (cancel: CancellationException) { throw cancel
@@ -2965,7 +2965,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 if (request == sourceReadRequest) {
                     if (preparingImage) failedSourcePage = targetIdentity
                     val error = failure.message ?: "本章来源未能打开，请重试。"
-                    _chapterSourceOperation.value = ChapterSourceOperation(error = error, targetSource = variant.sourceName)
+                    _chapterSourceOperation.value = ChapterSourceOperation(error = error, targetSource = variant.sourceName, requestId = request)
                     messages.send(error)
                 }
             } finally {

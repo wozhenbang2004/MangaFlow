@@ -1,6 +1,15 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -45,7 +54,18 @@ import kotlinx.coroutines.withContext
 private val readingTermBreak = Regex("\\s+")
 
 internal fun readingTerms(query: String): List<String> =
-    normalizeNfkc(query).lowercase().split(readingTermBreak).filter(String::isNotBlank)
+    normalizeNfkc(query).lowercase().split(readingTermBreak).filter(String::isNotBlank).distinct()
+
+// Keep field boundaries. A title suffix and the first word of an author never form a single name.
+internal fun compactReadingName(normalized: String): String = normalized.filterNot {
+    it == ' ' || it == '\t' || it in "・·-‐–—_《》「」『』"
+}
+
+private class ReadingTextIndex(val literal: String) {
+    private val folded = compactReadingName(literal)
+    fun contains(term: String, compact: String): Boolean =
+        term in literal || (compact.length >= 2 && compact in folded)
+}
 
 internal fun Manga.readingSearchText(chapter: String): String = buildString {
     appendLine(title)
@@ -62,20 +82,20 @@ internal fun <T> rememberReadingMatches(
     records: List<T>, terms: List<String>, vararg indexKeys: Any?,
     matchExtraTerm: ((T, String) -> Boolean)? = null, keepPrevious: Boolean = true, text: (T) -> String,
 ): List<T>? {
-    if (records.isEmpty()) return records
-    val index = remember(records, *indexKeys) { mutableStateOf<List<String>?>(null) }
+    if (records.isEmpty() || terms.isEmpty()) return records
+    val index = remember(records, *indexKeys) { mutableStateOf<List<ReadingTextIndex>?>(null) }
     LaunchedEffect(index) {
         index.value = withContext(Dispatchers.Default) {
             records.map { item ->
                 ensureActive()
-                normalizeNfkc(text(item)).lowercase()
+                ReadingTextIndex(normalizeNfkc(text(item)).lowercase())
             }
         }
     }
-    if (terms.isEmpty()) return records
     val entries = index.value ?: return null
-    fun matchesTerms(i: Int, record: T) = terms.all { term ->
-        term in entries[i] || matchExtraTerm?.invoke(record, term) == true
+    val folded = remember(terms) { terms.map(::compactReadingName) }
+    fun matchesTerms(i: Int, record: T) = terms.indices.all { j ->
+        entries[i].contains(terms[j], folded[j]) || matchExtraTerm?.invoke(record, terms[j]) == true
     }
     if (records.size < 256) return remember(index, terms, matchExtraTerm) {
         records.filterIndexed(::matchesTerms)
@@ -104,8 +124,17 @@ internal fun ReadingQueryField(
 ) {
     val colors = MaterialTheme.colorScheme
     val keyboard = LocalSoftwareKeyboardController.current
-    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        BasicTextField(query, onValueChange = onQuery, singleLine = true, enabled = active,
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val emphasis = if (focused && active) 1f else 0f
+    val focusInk = if (LocalMotionEnabled.current)
+        animateFloatAsState(emphasis, tween(MangaMotion.Quick), label = "reading-query-focus") else null
+    Box(modifier) {
+        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp)
+            .graphicsLayer { alpha = focusInk?.value ?: emphasis }
+            .background(colors.primary, RoundedCornerShape(2.dp)))
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        BasicTextField(query, onValueChange = onQuery, singleLine = true, enabled = active, interactionSource = interaction,
             modifier = Modifier.weight(1f).focusRequester(requester).semantics { contentDescription = hint },
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
             cursorBrush = SolidColor(colors.primary), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -118,9 +147,10 @@ internal fun ReadingQueryField(
                 }
             })
         if (query.isNotEmpty()) MotionIconButton(onClick = { onQuery(""); requester.requestFocus() },
-            enabled = active, modifier = Modifier.size(44.dp), tooltip = "清除搜索") {
+            enabled = active, modifier = Modifier.size(48.dp), tooltip = "清除搜索") {
             Icon(Icons.Outlined.Close, "清除搜索", Modifier.size(18.dp))
         }
+    }
     }
 }
 

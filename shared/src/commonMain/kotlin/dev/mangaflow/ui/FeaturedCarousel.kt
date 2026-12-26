@@ -1189,6 +1189,7 @@ private fun DesktopEditorialSpread(
             Row(Modifier.sceneArrival(scene, 2), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val primaryContact = remember { MutableInteractionSource() }
+                key(selected.id, selected.sourceId, reading) {
                 MotionButton(onClick = primaryAction, enabled = active,
                     interactionSource = primaryContact,
                     modifier = Modifier.weight(1f, fill = false).heightIn(min = 44.dp),
@@ -1200,6 +1201,7 @@ private fun DesktopEditorialSpread(
                 }
                 if (reading != null) dev.mangaflow.ui.motion.MotionTextButton(
                     onClick = { onOpen(selected) }, enabled = active) { Text("详情") }
+                }
                 if (onRatings != null) MotionIconButton(onClick = { onRatings(selected) }, enabled = active,
                     modifier = Modifier.size(44.dp), tooltip = "各站评分") {
                     Icon(Icons.Outlined.StarOutline, "各站评分", tint = muted)
@@ -1218,7 +1220,11 @@ private fun DesktopEditorialSpread(
         val compact = availableWidth < 680.dp * fontScale || compactHeight
         val showIndex = sideBySide && !compactHeight && availableWidth >= 920.dp * fontScale && works.size > 1
         if (sideBySide) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            val wash = if (contrast || accessibility.reduceTransparency) colors.surface
+                else lerp(colors.surface, pigment, .12f)
+            Row(Modifier.fillMaxWidth().background(
+                Brush.horizontalGradient(listOf(wash, colors.surface, colors.surface)), RoundedCornerShape(24.dp))
+                .padding(vertical = if (compact) 8.dp else 16.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (compact) 23.dp else 36.dp)) {
                 jacket(minOf(286.dp, posterHeight * .79f, availableWidth * .34f))
                 copy(Modifier.weight(1f).widthIn(max = 550.dp), compact, !showIndex)

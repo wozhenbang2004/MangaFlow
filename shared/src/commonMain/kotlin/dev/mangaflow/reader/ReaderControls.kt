@@ -358,6 +358,15 @@ private data class RulerOriginals(
     val contiguous: Int = 0,
 ) {
     val edge: Int get() = if (step > 0) visible.last else visible.first
+
+    // Observations arrive as sorted non-overlapping runs, including isolated hits.
+    fun containsPage(index: Int): Boolean = ranges.binarySearch { run ->
+        when {
+            run.last < index -> -1
+            run.first > index -> 1
+            else -> 0
+        }
+    } >= 0
 }
 
 /** The tracker publishes sorted, freshness-checked observations. A request, decoded
@@ -482,14 +491,14 @@ internal fun ReaderSeekBar(
             (index < lastHoverIndex && PageSpread(index, index + 1) in collections) -> "已收藏跨页"
         else -> null
     }
+    val previewIndex = if (inspect) hoverIndex else value.roundToInt().coerceIn(0, lastHoverIndex.coerceAtLeast(0))
     val previewText = valueLabel?.invoke(previewValue) ?: pageCount?.let { count ->
-        val index = if (inspect) hoverIndex else value.roundToInt().coerceIn(0, (count - 1).coerceAtLeast(0))
-        val prefix = if (currentPage != null && (inspect || engaged) && index != currentPage) "预览 " else ""
-        val position = "$prefix${index + 1} / $count"
-        val original = if (readyOriginals.any { index in it }) " · 已备原图" else ""
-        val savedLabel = savedAt(index)?.let { " · $it" }.orEmpty()
-        position + original + savedLabel
+        "${previewIndex + 1} / $count"
     } ?: "${(fraction * 100f).roundToInt()}%"
+    val previewStatus = remember(previewIndex, originals, collections, lastHoverIndex) {
+        listOfNotNull("已备原图".takeIf { originals.containsPage(previewIndex) },
+            savedAt(previewIndex)).joinToString(" · ")
+    }
     // Continuous reading/scrubbing is silent; the preview and release commit are the feedback.
     val density = LocalDensity.current
     val fontScale = density.fontScale.coerceAtLeast(1f)
@@ -581,15 +590,22 @@ internal fun ReaderSeekBar(
                 if (!desktopRuler) translationY = (1f - amount) * 10.dp.toPx()
             }.clearAndSetSemantics { }
             val caption: @Composable () -> Unit = {
-                Box(Modifier.padding(horizontal = if (desktopRuler) 10.dp else 8.dp, vertical = if (desktopRuler) 5.dp else 2.dp),
-                    contentAlignment = Alignment.Center) {
-                    Text(mangaNumberText(previewText), color = colors.onSurface.copy(alpha = if (desktopRuler) 1f else .86f),
-                        fontSize = 12.sp, lineHeight = 17.sp, textAlign = TextAlign.Center,
-                        maxLines = if (desktopRuler) 2 else 1, softWrap = desktopRuler)
+                Column(Modifier.padding(horizontal = 10.dp, vertical = if (floatingRulerLabel) 5.dp else 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(mangaNumberText(previewText), color = colors.onSurface,
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        fontSize = if (floatingRulerLabel) 15.sp else 12.sp,
+                        lineHeight = if (floatingRulerLabel) 20.sp else 17.sp, textAlign = TextAlign.Center,
+                        maxLines = 1, softWrap = false)
+                    if (floatingRulerLabel && previewStatus.isNotEmpty()) {
+                        Text(previewStatus, color = colors.primary, style = MaterialTheme.typography.labelSmall,
+                            textAlign = TextAlign.Center, maxLines = 2)
+                    }
                 }
             }
             if (desktopRuler) DesktopFloatingSurface(body, DesktopFloatKind.Tooltip, content = caption)
-            else Surface(modifier = body, shape = RoundedCornerShape(50), color = colors.surface,
+            else Surface(modifier = body, shape = if (floatingRulerLabel) RoundedCornerShape(13.dp) else RoundedCornerShape(50),
+                color = colors.surface,
                 contentColor = colors.onSurface, shadowElevation = if (bubbleShown) 2.dp else 0.dp,
                 tonalElevation = 0.dp, content = caption)
         }
@@ -620,7 +636,7 @@ internal fun ReaderSeekBar(
                     contentDescription = label
                     val index = value.roundToInt()
                     val states = listOfNotNull(valueLabel?.invoke(value.coerceIn(valueRange)),
-                        "已备原图".takeIf { readyOriginals.any { run -> index in run } }, savedAt(index))
+                        "已备原图".takeIf { originals.containsPage(index) }, savedAt(index))
                     if (states.isNotEmpty()) stateDescription = states.joinToString("，")
                 },
             thumb = {

@@ -3,6 +3,8 @@ package dev.mangaflow.ui
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -126,18 +128,34 @@ internal fun RecentReadingSheet(
     val snackbar = remember { SnackbarHostState() }
     val removals = rememberHistoryRemoval(snackbar)
     val records = remember(history, removals.pending) { history.filterNot { it.manga.id in removals.pending } }
-    var selection by rememberSaveable { mutableStateOf<String?>(null) }
+    val today = localToday()
+    val slices = remember(records, today) {
+        val first = today.minusDays(6)
+        val week = mutableListOf<ReadingProgress>()
+        val older = mutableListOf<ReadingProgress>()
+        for ((date, titles) in readingHistoryByDay(records)) {
+            if (date == null || date > today) continue
+            if (date >= first) week.addAll(titles) else older.addAll(titles)
+        }
+        listOf(records, week, older)
+    }
+    val hasRanges = slices[1].isNotEmpty() && slices[2].isNotEmpty()
+    var range by rememberSaveable { mutableIntStateOf(0) }
+    val appliedRange = if (hasRanges) range else 0
+    val scoped = slices[appliedRange]
+    val selectedKeys = List(3) { index -> key(index) { rememberSaveable { mutableStateOf<String?>(null) } } }
+    var selection by selectedKeys[appliedRange]
     var showChapters by rememberSaveable { mutableStateOf(false) }
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var focusHeader by remember { mutableStateOf(false) }
     var resumeAfterClose by remember { mutableStateOf<ReadingProgress?>(null) }
     var browseHeightPx by remember { mutableIntStateOf(0) }
-    val allPosition = rememberLazyListState()
+    val positions = List(3) { index -> key(index) { rememberLazyListState() } }
     val terms = remember(query) { readingTerms(query) }
-    val results = if (searching) rememberHistoryMatches(records, terms) else records
+    val results = if (searching) rememberHistoryMatches(scoped, terms) else scoped
     val matches = results.orEmpty()
-    val position = if (terms.isEmpty()) allPosition else key(terms) { rememberLazyListState() }
+    val position = if (terms.isEmpty()) positions[appliedRange] else key(terms, appliedRange) { rememberLazyListState() }
     fun openSearch() { searching = true; focusHeader = true }
     MotionBottomSheet(onDismissRequest = {
         val target = resumeAfterClose
@@ -192,6 +210,18 @@ internal fun RecentReadingSheet(
                 if (chapter == null) RecentReadingHeader(matches.size, records.isNotEmpty(), desktop, searching, query,
                     focusHeader, onFocusHandled = { focusHeader = false },
                     onQuery = { query = it }, onSearch = ::openSearch, onBack = ::closeSearch, onClose = dismiss)
+                if (chapter == null && hasRanges) {
+                    val compact = maxWidth < 290.dp * density.fontScale.coerceAtLeast(1f)
+                    MotionTabs(appliedRange, listOf("全部", "近 7 天", "更早"), { index ->
+                        if (index != appliedRange) {
+                            showChapters = false
+                            range = index
+                        }
+                    }, modifier = Modifier.padding(horizontal = 12.dp)
+                        .then(if (compact) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                        treatment = MotionTabTreatment.Underline, compact = compact, controlHeight = 48.dp,
+                        enabled = resumeAfterClose == null)
+                }
                 val select: (String) -> Unit = { selection = it; showChapters = true; keyboard?.hide() }
                 val warmCovers = ordinaryCovers && resumeAfterClose == null && !searching && chapter == null
                 CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
@@ -243,8 +273,10 @@ private fun RecentReadingHeader(
         } else {
             Text("最近阅读", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (count > 0) Text(mangaNumberText("$count 部"), style = MaterialTheme.typography.labelMedium,
-                color = colors.onSurfaceVariant)
+            if (count > 0) MotionSwap(count, scaleContent = false) { total ->
+                Text(mangaNumberText("$total 部"), style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant)
+            }
             if (canSearch) MotionIconButton(onClick = onSearch, modifier = Modifier.size(48.dp).focusRequester(requester),
                 tooltip = if (desktop) "查找阅读记录 · Ctrl+F" else "查找阅读记录") {
                 Icon(Icons.Outlined.Search, "查找阅读记录", Modifier.size(20.dp))

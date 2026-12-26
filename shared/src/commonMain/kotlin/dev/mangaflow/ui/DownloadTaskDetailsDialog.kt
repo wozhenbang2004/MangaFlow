@@ -48,6 +48,8 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.ChapterDownloadPostAction
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadFailureReason
+import dev.mangaflow.storage.OfflineFileReport
+import kotlinx.coroutines.CancellationException
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.enhancement.DownloadedMangaReadChoice
@@ -127,6 +129,74 @@ private fun DownloadReceivingFacts(entry: DownloadEntry, clock: State<Long>) {
     }
 }
 
+@Composable
+private fun OfflineFileCheck(
+    task: DownloadEntry, enabled: Boolean, check: suspend (DownloadEntry, Boolean) -> OfflineFileReport?,
+) {
+    var running by remember { mutableStateOf(false) }
+    var offerRepair by remember { mutableStateOf(false) }
+    var markMissing by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<String?>(null) }
+    val colors = MaterialTheme.colorScheme
+    LaunchedEffect(running, enabled) {
+        if (!running) return@LaunchedEffect
+        if (!enabled) {
+            running = false
+            return@LaunchedEffect
+        }
+        result = try {
+            offerRepair = false
+            val report = check(task, markMissing)
+            offerRepair = report != null && report.missing > 0 && !markMissing &&
+                task.status == DownloadStatus.COMPLETED && task.manga.sourceUrl != LOCAL_SOURCE_URL
+            when {
+                report == null -> "任务已变化，请重新核对"
+                report.pages == 0 -> "尚未取得本话的图片列表"
+                report.missing == 0 -> "已核对 ${report.pages} 页，文件和图片尺寸均可读取"
+                else -> {
+                    val examples = report.examples.joinToString("、")
+                    val suffix = if (report.missing > report.examples.size) " 等" else ""
+                    "共 ${report.missing} 页缺失或图片尺寸无法读取 · 第 $examples 页$suffix"
+                }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            "核对未完成，请检查文件访问权限后重试"
+        }
+        running = false
+    }
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            MotionTextButton(enabled = enabled, modifier = Modifier.heightIn(min = 48.dp),
+                onClick = {
+                    result = null
+                    markMissing = false
+                    running = !running
+                }) {
+                if (running) {
+                    MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(if (running) "取消核对" else if (result == null) "核对离线文件" else "重新核对")
+            }
+        }
+        result?.let { text ->
+            Text(mangaNumberText(text), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        if (offerRepair && !running) {
+            MotionTextButton(enabled = enabled, modifier = Modifier.heightIn(min = 48.dp), onClick = {
+                result = null
+                markMissing = true
+                running = true
+            }) { Text("复核并转到失败栏") }
+            Text("复核后若仍缺页，可在失败栏选择线路重试。已保存的图片会保留。",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+    }
+}
+
 /** A single task facts/control surface for the queue pane and the retained narrow/modal PANEL. */
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
@@ -155,6 +225,7 @@ internal fun DownloadTaskDetails(
     onResumeEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
     onCancelEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
     onQualitySettings: (() -> Unit)? = null,
+    checkFiles: (suspend (DownloadEntry, Boolean) -> OfflineFileReport?)? = null,
     onClosed: (() -> Unit)? = null,
 ) {
     if (inPane && entry == null) return
@@ -281,6 +352,11 @@ internal fun DownloadTaskDetails(
                             }
                             if (shownPreparedRead != null) Text("只读已有的增强缓存，缺页显示原图，不实时处理。",
                                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
+                    }
+                    if (checkFiles != null && !pausable && shown.totalPages > 0) {
+                        key(DownloadRunIdentity(shown), shown.status, shown.completedPages) {
+                            OfflineFileCheck(shown, enabled && !refreshing, checkFiles)
                         }
                     }
                     if (hasMessage) {

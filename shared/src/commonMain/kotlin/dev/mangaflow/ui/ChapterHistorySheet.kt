@@ -7,6 +7,8 @@ import kotlinx.coroutines.IO
 import dev.mangaflow.ui.platform.*
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import dev.mangaflow.ui.motion.motionPress
@@ -87,6 +89,7 @@ import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.FeelFeedback
@@ -105,7 +108,7 @@ private data class ChapterHistoryRow(
 ) {
     // A missing page count cannot establish whether the last page was reached.
     val beforeLastPage: Boolean
-        get() = progress.pageIndex >= 0 && progress.pageCount > 1 && progress.pageIndex < progress.pageCount - 1
+        get() = (progress.remainingChapterPages() ?: 0) > 0
 }
 
 private class ChapterHistorySnapshot(val rows: List<ChapterHistoryRow>) {
@@ -251,9 +254,9 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
     val search = query.orEmpty().trim()
     val rows = records.orEmpty()
     val unfinishedCount = snapshot?.unfinishedCount ?: 0
-    val canNarrow = unfinishedCount > 0 && unfinishedCount < rows.size
-    var unfinishedOnly by rememberSaveable(manga.sourceId, manga.id) { mutableStateOf(false) }
-    val narrowed = finding && canNarrow && unfinishedOnly
+    val canNarrow = unfinishedCount > 0 && rows.size > 1
+    var view by rememberSaveable(manga.sourceId, manga.id) { mutableIntStateOf(0) }
+    val narrowed = finding && canNarrow && view != 0
     val matches = if (search.isEmpty()) rows else {
         val chapters = remember(rows) {
             rows.mapIndexed { index, row ->
@@ -263,10 +266,13 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
         val matches = rememberMatchingChapters(chapters, search)
         remember(rows, matches) { matches?.map { rows[it.index] } }
     }
-    val visible = if (narrowed) remember(matches) { matches?.filter { it.beforeLastPage } } else matches
+    val visible = if (narrowed) remember(matches, view) {
+        val unfinished = matches?.filter { it.beforeLastPage }
+        if (view == 2) unfinished?.sortedBy { it.progress.remainingChapterPages() } else unfinished
+    } else matches
     fun closeFind() {
         keyboard?.hide()
-        unfinishedOnly = false
+        view = 0
         query = null
     }
     fun openFind() {
@@ -284,27 +290,48 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
     }
     BackHandler(enabled = active && finding, onBack = ::closeFind)
     val header: @Composable () -> Unit = {
-        Row(Modifier.fillMaxWidth().padding(start = if (embedded) 0.dp else if (onBack == null) 16.dp else 8.dp,
-            end = 16.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            if (onBack != null) MotionIconButton(onClick = onBack, enabled = active, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回最近阅读", Modifier.size(20.dp))
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(start = if (embedded) 0.dp else if (onBack == null) 16.dp else 8.dp,
+            end = 16.dp, bottom = 8.dp)) {
+            val icons = 1 + (if (onBack != null) 1 else 0) + (if (onClose != null) 1 else 0)
+            val stacked = canNarrow && maxWidth < 48.dp * icons + 238.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val unfinishedAction: @Composable () -> Unit = {
+                TextButton(onClick = {
+                    focusRequest = 0
+                    view = 1
+                    query = ""
+                    keyboard?.hide()
+                }, enabled = active, modifier = Modifier.heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    MotionSwap(unfinishedCount, scaleContent = false) { count ->
+                        Text(mangaNumberText("未到末页 $count"), style = MaterialTheme.typography.labelMedium,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("章节记录", style = if (embedded) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelMedium,
-                    color = if (embedded) MaterialTheme.colorScheme.onSurface else secondary)
-                if (!embedded) Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
-                    style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            records?.let { Text(it.size.toString(), color = secondary, style = mangaMetricValueStyle(),
-                modifier = Modifier.padding(start = 8.dp)) }
-            if (rows.size >= 2) MotionIconButton(onClick = ::openFind, enabled = active,
-                modifier = Modifier.size(48.dp),
-                tooltip = if (shortcut) "查找或筛选章节记录 · Ctrl+F" else "查找或筛选章节记录") {
-                Icon(Icons.Outlined.Search, "查找或筛选章节记录", Modifier.size(18.dp))
-            }
-            if (onClose != null) MotionIconButton(onClick = onClose, enabled = active, modifier = Modifier.size(48.dp), tooltip = "关闭最近阅读") {
-                Icon(Icons.Outlined.Close, "关闭最近阅读", Modifier.size(18.dp))
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (onBack != null) MotionIconButton(onClick = onBack, enabled = active, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回最近阅读", Modifier.size(20.dp))
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(if (records == null) "章节记录" else "章节记录 · ${records.size}", style = if (embedded) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelMedium,
+                            color = if (embedded) MaterialTheme.colorScheme.onSurface else secondary)
+                        if (!embedded) Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
+                            style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (canNarrow && !stacked) unfinishedAction()
+                    if (rows.size >= 2) MotionIconButton(onClick = ::openFind, enabled = active,
+                        modifier = Modifier.size(48.dp),
+                        tooltip = if (shortcut) "查找或筛选章节记录 · Ctrl+F" else "查找或筛选章节记录") {
+                        Icon(Icons.Outlined.Search, "查找或筛选章节记录", Modifier.size(18.dp))
+                    }
+                    if (onClose != null) MotionIconButton(onClick = onClose, enabled = active, modifier = Modifier.size(48.dp), tooltip = "关闭最近阅读") {
+                        Icon(Icons.Outlined.Close, "关闭最近阅读", Modifier.size(18.dp))
+                    }
+                }
+                if (stacked) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    unfinishedAction()
+                }
             }
         }
     }
@@ -334,15 +361,20 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
                     modifier = Modifier.padding(start = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     color = secondary, style = MaterialTheme.typography.labelMedium)
             }
-            if (canNarrow) MotionTabs(if (narrowed) 1 else 0,
-                listOf("全部记录", "未到末页"), { unfinishedOnly = it == 1 },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = if (embedded) 0.dp else 12.dp, vertical = 4.dp),
-                treatment = MotionTabTreatment.Soft, controlHeight = 48.dp, enabled = active, role = Role.RadioButton)
+            if (canNarrow) BoxWithConstraints(Modifier.fillMaxWidth()
+                .padding(horizontal = if (embedded) 0.dp else 12.dp, vertical = 4.dp)) {
+                val scroll = maxWidth < 268.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                MotionTabs(view, listOf("全部记录", "未到末页", "余页最少"), { view = it },
+                    modifier = if (scroll) Modifier.horizontalScroll(rememberScrollState()) else Modifier.fillMaxWidth(),
+                    treatment = MotionTabTreatment.Soft, compact = scroll, controlHeight = 48.dp,
+                    enabled = active, role = Role.RadioButton)
+            }
         } else if (lead == null) header()
         val rememberedList = chapterPosition ?: key(manga.sourceId, manga.id) { rememberLazyListState() }
         // A loading, failed or empty panel must not clamp the retained chapter position.
-        val position = if (finding) key(manga.sourceId, manga.id, search, narrowed) {
-            rememberLazyListState()
+        val position = if (finding) key(manga.sourceId, manga.id, search) {
+            val positions = List(3) { index -> key(index) { rememberLazyListState() } }
+            positions[if (narrowed) view else 0]
         } else rememberedList
         val list = if (records == null || visible == null || chapterPosition != null && rows.isEmpty()) {
             remember(manga.sourceId, manga.id) { LazyListState() }
@@ -376,7 +408,7 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
                     Text("本书的阅读记录中没有匹配项", Modifier.weight(1f).padding(vertical = 16.dp),
                         color = secondary, style = MaterialTheme.typography.bodyMedium)
                     if (narrowed && !matches.isNullOrEmpty()) {
-                        TextButton(onClick = { unfinishedOnly = false }, enabled = active) { Text("查看全部匹配") }
+                        TextButton(onClick = { view = 0 }, enabled = active) { Text("查看全部匹配") }
                     } else TextButton(onClick = { query = "" }, enabled = active) { Text("清除搜索") }
                 }
             }
@@ -389,8 +421,10 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
                 val progress = row.progress
                 val interaction = remember(progress.chapterId) { MutableInteractionSource() }
                 val focused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
-                val pageLabel = detailReadingPage(progress)?.let { "$it/${progress.pageCount} 页" }
+                val page = detailReadingPage(progress)?.let { "$it/${progress.pageCount} 页" }
                     ?: "第 ${progress.pageIndex.coerceAtLeast(0).toLong() + 1} 页"
+                val remaining = progress.remainingChapterPages()
+                val pageLabel = if (narrowed && remaining != null) "$page · 余 $remaining 页" else page
                 val whenRead = remember(progress.updatedAt, currentYear) { historyTime(progress.updatedAt, currentYear) }
                 val click = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                     .then(if (focused) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(9.dp))

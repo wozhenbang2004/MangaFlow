@@ -160,19 +160,28 @@ internal fun BookshelfBook(
     }
 }
 
+internal fun ReadingProgress.remainingChapterPages(): Int? =
+    if (chapterId.isNotBlank() && pageIndex in 0 until pageCount) pageCount - pageIndex - 1 else null
+
 /** Only a local page cursor with a known total can fill the chapter scale. */
 @Composable
-internal fun ShelfBookLocation(progress: ReadingProgress, width: Dp, fontScale: Float) {
+internal fun ShelfBookLocation(progress: ReadingProgress, width: Dp, fontScale: Float, showRemaining: Boolean = false) {
     val page = detailReadingPage(progress)
     if (page == null) {
         PhoneShelfProgress(progress, width, fontScale)
         return
     }
     val colors = MaterialTheme.colorScheme
+    val remaining = if (showRemaining) progress.remainingChapterPages() else null
+    val location = when (remaining) {
+        null -> "$page/${progress.pageCount}"
+        0 -> "本章末页"
+        else -> "余 $remaining 页"
+    }
     Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
         // Measure real digits before allocating the title. Long chapter names yield first.
         Layout(content = {
-            Text(mangaNumberText("$page/${progress.pageCount}"), color = colors.primary,
+            Text(mangaNumberText(location), color = colors.primary,
                 style = mangaMetricValueStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(progress.chapterTitle.ifBlank { "续读" }, style = MaterialTheme.typography.labelMedium,
                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -189,7 +198,9 @@ internal fun ShelfBookLocation(progress: ReadingProgress, width: Dp, fontScale: 
                     if (stacked) chapter.height else (height - digits.height) / 2)
             }
         }
-        ShelfChapterScale(page.toFloat() / progress.pageCount, Modifier.fillMaxWidth().height(9.dp))
+        androidx.compose.runtime.key(progress.chapterId) {
+            ShelfChapterScale(page.toFloat() / progress.pageCount, Modifier.fillMaxWidth().height(9.dp))
+        }
     }
 }
 
@@ -198,6 +209,9 @@ internal fun ShelfBookLocation(progress: ReadingProgress, width: Dp, fontScale: 
 internal fun ShelfChapterScale(fraction: Float, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val position = animateFloatAsState(fraction,
+        if (LocalMotionEnabled.current) androidx.compose.animation.core.tween(MangaMotion.Content) else snap(),
+        label = "chapter-ruler")
     val track = if (contrast) colors.outline else colors.onSurface.copy(alpha = .15f)
     val ink = if (contrast) colors.onSurface else colors.primary
     Box(modifier.semantics {
@@ -211,12 +225,13 @@ internal fun ShelfChapterScale(fraction: Float, modifier: Modifier = Modifier) {
         val rtl = layoutDirection == LayoutDirection.Rtl
         fun point(value: Float) = Offset(inset + run * (if (rtl) 1f - value else value), center.y)
         drawLine(track, point(0f), point(1f), stroke, StrokeCap.Round)
-        drawLine(ink, point(0f), point(fraction), stroke, StrokeCap.Round)
+        val shown = position.value.coerceIn(0f, 1f)
+        drawLine(ink, point(0f), point(shown), stroke, StrokeCap.Round)
         if (run >= 72.dp.toPx()) for (index in 1..3) {
             val value = index * .25f
             val mark = point(value)
             val end = mark.copy(y = mark.y + 3.dp.toPx())
-            drawLine(if (value <= fraction) ink else track, mark, end, 1.dp.toPx())
+            drawLine(if (value <= shown) ink else track, mark, end, 1.dp.toPx())
         }
     })
 }

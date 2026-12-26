@@ -2,6 +2,7 @@ package dev.mangaflow.reader
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -15,6 +16,8 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -63,7 +66,7 @@ import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
-import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import kotlinx.coroutines.delay
 
@@ -110,6 +113,13 @@ internal fun ReaderCollectionMark(collected: Boolean, label: String?, diameter: 
 internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean, desktop: Boolean,
     backdrop: HazeState, modifier: Modifier, onExpire: (ReaderCommandReceipt) -> Unit,
     returnPage: Int?, onReturn: (() -> Unit)?) {
+    val present = receipt != null && active
+    val presence = remember { MutableTransitionState(false) }
+    presence.targetState = present
+    if (receipt == null && presence.isIdle && !presence.currentState) return
+    val currentReceipt by rememberUpdatedState(receipt)
+    val currentReturn by rememberUpdatedState(onReturn)
+    val returnTarget by rememberUpdatedState(returnPage)
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
     val manager = LocalAccessibilityManager.current
@@ -137,14 +147,13 @@ internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean
             containsText = true, containsControls = canReturn) ?: timeout)
         latestExpire(current)
     }
-    val present = receipt != null && active
     val enter = fadeIn(tween(if (motion) MangaMotion.Quick else 0))
     val exit = fadeOut(tween(if (motion) MangaMotion.Quick else 0))
-    AnimatedVisibility(present, modifier = modifier,
-        enter = if (desktop && motion) enter + slideInVertically(tween(MangaMotion.Content, easing = MangaMotion.EnterEasing)) {
+    AnimatedVisibility(presence, modifier = modifier,
+        enter = if (motion) enter + slideInVertically(tween(MangaMotion.Content, easing = MangaMotion.EnterEasing)) {
             -it / 6
         } else enter,
-        exit = if (desktop && motion) exit + slideOutVertically(tween(MangaMotion.Quick)) { -it / 9 } else exit) {
+        exit = if (motion) exit + slideOutVertically(tween(MangaMotion.Quick)) { -it / 9 } else exit) {
         val displayed = shown ?: return@AnimatedVisibility
         val kind = displayed.kind
         val showReturn = kind == ReaderCommandKind.POSITION && onReturn != null
@@ -171,9 +180,15 @@ internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean
                     maxLines = if (desktop) 3 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
                 if (showReturn && onReturn != null) key(displayed, returnPage) {
                     val label = returnPage?.let { "返回第 ${it + 1} 页的原位置" } ?: "返回刚才的位置"
-                    MotionIconButton(onClick = onReturn, enabled = present,
-                        modifier = Modifier.size(48.dp), tooltip = label) {
-                        Icon(Icons.AutoMirrored.Rounded.Undo, label, Modifier.size(19.dp))
+                    MotionTextButton(onClick = {
+                        if (currentReceipt === displayed && returnTarget == returnPage) currentReturn?.invoke()
+                    }, enabled = present, modifier = Modifier.heightIn(min = 48.dp).widthIn(max = 136.dp)
+                        .semantics { contentDescription = label },
+                        contentPadding = PaddingValues(horizontal = 9.dp)) {
+                        Icon(Icons.AutoMirrored.Rounded.Undo, null, Modifier.size(17.dp))
+                        Text(returnPage?.let { "回第 ${it + 1} 页" } ?: "返回",
+                            Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

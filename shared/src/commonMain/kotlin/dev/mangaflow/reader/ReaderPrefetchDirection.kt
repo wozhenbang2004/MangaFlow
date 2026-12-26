@@ -47,42 +47,27 @@ internal fun readerNearbyPreviewPages(
     first: Int, last: Int, pageCount: Int, count: Int, direction: Int, groups: List<PageSpread>?,
 ): List<Int> {
     if (count <= 0 || first !in 0 until pageCount || last !in first until pageCount) return emptyList()
-    fun side(step: Int): Sequence<List<Int>> = sequence {
-        val edge = if (step > 0) last else first
-        if (groups == null) {
-            var index = edge + step
-            while (index in 0 until pageCount) {
-                yield(listOf(index))
-                index += step
-            }
-        } else {
-            val owner = groups.indexOfReaderPage(edge)
-            if (owner >= 0) {
-                var index = owner + step
-                while (index in groups.indices) {
-                    val spread = groups[index]
-                    yield(listOfNotNull(spread.first, spread.second))
-                    index += step
-                }
-            }
-        }
-    }
-    val preferredStep = if (direction < 0) -1 else 1
-    val preferred = side(preferredStep).iterator()
-    val reverse = side(-preferredStep).iterator()
+    // Walk directly in page/spread coordinates. This runs for every turn and speed
+    // change, including unbounded chapters. No sequence or singleton list per image.
+    val units = groups?.size ?: pageCount
+    val left = groups?.indexOfReaderPage(first) ?: first
+    val right = if (last == first) left else groups?.indexOfReaderPage(last) ?: last
     val result = mutableListOf<Int>()
-    var preferredOpen = true
-    var reverseOpen = true
-    fun appendNext(iterator: Iterator<List<Int>>): Boolean {
-        if (!iterator.hasNext()) return false
-        val unit = iterator.next()
-        if (unit.size > count - result.size && result.isNotEmpty()) return false
-        result += unit
+    fun append(unit: Int): Boolean {
+        if (unit !in 0 until units) return false
+        val spread = groups?.get(unit)
+        val second = spread?.second
+        if (second != null && result.isNotEmpty() && count - result.size < 2) return false
+        result.add(spread?.first ?: unit)
+        if (second != null) result.add(second)
         return true
     }
-    while (result.size < count && (preferredOpen || reverseOpen)) {
-        if (preferredOpen) preferredOpen = appendNext(preferred)
-        if (reverseOpen && result.size < count) reverseOpen = appendNext(reverse)
+    var before = left - 1
+    var after = if (right < 0) units else right + 1
+    while (result.size < count && (before >= 0 || after < units)) {
+        if (direction < 0 && !append(before--)) before = -1
+        if (result.size < count && !append(after++)) after = units
+        if (direction >= 0 && result.size < count && !append(before--)) before = -1
     }
     return result
 }

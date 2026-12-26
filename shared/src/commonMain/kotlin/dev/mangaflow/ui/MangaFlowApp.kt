@@ -2477,6 +2477,11 @@ private fun MangaFlowContent(
                                     if (model.reading.value === current.session) model.cancelReaderSourceStandbys()
                                 },
                                 sourceSwitchName = sourceOperation.targetSource,
+                                sourceSwitchRequest = sourceOperation.requestId,
+                                onDismissSourceSwitch = { request ->
+                                    if (model.reading.value === current.session &&
+                                        model.chapterSourceOperation.value.requestId == request) model.cancelSourceSelection()
+                                },
                                 desktopFindRequest = desktopFindRequest.takeIf { desktopFindOwner == current.key } ?: 0,
                                 onDesktopFindHandled = { finishDesktopFind(current.key, it) },
                                 onSetPreferredSource = model::preferBodySource,

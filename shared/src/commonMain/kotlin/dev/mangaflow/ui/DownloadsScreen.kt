@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -64,6 +65,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Add
@@ -115,6 +117,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -197,18 +202,23 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Deferred
 
+private enum class DownloadOrder(val label: String) {
+    QUEUE("最近加入"), TITLE("按书名"), SIZE("原图占用"), RECENT("最近阅读"),
+}
+
 private enum class DownloadFilter(val label: String) {
-    ALL("全部"), ACTIVE("未完成"), SAVED("已下载"), FAILED("失败");
+    ALL("全部"), ACTIVE("未完成"), SAVED("已下载"), FAILED("失败"), PAUSED("已暂停");
 
     fun includes(status: DownloadStatus): Boolean = when (this) {
         ALL -> true
         ACTIVE -> status != DownloadStatus.COMPLETED
         SAVED -> status == DownloadStatus.COMPLETED
         FAILED -> status == DownloadStatus.FAILED
+        PAUSED -> status == DownloadStatus.PAUSED
     }
 
     fun preparations(entries: List<ChapterPreparationState>) = when (this) {
-        SAVED -> emptyList()
+        SAVED, PAUSED -> emptyList()
         FAILED -> entries.filter { it.phase == ChapterPreparationPhase.FAILED }
         else -> entries
     }
@@ -221,7 +231,7 @@ private class DownloadQueueGroups(private val entries: List<DownloadEntry>) {
     val resumable: List<DownloadEntry>
     val failed: List<DownloadEntry>
     val completed: List<DownloadEntry>
-    val pausedCount: Int
+    val pausedTasks: List<DownloadEntry>
     val savedBytes: Long
     private val storedBytes: Long
     private val failedBytes: Long
@@ -231,7 +241,7 @@ private class DownloadQueueGroups(private val entries: List<DownloadEntry>) {
         val paused = mutableListOf<DownloadEntry>()
         val failures = mutableListOf<DownloadEntry>()
         val saved = mutableListOf<DownloadEntry>()
-        var pauseCount = 0
+        val held = mutableListOf<DownloadEntry>()
         var stored = 0L
         var completedSize = 0L
         var failedSize = 0L
@@ -240,7 +250,7 @@ private class DownloadQueueGroups(private val entries: List<DownloadEntry>) {
             when (entry.status) {
                 DownloadStatus.RUNNING, DownloadStatus.WAITING, DownloadStatus.QUEUED -> transfers.add(entry)
                 DownloadStatus.PAUSED -> {
-                    pauseCount++
+                    held.add(entry)
                     if (entry.manga.sourceUrl != LOCAL_SOURCE_URL) paused.add(entry)
                 }
                 DownloadStatus.FAILED -> {
@@ -260,7 +270,7 @@ private class DownloadQueueGroups(private val entries: List<DownloadEntry>) {
         resumable = paused
         failed = failures
         completed = saved
-        pausedCount = pauseCount
+        pausedTasks = held
     }
 
     // Mixing active, failed and paused groups would reorder the user's selection.
@@ -278,6 +288,7 @@ private class DownloadQueueGroups(private val entries: List<DownloadEntry>) {
         DownloadFilter.ACTIVE -> storedBytes - savedBytes
         DownloadFilter.SAVED -> savedBytes
         DownloadFilter.FAILED -> failedBytes
+        DownloadFilter.PAUSED -> pausedTasks.sumOf(DownloadEntry::downloadedBytes)
     }
 
     fun forTab(tab: DownloadFilter) = when (tab) {
@@ -285,6 +296,7 @@ private class DownloadQueueGroups(private val entries: List<DownloadEntry>) {
         DownloadFilter.ACTIVE -> unfinished
         DownloadFilter.SAVED -> completed
         DownloadFilter.FAILED -> failed
+        DownloadFilter.PAUSED -> pausedTasks
     }
 }
 
@@ -444,6 +456,61 @@ private fun rememberDownloadBooks(
     }
 }
 
+// Sort the work index only. Each work retains the exact source groups and chapter order.
+private fun orderDownloadBooks(
+    source: Map<DownloadFilter, Lazy<Map<String, List<String>>>>,
+    order: DownloadOrder, entries: Map<String, DownloadEntry>, history: Map<String, ReadingProgress>,
+): Map<DownloadFilter, Lazy<Map<String, List<String>>>> {
+    if (order == DownloadOrder.QUEUE) return source
+    return source.mapValues { (_, directory) ->
+        lazy(LazyThreadSafetyMode.NONE) {
+            val works = directory.value
+            val ids = when (order) {
+                DownloadOrder.QUEUE -> works.keys
+                DownloadOrder.TITLE -> works.keys.sortedWith(dev.mangaflow.storage.compareByNatural { id ->
+                    entries[works.getValue(id).first()]?.manga?.title.orEmpty()
+                })
+                DownloadOrder.RECENT -> works.keys.sortedByDescending { history[it]?.updatedAt ?: 0L }
+                DownloadOrder.SIZE -> {
+                    val totals = works.mapValues { (_, chapters) -> chapters.sumOf { entries[it]?.downloadedBytes ?: 0L } }
+                    works.keys.sortedByDescending { totals[it] }
+                }
+            }
+            ids.associateWith { works.getValue(it) }
+        }
+    }
+}
+
+@Composable
+private fun DownloadDirectoryHeading(
+    works: Int, chapters: Int?, order: DownloadOrder, backdrop: HazeState,
+    enabled: Boolean, onOrder: (DownloadOrder) -> Unit,
+) {
+    var expanded by remember(enabled) { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(mangaNumberText(if (chapters != null) "$works 部 · $chapters 话" else "作品"),
+            Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+        if (works > 1) Box {
+            TextButton(onClick = { expanded = !expanded }, enabled = enabled,
+                modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 6.dp)) {
+                Icon(Icons.Outlined.Tune, "作品排序", Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                MotionSwap(order, scaleContent = false) { Text(it.label) }
+            }
+            CompactGlassPopover(visible = expanded && enabled, backdrop = backdrop, maximumWidth = 196.dp,
+                actionNavigation = true, onDismiss = { expanded = false }) {
+                DownloadOrder.entries.forEach { choice ->
+                    ActionMenuRow(ActionMenuEntry(choice.label, enabled = enabled, selected = order == choice) {
+                        expanded = false
+                        onOrder(choice)
+                    })
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun DownloadSelectionActions(plan: DownloadTransferPlan?, backdrop: HazeState, expanded: Boolean,
     onOpen: (Boolean) -> Unit, enabled: Boolean,
@@ -599,6 +666,7 @@ private data class PendingLocalImport(
     val source: LocalImportSource,
     val mangaTitle: String,
     val chapterTitle: String,
+    val owner: Any = Any(),
 )
 
 @Composable
@@ -719,6 +787,7 @@ fun DownloadsScreen(
         GlassTabChoice(DownloadFilter.ACTIVE.label, Icons.Outlined.Downloading),
         GlassTabChoice(DownloadFilter.SAVED.label, Icons.Outlined.CheckCircleOutline),
         GlassTabChoice(DownloadFilter.FAILED.label, Icons.Outlined.ErrorOutline),
+        GlassTabChoice(DownloadFilter.PAUSED.label, Icons.Outlined.Pause),
     ) }
     val preferredFilterWidth = morphGlassTabWidth(filterChoices)
     var pendingImport by remember { mutableStateOf<PendingLocalImport?>(null) }
@@ -736,6 +805,7 @@ fun DownloadsScreen(
     val activeScroll = rememberLazyListState()
     val savedScroll = rememberLazyListState()
     val failedScroll = rememberLazyListState()
+    val pausedScroll = rememberLazyListState()
     val showLoading = rememberDelayedBusy(loading)
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
@@ -786,6 +856,7 @@ fun DownloadsScreen(
         DownloadFilter.ACTIVE -> activeScroll
         DownloadFilter.SAVED -> savedScroll
         DownloadFilter.FAILED -> failedScroll
+        DownloadFilter.PAUSED -> pausedScroll
     }
     fun matchesSelection(expected: DownloadEntry, current: DownloadEntry): Boolean =
         sameDownloadTask(expected, current) && expected.progress.generation == current.progress.generation
@@ -826,15 +897,20 @@ fun DownloadsScreen(
             }
         }
     }
-    val orderedBooks = rememberDownloadBooks(retainedEntries, matchingBooks, searching)
+    var bookOrder by key(store, adultProfile, includedSourceIds, excludedSourceIds) {
+        rememberSaveable { mutableStateOf(DownloadOrder.QUEUE) }
+    }
+    val originalBooks = rememberDownloadBooks(retainedEntries, matchingBooks, searching)
+    val orderedBooks = remember(originalBooks, bookOrder, entriesById, historyById) {
+        orderDownloadBooks(originalBooks, bookOrder, entriesById, historyById)
+    }
+    val offlineHistory = remember(groups.completed, historyById) {
+        offlineResumePoints(groups.completed, historyById)
+    }
     val shownInspection = inspection
     val inspectedTask = shownInspection?.takeIf { active && !managing && it.filter == filter }
         ?.let { target -> entriesById[target.id]?.takeIf { !isRemoving(it) && target.matches(it) } }
-    LaunchedEffect(shownInspection, inspectedTask != null) {
-        if (shownInspection != null && inspectedTask == null && inspection === shownInspection) {
-            inspection = null
-        }
-    }
+    var repairRun by remember(downloadScope, shownInspection) { mutableStateOf<DownloadRunIdentity?>(null) }
 
     fun resolveInspection(target: DownloadInspection): DownloadEntry? {
         if (!active || currentDownloadScope !== downloadScope || managing || target.filter != filter) return null
@@ -887,6 +963,24 @@ fun DownloadsScreen(
         pendingDownloadedRead = null
         inspection = target
     }
+    // The file checker can leave composition as soon as the manifest changes. Follow the
+    // published run here, before dropping a detail that just left the Saved filter.
+    val repair = repairRun
+    val repaired = repair?.let { run -> entriesById[run.id]?.takeIf {
+        run.matches(it) && it.status == DownloadStatus.FAILED && !isRemoving(it)
+    } }
+    LaunchedEffect(shownInspection, inspectedTask != null, repair, repaired) {
+        if (shownInspection == null || inspection !== shownInspection || currentDownloadScope !== downloadScope) return@LaunchedEffect
+        if (repair != null && repaired != null && repairRun === repair && !managing && filter == shownInspection.filter) {
+            val live = store.queue.value.find(repair.id)
+            if (live != null && repair.matches(live) && live.status == DownloadStatus.FAILED) {
+                selectFilter(DownloadFilter.FAILED)
+                inspectDownload(live, DownloadFilter.FAILED, selectWork = desktop)
+                return@LaunchedEffect
+            }
+        }
+        if (inspectedTask == null) inspection = null
+    }
     val motion = LocalMotionEnabled.current
     val activeEntries = if (filter.includes(DownloadStatus.RUNNING)) groups.active else emptyList()
     val pausableEntries = remember(activeEntries, refreshingIds) {
@@ -905,6 +999,15 @@ fun DownloadsScreen(
     }
     val completedEntries = groups.completed
     val canManageSaved = filter.includes(DownloadStatus.COMPLETED) && completedEntries.isNotEmpty()
+    val cleanupCandidates = remember(canManageSaved, showQueueActions, completedEntries, historyById, enhancementTasks) {
+        if (!canManageSaved || !showQueueActions) emptyList() else completedEntries.filter { task ->
+            val recent = historyById[task.manga.id]
+            task.manga.sourceUrl != LOCAL_SOURCE_URL && task.manga.sourceId != "local" &&
+                recent?.chapterId != task.chapter.id && task.downloadedBytes > 0L &&
+                task.totalPages > 0 && task.completedPages == task.totalPages &&
+                task.postAction !is ChapterDownloadPostAction.Enhance && chapterEnhancementFor(task, enhancementTasks) == null
+        }
+    }
     val selectedPlan = remember(selectedEntries, refreshingIds) {
         if (selectedEntries.isEmpty()) null else DownloadTransferPlan(selectedEntries, refreshingIds)
     }
@@ -1126,6 +1229,22 @@ fun DownloadsScreen(
             onRetry = { currentTarget(it)?.let { target -> retrySelection(listOf(target)) } },
             onRetryUsingLatestRoute = { currentTarget(it)?.let { target -> retrySelection(listOf(target), useLatestRoute = true) } },
             enhancement = enhancement,
+            checkFiles = { shown, mark ->
+                currentTarget(shown)?.let { target ->
+                    val run = if (mark) DownloadRunIdentity(target) else null
+                    if (run != null) repairRun = run
+                    try {
+                        store.checkOfflineFiles(target, mark)
+                    } finally {
+                        // Cancellation before commit must not navigate on a later unrelated failure.
+                        if (run != null && repairRun === run) {
+                            val current = store.queue.value.find(run.id)
+                            if (current == null || !run.matches(current) || current.status != DownloadStatus.FAILED)
+                                repairRun = null
+                        }
+                    }
+                }
+            },
             preparedRead = preparedRead,
             onReadChoice = onReadWithChoice?.takeIf { platformKind == PlatformKind.ANDROID || desktop }?.let {
                 { shown, choice ->
@@ -1198,6 +1317,7 @@ fun DownloadsScreen(
                 return@rememberOpenDocumentPicker
             }
             val base = documentName(context, it).substringBeforeLast('.').ifBlank { "本地漫画" }
+            importError = null
             pendingImport = PendingLocalImport(LocalImportSource.Archive(it), base, "第 1 话")
         }
     }
@@ -1217,9 +1337,10 @@ fun DownloadsScreen(
             releasePickedDocuments(uris)
             return@rememberMultipleDocumentPicker
         }
-        if (uris.isNotEmpty()) pendingImport = PendingLocalImport(
-            LocalImportSource.Images(uris), "本地漫画", "第 1 话",
-        )
+        if (uris.isNotEmpty()) {
+            importError = null
+            pendingImport = PendingLocalImport(LocalImportSource.Images(uris), "本地漫画", "第 1 话")
+        }
     }
     val folderPicker = rememberFolderPicker() { uri ->
         uri?.let {
@@ -1227,6 +1348,7 @@ fun DownloadsScreen(
                 releasePickedDocuments(listOf(it))
                 return@rememberFolderPicker
             }
+            importError = null
             pendingImport = PendingLocalImport(
                 LocalImportSource.Folder(it), documentName(context, it).ifBlank { "本地漫画" }, "第 1 话",
             )
@@ -1234,6 +1356,7 @@ fun DownloadsScreen(
     }
 
     fun importLocal(pending: PendingLocalImport, mangaTitle: String, chapterTitle: String) {
+        if (pendingImport !== pending || currentDownloadScope !== downloadScope || !active) return
         if (!currentImportAllowed) {
             importError = "本地导入保存在普通分区"
             return
@@ -1361,6 +1484,12 @@ fun DownloadsScreen(
                 }
             }
         }
+    }
+
+    fun removeBySwipe(request: DownloadTargetScope) {
+        if (request.targets.any { it.manga.sourceUrl == LOCAL_SOURCE_URL || it.manga.sourceId == "local" }) {
+            if (active && downloadScope === currentDownloadScope && request.visibleFilter == filter) pendingDeletion = request
+        } else removeWithUndo(request)
     }
 
     LaunchedEffect(managing) {
@@ -1498,11 +1627,20 @@ fun DownloadsScreen(
                                 }
                                 if (canManageSaved) {
                                     Spacer(Modifier.height(8.dp))
-                                    CompactMenuAction(Icons.Outlined.DeleteOutline,
-                                        "清理已完成的 ${completedEntries.size} 话", destructive = true) {
-                                        showQueueActions = false
-                                        pendingDeletion = DownloadTargetScope(completedEntries, visibleFilter = renderedFilter, completedOnly = true)
+                                    val candidates = cleanupCandidates
+                                    val size = remember(candidates) { downloadedSizeLabel(candidates) }
+                                    key(candidates) {
+                                        CompactMenuAction(Icons.Outlined.Inventory2,
+                                            "预选清理 · $size", enabled = candidates.isNotEmpty()) {
+                                            if (showQueueActions && workQuery == renderedWorkQuery && filter == renderedFilter) {
+                                                showQueueActions = false
+                                                selectChapterMatches(candidates)
+                                            }
+                                        }
                                     }
+                                    Text("仅预选已下载的原图，跳过本地导入、各书续读章节和已有增强任务的章节。",
+                                        Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        style = MaterialTheme.typography.bodySmall, color = secondary)
                                 }
                             }
                         }
@@ -1552,7 +1690,7 @@ fun DownloadsScreen(
             when {
                 !searching -> 0
                 paneFilter == DownloadFilter.ALL -> matchingBooks.size
-                visiblePreparations.isEmpty() || paneFilter == DownloadFilter.SAVED -> paneWorks.size
+                visiblePreparations.isEmpty() || paneFilter == DownloadFilter.SAVED || paneFilter == DownloadFilter.PAUSED -> paneWorks.size
                 else -> paneWorks.size + visiblePreparations.asSequence().filter {
                     paneFilter != DownloadFilter.FAILED || it.phase == ChapterPreparationPhase.FAILED
                 }.map { it.manga.id }.filterNot { it in paneWorks }.distinct().count()
@@ -1660,8 +1798,10 @@ fun DownloadsScreen(
                 val showSummary = !loading && pageFilter == filter && works.isNotEmpty() && pageFilter != DownloadFilter.SAVED && !managing &&
                     (activeEntries.isNotEmpty() || pausedEntries.isNotEmpty() || failedEntries.isNotEmpty())
                 val summary: @Composable () -> Unit = {
-                    DownloadQueueSummary(currentEntries.size, queue, works.size, searching, enabled = canUseChapters && pageFilter == filter,
-                        paused = if (pageFilter.includes(DownloadStatus.PAUSED)) groups.pausedCount else 0,
+                    DownloadQueueSummary(currentEntries.size, queue, works.size, searching, pageFilter,
+                        onFilter = { next -> if (currentDownloadScope === downloadScope && filter == pageFilter) selectFilter(next) },
+                        enabled = canUseChapters && pageFilter == filter,
+                        paused = if (pageFilter.includes(DownloadStatus.PAUSED)) groups.pausedTasks.size else 0,
                         failed = failedEntries.size,
                         saved = if (pageFilter.includes(DownloadStatus.COMPLETED)) completedEntries.size else 0,
                         transfers = activeEntries, pausable = pausableEntries, resumable = pausedEntries, retryable = retryableEntries,
@@ -1669,7 +1809,8 @@ fun DownloadsScreen(
                         onResume = { dispatchQueue(QueueCommand.RESUME, pausedEntries) },
                         onRetry = { dispatchQueue(QueueCommand.RETRY, retryableEntries) })
                 }
-                val showImport = !searching && localImportAllowed && importOperation != null && pageFilter != DownloadFilter.SAVED &&
+                val showImport = !searching && localImportAllowed && importOperation != null &&
+                    pageFilter != DownloadFilter.SAVED && pageFilter != DownloadFilter.PAUSED &&
                     ((importOperation.active && pageFilter != DownloadFilter.FAILED) ||
                         importOperation.phase == ApplicationOperationPhase.FAILED || importOperation.phase == ApplicationOperationPhase.INTERRUPTED)
                 LazyColumn(
@@ -1678,6 +1819,17 @@ fun DownloadsScreen(
                     contentPadding = PaddingValues(start = if (desktopSplit) 16.dp else contentInset,
                         end = if (desktopSplit) 10.dp else contentInset, top = listTop, bottom = 32.dp + bottomInset),
                 ) {
+                    if (pageFilter.includes(DownloadStatus.COMPLETED) && !loading && !managing &&
+                        offlineHistory.isNotEmpty()) item(key = "offline-resume", contentType = "offline-resume") {
+                        OfflineResumeShelf(offlineHistory, canUseChapters && pageFilter == filter,
+                            Modifier.sceneArrival(queueScene, 0, 8.dp)) { target ->
+                            val current = store.queue.value.find(target.id)
+                            if (current != null && matchesSelection(target, current) &&
+                                current.status == DownloadStatus.COMPLETED && current.totalPages > 0 &&
+                                current.completedPages == current.totalPages) readFromQueue(current, pageFilter)
+                            else scope.launch { snackbar.showSnackbar("离线文件状态已变化，请重新选择") }
+                        }
+                    }
                     if (desktop && showSummary) item(key = "queue-summary", contentType = "download-summary") {
                         Box(Modifier.sceneArrival(queueScene, 0, 8.dp)) { summary() }
                     }
@@ -1744,6 +1896,7 @@ fun DownloadsScreen(
                                         DownloadFilter.ACTIVE -> "没有未完成的下载"
                                         DownloadFilter.SAVED -> "还没有下载完成的章节"
                                         DownloadFilter.FAILED -> "没有失败的下载"
+                                        DownloadFilter.PAUSED -> "没有暂停的下载"
                                     },
                                     style = MaterialTheme.typography.titleMedium, color = foreground,
                                 )
@@ -1753,6 +1906,7 @@ fun DownloadsScreen(
                                     else "其他分类里有 ${matchingBooks.size} 部匹配的作品。"
                                 } else when (pageFilter) {
                                     DownloadFilter.FAILED -> "准备和下载出错的章节会显示在这里。"
+                                    DownloadFilter.PAUSED -> "手动暂停的章节可以在这里继续。"
                                     DownloadFilter.ALL -> if (localImportAllowed) "从漫画目录下载章节，或添加本地漫画。" else "从漫画目录下载章节。"
                                     DownloadFilter.ACTIVE -> if (completedEntries.isNotEmpty()) "已完成的章节保存在“已下载”中。" else "从漫画目录选择章节，即可开始下载。"
                                     DownloadFilter.SAVED -> if (manageableEntries.isNotEmpty() || visiblePreparations.isNotEmpty())
@@ -1768,7 +1922,7 @@ fun DownloadsScreen(
                                         enabled = active && pageFilter == filter, modifier = Modifier.heightIn(min = 48.dp)) {
                                         Text("清除关键词")
                                     }
-                                } else if (pageFilter == DownloadFilter.FAILED) {
+                                } else if (pageFilter == DownloadFilter.FAILED || pageFilter == DownloadFilter.PAUSED) {
                                     TextButton(onClick = { selectFilter(DownloadFilter.ALL) }) { Text("查看全部下载") }
                                 } else if (pageFilter == DownloadFilter.ACTIVE && completedEntries.isNotEmpty()) {
                                     TextButton(onClick = { selectFilter(DownloadFilter.SAVED) }) { Text("查看已下载") }
@@ -1784,22 +1938,20 @@ fun DownloadsScreen(
                         if (!desktop && showSummary) item(key = "queue-summary", contentType = "download-summary") {
                             Box(Modifier.sceneArrival(queueScene, 0, 8.dp)) { summary() }
                         }
-                        if (!desktopSplit && !managing && !showSummary && works.isNotEmpty() && pageFilter == filter &&
-                            currentEntries.isNotEmpty() && completedEntries.size == currentEntries.size &&
-                            pageFilter.includes(DownloadStatus.COMPLETED)) item(key = "saved-works-heading") {
-                            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).semantics(mergeDescendants = true) { heading() },
-                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("离线阅读", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                                Text(mangaNumberText("${works.size} 部 · ${currentEntries.size} 话"),
-                                    style = MaterialTheme.typography.labelMedium, color = secondary)
+                        if (pageFilter == DownloadFilter.FAILED && works.isNotEmpty() && !managing) {
+                            item(key = "download-recovery") {
+                                FailedDownloadGroups(groups.failed, canUseChapters && pageFilter == filter,
+                                    onInspect = { inspectDownload(it, pageFilter, selectWork = desktopSplit) },
+                                    onSelect = ::selectChapterMatches)
                             }
                         }
-                        if (desktopSplit && !showSummary) item(key = "download-directory-heading") {
-                            Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 14.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("作品", style = MaterialTheme.typography.titleMedium)
-                                Text("${works.size} 部", style = MaterialTheme.typography.labelMedium,
-                                    color = colors.onSurfaceVariant)
+                        if (works.isNotEmpty() && !managing) item(key = "download-directory-heading") {
+                            DownloadDirectoryHeading(works.size, if (showSummary) null else groups.forTab(pageFilter).size,
+                                bookOrder, backdrop, canUseChapters && pageFilter == filter) { next ->
+                                if (currentDownloadScope === downloadScope && pageFilter == filter && next != bookOrder) {
+                                    bookOrder = next
+                                    haptics.perform(dev.mangaflow.ui.motion.FeelEvent.Selection)
+                                }
                             }
                         }
                         var arrivalOrder = 0
@@ -1825,11 +1977,29 @@ fun DownloadsScreen(
                                     val workCard: @Composable () -> Unit = {
                                         val selectedCount = if (managing) chapters.count { it.id in selectedIds } else 0
                                         DownloadRemovalSwipe(chapters, pageFilter, downloadScope,
-                                            enabled = active && pageFilter == filter && !managing && !desktop && !finding,
-                                            label = "删除这部作品的 ${chapters.size} 话下载", onRemove = ::removeWithUndo) {
+                                            enabled = active && pageFilter == filter && !managing && !desktop &&
+                                                !finding && pendingDeletion == null,
+                                            label = "删除这部作品的 ${chapters.size} 话下载", onRemove = ::removeBySwipe) {
                                             DownloadBookRow(chapters, repository, expanded, managing, commandEntries = captured,
                                                 selected = selectedCount == chapters.size, refreshingIds = refreshingIds,
                                                 resumeLabel = resume?.label,
+                                                onLocate = if (expanded && !desktopSplit && !managing && !finding &&
+                                                    resume != null && chapters.size >= 6) {
+                                                    {
+                                                        val visibleBook = scroll.layoutInfo.visibleItemsInfo
+                                                            .firstOrNull { it.key == "work:$mangaId" }
+                                                        val chapter = chapterIds.indexOf(resume.entry.id)
+                                                        if (visibleBook != null && chapter >= 0 && canUseChapters &&
+                                                            currentDownloadScope === downloadScope && pageFilter == filter &&
+                                                            workQuery == renderedWorkQuery && mangaId in expandedBooks &&
+                                                            inlineSearchWork != mangaId) {
+                                                            val row = visibleBook.index + 1 + chapter / downloadChapterColumns
+                                                            scope.launch {
+                                                                if (motion) scroll.animateScrollToItem(row) else scroll.scrollToItem(row)
+                                                            }
+                                                        }
+                                                    }
+                                                } else null,
                                                 onRead = {
                                                     val target = resume?.entry ?: downloadReadingTarget(chapters)
                                                     if (target != null) readFromQueue(target, pageFilter)
@@ -1946,8 +2116,9 @@ fun DownloadsScreen(
                                                 val entry = liveDownload(captured, queue)
                                                 Box(Modifier.weight(1f)) {
                                                     DownloadRemovalSwipe(listOf(entry), pageFilter, downloadScope,
-                                                        enabled = active && pageFilter == filter && !managing && !desktop,
-                                                        label = "删除 ${entry.chapter.title} 下载", onRemove = ::removeWithUndo) {
+                                                        enabled = active && pageFilter == filter && !managing &&
+                                                            !desktop && pendingDeletion == null,
+                                                        label = "删除 ${entry.chapter.title} 下载", onRemove = ::removeBySwipe) {
                                                         DownloadChapterRow(entry, managing, entry.id in selectedIds, refreshingIds,
                                                             onRead = { readFromQueue(entry, pageFilter) }, onSelect = { toggleSelection(listOf(entry)) },
                                                             onManage = { if (managing) toggleSelection(listOf(entry)) else {
@@ -1956,7 +2127,8 @@ fun DownloadsScreen(
                                                             onRemove = { pendingDeletion = DownloadTargetScope(listOf(entry), visibleFilter = pageFilter) },
                                                             active = active && pageFilter == filter,
                                                             onInspect = { inspectDownload(it, pageFilter, selectWork = false) },
-                                                            enhancementTasks = enhancementTasks)
+                                                            enhancementTasks = enhancementTasks,
+                                                            resumePage = resumePageNumber(entry, historyById[mangaId]))
                                                     }
                                                 }
                                             }
@@ -2020,7 +2192,7 @@ fun DownloadsScreen(
                 navigation = navigation, minimumToolsWidth = 840.dp, horizontalInset = if (desktopSplit) 24.dp else contentInset) {
                 MotionTabs(filter.ordinal, DownloadFilter.entries.map { it.label }, { index ->
                     selectFilter(DownloadFilter.entries[index])
-                }, modifier = if (stackedTools) Modifier.width(360.dp * density.fontScale.coerceAtLeast(1f))
+                }, modifier = if (stackedTools) Modifier.width(410.dp * density.fontScale.coerceAtLeast(1f))
                     else Modifier.widthIn(max = 420.dp).weight(1f, fill = false),
                     treatment = MotionTabTreatment.Soft, controlHeight = 36.dp)
                 if (!stackedTools) Spacer(Modifier.weight(1f))
@@ -2162,6 +2334,11 @@ fun DownloadsScreen(
 
     LocalImportDetailsDialog(
         pending = pendingImport.takeIf { localImportAllowed && active },
+        localBooks = remember(pendingImport != null, localImportAllowed, visibleEntries) {
+            if (pendingImport == null || !localImportAllowed) emptyMap() else visibleEntries.asSequence()
+                .filter { it.manga.sourceUrl == LOCAL_SOURCE_URL }
+                .groupBy { it.manga.title.trim().take(120).lowercase() }
+        },
         busy = importBusy,
         error = importError,
         backdrop = backdrop,
@@ -2265,11 +2442,104 @@ private fun ChapterPreparationRow(
     }
 }
 
+@Composable
+private fun FailedDownloadGroups(
+    failures: List<DownloadEntry>, enabled: Boolean, onInspect: (DownloadEntry) -> Unit,
+    onSelect: (List<DownloadEntry>) -> Unit,
+) {
+    val groups = remember(failures) {
+        failures.groupBy { task ->
+            when {
+                task.manga.sourceUrl == LOCAL_SOURCE_URL -> "本地文件异常"
+                task.needsSourceRefresh -> "需要刷新来源"
+                task.routingError -> "线路不可用"
+                else -> task.progress.failureReason?.label ?: "其他失败"
+            }
+        }.entries.sortedByDescending { it.value.size }
+    }
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+        groups.forEach { (reason, tasks) ->
+            val first = tasks.first()
+            val keys = remember(tasks) { tasks.map(::DownloadRunIdentity) }
+            key(reason, keys) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val interaction = remember { MutableInteractionSource() }
+                    Column(Modifier.weight(1f).clickable(enabled = enabled, interactionSource = interaction,
+                        indication = null, role = Role.Button,
+                        onClickLabel = "查看 ${first.chapter.title} 的失败详情", onClick = { onInspect(first) })
+                        .motionPress(interaction, enabled = enabled, pressedScale = .99f)
+                        .heightIn(min = 48.dp).padding(vertical = 6.dp), verticalArrangement = Arrangement.Center) {
+                        Text(mangaNumberText("$reason · ${tasks.size} 话"), style = MaterialTheme.typography.labelLarge,
+                            color = colors.error)
+                        Text("${first.manga.title} · ${first.chapter.title}", style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    TextButton(onClick = { onSelect(tasks) }, enabled = enabled,
+                        modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(if (tasks.size > 1) "选择这组" else "选择")
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** Counts are scoped to the visible directory. A queue command never stands for a saved chapter. */
+private data class DownloadGroupCount(
+    val phase: DownloadStatus, val count: Int, val title: String, val tab: DownloadFilter,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DownloadBreakdown(
+    phases: List<DownloadGroupCount>, total: Int, filter: DownloadFilter, enabled: Boolean,
+    onFilter: (DownloadFilter) -> Unit,
+) {
+    if (total <= 0 || phases.isEmpty()) return
+    val colors = MaterialTheme.colorScheme
+    val palette = phases.map { downloadStatusColor(it.phase) }
+    // One segment per chapter state. No interpolation between bytes, original pages and whole chapters.
+    Spacer(Modifier.fillMaxWidth().padding(top = 6.dp).height(6.dp).clip(RoundedCornerShape(50)).drawBehind {
+        val gap = 2.dp.toPx().coerceAtMost(size.width / (2f * phases.size))
+        val unit = (size.width - gap * (phases.size - 1)) / total
+        var offset = 0f
+        phases.forEachIndexed { index, group ->
+            val width = group.count * unit
+            val start = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl)
+                size.width - offset - width else offset
+            drawRect(palette[index], Offset(start, 0f), Size(width, size.height))
+            offset += width + gap
+        }
+    })
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        phases.forEachIndexed { index, group -> key(group.phase) {
+            val interaction = remember { MutableInteractionSource() }
+            val target = group.tab.takeIf { it != filter && (it != DownloadFilter.ACTIVE || filter == DownloadFilter.ALL) }
+            val link = if (target == null) Modifier else Modifier.clip(RoundedCornerShape(8.dp)).clickable(
+                enabled = enabled, role = Role.Button, onClickLabel = "查看${target.label}",
+                interactionSource = interaction, indication = null, onClick = { onFilter(target) },
+            ).motionPress(interaction, enabled = enabled)
+            Row(link.widthIn(min = 48.dp).heightIn(min = 48.dp).semantics(mergeDescendants = true) {
+                contentDescription = "${group.title} ${group.count} 话"
+            }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Box(Modifier.size(6.dp).background(palette[index], RoundedCornerShape(50)))
+                MotionSwap(group.count) { number ->
+                    Text(mangaNumberText(number.toString()), style = mangaMetricValueStyle(19.sp, 26.sp),
+                        color = colors.onSurface)
+                }
+                Text(group.title, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+        } }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadQueueSummary(
-    chapters: Int, queue: State<DownloadQueueSnapshot>, works: Int, searching: Boolean, enabled: Boolean,
+    chapters: Int, queue: State<DownloadQueueSnapshot>, works: Int, searching: Boolean,
+    filter: DownloadFilter, onFilter: (DownloadFilter) -> Unit, enabled: Boolean,
     paused: Int, failed: Int, saved: Int,
     transfers: List<DownloadEntry>, pausable: List<DownloadEntry>, resumable: List<DownloadEntry>, retryable: List<DownloadEntry>,
     onPause: () -> Unit, onResume: () -> Unit, onRetry: () -> Unit,
@@ -2292,26 +2562,18 @@ private fun DownloadQueueSummary(
             Text(mangaNumberText("$works 部 · $chapters 话"), style = MaterialTheme.typography.labelMedium,
                 color = colors.onSurfaceVariant)
         }
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            listOf(Triple(running, "进行中", DownloadStatus.RUNNING), Triple(queued, "排队", DownloadStatus.QUEUED),
-                Triple(waiting, "等待恢复", DownloadStatus.WAITING),
-                Triple(paused, "暂停", DownloadStatus.PAUSED), Triple(failed, "失败", DownloadStatus.FAILED),
-                Triple(saved, "已保存", DownloadStatus.COMPLETED)).forEach { (count, name, phase) ->
-                if (count > 0) key(phase) {
-                    Row(Modifier.semantics(mergeDescendants = true) { contentDescription = "$name $count 话" },
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        MotionSwap(count, Modifier.alignByBaseline()) { shown ->
-                            Text(mangaNumberText(shown.toString()), style = mangaMetricValueStyle(21.sp, 28.sp),
-                                color = if (phase == DownloadStatus.FAILED || phase == DownloadStatus.RUNNING)
-                                    downloadStatusColor(phase) else colors.onSurface)
-                        }
-                        Text(name, Modifier.alignByBaseline(), style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant)
-                    }
-                }
-            }
+        val phases = remember(running, queued, waiting, paused, failed, saved) {
+            listOf(
+                DownloadGroupCount(DownloadStatus.COMPLETED, saved, "已保存", DownloadFilter.SAVED),
+                DownloadGroupCount(DownloadStatus.RUNNING, running, "进行中", DownloadFilter.ACTIVE),
+                DownloadGroupCount(DownloadStatus.QUEUED, queued, "排队", DownloadFilter.ACTIVE),
+                DownloadGroupCount(DownloadStatus.WAITING, waiting, "等待", DownloadFilter.ACTIVE),
+                DownloadGroupCount(DownloadStatus.PAUSED, paused, "暂停", DownloadFilter.PAUSED),
+                DownloadGroupCount(DownloadStatus.FAILED, failed, "失败", DownloadFilter.FAILED),
+            ).filter { it.count > 0 }
         }
+        if (filter != DownloadFilter.FAILED && filter != DownloadFilter.PAUSED)
+            DownloadBreakdown(phases, chapters, filter, enabled, onFilter)
         // Pause, resume and retry operate on disjoint snapshots. Mixed queues keep all applicable actions.
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
             val action: @Composable (String, List<DownloadEntry>, () -> Unit) -> Unit = { label, targets, click ->
@@ -2362,12 +2624,70 @@ private fun LocalImportChoice(
 
 private data class DownloadResumePoint(val entry: DownloadEntry, val label: String)
 
+// No cover requests or history scans per row. The ordinary reader still owns offsets and panel restoration.
+private fun offlineResumePoints(
+    completed: List<DownloadEntry>, history: Map<String, ReadingProgress>,
+): List<DownloadResumePoint> {
+    if (history.isEmpty()) return emptyList()
+    return completed.asSequence().filter { entry ->
+        entry.totalPages > 0 && entry.completedPages == entry.totalPages &&
+            resumePageNumber(entry, history[entry.manga.id]) != null
+    }.distinctBy { it.manga.id }.sortedByDescending { history.getValue(it.manga.id).updatedAt }
+        .take(6).map { entry ->
+            val page = history.getValue(entry.manga.id).pageIndex + 1
+            DownloadResumePoint(entry, "${entry.chapter.title} · 第 $page 页")
+        }.toList()
+}
+
+@Composable
+private fun OfflineResumeShelf(
+    points: List<DownloadResumePoint>, enabled: Boolean, modifier: Modifier, onRead: (DownloadEntry) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    BoxWithConstraints(modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+        val width = (if (points.size == 1) maxWidth else maxWidth * .90f).coerceAtMost(326.dp * scale)
+        LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(points, key = { it.entry.id }) { point ->
+                val entry = point.entry
+                key(DownloadRunIdentity(entry)) {
+                    val interaction = remember { MutableInteractionSource() }
+                    Row(Modifier.width(width).clip(RoundedCornerShape(16.dp))
+                        .clickable(enabled = enabled, role = Role.Button, interactionSource = interaction,
+                            indication = null, onClickLabel = "继续阅读 ${entry.manga.title}", onClick = { onRead(entry) })
+                        .motionPress(interaction, enabled = enabled, pressedScale = .985f)
+                        .background(colors.primaryContainer.copy(alpha = .72f))
+                        .padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("离线续读", style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                            Text(entry.manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
+                                style = MaterialTheme.typography.titleMedium, color = colors.onSurface,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(mangaNumberText(point.label), style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(Icons.Outlined.PlayArrow, null, Modifier.size(22.dp), tint = colors.primary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun resumePageNumber(entry: DownloadEntry, history: ReadingProgress?): Int? {
+    if (history == null || history.manga.id != entry.manga.id || history.manga.sourceId != entry.manga.sourceId ||
+        entry.chapter.id != history.chapterId || history.pageIndex !in 0 until history.pageCount ||
+        entry.totalPages > 0 && history.pageIndex >= entry.totalPages) return null
+    return history.pageIndex + 1
+}
+
 private fun downloadResumePoint(entries: List<DownloadEntry>, history: ReadingProgress?): DownloadResumePoint? {
     if (history == null) return null
     val entry = entries.firstOrNull {
         it.manga.id == history.manga.id && it.manga.sourceId == history.manga.sourceId && it.chapter.id == history.chapterId
     } ?: return null
-    val page = if (history.pageIndex in 0 until history.pageCount) " · 第 ${history.pageIndex + 1} 页" else ""
+    val page = resumePageNumber(entry, history)?.let { " · 第 $it 页" }.orEmpty()
     return DownloadResumePoint(entry, "上次读到 ${entry.chapter.title}$page")
 }
 
@@ -2484,13 +2804,28 @@ private fun DesktopDownloadChapterPane(
         if (inspection == null && canFind && !managing) {
             DisposableEffect(workId) { onDispose { onFindFocus(false) } }
             val firstMatch = visible?.firstOrNull()?.takeIf { !managing && search.isNotEmpty() }
-            ChapterSearchField(query, { query = it }, fieldRequest, findActive && !managing,
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-                    .chapterSearchEscape(findActive && !managing && query.isNotEmpty()) { query = "" }
-                    .onFocusChanged { onFindFocus(it.hasFocus) }.focusGroup(),
-                openMatchKey = firstMatch?.let { filter to DownloadRunIdentity(it) },
-                onOpenMatch = firstMatch?.let { entry -> { if (query.trim() == search) inspect(entry) } },
-                showFindShortcut = true, acceptNumpadEnter = true)
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                ChapterSearchField(query, { query = it }, fieldRequest, findActive && !managing,
+                    modifier = Modifier.weight(1f)
+                        .chapterSearchEscape(findActive && !managing && query.isNotEmpty()) { query = "" }
+                        .onFocusChanged { onFindFocus(it.hasFocus) }.focusGroup(),
+                    openMatchKey = firstMatch?.let { filter to DownloadRunIdentity(it) },
+                    onOpenMatch = firstMatch?.let { entry -> { if (query.trim() == search) inspect(entry) } },
+                    showFindShortcut = true, acceptNumpadEnter = true)
+                if (resume != null && search.isEmpty()) key(DownloadRunIdentity(resume.entry), findActive) {
+                    val locate = rememberCoroutineScope()
+                    val motion = LocalMotionEnabled.current
+                    MotionIconButton(enabled = findActive, modifier = Modifier.size(48.dp),
+                        tooltip = "定位上次阅读", onClick = {
+                            val index = entries.indexOfFirst { it.id == resume.entry.id }
+                            if (index >= 0) locate.launch {
+                                if (motion) scroll.animateScrollToItem(index) else scroll.scrollToItem(index)
+                            }
+                        }) {
+                        Icon(Icons.Outlined.MyLocation, "定位上次阅读", Modifier.size(18.dp))
+                    }
+                }
+            }
         }
         if (alignedColumns && inspection == null) {
             Row(Modifier.fillMaxWidth().padding(start = 13.dp, end = 4.dp, top = 14.dp, bottom = 6.dp),
@@ -2516,7 +2851,7 @@ private fun DesktopDownloadChapterPane(
                             onRemove = { onRemove(entry) }, active = active, onInspect = ::inspect,
                             statusFocus = statusFocus.takeIf { taskAnchor?.matches(entry) == true },
                             enhancementTasks = enhancementTasks, alignedStatus = alignedColumns,
-                            onContextSelect = onContextSelect)
+                            onContextSelect = onContextSelect, resumePage = resumePageNumber(entry, history))
                     }
                 }
                 DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd))
@@ -2529,6 +2864,7 @@ private fun DesktopDownloadChapterPane(
 @Composable
 private fun LocalImportDetailsDialog(
     pending: PendingLocalImport?,
+    localBooks: Map<String, List<DownloadEntry>>,
     busy: Boolean,
     error: String?,
     backdrop: HazeState,
@@ -2539,11 +2875,20 @@ private fun LocalImportDetailsDialog(
     var retained by remember { mutableStateOf(pending) }
     SideEffect { if (pending != null) retained = pending }
     val displayed = pending ?: retained ?: return
-    var mangaTitle by remember(displayed.source) { mutableStateOf(displayed.mangaTitle) }
-    var chapterTitle by remember(displayed.source) { mutableStateOf(displayed.chapterTitle) }
-    var showStorageNote by remember(displayed.source) { mutableStateOf(false) }
+    var mangaTitle by remember(displayed.owner) { mutableStateOf(displayed.mangaTitle.take(120)) }
+    var chapterTitle by remember(displayed.owner) { mutableStateOf(displayed.chapterTitle) }
+    var showStorageNote by remember(displayed.owner) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
+    val normalizedTitle = mangaTitle.trim().take(120).lowercase()
+    val existing = localBooks[normalizedTitle].orEmpty()
+    val titles = remember(existing) { existing.mapTo(mutableSetOf()) { it.chapter.title.trim().lowercase() } }
+    val duplicate = chapterTitle.trim().lowercase() in titles
+    val suggestedChapter = remember(existing, titles) {
+        var number = (existing.maxOfOrNull { it.chapter.index } ?: -1) + 2
+        while ("第 $number 话" in titles) number++
+        "第 $number 话"
+    }
     val sourceIcon = when (displayed.source) {
         is LocalImportSource.Archive -> Icons.Outlined.Inventory2
         is LocalImportSource.Pdf -> Icons.Outlined.PictureAsPdf
@@ -2586,6 +2931,22 @@ private fun LocalImportDetailsDialog(
                     onAction = { focus.moveFocus(FocusDirection.Next) })
                 LocalImportNameField("章节", chapterTitle, !busy, ImeAction.Done,
                     onChange = { chapterTitle = it.take(120) }, onAction = ::submit)
+                if (existing.isNotEmpty()) {
+                    Text(mangaNumberText(if (duplicate) "本书已有同名章节，继续导入将另存一话。"
+                        else "将追加到《${existing.first().manga.title}》 · 已有 ${existing.size} 话"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (duplicate) colors.error else colors.onSurfaceVariant)
+                    if (chapterTitle != suggestedChapter) TextButton(
+                        enabled = !busy && pending != null, modifier = Modifier.heightIn(min = 48.dp),
+                        onClick = { chapterTitle = suggestedChapter },
+                    ) { Text(mangaNumberText("填入「$suggestedChapter」")) }
+                } else if (localBooks.isNotEmpty()) {
+                    val latest = localBooks.values.first().first().manga.title
+                    TextButton(enabled = !busy && pending != null, modifier = Modifier.heightIn(min = 48.dp),
+                        onClick = { mangaTitle = latest }) {
+                        Text("沿用上次书名 · $latest", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 if (!allowed) Text("本地导入保存在普通分区",
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 if (error != null) Text(error, style = MaterialTheme.typography.bodySmall, color = colors.error)
@@ -2604,7 +2965,13 @@ private fun LocalImportDetailsDialog(
                             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = colors.onSurfaceVariant)
                             Spacer(Modifier.width(8.dp))
                         }
-                        Text(if (busy) "正在导入" else if (error != null) "重试" else "导入")
+                        MotionSwap(when {
+                            busy -> "正在导入"
+                            error != null -> "重试"
+                            duplicate -> "另存一话"
+                            existing.isNotEmpty() -> "追加章节"
+                            else -> "导入"
+                        }, scaleContent = false) { Text(it) }
                     }
                 }
                 if (showStorageNote) Text(if (displayed.source is LocalImportSource.Pdf)
@@ -2670,7 +3037,7 @@ private fun DownloadTargetScope.removalPrompt(): ActionPrompt {
         append("。将移除任务和离线文件")
         if (bytes > 0L) append("，其中原图约 ${downloadBytes(bytes)}")
         append("。阅读记录和收藏保留。")
-        if (imported > 0) append("其中 $imported 话来自本地导入，原文件保留。")
+        if (imported > 0) append("其中 $imported 话来自本地导入，请确认仍有可用的原文件。")
     }
     return ActionPrompt(title = "删除 ${targets.size} 话下载？", subject = subject, message = detail)
 }

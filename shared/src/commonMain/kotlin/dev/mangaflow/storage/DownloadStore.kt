@@ -78,6 +78,8 @@ enum class DownloadCommandResult { ACCEPTED, SAVED, FAILED, CANCELLED, CHANGED }
 
 enum class DownloadStatus { QUEUED, RUNNING, WAITING, PAUSED, COMPLETED, FAILED }
 
+internal data class OfflineFileReport(val pages: Int, val missing: Int, val examples: List<Int>)
+
 data class DownloadEntry(
     val id: String,
     val manga: Manga,
@@ -363,6 +365,57 @@ class DownloadStore private constructor(context: Context) {
                     publish(id)
                 }
             }
+        }
+    }
+
+    /** An explicit, cancelable file/header check. Never fetch data, prune partials or infer page order. */
+    internal suspend fun checkOfflineFiles(expected: DownloadEntry, markMissing: Boolean): OfflineFileReport? = withContext(Dispatchers.IO) {
+        awaitReady()
+        val id = expected.id
+        validationLocks.getOrPut(id) { Mutex() }.withLock {
+            val snapshot = synchronized(lock) {
+                records[id]?.takeIf { record ->
+                    record.generation == expected.progress.generation && record.entry.createdAt == expected.createdAt &&
+                        record.entry.manga.id == expected.manga.id && record.entry.manga.sourceId == expected.manga.sourceId &&
+                        record.entry.chapter.id == expected.chapter.id && record.entry.status == expected.status &&
+                        record.entry.status !in ACTIVE_STATUSES
+                }
+            } ?: return@withLock null
+            if (markMissing && (snapshot.entry.status != DownloadStatus.COMPLETED ||
+                    snapshot.entry.manga.sourceUrl == LOCAL_SOURCE_URL)) return@withLock null
+            val examples = mutableListOf<Int>()
+            val present = if (markMissing) mutableSetOf<Int>() else null
+            var bytes = 0L
+            var missing = 0
+            for (index in snapshot.pages.indices) {
+                currentCoroutineContext().ensureActive()
+                if (index % 32 == 0 && synchronized(lock) { records[id] !== snapshot }) return@withLock null
+                val file = readablePageFile(snapshot, index, pageFile(id, index))
+                if (file == null) {
+                    missing++
+                    if (examples.size < 5) examples.add(index + 1)
+                } else if (present != null) {
+                    present.add(index)
+                    bytes += file.bytes
+                }
+            }
+            // Only an explicit second action may demote a stale completion. Recheck every page first.
+            val request = currentCoroutineContext()
+            synchronized(lock) {
+                request.ensureActive()
+                if (records[id] !== snapshot) return@withLock null
+                if (present != null && missing > 0) {
+                    if (id in writers || pageTransfers.keys.any { it.id == id }) return@withLock null
+                    save(snapshot.copy(entry = snapshot.entry.copy(
+                        status = DownloadStatus.FAILED, completedPages = present.size, downloadedBytes = bytes,
+                        progress = snapshot.entry.progress.copy(failureReason = DownloadFailureReason.IMAGE),
+                        error = "有 $missing 页缺失或图片不可读，可重试补齐。已保留其余原图。",
+                    )))
+                    availablePages[id] = present
+                    validatedGenerations[id] = snapshot.generation
+                }
+            }
+            OfflineFileReport(snapshot.pages.size, missing, examples)
         }
     }
 

@@ -106,6 +106,8 @@ internal fun isReaderAdmissionDeferred(failure: Throwable): Boolean {
     return false
 }
 
+private val readerStorageFull = Regex("(?i)ENOSPC|no space left|disk full|磁盘空间不足|存储空间不足")
+
 /** An optional budget, cancellation or foreground promotion says nothing about source health. */
 internal fun isReaderPrefetchFailure(failure: Throwable): Boolean {
     var cause: Throwable? = failure
@@ -115,7 +117,7 @@ internal fun isReaderPrefetchFailure(failure: Throwable): Boolean {
             current is ExperienceAdmissionDeferred || current is OutOfMemoryError || current is DownloadRouteException ||
             current is ScriptImageRefreshRequired || current is JmImageRefreshRequired || current is DownloadStorageException) return false
         if (current is PrefetchImageInactivityException && !current.sourceFailure) return false
-        if (Regex("(?i)ENOSPC|no space left|disk full|磁盘空间不足|存储空间不足").containsMatchIn(current.message.orEmpty())) return false
+        if (readerStorageFull.containsMatchIn(current.message.orEmpty())) return false
         cause = current.cause
     }
     return true
@@ -258,6 +260,15 @@ internal const val LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE = "本地原图不可用�
 internal fun readerPageErrorLabel(raw: String): String = when {
     raw == LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE -> raw
     raw == "已停止等待" -> raw
+    // A transport error can already have been reduced to a safe caption. Preserve
+    // that diagnosis through the second pass, without exposing arbitrary messages.
+    raw == "来源暂时限制访问" || raw == "图片地址可能已失效" || raw == "安全连接未能建立" ||
+        raw == "暂时无法连接来源" || raw == "准备资源等待超时" || raw == "资源暂缓" ||
+        raw == "图片线路暂不可用，重试本页" || raw == "图片清单已更新，请重新打开本章" ||
+        raw == "本机文件暂时无法读取" -> raw
+    readerStorageFull.containsMatchIn(raw) -> "本机存储空间不足"
+    raw.contains("登录") || raw.contains("unauthorized", true) -> "来源要求登录"
+    raw.contains("验证码") || raw.contains("人机验证") || raw.contains("captcha", true) -> "来源要求人机验证"
     raw.contains("准备等待超时") || raw.contains("资源等待超时") -> "准备资源等待超时"
     raw.contains("等待下载资源") || raw.contains("资源保护暂缓") || raw.contains("内存保护暂缓") -> "资源暂缓"
     raw.contains("timeout", true) || raw.contains("timed out", true) || raw.contains("超时") -> "连接超时"
@@ -319,13 +330,15 @@ internal fun ReaderImageRecovery(
     onRepairPage: (() -> Unit)? = null,
 ) {
     // Multiple editions from one provider must be selected explicitly, not guessed.
-    val sourceGroups = remember(alternatives) { alternatives.groupBy { it.sourceId }.values }
-    val direct = remember(sourceGroups, index) {
-        if (index == null) sourceGroups.mapNotNull { it.singleOrNull() }.take(2)
-        else alternatives.take(2) // Opens explicit artwork confirmation; it does not choose a whole-source edition.
+    val expanded = !pending || slow
+    val direct = remember(alternatives, index, expanded) {
+        when {
+            !expanded -> emptyList()
+            index != null -> alternatives.take(2) // Opens explicit artwork confirmation.
+            else -> alternatives.groupBy { it.sourceId }.values.mapNotNull { it.singleOrNull() }.take(2)
+        }
     }
     val hasMore = alternatives.size > direct.size
-    val expanded = !pending || slow
     val desktop = platformKind == PlatformKind.DESKTOP
     var moreAnchor by remember { mutableStateOf<Rect?>(null) }
     Column(modifier.widthIn(max = if (desktop) 420.dp else 300.dp)
@@ -376,14 +389,14 @@ internal fun ReaderImageRecovery(
                     Spacer(Modifier.width(5.dp))
                     Text("补此页", fontSize = 12.sp, color = foreground)
                 }
-            MotionTextButton(onClick = onControls) {
+            MotionTextButton(onClick = onControls, modifier = if (desktop) Modifier else Modifier.size(48.dp)) {
                 Icon(Icons.Outlined.Tune, if (desktop) null else "显示阅读工具", Modifier.size(16.dp), tint = foreground)
                 if (desktop) {
                     Spacer(Modifier.width(5.dp))
                     Text("阅读工具", fontSize = 12.sp, color = foreground)
                 }
             }
-            if (pending) MotionTextButton(onClick = onStop) {
+            if (pending) MotionTextButton(onClick = onStop, modifier = if (desktop) Modifier else Modifier.size(48.dp)) {
                 Icon(Icons.Outlined.Close, if (desktop) null else "停止等待", Modifier.size(16.dp), tint = foreground.copy(alpha = .65f))
                 if (desktop) {
                     Spacer(Modifier.width(5.dp))

@@ -7,6 +7,8 @@ import dev.mangaflow.platform.*
 import dev.mangaflow.ui.platform.*
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -87,6 +89,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -101,6 +104,7 @@ import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -133,6 +137,8 @@ private class ReadingCalendar(activity: List<ReadingActivity>, today: LocalDate)
             runCatching { LocalDate.parse(key) }.getOrNull()?.takeIf { it <= today && it.toString() == key }
         }.sorted()
     }
+
+    val validDays = dates.mapTo(mutableSetOf()) { it.toString() }
 
     fun adjacent(day: LocalDate, start: LocalDate, previous: Boolean): LocalDate? {
         val hit = dates.binarySearch(day)
@@ -169,7 +175,7 @@ private class ReadingCalendar(activity: List<ReadingActivity>, today: LocalDate)
     }
 }
 
-private data class RankedWork(val entry: ReadingActivity, val duration: Long)
+private data class RankedWork(val entry: ReadingActivity, val duration: Long, val readingDays: Int)
 
 private data class ReadingHighlights(val active: Int, val longest: Int, val peak: LocalDate?, val peakMillis: Long)
 
@@ -197,27 +203,41 @@ internal fun ReadingStatsSheet(
     // A hover only previews the cell. An explicit date selection owns both totals and ranking.
     var focusedDay by remember(period, rangeStart, today) { mutableStateOf<LocalDate?>(null) }
     var showPeakRanking by remember(period, rangeStart, today) { mutableStateOf(false) }
+    var weekdayChart by remember(period, rangeStart, today) { mutableStateOf(false) }
     val day = focusedDay
     val rangeLabel = if (day != null) readingHistoryDay(day, today) else period.label
     val since = (day ?: rangeStart).toString()
     val until = (day ?: today).toString()
-    val ordered = remember(activity, period, day, since, until) {
+    val durationRank = remember(calendarData, period, day, since, until) {
         val rows = mutableListOf<RankedWork>()
         for (entry in activity) {
-            val duration = when {
-                day != null || period == ReadingPeriod.DAY -> entry.days[since] ?: 0L
-                period == ReadingPeriod.ALL -> entry.totalMillis
-                else -> entry.days.entries.sumOf { if (it.key >= since && it.key <= until) it.value else 0L }
+            var count = 0
+            val duration = if (day != null || period == ReadingPeriod.DAY) {
+                (entry.days[since] ?: 0L).also { if (it > 0) count = 1 }
+            } else {
+                var dated = 0L
+                for ((stamp, amount) in entry.days) {
+                    if (amount <= 0L || stamp < since || stamp > until || stamp !in calendarData.validDays) continue
+                    dated += amount.coerceAtMost(Long.MAX_VALUE - dated)
+                    count++
+                }
+                if (period == ReadingPeriod.ALL) entry.totalMillis else dated
             }
-            if (duration > 0L) rows.add(RankedWork(entry, duration))
+            if (duration > 0L) rows.add(RankedWork(entry, duration, count))
         }
         rows.apply {
             sortWith(compareByDescending<RankedWork> { it.duration }.thenByDescending { it.entry.lastReadAt })
         }
     }
-    val visibleTotal = remember(ordered) { ordered.sumOf { it.duration } }
+    val visibleTotal = remember(durationRank) { durationRank.sumOf { it.duration } }
     val highlights = remember(calendarData, rangeStart) { calendarData.highlights(rangeStart) }
     val activeDays = if (day == null) highlights.active else if (visibleTotal > 0L) 1 else 0
+    var preferDays by remember { mutableStateOf(false) }
+    val offerDayRanking = activeDays > 1 && durationRank.size > 1 && durationRank.any { it.readingDays > 0 }
+    val byDays = offerDayRanking && preferDays
+    val ordered = if (byDays) remember(durationRank) {
+        durationRank.filter { it.readingDays > 0 }.sortedByDescending { it.readingDays }
+    } else durationRank
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     val rankMeasurer = rememberTextMeasurer()
@@ -280,7 +300,7 @@ internal fun ReadingStatsSheet(
                 fontSize = 12.sp, muted = colors.onSurfaceVariant)
         }
         val summary: @Composable () -> Unit = {
-            ReadingTimeSummary(visibleTotal, activeDays, ordered.size,
+            ReadingTimeSummary(visibleTotal, activeDays, durationRank.size,
                 rangeLabel, longest = highlights.longest.takeIf { day == null && it >= 2 },
                 average = if (day == null && period != ReadingPeriod.ALL && period != ReadingPeriod.DAY)
                     visibleTotal / (daysBetween(rangeStart, today) + 1L) else null)
@@ -298,7 +318,14 @@ internal fun ReadingStatsSheet(
             Text(if (rangeStart == today) "今天" else "${formatUiDate(rangeStart, format)} – ${formatUiDate(today, format)}",
                 color = colors.onSurfaceVariant, fontSize = 11.sp,
                 modifier = Modifier.padding(bottom = 8.dp))
-            ReadingHeatmap(calendarData, rangeStart, today, day) { date ->
+            val offerWeekdays = daysBetween(rangeStart, today) >= 7L && highlights.active > 1 && day == null
+            if (offerWeekdays) MotionTabs(if (weekdayChart) 1 else 0, listOf("阅读日历", "按星期看"),
+                { weekdayChart = it == 1 }, Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                treatment = MotionTabTreatment.Soft, controlHeight = 48.dp)
+            if (offerWeekdays && weekdayChart) ReadingWeekdays(calendarData, rangeStart, today) { date ->
+                focusedDay = date
+                showPeakRanking = true
+            } else ReadingHeatmap(calendarData, rangeStart, today, day) { date ->
                 if (rangeStart < today) {
                     showPeakRanking = false
                     focusedDay = date
@@ -329,6 +356,11 @@ internal fun ReadingStatsSheet(
                     }
                 }
             }
+            if (offerDayRanking) item(key = "ranking-choice") {
+                MotionTabs(if (byDays) 1 else 0, listOf("阅读时长", "阅读天数"), { preferDays = it == 1 },
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                    treatment = MotionTabTreatment.Underline, controlHeight = 48.dp)
+            }
             if (ordered.isEmpty()) item(key = "empty") {
                 Row(Modifier.fillMaxWidth().padding(vertical = 24.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -347,8 +379,10 @@ internal fun ReadingStatsSheet(
                 "rank:${book.sourceId.length}:${book.sourceId}${book.id}"
             }, contentType = { _, _ -> "time-row" }) { index, row ->
                 val (entry, duration) = row
-                val share = if (visibleTotal > 0L) (duration.toDouble() / visibleTotal).toFloat().coerceIn(0f, 1f) else 0f
+                val share = if (byDays) row.readingDays.toFloat() / activeDays
+                    else if (visibleTotal > 0L) (duration.toDouble() / visibleTotal).toFloat().coerceIn(0f, 1f) else 0f
                 ReadingTimeRow(entry, duration, share, index + 1, rankGutter, today, day != null, repository,
+                    dayCount = row.readingDays.takeIf { byDays },
                     onJournal = if (entry.days.isEmpty()) null else ({
                         journalBook = entry.manga.sourceId to entry.manga.id
                     })) {
@@ -448,6 +482,89 @@ private fun ReadingPeak(date: LocalDate, today: LocalDate, millis: Long, onSelec
                     color = colors.onSecondaryContainer)
             }
             Text("看排行", style = MaterialTheme.typography.labelLarge, color = colors.onSecondaryContainer)
+        }
+    }
+}
+
+private data class WeekdayReading(val days: Int, val millis: Long, val latest: LocalDate?)
+
+@Composable
+private fun ReadingWeekdays(calendar: ReadingCalendar, start: LocalDate, today: LocalDate, onDay: (LocalDate) -> Unit) {
+    val weekdays = remember(calendar, start) {
+        val totals = MutableList(7) { WeekdayReading(0, 0L, null) }
+        for (date in calendar.dates) {
+            if (date < start) continue
+            val index = date.dayOfWeek.isoDayNumber - 1
+            val previous = totals[index]
+            val duration = calendar.millis.getValue(date.toString())
+            totals[index] = WeekdayReading(previous.days + 1,
+                previous.millis + duration.coerceAtMost(Long.MAX_VALUE - previous.millis), date)
+        }
+        totals
+    }
+    val names = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+    val peak = weekdays.indices.maxByOrNull { weekdays[it].millis } ?: 0
+    val maximum = weekdays[peak].millis.coerceAtLeast(1L)
+    var picked by remember(start, today) { mutableIntStateOf(-1) }
+    val choice = picked.takeIf { it in weekdays.indices && weekdays[it].days > 0 } ?: peak
+    val colors = MaterialTheme.colorScheme
+    val access = LocalPlatformAccessibilityPreferences.current
+    val feedback = rememberFeelFeedback()
+    val motion = LocalMotionEnabled.current
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val cell = maxOf(48.dp, 36.dp * scale, maxWidth / 7f)
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            weekdays.forEachIndexed { index, reading ->
+                val chosen = choice == index
+                val interaction = remember { MutableInteractionSource() }
+                val ink = animateFloatAsState(if (chosen) 1f else 0f,
+                    if (motion) tween(MangaMotion.Quick) else snap(), label = "weekday")
+                val label = names[index]
+                Column(Modifier.width(cell).clip(RoundedCornerShape(10.dp))
+                    .clickable(interactionSource = interaction, indication = null, enabled = reading.days > 0,
+                        role = androidx.compose.ui.semantics.Role.RadioButton, onClick = {
+                            if (!chosen) {
+                                picked = index
+                                feedback.perform(FeelEvent.Selection)
+                            }
+                        })
+                    .semantics(mergeDescendants = true) {
+                        selected = chosen
+                        stateDescription = "读过 ${reading.days} 天，共 ${readingDuration(reading.millis)}"
+                    }
+                    .motionPress(interaction, enabled = reading.days > 0, pressedScale = .96f)
+                    .padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Canvas(Modifier.width(18.dp).height(86.dp)) {
+                        val radius = CornerRadius(5.dp.toPx())
+                        drawRoundRect(colors.surfaceVariant, cornerRadius = radius)
+                        if (reading.millis > 0L) {
+                            val height = size.height * (reading.millis.toDouble() / maximum).toFloat()
+                            val muted = if (access.increaseContrast) colors.onSurfaceVariant else
+                                lerp(colors.surface, colors.primary, .42f)
+                            drawRoundRect(lerp(muted, colors.primary, ink.value),
+                                Offset(0f, size.height - height), Size(size.width, height), radius)
+                        }
+                    }
+                    Text(label, color = if (chosen) colors.primary else colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (chosen) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+    }
+    val selectedDay = weekdays[choice].latest
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        MotionSwap(choice, scaleContent = false) { index ->
+            val value = weekdays[index]
+            Text(mangaNumberText("${names[index]} · 读过 ${value.days} 天 · 共 ${readingDuration(value.millis)}"),
+                style = MaterialTheme.typography.titleSmall)
+        }
+        if (selectedDay != null) MotionTextButton(onClick = { onDay(selectedDay) },
+            modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
+            Text("最近一次 · ${readingHistoryDay(selectedDay, today)}排行")
+            Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 6.dp).size(16.dp))
         }
     }
 }
@@ -778,16 +895,21 @@ private fun ReadingTimeRow(
     today: LocalDate,
     singleDay: Boolean,
     repository: MangaRepository,
+    dayCount: Int?,
     onJournal: (() -> Unit)?,
     onOpen: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val interactions = remember(entry.manga.id) { MutableInteractionSource() }
+    val fill = animateFloatAsState(share, if (LocalMotionEnabled.current) tween(MangaMotion.Content) else snap(),
+        label = "rank-fraction")
     val shareLabel = if (share > 0f && share < .01f) "不足1%" else "${(share * 100f).roundToInt()}%"
     Row(Modifier.fillMaxWidth()
         .clickable(interactionSource = interactions, indication = null,
             onClickLabel = "打开作品 ${entry.manga.title}", onClick = onOpen)
-        .semantics(mergeDescendants = true) { stateDescription = "占所选时段阅读时间 $shareLabel" }
+        .semantics(mergeDescendants = true) {
+            stateDescription = if (dayCount != null) "占所选时段活跃日的 $shareLabel" else "占所选时段阅读时间 $shareLabel"
+        }
         .motionPress(interactions, pressedScale = .99f).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(rank.toString(), style = mangaMetricValueStyle(), color = colors.onSurfaceVariant,
@@ -800,7 +922,8 @@ private fun ReadingTimeRow(
                 Text(entry.manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = colors.onSurface,
                     fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f))
-                Text(mangaNumberText(readingDuration(duration)), color = colors.onSurface, fontSize = 12.sp,
+                Text(mangaNumberText(if (dayCount == null) readingDuration(duration) else "$dayCount 天"),
+                    color = colors.onSurface, fontSize = 12.sp,
                     fontWeight = FontWeight.Medium, maxLines = 1)
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -808,10 +931,15 @@ private fun ReadingTimeRow(
                 Canvas(Modifier.weight(1f).height(3.dp)) {
                     val radius = CornerRadius(size.height * .5f)
                     drawRoundRect(colors.onSurface.copy(alpha = .055f), cornerRadius = radius)
-                    if (share > 0f) drawRoundRect(colors.primary.copy(alpha = .38f),
-                        size = Size(size.width * share, size.height), cornerRadius = radius)
+                    val extent = fill.value.coerceIn(0f, 1f)
+                    if (extent > 0f) drawRoundRect(colors.primary.copy(alpha = .54f),
+                        size = Size(size.width * extent, size.height), cornerRadius = radius)
                 }
-                Text(if (singleDay) shareLabel else lastReadLabel(entry.lastReadAt, today), color = colors.onSurfaceVariant,
+                Text(when {
+                    dayCount != null -> readingDuration(duration)
+                    singleDay -> shareLabel
+                    else -> lastReadLabel(entry.lastReadAt, today)
+                }, color = colors.onSurfaceVariant,
                     fontSize = 10.sp, lineHeight = 14.sp, maxLines = 1)
             }
         }

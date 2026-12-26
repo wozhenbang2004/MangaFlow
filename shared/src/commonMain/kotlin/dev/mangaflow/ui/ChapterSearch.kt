@@ -60,7 +60,7 @@ private val chapterSearchSpaces = Regex("""\s+""")
 private val chapterSearchRange = Regex(
     """(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*([话章回卷册集期]?)(?:\s*[-~至–—]\s*(?:第\s*)?([0-9]+(?:\.[0-9]+)?)\s*([话章回卷册集期]?))?""",
 )
-private const val chapterSearchHint = "标题、12-20 或第2卷至第4卷"
+private const val chapterSearchHint = "查标题、分组或 12-20、23"
 private val leadingChapterNumber = Regex(
     """^(?:第\s*|(?:vol(?:ume)?|ch(?:apter)?|ep(?:isode)?)\.?\s*|#)?([0-9]+(?:\.[0-9]+)?)(?=$|[话章回卷册集期\s:·、(])""",
 )
@@ -153,11 +153,22 @@ private class ChapterSearchIndex(chapters: List<Chapter>, context: CoroutineCont
             }
         }
         val terms = normalized.split(chapterSearchSpaces).filter(String::isNotBlank).distinct()
-        val numbers = terms.filter(chapterSearchNumbers::matches).map { it.chapterNumberKey() }
-        val words = terms.filterNot(chapterSearchNumbers::matches)
+        // A range may narrow a group or title. Repeated range terms are alternatives,
+        // other keywords keep their AND semantics. Keep literal hyphenated names intact.
+        val parts = if (terms.size > 1) terms.mapNotNull { word ->
+            chapterIntervals(word)?.let { word to it }
+        } else emptyList()
+        val filters = if (parts.isEmpty()) terms else terms - parts.map { it.first }.toSet()
+        val numbers = filters.filter(chapterSearchNumbers::matches).map { it.chapterNumberKey() }
+        val words = filters.filterNot(chapterSearchNumbers::matches)
+        val intervals = if (parts.isEmpty()) null else chapterIntervals(parts.joinToString(",") { it.first })
         return rows.mapIndexedNotNull { i, entry ->
             if (i % 64 == 0) context.ensureActive()
-            entry.chapter.takeIf { entry.numbers.containsAll(numbers) && words.all { it in entry.title || it in entry.group } }
+            val number = entry.ordinal
+            val inRange = intervals == null || number != null && (intervals[null].covers(number) ||
+                entry.unit != null && intervals[entry.unit].covers(number))
+            entry.chapter.takeIf { inRange && entry.numbers.containsAll(numbers) &&
+                words.all { it in entry.title || it in entry.group } }
         }
     }
 }
@@ -254,14 +265,17 @@ internal fun ChapterSearchField(
             decorationBox = { input ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
                     if (query.isEmpty()) Text(if (focused && placeholder == chapterSearchHint)
-                        "12-20、23 · 也可按卷查找" else placeholder,
+                        "例如 番外 1-5 或 第2卷至第4卷" else placeholder,
                         color = colors.onSurfaceVariant, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     input()
                 }
             })
         if (desktop && showFindShortcut && query.isEmpty() && !focused) {
             DesktopShortcutHint("Ctrl+F", Modifier.padding(end = 5.dp))
-        } else if (query.isNotEmpty()) MotionIconButton(onClick = {
+        }
+        if (desktop && showFindShortcut && focused && active && onOpenMatch != null && query.isNotEmpty())
+            DesktopShortcutHint("Enter", Modifier.padding(end = 4.dp))
+        if (query.isNotEmpty()) MotionIconButton(onClick = {
             onQuery("")
             requester.requestFocus()
             if (showKeyboardOnOpen) keyboard?.show()
