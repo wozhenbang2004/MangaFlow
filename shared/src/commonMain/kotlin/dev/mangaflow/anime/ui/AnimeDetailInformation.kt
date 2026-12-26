@@ -77,8 +77,8 @@ internal fun AnimeDetailInformation(
     val currentMetadata by rememberUpdatedState(onMetadata)
     val currentHistory by rememberUpdatedState(onHistory)
     var next by remember(subject.id) { mutableStateOf<(() -> Unit)?>(null) }
-    fun handoff(dismiss: () -> Unit, action: () -> Unit) {
-        if (next != null) return
+    fun handoff(dismiss: () -> Unit, accepts: () -> Boolean, action: () -> Unit) {
+        if (next != null || !accepts()) return
         next = action
         dismiss()
     }
@@ -91,8 +91,8 @@ internal fun AnimeDetailInformation(
     }, backdrop = backdrop, cover = cover, byline = listOfNotNull(provider, facts.takeIf(String::isNotBlank)).joinToString(" · "),
         headerAction = if (onHistory == null) null else ({ dismiss ->
             val accepts = LocalMotionSheetAcceptsCallbacks.current
-            MotionTextButton({ handoff(dismiss) { currentHistory?.invoke() } },
-                enabled = accepts && next == null, modifier = Modifier.heightIn(min = 48.dp)) {
+            MotionTextButton({ handoff(dismiss, accepts) { currentHistory?.invoke() } },
+                enabled = accepts() && next == null, modifier = Modifier.heightIn(min = 48.dp)) {
                 Icon(Icons.Outlined.History, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(5.dp))
                 Text("逐集记录")
@@ -116,14 +116,15 @@ internal fun AnimeDetailInformation(
             }
         }),
         facts = { dismiss ->
-            val accepts = LocalMotionSheetAcceptsCallbacks.current && next == null
+            val sheetActive = LocalMotionSheetAcceptsCallbacks.current
+            val accepts = sheetActive() && next == null
             if (onMetadata != null) {
                 val reference = metadata?.canonicalBangumiId()
                 Text("资料关联", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
                     color = colors.primary)
                 if (reference != null) AnimeQuietLabel("Bangumi #$reference" +
                     if (entry?.nativeMetadata?.canonicalBangumiId() == reference) " · 手动确认" else "")
-                MotionTextButton({ handoff(dismiss) { currentMetadata?.invoke() } }, enabled = accepts,
+                MotionTextButton({ handoff(dismiss, sheetActive) { currentMetadata?.invoke() } }, enabled = accepts,
                     modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
                     Icon(Icons.Outlined.Link, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(5.dp))
@@ -138,7 +139,7 @@ internal fun AnimeDetailInformation(
                     val visible = if (expanded) tags else tags.take(8)
                     visible.forEachIndexed { index, tag ->
                         DetailTag(tag, index, enabled = accepts, largeTouchTarget = true, onClickLabel = "搜索${tag}番剧") {
-                            handoff(dismiss) {
+                            handoff(dismiss, sheetActive) {
                                 val owner = currentTagOwner
                                 if (owner != null && owner.id == tagOwner.id && owner.tags.any { it.trim() == tag })
                                     currentTagAction(owner, tag)
