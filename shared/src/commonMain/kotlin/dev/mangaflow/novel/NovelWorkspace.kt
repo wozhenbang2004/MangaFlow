@@ -154,6 +154,11 @@ internal fun NovelWorkspace(
     homeResumeBookKey: String? = null,
     onHomeResumeConsumed: () -> Unit = {},
     onExitHomeResume: (() -> Unit)? = null,
+    navigationVisible: Boolean = true,
+    requestedDestination: NovelTab? = null,
+    destinationRequest: Int = 0,
+    onDestinationChange: (NovelTab) -> Unit = {},
+    onNestedContentChange: (Boolean) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val saveable = rememberSaveableStateHolder()
@@ -167,6 +172,8 @@ internal fun NovelWorkspace(
     val trackingState by tracking.state.collectAsState()
     var tabName by rememberSaveable { mutableStateOf(NovelTab.DISCOVER.name) }
     val tab = NovelTab.entries.firstOrNull { it.name == tabName } ?: NovelTab.DISCOVER
+    var consumedDestination by rememberSaveable { mutableIntStateOf(0) }
+    val pendingDestination = requestedDestination != null && destinationRequest != 0 && consumedDestination != destinationRequest
     var query by rememberSaveable { mutableStateOf("") }
     var personalQuery by rememberSaveable(tab) { mutableStateOf<String?>(null) }
     var personalFocus by remember { mutableIntStateOf(0) }
@@ -327,7 +334,7 @@ internal fun NovelWorkspace(
         }
     }
 
-    fun open(book: NovelBook, alternatives: List<NovelBook> = emptyList()) {
+    fun openBook(book: NovelBook, alternatives: List<NovelBook> = emptyList()) {
         val matching = (listOf(book) + alternatives).distinctBy(NovelBook::key)
         if (selection?.book?.key != book.key) volumeId = null
         val known = catalogues.values.asSequence().flatMap { it.state.groups.asSequence() }
@@ -343,7 +350,7 @@ internal fun NovelWorkspace(
         val history = library.chapterProgress.firstOrNull { it.book.key == book.key && it.chapter.id == chapter.id }
         val source = origin ?: reading?.takeIf { it.book.key == book.key }?.origin
             ?: if (selection?.book?.key == book.key) NovelReaderOrigin.DIRECTORY else NovelReaderOrigin.LIST
-        if (selection?.book?.key != book.key) open(book)
+        if (selection?.book?.key != book.key) openBook(book)
         volumeId = volumeKey
         reading = NovelReadingTarget(book, volumeKey, chapter, position ?: history?.blockIndex ?: 0,
             requireExactPosition, source)
@@ -381,10 +388,11 @@ internal fun NovelWorkspace(
             browseBack != null -> browseBack?.invoke()
             personalQuery != null -> personalQuery = null
             query.isNotEmpty() -> query = ""
-            tab != NovelTab.DISCOVER -> tabName = NovelTab.DISCOVER.name
+            navigationVisible && tab != NovelTab.DISCOVER -> tabName = NovelTab.DISCOVER.name
         }
     }
 
+    var consumedSearch by rememberSaveable { mutableIntStateOf(0) }
     var consumedBack by remember { mutableIntStateOf(backRequest) }
     LaunchedEffect(backRequest, active) {
         if (active && consumedBack != backRequest) {
@@ -392,17 +400,23 @@ internal fun NovelWorkspace(
             goBack()
         }
     }
+    // Observe child-owned layers in composition, including a blank search field and the source sheet.
+    val bookOpen = reading != null || selection != null
+    val localSurface = bookOpen || browseBack != null || historyConfirmation != null || saveConfirmation != null ||
+        problem != null || discussion != null || trackingBook != null || personalSheet != null ||
+        sourceSheetOwner != null || query.isNotEmpty() || personalQuery != null
+    val destinationReady = !pendingDestination && searchRequest == consumedSearch
+    val findAvailable = when {
+        reading != null -> document != null && !needsRestart
+        selection != null -> detail != null
+        else -> tab.feed == null && personalSheet == null && !importing
+    }
     SideEffect {
         if (active) {
-            val localSurface = historyConfirmation != null || saveConfirmation != null || problem != null ||
-                discussion != null || trackingBook != null || personalSheet != null || sourceSheetOwner != null ||
-                reading != null || selection != null || browseBack != null || query.isNotEmpty() || personalQuery != null
-            onNestedBackChange(localSurface || tab != NovelTab.DISCOVER)
-            onFindAvailable(when {
-                reading != null -> document != null && !needsRestart
-                selection != null -> detail != null
-                else -> tab.feed == null && personalSheet == null && !importing
-            })
+            onNestedBackChange(localSurface || (navigationVisible && tab != NovelTab.DISCOVER))
+            onNestedContentChange(bookOpen)
+            if (destinationReady) onDestinationChange(tab)
+            onFindAvailable(findAvailable)
         }
     }
     var previousFind by remember { mutableIntStateOf(findRequest) }
@@ -412,7 +426,6 @@ internal fun NovelWorkspace(
         }
         previousFind = findRequest
     }
-    var consumedSearch by remember { mutableIntStateOf(searchRequest) }
     LaunchedEffect(searchRequest, active) {
         if (active && searchRequest != consumedSearch) {
             consumedSearch = searchRequest
@@ -465,6 +478,8 @@ internal fun NovelWorkspace(
         }
     }
 
+    val currentDestinationRequest by rememberUpdatedState(destinationRequest)
+    var importOrigin by remember { mutableIntStateOf(0) }
     val importPicker = rememberOpenDocumentPicker { uri ->
         if (uri != null && !importing) {
             importing = true
@@ -472,8 +487,11 @@ internal fun NovelWorkspace(
                 try {
                     val book = services.local.importDocument(uri, "")
                     services.library.setSaved(book, true)
-                    tabName = NovelTab.SHELF.name
-                    open(book)
+                    // A completed import belongs to the shelf even if its owner has navigated away.
+                    if (activeNow && importOrigin == currentDestinationRequest && tabName == NovelTab.SHELF.name &&
+                        selection == null && reading == null && personalSheet == null && personalQuery == null) {
+                        openBook(book)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -489,6 +507,24 @@ internal fun NovelWorkspace(
             tabName = target.name
             query = ""
         }
+    }
+    LaunchedEffect(destinationRequest, requestedDestination, active) {
+        if (!active || !pendingDestination || requestedDestination == null) return@LaunchedEffect
+        consumedDestination = destinationRequest
+        personalSheet = null
+        bookOriginSheet = null
+        discussion = null
+        trackingBook = null
+        sourceSheetOwner = null
+        reading = null
+        selection = null
+        personalQuery = null
+        historyConfirmation = null
+        saveConfirmation = null
+        problem = null
+        pendingBrowseSearch = 0
+        query = ""
+        selectTab(requestedDestination)
     }
     val launchAdjacent: (Int) -> Unit = adjacent@ { direction ->
         val target = readingTarget ?: return@adjacent
@@ -658,6 +694,7 @@ internal fun NovelWorkspace(
                 val quickRead = remember(resumableBooks) { NovelBrowseReading(resumableBooks) { continueFromFeed(it) } }
                 CompositionLocalProvider(LocalNovelBrowseReading provides quickRead) {
                     NovelBrowsePane(
+                        navigationVisible = navigationVisible, navigationRequest = consumedDestination,
                         tab = tab, onTab = selectTab, query = query, onQuery = { query = it },
                         sourceOptions = sourceOptions,
                         selectedSources = selectedSources,
@@ -672,7 +709,7 @@ internal fun NovelWorkspace(
                         },
                         onResetSources = { selectedSources = emptySet() },
                         state = if (catalogueVisible) catalogue.state else NovelBrowseState(pending = scopeKey.sourceIds.toSet()),
-                        resultQuery = catalogue.query, onOpen = { book, alternatives -> open(book, alternatives) },
+                        resultQuery = catalogue.query, onOpen = { book, alternatives -> openBook(book, alternatives) },
                         onRetry = { id -> scope.launch { catalogue.retry(id) } },
                         onLoadMore = { manual -> scope.launch { catalogue.more(manual) } },
                         onRefresh = { scope.launch { catalogue.refresh() } },
@@ -684,6 +721,7 @@ internal fun NovelWorkspace(
             }
         } else saveable.SaveableStateProvider("personal/" + tab.name) {
             NovelPersonalPane(
+                navigationVisible = navigationVisible,
                 tab = tab, onTab = selectTab, navigation = navigation, library = library, downloads = transfers,
                 query = personalQuery, onQuery = { personalQuery = it }, onFind = ::showPersonalSearch,
                 focusRequest = personalFocus, active = active && personalSheet == null,
@@ -691,9 +729,10 @@ internal fun NovelWorkspace(
                 transfersLoading = transfersLoading, transferNotice = transferNotice,
                 onOpenTools = { personalSheet = NovelPersonalSheet.TOOLS },
                 sourceLabel = services::label, onImport = {
+                    importOrigin = destinationRequest
                     importPicker.launch(arrayOf("application/epub+zip", "text/plain", "application/octet-stream", "*/*"))
                 },
-                importing = importing, onOpenBook = { open(it) },
+                importing = importing, onOpenBook = { openBook(it) },
                 following = followedUpdates, onCheckFollowing = services::refreshFollowing,
                 onOpenBookmark = { read(it.book, it.volumeId, it.chapter, it.blockIndex, requireExactPosition = true) },
                 onResume = { resumeBook(it.book.key) },
@@ -715,7 +754,7 @@ internal fun NovelWorkspace(
             sources = current.alternatives,
             sourceLabel = services::label,
             backdrop = bookBackdrop,
-            onSource = { open(it, current.alternatives) },
+            onSource = { openBook(it, current.alternatives) },
             onDismiss = { sourceSheetOwner = null },
         )
     }
@@ -734,9 +773,9 @@ internal fun NovelWorkspace(
         NovelPersonalSheet.SOURCES -> NovelSourceAccountsSheet(services.websiteAccounts,
             onOpenWenkuShelf = { personalSheet = NovelPersonalSheet.WENKU_SHELF }, onDismiss = ::goBack)
         NovelPersonalSheet.COPY_CLOUD -> NovelCopyCloudSheet(services.copyAccount,
-            onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.COPY_CLOUD; open(it) }, onDismiss = ::goBack)
+            onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.COPY_CLOUD; openBook(it) }, onDismiss = ::goBack)
         NovelPersonalSheet.WENKU_SHELF -> NovelWenkuShelfSheet(services.websiteAccounts,
-            onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.WENKU_SHELF; open(it) }, onDismiss = ::goBack)
+            onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.WENKU_SHELF; openBook(it) }, onDismiss = ::goBack)
         NovelPersonalSheet.STATISTICS -> NovelStatsSheet(library, readingActivity, onDismiss = ::goBack)
         null -> Unit
     }
@@ -835,6 +874,7 @@ private fun NovelWorkStatus(
 
 @Composable
 private fun NovelPersonalPane(
+    navigationVisible: Boolean,
     tab: NovelTab,
     onTab: (NovelTab) -> Unit,
     query: String?,
@@ -911,7 +951,10 @@ private fun NovelPersonalPane(
     Column(Modifier.fillMaxSize().windowInsetsPadding(
         screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)).imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally) {
-        NovelWorkspaceHeader(tab, onTab, navigation, backdrop = backdrop, arrival = arrival, actions = {
+        NovelWorkspaceHeader(tab, onTab, navigation, navigationVisible = navigationVisible,
+            modifier = Modifier.widthIn(max = MangaLayout.ListWidth).padding(
+                horizontal = if (navigationVisible) 8.dp else 16.dp, vertical = 2.dp),
+            backdrop = backdrop, arrival = arrival, actions = {
             if (tab == NovelTab.SHELF) {
                 MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp), tooltip = "导入 EPUB 或 TXT") {
                     Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
@@ -948,11 +991,11 @@ private fun NovelPersonalPane(
         }
         if (tab == NovelTab.HISTORY && library.progress.isNotEmpty() && library.bookmarks.isNotEmpty()) {
             BrowseTabs(if (showBookmarks) 1 else 0, listOf("最近", "书签"), backdrop,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).sceneArrival(arrival, 2)) { bookmarkTab = it == 1 }
+                modifier = Modifier.widthIn(max = 304.dp).fillMaxWidth().padding(horizontal = 16.dp).sceneArrival(arrival, 2)) { bookmarkTab = it == 1 }
         }
         if (tab == NovelTab.DOWNLOADS) {
             BrowseTabs(downloadFilter, listOf("全部", "未完成", "已下载"), backdrop,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).sceneArrival(arrival, 2)) { downloadFilter = it }
+                modifier = Modifier.widthIn(max = 400.dp).fillMaxWidth().padding(horizontal = 16.dp).sceneArrival(arrival, 2)) { downloadFilter = it }
             if (failed.size > 1) MotionTextButton(onClick = { onRetryFailures(failed) }) {
                 Text("重试这 ${failed.size} 个失败章节")
             }

@@ -150,6 +150,7 @@ internal fun ExpandingSearchBar(
     collapsedLabel: String? = null,
     // Kept for existing callers; the search material is now shared across compact and full input.
     @Suppress("UNUSED_PARAMETER") subtleCompactInputGlass: Boolean = false,
+    focusRequest: Int = 0,
     results: @Composable (maxHeight: Dp, active: Boolean) -> Unit,
 ) {
     val access = LocalGlassAccessibilitySettings.current
@@ -181,7 +182,7 @@ internal fun ExpandingSearchBar(
     val showInputOutline = inputFocused && expanded && active && !scopeExpanded &&
         (!motion || keyboardFocusVisible)
     // A window resize or a return from another app must not reopen a dismissed keyboard.
-    var focusPending by remember(expanded, focusInputOnExpand) {
+    var focusPending by remember(expanded, focusInputOnExpand, focusRequest) {
         mutableStateOf(expanded && focusInputOnExpand && searchTarget != SearchTarget.TAG)
     }
     val hasScope = searchTarget != null
@@ -278,7 +279,7 @@ internal fun ExpandingSearchBar(
         }
         val requiredTextWidth = minOf(96.dp, (panelWidth - inputEndInset -
             if (clearSlot) 60.dp else 16.dp).coerceAtLeast(0.dp))
-        LaunchedEffect(focusPending, active, inputPlaced, windowFocused, scopeExpanded, searchTarget, exposedWidth,
+        LaunchedEffect(focusPending, focusRequest, active, inputPlaced, windowFocused, scopeExpanded, searchTarget, exposedWidth,
             inputEndInset, requiredTextWidth) {
             if (focusPending && active && inputPlaced && windowFocused && !scopeExpanded &&
                 searchTarget != SearchTarget.TAG && requiredTextWidth > 0.dp) {

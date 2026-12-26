@@ -54,7 +54,7 @@ internal fun DesktopLocalNavigation(
     onSearch: () -> Unit,
     searchLabel: String,
     sourcesLabel: String,
-    onManageSources: () -> Unit,
+    onManageSources: (() -> Unit)?,
     onBack: (() -> Unit)?,
     onForward: (() -> Unit)?,
 ) {
@@ -96,7 +96,8 @@ internal fun DesktopLocalNavigation(
                 if (onBack != null) add(DesktopMenuAction("后退", icon = Icons.AutoMirrored.Outlined.ArrowBack, onClick = onBack))
                 if (onForward != null) add(DesktopMenuAction("前进", icon = Icons.AutoMirrored.Outlined.ArrowForward, onClick = onForward))
             }
-            add(DesktopMenuAction(sourcesLabel, icon = Icons.Outlined.Tune, onClick = onManageSources))
+            if (onManageSources != null)
+                add(DesktopMenuAction(sourcesLabel, icon = Icons.Outlined.Tune, onClick = onManageSources))
             inMenu.forEach { index ->
                 val destination = destinations[index]
                 add(DesktopMenuAction(destination.title, icon = destination.icon,

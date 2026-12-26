@@ -12,6 +12,9 @@ import dev.mangaflow.galgame.GalgameWorkspace
 import dev.mangaflow.galgame.galPlatformAvailable
 import dev.mangaflow.anime.ui.AnimeWorkspaceDestination
 import dev.mangaflow.novel.NovelWorkspace
+import dev.mangaflow.novel.NovelTab
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material.icons.outlined.SportsEsports
@@ -270,7 +273,10 @@ private enum class Section(val title: String, val icon: ImageVector) {
     DOWNLOADS("下载", Icons.Outlined.FileDownload), ACCOUNT("账号", Icons.Outlined.AccountCircle),
     SETTINGS("设置", Icons.Outlined.Settings),
 }
-private data class RootPage(val profile: ContentProfile, val section: Section, val anime: AnimeWorkspaceDestination? = null) {
+private data class RootPage(
+    val profile: ContentProfile, val section: Section,
+    val anime: AnimeWorkspaceDestination? = null, val novel: NovelTab? = null,
+) {
     val module: ContentModule? get() = when (section) {
         Section.SETTINGS -> null
         Section.ANIME -> ContentModule.ANIME
@@ -279,7 +285,8 @@ private data class RootPage(val profile: ContentProfile, val section: Section, v
         else -> if (profile == ContentProfile.RESTRICTED) ContentModule.ADULT else ContentModule.MANGA
     }
 
-    fun encode() = listOf(profile.name, section.name, anime?.name.orEmpty()).joinToString("/")
+    // The last slot belongs to the active module. Existing three-part entries remain valid.
+    fun encode() = listOf(profile.name, section.name, (novel?.name ?: anime?.name).orEmpty()).joinToString("/")
 
     companion object {
         fun startPage(profile: ContentProfile): RootPage {
@@ -298,7 +305,9 @@ private data class RootPage(val profile: ContentProfile, val section: Section, v
             val anime = if (section == Section.ANIME) AnimeWorkspaceDestination.entries.firstOrNull {
                 it.name == parts[2] && it.desktopPage() == it
             } ?: return null else null
-            return RootPage(profile, section, anime)
+            val novel = if (section == Section.NOVEL && platformKind == PlatformKind.DESKTOP)
+                NovelTab.entries.firstOrNull { it.name == parts[2] } ?: NovelTab.DISCOVER else null
+            return RootPage(profile, section, anime, novel)
         }
     }
 }
@@ -400,9 +409,11 @@ private data class SidebarDestination(
     val anime: AnimeWorkspaceDestination? = null,
     val experience: Boolean = false,
     val module: ContentModule? = null,
+    val novel: NovelTab? = null,
 ) {
-    val icon: ImageVector get() = module?.icon ?: if (experience) Icons.Outlined.Tune else anime?.icon ?: section.icon
-    fun title(profile: ContentProfile): String = module?.title ?: if (experience) "体验策略" else anime?.label
+    val icon: ImageVector get() = module?.icon ?: novel?.navigationIcon ?: if (experience) Icons.Outlined.Tune
+        else anime?.icon ?: section.icon
+    fun title(profile: ContentProfile): String = module?.title ?: novel?.label ?: if (experience) "体验策略" else anime?.label
         ?: if (profile == ContentProfile.ANIME && section == Section.SETTINGS) "应用设置"
         else section.navigationTitle(profile == ContentProfile.RESTRICTED)
 }
@@ -478,6 +489,21 @@ private data class AnimeSidebarGroup(val title: String, val destinations: List<S
 
 private fun animeSidebarGroup(title: String, vararg destinations: AnimeWorkspaceDestination) =
     AnimeSidebarGroup(title, destinations.map { SidebarDestination(Section.ANIME, it) })
+
+private val NovelTab.navigationIcon: ImageVector
+    get() = when (this) {
+        NovelTab.DISCOVER -> Icons.Outlined.Explore
+        NovelTab.LATEST -> Icons.Outlined.Schedule
+        NovelTab.POPULAR -> Icons.Outlined.Leaderboard
+        NovelTab.SHELF -> Icons.Outlined.Bookmarks
+        NovelTab.HISTORY -> Icons.Outlined.History
+        NovelTab.DOWNLOADS -> Icons.Outlined.FileDownload
+    }
+
+private val novelSidebarHeadings = mapOf(
+    SidebarDestination(Section.NOVEL, novel = NovelTab.DISCOVER) to "浏览",
+    SidebarDestination(Section.NOVEL, novel = NovelTab.SHELF) to "我的轻小说",
+)
 
 private val animeSidebarGroups = listOf(
     animeSidebarGroup("浏览", AnimeWorkspaceDestination.HOME, AnimeWorkspaceDestination.CALENDAR,
@@ -725,7 +751,8 @@ private fun LandscapeToolsPanel(
 /** A new reference owns the motion; cancellation cannot replay a stale destination. */
 private class DrawerAction(val target: DrawerValue, val destination: Section? = null,
     val profile: ContentProfile? = null, val animeDestination: AnimeWorkspaceDestination? = null,
-    val openExperience: Boolean = false, val startBranch: Boolean = false) {
+    val openExperience: Boolean = false, val startBranch: Boolean = false,
+    val novelDestination: NovelTab? = null) {
     var rootCommitted by mutableStateOf(false)
     var pickedRow: SidebarDestination? = null
 }
@@ -1043,13 +1070,23 @@ private fun MangaFlowContent(
     val animeRequestedDestination = AnimeWorkspaceDestination.entries.firstOrNull { it.name == animeRequestedDestinationName }
         ?: AnimeWorkspaceDestination.HOME
     var animeNavigationRequest by rememberSaveable { mutableIntStateOf(0) }
+    var novelDestinationName by rememberSaveable { mutableStateOf(NovelTab.DISCOVER.name) }
+    val novelDestination = NovelTab.entries.firstOrNull { it.name == novelDestinationName } ?: NovelTab.DISCOVER
+    var requestedNovelName by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingNovel = NovelTab.entries.firstOrNull { it.name == requestedNovelName }
+    var novelNavigationRequest by rememberSaveable { mutableIntStateOf(0) }
+    fun requestNovelTab(tab: NovelTab) {
+        requestedNovelName = tab.name
+        novelNavigationRequest++
+    }
+    val desktopNovel = platformKind == PlatformKind.DESKTOP && section == Section.NOVEL
     val rootPage = RootPage(contentProfile, section, if (section == Section.ANIME)
         AnimeWorkspaceDestination.entries.firstOrNull { it.name == animeDestinationName }?.desktopPage()
-            ?: AnimeWorkspaceDestination.HOME else null)
+            ?: AnimeWorkspaceDestination.HOME else null, novelDestination.takeIf { desktopNovel })
     val rootTrail = rememberSaveable(saver = RootSectionTrail.saver) { RootSectionTrail(rootPage) }
-    // Anime reports after its workspace has resolved the requested or restored destination.
+    // Workspaces report after they resolve requested or restored destinations.
     LaunchedEffect(contentProfile, section) {
-        if (section != Section.ANIME) rootTrail.arrive(rootPage)
+        if (section != Section.ANIME && !desktopNovel) rootTrail.arrive(rootPage)
     }
     LaunchedEffect(contentProfile, section == Section.DISCOVER) {
         if (contentProfile == ContentProfile.ORDINARY && section == Section.DISCOVER) model.revalidateDiscoveryOnEntry()
@@ -1180,10 +1217,11 @@ private fun MangaFlowContent(
     var animeImmersive by remember { mutableStateOf(false) }
     var animeFullscreen by remember(section, contentProfile) { mutableStateOf(false) }
     var animeNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
+    var novelNestedContent by remember(section, contentProfile) { mutableStateOf(false) }
     var novelNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
     var galNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
     var novelBackRequest by remember { mutableIntStateOf(0) }
-    var novelSearchRequest by remember { mutableIntStateOf(0) }
+    var novelSearchRequest by rememberSaveable { mutableIntStateOf(0) }
     var novelFindRequest by remember { mutableIntStateOf(0) }
     var novelFindAvailable by remember(section, contentProfile) { mutableStateOf(false) }
     var tagSearchVisible by rememberSaveable { mutableStateOf(false) }
@@ -1329,12 +1367,15 @@ private fun MangaFlowContent(
             } else rememberedSection
             val destinationSection = (destination ?: restoredSection)?.takeIf { it.availableIn(destinationProfile) }
                 ?: destinationProfile.homeSection()
-            val changesRoot = (destinationProfile != contentProfile || destinationSection != section) &&
-                reading == null && detail == null
+            // Closing a manga detail updates the model before the collected frame changes.
+            fun rootAvailable() = if (desktop && destinationSection == Section.NOVEL)
+                model.reading.value == null && model.detail.value == null
+            else reading == null && detail == null
+            val changesRoot = (destinationProfile != contentProfile || destinationSection != section) && rootAvailable()
             if (changesRoot) {
                 // Show the selection before moving its surface. Never wait for a whole spring.
                 if (motion && drawer.isOpen) withFrameNanos { }
-                if (drawerAction !== action || reading != null || detail != null) return@LaunchedEffect
+                if (drawerAction !== action || !rootAvailable()) return@LaunchedEffect
                 model.cancelLibraryReading()
                 drawerRootTransition = destinationSection
                 if (motion && !desktop) rootOpacity.snapTo(minOf(rootOpacity.value, MangaMotion.RootEntryAlpha))
@@ -1344,11 +1385,15 @@ private fun MangaFlowContent(
                 destinationState.value = destinationSection.name
                 profileName = destinationProfile.name
             }
-            if (action.startBranch && reading == null && detail == null) {
+            if (action.startBranch && rootAvailable()) {
                 val page = if (destinationSection == Section.ANIME)
                     action.animeDestination?.desktopPage() ?: AnimeWorkspaceDestination.HOME else null
-                rootTrail.start(RootPage(destinationProfile, destinationSection, page))
+                val bookTab = if (desktop && destinationSection == Section.NOVEL)
+                    action.novelDestination ?: novelDestination else null
+                rootTrail.start(RootPage(destinationProfile, destinationSection, page, bookTab))
             }
+            if (destinationSection != Section.NOVEL) requestedNovelName = null
+            action.novelDestination?.let(::requestNovelTab)
             action.animeDestination?.let {
                 animeRequestedDestinationName = it.name
                 animeNavigationRequest++
@@ -1470,7 +1515,7 @@ private fun MangaFlowContent(
     val exteriorNavigationHost = LocalDesktopExteriorNavigationHost.current.takeIf {
         desktop && reading == null && !(section == Section.ANIME && animeImmersive)
     }
-    val desktopNavigationVisible = desktop && reading == null && (canDock || exteriorNavigationHost != null) &&
+    val desktopNavigationVisible = desktop && reading == null && (canDock || exteriorNavigationHost != null || desktopNovel) &&
         section != Section.GALGAME &&
         !(section == Section.ANIME && animeImmersive)
     val desktopWorkspaceBackdrop = if (desktop) rememberHazeState() else drawerBackdrop
@@ -1513,19 +1558,23 @@ private fun MangaFlowContent(
     }?.let { action ->
         SidebarDestination(action.destination!!, if (action.destination == Section.ANIME)
             action.animeDestination?.sidebarEntry() ?: animeDestination
-            else null)
+            else null, novel = action.novelDestination)
     }
     val sidebarHeadings = when {
         galgameNavigation -> emptyMap()
         animeMode -> animeSidebarHeadings
+        desktop && owningModule == ContentModule.NOVEL -> novelSidebarHeadings
         else -> mangaSidebarHeadings
     }
     val desktopSections = remember(desktop, profileSections, contentProfile, galgameNavigation, owningModule) {
         val localSections = profileSections.filterNot { it.section == Section.NOVEL }
         when {
             !desktop -> emptyList()
-            galgameNavigation || owningModule == ContentModule.NOVEL ->
+            galgameNavigation ->
                 listOf(SidebarDestination(Section.SETTINGS, experience = true), SidebarDestination(Section.SETTINGS))
+            owningModule == ContentModule.NOVEL ->
+                NovelTab.entries.map { SidebarDestination(Section.NOVEL, novel = it) } +
+                    listOf(SidebarDestination(Section.SETTINGS, experience = true), SidebarDestination(Section.SETTINGS))
             contentProfile == ContentProfile.ORDINARY -> localSections + SidebarDestination(Section.ACCOUNT)
             else -> localSections
         }
@@ -1545,8 +1594,11 @@ private fun MangaFlowContent(
                 accountName = if (accountEntry) desktopAccountName else null)
         }
     }
-    val desktopSelection = pendingSidebarDestination ?: if (section == Section.ACCOUNT) SidebarDestination(Section.ACCOUNT)
-        else highlightedSection
+    val desktopSelection = pendingSidebarDestination ?: when {
+        desktopNovel -> SidebarDestination(Section.NOVEL, novel = pendingNovel ?: novelDestination)
+        section == Section.ACCOUNT -> SidebarDestination(Section.ACCOUNT)
+        else -> highlightedSection
+    }
     CopyShelfSyncOverlay(
         model = model, snapshot = copyShelfSyncSnapshot,
         visible = copySyncOpen && account.profile != null && !restrictedMode,
@@ -1627,7 +1679,12 @@ private fun MangaFlowContent(
                 when {
                     module == rootPage.module && section == Section.ACCOUNT -> changeSection(Section.LIBRARY)
                     module == rootPage.module -> Unit
-                    module == ContentModule.NOVEL || module.profile == contentProfile -> openContentModule(module)
+                    module == ContentModule.NOVEL && module.profile != contentProfile ->
+                        commitProfile(module.profile, Section.NOVEL)
+                    module.profile == contentProfile -> {
+                        if (module == ContentModule.NOVEL && model.detail.value != null) model.closeDetail()
+                        openContentModule(module)
+                    }
                     else -> requestProfile(module.profile)
                 }
             }
@@ -1740,6 +1797,7 @@ private fun MangaFlowContent(
             if (section != Section.ANIME) changeSection(Section.ANIME)
             animeSearchRequest++
         } else if (owningModule == ContentModule.NOVEL) {
+            requestedNovelName = null
             if (section != Section.NOVEL) changeSection(Section.NOVEL)
             novelSearchRequest++
         } else {
@@ -1936,7 +1994,8 @@ private fun MangaFlowContent(
             if (!anime.minimizePlayback()) anime.closeDetail()
         }
         model.cancelLibraryReading()
-        drawerAction = DrawerAction(DrawerValue.Closed, page.section, page.profile, page.anime)
+        drawerAction = DrawerAction(DrawerValue.Closed, page.section, page.profile, page.anime,
+            novelDestination = page.novel)
     }
     val desktopBack: () -> Unit = {
         when {
@@ -1958,13 +2017,13 @@ private fun MangaFlowContent(
     val windowHistoryBack = rememberWindowHistoryBack()
     val desktopHistoryBack = when {
         desktopBackAction == null -> null
-        // Anime keeps its player, episode picker and detail history in a single workspace.
-        section == Section.ANIME && frame is Frame.Root -> desktopBackAction
+        // Each workspace handles its own nested reader, player or detail before root history.
+        (section == Section.ANIME || desktopNovel) && frame is Frame.Root -> desktopBackAction
         else -> windowHistoryBack ?: desktopBackAction
     }
     val desktopForwardAction = desktopForward.takeIf { desktopShortcutsActive && canAdvanceDesktop }
     val navigateDesktop: (Int, Boolean) -> Unit = navigate@{ index, floating ->
-        val destination = desktopSections[index]
+        val destination = desktopSections.getOrNull(index) ?: return@navigate
         if (destination == pendingSidebarDestination) return@navigate
         if (destination == desktopSelection && frame is Frame.Root && !destination.experience && !animeOwnsBack && !novelOwnsBack) {
             if (desktopSearchOpen) desktopBack()
@@ -1972,7 +2031,11 @@ private fun MangaFlowContent(
             return@navigate
         }
         rootTrail.cancelReplay()
-        if (destination.experience) {
+        if (destination.novel != null) {
+            if (desktopNovel && !floating && drawerAction == null) requestNovelTab(destination.novel)
+            else drawerAction = DrawerAction(DrawerValue.Closed, Section.NOVEL, ContentProfile.ORDINARY,
+                novelDestination = destination.novel)
+        } else if (destination.experience) {
             if (floating) drawerAction = DrawerAction(DrawerValue.Closed, openExperience = true)
             else experienceOpen = true
         } else {
@@ -2001,7 +2064,7 @@ private fun MangaFlowContent(
     val desktopNavigation: @Composable (State<Float>, Boolean) -> Unit = { labels, floating ->
         DesktopNavigationPane(labels, contentProfile, desktopDestinations, desktopSections.indexOf(desktopSelection),
             onSelectProfile = requestProfile, onNavigate = { navigateDesktop(it, floating) },
-            onManageSources = if (galMode) null else ({
+            onManageSources = if (galMode || owningModule == ContentModule.NOVEL) null else ({
                 if (floating) drawerAction = DrawerAction(DrawerValue.Closed)
                 manageProfileSources()
             }),
@@ -2029,17 +2092,19 @@ private fun MangaFlowContent(
         }
     }
     val sharedZoneNavigation = owningModule == ContentModule.MANGA || owningModule == ContentModule.ADULT ||
-        owningModule == ContentModule.ANIME
+        owningModule == ContentModule.ANIME || desktopNovel
     val localDesktopNavigation: (@Composable () -> Unit)? =
         if (desktopNavigationVisible && sharedZoneNavigation && frame is Frame.Root &&
-            section != Section.SETTINGS && section != Section.ACCOUNT && !animeOwnsBack) {
+            section != Section.SETTINGS && section != Section.ACCOUNT && !animeOwnsBack &&
+            !(desktopNovel && novelNestedContent)) {
             @Composable {
                 DesktopLocalNavigation(desktopDestinations, desktopSections.indexOf(desktopSelection),
                     enabled = desktopShortcutsActive, reserveCaption = exteriorNavigation != null,
                     onNavigate = { navigateDesktop(it, false) }, onSearch = openWorkspaceSearch,
-                    searchLabel = if (animeMode) "搜索番剧" else "搜索漫画",
+                    searchLabel = when { desktopNovel -> "搜索轻小说"; animeMode -> "搜索番剧"; else -> "搜索漫画" },
                     sourcesLabel = if (animeMode) "管理片源" else "管理漫画来源",
-                    onManageSources = manageProfileSources, onBack = desktopHistoryBack, onForward = desktopForwardAction)
+                    onManageSources = if (desktopNovel) null else manageProfileSources,
+                    onBack = desktopHistoryBack, onForward = desktopForwardAction)
             }
         } else null
     DesktopNavigationWorkspace(
@@ -2048,9 +2113,11 @@ private fun MangaFlowContent(
         wallpaper = {
             if (desktopRoot && hasWallpaper) AppWallpaper(wallpaperStore, Modifier.fillMaxSize(),
                 active = !recentReadingOpen && !tagSearchVisible, underCatalogue = section.usesCatalogueVeil)
+            else if (desktopRoot && desktopNovel)
+                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface.copy(alpha = 1f)))
             else if (desktopRoot && !desktopGlass && section != Section.GALGAME && !(section == Section.ANIME && animeImmersive))
                 Box(Modifier.fillMaxSize().interfaceWash())
-            if (desktopRoot && !hasWallpaper && section != Section.GALGAME && !animeImmersive) {
+            if (desktopRoot && !hasWallpaper && !desktopNovel && section != Section.GALGAME && !animeImmersive) {
                 PersonaBackdrop(section)
             }
         }, navigation = { desktopNavigation(it, false) },
@@ -2782,6 +2849,8 @@ private fun MangaFlowContent(
                             if (!playerOwnsScreen && hasWallpaper && current.section != Section.GALGAME) {
                                 AppWallpaper(wallpaperStore, Modifier.fillMaxSize(), active = rootWallpaperActive,
                                     underCatalogue = current.section.usesCatalogueVeil)
+                            } else if (desktop && current.section == Section.NOVEL) {
+                                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface.copy(alpha = 1f)))
                             } else if (!playerOwnsScreen && !desktopGlass && current.section != Section.GALGAME) {
                                 Box(Modifier.fillMaxSize().interfaceWash())
                                 PersonaBackdrop(current.section)
@@ -2925,7 +2994,20 @@ private fun MangaFlowContent(
                                         onOpenCopyAccount = { changeSection(Section.ACCOUNT) },
                                         active = rootActive,
                                         backRequest = novelBackRequest, searchRequest = novelSearchRequest, findRequest = novelFindRequest,
-                                        navigation = navigation, onNestedBackChange = { novelNestedBack = it },
+                                        navigationVisible = !desktopNavigationVisible,
+                                        requestedDestination = pendingNovel,
+                                        destinationRequest = novelNavigationRequest,
+                                        onDestinationChange = { tab ->
+                                            if (desktopNovel && current.key == frame.key && rootActive &&
+                                                (requestedNovelName == null || requestedNovelName == tab.name)) {
+                                                requestedNovelName = null
+                                                novelDestinationName = tab.name
+                                                rootTrail.arrive(RootPage(ContentProfile.ORDINARY, Section.NOVEL, novel = tab))
+                                            }
+                                        },
+                                        onNestedContentChange = { novelNestedContent = it },
+                                        navigation = if (desktopNavigationVisible) EdgeHostedNavigation else navigation,
+                                        onNestedBackChange = { novelNestedBack = it },
                                         onFindAvailable = { novelFindAvailable = it },
                                     )
                                     Section.GALGAME -> GalgameWorkspace(
