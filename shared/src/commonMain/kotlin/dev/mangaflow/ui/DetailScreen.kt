@@ -278,6 +278,9 @@ fun DetailScreen(
     onFavoriteResult: (((Boolean) -> Unit) -> Unit)? = null,
     onBatchDownload: ((List<Pair<Chapter, ChapterVariant>>, DownloadRouteMode?) -> Unit)? = null,
     onConfiguredDownload: ((Chapter, ChapterVariant, DownloadRouteMode?, ChapterDownloadPostAction, ChapterDownloadSelectionOwner) -> Unit)? = null,
+    readingLibrary: dev.mangaflow.storage.LibraryStore? = null,
+    followDirectory: List<Chapter> = emptyList(),
+    onFollow: ((Manga, Chapter, (Boolean) -> Unit) -> Unit)? = null,
 ) {
     val current = detail?.manga ?: manga
     // Source details, late chapter batches and a change of layout all belong to the same visit.
@@ -320,6 +323,7 @@ fun DetailScreen(
     val activeSection = if (commentsAvailable) section.coerceIn(0, 1) else 0
 
     var fullIntroduction by rememberSaveable(manga.id) { mutableStateOf(false) }
+    var layoutSheet by remember(current.sourceId, current.id, active) { mutableStateOf(false) }
     var fullRatings by rememberSaveable(manga.id) { mutableStateOf(false) }
     var commentFilterOpen by remember(manga.id) { mutableStateOf(false) }
     var commentFilterChanged by remember(manga.id) { mutableStateOf(false) }
@@ -464,6 +468,13 @@ fun DetailScreen(
                 sourcesChecking = sourcesChecking, pendingSourceCount = pendingSourceCount,
                 onManageSources = onManageSources,
             )
+            if (onFollow != null && current.sourceUrl != LOCAL_SOURCE_URL) {
+                DownloadFollowControl(current, followDirectory, adultProfile,
+                    visible = activeSection == 0 && chapterDownloadMode,
+                    ready = active && !loading && detail != null && error == null && followDirectory.isNotEmpty() &&
+                        !sourcesChecking && !sourceLoading && sourceError == null,
+                    onFollow = onFollow)
+            }
             // Let content draw behind the floating dock to the physical bottom edge.
             // Reserve its stable clearance inside each list so the last item stays reachable.
             MotionTabContent(activeSection, Modifier.weight(1f).fillMaxWidth()
@@ -701,6 +712,12 @@ fun DetailScreen(
             dockHidden = false
             if (!fixedDetail && !fromComments) collapseChapterHeader() else contentsJump?.cancel()
         }
+        val bookLocator = remember(chapters.size, preferredChapterId, resume, fixedDetail, activeSection) {
+            val continuing = preferredChapterId != null || resume != null
+            val cursor = resume?.takeIf { preferredChapterId == null && it.pageIndex in 0 until it.pageCount }
+            if (chapters.isEmpty() || fixedDetail && activeSection == 0 && !continuing) null
+            else BookLocator(chapters.size, continuing, detailReadingFraction(cursor), detailReadingPercent(cursor))
+        }
         val dock: @Composable (Modifier, Boolean) -> Unit = { dockModifier, permanent ->
             DetailReadingDock(mangaId = current.id, backdrop = readingBackdrop,
                 resume = resume, firstChapter = chapters.firstOrNull(), loading = loading,
@@ -710,7 +727,8 @@ fun DetailScreen(
                 onContinue = onContinue, onRead = onRead, onRestart = onRestart, onContents = openContents,
                 preferredResumeChapter = preferredResumeChapter, onContinuePreferred = onContinuePreferred,
                 cloudProgress = copyProgress, onAdoptCloudProgress = onAdoptCloudProgress,
-                onRetryCloudProgress = onRetryCloudProgress)
+                onRetryCloudProgress = onRetryCloudProgress,
+                onBookLayout = if (readingLibrary != null && current.id.isNotBlank()) ({ layoutSheet = true }) else null)
         }
         // A fixed atmosphere sits behind the moving book and opaque catalogue plane.
         // Floating controls sample the final composed scene through the existing Haze source.
@@ -730,6 +748,7 @@ fun DetailScreen(
                                 .padding(start = 4.dp, end = 12.dp, bottom = 10.dp),
                                 verticalArrangement = Arrangement.Center) {
                                 HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone, scene,
+                                    locator = bookLocator, openContents = openContents,
                                     compact = false, artworkHeadroom = 0.dp, desktopSummary = true,
                                     interactive = active,
                                     artworkStageHeight = (availableHeight * .48f).coerceIn(152.dp, 390.dp),
@@ -754,6 +773,7 @@ fun DetailScreen(
             } else if (desktopDetail) {
                 val book: @Composable () -> Unit = {
                     HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone, scene,
+                        locator = bookLocator, openContents = openContents,
                         compact = true, artworkHeadroom = 0.dp, adultProfile = adultProfile, desktopSummary = true,
                         interactive = active,
                         desktopHeroHeight = desktopHeroHeight, desktopReadAction = {
@@ -834,6 +854,7 @@ fun DetailScreen(
                         if (!collapsedHero) {
                             key(current.id, viewportWidth, density) {
                                 HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone, scene,
+                                    locator = bookLocator, openContents = openContents,
                                     compact = compactHero, artworkHeadroom = artworkHeadroom, adultProfile = adultProfile,
                                     interactive = active,
                                     shortArtwork = shortArtwork,
@@ -998,9 +1019,25 @@ fun DetailScreen(
         }
     }
     }
+    if (active && layoutSheet && readingLibrary != null) {
+        BookReadingLayout(current, readingLibrary, readingBackdrop) { layoutSheet = false }
+    }
     if (fullIntroduction) DetailIntroduction(current, cover = coverPainter, backdrop = readingBackdrop, adultProfile = adultProfile,
         readingOverview = {
-            if (detail != null) CatalogReadingOverview(detail.chapters, chapterPositions, resume)
+            if (detail != null) CatalogReadingOverview(detail.chapters, chapterPositions, resume,
+                enabled = active && !sourceLoading,
+                onResume = { record ->
+                    if (active && !sourceLoading && record.manga.id == current.id && fullIntroduction) {
+                        fullIntroduction = false
+                        onContinue(record)
+                    }
+                },
+                onUnread = { chapter ->
+                    if (active && !sourceLoading && fullIntroduction) {
+                        fullIntroduction = false
+                        onRead(chapter)
+                    }
+                })
         },
         onAuthor = onAuthor?.let { action -> { name -> fullIntroduction = false; action(current, name) } },
         onTag = onTag?.let { action -> { tag -> fullIntroduction = false; action(current, tag) } },
@@ -1250,6 +1287,8 @@ private fun HeroBookInformation(
     desktopSummary: Boolean = false,
     desktopHeroHeight: Dp? = null,
     artworkStageHeight: Dp? = null,
+    locator: BookLocator?,
+    openContents: () -> Unit,
     desktopReadAction: @Composable () -> Unit = {},
 ) {
     val infoVisible by remember(collapse, interactive) { derivedStateOf { interactive && collapse() < .98f } }
@@ -1282,7 +1321,8 @@ private fun HeroBookInformation(
     if (desktopSummary) {
         DesktopBookSummary(manga, cover, posterAspect, informationTone, adultProfile, onPosterHeight,
             onIntroduction, onRatings, onAuthor, onTag, desktopHeroHeight, artworkStageHeight, desktopReadAction,
-            interactive = interactive, scene = scene, copyArrival = copyArrival)
+            interactive = interactive, scene = scene, copyArrival = copyArrival,
+            locator = locator, openContents = openContents)
         return
     }
     val ink = DetailForeground
@@ -1292,7 +1332,7 @@ private fun HeroBookInformation(
     val phone = platformKind == PlatformKind.ANDROID && LocalMangaWindow.current.width < 600.dp
     val titleStyle = when {
         compact || phone && density.fontScale > 1.15f -> browseTitleStyle(23.sp, 30.sp)
-        phone -> browseTitleStyle(24.sp, 31.sp)
+        phone -> browseTitleStyle(26.sp, 33.sp, FontWeight.Bold)
         else -> browseTitleStyle(27.sp, 34.sp)
     }
     val contentGap = if (compact || phone) 14.dp else 18.dp
@@ -1369,6 +1409,7 @@ private fun HeroBookInformation(
                     val showAuthors = !shortArtwork && manga.authors.any(String::isNotBlank)
                     if (showAuthors) AuthorNames(manga.authors, ink, enabled = infoVisible, onAuthor = onAuthor)
                     BookPublication(manga, ink, shortArtwork, informationTone = informationTone)
+                    if (!shortArtwork && locator != null) ChapterLocator(locator, ink, infoVisible, openContents)
                 }
             }
             if (!shortArtwork) {
@@ -1385,6 +1426,41 @@ private fun HeroBookInformation(
                 }
             }
         }
+    }
+}
+
+private data class BookLocator(val count: Int, val resume: Boolean, val fraction: Float?, val percent: Int?)
+
+@Composable
+private fun ChapterLocator(info: BookLocator, ink: Color, enabled: Boolean, jump: () -> Unit) {
+    val action = if (info.resume) "定位续读" else "查看目录"
+    val interaction = remember { MutableInteractionSource() }
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val progress = animateFloatAsState(info.fraction ?: 0f,
+        if (LocalMotionEnabled.current) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
+        label = "detail-location")
+    Row(Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp))
+        .background(ink.copy(alpha = if (contrast) .14f else .07f))
+        .clickable(interactionSource = interaction, indication = null, enabled = enabled, role = Role.Button,
+            onClickLabel = action, onClick = jump)
+        .motionPress(interaction, enabled = enabled, pressedScale = .975f)
+        .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (info.fraction != null) {
+            androidx.compose.foundation.Canvas(Modifier.size(22.dp)) {
+                val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx(),
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                drawArc(ink.copy(alpha = .20f), -90f, 360f, false, style = stroke)
+                drawArc(ink, -90f, progress.value.coerceIn(0f, 1f) * 360f, false, style = stroke)
+            }
+        }
+        Column(Modifier.weight(1f, fill = false)) {
+            Text(action, style = MaterialTheme.typography.labelLarge, color = ink)
+            val page = info.percent?.let { " · 本章 $it%" }.orEmpty()
+            Text(mangaNumberText("目录 ${info.count} 章$page"), color = ink.copy(alpha = if (contrast) 1f else .78f),
+                style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Icon(Icons.Outlined.ChevronRight, null, tint = ink, modifier = Modifier.size(16.dp))
     }
 }
 
@@ -1408,6 +1484,7 @@ private fun DesktopBookSummary(
     onIntroduction: () -> Unit, onRatings: (() -> Unit)?, onAuthor: ((String) -> Unit)?, onTag: ((String) -> Unit)?,
     heroHeight: Dp?, artworkStageHeight: Dp?, readAction: @Composable () -> Unit, scene: State<Float>?,
     copyArrival: State<Float>?, interactive: Boolean,
+    locator: BookLocator?, openContents: () -> Unit,
 ) {
     val directEntry = scene.takeIf { copyArrival == null }
     val window = LocalMangaWindow.current
@@ -1441,6 +1518,7 @@ private fun DesktopBookSummary(
         if (manga.authors.any(String::isNotBlank)) AuthorNames(manga.authors, ink, enabled = interactive,
             modifier = Modifier.sceneArrival(scene, 1, 8.dp), onAuthor = onAuthor)
         BookPublication(manga, DetailSecondary, modifier = Modifier.sceneArrival(scene, 1, 8.dp))
+        if (locator != null) ChapterLocator(locator, ink, interactive, openContents)
     }
     val details: @Composable () -> Unit = {
         HeroSynopsis(manga, ink, interactive, onIntroduction, lines = if (heroHeight != null || artworkStageHeight != null) 3 else 4,

@@ -31,6 +31,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalDensity
@@ -372,8 +375,15 @@ internal fun FederatedSearchChoices(
     val frozen = remember(matches) { matches.distinctBy(::federatedMangaIdentity) }
     val entries = remember(frozen) { searchEntryPresentations(frozen) }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val list = rememberLazyListState()
     val heading = frozen.firstOrNull()?.title.orEmpty()
+    var query by remember(frozen) { mutableStateOf("") }
+    val terms = remember(query) { readingTerms(query) }
+    val list = key(terms) { rememberLazyListState() }
+    val sites = remember(frozen) { frozen.map { it.sourceId }.distinct().size }
+    val filtered = rememberReadingMatches(entries, terms, keepPrevious = false) { entry ->
+        entry.manga.readingSearchText(listOf(entry.manga.latestChapter, entry.manga.status).joinToString("\n"))
+    }
+    val shown = filtered.orEmpty()
     var pendingOpen by remember { mutableStateOf<Manga?>(null) }
     MotionBottomSheet(onDismissRequest = {
         onDismiss()
@@ -383,16 +393,35 @@ internal fun FederatedSearchChoices(
         Column(Modifier.fillMaxWidth().heightIn(max = maximumHeight).navigationBarsPadding()) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp).heightIn(min = 44.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Text(heading, modifier = Modifier.weight(1f).padding(vertical = 6.dp),
-                    style = browseTitleStyle(20.sp, 26.sp),
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                MotionIconButton(onClick = dismiss) { Icon(Icons.Outlined.Close, "关闭搜索结果选择", Modifier.size(20.dp)) }
+                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                    Text(heading, style = browseTitleStyle(20.sp, 26.sp),
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val counts = when {
+                        filtered == null -> "查找中…"
+                        terms.isNotEmpty() -> "找到 " + shown.size + " 个条目"
+                        else -> "$sites 个来源 · " + entries.size + " 个条目"
+                    }
+                    Text(counts, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                }
+                MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Outlined.Close, "关闭搜索结果选择", Modifier.size(20.dp))
+                }
+            }
+            if (entries.size >= 5) {
+                ReadingQueryField(query, { query = it }, "查找来源、书名、作者或章节", remember { FocusRequester() },
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                        .background(colors.surfaceContainerLow, RoundedCornerShape(14.dp)).padding(start = 12.dp))
             }
             Box(Modifier.weight(1f, fill = false).fillMaxWidth()) {
             LazyColumn(Modifier.fillMaxWidth(), state = list,
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                items(entries, key = { federatedMangaIdentity(it.manga) }, contentType = { "native-search-choice" }) { entry ->
+                if (filtered != null && shown.isEmpty()) item {
+                    Text("没有符合关键词的来源条目", Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                }
+                items(shown, key = { federatedMangaIdentity(it.manga) }, contentType = { "native-search-choice" }) { entry ->
                     val manga = entry.manga
                     var identityVisible by remember(federatedMangaIdentity(manga)) { mutableStateOf(false) }
                     val interaction = remember(manga.id) { MutableInteractionSource() }
@@ -413,12 +442,12 @@ internal fun FederatedSearchChoices(
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                 if (entry.sameSourceCount > 1)
                                     ChapterSourceLogo(manga.sourceId, entry.sourceName, Modifier.size(14.dp))
-                                Text(entry.primary,
+                                Text(searchMatchText(entry.primary, query, colors.primary),
                                     fontFamily = if (entry.primaryIsTitle) mangaFontFamily(MangaFontScene.WORK_TITLE) else null,
                                     fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
                                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
-                            if (entry.secondary.isNotBlank()) Text(entry.secondary,
+                            if (entry.secondary.isNotBlank()) Text(searchMatchText(entry.secondary, query, colors.primary),
                                 fontSize = 12.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                             // Only genuinely indistinguishable metadata needs a native identifier up front.
@@ -476,7 +505,8 @@ private fun searchEntryPresentations(matches: List<Manga>): List<SearchEntryPres
         val primaryIsTitle = differing == 0 || peers.size > 1 && differing < 0 && manga.title.isNotBlank()
         val primary = if (peers.size == 1) name else
             fields.getOrNull(differing)?.takeIf(String::isNotBlank) ?: manga.title.ifBlank { name }
-        val secondary = fields.drop(1).filter { it.isNotBlank() && it != primary }.distinct().joinToString(" · ")
+        val start = if (fields.first() != matches.first().title.trim()) 0 else 1
+        val secondary = fields.drop(start).filter { it.isNotBlank() && it != primary }.distinct().joinToString(" · ")
         SearchEntryPresentation(manga, name, peers.size, primary, primaryIsTitle, secondary,
             ambiguous = (signatureCounts.getValue(manga.sourceId)[fields] ?: 0) > 1,
             identity = searchEntryPath(manga))

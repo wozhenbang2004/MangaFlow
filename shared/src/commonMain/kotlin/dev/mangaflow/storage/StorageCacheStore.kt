@@ -63,15 +63,39 @@ internal data class CacheResource(
 internal data class StoredCacheItem(val resource: CacheResource, val bytes: Long, val modifiedAt: Long,
     val protected: Boolean = false, val auxiliaryEntry: AuxiliaryCacheEntry? = null,
     val animeEntry: AnimeDiskCacheEntry? = null)
+private fun StoredCacheItem.isExpiredImage(now: Long, age: Long): Boolean {
+    if (protected || age <= 0L || resource.area != CacheArea.READING && resource.area != CacheArea.ARTWORK) return false
+    val last = resource.accessedAt.takeIf { it > 0L } ?: modifiedAt
+    return last > 0L && now - last >= age
+}
+
 internal data class StorageCacheSnapshot(val items: List<StoredCacheItem>, val coilUnclassifiedBytes: Long,
     val auxiliaryBytes: Long, val catalogBytes: Long, val catalogReclaimableBytes: Long,
     val indexBytes: Long, val temporaryBytes: Long, val budgetBytes: Long, val pending: Boolean, val legacyReclaimable: Boolean,
-    val legacyRevision: Long, val legacyStamp: String) {
-    val totalBytes: Long = items.sumOf { it.bytes } + coilUnclassifiedBytes + auxiliaryBytes + catalogBytes + indexBytes + temporaryBytes
-    val reclaimableBytes: Long get() = items.sumOf { if (it.protected) 0L else it.bytes } +
-        (if (legacyReclaimable) coilUnclassifiedBytes else 0L) + catalogReclaimableBytes
-    fun areaBytes(area: CacheArea): Long = items.sumOf { if (it.resource.area == area) it.bytes else 0L } +
-        if (area == CacheArea.DATA) auxiliaryBytes + catalogBytes else 0L
+    val legacyRevision: Long, val legacyStamp: String,
+    val imageRetentionMillis: Long = 0L, val expiredImageBytes: Long = 0L) {
+    private val areas = LongArray(CacheArea.entries.size)
+    private val backends = LongArray(CacheBackend.entries.size)
+    val totalBytes: Long
+    val reclaimableBytes: Long
+    val dataOwnerBytes: Long
+    init {
+        var reclaimable = 0L
+        var data = 0L
+        for (item in items) {
+            areas[item.resource.area.ordinal] += item.bytes
+            backends[item.resource.backend.ordinal] += item.bytes
+            if (!item.protected) reclaimable += item.bytes
+            if (item.resource.backend == CacheBackend.AUXILIARY && item.resource.area == CacheArea.DATA)
+                data += item.bytes
+        }
+        areas[CacheArea.DATA.ordinal] += auxiliaryBytes + catalogBytes
+        totalBytes = areas.sum() + coilUnclassifiedBytes + indexBytes + temporaryBytes
+        reclaimableBytes = reclaimable + (if (legacyReclaimable) coilUnclassifiedBytes else 0L) + catalogReclaimableBytes
+        dataOwnerBytes = data + auxiliaryBytes
+    }
+    fun areaBytes(area: CacheArea): Long = areas[area.ordinal]
+    fun backendBytes(backend: CacheBackend): Long = backends[backend.ordinal]
 }
 internal data class CacheClearResult(val freedBytes: Long, val skipped: Int, val failed: Int, val removedKeys: Set<String>)
 
@@ -580,13 +604,15 @@ class StorageCacheStore private constructor(context: PlatformContext) {
                 items += StoredCacheItem(resource, remaining, 0L, protected = true)
             }
         }
+        val imageAge = synchronized(lock) { if (runtime.automaticCleanup) retentionMillis else 0L }
         val total = StorageCacheSnapshot(items, unknown, auxiliary, catalogBytes, 0L,
             index.baseFile.length(), temporaryBytes + imageFiles.entries.sumOf { (name, meta) ->
                 if (name !in cleanFiles) meta.size ?: 0L else 0L
             }, synchronized(lock) { budget }, error || disk?.resizePending == true || (video == null && videoBytes > 0L),
             synchronized(lock) { windows.isEmpty() && leases.isEmpty() && revision == scanRevision } && !DownloadStore.get(app).loading.value &&
                 DownloadStore.get(app).entries.value.none { it.status != DownloadStatus.COMPLETED } && items.none { it.resource.backend == CacheBackend.COIL && it.protected },
-            scanRevision, legacyStamp)
+            scanRevision, legacyStamp, imageAge,
+            if (imageAge <= 0L) 0L else items.sumOf { if (it.isExpiredImage(now, imageAge)) it.bytes else 0L })
         synchronized(lock) {
             cachedBytes = total.totalBytes
             sampledSnapshot = total
@@ -597,9 +623,11 @@ class StorageCacheStore private constructor(context: PlatformContext) {
                 records.remove(it); memoryKeys.remove(it)
             }
             // Keep recent directory registrations; do not grow a second unbounded history database.
-            val oldest = records.values.filter { it.id !in present && (leases[it.id] ?: 0) == 0 }
-                .sortedBy { it.accessedAt }.take((records.size - MAX_ENTRIES).coerceAtLeast(0))
-            oldest.forEach { records.remove(it.id); memoryKeys.remove(it.id) }
+            if (records.size > MAX_ENTRIES) {
+                val oldest = records.values.filter { it.id !in present && (leases[it.id] ?: 0) == 0 }
+                    .sortedBy { it.accessedAt }.take(records.size - MAX_ENTRIES)
+                oldest.forEach { records.remove(it.id); memoryKeys.remove(it.id) }
+            }
         }
         publishImageBudget(disk, total.totalBytes - diskSize, diskSize, imageGeneration)
         return total
@@ -621,10 +649,14 @@ class StorageCacheStore private constructor(context: PlatformContext) {
             var freed = 0L; var skipped = 0; var failed = 0
             var ownedMutations = 0L
             val removedKeys = mutableSetOf<String>()
-            for (item in items) {
+            for ((itemIndex, item) in items.withIndex()) {
                 if (bytesNeeded != null && freed >= bytesNeeded) break
                 currentCoroutineContext().ensureActive()
-                if (!synchronized(lock) { maintenanceAllowed(maintenanceFence) }) { skipped++; continue }
+                // An older sweep cannot become current again after a policy revision.
+                if (maintenanceFence != null && !synchronized(lock) { maintenanceAllowed(maintenanceFence) }) {
+                    skipped += items.size - itemIndex
+                    break
+                }
                 val resource = item.resource
                 var removedBytes = item.bytes
                 val failuresBefore = failed
@@ -698,7 +730,8 @@ class StorageCacheStore private constructor(context: PlatformContext) {
                 }
                 else if (failed == failuresBefore) skipped++
             }
-            if (clearLegacy && (bytesNeeded == null || freed < bytesNeeded)) {
+            if (clearLegacy && (bytesNeeded == null || freed < bytesNeeded) &&
+                synchronized(lock) { maintenanceAllowed(maintenanceFence) }) {
                 val disk = synchronized(lock) { coil }
                 // Legacy entries have no reliable owner. Only a fully idle image cache can be cleared.
                 val remaining = scan()
@@ -829,12 +862,8 @@ class StorageCacheStore private constructor(context: PlatformContext) {
                     val policy = fence.policy
                     val age = fence.ageMillis
                     val now = wallTimeMillis()
-                    val expired = if (!policy.automaticCleanup || age <= 0L) emptyList() else snapshot.items.filterNot { it.protected }.filter { item ->
-                        item.resource.area == CacheArea.READING || item.resource.area == CacheArea.ARTWORK
-                    }.filter { item ->
-                        val last = item.resource.accessedAt.takeIf { it > 0L } ?: item.modifiedAt
-                        last > 0L && now - last >= age
-                    }
+                    val expired = if (!policy.automaticCleanup || age <= 0L) emptyList()
+                        else snapshot.items.filter { it.isExpiredImage(now, age) }
                     if (expired.isNotEmpty()) clear(expired, maintenanceFence = fence.copy(trigger = CacheMaintenanceTrigger.EXPIRY))
                     val afterExpiry = if (expired.isEmpty()) snapshot else snapshot()
                     // Make room before the next reader window hits the write gate. The gap
@@ -855,7 +884,8 @@ class StorageCacheStore private constructor(context: PlatformContext) {
                             CacheEvictionOrder.LEAST_RECENT -> ageOrder
                             CacheEvictionOrder.LARGEST_FIRST -> compareByDescending<StoredCacheItem> { it.bytes }.then(ageOrder)
                         }
-                        val ordered = afterExpiry.items.filterNot { it.protected }.sortedWith(order)
+                        val ordered = afterExpiry.items.filterNotTo(mutableListOf()) { it.protected }
+                        ordered.sortWith(order)
                         // A candidate can be leased, replaced or only partially reclaimed since
                         // the scan. Advance in policy order until the owners actually free space.
                         val legacy = afterExpiry.coilUnclassifiedBytes > 0L && afterExpiry.legacyReclaimable
@@ -877,7 +907,7 @@ class StorageCacheStore private constructor(context: PlatformContext) {
                     val videoOwner = synchronized(lock) { animeCache }
                     if (videoOwner != null) {
                         val beforeVideo = if (unchanged()) afterExpiry else snapshot()
-                        val videoBytes = beforeVideo.items.sumOf { if (it.resource.backend == CacheBackend.ANIME) it.bytes else 0L }
+                        val videoBytes = beforeVideo.backendBytes(CacheBackend.ANIME)
                         videoOwner.resize((limit - (beforeVideo.totalBytes - videoBytes)).coerceAtLeast(0L),
                             canResize = { synchronized(lock) { maintenanceAllowed(fence) } },
                             commitResize = { publish -> synchronized(lock) {

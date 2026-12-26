@@ -41,6 +41,8 @@ import dev.mangaflow.data.Manga
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.normalizeNfkc
+import dev.mangaflow.platform.transliterate
+import kotlinx.coroutines.currentCoroutineContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -59,6 +61,60 @@ internal fun readingTerms(query: String): List<String> =
 // Keep field boundaries. A title suffix and the first word of an author never form a single name.
 internal fun compactReadingName(normalized: String): String = normalized.filterNot {
     it == ' ' || it == '\t' || it in "・·-‐–—_《》「」『』"
+}
+
+private val readingHan = Regex("[\u3400-\u9fff\uf900-\ufaff]+")
+private val romanizedWord = Regex("[a-z]+")
+private val umlaut = Regex("[üǖǘǚǜ]")
+
+internal fun isReadingPinyin(term: String) = term.length in 2..96 && term.all { it in 'a'..'z' }
+
+/** One scoped, cancellable index per list, independent of typed prefixes. ICU conversion
+ * is batched by unique Han run. Newlines are reserved delimiters: every input is Han-only. */
+internal suspend fun readingPinyinIndex(fields: List<String>): List<String> {
+    val pronunciations = mutableMapOf<String, String>()
+    val batch = mutableListOf<String>()
+    var size = 0
+    suspend fun flush() {
+        if (batch.isEmpty()) return
+        currentCoroutineContext().ensureActive()
+        val latin = transliterate(batch.joinToString("\n"), "Han-Latin")
+        val lines = transliterate(latin.replace(umlaut, "v"), "Latin-ASCII").lowercase().split('\n')
+        if (lines.size == batch.size) batch.forEachIndexed { i, han ->
+            val line = lines[i]
+            if (!readingHan.containsMatchIn(line)) {
+                val words = romanizedWord.findAll(line).map { it.value }.toList()
+                val full = words.joinToString("")
+                pronunciations[han] = buildString {
+                    append('\n').append(full)
+                    if ('v' in full) append('\n').append(full.replace('v', 'u'))
+                    if (words.size > 1) {
+                        append('\n')
+                        for (word in words) append(word.first())
+                    }
+                }
+            }
+        }
+        batch.clear()
+        size = 0
+    }
+    for (field in fields) {
+        currentCoroutineContext().ensureActive()
+        for (match in readingHan.findAll(field)) {
+            val han = match.value
+            if (han.length > 256 || han in pronunciations) continue
+            if (size + han.length > 2048 || batch.size >= 96) flush()
+            pronunciations[han] = ""
+            batch.add(han)
+            size += han.length
+        }
+    }
+    flush()
+    return fields.map { field ->
+        currentCoroutineContext().ensureActive()
+        readingHan.findAll(field).mapNotNull { pronunciations[it.value] }
+            .filter { it.isNotEmpty() }.distinct().joinToString("")
+    }
 }
 
 private class ReadingTextIndex(val literal: String) {
@@ -94,8 +150,17 @@ internal fun <T> rememberReadingMatches(
     }
     val entries = index.value ?: return null
     val folded = remember(terms) { terms.map(::compactReadingName) }
+    val prefixes = remember(folded) { folded.map { if (isReadingPinyin(it)) "\n$it" else null } }
+    val phonetic = if (prefixes.any { it != null }) {
+        val readings = remember(index) { mutableStateOf<List<String>?>(null) }
+        LaunchedEffect(readings) {
+            readings.value = withContext(Dispatchers.Default) { readingPinyinIndex(entries.map { it.literal }) }
+        }
+        readings.value ?: return null
+    } else null
     fun matchesTerms(i: Int, record: T) = terms.indices.all { j ->
-        entries[i].contains(terms[j], folded[j]) || matchExtraTerm?.invoke(record, terms[j]) == true
+        entries[i].contains(terms[j], folded[j]) || matchExtraTerm?.invoke(record, terms[j]) == true ||
+            (phonetic != null && prefixes[j]?.let { it in phonetic[i] } == true)
     }
     if (records.size < 256) return remember(index, terms, matchExtraTerm) {
         records.filterIndexed(::matchesTerms)
@@ -195,7 +260,7 @@ internal fun LibraryFindToolbar(
                         tooltip = "返回$scope") {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回$scope", Modifier.size(20.dp))
                     }
-                    val hint = if (phone && !inline && !besideFilters) "查找$scope" else "查找$scope · 书名、作者或章节"
+                    val hint = if (phone && !inline && !besideFilters) "查找$scope" else "查找$scope · 书名、作者、章节或拼音"
                     ReadingQueryField(query, onQuery, hint, requester, Modifier.weight(1f), active)
                     LaunchedEffect(requestFocus, active) {
                         if (requestFocus && active) {

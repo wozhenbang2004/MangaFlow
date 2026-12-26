@@ -31,4 +31,6 @@ data class ReaderNextChapterPreparation(
     val manifestQueued: Boolean = false,
     /** Actual ownership of the existing directory admission, never inferred from phase. */
     val manifestActive: Boolean = false,
+    /** Zero-based page at the head of this preparation window, independent of completion. */
+    val landingPageIndex: Int = 0,
 )

@@ -2566,6 +2566,8 @@ private fun MangaFlowContent(
                         CompositionLocalProvider(LocalWallpaperActive provides hasWallpaper) {
                             DetailScreen(
                                 manga = current.state.manga, detail = current.state.detail,
+                                readingLibrary = model.library,
+                                followDirectory = current.state.followDirectory, onFollow = model::downloadFollow,
                                 desktopFindRequest = desktopFindRequest.takeIf { desktopFindOwner == current.key } ?: 0,
                                 onDesktopFindHandled = { finishDesktopFind(current.key, it) },
                                 repository = model.repository,

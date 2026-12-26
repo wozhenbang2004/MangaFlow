@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -108,6 +110,7 @@ internal fun DetailReadingDock(
     cloudProgress: CopyProgressHintState? = null,
     onAdoptCloudProgress: (() -> Unit)? = null,
     onRetryCloudProgress: (() -> Unit)? = null,
+    onBookLayout: (() -> Unit)? = null,
 ) {
     val preferred = preferredResumeChapter?.takeIf { onContinuePreferred != null }
     val displayedResume = resume?.takeIf { preferred == null || it.chapterId == preferred.id }
@@ -133,6 +136,7 @@ internal fun DetailReadingDock(
             desktopIcon = Icons.Outlined.RestartAlt) { onRestart(firstChapter) })
         add(DetailDockOption(if (resuming) "定位续读章节" else "查看章节目录",
             desktopIcon = Icons.Outlined.ViewList, onClick = onContents))
+        if (onBookLayout != null) add(DetailDockOption("本书排版", opensSheet = true, onClick = onBookLayout))
     }
     // A release may target only the chapter that was shown when the press began.
     key(mangaId, preferred?.id ?: resume?.chapterId ?: firstChapter?.id, preferred != null, resuming) {
@@ -176,6 +180,7 @@ internal data class DetailDockOption(
     val label: String,
     val desktopLabel: String = label,
     val desktopIcon: ImageVector? = null,
+    val opensSheet: Boolean = false,
     val onClick: () -> Unit,
 )
 
@@ -319,6 +324,7 @@ internal fun DetailActionDock(
                             colors.surface, colors.primary, if (canActivate) .14f else .045f) else null,
                         elevation = if (fixedDesktop) 3.dp else null,
                         interactionSource = interaction.takeIf { enabled }, preferSource = true,
+                        materialExpansion = { if (motion && enabled && hasTouchOptions) pull else 0f },
                         softCard = true) {
                         Row(Modifier.fillMaxWidth().heightIn(min = minimumHeight)
                             .padding(horizontal = lerp(16.dp, 10.dp, collapse), vertical = 4.dp),
@@ -401,17 +407,28 @@ internal fun DetailActionDock(
             }
         }
     }
-    if (actions && active) MotionBottomSheet(onDismissRequest = { actions = false },
+    var requestedSheet by remember(ownerKey, active, actions) { mutableStateOf<String?>(null) }
+    if (actions && active) MotionBottomSheet(onDismissRequest = {
+        actions = false
+        val next = options.firstOrNull { it.opensSheet && it.label == requestedSheet }
+        requestedSheet = null
+        if (active) next?.onClick?.invoke()
+    },
         backdrop = backdrop, desktopCloseButton = true, desktopWidth = 400.dp,
         containerColor = DetailBackground, contentColor = DetailForeground) { dismiss ->
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
             if (content.showReadingOptions && content.caption.isNotBlank()) {
                 Text(mangaNumberText(content.caption), modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
                     style = MaterialTheme.typography.titleMedium, color = DetailForeground,
                     maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
             options.forEach { option ->
-                DockOption(option.label) { dismiss(); option.onClick() }
+                DockOption(option.label) {
+                    requestedSheet = option.label.takeIf { option.opensSheet }
+                    dismiss()
+                    if (!option.opensSheet) option.onClick()
+                }
             }
         }
     }

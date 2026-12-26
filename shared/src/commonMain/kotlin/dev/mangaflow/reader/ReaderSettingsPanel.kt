@@ -198,6 +198,11 @@ internal fun ReaderSettingsDialog(
                                 if (!desktop) ReaderToggle("双页跨页", preferences.doublePage) { update(preferences.copy(doublePage = it)) }
                                 if (preferences.doublePage) {
                                     ReaderToggle("封面独页", preferences.coverAlone) { update(preferences.copy(coverAlone = it)) }
+                                } else {
+                                    ReaderToggle("智能裁边 · 本作品", preferences.trimPageMargins,
+                                        "单页阅读时收窄成对的白边或黑边，保留原图") {
+                                        update(preferences.copy(trimPageMargins = it))
+                                    }
                                 }
                             }
                         }

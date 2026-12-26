@@ -59,6 +59,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -242,11 +244,24 @@ internal fun SearchScopeBar(
                         }
                     }
                 }
-                val (themes, events) = remember(tagChoices, query) {
-                    val terms = readingTerms(simplifiedTagQuery(query))
+                val terms = remember(query) { readingTerms(simplifiedTagQuery(query)) }
+                val prefixes = remember(terms) { terms.map { if (isReadingPinyin(it)) "\n$it" else null } }
+                val pinyin = if (prefixes.any { it != null }) {
+                    val state = remember(tagChoices) { mutableStateOf<List<String>?>(null) }
+                    LaunchedEffect(state) {
+                        state.value = withContext(Dispatchers.Default) {
+                            readingPinyinIndex(tagChoices.map { it.second.joinToString("\n") })
+                        }
+                    }
+                    state.value
+                } else null
+                val (themes, events) = remember(tagChoices, query, pinyin) {
                     val resolvedPath = if (terms.isEmpty()) null else dev.mangaflow.data.copyTagForName(query, availableTags)?.path
-                    val matches = tagChoices.filter { (tag, names) ->
-                        tag.path == resolvedPath || terms.all { word -> names.any { word in it } }
+                    val matches = tagChoices.filterIndexed { i, (tag, names) ->
+                        tag.path == resolvedPath || terms.indices.all { j ->
+                            names.any { terms[j] in it } ||
+                                (pinyin != null && prefixes[j]?.let { it in pinyin[i] } == true)
+                        }
                     }.map { it.first }
                     val (conventions, genres) = matches.partition(::searchConventionTag)
                     genres to conventions.sortedWith(compareByDescending<MangaTag> { copyEventNumber(it) }

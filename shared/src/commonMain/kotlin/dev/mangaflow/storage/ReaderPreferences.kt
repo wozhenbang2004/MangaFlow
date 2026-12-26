@@ -28,6 +28,7 @@ data class ReaderPreferences(
     val panelLearnedOrder: Boolean = false,
     val pageTurnGesture: PageTurnGesture = PageTurnGesture.FOLLOW_READING_ORDER,
     val lastPagedMode: ReadingMode = ReadingMode.RIGHT_TO_LEFT,
+    val trimPageMargins: Boolean = false,
 )
 
 internal fun ReaderPreferences.swipeRightForNext(desktop: Boolean): Boolean = when (pageTurnGesture) {

@@ -59,6 +59,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.data.Chapter
+import dev.mangaflow.data.ReaderNextChapterPreparation
+import dev.mangaflow.data.ReaderNextChapterPreparationPhase
 import dev.mangaflow.data.MangaReview
 import dev.mangaflow.ui.CommentAvatar
 import dev.mangaflow.ui.CommentSourceBadge
@@ -85,6 +87,7 @@ internal fun ChapterEndFooter(
     onRetry: (() -> Unit)?,
     backdrop: HazeState,
     previous: Boolean = false,
+    preparing: ReaderNextChapterPreparation? = null,
 ) {
     val motion = LocalMotionEnabled.current
     val armed by remember(pull) { derivedStateOf { pull.progress >= 1f } }
@@ -113,9 +116,20 @@ internal fun ChapterEndFooter(
         val shortLine = maxWidth < 112.dp + 88.dp * fontScale
         val emphasizeHint = armed || pull.loading || title == null || (shortLine && pulling)
         val heading = if (emphasizeHint) hint else title.orEmpty()
-        val caption = if (emphasizeHint) title else hint
+        val caption = when {
+            emphasizeHint -> title
+            pulling || preparing == null -> hint
+            preparing.phase == ReaderNextChapterPreparationPhase.FAILED -> "预读未完成 · 打开时重试"
+            preparing.phase == ReaderNextChapterPreparationPhase.DEFERRED -> "预读暂缓 · 仍可打开"
+            preparing.requestedPages > 0 && preparing.landingPageIndex > 0 ->
+                "续读第 ${preparing.landingPageIndex + 1} 页 · 原图已备 ${preparing.originalReadyPages}/${preparing.requestedPages}"
+            preparing.requestedPages > 0 -> "原图已备 ${preparing.originalReadyPages}/${preparing.requestedPages} · $hint"
+            preparing.phase == ReaderNextChapterPreparationPhase.MANIFEST -> "正在准备目录 · $hint"
+            else -> hint
+        }
         LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), role = GlassSurfaceRole.READING_DOCK,
-            preferSource = true, cornerRadius = 22.dp, trackPointer = action != null) {
+            preferSource = true, cornerRadius = 22.dp, trackPointer = action != null,
+            materialExpansion = { if (motion && onNext != null) pull.progress.coerceIn(0f, 1f) else 0f }) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 56.dp)
                     .padding(start = if (onNext == null) 16.dp else 8.dp, end = if (action == null) 16.dp else 4.dp),

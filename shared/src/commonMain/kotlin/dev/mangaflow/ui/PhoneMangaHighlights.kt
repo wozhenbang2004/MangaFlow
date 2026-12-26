@@ -212,7 +212,21 @@ private fun PhoneDiscoveryPages(
                 val current = work.id == settled.id
                 val pageClock = scene?.takeIf { work.id == entryId && current && !pager.isScrollInProgress }
                 val record = history[work.sourceId to work.id]?.takeIf { onContinue != null }
-                val interaction = remember(work.id) { MutableInteractionSource() }
+                val interaction = remember(work.sourceId, work.id) { MutableInteractionSource() }
+                // Consume pager offsets in drawing only. The poster and text settle before a shared flight starts.
+                val trackDrag = motion && eligible && onRatings != null && !stack && !short &&
+                    transition?.selected?.mangaId != work.id
+                val posterMotion = if (trackDrag) Modifier.graphicsLayer {
+                    val distance = abs((pager.currentPage - index) + pager.currentPageOffsetFraction).coerceAtMost(1f)
+                    scaleX = 1f - .065f * distance
+                    scaleY = scaleX
+                    translationY = 8.dp.toPx() * distance
+                } else Modifier
+                val captionMotion = if (trackDrag) Modifier.graphicsLayer {
+                    val distance = abs((pager.currentPage - index) + pager.currentPageOffsetFraction).coerceAtMost(1f)
+                    translationY = -6.dp.toPx() * distance
+                    alpha = 1f - distance * .28f
+                } else Modifier
                 val poster: @Composable () -> Unit = {
                     val size = LocalDensity.current.coverDecodeSize(posterWidth, 2f / 3f)
                     val picture = rememberFeaturedArtwork(work, repository, size.width, size.height,
@@ -222,7 +236,7 @@ private fun PhoneDiscoveryPages(
                     val intrinsic = picture.painter.intrinsicSize
                     val ratio = if (intrinsic.isSpecified && intrinsic.width.isFinite() && intrinsic.height.isFinite() &&
                         intrinsic.width > 0f && intrinsic.height > 0f) intrinsic.width / intrinsic.height else 2f / 3f
-                    Box(Modifier.size(posterWidth, posterHeight).sceneArrival(pageClock, 0, 8.dp),
+                    Box(Modifier.size(posterWidth, posterHeight).then(posterMotion).sceneArrival(pageClock, 0, 8.dp),
                         contentAlignment = Alignment.Center) {
                         Box(Modifier.size(minOf(posterWidth, posterHeight * ratio), minOf(posterHeight, posterWidth / ratio))
                             .mangaSharedCover(work.id, placement).mangaCoverCard(10.dp, shadowRadius = 8.dp)
@@ -243,7 +257,12 @@ private fun PhoneDiscoveryPages(
                         val label = if (record != null) {
                             if (compactCaption || feature) "续读" else "继续阅读"
                         } else if (compactCaption || feature) "详情" else "查看详情"
-                        key(work.sourceId, work.id, record) {
+                        if (feature) {
+                            Text(label, Modifier.weight(1f, fill = false).clearAndSetSemantics {}
+                                .background(colors.primary, RoundedCornerShape(24.dp))
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                style = MaterialTheme.typography.labelLarge, color = colors.onPrimary, maxLines = 1)
+                        } else key(work.sourceId, work.id, record) {
                         MotionButton(onClick = {
                             if (!canAct || !current) return@MotionButton
                             if (record != null && onContinue != null) {
@@ -266,7 +285,7 @@ private fun PhoneDiscoveryPages(
                     }
                 }
                 val caption: @Composable () -> Unit = {
-                    Column(Modifier.width(captionWidth).heightIn(min = captionHeight),
+                    Column(Modifier.width(captionWidth).heightIn(min = captionHeight).then(captionMotion),
                         verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
                         Row(Modifier.fillMaxWidth().sceneArrival(pageClock, 0, 6.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -316,8 +335,22 @@ private fun PhoneDiscoveryPages(
                     Row(action, verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(gutter)) { poster(); caption() }
                     val location = record?.phoneResumeLocation() ?: work.latestChapter.trim()
-                    Row(Modifier.fillMaxWidth().background(
-                        if (access.increaseContrast) colors.surface else colors.surfaceContainerLow, RoundedCornerShape(16.dp))
+                    val footer = Modifier.drawWithCache {
+                        val shade = if (access.increaseContrast || access.reduceTransparency) colors.surfaceContainerLow
+                            else lerp(colors.surfaceContainerLow, tint.value, .10f)
+                        onDrawBehind { drawRect(shade) }
+                    }
+                    val footerTap = remember(work.id, work.sourceId, record) { MutableInteractionSource() }
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).then(footer)
+                        .clickable(interactionSource = footerTap, indication = null, enabled = eligible && current,
+                            role = Role.Button, onClickLabel = if (record == null) "查看章节" else "从上次阅读位置继续") {
+                            if (canAct && current) {
+                                if (record != null && onContinue != null) {
+                                    transition?.select?.invoke(null)
+                                    onContinue(record)
+                                } else open(work)
+                            }
+                        }.motionPress(footerTap, enabled = eligible && current, pressedScale = .985f)
                         .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Column(Modifier.weight(1f).sceneArrival(pageClock, 2), verticalArrangement = Arrangement.spacedBy(3.dp)) {

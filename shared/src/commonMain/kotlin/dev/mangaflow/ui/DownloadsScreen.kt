@@ -171,6 +171,7 @@ import dev.mangaflow.storage.BodySourceRegistry
 import dev.mangaflow.storage.ChapterDownloadPostAction
 import dev.mangaflow.storage.ChapterOfflineOwner
 import dev.mangaflow.storage.DownloadEntry
+import dev.mangaflow.storage.DownloadFailureReason
 import dev.mangaflow.storage.DownloadCommandResult
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore
@@ -1807,6 +1808,7 @@ fun DownloadsScreen(
                         transfers = activeEntries, pausable = pausableEntries, resumable = pausedEntries, retryable = retryableEntries,
                         onPause = { dispatchQueue(QueueCommand.PAUSE, pausableEntries) },
                         onResume = { dispatchQueue(QueueCommand.RESUME, pausedEntries) },
+                        onPick = ::selectChapterMatches,
                         onRetry = { dispatchQueue(QueueCommand.RETRY, retryableEntries) })
                 }
                 val showImport = !searching && localImportAllowed && importOperation != null &&
@@ -2542,7 +2544,7 @@ private fun DownloadQueueSummary(
     filter: DownloadFilter, onFilter: (DownloadFilter) -> Unit, enabled: Boolean,
     paused: Int, failed: Int, saved: Int,
     transfers: List<DownloadEntry>, pausable: List<DownloadEntry>, resumable: List<DownloadEntry>, retryable: List<DownloadEntry>,
-    onPause: () -> Unit, onResume: () -> Unit, onRetry: () -> Unit,
+    onPause: () -> Unit, onResume: () -> Unit, onRetry: () -> Unit, onPick: (List<DownloadEntry>) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val (running, queued, waiting) = if (transfers.isEmpty()) DownloadActivityCounts() else {
@@ -2560,6 +2562,24 @@ private fun DownloadQueueSummary(
             Text(if (searching) "匹配的下载" else "下载队列", Modifier.weight(1f),
                 style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
             Text(mangaNumberText("$works 部 · $chapters 话"), style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant)
+        }
+        if (filter == DownloadFilter.PAUSED && resumable.isNotEmpty()) {
+            val caption = remember(resumable) {
+                var bytes = 0L
+                var pages = 0L
+                var missing = 0L
+                var known = true
+                for (row in resumable) {
+                    bytes += row.downloadedBytes
+                    pages += row.completedPages
+                    if (row.totalPages <= 0 || row.completedPages !in 0..row.totalPages) known = false
+                    else missing += row.totalPages - row.completedPages
+                }
+                val tail = if (known) "待补 $missing 页" else "总页数待确认"
+                "可续传 ${resumable.size} 话 · $tail\n已存 $pages 页原图 · ${downloadBytes(bytes)}"
+            }
+            Text(mangaNumberText(caption), style = MaterialTheme.typography.bodyMedium,
                 color = colors.onSurfaceVariant)
         }
         val phases = remember(running, queued, waiting, paused, failed, saved) {
@@ -2589,7 +2609,28 @@ private fun DownloadQueueSummary(
                 }
             }
             action("暂停", pausable, onPause)
+            if (filter == DownloadFilter.PAUSED && resumable.size > 1) {
+                val near = remember(resumable) {
+                    resumable.filter { row ->
+                        row.completedPages > 0 && row.totalPages - row.completedPages in 1..3 &&
+                            !row.needsSourceRefresh && !row.routingError
+                    }
+                }
+                if (near.size < resumable.size)
+                    action("预选仅差 1–3 页的", near) { onPick(near) }
+            }
             action("继续", resumable, onResume)
+            if (filter == DownloadFilter.FAILED && retryable.size > 1) {
+                val interrupted = remember(retryable) {
+                    retryable.filter { row ->
+                        !row.needsSourceRefresh && !row.routingError &&
+                            (row.progress.failureReason == DownloadFailureReason.NETWORK ||
+                                row.progress.failureReason == DownloadFailureReason.TIMEOUT)
+                    }
+                }
+                if (interrupted.size < retryable.size)
+                    action("预选断网或超时的", interrupted) { onPick(interrupted) }
+            }
             action("重试失败的", retryable, onRetry)
         }
         Spacer(Modifier.height(8.dp))

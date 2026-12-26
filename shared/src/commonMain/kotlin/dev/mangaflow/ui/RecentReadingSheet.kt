@@ -206,20 +206,20 @@ internal fun RecentReadingSheet(
                 !searching -> Modifier.onSizeChanged { browseHeightPx = it.height }
                 else -> Modifier
             }
+            val compactRange = maxWidth < 290.dp * density.fontScale.coerceAtLeast(1f)
             Column(Modifier.fillMaxWidth().then(shell).then(shortcuts)) {
                 if (chapter == null) RecentReadingHeader(matches.size, records.isNotEmpty(), desktop, searching, query,
                     focusHeader, onFocusHandled = { focusHeader = false },
                     onQuery = { query = it }, onSearch = ::openSearch, onBack = ::closeSearch, onClose = dismiss)
                 if (chapter == null && hasRanges) {
-                    val compact = maxWidth < 290.dp * density.fontScale.coerceAtLeast(1f)
                     MotionTabs(appliedRange, listOf("全部", "近 7 天", "更早"), { index ->
                         if (index != appliedRange) {
                             showChapters = false
                             range = index
                         }
                     }, modifier = Modifier.padding(horizontal = 12.dp)
-                        .then(if (compact) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
-                        treatment = MotionTabTreatment.Underline, compact = compact, controlHeight = 48.dp,
+                        .then(if (compactRange) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                        treatment = MotionTabTreatment.Underline, compact = compactRange, controlHeight = 48.dp,
                         enabled = resumeAfterClose == null)
                 }
                 val select: (String) -> Unit = { selection = it; showChapters = true; keyboard?.hide() }

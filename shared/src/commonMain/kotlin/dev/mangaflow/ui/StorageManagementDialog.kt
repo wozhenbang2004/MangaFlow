@@ -466,6 +466,18 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                 }
                             }
                         } else if (paneArea == null) {
+                            if (paneSnapshot != null) item("automatic-images") {
+                                val age = paneSnapshot.imageRetentionMillis
+                                val room = paneSnapshot.budgetBytes - paneSnapshot.totalBytes
+                                val note = if (age > 0L) "闲置 ${age / 3_600_000L} 小时后自动回收 · 使用中保留"
+                                    else "未启用按时回收 · 容量管理独立生效"
+                                Column(Modifier.fillMaxWidth()) {
+                                    StorageLine("共享缓存", "预算 ${storageBytes(paneSnapshot.budgetBytes)} · 独立下载另计",
+                                        if (room < 0L) "超出 ${storageBytes(-room)}" else "余量 ${storageBytes(room)}")
+                                    StorageLine("阅读图片与封面", note,
+                                        if (age > 0L) "到期 ${storageBytes(paneSnapshot.expiredImageBytes)}" else "")
+                                }
+                            }
                             if (location != null) item("data-location") {
                                 StorageLocationSection(location, enabled = active && visible && !busy)
                             }
@@ -497,33 +509,39 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                             item("backend-census") {
                                 val inventory = paneSnapshot
                                 if (inventory != null) {
-                                    val buckets = listOf(
-                                        "原图与封面" to (inventory.items.filter { it.resource.backend == CacheBackend.COIL }
-                                            .sumOf { it.bytes } + inventory.coilUnclassifiedBytes),
-                                        "脚本素材" to inventory.items.filter { it.resource.backend == CacheBackend.SCRIPT }.sumOf { it.bytes },
-                                        "JM 解密" to inventory.items.filter { it.resource.backend == CacheBackend.JM }.sumOf { it.bytes },
-                                        "分镜" to inventory.items.filter { it.resource.backend == CacheBackend.PANEL }.sumOf { it.bytes },
-                                        "番剧" to inventory.areaBytes(CacheArea.ANIME),
-                                        "目录" to (inventory.items.filter { it.resource.backend == CacheBackend.CATALOG }
-                                            .sumOf { it.bytes } + inventory.catalogBytes),
-                                        "增强" to inventory.areaBytes(CacheArea.ENHANCEMENT),
-                                        "数据" to (inventory.items.filter { it.resource.backend == CacheBackend.AUXILIARY && it.resource.area == CacheArea.DATA }
-                                            .sumOf { it.bytes } + inventory.auxiliaryBytes),
-                                    )
+                                    val columns = if (metricColumns) 3 else 2
+                                    val buckets = remember(inventory, columns) {
+                                        listOf(
+                                            "原图与封面" to (inventory.backendBytes(CacheBackend.COIL) + inventory.coilUnclassifiedBytes),
+                                            "脚本素材" to inventory.backendBytes(CacheBackend.SCRIPT),
+                                            "JM 解密" to inventory.backendBytes(CacheBackend.JM),
+                                            "分镜" to inventory.backendBytes(CacheBackend.PANEL),
+                                            "番剧" to inventory.areaBytes(CacheArea.ANIME),
+                                            "目录" to (inventory.backendBytes(CacheBackend.CATALOG) + inventory.catalogBytes),
+                                            "增强" to inventory.areaBytes(CacheArea.ENHANCEMENT),
+                                            "数据" to inventory.dataOwnerBytes,
+                                        ).filter { it.second > 0L }.sortedByDescending { it.second }.chunked(columns)
+                                    }
                                     Column(Modifier.fillMaxWidth().padding(vertical = 7.dp),
                                         verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                         Text("存储构成", style = MaterialTheme.typography.labelMedium,
                                             color = colors.onSurfaceVariant)
-                                        buckets.filter { it.second > 0L }.chunked(3).forEach { slice ->
+                                        buckets.forEach { slice ->
                                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 slice.forEach { (name, bytes) ->
                                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                                         Text(name, style = MaterialTheme.typography.labelSmall,
                                                             color = colors.onSurfaceVariant)
-                                                        Text(storageBytes(bytes), style = MaterialTheme.typography.bodySmall)
+                                                        Text(storageBytes(bytes), style = MaterialTheme.typography.labelLarge)
+                                                        val share = (bytes.toDouble() / inventory.totalBytes.coerceAtLeast(1L)).toFloat()
+                                                        Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape)
+                                                            .background(colors.surfaceContainerHighest)) {
+                                                            Spacer(Modifier.fillMaxWidth(share.coerceIn(0f, 1f)).fillMaxHeight()
+                                                                .background(colors.primary))
+                                                        }
                                                     }
                                                 }
-                                                repeat(3 - slice.size) { Spacer(Modifier.weight(1f)) }
+                                                repeat(columns - slice.size) { Spacer(Modifier.weight(1f)) }
                                             }
                                         }
                                     }
@@ -532,8 +550,6 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                             item("budget") {
                                 Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text("索引与写入 " + (paneSnapshot?.let { storageBytes(it.indexBytes + it.temporaryBytes) } ?: "—"),
-                                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                                    Text("缓存预算 " + (paneSnapshot?.let { storageBytes(it.budgetBytes) } ?: "—") + " · 各类共享",
                                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                         Text("内存图片 ${imageLoader.memoryCache?.size?.let(::storageBytes) ?: "—"}", Modifier.weight(1f),

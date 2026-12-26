@@ -121,7 +121,7 @@ internal fun DesktopResumeShelf(
                             DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { onDetails(latest.manga) })
                             else emptyList(), controls) {
                             ReadingShelfLead(latest, repository, active, onContinue, onDetails, prominent = true,
-                                onHistory = { onHistory(latest.manga) })
+                                sharedPlacement = "shelf-lead", onHistory = { onHistory(latest.manga) })
                         }
                     }
                     if (controls != null) DesktopResumeNavigation(controls, active)
@@ -175,7 +175,16 @@ internal fun ReadingShelfLead(
     onContinue: (ReadingProgress) -> Unit, onDetails: ((Manga) -> Unit)? = null, prominent: Boolean = false,
     onHistory: (() -> Unit)? = null,
     workbench: Boolean = false,
+    sharedPlacement: String? = null,
 ) {
+    val transition = LocalMangaCoverTransition.current
+    val placement = sharedPlacement?.let { "$it-${progress.manga.sourceId}" }
+    val openDetails = {
+        if (onDetails != null && active) {
+            transition?.select?.invoke(placement?.let { MangaCoverKey(progress.manga.id, it) })
+            onDetails(progress.manga)
+        }
+    }
     val colors = MaterialTheme.colorScheme
     val access = LocalPlatformAccessibilityPreferences.current
     // Reuse the discovery palette only when already available. Opening the shelf never decodes a second cover.
@@ -207,11 +216,13 @@ internal fun ReadingShelfLead(
         val cover: @Composable () -> Unit = {
             val interaction = remember { MutableInteractionSource() }
             val action = if (onDetails == null) "继续阅读" else "详情与目录"
-            MangaCover(progress.manga, repository, Modifier.width(coverWidth).aspectRatio(.70f)
+            val shared = if (placement == null || onDetails == null) Modifier
+                else Modifier.mangaSharedCover(progress.manga.id, placement)
+            MangaCover(progress.manga, repository, Modifier.width(coverWidth).aspectRatio(.70f).then(shared)
                 .semantics { contentDescription = progress.manga.title }
                 .clickable(interactionSource = interaction, indication = null, enabled = active,
                     role = Role.Button, onClickLabel = action) {
-                    if (onDetails != null) onDetails(progress.manga) else onContinue(progress)
+                    if (onDetails != null) openDetails() else onContinue(progress)
                 }
                 .motionPress(interaction, active)
                 .mangaCoverCard(if (prominent) 12.dp else 8.dp,
@@ -270,7 +281,7 @@ internal fun ReadingShelfLead(
                     Text(mangaNumberText(if (page != null) "继续第 $page 页" else "继续阅读"),
                         Modifier.padding(start = 5.dp), maxLines = 1)
                 }
-                if (onDetails != null) MotionTextButton(onClick = { onDetails(progress.manga) }, enabled = active,
+                if (onDetails != null) MotionTextButton(onClick = openDetails, enabled = active,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) { Text("详情", maxLines = 1) }
                 if (onHistory != null) MotionIconButton(onClick = onHistory, enabled = active,
                     modifier = Modifier.size(48.dp), tooltip = "章节记录") {

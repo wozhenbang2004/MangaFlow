@@ -132,6 +132,14 @@ internal object SourceDiscoveryIdentity {
             if (!valid) null else key to value
         }.groupBy({ it.first }, { it.second }).mapValues { it.value.toSet() }
 
+    /** Only provider IDs validated above can disambiguate otherwise equal display titles. */
+    fun conflictingIds(work: Manga, candidate: Manga): Boolean {
+        if (work.externalIds.isEmpty() || candidate.externalIds.isEmpty()) return false
+        val left = identities(work)
+        val right = identities(candidate)
+        return left.any { (key, ids) -> key in right && ids != right[key] }
+    }
+
     /** Full-name evidence is mandatory; covers and candidate ordering are never identity proof. */
     fun workMatches(work: Manga, candidate: Manga, aliases: List<String>, sameChapterSystem: Boolean): Boolean {
         val names = sharedTitles(work, candidate, aliases)

@@ -18,6 +18,8 @@ import dev.mangaflow.experience.ExperienceAdmissionDeferred
 import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.DownloadCategory
+import dev.mangaflow.net.DownloadNetworkTransport
+import dev.mangaflow.net.readDownloadNetworkEnvironment
 import dev.mangaflow.net.DownloadProxyEndpoint
 import dev.mangaflow.net.DownloadProxyType
 import dev.mangaflow.net.DownloadRouteException
@@ -56,6 +58,20 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+
+/** Use one unambiguous native variant. A selected translation from another work is never a substitute. */
+internal fun followChapter(manga: Manga, chapter: Chapter): Chapter? = runCatching {
+    val owner = SourceKeys.decodeManga(manga.id)
+    if (owner.sourceId != manga.sourceId || owner.sourceId == "local" || owner.mangaId.isBlank() ||
+        manga.sourceUrl == DownloadStore.LOCAL_SOURCE_URL) return@runCatching null
+    val exact = if (chapter.variants.isEmpty()) chapter else {
+        val variant = chapter.variants.singleOrNull { it.sourceId == owner.sourceId && it.mangaId == owner.mangaId }
+            ?: return@runCatching null
+        resolveChapter(chapter, variant)
+    }
+    val ref = SourceKeys.decodeChapter(chapterSourceMangaId(manga.id, exact), exact.id)
+    exact.takeIf { ref.sourceId == owner.sourceId && ref.mangaId == owner.mangaId && ref.chapterId.isNotBlank() }
+}.getOrNull()
 
 enum class ChapterPreparationOutcome { SUCCESS, RETRY, FAILURE }
 
@@ -175,6 +191,38 @@ class ChapterPreparationStore(
         }.invokeOnCompletion { cause ->
             if (cause != null) receipt?.complete(if (cause is CancellationException) DownloadCommandResult.CANCELLED else DownloadCommandResult.FAILED)
         }
+    }
+
+    /** Auto-follow only fills an empty queue slot. A paused/failed/manual task stays under user control. */
+    internal fun enqueueFollow(manga: Manga, chapter: Chapter, onSaved: (Boolean) -> Unit) {
+        val exact = followChapter(manga, chapter)
+        if (exact == null) { onSaved(false); return }
+        var accepted = false
+        scope.launch(Dispatchers.IO) {
+            initialized.await()
+            downloads.awaitReady()
+            val key = ChapterPreparationState.key(manga.id, exact.id)
+            val task = mutation.withLock {
+                if (synchronized(lock) { records.containsKey(key) } || downloads.entryFor(manga.id, exact.id) != null) {
+                    accepted = true
+                    return@withLock null
+                }
+                if (platformKind == PlatformKind.ANDROID) {
+                    val network = runCatching { readDownloadNetworkEnvironment(app) }.getOrNull() ?: return@withLock null
+                    if (network.connected != true || network.transport != DownloadNetworkTransport.WIFI &&
+                        network.transport != DownloadNetworkTransport.ETHERNET) return@withLock null
+                }
+                val route = runCatching { DownloadRoutingStore.get(app).sourceSnapshot(
+                    manga.sourceId, DownloadCategory.CHAPTERS, null) }
+                if (route.isFailure) return@withLock null
+                persistRequest(manga, exact, null, route, selection = ChapterDownloadSelectionOwner(null, null))
+                    ?.also { synchronized(lock) { publish() } }
+            }
+            if (task != null && task.state.phase != ChapterPreparationPhase.FAILED) {
+                schedule(task)
+                accepted = true
+            }
+        }.invokeOnCompletion { onSaved(accepted) }
     }
 
     /** Confirm the whole selection once. Report journal admission, never transfer completion. */

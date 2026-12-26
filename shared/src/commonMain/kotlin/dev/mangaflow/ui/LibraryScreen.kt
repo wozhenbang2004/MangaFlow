@@ -3,6 +3,7 @@ package dev.mangaflow.ui
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.BookmarkRemove
 import androidx.compose.material.icons.outlined.ViewList
+import androidx.compose.material.icons.outlined.GridView
 import dev.mangaflow.typography.MangaFontScene
 
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -170,12 +171,27 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@Composable
+private fun ShelfEntryLayout(
+    journal: Boolean, coverWidth: Dp, modifier: Modifier,
+    artwork: @Composable () -> Unit, description: @Composable () -> Unit,
+) {
+    if (journal) Row(modifier, verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Box(Modifier.width(coverWidth)) { artwork() }
+        Box(Modifier.weight(1f)) { description() }
+    } else Column(modifier) {
+        artwork()
+        description()
+    }
+}
+
 private enum class LibraryToolDestination { MANAGE, HISTORY, COLLECTIONS, STATS, COPY_SYNC, ACCOUNT }
 private enum class UnifiedShelfScope { LOCAL, COPY, SITE }
 private const val RevisitFilter = 3
 private enum class LocalShelfOrder(val title: String) {
     RECENT("最近阅读优先"), ADDED("最近收藏优先"), TITLE("按书名排序"), FEWEST("本章剩余页少的优先"),
-    PICTURES("最近收藏画面优先"), DAYS("阅读天数多的优先")
+    PICTURES("最近收藏画面优先"), DAYS("阅读天数多的优先"), PICKS("为你选 · 未读优先")
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -355,6 +371,7 @@ fun LibraryScreen(
         finding = true
         focusFind = true
     }
+    var shelfRows by rememberSaveable(adultProfile) { mutableStateOf(false) }
     var revisitKey by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     var shelfFilter by rememberSaveable(adultProfile) { mutableIntStateOf(0) }
     var orderName by rememberSaveable(adultProfile) { mutableStateOf(LocalShelfOrder.RECENT.name) }
@@ -462,11 +479,32 @@ fun LibraryScreen(
             }
         }
     } else emptyMap()
-    val localShelf by remember(localBooks, localOrder, pictureTimes, readingDays,
-        progressById.takeIf { localOrder == LocalShelfOrder.RECENT || localOrder == LocalShelfOrder.FEWEST },
-        preferredResumeTargets.takeIf { localOrder == LocalShelfOrder.FEWEST }, addedAt) {
+    val suggestions = if (localOrder == LocalShelfOrder.PICKS && shelfScope == UnifiedShelfScope.LOCAL) {
+        val pending = historyRemoval.pending.toSet()
+        val result = remember(localBooks, scopedHistory, preferredResumeTargets, pending) {
+            mutableStateOf<Map<String, Pair<Int, String>>>(emptyMap())
+        }
+        LaunchedEffect(result) {
+            result.value = withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val historyIndex = scopedHistory.asSequence().filter {
+                    it.chapterId.isNotBlank() && it.manga.id !in pending
+                }.associateBy { it.manga.sourceId to it.manga.id }
+                val eligible = localBooks.filter { it.id !in pending && resumeTarget(it) == null }
+                readingPicks(eligible, historyIndex, shelf = true).mapIndexed { position, pick ->
+                    shelfWorkKey(pick.book) to (position to pick.reason)
+                }.toMap()
+            }
+        }
+        result.value
+    } else emptyMap()
+    val localShelf by remember(localBooks, localOrder, pictureTimes, readingDays, suggestions,
+        progressById.takeIf { localOrder == LocalShelfOrder.RECENT || localOrder == LocalShelfOrder.FEWEST || localOrder == LocalShelfOrder.PICKS },
+        preferredResumeTargets.takeIf { localOrder == LocalShelfOrder.FEWEST || localOrder == LocalShelfOrder.PICKS }, addedAt) {
         derivedStateOf {
             when (localOrder) {
+                LocalShelfOrder.PICKS -> localBooks.sortedBy { book ->
+                    suggestions[shelfWorkKey(book)]?.first ?: if (canContinue(book)) Int.MAX_VALUE else Int.MAX_VALUE - 1
+                }
                 LocalShelfOrder.DAYS -> localBooks.sortedByDescending { readingDays[shelfWorkKey(it)] ?: 0 }
                 LocalShelfOrder.PICTURES -> localBooks.sortedByDescending { pictureTimes[shelfWorkKey(it)] ?: -1L }
                 LocalShelfOrder.TITLE -> localBooks.sortedWith { a, b -> a.title.compareTo(b.title, ignoreCase = true) }
@@ -797,10 +835,15 @@ fun LibraryScreen(
                         val gap = if (desktop && maxWidth >= 720.dp) 20.dp else 12.dp
                         val minimumWidth = 94.dp * fontScale
                         val maximum = if (maxWidth >= 840.dp) 6 else if (maxWidth >= 600.dp) 4 else 3
-                        val perShelf = if (desktop) MangaLayout.columns(maxWidth, 8, 150.dp * fontScale, gap, shelfInset)
+                        val journal = shelfRows && shelfScope == UnifiedShelfScope.LOCAL &&
+                            maxWidth - shelfInset * 2 >= 104.dp + 130.dp * fontScale
+                        val perShelf = if (journal) MangaLayout.columns(maxWidth, 2, 390.dp * fontScale, gap, shelfInset)
+                            else if (desktop) MangaLayout.columns(maxWidth, 8, 150.dp * fontScale, gap, shelfInset)
                             else MangaLayout.columns(maxWidth, maximum, minimumWidth, gap, 16.dp)
                         val bookWidth = (maxWidth - shelfInset * 2 - gap * (perShelf - 1)) / perShelf
-                        val decodeSize = if (desktop) density.coverDecodeSize(bookWidth, .7f) else null
+                        val jacketWidth = if (journal) minOf(bookWidth * .34f, if (desktop) 106.dp else 90.dp) else bookWidth
+                        val copyWidth = if (journal) bookWidth - jacketWidth - 16.dp else bookWidth
+                        val decodeSize = if (desktop || journal) density.coverDecodeSize(jacketWidth, .7f) else null
                         BrowseCoverWarmup(visibleFavorites, repository, warmCovers && !showHistory,
                             favoritesPosition, perShelf) { it.sourceId + ":" + it.id }
                         LazyVerticalGrid(
@@ -866,7 +909,7 @@ fun LibraryScreen(
                                 }) {
                                 val headingWidth = bookWidth * perShelf + gap * (perShelf - 1)
                                 val tabsWidth = 104.dp * slices.size * fontScale
-                                val stacked = showSlices && headingWidth < tabsWidth + 210.dp * fontScale
+                                val stacked = showSlices && headingWidth < tabsWidth + 260.dp * fontScale
                                 val sliceTabs: @Composable () -> Unit = {
                                     val scroll = headingWidth < tabsWidth - 16.dp * fontScale
                                     MotionTabs(sliceIndex, slices.map { it.second }, { index ->
@@ -905,6 +948,14 @@ fun LibraryScreen(
                                                 })
                                         }
                                         if (showSlices && !stacked) sliceTabs()
+                                        if (shelfScope == UnifiedShelfScope.LOCAL && headingWidth >= 104.dp + 130.dp * fontScale) {
+                                            val change = if (journal) "切换到封面网格" else "切换到阅读列表"
+                                            MotionIconButton(enabled = findActive && !managing && !showHistory,
+                                                onClick = { shelfRows = !journal }, tooltip = change, modifier = Modifier.size(48.dp)) {
+                                                Icon(if (journal) Icons.Outlined.GridView else Icons.Outlined.ViewList,
+                                                    change, Modifier.size(21.dp))
+                                            }
+                                        }
                                         if (shelfScope == UnifiedShelfScope.LOCAL && visibleFavorites.size > 1)
                                             LocalShelfSort(localOrder, findActive && !showHistory, backdrop) { order ->
                                                 orderName = order.name
@@ -946,7 +997,8 @@ fun LibraryScreen(
                                         Box(Modifier.fillMaxWidth().paneChange(shelfWorkKey(book))) {
                                             key(book.sourceId, book.id) {
                                                 ReadingShelfLead(cursor, repository, available, onContinue, onDetails,
-                                                    prominent = true, onHistory = { onCancelOpen(); chapterHistoryManga = book })
+                                                    prominent = true, sharedPlacement = "shelf-revisit",
+                                                    onHistory = { onCancelOpen(); chapterHistoryManga = book })
                                             }
                                         }
                                     }
@@ -1118,7 +1170,7 @@ fun LibraryScreen(
                                         enabled = siteVisible && siteShelf?.busy == false, destructive = true) { removeSiteBook(manga) } else null,
                                 ).filterNotNull()
                                 DesktopContextMenuArea(bookActions, backdrop) {
-                                Column(Modifier.fillMaxWidth().then(if (desktop) Modifier
+                                ShelfEntryLayout(journal, jacketWidth, Modifier.fillMaxWidth().then(if (desktop) Modifier
                                     .hoverable(interaction).onFocusChanged { cardFocused = it.hasFocus }.focusGroup()
                                     else Modifier).animateItem(
                                     fadeInSpec = if (motion && scene == null) tween(MangaMotion.Content) else null,
@@ -1126,7 +1178,7 @@ fun LibraryScreen(
                                     fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)
                                     .mangaRowArrival(scene?.takeUnless { dragged || shifting || coverRoute?.selected == coverKey },
                                         position, perShelf, 3)
-                                    .zIndex(if (dragged) 8f else 0f).then(settle)) {
+                                    .zIndex(if (dragged) 8f else 0f).then(settle), artwork = {
                                     Box(Modifier.fillMaxWidth()) {
                                     SwipeToRemove(onRemove = { removeFavoriteWithUndo(manga) },
                                         label = "移出本机收藏", enabled = allowLocalRemoval && !dragged && !desktop) {
@@ -1207,6 +1259,7 @@ fun LibraryScreen(
                                             onDismiss = onDismissCopyShelfBook, modifier = cue)
                                     }
                                     }
+                                }) {
                                     Box(Modifier.fillMaxWidth()) {
                                         Column(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                             .then(if (captionFocused) Modifier.background(
@@ -1224,10 +1277,20 @@ fun LibraryScreen(
                                                 style = MaterialTheme.typography.titleSmall.copy(lineBreak = LineBreak.Heading),
                                                 fontSize = if (desktop) 16.sp else 15.sp, lineHeight = if (desktop) 22.sp else 20.sp,
                                                 fontWeight = FontWeight.SemiBold,
-                                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                maxLines = if (journal) 3 else 2, overflow = TextOverflow.Ellipsis)
+                                            if (journal) {
+                                                val byline = remember(manga.authors, manga.tags) {
+                                                    manga.authors.filter(String::isNotBlank).take(2).joinToString(" · ")
+                                                        .ifBlank { manga.tags.filter(String::isNotBlank).take(3).joinToString(" · ") }
+                                                }
+                                                if (byline.isNotBlank()) Text(byline, Modifier.padding(top = 4.dp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
                                             // An adopted cloud chapter has no observed local page cursor.
                                             if (shownPreferred == null && shownSaved != null)
-                                                ShelfBookLocation(shownSaved, bookWidth - 4.dp, fontScale,
+                                                ShelfBookLocation(shownSaved, copyWidth - 4.dp, fontScale,
                                                     showRemaining = shelfScope == UnifiedShelfScope.LOCAL &&
                                                         localOrder == LocalShelfOrder.FEWEST)
                                             else Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically,
@@ -1244,6 +1307,7 @@ fun LibraryScreen(
                                             }
                                             val note = when {
                                                 shelfScope != UnifiedShelfScope.LOCAL -> null
+                                                localOrder == LocalShelfOrder.PICKS -> suggestions[shelfWorkKey(manga)]?.second
                                                 localOrder == LocalShelfOrder.DAYS ->
                                                     readingDays[shelfWorkKey(manga)]?.let { "读过 $it 天" }
                                                 localOrder == LocalShelfOrder.PICTURES && pictures.isNotEmpty() ->
@@ -1253,6 +1317,7 @@ fun LibraryScreen(
                                             if (note != null) {
                                                 MotionSwap(note, Modifier.padding(top = 2.dp), scaleContent = false) { text ->
                                                     Text(mangaNumberText(text), style = MaterialTheme.typography.labelMedium,
+                                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
                                                         color = MaterialTheme.colorScheme.primary)
                                                 }
                                             }

@@ -196,7 +196,6 @@ import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -271,25 +270,14 @@ private fun LocalSearchHistory(
     val state = remember(term, history) { mutableStateOf<Pair<Boolean, List<SearchReadingShortcut>>?>(null) }
     LaunchedEffect(state) {
         state.value = withContext(Dispatchers.Default) {
-            val exact = mutableListOf<SearchReadingShortcut>()
-            val nearby = mutableListOf<SearchReadingShortcut>()
-            for (record in history.values) {
-                ensureActive()
-                val book = record.manga
-                val sameTitle = (sequenceOf(book.title) + book.alternativeTitles.asSequence()).any {
-                    compactReadingName(normalizeNfkc(it).lowercase().trim()) == term
-                }
-                if (sameTitle) exact.add(SearchReadingShortcut(book.id, record))
-                else if (exact.isEmpty() && book.nearbyReadingTitle(term) != null)
-                    nearby.add(SearchReadingShortcut(book.id, record))
-            }
-            exact.isNotEmpty() to exact.ifEmpty { nearby }.sortedByDescending { it.record.updatedAt }.take(5)
+            val (exact, ranked) = rankedReadingHistory(term, history.values)
+            exact to ranked.map { SearchReadingShortcut(it.manga.id, it) }
         }
     }
     val (direct, books) = state.value ?: return
     if (books.isEmpty()) return
     Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-        Text(if (direct) "本机读过的同名作品" else "本机读过的相似书名",
+        Text(if (direct) "本机读过的同名作品" else "本机读过的相关作品",
             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         SearchReadingChooser(books, repository, active) { _, record -> onRead(record) }
     }
@@ -1371,7 +1359,19 @@ private fun DiscoveryPane(
             visibilityThreshold = IntOffset(1, 1)) else snap()
     }
     // Compute the editorial rotation only for the pane that actually renders a carousel.
+    val progressIndex = remember(history, adultProfile, ranking) {
+        if (adultProfile || ranking) emptyMap() else history.discoveryProgressIndex()
+    }
+    val picks = if (recommended && !adultProfile) remember(state.items, progressIndex) {
+        readingPicks(state.items, progressIndex)
+    } else emptyList()
+    var usePicks by rememberSaveable(paneKey) { mutableStateOf(false) }
+    val personal = usePicks && picks.isNotEmpty()
+    var pickPage by rememberSaveable(paneKey) { mutableStateOf(0) }
+    val pageCount = ((picks.size + 5) / 6).coerceAtLeast(1)
+    val currentPickPage = pickPage.coerceIn(0, pageCount - 1)
     val featured = when {
+        personal -> remember(picks, currentPickPage) { picks.drop(6 * currentPickPage).take(6).map { it.book } }
         !recommended -> emptyList()
         adultProfile -> remember(displayedBooks, aggregateAdult) {
             if (aggregateAdult) displayedBooks.asSequence().filter { it.coverUrl.isNotBlank() }
@@ -1446,9 +1446,6 @@ private fun DiscoveryPane(
     val stageWindow = MangaWindowSize(maxWidth, maxHeight, fontScale)
     val selectedFeature = featured.firstOrNull { it.id == stageSelection } ?: featured.firstOrNull()
     val phoneStage = !desktop && (stageWindow.width < 600.dp || stageWindow.height < 480.dp)
-    val progressIndex = remember(history, adultProfile, ranking) {
-        if (adultProfile || ranking) emptyMap() else history.discoveryProgressIndex()
-    }
     val selectedProgress = if (phoneStage || selectedFeature == null) null
         else progressIndex[selectedFeature.sourceId to selectedFeature.id]
     if (!desktop && !adultProfile && prepareNextPage != null)
@@ -1620,6 +1617,7 @@ private fun DiscoveryPane(
             contentType = "source-controls") { sourceHeader() }
         if (showFeatured && !adultProfile) {
             item(span = { GridItemSpan(maxLineSpan) }, key = "hero", contentType = "featured") {
+                Column(Modifier.fillMaxWidth()) {
                 if (androidManga && phoneStage) {
                     PhoneMangaHighlights(
                         featured, selectedFeature, repository, stageWindow, inset, topPadding,
@@ -1636,6 +1634,27 @@ private fun DiscoveryPane(
                         progress = selectedProgress, onContinue = onContinue, scene = paneClock,
                     )
                 } else gallery()
+                if (picks.isNotEmpty()) {
+                    MotionTabs(if (personal) 1 else 0, listOf("今日精选", "为你选"), { choice ->
+                        if (active && !layoutPresent) usePicks = choice == 1
+                    }, Modifier.align(Alignment.CenterHorizontally).widthIn(max = 260.dp).fillMaxWidth(),
+                        treatment = MotionTabTreatment.Underline, controlHeight = 48.dp,
+                        enabled = active && !layoutPresent)
+                    if (personal) Row(Modifier.align(Alignment.CenterHorizontally)
+                        .widthIn(max = 544.dp).fillMaxWidth().padding(horizontal = 4.dp)
+                        .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val reason = if (artworkStage) picks.firstOrNull { it.book.id == selectedFeature?.id }?.reason else null
+                        dev.mangaflow.ui.motion.MotionSwap(reason ?: "根据本机阅读记录推荐",
+                            modifier = Modifier.weight(1f), scaleContent = false) { label ->
+                            Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (pageCount > 1) TextButton(enabled = active && !layoutPresent, onClick = {
+                            pickPage = (currentPickPage + 1) % pageCount
+                        }) { Text(mangaNumberText("换一批  ${currentPickPage + 1}/$pageCount")) }
+                    }
+                }
+                }
             }
         }
         if (!ranking)
@@ -2081,7 +2100,7 @@ private fun SearchResultPlaceholder(index: Boolean, adult: Boolean) {
 }
 
 @Composable
-private fun searchMatchText(value: String, term: String, accent: Color): AnnotatedString =
+internal fun searchMatchText(value: String, term: String, accent: Color): AnnotatedString =
     remember(value, term, accent) {
         buildAnnotatedString {
             append(value)

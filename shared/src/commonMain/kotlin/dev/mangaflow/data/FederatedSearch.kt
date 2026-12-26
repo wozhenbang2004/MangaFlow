@@ -39,7 +39,7 @@ internal class FederatedSearchGrouper(
     private val adult: Boolean = false,
     private val exactTitleFirst: Boolean = true,
 ) {
-    private data class AuthorSignature(val names: Set<String>)
+    private data class AuthorNames(val names: List<String>, val aliases: List<String>)
     private data class RankedGroup(
         val group: FederatedSearchGroup,
         val exact: Boolean,
@@ -50,7 +50,7 @@ internal class FederatedSearchGrouper(
     )
     private val encodedIds = LinkedHashMap<String, Pair<String, String>>()
     private val titles = LinkedHashMap<String, String>()
-    private val authors = LinkedHashMap<List<String>, AuthorSignature>()
+    private val authors = LinkedHashMap<Pair<AuthorNames, AuthorNames>, SourceDiscoveryIdentity.AuthorEvidence>()
     private val relevances = LinkedHashMap<String, Int>()
     private val normalizedQuery = normalizedBodySourceTitle(query)
 
@@ -60,10 +60,10 @@ internal class FederatedSearchGrouper(
 
     private fun normalizedTitle(title: String): String = derive(titles, title) { normalizedBodySourceTitle(title) }
 
-    private fun authorSignature(manga: Manga): AuthorSignature = derive(authors, manga.authors.toList()) {
-        val names = manga.authors.flatMap { it.split(AUTHOR_SEPARATOR) }.map(::normalizedBodySourceAuthor)
-            .filter { it.isNotBlank() && it !in UNKNOWN_AUTHORS }.toSet()
-        AuthorSignature(names)
+    private fun evidence(left: Manga, right: Manga): SourceDiscoveryIdentity.AuthorEvidence {
+        val a = AuthorNames(left.authors, left.authorAliases)
+        val b = AuthorNames(right.authors, right.authorAliases)
+        return derive(authors, a to b) { SourceDiscoveryIdentity.authorEvidence(left, right) }
     }
 
     private fun relevance(title: String): Int {
@@ -89,21 +89,24 @@ internal class FederatedSearchGrouper(
             // Keep sequel symbols, numbers and edition words in the complete title.
             normalizedTitle(manga.title).ifBlank { "identity:${identity(manga)}" }
         }.values
-        val buckets = if (!adult) titleBuckets else titleBuckets.flatMap { matches ->
+        val buckets = titleBuckets.flatMap { matches ->
+            if (matches.size == 1) return@flatMap listOf(matches)
             // A verified conflict still gives that result its own card. Missing author
             // information can share a candidate group, with each native version selectable.
             val candidates = mutableListOf<MutableList<Manga>>()
             for (manga in matches.sortedBy { previousOrder[it.id] ?: Int.MAX_VALUE }) {
                 val compatible = candidates.firstOrNull { group -> group.all { other ->
-                    SourceDiscoveryIdentity.adultTitleMatches(other, manga) &&
-                        SourceDiscoveryIdentity.authorEvidence(other, manga) !=
-                            SourceDiscoveryIdentity.AuthorEvidence.CONFLICT
+                    (!adult || SourceDiscoveryIdentity.adultTitleMatches(other, manga)) &&
+                        evidence(other, manga) != SourceDiscoveryIdentity.AuthorEvidence.CONFLICT &&
+                        (adult || !SourceDiscoveryIdentity.conflictingIds(other, manga))
                 } }
                 if (compatible == null) candidates += mutableListOf(manga) else compatible += manga
             }
             candidates
         }
-        return buckets.map { matches ->
+        val grouped = if (adult || unique.none { it.alternativeTitles.isNotEmpty() }) buckets
+            else groupTitleAliases(buckets)
+        return grouped.map { matches ->
             // An early non-Copy response must not permanently own the group when Copy arrives.
             val ordered = matches.sortedWith(compareByDescending<Manga> { isCopy(it) }
                 .thenBy { previousOrder[it.id] ?: Int.MAX_VALUE })
@@ -132,17 +135,63 @@ internal class FederatedSearchGrouper(
             .thenBy { it.order }).map { it.group }
     }
 
+    // Only an upstream title can bridge providers. A shared author, prefix, query, spelling
+    // suggestion or link through a third book is never sufficient to combine two cards.
+    private fun groupTitleAliases(buckets: List<List<Manga>>): List<List<Manga>> {
+        val rows = mutableListOf<MutableList<Manga>>()
+        val byTitle = mutableMapOf<String, MutableSet<Int>>()
+        for (bucket in buckets) {
+            val names = buildSet {
+                for (book in bucket) {
+                    normalizedTitle(book.title).takeIf { it.isNotEmpty() }?.let { add(it) }
+                    for (alias in book.alternativeTitles) {
+                        normalizedTitle(alias).takeIf { it.isNotEmpty() }?.let { add(it) }
+                    }
+                }
+            }
+            val candidates = mutableSetOf<Int>()
+            for (name in names) {
+                val earlier = byTitle[name] ?: continue
+                if (earlier.size > 24) continue
+                candidates.addAll(earlier)
+            }
+            val target = candidates.asSequence().filter { row ->
+                rows[row].all { existing -> bucket.all { book ->
+                    identity(existing).first != identity(book).first &&
+                        explicitAlias(existing, book) &&
+                        evidence(existing, book) == SourceDiscoveryIdentity.AuthorEvidence.MATCH &&
+                        !SourceDiscoveryIdentity.conflictingIds(existing, book) &&
+                        editionTokens(existing) == editionTokens(book) &&
+                        SourceDiscoveryIdentity.adultTitleMatches(existing, book)
+                } }
+            }.singleOrNull()
+            val slot = target ?: rows.size
+            if (target == null) rows.add(bucket.toMutableList()) else rows[target].addAll(bucket)
+            for (name in names) byTitle.getOrPut(name) { mutableSetOf() }.add(slot)
+        }
+        return rows
+    }
+
+    private fun explicitAlias(left: Manga, right: Manga): Boolean {
+        val a = normalizedTitle(left.title)
+        val b = normalizedTitle(right.title)
+        if (a.length < 2 || b.length < 2 || a == b) return false
+        return left.alternativeTitles.any { normalizedTitle(it) == b } ||
+            right.alternativeTitles.any { normalizedTitle(it) == a }
+    }
+
+    private fun editionTokens(book: Manga) =
+        EDITION_TOKEN.findAll(normalizedTitle(book.title)).map { it.value }.toList()
+
     private fun isCopy(manga: Manga): Boolean = identity(manga).first == "copy"
 
     // Missing or different-script authors cannot establish that equal titles are one work.
-    private fun unverifiedAuthors(matches: List<Manga>): Boolean {
-        val signatures = matches.map(::authorSignature)
-        return signatures.indices.any { left ->
-            (left + 1 until signatures.size).any { right ->
-                signatures[left].names.none { it in signatures[right].names }
+    private fun unverifiedAuthors(matches: List<Manga>): Boolean =
+        matches.indices.any { left ->
+            (left + 1 until matches.size).any { right ->
+                evidence(matches[left], matches[right]) != SourceDiscoveryIdentity.AuthorEvidence.MATCH
             }
         }
-    }
 
     private fun <K, V : Any> derive(cache: LinkedHashMap<K, V>, key: K, calculate: () -> V): V {
         cache[key]?.let { return it }
@@ -154,8 +203,7 @@ internal class FederatedSearchGrouper(
 
     private companion object {
         const val MAX_DERIVED_ENTRIES = 1_200
-        val AUTHOR_SEPARATOR = Regex("[/、,，;；\\n]")
-        val UNKNOWN_AUTHORS = setOf("未知", "佚名", "暂无", "不详", "作者", "unknown", "anonymous", "null")
+        val EDITION_TOKEN = Regex("第[一二三四五六七八九十百零〇]+[季卷部篇]|[0-9]+")
     }
 }
 

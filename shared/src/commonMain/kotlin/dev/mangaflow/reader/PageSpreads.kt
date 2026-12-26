@@ -1,6 +1,23 @@
 package dev.mangaflow.reader
 
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.unit.IntSize
 import dev.mangaflow.data.Page
+
+internal fun wideReaderImage(width: Int, height: Int): Boolean =
+    width > 0 && height > 0 && width.toFloat() / height >= 1.25f
+
+/** Original header sizes supplied by foreground and preflight for this exact source manifest. */
+internal class ReaderChapterMeasurements {
+    val dimensions = mutableStateMapOf<Int, IntSize>()
+
+    fun additionalSingles(pages: List<Page>): Set<Int> = buildSet {
+        for ((index, size) in dimensions) {
+            val page = pages.getOrNull(index) ?: continue
+            if (!wideReaderImage(page.width, page.height) && wideReaderImage(size.width, size.height)) add(index)
+        }
+    }
+}
 
 /** Indexes are always the original zero-based image indexes, never UI spread indexes. */
 data class PageSpread(val first: Int, val second: Int? = null) {
@@ -29,8 +46,7 @@ fun pageSpreads(
 ): List<PageSpread> {
     fun isSingle(index: Int): Boolean {
         val page = pages[index]
-        val wideArtwork = page.width > 0 && page.height > 0 &&
-            page.width.toFloat() / page.height >= 1.25f
+        val wideArtwork = wideReaderImage(page.width, page.height)
         return (index == 0 && coverAlone) || wideArtwork || index in manuallySingle
     }
 

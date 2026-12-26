@@ -233,6 +233,8 @@ data class DetailState(
     val rankedSourceError: String? = null,
     val rankedSourceWork: SiteRankedWork? = null,
     val rankedSourcePreview: RankedSourcePreview? = null,
+    // Only a current provider directory can trigger follow. The display list may also contain offline rows.
+    val followDirectory: List<Chapter> = emptyList(),
 )
 
 data class ChapterSourceOperation(val loading: Boolean = false, val error: String? = null,
@@ -1942,7 +1944,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     if (requestId != detailRequestId || current?.manga?.id != manga.id) current
                     else current.copy(manga = restoredManga,
                         detail = initialChapters.takeIf { it.isNotEmpty() }?.let { MangaDetail(restoredManga, it) },
-                        loading = !reuseCatalog)
+                        loading = !reuseCatalog, followDirectory = if (reuseCatalog) cached?.chapters.orEmpty() else emptyList())
                 }
                 discoverWorkSources(restoredManga)
                 loadReviews(restoredManga, requestId)
@@ -1996,7 +1998,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         val chapters = projectionChapters(manga.id, loaded.chapters,
                             current.detail?.chapters.orEmpty(), downloadedChapters(manga.id), primaryObserved = true)
                         current.copy(manga = updatedManga,
-                            detail = loaded.copy(manga = updatedManga, chapters = chapters), loading = false)
+                            detail = loaded.copy(manga = updatedManga, chapters = chapters), loading = false,
+                            followDirectory = loaded.chapters)
                     }
                 }
                 if (continueChapterId != null) {
@@ -3661,6 +3664,12 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                                 reason = "下一话尚未返回图片目录")
                             return@collectLatest
                         }
+                        // Match ReaderScreen's restore rule. On a reread the first visible page can be
+                        // far from page zero. Keep the same number of tickets and the same byte cap.
+                        val landing = withContext(Dispatchers.IO) {
+                            library.progressFor(manga.id, chapter.id)?.pageIndex ?: 0
+                        }.coerceIn(0, upcoming.lastIndex)
+                        if (!currentSession()) throw CancellationException("下一话准备已更新")
                         val headers = repository.imageHeaders(owner, chapter.id).toMap()
                         val window = PrefetchByteBudget(limit)
                         class NextPage(val page: Page, var ticket: PrefetchByteBudget) {
@@ -3675,7 +3684,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                             var recoveries = 0
                             var retryAt = 0L
                         }
-                        val pages = upcoming.take(pageLimit).map { NextPage(it, window.child()) }
+                        val remaining = upcoming.size - landing
+                        val pages = List(minOf(pageLimit, upcoming.size)) { offset ->
+                            val index = if (offset < remaining) landing + offset else landing - 1 - (offset - remaining)
+                            NextPage(upcoming[index], window.child())
+                        }
                         var windowLive = true
                         fun publish() {
                             if (!windowLive || !currentSession()) return
@@ -3694,7 +3707,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                                 failed > 0 -> ReaderNextChapterPreparationPhase.FAILED
                                 else -> ReaderNextChapterPreparationPhase.DEFERRED
                             }
-                            _nextChapterPreparation.value = initial.copy(phase = phase, totalPages = upcoming.size,
+                            _nextChapterPreparation.value = initial.copy(phase = phase, totalPages = upcoming.size, landingPageIndex = landing,
                                 requestedPages = pages.size, originalReadyPages = ready, queuedPages = queued,
                                 activePages = active,
                                 resolvingPages = activity.count { it.admitted && !it.settled && it.stage == PrefetchStage.RESOLVING },
@@ -4490,6 +4503,17 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
 
     private fun accountError(failure: Exception, fallback: String) =
         (failure as? SourceException)?.message ?: fallback
+
+    internal fun downloadFollow(manga: Manga, chapter: Chapter, onSaved: (Boolean) -> Unit) {
+        val shown = _detail.value
+        if (shown == null || shown.loading || shown.error != null || shown.detail == null ||
+            manga.sourceUrl == LOCAL_SOURCE_URL || shown.manga.id != manga.id || shown.manga.sourceId != manga.sourceId ||
+            shown.manga.sourceMangaId != manga.sourceMangaId || chapter !in shown.followDirectory) {
+            onSaved(false)
+            return
+        }
+        services.preparations.enqueueFollow(manga, chapter, onSaved)
+    }
 
     fun downloadChapter(chapter: Chapter, route: DownloadRouteMode? = null) {
         val manga = _detail.value?.manga ?: return

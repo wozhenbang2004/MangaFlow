@@ -1,0 +1,40 @@
+package dev.mangaflow.ui
+
+import dev.mangaflow.data.Manga
+import dev.mangaflow.storage.ReadingProgress
+
+internal data class ReadingPick(val book: Manga, val reason: String, val weight: Int)
+
+private val vagueLabels = setOf("未知", "佚名", "不详", "其他", "其它", "漫画", "连载", "完结", "unknown", "作者不详")
+
+private fun signals(values: List<String>) = values.asSequence().map { it.trim().lowercase() }
+    .filter { it.length in 1..60 && it !in vagueLabels }.distinct().take(12)
+
+/** Discovery scores a bounded window. Shelf sorting is a separate, explicit local operation. */
+internal fun readingPicks(books: List<Manga>, history: Map<Pair<String, String>, ReadingProgress>,
+    shelf: Boolean = false): List<ReadingPick> {
+    if (books.isEmpty() || history.isEmpty()) return emptyList()
+    val authors = mutableMapOf<String, Int>()
+    val topics = mutableMapOf<String, Int>()
+    history.values.asSequence().filter { it.updatedAt > 0 && it.chapterId.isNotBlank() }.take(24)
+        .forEachIndexed { index, record ->
+            val points = if (index < 6) 2 else 1
+            for (author in signals(record.manga.authors)) authors[author] = (authors[author] ?: 0) + points
+            for (topic in signals(record.manga.tags)) topics[topic] = (topics[topic] ?: 0) + points
+        }
+    if (authors.isEmpty() && topics.isEmpty()) return emptyList()
+    val candidates = if (shelf) books.asSequence() else books.asSequence().take(48)
+        .filter { it.coverUrl.isNotBlank() }.distinctBy(Manga::id)
+    val ranked = candidates.filter { (it.sourceId to it.id) !in history }.mapNotNull { book ->
+            val author = signals(book.authors).filter { it in authors }.maxByOrNull { authors.getValue(it) }
+            val tags = signals(book.tags).filter { it in topics }.sortedByDescending { topics.getValue(it) }.take(3).toList()
+            if (author == null && tags.isEmpty()) return@mapNotNull null
+            val reason = if (author != null) "读过该作者的作品 · $author" else "看过同题材 · ${tags.first()}"
+            ReadingPick(book, reason, (author?.let { 10 + authors.getValue(it) } ?: 0) +
+                tags.sumOf { topics.getValue(it).coerceAtMost(6) })
+        }.sortedByDescending { it.weight }.toList()
+    // Give each distinct reason one place before showing the same author or topic again.
+    val seen = mutableSetOf<String>()
+    val (first, more) = ranked.partition { seen.add(it.reason) }
+    return first + more
+}

@@ -195,10 +195,19 @@ private class CatalogCounts {
     var finished = 0
     var started = 0
 
-    fun include(saved: ReadingProgress?) {
+    var firstUnread: Chapter? = null
+    var lastOpen: ReadingProgress? = null
+    val segments = mutableListOf<Float>()
+
+    fun include(chapter: Chapter, saved: ReadingProgress?) {
         total++
-        if (saved != null) {
-            if (detailReadingFraction(saved) == 1f) finished++ else started++
+        val fraction = detailReadingFraction(saved)
+        segments.add(fraction ?: 0f)
+        if (saved == null) {
+            if (firstUnread == null) firstUnread = chapter
+        } else if (fraction == 1f) finished++ else {
+            started++
+            if (saved.chapterId.isNotBlank() && (lastOpen?.updatedAt ?: -1L) < saved.updatedAt) lastOpen = saved
         }
     }
 }
@@ -206,6 +215,7 @@ private class CatalogCounts {
 @Composable
 internal fun CatalogReadingOverview(
     chapters: List<Chapter>, positions: Map<String, ReadingProgress>?, latest: ReadingProgress?,
+    enabled: Boolean, onResume: (ReadingProgress) -> Unit, onUnread: (Chapter) -> Unit,
 ) {
     if (chapters.isEmpty() || positions == null || (positions.isEmpty() && latest == null)) return
     var counts by remember(chapters, positions, latest) { mutableStateOf<Map<String?, CatalogCounts>?>(null) }
@@ -216,8 +226,8 @@ internal fun CatalogReadingOverview(
             chapters.forEachIndexed { index, chapter ->
                 if (index % 64 == 0) ensureActive()
                 val saved = ChapterKeys(chapter).progress(positions, latest)
-                total.include(saved)
-                groups.getOrPut(chapter.group) { CatalogCounts() }.include(saved)
+                total.include(chapter, saved)
+                groups.getOrPut(chapter.group) { CatalogCounts() }.include(chapter, saved)
             }
             groups
         }
@@ -244,14 +254,51 @@ internal fun CatalogReadingOverview(
         }
         Text(mangaNumberText("已读完 ${shown.finished} / ${shown.total} 章"), style = MaterialTheme.typography.titleMedium,
             color = colors.onSurface)
-        Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(colors.surfaceVariant)) {
-            val total = shown.total.toFloat()
-            Box(Modifier.fillMaxWidth((shown.finished + shown.started) / total).fillMaxHeight()
-                .background(colors.primary.copy(alpha = .36f)))
-            Box(Modifier.fillMaxWidth(shown.finished / total).fillMaxHeight().background(colors.primary))
+        // Keep the original chapter order. A long directory gets at most 40 equal-index intervals.
+        val bands = remember(shown) {
+            val count = minOf(40, shown.total)
+            List(count) { index ->
+                val start = index * shown.total / count
+                val end = (index + 1) * shown.total / count
+                var sum = 0f
+                for (i in start until end) sum += shown.segments[i]
+                sum / (end - start)
+            }
+        }
+        val motion = LocalMotionEnabled.current
+        val arrival = remember(shown) { androidx.compose.animation.core.Animatable(if (motion) 0f else 1f) }
+        LaunchedEffect(arrival, motion) {
+            if (motion) arrival.animateTo(1f, tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
+            else arrival.snapTo(1f)
+        }
+        androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().height(24.dp)) {
+            val span = size.width / bands.size
+            val width = (span - 2.dp.toPx()).coerceIn(span * .55f, span)
+            val corner = androidx.compose.ui.geometry.CornerRadius(minOf(width / 2, 3.dp.toPx()))
+            bands.forEachIndexed { index, fraction ->
+                val left = span * (if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl)
+                    bands.lastIndex - index else index) + (span - width) / 2f
+                val h = size.height * fraction * arrival.value
+                drawRoundRect(colors.surfaceVariant, androidx.compose.ui.geometry.Offset(left, 0f),
+                    androidx.compose.ui.geometry.Size(width, size.height), corner)
+                if (h > 0f) drawRoundRect(colors.primary, androidx.compose.ui.geometry.Offset(left, size.height - h),
+                    androidx.compose.ui.geometry.Size(width, h), corner)
+            }
         }
         Text(mangaNumberText("在读 ${shown.started} 章 · 未读 ${shown.total - shown.finished - shown.started} 章 · 按已载入目录统计"),
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        androidx.compose.runtime.key(shown) {
+            shown.lastOpen?.let { record ->
+                TextButton(enabled = enabled, onClick = { onResume(record) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("接着读 · " + record.phoneResumeLocation(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            shown.firstUnread?.let { chapter ->
+                TextButton(enabled = enabled, onClick = { onUnread(chapter) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("首个未读 · " + chapter.title.ifBlank { "打开章节" }, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }
 
