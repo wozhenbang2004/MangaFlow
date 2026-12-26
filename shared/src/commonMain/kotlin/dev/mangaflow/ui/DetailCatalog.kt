@@ -60,6 +60,9 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandMore
@@ -80,6 +83,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -87,6 +91,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -144,8 +149,6 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabContent
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
@@ -159,33 +162,54 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
 private enum class CatalogReading(val label: String) {
-    ALL("全部"), NEW("未读"), STARTED("在读"), FINISHED("读完")
+    ALL("全部"), NEW("未读"), STARTED("在读"), FINISHED("读完"), DOWNLOADED("已下载")
+}
+
+// The reading groups share one snapshot of chapter identity and reading progress. Switching a tab
+// does not rescan variants, and an in-flight projection cannot own taps for the next query.
+private class ChapterBuckets(val rows: List<Chapter>) {
+    val unread = mutableListOf<Chapter>()
+    val started = mutableListOf<Chapter>()
+    val finished = mutableListOf<Chapter>()
+    val downloaded = mutableListOf<Chapter>()
+
+    fun insert(row: Chapter, progress: ReadingProgress?) {
+        when {
+            progress == null -> unread.add(row)
+            detailReadingFraction(progress) == 1f -> finished.add(row)
+            else -> started.add(row)
+        }
+    }
+
+    fun readingRows(filter: CatalogReading): List<Chapter> = when (filter) {
+        CatalogReading.ALL -> rows
+        CatalogReading.DOWNLOADED -> downloaded
+        CatalogReading.NEW -> unread
+        CatalogReading.STARTED -> started
+        CatalogReading.FINISHED -> finished
+    }
 }
 
 @Composable
-private fun rememberReadingSubset(
-    rows: List<Chapter>?, filter: CatalogReading, positions: Map<String, ReadingProgress>?, latest: ReadingProgress?,
-): List<Chapter>? {
-    if (rows.isNullOrEmpty() || filter == CatalogReading.ALL) return rows
-    if (positions == null) return null
-    fun matches(row: Chapter): Boolean {
-        val saved = ChapterKeys(row).progress(positions, latest)
-        return when (filter) {
-            CatalogReading.NEW -> saved == null
-            CatalogReading.STARTED -> saved != null && detailReadingFraction(saved) != 1f
-            CatalogReading.FINISHED -> detailReadingFraction(saved) == 1f
-            CatalogReading.ALL -> true
+private fun rememberChapterBuckets(
+    rows: List<Chapter>?, positions: Map<String, ReadingProgress>?, latest: ReadingProgress?,
+    completeIds: Set<String>,
+): ChapterBuckets? {
+    if (rows == null) return null
+    fun build(context: kotlin.coroutines.CoroutineContext): ChapterBuckets {
+        val groups = ChapterBuckets(rows)
+        for ((index, row) in rows.withIndex()) {
+            if (index % 64 == 0) context.ensureActive()
+            if (positions != null) groups.insert(row, ChapterKeys(row).progress(positions, latest))
+            if (completeIds.isNotEmpty() && (row.id in completeIds || row.variants.any { it.storageId in completeIds }))
+                groups.downloaded.add(row)
         }
+        return groups
     }
-    if (rows.size < 256) return remember(rows, filter, positions, latest) { rows.filter(::matches) }
-    val result = remember(rows, filter, positions, latest) { mutableStateOf<List<Chapter>?>(null) }
+    if (rows.size < 256) return remember(rows, positions, latest, completeIds) { build(kotlin.coroutines.EmptyCoroutineContext) }
+    val result = remember(rows, positions, latest, completeIds) { mutableStateOf<ChapterBuckets?>(null) }
     LaunchedEffect(result) {
-        result.value = withContext(Dispatchers.Default) {
-            rows.filterIndexed { index, row ->
-                if (index % 64 == 0) ensureActive()
-                matches(row)
-            }
-        }
+        result.value = withContext(Dispatchers.Default) { build(coroutineContext) }
     }
     return result.value
 }
@@ -352,6 +376,9 @@ internal fun DetailCatalog(
     onScrollTarget: (LazyGridState) -> Unit,
     onRetry: () -> Unit,
     onRead: (Chapter) -> Unit,
+    onContinue: (ReadingProgress) -> Unit,
+    onReadDownloaded: (DownloadEntry, Boolean) -> Unit,
+    onRestart: (Chapter) -> Unit,
     onDownload: (Chapter, Rect?) -> Unit,
     loadVolumeCover: suspend (Chapter, Boolean) -> Page,
     volumeImageHeaders: (Chapter) -> Map<String, String>,
@@ -373,6 +400,8 @@ internal fun DetailCatalog(
     onLocateSources: (() -> Unit)? = null,
     desktopFindRequest: Int = 0,
     onOpenMobileSearch: () -> Unit = {},
+    onMobileSearchVisibility: (Boolean) -> Unit = {},
+    compactSearch: Boolean = false,
     onBatchDownload: ((List<Chapter>) -> Unit)? = null,
     preferredChapterId: String? = null,
     preferredResumeRowKey: String? = null,
@@ -383,12 +412,17 @@ internal fun DetailCatalog(
     val groups = remember(chapters) { chapters.groupingBy(Chapter::group).eachCount() }
     val emptyCatalog = chapters.isEmpty()
     val catalogFailure = error?.let(::detailCatalogFailureLabel)
+    var reversed by rememberSaveable(mangaId) { mutableStateOf(false) }
     var chosenGroup by rememberSaveable(mangaId) { mutableStateOf<String?>(null) }
     var groupVisit by rememberSaveable(mangaId) { mutableIntStateOf(0) }
     var appliedLocate by rememberSaveable(mangaId) { mutableIntStateOf(0) }
     var locateSupersededBySearch by rememberSaveable(mangaId) { mutableStateOf<Int?>(null) }
     var chapterQuery by rememberSaveable(mangaId) { mutableStateOf("") }
     var mobileSearch by rememberSaveable(mangaId) { mutableStateOf(false) }
+    if (!desktop && mobileSearch) DisposableEffect(mangaId) {
+        onMobileSearchVisibility(true)
+        onDispose { onMobileSearchVisibility(false) }
+    }
     var mobileFindRequest by rememberSaveable(mangaId) { mutableIntStateOf(0) }
     var firstMatchFocus by remember(mangaId) { mutableStateOf<String?>(null) }
     var returnFocus by rememberSaveable(mangaId) { mutableStateOf<String?>(null) }
@@ -406,11 +440,40 @@ internal fun DetailCatalog(
     val appliedFilter = if (canShowFilters) readingFilter else CatalogReading.ALL
     val searching = search.isNotEmpty() || appliedFilter != CatalogReading.ALL
     val textMatches = rememberMatchingChapters(chapters, search)
-    val found = if (search.isEmpty() && searching) chapters else textMatches
-    val canFilterReading = canShowFilters && (chapterPositions != null || appliedFilter != CatalogReading.ALL)
-    val waitingForHistory = appliedFilter != CatalogReading.ALL && chapterPositions == null
-    val matches = rememberReadingSubset(found, appliedFilter, chapterPositions, progress)
-    val searchResults = matches.orEmpty()
+    val found = if (search.isEmpty() && canShowFilters) chapters else textMatches
+    // Transfer byte and page updates do not invalidate the directory. Membership is keyed by
+    // the exact stored edition; a merged chapter is shown once even with two local sources.
+    val completeIds = remember(downloaded) {
+        downloaded.asSequence().filter { it.value.status == DownloadStatus.COMPLETED }.mapTo(hashSetOf()) { it.key }
+    }
+    val filters = remember(chapterPositions != null, completeIds.isNotEmpty(), appliedFilter) {
+        CatalogReading.entries.filter { option ->
+            option == CatalogReading.ALL || option == appliedFilter ||
+                if (option == CatalogReading.DOWNLOADED) completeIds.isNotEmpty() else chapterPositions != null
+        }
+    }
+    val canFilterReading = canShowFilters && filters.size > 1
+    val waitingForHistory = appliedFilter != CatalogReading.ALL && appliedFilter != CatalogReading.DOWNLOADED &&
+        chapterPositions == null
+    val buckets = if (canFilterReading) rememberChapterBuckets(found, chapterPositions, progress, completeIds) else null
+    fun rowsFor(option: CatalogReading) = when {
+        option == CatalogReading.ALL || found.isNullOrEmpty() -> found
+        option != CatalogReading.DOWNLOADED && chapterPositions == null -> null
+        else -> buckets?.readingRows(option)
+    }
+    val matches = rowsFor(appliedFilter)
+    fun openKey(match: Chapter?): Any? = when {
+        match == null -> null
+        appliedFilter == CatalogReading.DOWNLOADED -> ChapterKeys(match).completed(downloaded)?.let(::DownloadRunIdentity)
+        else -> match
+    }
+    val searchResults = if (searching) matches.orEmpty() else emptyList()
+    val firstMatch = if (reversed) searchResults.lastOrNull() else searchResults.firstOrNull()
+    fun toggleOrder() {
+        firstMatchFocus = null
+        restoredFocus = null
+        reversed = !reversed
+    }
     fun chooseReadingFilter(filter: CatalogReading) {
         firstMatchFocus = null
         restoredFocus = null
@@ -438,7 +501,9 @@ internal fun DetailCatalog(
         if (!active) return
         recordReturnFocus(chapter)
         if (!desktop && mobileSearch) keyboard?.hide()
-        onRead(chapter)
+        if (appliedFilter == CatalogReading.DOWNLOADED) {
+            ChapterKeys(chapter).completed(downloaded)?.let { onReadDownloaded(it, false) }
+        } else onRead(chapter)
     }
     LaunchedEffect(active, restoreKeyboardFocus) {
         if (active) {
@@ -478,6 +543,10 @@ internal fun DetailCatalog(
     var shownError by remember { mutableStateOf<String?>(null) }
     var selectedChapterId by rememberSaveable(mangaId) { mutableStateOf<String?>(null) }
     var selectedChapterAnchor by remember(mangaId) { mutableStateOf<Rect?>(null) }
+    fun openActions(chapter: Chapter, anchor: Rect?) {
+        selectedChapterId = chapter.id
+        selectedChapterAnchor = anchor
+    }
     var closingChapter by remember(mangaId) { mutableStateOf<Chapter?>(null) }
     var pendingSourceChapter by remember(mangaId) { mutableStateOf<Chapter?>(null) }
     var sourceChapter by remember(mangaId) { mutableStateOf<Chapter?>(null) }
@@ -504,8 +573,10 @@ internal fun DetailCatalog(
         if (desktop) BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 16.dp, end = 14.dp, bottom = 5.dp)) {
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val canRevealFilters = search.isEmpty() && chapters.size > 1 &&
-                (chapterPositions != null || filterOpen)
-            val roomy = maxWidth >= 390.dp * fontScale + if (canRevealFilters) 48.dp else 0.dp
+                (chapterPositions != null || completeIds.isNotEmpty() || filterOpen)
+            val showOrder = chapters.size > 1
+            val roomy = maxWidth >= 390.dp * fontScale + (if (canRevealFilters) 48.dp else 0.dp) +
+                (if (showOrder) 80.dp else 0.dp)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 val single = searchResults.singleOrNull()?.takeUnless { downloadMode }
@@ -513,15 +584,16 @@ internal fun DetailCatalog(
                     ChapterSearchField(chapterQuery, ::editSearch, desktopFindRequest,
                         active && !sourcePresent, Modifier.widthIn(max = 440.dp * fontScale).fillMaxWidth()
                             .onPreviewKeyEvent { event ->
-                                val match = searchResults.firstOrNull()
+                                val match = firstMatch
                                 if (event.key == Key.DirectionDown && active && !sourcePresent && match != null) {
                                     if (event.type == KeyEventType.KeyDown) firstMatchFocus = match.id
                                     true
                                 } else false
                             },
                         onOpenMatch = single?.let { match -> { readChapter(match) } }, showFindShortcut = roomy,
-                        openMatchKey = single, acceptNumpadEnter = true)
+                        openMatchKey = openKey(single), acceptNumpadEnter = true)
                 }
+                if (showOrder) ChapterOrderControl(reversed, active && !sourcePresent, compact = !roomy, onToggle = ::toggleOrder)
                 if (canRevealFilters) DetailAction(Icons.Outlined.Tune,
                     if (filterOpen) "收起阅读筛选" else "按阅读状态筛选全部章节",
                     selected = filterOpen, enabled = active && !sourcePresent) {
@@ -555,82 +627,93 @@ internal fun DetailCatalog(
                 }
             }
         }
-        if (groups.size > 1 && !searching || !desktop && (mobileSearch || chapters.size > 1 || resumeId != null)) Row(
-            Modifier.fillMaxWidth().heightIn(min = if (desktop) 44.dp else 48.dp).padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (!desktop && mobileSearch) {
-                ChapterSearchField(chapterQuery, ::editSearch, mobileFindRequest, active && !sourcePresent,
-                    Modifier.weight(1f), showKeyboardOnOpen = true)
-                if (searching && matches != null && !canBatch) Text("${searchResults.size} 章", color = DetailMuted,
-                    style = MaterialTheme.typography.labelSmall)
-            } else {
+        if (groups.size > 1 && !searching || !desktop && (mobileSearch || chapters.size > 1 || resumeId != null)) {
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                val compact = maxWidth < 344.dp * scale
+                val useGroupRow = !desktop && groups.size > 1 && !mobileSearch &&
+                    maxWidth < 128.dp * scale + 96.dp + (if (resumeId == null) 0.dp else 48.dp) +
+                    (if (canBatch) 76.dp * scale else 0.dp)
+                val canAct = active && !sourcePresent
+                val groupPicker: @Composable (Modifier) -> Unit = { placement ->
+                    ChapterGroups(groups, chapters.size, group, canAct, {
+                        if (group != it) groupVisit++
+                        appliedLocate = locateRevision
+                        chosenGroup = it
+                    }, placement)
+                }
                 val openSearch: () -> Unit = {
-                    // Read the live request in case Locate was tapped before recomposition.
                     if (android) locateSupersededBySearch = liveLocateRevision()
                     onOpenMobileSearch()
                     mobileSearch = true
                     mobileFindRequest++
                 }
-                if (groups.size > 1) {
-                    ChapterGroups(groups = groups, total = chapters.size, selected = group, active = active,
-                        onSelect = {
-                            if (group != it) groupVisit++
-                            appliedLocate = locateRevision
-                            chosenGroup = it
-                        }, modifier = Modifier.weight(1f))
-                    if (!desktop) DetailAction(Icons.Outlined.Search, "查找章节",
-                        enabled = active && !sourcePresent, onClick = openSearch)
-                } else {
-                    if (!desktop && chapters.size > 1) {
-                        if (canBatch) DetailAction(Icons.Outlined.Search, "查找章节",
-                            enabled = active && !sourcePresent, onClick = openSearch)
-                        else TextButton(onClick = openSearch,
-                            enabled = active && !sourcePresent, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                            Icon(Icons.Outlined.Search, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("查找章节", style = MaterialTheme.typography.labelMedium)
+                Column(Modifier.fillMaxWidth()) {
+                    if (useGroupRow) groupPicker(Modifier.fillMaxWidth())
+                    Row(Modifier.fillMaxWidth().heightIn(min = if (desktop) 44.dp else 48.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (desktop) {
+                            groupPicker(Modifier.weight(1f))
+                        } else if (mobileSearch) {
+                            val single = searchResults.singleOrNull()?.takeIf { !downloadMode && search.isNotEmpty() }
+                            ChapterSearchField(chapterQuery, ::editSearch, mobileFindRequest, canAct,
+                                Modifier.weight(1f), showKeyboardOnOpen = true,
+                                onOpenMatch = single?.let { match -> { readChapter(match) } }, openMatchKey = openKey(single),
+                                submitSingleMatch = true)
+                            if (searching && matches != null && !canBatch && !compact) Text("${searchResults.size} 章",
+                                style = MaterialTheme.typography.labelSmall, color = DetailMuted)
+                            if (!compact && chapters.size > 1)
+                                ChapterOrderControl(reversed, canAct, compact = true, onToggle = ::toggleOrder)
+                        } else {
+                            val inlineGroups = groups.size > 1 && !useGroupRow
+                            if (inlineGroups) groupPicker(Modifier.weight(1f))
+                            if (chapters.size > 1) {
+                                if (inlineGroups || canBatch && compact || maxWidth < 232.dp * scale)
+                                    DetailAction(Icons.Outlined.Search, "查找章节", enabled = canAct, onClick = openSearch)
+                                else TextButton(onClick = openSearch, enabled = canAct,
+                                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                    Icon(Icons.Outlined.Search, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("查找章节", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                }
+                            }
+                            if (!inlineGroups) Spacer(Modifier.weight(1f))
+                            if (chapters.size > 1) ChapterOrderControl(reversed, canAct,
+                                compact = inlineGroups || compact && (canBatch || resumeId != null), onToggle = ::toggleOrder)
+                            if (resumeId != null) {
+                                if (!inlineGroups && !canBatch && !compact) {
+                                    TextButton(onClick = onLocate, enabled = canAct,
+                                        modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                        Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(locateLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                    }
+                                } else DetailAction(Icons.Outlined.MyLocation, "定位$locateLabel", enabled = canAct, onClick = onLocate)
+                            }
                         }
+                        if (!desktop && canBatch) {
+                            TextButton(onClick = ::openBatch, enabled = canAct && scope.isNotEmpty(),
+                                modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "多选下载，共 ${scope.size} 章" },
+                                contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                Text(when {
+                                    compact -> "多选"
+                                    searching && matches != null -> "多选 · ${scope.size}"
+                                    else -> "多选下载"
+                                }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            }
+                        }
+                        if (!desktop && mobileSearch) DetailAction(Icons.Outlined.Close, "收起章节搜索",
+                            enabled = canAct, onClick = ::closeSearch)
                     }
-                    Spacer(Modifier.weight(1f))
-                }
-                if (!desktop && resumeId != null) {
-                    if (groups.size <= 1 && !canBatch && LocalDensity.current.fontScale <= 1.3f) {
-                        TextButton(onClick = onLocate, enabled = active && !sourcePresent,
-                            modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
-                            Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text(locateLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                        }
-                    } else DetailAction(Icons.Outlined.MyLocation, "定位$locateLabel",
-                        enabled = active && !sourcePresent, onClick = onLocate)
                 }
             }
-            if (!desktop && canBatch) {
-                val largeText = LocalDensity.current.fontScale > 1.3f
-                TextButton(onClick = ::openBatch, enabled = active && !sourcePresent && scope.isNotEmpty(),
-                    modifier = Modifier.semantics { contentDescription = "多选下载，共 ${scope.size} 章" },
-                    contentPadding = PaddingValues(horizontal = 4.dp)) {
-                    Text(when {
-                        largeText -> "多选"
-                        searching && matches != null -> "多选 · ${scope.size}"
-                        else -> "多选下载"
-                    }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                }
-            }
-            if (!desktop && mobileSearch) DetailAction(Icons.Outlined.Close, "收起章节搜索",
-                enabled = active && !sourcePresent, onClick = ::closeSearch)
         }
-        if (canFilterReading && !emptyCatalog) {
-            val filterLabels = remember { CatalogReading.entries.map { it.label } }
-            MotionTabs(appliedFilter.ordinal, filterLabels,
-                { chooseReadingFilter(CatalogReading.entries[it]) },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                enabled = active && !sourcePresent, treatment = MotionTabTreatment.Underline,
-                foreground = MaterialTheme.colorScheme.primary, indicator = MaterialTheme.colorScheme.primary,
-                selectedFontWeight = FontWeight.SemiBold,
-                controlHeight = maxOf(if (desktop) 40.dp else 48.dp, 30.dp * LocalDensity.current.fontScale))
+        if (canFilterReading && !emptyCatalog && (!compactSearch || appliedFilter != CatalogReading.ALL)) {
+            val counts = filters.map { rowsFor(it)?.size }
+            CollectionTabs(labels = filters.map { it.label }, selected = filters.indexOf(appliedFilter),
+                onSelect = { index -> chooseReadingFilter(filters[index]) }, enabled = active && !sourcePresent,
+                counts = counts.takeIf { null !in it }?.filterNotNull(), unit = "章",
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
         }
         if (locatePending && locateChapter == null && !loading && !sourceLoading) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -666,17 +749,21 @@ internal fun DetailCatalog(
             order = { if (it == null) 0 else groups.keys.indexOf(it) + 1 },
         ) { targetGroup ->
             val paneActive = active && targetGroup == group && !sourcePresent
-            val catalogPosition = rememberLazyGridState()
-            val grid = if (!searching) catalogPosition else androidx.compose.runtime.key(search) {
+            val originalPosition = rememberLazyGridState()
+            val reversePosition = rememberLazyGridState()
+            val catalogPosition = if (reversed) reversePosition else originalPosition
+            val grid = if (!searching) catalogPosition else androidx.compose.runtime.key(search, reversed) {
                 val all = rememberLazyGridState()
                 val unread = rememberLazyGridState()
                 val started = rememberLazyGridState()
                 val finished = rememberLazyGridState()
+                val downloadedPosition = rememberLazyGridState()
                 when (appliedFilter) {
                     CatalogReading.ALL -> all
                     CatalogReading.NEW -> unread
                     CatalogReading.STARTED -> started
                     CatalogReading.FINISHED -> finished
+                    CatalogReading.DOWNLOADED -> downloadedPosition
                 }
             }
             var landing by remember(grid) { mutableStateOf<ChapterLanding?>(null) }
@@ -707,15 +794,16 @@ internal fun DetailCatalog(
                 }
             }
             LaunchedEffect(firstMatchFocus, paneActive) {
-                if (paneActive && searching && firstMatchFocus != null && firstMatchFocus == searchResults.firstOrNull()?.id)
+                if (paneActive && searching && firstMatchFocus != null && firstMatchFocus == firstMatch?.id)
                     grid.scrollToItem(0)
             }
             SideEffect {
                 if (paneActive) onScrollTarget(grid)
             }
-            val visibleChapters = remember(chapters, targetGroup, group, searching, scope) {
-                if (targetGroup == group || searching) scope
-                else if (targetGroup == null) chapters else chapters.filter { it.group == targetGroup }
+            val visibleChapters = remember(chapters, targetGroup, group, searching, scope, reversed) {
+                val native = if (targetGroup == group || searching) scope
+                    else if (targetGroup == null) chapters else chapters.filter { it.group == targetGroup }
+                if (reversed) native.asReversed() else native
             }
             // Comments/reader restoration keeps this visit; even a quick A→B→A is a new visit.
             var appliedVisit by rememberSaveable(mangaId) { mutableIntStateOf(groupVisit) }
@@ -812,7 +900,7 @@ internal fun DetailCatalog(
                     // Volumes keep their own density even when chapter names wrap.
                     val gridWidth = (maxWidth - (if (desktop) 12.dp else 0.dp)).coerceAtLeast(1.dp)
                     val chapterColumns = when {
-                        searching -> 1
+                        searching -> if (mediaSearchFitsTwoColumns(gridWidth, maxHeight, fontScale)) 2 else 1
                         desktop -> MangaLayout.columns(gridWidth, 3, 235.dp * fontScale, 16.dp, 16.dp)
                         longTitles -> MangaLayout.columns(gridWidth, 3, 132.dp * fontScale, 6.dp, 16.dp)
                         else -> MangaLayout.columns(gridWidth, 4, 72.dp * fontScale, 6.dp, 16.dp)
@@ -878,100 +966,107 @@ internal fun DetailCatalog(
                                             cornerRadius = CornerRadius(10.dp.toPx()))
                                     })
                                 val keys = remember(chapter) { ChapterKeys(chapter) }
-                                val current = if (preferredResumeRowKey != null) rowKey == preferredResumeRowKey
+                                val localEdition = appliedFilter == CatalogReading.DOWNLOADED
+                                val entry = if (localEdition) keys.completed(downloaded) else keys.download(downloaded)
+                                val current = if (localEdition) entry != null && entry.chapter.id == (preferredChapterId ?: progress?.chapterId)
+                                    else if (preferredResumeRowKey != null) rowKey == preferredResumeRowKey
                                     else if (preferredChapterId != null) chapter.id == preferredChapterId else keys.contains(progress)
-                                val saved = keys.progress(chapterPositions, progress)
-                                val entry = keys.download(downloaded)
-                                val preparation = keys.preparation(preparations, entry)
-                                val alternateDownload = keys.alternateDownloadLabel(downloaded, preparations, entry, downloadMode)
-                                if (block.volume) {
-                                    val coverState = remember(mangaId, chapter.id) {
-                                        val retained = volumeCovers.remove(chapter.id) ?: mutableStateOf(VolumeCoverState())
-                                        volumeCovers[chapter.id] = retained
-                                        while (volumeCovers.size > 128) volumeCovers.remove(volumeCovers.keys.first())
-                                        retained
-                                    }
-                                    val cover = coverState.value
-                                    LaunchedEffect(chapter.id, paneActive, cover.attempt) {
-                                        if (!paneActive || cover.page != null || cover.error != null) return@LaunchedEffect
-                                        val pending = cover.copy(loading = true)
-                                        coverState.value = pending
-                                        try {
-                                            val page = if (coverPermits == null) loadVolumeCover(chapter, cover.attempt > 0)
-                                            else coverPermits.withPermit { loadVolumeCover(chapter, cover.attempt > 0) }
-                                            currentCoroutineContext().ensureActive()
-                                            if (coverState.value === pending)
-                                                coverState.value = pending.copy(page = page, loading = false)
-                                        } catch (cancelled: CancellationException) { throw cancelled }
-                                        catch (failure: Exception) {
-                                            if (coverState.value === pending)
-                                                coverState.value = pending.copy(loading = false,
-                                                    error = failure.message ?: "这一卷封面暂不可用")
-                                        } finally {
-                                            if (coverState.value === pending)
-                                                coverState.value = VolumeCoverState(attempt = pending.attempt)
+                                val saved = if (localEdition) entry?.let { keys.localProgress(it, chapterPositions, progress) }
+                                    else keys.progress(chapterPositions, progress)
+                                val preparation = if (localEdition) null else keys.preparation(preparations, entry)
+                                val alternateDownload = if (localEdition && entry != null && entry.chapter.id != chapter.id)
+                                    "已下载 · " + sourceDisplayName(entry.chapter.sourceId)
+                                    else keys.alternateDownloadLabel(downloaded, preparations, entry, downloadMode)
+                                androidx.compose.runtime.key(if (localEdition) entry?.let(::DownloadRunIdentity) else chapter.id) {
+                                    if (block.volume) {
+                                        val coverState = remember(mangaId, chapter.id) {
+                                            val retained = volumeCovers.remove(chapter.id) ?: mutableStateOf(VolumeCoverState())
+                                            volumeCovers[chapter.id] = retained
+                                            while (volumeCovers.size > 128) volumeCovers.remove(volumeCovers.keys.first())
+                                            retained
                                         }
-                                    }
-                                    Column(downloadAnchorModifier.padding(bottom = 6.dp)) {
-                                        VolumeBookTile(
-                                            mangaId = mangaId, chapter = chapter, cover = cover,
-                                            imageHeaders = { volumeImageHeaders(chapter) },
-                                            entry = entry, preparation = preparation,
-                                            alternateDownload = alternateDownload, progress = saved,
-                                            progressKnown = chapterPositions != null,
-                                            current = current,
-                                            downloadMode = downloadMode,
-                                            // A completed download may still have other source variants.
-                                            enabled = paneActive,
-                                            onRead = { readChapter(chapter) }, onDownload = { onDownload(chapter, downloadAnchor.bounds()) },
-                                            onActions = { selectedChapterId = chapter.logicalId.ifBlank { chapter.id }; selectedChapterAnchor = downloadAnchor.bounds() },
-                                            sourcesEnabled = paneActive && !sourceLoading && chapter.variants.isNotEmpty(),
-                                            onSources = {
-                                                sourceCloseRequested = false
-                                                sourceChapter = chapter; sourceAnchor = downloadAnchor.bounds()
-                                            },
-                                            onCoverError = {
-                                                if (paneActive && coverState.value === cover)
-                                                    coverState.value = cover.copy(error = "封面图片暂不可用")
-                                            },
-                                            onRetryCover = {
-                                                coverState.value = VolumeCoverState(attempt = cover.attempt + 1)
-                                            },
-                                            sourceMarks = {
-                                                CatalogSourceEntry(
-                                                    chapter, Modifier.fillMaxWidth(),
-                                                    enabled = paneActive && !sourceLoading,
-                                                    onOpen = { anchor ->
-                                                        if (downloadMode) onDownload(chapter, anchor) else {
-                                                            sourceCloseRequested = false
-                                                            sourceChapter = chapter; sourceAnchor = anchor
-                                                        }
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    }
-                                } else ChapterTile(
-                                    chapter = chapter,
-                                    entry = entry, preparation = preparation,
-                                    alternateDownload = alternateDownload, progress = saved,
-                                    current = current,
-                                    searchResult = searching,
-                                    longTitles = longTitles,
-                                    searchGroup = if (searching && groups.size > 1) chapterGroupLabel(chapter.group) else null,
-                                    progressKnown = chapterPositions != null,
-                                    downloadMode = downloadMode,
-                                    height = tileHeight,
-                                    enabled = paneActive, sourceEnabled = paneActive && !sourceLoading,
-                                    modifier = downloadAnchorModifier,
-                                    onRead = { readChapter(chapter) },
-                                    onDownload = { onDownload(chapter, downloadAnchor.bounds()) },
-                                    onActions = { selectedChapterId = chapter.logicalId.ifBlank { chapter.id }; selectedChapterAnchor = downloadAnchor.bounds() },
-                                    onSources = { anchor ->
-                                        sourceCloseRequested = false
-                                        sourceChapter = chapter; sourceAnchor = anchor
-                                    },
-                                )
+                                        val cover = coverState.value
+                                        LaunchedEffect(chapter.id, paneActive, cover.attempt) {
+                                            if (!paneActive || cover.page != null || cover.error != null) return@LaunchedEffect
+                                            val pending = cover.copy(loading = true)
+                                            coverState.value = pending
+                                            try {
+                                                val page = if (coverPermits == null) loadVolumeCover(chapter, cover.attempt > 0)
+                                                else coverPermits.withPermit { loadVolumeCover(chapter, cover.attempt > 0) }
+                                                currentCoroutineContext().ensureActive()
+                                                if (coverState.value === pending)
+                                                    coverState.value = pending.copy(page = page, loading = false)
+                                            } catch (cancelled: CancellationException) { throw cancelled }
+                                            catch (failure: Exception) {
+                                                if (coverState.value === pending)
+                                                    coverState.value = pending.copy(loading = false,
+                                                        error = failure.message ?: "这一卷封面暂不可用")
+                                            } finally {
+                                                if (coverState.value === pending)
+                                                    coverState.value = VolumeCoverState(attempt = pending.attempt)
+                                            }
+                                        }
+                                        Column(downloadAnchorModifier.padding(bottom = 6.dp)) {
+                                            VolumeBookTile(
+                                                mangaId = mangaId, chapter = chapter, cover = cover,
+                                                imageHeaders = { volumeImageHeaders(chapter) },
+                                                entry = entry, preparation = preparation,
+                                                alternateDownload = alternateDownload, progress = saved,
+                                                progressKnown = chapterPositions != null,
+                                                current = current,
+                                                downloadMode = downloadMode,
+                                                // A completed download may still have other source variants.
+                                                enabled = paneActive,
+                                                onRead = { readChapter(chapter) }, onDownload = { onDownload(chapter, downloadAnchor.bounds()) },
+                                                onActions = { openActions(chapter, downloadAnchor.bounds()) },
+                                                sourcesEnabled = paneActive && !sourceLoading && chapter.variants.isNotEmpty(),
+                                                onSources = {
+                                                    sourceCloseRequested = false
+                                                    sourceChapter = chapter; sourceAnchor = downloadAnchor.bounds()
+                                                },
+                                                onCoverError = {
+                                                    if (paneActive && coverState.value === cover)
+                                                        coverState.value = cover.copy(error = "封面图片暂不可用")
+                                                },
+                                                onRetryCover = {
+                                                    coverState.value = VolumeCoverState(attempt = cover.attempt + 1)
+                                                },
+                                                sourceMarks = {
+                                                    CatalogSourceEntry(
+                                                        chapter, Modifier.fillMaxWidth(),
+                                                        enabled = paneActive && !sourceLoading,
+                                                        onOpen = { anchor ->
+                                                            if (downloadMode) onDownload(chapter, anchor) else {
+                                                                sourceCloseRequested = false
+                                                                sourceChapter = chapter; sourceAnchor = anchor
+                                                            }
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    } else ChapterTile(
+                                        chapter = chapter,
+                                        entry = entry, preparation = preparation,
+                                        alternateDownload = alternateDownload, progress = saved,
+                                        current = current,
+                                        searchResult = searching,
+                                        longTitles = longTitles,
+                                        searchGroup = if (searching && groups.size > 1) chapterGroupLabel(chapter.group) else null,
+                                        progressKnown = chapterPositions != null,
+                                        downloadMode = downloadMode,
+                                        height = tileHeight,
+                                        enabled = paneActive, sourceEnabled = paneActive && !sourceLoading,
+                                        modifier = downloadAnchorModifier,
+                                        onRead = { readChapter(chapter) },
+                                        onDownload = { onDownload(chapter, downloadAnchor.bounds()) },
+                                        onActions = { openActions(chapter, downloadAnchor.bounds()) },
+                                        onSources = { anchor ->
+                                            sourceCloseRequested = false
+                                            sourceChapter = chapter; sourceAnchor = anchor
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1017,58 +1112,125 @@ internal fun DetailCatalog(
         onCancelSelection = onCancelSourceSelection,
         loading = sourceLoading, error = sourceError, onPresenceChange = { sourcePresent = it },
     )
+    // Freeze the exact edition that opened the menu. A default-source change can leave the
+    // same logical row on screen, but no old action should silently retarget that new edition.
     val selectedChapter = remember(chapters, selectedChapterId) {
-        selectedChapterId?.let { id -> chapters.firstOrNull { it.logicalId.ifBlank { it.id } == id } }
+        selectedChapterId?.let { id -> chapters.singleOrNull { it.id == id } }
     }
-    (selectedChapter ?: closingChapter)?.let { chapter ->
+    val liveSelection by rememberUpdatedState(selectedChapter)
+    val liveDirectory by rememberUpdatedState(chapters)
+    LaunchedEffect(selectedChapterId, selectedChapter, loading, active) {
+        if (!active || !loading && selectedChapter == null && selectedChapterId != null) {
+            selectedChapterId = null
+            selectedChapterAnchor = null
+        }
+    }
+    (closingChapter ?: selectedChapter)?.let { chapter ->
         val keys = remember(chapter) { ChapterKeys(chapter) }
-        val entry = keys.download(downloaded)
-        val alternateDownload = keys.alternateDownloadLabel(downloaded, preparations, entry, downloadMode)
+        val localOnly = appliedFilter == CatalogReading.DOWNLOADED
+        val local = keys.completed(downloaded)
+        val entry = if (localOnly) local else keys.download(downloaded)
+        val saved = (if (localOnly) local?.let { keys.localProgress(it, chapterPositions, progress) }
+            else keys.progress(chapterPositions, progress))?.takeIf { it.manga.id == mangaId }
+        val status = if (localOnly) local?.let { "已下载 · " + sourceDisplayName(it.chapter.sourceId) }
+            else chapterStatus(entry, saved, keys.preparation(preparations, entry),
+                keys.alternateDownloadLabel(downloaded, preparations, entry, downloadMode))
+        val metadata = listOfNotNull(chapter.group.takeUnless(::isDefaultChapterGroup), status)
+            .filter(String::isNotBlank).joinToString(" · ")
         MotionBottomSheet(
             onDismissRequest = {
                 selectedChapterId = null
+                selectedChapterAnchor = null
                 closingChapter = null
-                pendingSourceChapter?.let {
-                    sourceCloseRequested = false
-                    sourceChapter = it; sourceAnchor = null
+                pendingSourceChapter?.takeIf { active }?.let { requested ->
+                    liveDirectory.singleOrNull { it.id == requested.id && it.variants.isNotEmpty() }?.let {
+                        sourceCloseRequested = false
+                        sourceChapter = it
+                        sourceAnchor = null
+                    }
                 }
                 pendingSourceChapter = null
             },
             backdrop = backdrop, desktopCloseButton = true,
             containerColor = DetailSurface, contentColor = DetailForeground,
         ) { dismiss ->
-            val dismissActions = {
-                // A route change can cancel hide(); never restore the already-dismissed menu.
+            val available = active && selectedChapter == chapter && closingChapter == null
+            fun act(showSources: Boolean = false, block: () -> Unit) {
+                if (!available || liveSelection != chapter || selectedChapterId != chapter.id) return
+                if (showSources) pendingSourceChapter = chapter
                 closingChapter = chapter
                 selectedChapterId = null
                 dismiss()
+                block()
             }
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
-                Text(chapter.title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, lineHeight = 26.sp)
-                Text(
-                    listOf(chapter.group.takeUnless(::isDefaultChapterGroup).orEmpty(), chapterStatus(entry,
-                        keys.progress(chapterPositions, progress), keys.preparation(preparations, entry), alternateDownload))
-                        .filter(String::isNotBlank).joinToString(" · "),
-                    color = DetailMuted, fontSize = 12.sp,
-                    modifier = Modifier.padding(vertical = 10.dp),
-                )
-                TextButton(onClick = { dismissActions(); readChapter(chapter) },
-                    modifier = Modifier.fillMaxWidth()) {
-                    Text(if (isVolumeChapter(chapter)) "阅读这一卷" else "阅读这一章", color = DetailForeground)
+                .padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+                Text(chapter.title, Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold, color = DetailForeground)
+                if (metadata.isNotBlank()) Text(metadata, color = DetailSecondary, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp))
+                Spacer(Modifier.height(8.dp))
+                val resumePage = saved?.let(::detailReadingPage)
+                val primary = when {
+                    resumePage != null -> "继续阅读 · 第 ${resumePage} 页"
+                    localOnly -> if (local == null) "下载已变化" else "阅读已下载版本"
+                    isVolumeChapter(chapter) -> "阅读这一卷"
+                    else -> "阅读这一章"
                 }
-                if (chapter.variants.isNotEmpty()) TextButton(onClick = {
-                    pendingSourceChapter = chapter
-                    dismissActions()
-                }, modifier = Modifier.fillMaxWidth()) {
-                    Text("选择本章来源", color = DetailForeground)
+                androidx.compose.runtime.key(saved?.chapterId, resumePage, local?.let(::DownloadRunIdentity)) {
+                    ChapterMenuAction(Icons.Filled.PlayArrow, primary, available && (!localOnly || local != null), primary = true) {
+                        act {
+                            if (!localOnly && saved != null && resumePage != null) {
+                                recordReturnFocus(chapter)
+                                keyboard?.hide()
+                                onContinue(saved)
+                            } else readChapter(chapter)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (saved != null && resumePage != null && (resumePage > 1 || !localOnly && saved.chapterId != chapter.id))
+                        ChapterMenuAction(Icons.Outlined.RestartAlt,
+                            if (localOnly || saved.chapterId == chapter.id) "从本章开头读" else "从当前来源开头读", available) {
+                            act {
+                                recordReturnFocus(chapter)
+                                keyboard?.hide()
+                                if (localOnly && local != null) onReadDownloaded(local, true) else onRestart(chapter)
+                            }
+                        }
+                    if (!localOnly && local != null && local.chapter.id != (saved?.chapterId ?: chapter.id)) {
+                        val source = sourceDisplayName(local.chapter.sourceId)
+                        ChapterMenuAction(Icons.Outlined.DownloadDone, "阅读已下载版本 · $source", available) {
+                            act { recordReturnFocus(chapter); keyboard?.hide(); onReadDownloaded(local, false) }
+                        }
+                    }
                 }
-                TextButton(onClick = { dismissActions(); onDownload(chapter, selectedChapterAnchor) },
-                    modifier = Modifier.fillMaxWidth()) {
-                    Text("选择来源下载", color = DetailForeground)
+                if (chapter.variants.isNotEmpty()) ChapterMenuAction(Icons.Outlined.Public, "选择本章来源", available) {
+                    act(showSources = true) {}
+                }
+                ChapterMenuAction(Icons.Outlined.Download, "选择来源下载", available) {
+                    val anchor = selectedChapterAnchor
+                    act { onDownload(chapter, anchor) }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ChapterMenuAction(
+    icon: ImageVector, text: String, enabled: Boolean, primary: Boolean = false, onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    TextButton(onClick, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled,
+        shape = RoundedCornerShape(14.dp), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+        colors = ButtonDefaults.textButtonColors(
+            containerColor = if (primary) colors.primaryContainer else Color.Transparent,
+            contentColor = if (primary) colors.onPrimaryContainer else DetailForeground,
+        )) {
+        Icon(icon, null, Modifier.size(19.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Normal)
     }
 }
 
@@ -1492,6 +1654,14 @@ private class ChapterKeys(private val chapter: Chapter) {
             if (recent == null || record.updatedAt > recent.updatedAt) recent = record
         }
         return positions[primary] ?: recent
+    }
+
+    fun localProgress(entry: DownloadEntry, positions: Map<String, ReadingProgress>?, latest: ReadingProgress?): ReadingProgress? =
+        latest?.takeIf { it.chapterId == entry.chapter.id } ?: positions?.get(entry.chapter.id)
+
+    fun completed(entries: Map<String, DownloadEntry>): DownloadEntry? {
+        fun ready(id: String) = entries[id]?.takeIf { it.status == DownloadStatus.COMPLETED }
+        return ready(primary) ?: variants.firstNotNullOfOrNull(::ready)
     }
 
     fun download(entries: Map<String, DownloadEntry>): DownloadEntry? {

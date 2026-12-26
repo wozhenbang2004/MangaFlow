@@ -2,6 +2,7 @@ package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -12,6 +13,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
@@ -32,14 +34,20 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -48,6 +56,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.normalizeNfkc
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -195,6 +204,27 @@ internal fun rememberMatchingChapters(chapters: List<Chapter>, query: String): L
     return result.value
 }
 
+/** Display order only. Reading, cross-chapter navigation and downloads keep their native order. */
+@Composable
+internal fun ChapterOrderControl(reversed: Boolean, enabled: Boolean, compact: Boolean, onToggle: () -> Unit) {
+    val label = if (reversed) "倒序" else "原序"
+    val action = if (reversed) "恢复目录原序" else "倒序查看目录"
+    val target = Modifier.heightIn(min = 44.dp).semantics {
+        contentDescription = action
+        stateDescription = label
+    }
+    val glyph: @Composable () -> Unit = {
+        Icon(Icons.AutoMirrored.Outlined.Sort, null,
+            Modifier.size(18.dp).graphicsLayer { scaleY = if (reversed) 1f else -1f },
+            tint = if (reversed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (compact) MotionIconButton(onToggle, target.size(44.dp), enabled = enabled, tooltip = action) { glyph() }
+    else MotionTextButton(onToggle, target, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp)) {
+        glyph()
+        Text(label, Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+    }
+}
+
 private data class ChapterEnterPress(val key: Key, val query: String, val target: Any?)
 
 @Composable
@@ -210,12 +240,15 @@ internal fun ChapterSearchField(
     showFindShortcut: Boolean = false,
     placeholder: String = chapterSearchHint,
     acceptNumpadEnter: Boolean = false,
+    submitSingleMatch: Boolean = false,
+    subject: String = "章节",
 ) {
     val colors = MaterialTheme.colorScheme
     val keyboard = LocalSoftwareKeyboardController.current
     val style = if (showKeyboardOnOpen) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall
     val requester = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
+    val currentText = remember(query) { mutableStateOf(query) }
     var pressedEnter by remember(active, focused) { mutableStateOf<ChapterEnterPress?>(null) }
     var appliedRequest by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(focusRequest, active) {
@@ -237,11 +270,18 @@ internal fun ChapterSearchField(
         .padding(start = 10.dp, end = 3.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.Outlined.Search, null, Modifier.size(17.dp),
             tint = if (active && (focused || query.isNotEmpty())) colors.primary else colors.onSurfaceVariant)
-        BasicTextField(query, onValueChange = onQuery, enabled = active, singleLine = true,
+        BasicTextField(query, onValueChange = {
+            currentText.value = it
+            onQuery(it)
+        }, enabled = active, singleLine = true,
             textStyle = style.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.primary),
             keyboardOptions = if (showKeyboardOnOpen) KeyboardOptions(imeAction = ImeAction.Search)
                 else KeyboardOptions.Default,
-            keyboardActions = if (showKeyboardOnOpen) KeyboardActions(onSearch = { keyboard?.hide() })
+            keyboardActions = if (showKeyboardOnOpen) KeyboardActions(onSearch = {
+                keyboard?.hide()
+                if (submitSingleMatch && active && query.isNotBlank() && currentText.value == query &&
+                    openMatchKey != null) onOpenMatch?.invoke()
+            })
                 else KeyboardActions.Default,
             modifier = Modifier.weight(1f).heightIn(min = if (showKeyboardOnOpen) 48.dp else 0.dp)
                 .padding(horizontal = 8.dp, vertical = 8.dp)
@@ -250,18 +290,22 @@ internal fun ChapterSearchField(
                     val opensMatch = event.key == Key.Enter ||
                         (desktop && acceptNumpadEnter && event.key == Key.NumPadEnter)
                     if (!active || !opensMatch) return@onPreviewKeyEvent false
+                    if (event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) {
+                        pressedEnter = null
+                        return@onPreviewKeyEvent false
+                    }
                     // Key repeat must not arm a target that arrived after the first key-down.
                     val press = pressedEnter
                     if (event.type == KeyEventType.KeyDown && press == null) {
                         pressedEnter = ChapterEnterPress(event.key, query, openMatchKey)
                     } else if (event.type == KeyEventType.KeyUp) {
                         pressedEnter = null
-                        if (press != null && press.key == event.key && press.query == query &&
+                        if (press != null && press.key == event.key && press.query == query && currentText.value == query &&
                             press.target != null && press.target == openMatchKey) onOpenMatch?.invoke()
                     }
                     onOpenMatch != null || press?.target != null
                 }
-                .semantics { contentDescription = if (showFindShortcut) "查找章节，Ctrl+F" else "查找章节" },
+                .semantics { contentDescription = if (showFindShortcut) "查找$subject，Ctrl+F" else "查找$subject" },
             decorationBox = { input ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
                     if (query.isEmpty()) Text(if (focused && placeholder == chapterSearchHint)
@@ -275,13 +319,15 @@ internal fun ChapterSearchField(
         }
         if (desktop && showFindShortcut && focused && active && onOpenMatch != null && query.isNotEmpty())
             DesktopShortcutHint("Enter", Modifier.padding(end = 4.dp))
+        if (query.isEmpty() && !desktop && showKeyboardOnOpen) Box(Modifier.size(48.dp))
         if (query.isNotEmpty()) MotionIconButton(onClick = {
+            currentText.value = ""
             onQuery("")
             requester.requestFocus()
             if (showKeyboardOnOpen) keyboard?.show()
         }, enabled = active, modifier = Modifier.size(if (showKeyboardOnOpen) 48.dp else 30.dp),
-            tooltip = "清除章节搜索") {
-            Icon(Icons.Outlined.Close, "清除章节搜索", Modifier.size(16.dp))
+            tooltip = "清除${subject}搜索") {
+            Icon(Icons.Outlined.Close, "清除${subject}搜索", Modifier.size(16.dp))
         }
     }
 }

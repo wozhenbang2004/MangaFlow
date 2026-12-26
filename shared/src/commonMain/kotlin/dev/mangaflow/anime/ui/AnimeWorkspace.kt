@@ -292,8 +292,23 @@ private fun AnimeWorkspaceContent(
     }
     val directoryDetailOpen = directoryOpen && sourceBrowseState.selectedTitle != null
     val detailState = rememberSaveableStateHolder()
-    val detailScrolls = remember { mutableMapOf<String, LazyListState>() }
     val detailHistory = remember(controller) { mutableStateListOf<AnimeDetailVisit>() }
+    val recentDetailIds = rememberSaveable { arrayListOf<String>() }
+    LaunchedEffect(state.detail?.subject?.id, detailHistory.size) {
+        val currentId = state.detail?.subject?.id
+        if (currentId != null) {
+            recentDetailIds.remove(currentId)
+            recentDetailIds.add(currentId)
+        }
+        // Navigating through related works must preserve every reachable parent.
+        while (recentDetailIds.size > 8) {
+            val old = recentDetailIds.firstOrNull { id ->
+                id != currentId && detailHistory.none { it.detail.subject.id == id }
+            } ?: break
+            recentDetailIds.remove(old)
+            detailState.removeState("detail:$old")
+        }
+    }
     val keyboardInput = rememberKeyboardNavigation()
     var resultVisit by remember(controller) { mutableStateOf<AnimeResultVisit?>(null) }
     val titleResults = rememberLazyListState()
@@ -899,14 +914,16 @@ private fun AnimeWorkspaceContent(
         showSources(episode)
         sourcesStartWithCloud = true
     }
-    fun requestPlayback(episode: AnimeEpisode, option: AnimeEpisodeOption?, onlineOnly: Boolean = false) {
-        if (option == null && controller.episodeAvailability(episode.id) == AnimeEpisodeAvailability.UPCOMING) {
-            showSources(episode)
+    fun requestPlayback(episode: AnimeEpisode) {
+        if (!active) return
+        val detail = controller.state.value.detail?.takeIf { it.subject.id == episode.subjectId } ?: return
+        val current = detail.episodes.singleOrNull { it.id == episode.id && it.subjectId == episode.subjectId } ?: return
+        if (controller.episodeAvailability(episode.id) == AnimeEpisodeAvailability.UPCOMING) {
+            showSources(current)
             return
         }
         controller.dismissNotice()
-        controller.restoreFullPlayback()
-        if (onlineOnly) controller.playAutomaticOnline(episode) else controller.play(episode.id, option)
+        controller.play(episode.id)
     }
     fun openDirectory(sourceId: String? = null) {
         controller.sourceBrowse.activate(sourceId)
@@ -1122,7 +1139,7 @@ private fun AnimeWorkspaceContent(
                         onRestorePlayback = controller::restorePreviousPlayback,
                         onPlayDownload = ::playDownload,
                         onSources = ::showSources,
-                        onEpisode = { requestPlayback(it, null) }, modifier = Modifier.fillMaxSize(),
+                        onEpisode = ::requestPlayback, modifier = Modifier.fillMaxSize(),
                         onStorage = { storagePresent = true; storageVisible = true },
                         browseVisit = browseVisit, browseRequest = playbackBrowseRequest,
                         onBrowseOpen = { visit ->
@@ -1276,10 +1293,8 @@ private fun AnimeWorkspaceContent(
                             Box(Modifier.fillMaxSize()) {
                                 detailState.SaveableStateProvider(shown.key) {
                                     AnimeDetailPane(shownDetail, shownState, controller, backdrop,
-                                        remember(shownDetail.subject.id) {
-                                            detailScrolls.getOrPut(shownDetail.subject.id) { LazyListState() }
-                                        },
-                                        onPlay = { requestPlayback(it, null) }, onOpenRelated = ::openRelated,
+                                        rememberLazyListState(),
+                                        onPlay = ::requestPlayback, onOpenRelated = ::openRelated,
                                         onTag = { owner, label -> searchDetailTag(shownDetail.subject.id, owner, label) },
                                         onOpenSourceRelated = ::openSourceRelated, onSources = ::showSources,
                                         onCloudSources = ::showCloudSources,
@@ -1637,10 +1652,9 @@ private fun AnimeWorkspaceContent(
         recovering = playbackPhase == AnimePlayerPhase.ERROR || state.playbackTarget?.error != null,
         isPickerCurrent = { active && sourcesVisible && controller.relatedSourceVisit == pickerVisit &&
             sourceEpisode?.id == pickerEpisode?.id && sourceEpisode?.subjectId == pickerEpisode?.subjectId },
-        onDismiss = ::dismissSources, onAutomaticPlay = { shown ->
+        onDismiss = ::dismissSources, onAutomaticPlay = { shown, keepSource ->
             currentPickerEpisode(shown.id)?.takeIf { it.subjectId == shown.subjectId }?.let { episode ->
-                dismissSources()
-                requestPlayback(episode, null, onlineOnly = true)
+                if (controller.playAutomaticFromPicker(episode, pickerVisit, pickerEpisode == null, keepSource)) dismissSources()
             }
         }, onPlaySource = { episodeId, sourceId ->
             currentPickerEpisode(episodeId)?.let { episode ->
@@ -1648,8 +1662,7 @@ private fun AnimeWorkspaceContent(
             }
         }, onPlay = { episodeId, option ->
             currentPickerEpisode(episodeId)?.let { episode ->
-                dismissSources()
-                requestPlayback(episode, option)
+                if (controller.playSelectedLine(episode.subjectId, episode.id, option)) dismissSources()
             }
         }, onOpenSourceWork = { chooseReference(it, true) })
     AnimeTrackingPanel(trackingVisible, state, controller, backdrop,

@@ -63,7 +63,6 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
@@ -1849,9 +1848,9 @@ private fun GalStageTitle(
             }
             if (onDetails != null) {
                 val hasOnlineDetail = remember(game) { !game.hidden && game.storedGalOnlineGame() != null }
-                val label = if (hasOnlineDetail) "作品详情" else "编辑游戏记录"
+                val label = if (hasOnlineDetail) "作品详情" else "本机作品详情"
                 GalStageIcon(label, onDetails, enabled = !busy) {
-                    Icon(if (hasOnlineDetail) Icons.Outlined.Info else Icons.Outlined.Edit, label,
+                    Icon(Icons.Outlined.Info, label,
                         Modifier.size(actionGlyph), tint = GalInk)
                 }
             }
@@ -2240,9 +2239,9 @@ private fun GalGameList(
                 val actionLabel = when {
                     showPlay -> primary
                     onlineDetail -> "作品详情"
-                    else -> "编辑游戏记录"
+                    else -> "本机作品详情"
                 }
-                val glyph = if (showPlay) galPrimaryGlyph(primary) else if (onlineDetail) Icons.Outlined.Info else Icons.Outlined.Edit
+                val glyph = if (showPlay) galPrimaryGlyph(primary) else Icons.Outlined.Info
                 Row(Modifier.fillMaxWidth().clip(shape)
                     .background(when {
                         selected -> GalAccent.copy(alpha = .14f)
@@ -2357,7 +2356,7 @@ private fun galPrimaryGlyph(label: String) = when {
 }
 
 // A dispatch request is not evidence of a launch. Duration is only shown when the record has it.
-private fun galActivityLabel(game: GalGame, scope: GalRecentScope, compact: Boolean = false): String? {
+internal fun galActivityLabel(game: GalGame, scope: GalRecentScope, compact: Boolean = false): String? {
     val at = game.activityAt(scope)
     val request = game.showsRequest(scope)
     val event = if (at > 0L) {
@@ -2373,7 +2372,7 @@ private fun galActivityLabel(game: GalGame, scope: GalRecentScope, compact: Bool
     return listOfNotNull(event, duration).joinToString(" · ").takeIf(String::isNotBlank)
 }
 
-private fun galLibraryLocationLabel(game: GalGame): String = when {
+internal fun galLibraryLocationLabel(game: GalGame): String = when {
     game.hasWindowsFolder -> "本机游戏 · Windows"
     game.folderUri != null -> "本机游戏 · Android"
     game.androidPackageName != null -> "Android 应用"

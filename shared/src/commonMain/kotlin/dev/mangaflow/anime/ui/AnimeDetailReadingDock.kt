@@ -140,10 +140,12 @@ internal fun rememberCataloguePlayAction(controller: AnimeController, subjectId:
 
 internal fun animeDetailPlayControl(episode: AnimeEpisode?, previous: AnimeWatchProgress?,
     availability: AnimeEpisodeAvailability?, checking: Boolean, canRetry: Boolean,
-    offline: AnimeDetailOffline?, resumeCheckpoint: AnimeWatchProgress?, savedLineOffered: Boolean): AnimeDetailPlayControl? {
+    offline: AnimeDetailOffline?, resumeCheckpoint: AnimeWatchProgress?, savedLineOffered: Boolean,
+    followsCompleted: Boolean = previous?.completed == true && episode != null && episode.id != previous.episodeId,
+): AnimeDetailPlayControl? {
     // The catalogue already owns the empty/loading view. A saved record, however, stays discoverable.
     if (episode == null && previous == null) return null
-    val next = previous != null && episode != null && episode.id != previous.episodeId
+    val next = followsCompleted && previous?.completed == true && episode != null
     val replay = !next && previous?.completed == true
     val progress = previous.takeUnless { next }
     val episodeLabel = episode?.let(::animeEpisodeLabel)

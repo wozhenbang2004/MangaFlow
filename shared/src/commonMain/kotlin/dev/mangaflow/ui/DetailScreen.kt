@@ -162,6 +162,7 @@ import dev.chrisbanes.haze.blur.hazeBlur
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.data.Chapter
+import dev.mangaflow.data.ChapterSemantics
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.data.ChapterVariant
 import dev.mangaflow.net.DownloadRouteMode
@@ -281,6 +282,9 @@ fun DetailScreen(
     readingLibrary: dev.mangaflow.storage.LibraryStore? = null,
     followDirectory: List<Chapter> = emptyList(),
     onFollow: ((Manga, Chapter, (Boolean) -> Unit) -> Unit)? = null,
+    onReadDownloaded: (DownloadEntry, Boolean) -> Unit = { entry, restart ->
+        if (restart) onRestart(entry.chapter) else onRead(entry.chapter)
+    },
 ) {
     val current = detail?.manga ?: manga
     // Source details, late chapter batches and a change of layout all belong to the same visit.
@@ -382,6 +386,31 @@ fun DetailScreen(
     val dockDensity = LocalDensity.current
     var measuredDockHeight by remember(current.id, dockDensity) { mutableIntStateOf(0) }
     val window = LocalMangaWindow.current
+    var chapterEditor by remember(current.id) { mutableStateOf(false) }
+    val detailIme = WindowInsets.ime
+    val sceneInsets = screenFitSceneInsets().asPaddingValues()
+    val sceneViewport = screenFitSceneViewportInsets().asPaddingValues()
+    val stableTop = sceneInsets.calculateTopPadding() + sceneViewport.calculateTopPadding()
+    val margins = LocalScreenFit.current.marginDp.dp * 2
+    // Collapse controls at most once per breakpoint. Do not remove the live search field or
+    // reparent its list while the IME animates. Back restores actions before leaving the query.
+    val editorSpace by remember(current.id, window, detailIme, dockDensity, stableTop, margins) {
+        derivedStateOf {
+            val keyboard = detailIme.getBottom(dockDensity)
+            if (platformKind != PlatformKind.ANDROID || keyboard == 0 || !chapterEditor) 0
+            else {
+                val usable = window.height - stableTop - margins - with(dockDensity) { keyboard.toDp() }
+                val scale = dockDensity.fontScale.coerceIn(1f, 1.6f)
+                when {
+                    usable < 166.dp * scale -> 3
+                    usable < 230.dp * scale -> 2
+                    usable < 340.dp * scale -> 1
+                    else -> 0
+                }
+            }
+        }
+    }
+    val compactChapterSearch = activeSection == 0 && editorSpace > 0
     val requestedCoverWidth = with(dockDensity) { (window.width * .5f).roundToPx() }.coerceIn(320, 1024)
     // Resize the artwork continuously, but do not restart Coil for every window pixel.
     // Round decode requests upward so the existing detail requirement is never reduced.
@@ -435,7 +464,7 @@ fun DetailScreen(
     // Both layouts keep one catalogue/comment implementation and the same saved section state.
     val sectionPane: @Composable (Modifier, Dp, () -> Unit) -> Unit = { paneModifier, paneBottomPadding, openMobileSearch ->
         Column(paneModifier) {
-            DetailSections(
+            if (!compactChapterSearch) DetailSections(
                 modifier = Modifier.sceneArrival(scene, 4, 8.dp),
                 selected = activeSection,
                 active = active,
@@ -468,7 +497,7 @@ fun DetailScreen(
                 sourcesChecking = sourcesChecking, pendingSourceCount = pendingSourceCount,
                 onManageSources = onManageSources,
             )
-            if (onFollow != null && current.sourceUrl != LOCAL_SOURCE_URL) {
+            if (!compactChapterSearch && onFollow != null && current.sourceUrl != LOCAL_SOURCE_URL) {
                 DownloadFollowControl(current, followDirectory, adultProfile,
                     visible = activeSection == 0 && chapterDownloadMode,
                     ready = active && !loading && detail != null && error == null && followDirectory.isNotEmpty() &&
@@ -494,7 +523,8 @@ fun DetailScreen(
                             loading = loading, error = error,
                             active = active && targetSection == activeSection,
                             onScrollTarget = { catalogGrid = it },
-                            onRetry = onRetry, onRead = onRead,
+                            onRetry = onRetry, onRead = onRead, onContinue = onContinue, onRestart = onRestart,
+                            onReadDownloaded = onReadDownloaded,
                             onDownload = { chapter, anchor -> if (active) {
                                 pendingDownloadAnchor = anchor
                                 pendingDownload = chapter
@@ -512,6 +542,8 @@ fun DetailScreen(
                             sourceLoading = sourceLoading, sourceError = sourceError,
                             desktopFindRequest = handledFindRequest,
                             onOpenMobileSearch = openMobileSearch,
+                            onMobileSearchVisibility = { chapterEditor = it },
+                            compactSearch = editorSpace >= 3,
                             onBatchDownload = if (onBatchDownload == null && platformKind != PlatformKind.DESKTOP) null else { scoped ->
                                 if (active) batchChapterScope = scoped.associate { it.id to it.logicalId.ifBlank { it.id } }
                             },
@@ -558,28 +590,30 @@ fun DetailScreen(
         val viewportWidth = minOf(maxWidth, MangaLayout.DetailWidth)
         val androidEditorial = platformKind == PlatformKind.ANDROID && !adultProfile
         val fontScale = density.fontScale.coerceAtLeast(1f)
-        val imeBottom = WindowInsets.ime.getBottom(density)
+        val imeBottom = detailIme.getBottom(density)
         val directoryKeyboard = platformKind != PlatformKind.DESKTOP && activeSection == 0 && imeBottom > 0
         val desktopWidth = minOf(maxWidth, 1440.dp)
         val desktopMargin = if (desktopWidth >= 1100.dp) 28.dp else 16.dp
         val columnGap = if (desktopWidth >= 1040.dp) 24.dp else 12.dp
         val summaryWidth = (desktopWidth * .30f).coerceIn(242.dp * fontScale.coerceAtMost(1.4f), 388.dp)
         // Retain the largest real dock clearance: condensing must not move the last chapter rows.
-        val bottomInset = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
+        val sceneBottom = sceneInsets.calculateBottomPadding()
+        val bottomInset = if (directoryKeyboard) 0.dp else sceneBottom
         val readingInset = maxOf((38f * fontScale + 10f).coerceAtLeast(56f).dp,
             with(density) { measuredDockHeight.toDp() }) + 16.dp + bottomInset
-        val statusInset = screenFitContentInsets().asPaddingValues().calculateTopPadding()
+        val statusInset = sceneInsets.calculateTopPadding()
         val availableHeight = (maxHeight - statusInset).coerceAtLeast(0.dp)
         // The keyboard may shorten the actual catalogue, but must not move it to a different
         // layout as the user types. A real split-screen resize has no IME inset to add back.
         val unobscuredHeight = if (directoryKeyboard) maxOf(maxHeight,
-            minOf(window.height, maxHeight + with(density) { imeBottom.toDp() })) else maxHeight
+            minOf(window.height, maxHeight + with(density) { imeBottom.toDp() } -
+                sceneViewport.calculateBottomPadding())) else maxHeight
         val stageGutter = if (desktopWidth >= 1100.dp) 28.dp else 20.dp
         // Allow a wider chapter row without spending space reserved for the cover and title.
         val catalogueWidth = (desktopWidth * .40f).coerceIn(324.dp, 540.dp)
         val artworkWidth = desktopWidth - catalogueWidth - stageGutter * 2 - columnGap
         val artworkStage = artworkFirst && desktopWidth >= 840.dp &&
-            unobscuredHeight - statusInset - bottomInset >= 446.dp &&
+            unobscuredHeight - statusInset - sceneBottom >= 446.dp &&
             (platformKind == PlatformKind.DESKTOP || maxWidth > unobscuredHeight) &&
             artworkWidth >= 390.dp * fontScale && catalogueWidth >= 306.dp * fontScale
         // Retain the restricted edition's existing desktop fallback while the
@@ -600,7 +634,8 @@ fun DetailScreen(
             (shortArtwork || collapsedHero || platformKind == PlatformKind.DESKTOP)
         val seamHeight = if (collapsedHero) 0.dp else 6.dp
         // Safety belongs to the artwork's content, not a clipped viewport below the toolbar.
-        val toolbarClearance = statusInset + 56.dp
+        val hideToolbar = compactChapterSearch && editorSpace >= 2
+        val toolbarClearance = statusInset + if (hideToolbar) 0.dp else 56.dp
         val toolbarPixels = with(density) { toolbarClearance.roundToPx() }
         val artworkHeadroom = toolbarClearance + when {
             androidEditorial -> 0.dp
@@ -718,9 +753,14 @@ fun DetailScreen(
             if (chapters.isEmpty() || fixedDetail && activeSection == 0 && !continuing) null
             else BookLocator(chapters.size, continuing, detailReadingFraction(cursor), detailReadingPercent(cursor))
         }
+        val nextUnread = if (resume != null && resume.pageCount > 1 && resume.pageIndex == resume.pageCount - 1 &&
+            preferredChapterId == null && chapterPositions != null && detail != null && !loading && error == null &&
+            !sourceLoading && !sourcesChecking) {
+            rememberNextUnreadChapter(detail.chapters, resume.chapterId, chapterPositions)
+        } else null
         val dock: @Composable (Modifier, Boolean) -> Unit = { dockModifier, permanent ->
             DetailReadingDock(mangaId = current.id, backdrop = readingBackdrop,
-                resume = resume, firstChapter = chapters.firstOrNull(), loading = loading,
+                resume = resume, firstChapter = chapters.firstOrNull(), loading = loading, nextUnread = nextUnread,
                 hidden = !permanent && (dockHidden || directoryKeyboard), collapseProgress = { dockCollapse }, active = active,
                 persistent = permanent, modifier = dockModifier.sceneArrival(scene, 6, 14.dp),
                 onHeightChanged = { if (!permanent) measuredDockHeight = maxOf(measuredDockHeight, it) },
@@ -998,7 +1038,7 @@ fun DetailScreen(
             })
         }
         // Both overlays sample the artwork, poster and moving content; neither is part of its own source.
-        Box(toolbarWidth.align(Alignment.TopCenter).sceneArrival(scene, 0, 6.dp)) {
+        if (!hideToolbar) Box(toolbarWidth.align(Alignment.TopCenter).sceneArrival(scene, 0, 6.dp)) {
             ArtworkToolbar(header, compact = fixedDetail || collapsedHero, fixedArtwork = fixedDetail,
                 showInfoAction = artworkStage || desktopHeroHeight != null,
                 manga = current, backdrop = readingBackdrop, favorite = isFavorite,
@@ -1426,6 +1466,31 @@ private fun HeroBookInformation(
                 }
             }
         }
+    }
+}
+
+/** Use the reader's own adjacency, never visual order or the subset of downloaded chapters. */
+@Composable
+private fun rememberNextUnreadChapter(
+    chapters: List<Chapter>, completedId: String, positions: Map<String, ReadingProgress>,
+): Chapter? {
+    val candidate = remember(chapters, completedId) { mutableStateOf<Chapter?>(null) }
+    LaunchedEffect(candidate) {
+        candidate.value = withContext(Dispatchers.Default) {
+            val current = chapters.singleOrNull { it.id == completedId } ?: return@withContext null
+            val sequence = ChapterSemantics.readingSequence(chapters, current, catalogComplete = true)
+            val index = sequence.indexOfFirst { it.id == current.id }
+            if (index < 0) return@withContext null
+            sequence.getOrNull(index + 1)?.takeIf { next ->
+                next.id.isNotBlank() && next.id != completedId && next.title.isNotBlank() &&
+                    next.sourceId == current.sourceId && next.sourceMangaId == current.sourceMangaId &&
+                    (next.logicalId.isBlank() || next.logicalId != current.logicalId) &&
+                    chapters.count { it.id == next.id } == 1
+            }
+        }
+    }
+    return candidate.value?.takeIf { next ->
+        next.id !in positions && next.variants.none { it.storageId in positions }
     }
 }
 

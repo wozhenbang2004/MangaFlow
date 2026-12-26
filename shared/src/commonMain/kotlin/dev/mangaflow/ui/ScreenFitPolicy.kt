@@ -96,6 +96,10 @@ internal fun screenFitViewportInsets(): WindowInsets = viewportInsets(
         sceneSafeArea() else WindowInsets.safeDrawing
 )
 
+/** Area already consumed by the root viewport before the keyboard opens. */
+@Composable
+internal fun screenFitSceneViewportInsets(): WindowInsets = viewportInsets(sceneSafeArea())
+
 /** Dimensions for covers, columns and stage breakpoints. The scrolling pane still avoids the IME. */
 @Composable
 internal fun screenFitSceneInsets(): WindowInsets {

@@ -111,19 +111,26 @@ internal fun DetailReadingDock(
     onAdoptCloudProgress: (() -> Unit)? = null,
     onRetryCloudProgress: (() -> Unit)? = null,
     onBookLayout: (() -> Unit)? = null,
+    nextUnread: Chapter? = null,
 ) {
     val preferred = preferredResumeChapter?.takeIf { onContinuePreferred != null }
-    val displayedResume = resume?.takeIf { preferred == null || it.chapterId == preferred.id }
+    val successor = nextUnread?.takeIf { preferred == null && resume != null }
+    val displayedResume = resume?.takeIf { successor == null && (preferred == null || it.chapterId == preferred.id) }
     val canRead = preferred != null || resume != null || firstChapter != null
     // The catalogue already shows loading and retry while there is no actual reading target.
     if (platformKind == PlatformKind.ANDROID && !canRead) return
-    val chapterTitle = preferred?.title?.ifBlank { "拷贝章节" }
+    val chapterTitle = successor?.title ?: preferred?.title?.ifBlank { "拷贝章节" }
         ?: if (resume != null) resume.chapterTitle.ifBlank { "上次章节" } else firstChapter?.title.orEmpty()
     val resuming = preferred != null || resume != null
-    val actionTitle = if (resuming) "继续阅读" else "开始阅读"
+    val actionTitle = when {
+        successor != null -> "阅读下一话"
+        resuming -> "继续阅读"
+        else -> "开始阅读"
+    }
     val percent = detailReadingPercent(displayedResume)
     val savedPage = displayedResume?.let(::detailReadingPage)
     val subtitle = when {
+        successor != null -> "上一话已读完"
         preferred != null -> "已采用拷贝章节"
         savedPage != null && displayedResume != null -> "上次读至第 $savedPage 页，共 ${displayedResume.pageCount} 页"
         resume != null -> percent?.let { "上次读至 $it%" } ?: "继续上次位置"
@@ -132,6 +139,8 @@ internal fun DetailReadingDock(
         else -> "暂无可读章节"
     }
     val options = buildList {
+        if (successor != null && resume != null) add(DetailDockOption(
+            "回到上次阅读位置", desktopIcon = Icons.Outlined.RestartAlt) { onContinue(resume) })
         if (resuming && firstChapter != null) add(DetailDockOption("从第一话开始", "从头阅读",
             desktopIcon = Icons.Outlined.RestartAlt) { onRestart(firstChapter) })
         add(DetailDockOption(if (resuming) "定位续读章节" else "查看章节目录",
@@ -139,10 +148,15 @@ internal fun DetailReadingDock(
         if (onBookLayout != null) add(DetailDockOption("本书排版", opensSheet = true, onClick = onBookLayout))
     }
     // A release may target only the chapter that was shown when the press began.
-    key(mangaId, preferred?.id ?: resume?.chapterId ?: firstChapter?.id, preferred != null, resuming) {
+    key(mangaId, preferred?.id ?: resume?.chapterId ?: firstChapter?.id, preferred != null, resuming, successor?.id) {
         DetailActionDock(mangaId, backdrop, DetailDockContent(
             title = if (canRead) actionTitle else subtitle,
-            compactTitle = if (!canRead) subtitle else if (resuming) "继续" else "阅读",
+            compactTitle = when {
+                !canRead -> subtitle
+                successor != null -> "下一话"
+                resuming -> "继续"
+                else -> "阅读"
+            },
             caption = if (savedPage != null) "第 $savedPage 页 · $chapterTitle" else chapterTitle,
             description = listOf(actionTitle.takeIf { canRead }.orEmpty(), chapterTitle, subtitle)
                 .filter(String::isNotBlank).joinToString("，"),
@@ -150,7 +164,8 @@ internal fun DetailReadingDock(
         ), canActivate = canRead, active = active, hidden = hidden, collapseProgress = collapseProgress,
             persistent = persistent, modifier = modifier, onHeightChanged = onHeightChanged,
             optionsLabel = "阅读选项", options = options, onActivate = {
-                if (preferred != null) onContinuePreferred?.invoke()
+                if (successor != null) onRead(successor)
+                else if (preferred != null) onContinuePreferred?.invoke()
                 else if (resume != null) onContinue(resume)
                 else firstChapter?.let(onRead)
             }, trailing = { collapse ->

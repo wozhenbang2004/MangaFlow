@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
@@ -124,6 +125,8 @@ import dev.mangaflow.ui.rememberSearchReceipt
 import dev.mangaflow.ui.searchReceipt
 import dev.mangaflow.ui.SearchLayerBackHandler
 import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
+import dev.mangaflow.ui.ChapterOrderControl
+import dev.mangaflow.ui.ChapterSearchField
 import dev.mangaflow.ui.DetailAction
 import dev.mangaflow.ui.DetailTag
 import dev.mangaflow.ui.screenFitContentInsets
@@ -325,7 +328,19 @@ internal fun AnimeDetailPane(
     var episodeQuery by rememberSaveable(subject.id) { mutableStateOf("") }
     var episodeSearch by rememberSaveable(subject.id) { mutableStateOf(false) }
     var episodeListChoice by rememberSaveable(subject.id) { mutableStateOf<Boolean?>(null) }
-    var focusEpisodeInput by remember(subject.id) { mutableStateOf(false) }
+    var episodeInputRequest by rememberSaveable(subject.id) { mutableIntStateOf(0) }
+    val keyboardInput = rememberKeyboardNavigation()
+    var launchEpisode by rememberSaveable(subject.id) { mutableStateOf<String?>(null) }
+    var launchKeyboard by rememberSaveable(subject.id) { mutableStateOf(false) }
+    var returningEpisode by remember(subject.id) { mutableStateOf(launchEpisode) }
+    val episodeFocus = remember(subject.id) { FocusRequester() }
+    LaunchedEffect(active) {
+        if (!active && launchEpisode != null) returningEpisode = launchEpisode
+    }
+    fun forgetEpisodeReturn() {
+        launchEpisode = null
+        returningEpisode = null
+    }
     val header = key(subject.id) { rememberTopAppBarState(initialHeightOffsetLimit = 0f) }
     var beforeSearch by rememberSaveable(subject.id) { mutableStateOf<Float?>(null) }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -339,7 +354,7 @@ internal fun AnimeDetailPane(
         }
         episodeSearch = false
         episodeQuery = ""
-        focusEpisodeInput = false
+        forgetEpisodeReturn()
     }
     var locateRevision by rememberSaveable(subject.id) { mutableIntStateOf(0) }
     var appliedLocate by rememberSaveable(subject.id) { mutableIntStateOf(0) }
@@ -372,9 +387,14 @@ internal fun AnimeDetailPane(
         onDispose { if (searchingEpisodes) reportSearchExit(null) }
     }
     val savedProgress = entry?.resume
-    val savedEpisode = savedProgress?.let { detail.episodesById[it.episodeId]?.takeIf { row -> row.subjectId == subject.id } }
-    val stockFirst = detailPlayEpisode(controller, state, detail, savedProgress)
     val savedLineEpisode = savedProgress?.let { controller.savedResumeEpisode(detail, it) }
+    // The catalogue may have replaced its row ID. Only the controller can prove a remap.
+    val savedEpisode = (savedLineEpisode?.id ?: savedProgress?.episodeId)?.let { id ->
+        detail.episodesById[id]?.takeIf { it.subjectId == subject.id }
+    }
+    val playTarget = detailPlayTarget(controller, state, detail, savedProgress)
+    val stockFirst = playTarget?.episode
+    val followsCompleted = playTarget?.followsCompleted == true
     val first = stockFirst ?: savedLineEpisode
     // A completed finale (or the last aired episode) replays through the ordinary Play path.
     // The saved-line shortcut only accepts unfinished checkpoints.
@@ -394,12 +414,12 @@ internal fun AnimeDetailPane(
     val firstCanRetry = first != null && firstAvailability == AnimeEpisodeAvailability.RECENTLY_FAILED &&
         firstLines.any { controller.canAttemptPlaybackLine(first.id, it, state) }
     val lastSource = firstLines.firstOrNull {
-        savedProgress?.episodeId == first?.id && savedProgress?.sourceId == it.sourceId
+        !followsCompleted && savedEpisode?.id == first?.id && savedProgress?.sourceId == it.sourceId
     }?.let { it.sourceId to it.sourceName }
     val hasSourceIssues = state.sourceError != null || state.sourceCatalogErrors.isNotEmpty()
     val sourceSearchInProgress = state.sourceAggregationRunning || state.episodeOptionsLoading
     val resumeCheckpoint = savedProgress?.let { detailResumeCheckpoint(state, subject.id, it) ?: it.takeIf { offeredSavedLine } }
-    val offlineProgress = detailOfflineProgress(state, subject.id, first, savedProgress)
+    val offlineProgress = detailOfflineProgress(state, subject.id, first, savedProgress, followsCompleted)
     val offline = if (offlineProgress != null) {
         val downloads = controller.downloads.state
         val projection = remember(downloads, subject.id, offlineProgress.localDownloadId,
@@ -408,14 +428,14 @@ internal fun AnimeDetailPane(
         }
         projection.collectAsStateWithLifecycle(initialValue = animeDetailOffline(downloads.value, subject.id, offlineProgress)).value
     } else AnimeDetailOffline.MISSING.takeIf { savedProgress?.localDownloadId != null && !savedProgress.completed &&
-        (first == null || first.id == savedProgress.episodeId) }
+        !followsCompleted }
     val checkingSavedEpisode = savedProgress != null && state.pendingHistoryEpisodeId == savedProgress.episodeId
     val cataloguePlay = rememberCataloguePlayAction(controller, subject.id,
         active = active && detailTab == 0 && !statusPresent && !discussionChecksPresent && !discussionFilter && episodeMenuOwner == null,
         awaitingCatalogue = first == null && savedProgress == null && !state.libraryReadUnavailable && detail.episodes.isEmpty() &&
             (state.detailLoading || sourceSearchInProgress))
     val playControl = cataloguePlay?.control ?: animeDetailPlayControl(first, savedProgress, firstAvailability,
-        checkingSavedEpisode, firstCanRetry, offline, resumeCheckpoint, offeredSavedLine)
+        checkingSavedEpisode, firstCanRetry, offline, resumeCheckpoint, offeredSavedLine, followsCompleted)
     val pendingNativeCatalog = state.sourceCatalogs.firstOrNull {
         it.title.sourceId == nativeSource && !it.notice.isNullOrBlank() && detail.episodes.isEmpty()
     }
@@ -476,7 +496,8 @@ internal fun AnimeDetailPane(
             main.isNotEmpty() && extra.isNotEmpty() && sectionWidth - horizontal * 2 < toolsWidth + 156.dp * fontScale
         val contentInsets = screenFitContentInsets()
         val bottomInset = contentInsets.asPaddingValues().calculateBottomPadding()
-        val showDock = playControl != null && WindowInsets.ime.getBottom(density) == 0
+        val showDock = playControl != null && !(episodeSearch && detailTab == 0 && !wide) &&
+            WindowInsets.ime.getBottom(density) == 0
         val dockTransfer = remember(subject.id, landscapeStage, showDock) { AnimeDetailDockTransfer() }
         val dockTransferFraction = remember(dockTransfer, toolbarPixels, header) {
             { dockTransfer.toolbarFraction(toolbarPixels, header.heightOffsetLimit < 0f &&
@@ -489,14 +510,21 @@ internal fun AnimeDetailPane(
         val dockClearance = if (showDock && !wide) maxOf((38f * fontScale + 10f).coerceAtLeast(56f).dp,
             with(density) { measuredDock.toDp() }) + 16.dp else 0.dp
         val listEnd = 18.dp + bottomInset + dockClearance
+        // On a short screen the artwork already collapses. Let source status and ranges
+        // scroll too, reserving space for the section tabs, tools and a playable row.
+        val shortCatalogue = roomHeight - listEnd < 270.dp * fontScale
+        val orderInMenu = compactTools && sectionWidth - horizontal * 2 <
+            (if (main.isNotEmpty() && extra.isNotEmpty()) 166.dp else 104.dp) * fontScale + toolsWidth +
+                (if (savedProgress != null && !locateInMenu) 48.dp else 0.dp)
         fun startEpisodeSearch() {
+            appliedLocate = locateRevision
             if (!episodeSearch && collapsingHero) {
                 headerJump?.cancel()
                 beforeSearch = header.heightOffset
                 header.heightOffset = header.heightOffsetLimit
             }
             episodeSearch = true
-            focusEpisodeInput = true
+            episodeInputRequest++
         }
         fun locateSavedEpisode() {
             val alreadyInCatalogue = detailTab == 0
@@ -547,7 +575,7 @@ internal fun AnimeDetailPane(
                             val current = latest.detail?.takeIf { it.subject.id == subject.id }
                             if (dockActive && current != null && !latest.resolving && latest.playbackTarget == null) {
                                 val previous = latest.library.firstOrNull { it.subject.id == subject.id }?.resume
-                                val episode = detailPlayEpisode(controller, latest, current, previous)
+                                val episode = detailPlayTarget(controller, latest, current, previous)?.episode
                                 if (episode != null && episode.id == target.id) onSources(episode)
                             }
                         }
@@ -561,13 +589,15 @@ internal fun AnimeDetailPane(
                             return@play
                         }
                         val liveProgress = latest.library.firstOrNull { it.subject.id == subject.id }?.resume
-                        if (offeredSavedLine && control.mode == AnimeDetailPlayMode.PLAY) {
-                            if (liveProgress != null && savedProgress != null && liveProgress.episodeId == savedProgress.episodeId &&
-                                liveProgress.assetId == savedProgress.assetId && !liveProgress.completed)
+                        if (offeredSavedLine && offline == null && control.mode == AnimeDetailPlayMode.PLAY) {
+                            if (liveProgress != null && liveProgress == savedProgress && !liveProgress.completed &&
+                                controller.savedResumeEpisode(liveDetail, liveProgress)?.id == first?.id)
                                 controller.resumeSavedEpisode(subject.id, liveProgress)
                             return@play
                         }
-                        val liveEpisode = detailPlayEpisode(controller, latest, liveDetail, liveProgress)
+                        val liveTarget = detailPlayTarget(controller, latest, liveDetail, liveProgress)
+                        val liveEpisode = liveTarget?.episode
+                        if ((liveTarget?.followsCompleted == true) != followsCompleted) return@play
                         // No old visible title may start another episode (e.g. history was just edited).
                         if (liveEpisode?.id != first?.id || liveProgress?.episodeId != savedProgress?.episodeId ||
                             liveProgress?.completed != savedProgress?.completed || liveProgress?.assetId != savedProgress?.assetId ||
@@ -576,7 +606,7 @@ internal fun AnimeDetailPane(
                             AnimeDetailPlayMode.WAIT -> Unit
                             AnimeDetailPlayMode.SOURCES, AnimeDetailPlayMode.UPCOMING -> onSources(liveEpisode)
                             AnimeDetailPlayMode.PLAY, AnimeDetailPlayMode.FIND -> {
-                                val liveOffline = detailOfflineProgress(latest, subject.id, liveEpisode, liveProgress)
+                                val liveOffline = detailOfflineProgress(latest, subject.id, liveEpisode, liveProgress, followsCompleted)
                                 if (liveOffline != null) {
                                     if (offline != AnimeDetailOffline.READY ||
                                         liveOffline.localDownloadId != offlineProgress?.localDownloadId ||
@@ -588,7 +618,8 @@ internal fun AnimeDetailPane(
                                 if (liveProgress != null) {
                                     val liveCheckpoint = detailResumeCheckpoint(latest, subject.id, liveProgress)
                                     if ((resumeCheckpoint != null) != (liveCheckpoint != null)) return@play
-                                    val exactEpisode = liveEpisode?.id ?: liveOffline?.episodeId ?: return@play
+                                    // A remapped list ID identifies the row, never the original offline file.
+                                    val exactEpisode = liveOffline?.episodeId ?: liveEpisode?.id ?: return@play
                                     controller.dismissNotice()
                                     controller.resumeEpisode(subject.id, exactEpisode)
                                 } else liveEpisode?.let(onPlay)
@@ -941,42 +972,51 @@ internal fun AnimeDetailPane(
                             else -> Column(Modifier.fillMaxSize()
                                 .dismissSearchKeyboardOnScroll(paneActive && episodeSearch)
                                 .animeLocalFind(paneActive, episodeSearch, detail.episodes.size > 1, ::startEpisodeSearch, ::closeEpisodeSearch)) {
-                                if (!episodeSearch) AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
-                                    sourceSearchInProgress, hasSourceIssues, paneActive,
-                                    Modifier.padding(horizontal = horizontal).detailEntrance(arrival, DetailBeat.Episodes),
-                                    checked = state.sourceAggregationCompleted, total = state.sourceAggregationTotal,
-                                    driveMatched = first != null && first.id in confirmedDriveEpisodes,
-                                    compact = landscapeStage || compactHero, phone = phone, managementInDock = phone && showDock,
-                                    onOpen = { onSources(first) },
-                                    cloudAction = if (controller.cloud == null) null else ({ short ->
-                                        AnimeDetailCloudAction(controller, subject.id, first, short, paneActive) { onCloudSources(first) }
-                                    }),
-                                    onManage = { onSources(null) })
+                                fun activateEpisode(episode: AnimeEpisode, sources: Boolean) {
+                                    val latest = controller.state.value
+                                    if (!active || target != detailTab || statusPresent || discussionChecksPresent ||
+                                        latest.resolving || latest.playbackTarget != null ||
+                                        episodeQuery.trim().takeIf { episodeSearch }.orEmpty() != search) return
+                                    val current = latest.detail?.takeIf { it.subject.id == subject.id }
+                                        ?.episodesById?.get(episode.id)?.takeIf { it.subjectId == subject.id } ?: return
+                                    launchEpisode = current.id
+                                    launchKeyboard = keyboardInput()
+                                    returningEpisode = null
+                                    if (episodeSearch) { keyboard?.hide(); focus.clearFocus() }
+                                    if (sources) onSources(current) else onPlay(current)
+                                }
+                                val sourceRow: @Composable (Modifier) -> Unit = { rowModifier ->
+                                    AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
+                                        sourceSearchInProgress, hasSourceIssues, paneActive,
+                                        rowModifier.detailEntrance(arrival, DetailBeat.Episodes),
+                                        checked = state.sourceAggregationCompleted, total = state.sourceAggregationTotal,
+                                        driveMatched = first != null && first.id in confirmedDriveEpisodes,
+                                        compact = landscapeStage || compactHero, phone = phone, managementInDock = phone && showDock,
+                                        onOpen = { onSources(first) },
+                                        cloudAction = if (controller.cloud == null) null else ({ short ->
+                                            AnimeDetailCloudAction(controller, subject.id, first, short, paneActive) { onCloudSources(first) }
+                                        }),
+                                        onManage = { onSources(null) })
+                                }
+                                val scrollSource = !episodeSearch && shortCatalogue
+                                if (!episodeSearch && !scrollSource) sourceRow(Modifier.padding(horizontal = horizontal))
                                 if (episodeSearch) {
-                                    val requester = remember { FocusRequester() }
-                                    LaunchedEffect(paneActive, focusEpisodeInput) {
-                                        if (!paneActive || !focusEpisodeInput) return@LaunchedEffect
-                                        withFrameNanos { }
-                                        requester.requestFocus()
-                                        if (android) keyboard?.show()
-                                        focusEpisodeInput = false
-                                    }
+                                    val match = episodes.singleOrNull()?.takeIf { search.isNotEmpty() && paneActive }
                                     Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        AnimeTextField(episodeQuery, { episodeQuery = it }, "查找集号或标题",
-                                            Modifier.weight(1f), enabled = paneActive, showLabel = false,
-                                            inputModifier = Modifier.focusRequester(requester), emptyHint = "查找全部剧集 · 集号或标题",
-                                            onSubmit = { focus.clearFocus(); keyboard?.hide() })
-                                        if (episodeQuery.isNotEmpty()) {
-                                            if (search.isNotEmpty() && episodeIndex != null && (wide || fontScale <= 1.25f))
-                                                AnimeQuietLabel("${episodes.size} 集")
-                                            DetailAction(Icons.Outlined.Backspace, "清空查找内容", enabled = paneActive,
-                                                hitSize = 44.dp, onClick = {
-                                                    episodeQuery = ""
-                                                    focusEpisodeInput = true
-                                                })
-                                        }
+                                        ChapterSearchField(episodeQuery, {
+                                            forgetEpisodeReturn()
+                                            episodeQuery = it
+                                        }, episodeInputRequest, paneActive, Modifier.weight(1f),
+                                            showKeyboardOnOpen = android, showFindShortcut = desktop && wide,
+                                            placeholder = "查找全部剧集 · 集号或标题", subject = "剧集",
+                                            openMatchKey = match?.let { subject.id to it.id },
+                                            onOpenMatch = match?.let { { activateEpisode(it, sources = false) } },
+                                            submitSingleMatch = true,
+                                            acceptNumpadEnter = true)
+                                        if (search.isNotEmpty() && episodeIndex != null &&
+                                            sectionWidth >= 352.dp * fontScale) AnimeQuietLabel("${episodes.size} 集")
                                         DetailAction(Icons.Outlined.Close, "收起集数查找", enabled = paneActive,
                                             hitSize = 48.dp, onClick = ::closeEpisodeSearch)
                                     }
@@ -996,6 +1036,10 @@ internal fun AnimeDetailPane(
                                         DetailAction(Icons.Outlined.Search, "查找全部剧集",
                                             enabled = paneActive, hitSize = if (phone) 48.dp else 44.dp,
                                             onClick = ::startEpisodeSearch)
+                                        if (!orderInMenu) ChapterOrderControl(episodeReversed, paneActive,
+                                            compact = compactTools || sectionWidth < 560.dp * fontScale) {
+                                            episodeReversed = !episodeReversed
+                                        }
                                         if (compactTools) Box {
                                             var menu by remember { mutableStateOf(false) }
                                             LaunchedEffect(active, detailTab) { if (!active || detailTab != 0) menu = false }
@@ -1004,7 +1048,7 @@ internal fun AnimeDetailPane(
                                             AnchoredActionMenu(menu, if (!menu) emptyList() else buildList {
                                                 if (locateInMenu) add(ActionMenuEntry("定位上次观看集",
                                                     icon = Icons.Outlined.MyLocation, onClick = ::locateSavedEpisode))
-                                                add(ActionMenuEntry(if (episodeReversed) "改为正序" else "改为倒序",
+                                                if (orderInMenu) add(ActionMenuEntry(if (episodeReversed) "恢复目录原序" else "倒序查看目录",
                                                     icon = Icons.Outlined.SwapVert) { episodeReversed = !episodeReversed })
                                                 add(ActionMenuEntry(if (listPreference) "集数网格" else "分集列表",
                                                     icon = if (listPreference) Icons.Outlined.GridView else Icons.Outlined.ViewList) {
@@ -1012,16 +1056,15 @@ internal fun AnimeDetailPane(
                                                 })
                                             }, onDismiss = { menu = false }, backdrop = backdrop, maximumWidth = 194.dp)
                                         } else {
-                                            DetailAction(Icons.Outlined.SwapVert, if (episodeReversed) "改为正序" else "改为倒序",
-                                                selected = episodeReversed, enabled = paneActive, onClick = { episodeReversed = !episodeReversed })
                                             DetailAction(if (listPreference) Icons.Outlined.GridView else Icons.Outlined.ViewList,
                                                 if (listPreference) "切换为集数网格" else "切换为分集列表", enabled = paneActive,
                                                 onClick = { episodeListChoice = !listPreference })
                                         }
                                     }
                                 }
-                                groups.SaveableStateProvider("$selectedTab:${search.isNotEmpty()}") {
-                                    val position = if (selectedTab == 0 && search.isEmpty()) scroll else rememberLazyListState()
+                                groups.SaveableStateProvider("$selectedTab:${search.isNotEmpty()}:$episodeReversed") {
+                                    val position = if (selectedTab == 0 && search.isEmpty() && !episodeReversed) scroll
+                                        else rememberLazyListState()
                                     SideEffect { if (target == detailTab) activeCatalogScroll = position }
                                     var lastSearch by rememberSaveable(subject.id) { mutableStateOf("") }
                                     LaunchedEffect(search, paneActive) {
@@ -1038,41 +1081,91 @@ internal fun AnimeDetailPane(
                                         val rows = remember(episodes, columns) { episodes.chunked(columns) }
                                         val showStatus = episodes.isEmpty()
                                         val missingResume = savedProgress != null && savedEpisode == null && !state.detailLoading
+                                        val showRanges = !episodeSearch && !native && selectedTab == 0 && rows.size > 9 &&
+                                            (!phone || !listRows || episodes.size > 24)
+                                        val scrollRanges = showRanges && shortCatalogue
                                         val prefix = (if (state.libraryReadUnavailable) 1 else 0) + (if (showStatus) 1 else 0) +
-                                            (if (missingResume) 1 else 0)
+                                            (if (missingResume) 1 else 0) + (if (scrollSource) 1 else 0) + (if (scrollRanges) 1 else 0)
                                         var anchorEpisode by rememberSaveable(position, selectedTab, search, episodeReversed) {
                                             mutableStateOf<String?>(null)
                                         }
                                         var anchorColumns by rememberSaveable(position, selectedTab, search, episodeReversed) {
                                             mutableIntStateOf(columns)
                                         }
-                                        LaunchedEffect(position, columns, episodes, prefix, paneActive) {
-                                            if (!paneActive || episodes.isEmpty()) return@LaunchedEffect
+                                        var anchorOffset by rememberSaveable(position, selectedTab, search, episodeReversed) {
+                                            mutableIntStateOf(0)
+                                        }
+                                        val returning = returningEpisode
+                                        val windowFocused = LocalWindowInfo.current.isWindowFocused
+                                        LaunchedEffect(position, returning, windowFocused, episodes, columns, prefix, paneActive,
+                                            state.detailLoading, episodeIndex, search) {
+                                            if (!paneActive || returning == null || !windowFocused) return@LaunchedEffect
+                                            val index = episodes.indexOfFirst { it.id == returning && it.subjectId == subject.id }
+                                            if (index < 0 && (state.detailLoading || search.isNotEmpty() && episodeIndex == null))
+                                                return@LaunchedEffect
+                                            if (index >= 0 && locateRevision == appliedLocate) {
+                                                val row = index / columns
+                                                val rowKey = "episodes:" + rows[row].first().id
+                                                withFrameNanos { }
+                                                if (!position.isScrollInProgress) {
+                                                    if (position.layoutInfo.visibleItemsInfo.none { it.key == rowKey }) {
+                                                        position.scrollToItem(prefix + row)
+                                                        withFrameNanos { }
+                                                    }
+                                                    if (launchKeyboard && keyboardInput() && returningEpisode == returning &&
+                                                        position.layoutInfo.visibleItemsInfo.any { it.key == rowKey })
+                                                        runCatching { episodeFocus.requestFocus() }
+                                                }
+                                                anchorColumns = columns
+                                            }
+                                            if (returningEpisode == returning) forgetEpisodeReturn()
+                                        }
+                                        LaunchedEffect(position, columns, episodes, prefix, paneActive, returning) {
+                                            if (!paneActive || episodes.isEmpty() || returning != null) return@LaunchedEffect
                                             val anchor = anchorEpisode
                                             if (anchorColumns != columns && anchor != null && locateRevision == appliedLocate) {
                                                 val index = episodes.indexOfFirst { it.id == anchor }
-                                                if (index >= 0) position.scrollToItem(prefix + index / columns)
+                                                if (index >= 0) position.scrollToItem(prefix + index / columns, anchorOffset)
                                             }
                                             anchorColumns = columns
                                             snapshotFlow {
+                                                if (position.isScrollInProgress) return@snapshotFlow null
                                                 val first = position.firstVisibleItemIndex
-                                                position.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.key as? String
-                                            }.collect { key ->
-                                                if (key != null) anchorEpisode = key.takeIf { it.startsWith("episodes:") }?.removePrefix("episodes:")
+                                                val key = position.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.key as? String
+                                                key?.let { it to position.firstVisibleItemScrollOffset }
+                                            }.collect { visible ->
+                                                if (visible != null) {
+                                                    anchorEpisode = visible.first.takeIf { it.startsWith("episodes:") }?.removePrefix("episodes:")
+                                                    anchorOffset = visible.second
+                                                }
                                             }
                                         }
                                         val locateMotion = motion && !LocalTouchExplorationEnabled.current
                                         val landing = remember(position) { Animatable(0f) }
                                         var locatedId by remember(position) { mutableStateOf<String?>(null) }
                                         val landingInk = MaterialTheme.colorScheme.onPrimaryContainer
-                                        LaunchedEffect(locateRevision, selectedTab, episodes, columns, paneActive, prefix, position, locateMotion) {
+                                        LaunchedEffect(locateRevision, selectedTab, episodes, columns, paneActive, prefix, position,
+                                            savedEpisode?.id, state.detailLoading, locateMotion) {
                                             if (!paneActive || locateRevision == appliedLocate || search.isNotEmpty()) return@LaunchedEffect
                                             val id = locateTargetId ?: return@LaunchedEffect
                                             if (controller.state.value.library.firstOrNull { it.subject.id == subject.id }?.resume?.episodeId != id) {
                                                 appliedLocate = locateRevision
                                                 return@LaunchedEffect
                                             }
-                                            val index = episodes.indexOfFirst { it.id == id }
+                                            val saved = savedEpisode
+                                            if (saved == null) {
+                                                if (!state.detailLoading) {
+                                                    appliedLocate = locateRevision
+                                                    if (missingResume) position.scrollToItem(prefix - 1)
+                                                }
+                                                return@LaunchedEffect
+                                            }
+                                            val group = if (native || saved.kind == AnimeEpisodeKind.MAIN) 0 else 1
+                                            if (selectedTab != group) {
+                                                episodeTab = group
+                                                return@LaunchedEffect
+                                            }
+                                            val index = episodes.indexOfFirst { it.id == saved.id }
                                             if (index < 0) return@LaunchedEffect
                                             appliedLocate = locateRevision
                                             val row = prefix + index / columns
@@ -1091,8 +1184,7 @@ internal fun AnimeDetailPane(
                                             }
                                         }
                                         Column(Modifier.fillMaxSize().detailEntrance(arrival, DetailBeat.Episodes)) {
-                                            if (!native && selectedTab == 0 && search.isEmpty() && rows.size > 9 &&
-                                                (!phone || !episodeSearch && (!listRows || episodes.size > 24))) {
+                                            if (showRanges && !scrollRanges) {
                                                 AnimeEpisodeRanges(rows, position, prefix, paneActive, horizontal)
                                             }
                                             Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -1100,6 +1192,10 @@ internal fun AnimeDetailPane(
                                                     state = position, userScrollEnabled = paneActive,
                                                     contentPadding = PaddingValues(start = horizontal, end = horizontal, top = 4.dp, bottom = listEnd),
                                                     verticalArrangement = Arrangement.spacedBy(if (listRows && phone) 2.dp else 8.dp)) {
+                                                    if (scrollSource) item(key = "source-status") { sourceRow(Modifier) }
+                                                    if (scrollRanges) item(key = "episode-ranges") {
+                                                        AnimeEpisodeRanges(rows, position, prefix, paneActive, 0.dp, inline = true)
+                                                    }
                                                     if (state.libraryReadUnavailable) item(key = "library-read-warning") {
                                                         AnimeDetailStatus("临时浏览 · 不保存进度", Icons.Outlined.Info,
                                                             detail = "本地追番记录未能读取，原收藏与观看记录已保留。")
@@ -1131,15 +1227,6 @@ internal fun AnimeDetailPane(
                                                     items(rows, key = { row -> "episodes:" + row.first().id }) { row ->
                                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                             row.forEach { episode -> key(episode.id) {
-                                                                fun activateEpisode(sources: Boolean) {
-                                                                    val latest = controller.state.value
-                                                                    if (!active || target != detailTab || statusPresent || discussionChecksPresent ||
-                                                                        latest.resolving || latest.playbackTarget != null) return
-                                                                    val current = latest.detail?.takeIf { it.subject.id == subject.id }
-                                                                        ?.episodesById?.get(episode.id)?.takeIf { it.subjectId == subject.id } ?: return
-                                                                    if (episodeSearch) { keyboard?.hide(); focus.clearFocus() }
-                                                                    if (sources) onSources(current) else onPlay(current)
-                                                                }
                                                                 AnimeEpisodeCell(episode, episode.id in completed,
                                                                     episode.id == savedEpisode?.id,
                                                                     state.episodeProgress[episode.id]?.takeIf { it.subjectId == subject.id },
@@ -1150,12 +1237,15 @@ internal fun AnimeDetailPane(
                                                                         !statusPresent && !discussionChecksPresent &&
                                                                         (episodeMenuOwner == null || episodeMenuOwner == episode.id),
                                                                     libraryAvailable = !state.libraryReadUnavailable,
-                                                                    onPlay = { activateEpisode(false) }, onSources = { activateEpisode(true) },
+                                                                    onPlay = { activateEpisode(episode, false) }, onSources = { activateEpisode(episode, true) },
                                                                     onCompleted = { controller.setEpisodeCompleted(episode.id, episode.id !in completed) },
                                                                     listRow = listRows, mobileDirectory = phone,
                                                                     onMenuPresenceChange = { present -> if (present) episodeMenuOwner = episode.id
                                                                         else if (episodeMenuOwner == episode.id) episodeMenuOwner = null },
-                                                                    modifier = Modifier.weight(1f).then(if (episode.id == locatedId) Modifier.drawWithContent {
+                                                                    modifier = Modifier.weight(1f)
+                                                                        .then(if (episode.id == returning && launchKeyboard)
+                                                                            Modifier.focusRequester(episodeFocus) else Modifier)
+                                                                        .then(if (episode.id == locatedId) Modifier.drawWithContent {
                                                                         drawContent()
                                                                         val amount = landing.value.coerceIn(0f, 1f)
                                                                         val width = size.width * (.18f + .44f * amount)
@@ -1286,15 +1376,18 @@ private fun detailRelatedSection(relation: String): String = when (relation) {
 }
 
 /** Use the current same-kind continuation; do not advance a completed watch into a known future release. */
-private fun detailPlayEpisode(controller: AnimeController, state: AnimeScreenState, detail: AnimeDetail,
-    progress: AnimeWatchProgress?): AnimeEpisode? {
+private fun detailPlayTarget(controller: AnimeController, state: AnimeScreenState, detail: AnimeDetail,
+    progress: AnimeWatchProgress?): AnimeController.ContinuationTarget? {
     val subjectId = detail.subject.id
-    val candidateId = controller.continuationEpisode(subjectId)?.id ?: return null
-    val candidate = detail.episodesById[candidateId]?.takeIf { it.subjectId == subjectId } ?: return null
-    if (progress?.completed == true && candidate.id != progress.episodeId &&
-        controller.episodeAvailability(candidate.id, state) == AnimeEpisodeAvailability.UPCOMING)
-        return detail.episodesById[progress.episodeId]?.takeIf { it.subjectId == subjectId }
-    return candidate
+    val target = controller.continuationTarget(subjectId, progress) ?: return null
+    val candidate = detail.episodesById[target.episode.id]?.takeIf { it.subjectId == subjectId } ?: return null
+    if (progress != null && target.followsCompleted &&
+        controller.episodeAvailability(candidate.id, state) == AnimeEpisodeAvailability.UPCOMING) {
+        val saved = controller.savedResumeEpisode(detail, progress) ?: return null
+        return detail.episodesById[saved.id]?.takeIf { it.subjectId == subjectId }
+            ?.let { AnimeController.ContinuationTarget(it) }
+    }
+    return AnimeController.ContinuationTarget(candidate, target.followsCompleted)
 }
 
 private fun detailResumeCheckpoint(state: AnimeScreenState, subjectId: String,
@@ -1305,9 +1398,9 @@ private fun detailResumeCheckpoint(state: AnimeScreenState, subjectId: String,
 
 /** Only the native per-episode checkpoint can reopen a proven offline target. */
 private fun detailOfflineProgress(state: AnimeScreenState, subjectId: String, episode: AnimeEpisode?,
-    previous: AnimeWatchProgress?): AnimeWatchProgress? {
+    previous: AnimeWatchProgress?, followsCompleted: Boolean): AnimeWatchProgress? {
     if (previous == null) return null
-    val progress = if (!previous.completed && (episode == null || episode.id == previous.episodeId))
+    val progress = if (!followsCompleted && (!previous.completed || episode != null))
         detailResumeCheckpoint(state, subjectId, previous)
         else episode?.let { state.episodeProgress[it.id]?.takeIf { row -> row.subjectId == subjectId } }
     return progress?.takeIf { it.localDownloadId != null }
@@ -1737,6 +1830,7 @@ private fun AnimeEpisodeRanges(
     prefix: Int,
     active: Boolean,
     horizontal: Dp,
+    inline: Boolean = false,
 ) {
     val groupHeight = 6
     val scope = rememberCoroutineScope()
@@ -1784,7 +1878,8 @@ private fun AnimeEpisodeRanges(
                         if (distance > 0 || position.firstVisibleItemScrollOffset != 0) {
                             if (motion && !current) feedback.perform(FeelEvent.Selection)
                             val nearby = distance <= position.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1) * 2
-                            jump = scope.launch {
+                            if (inline) position.requestScrollToItem(target)
+                            else jump = scope.launch {
                                 if (motion && nearby) position.animateScrollToItem(target)
                                 else position.scrollToItem(target)
                             }

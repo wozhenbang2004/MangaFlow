@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -78,6 +77,21 @@ private class NovelReadingTarget(
 )
 private class NovelChapterTurn(val directory: NovelReadingDirectory, val direction: Int)
 private class NovelTurnDirectory(val volumeId: String, val chapters: List<NovelChapter>)
+// A workspace retains a few successful catalogues, never documents or failed requests.
+// Native locators and access flags belong to the exact route, account and volume snapshot.
+private class NovelDirectoryVisit(val seed: NovelBook, val route: String?, val account: String?) {
+    var detail: NovelDetail? = null
+    var loadedAt: Long? = null
+    val volumes = linkedMapOf<String, NovelVolumeVisit>()
+
+    fun publish(volume: NovelVolume, chapters: List<NovelChapter>) {
+        volumes.remove(volume.id)
+        if (chapters.isEmpty()) return
+        volumes[volume.id] = NovelVolumeVisit(volume, chapters, monotonicTimeMillis())
+        if (volumes.size > 5) volumes.remove(volumes.keys.first())
+    }
+}
+private class NovelVolumeVisit(val volume: NovelVolume, val chapters: List<NovelChapter>, val loadedAt: Long)
 private class NovelReadingDirectory(
     val volumes: List<NovelVolume>, val volumeIndex: Int,
     val chapters: List<NovelChapter>, val chapterIndex: Int, val offline: Boolean,
@@ -206,7 +220,8 @@ internal fun NovelWorkspace(
     val searchSources = rememberNovelSourceFilter()
     var selection by remember { mutableStateOf<NovelSelection?>(null) }
     var sourceSheetOwner by remember { mutableStateOf<NovelBookKey?>(null) }
-    var volumeId by remember { mutableStateOf<String?>(null) }
+    var chosenVolume by remember { mutableStateOf<String?>(null) }
+    val recentDirectories = remember(services) { linkedMapOf<NovelBookKey, NovelDirectoryVisit>() }
     var reading by remember { mutableStateOf<NovelReadingTarget?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     var importing by remember { mutableStateOf(false) }
@@ -287,31 +302,68 @@ internal fun NovelWorkspace(
         "wenku8" -> services.websiteAccounts.wenku8Profile.collectAsState().value?.userId
         else -> null
     }
-    val visit = remember(services, currentKey, route, account, detailRetry) { Any() }
+    val visit = remember(services, current, route, account) { Any() }
+    val directoryMemory = remember(visit) {
+        current?.book?.let { seed ->
+            val old = recentDirectories.remove(seed.key)
+            val reusable = old != null && old.seed == seed && old.route == route && old.account == account &&
+                services.canReuseDirectory(old.loadedAt) && services.following.value[seed.key]?.updated != true
+            val entry = old?.takeIf { reusable } ?: NovelDirectoryVisit(seed, route, account)
+            if (seed.sourceId != services.local.id && services.canReuseDirectory(monotonicTimeMillis())) {
+                recentDirectories[seed.key] = entry
+                if (recentDirectories.size > 4) recentDirectories.remove(recentDirectories.keys.first())
+            }
+            entry
+        }
+    }
+    val updateAtEntry = remember(visit) { currentKey?.let { services.following.value[it] }?.takeIf { it.updated } }
     var pendingTurn by remember(readingTarget, visit) { mutableStateOf<NovelChapterTurn?>(null) }
     var turnDirectory by remember(visit, chapterRetry) { mutableStateOf<NovelTurnDirectory?>(null) }
-    var detailResult by remember(visit) { mutableStateOf<Result<NovelDetail>?>(null) }
-    var lastDetail by remember(visit) { mutableStateOf<Long?>(null) }
+    var detailResult by remember(visit) {
+        mutableStateOf<Result<NovelDetail>?>(directoryMemory?.detail?.let { Result.success(it) })
+    }
     val rebuilding = if (offlineReader) transfers.keys else emptySet()
     val offlineVolumes = remember(library.downloads, currentKey, rebuilding) {
         if (currentKey == null) emptyList() else library.downloads.filter {
             it.book.key == currentKey && NovelChapterKey(currentKey, it.chapter.id) !in rebuilding
         }.offlineVolumes()
     }
-    val onlineDetail = detailResult?.getOrNull()
+    val onlineDetail = detailResult?.getOrNull() ?: directoryMemory?.detail
     val usingOffline = onlineDetail?.volumes.isNullOrEmpty() && offlineVolumes.isNotEmpty()
-    val detail = if (usingOffline && current != null) NovelDetail(current.book, offlineVolumes) else onlineDetail
-    val volume = detail?.volumes?.firstOrNull { it.id == volumeId }
-    val volumeVisit = remember(visit, volume, usingOffline, chapterRetry) { Any() }
-    var lastChapters by remember(volumeVisit) { mutableStateOf<Long?>(null) }
-    var chapterResult by remember(volumeVisit) {
-        mutableStateOf<Result<List<NovelChapter>>?>(null)
+    val detail = when {
+        current == null -> null
+        usingOffline -> NovelDetail(onlineDetail?.book ?: current.book, offlineVolumes)
+        else -> onlineDetail ?: NovelDetail(current.book, emptyList())
     }
-    val offlineVolume = offlineVolumes.firstOrNull { it.id == volume?.id }
-    val offlineDirectory = usingOffline || (offlineVolume != null && chapterResult?.getOrNull().isNullOrEmpty())
-    val chapters = if (offlineDirectory) offlineVolume?.chapters.orEmpty() else chapterResult?.getOrNull().orEmpty()
+    // Only a real action owns chosenVolume. An incomplete offline catalogue may supply
+    // a provisional default, but must not override the saved volume when the site arrives.
+    val volume = remember(detail?.volumes, chosenVolume, readingTarget, libraryReady, currentKey) {
+        val volumes = detail?.volumes.orEmpty()
+        val requested = readingTarget?.volumeId ?: chosenVolume
+        volumes.firstOrNull { it.id == requested } ?: if (!libraryReady || readingTarget != null) null else {
+            val saved = services.currentProgress().firstOrNull { it.book.key == currentKey }?.volumeId
+            volumes.firstOrNull { it.id == saved } ?: volumes.firstOrNull()
+        }
+    }
+    val volumeId = volume?.id
+    val volumeVisit = remember(visit, volume, usingOffline, onlineDetail?.book?.latest, onlineDetail?.book?.updated) { Any() }
+    val volumeMemory = remember(volumeVisit) {
+        if (volume == null || usingOffline) null else directoryMemory?.volumes?.get(volume.id)
+            ?.takeIf { it.volume == volume && services.canReuseDirectory(it.loadedAt) }
+    }
+    var lastChapters by remember(volumeVisit) { mutableStateOf(volumeMemory?.loadedAt) }
+    var retainedChapters by remember(volumeVisit) { mutableStateOf(volumeMemory?.chapters) }
+    var chapterResult by remember(volumeVisit) {
+        mutableStateOf<Result<List<NovelChapter>>?>(volumeMemory?.let { Result.success(it.chapters) })
+    }
+    val offlineVolume = offlineVolumes.firstOrNull { it.id == volumeId }
+    val onlineChapters = chapterResult?.getOrNull() ?: retainedChapters
+    val offlineDirectory = usingOffline || (offlineVolume != null && onlineChapters.isNullOrEmpty())
+    val chapters = if (offlineDirectory) offlineVolume?.chapters.orEmpty() else onlineChapters.orEmpty()
+    val directoryToken = remember(volumeVisit, chapters, offlineDirectory) { Any() }
+    val liveDirectory by rememberUpdatedState(directoryToken)
     // A non-empty online catalogue can still have withdrawn this exact volume or chapter.
-    val readingDirectory = remember(readingTarget, currentKey, onlineDetail, volume?.id, chapterResult, offlineVolumes) {
+    val readingDirectory = remember(readingTarget, currentKey, onlineDetail, volume?.id, onlineChapters, offlineVolumes) {
         val target = readingTarget ?: return@remember null
         if (currentKey != target.book.key) return@remember null
         val online = onlineDetail?.takeIf { it.book.key == target.book.key }?.volumes.orEmpty()
@@ -319,7 +371,7 @@ internal fun NovelWorkspace(
         // Explicit download entry keeps its offline neighbours through every turn.
         // Opening the work directory again opts back into the full source catalogue.
         if (target.origin != NovelReaderOrigin.OFFLINE && onlineIndex >= 0 && volume?.id == target.volumeId) {
-            val rows = chapterResult?.getOrNull().orEmpty()
+            val rows = onlineChapters.orEmpty()
             val index = rows.indexOfFirst { it.id == target.chapter.id }
             if (index >= 0) return@remember NovelReadingDirectory(online, onlineIndex, rows, index, offline = false)
         }
@@ -349,21 +401,20 @@ internal fun NovelWorkspace(
         snapshotFlow { visibleCatalogue === catalogue }.first { it }
         catalogue.fresh(contentCachePreferences(browseContext))
     }
-    LaunchedEffect(active, visit, offlineReader) {
+    LaunchedEffect(active, visit, offlineReader, detailRetry) {
         val work = current?.book ?: return@LaunchedEffect
-        if (!active || offlineReader) return@LaunchedEffect
-        if (services.canReuseDirectory(lastDetail)) return@LaunchedEffect
-        detailResult = novelResult { services.detail(work) }
-        lastDetail = monotonicTimeMillis().takeIf { !detailResult?.getOrNull()?.volumes.isNullOrEmpty() }
-    }
-    LaunchedEffect(currentKey, detail?.volumes, readingTarget != null, libraryReady) {
-        // Only the book page may choose a default volume. The reader owns its exact target.
-        val volumes = detail?.volumes.orEmpty()
-        if (libraryReady && reading == null && volumes.isNotEmpty() && volumes.none { it.id == volumeId }) {
-            // Initial detail can beat library hydration. An explicit earlier volume selection wins.
-            val latest = services.currentProgress().firstOrNull { it.book.key == currentKey }?.volumeId
-            volumeId = volumes.firstOrNull { it.id == latest }?.id ?: volumes.first().id
+        val memory = directoryMemory ?: return@LaunchedEffect
+        if (!active || offlineReader || services.canReuseDirectory(memory.loadedAt)) return@LaunchedEffect
+        detailResult = null
+        val result = novelResult { services.detail(work) }
+        ensureActive()
+        val next = result.getOrNull()
+        memory.loadedAt = monotonicTimeMillis().takeIf { !next?.volumes.isNullOrEmpty() }
+        if (next != null) {
+            if (next != memory.detail) memory.volumes.clear()
+            memory.detail = next
         }
+        detailResult = result
     }
     LaunchedEffect(active, tab, current == null, library.following) {
         if (active && tab == NovelTab.SHELF && current == null) services.refreshFollowing()
@@ -377,18 +428,37 @@ internal fun NovelWorkspace(
             } finally { remoteFavoriteLoading = false }
         }
     }
-    LaunchedEffect(active, volumeVisit, offlineReader) {
+    LaunchedEffect(active, volumeVisit, offlineReader, chapterRetry) {
         val work = detail?.book ?: return@LaunchedEffect
         val requested = volume ?: return@LaunchedEffect
         if (active && !offlineReader && !usingOffline) {
-            if (services.canReuseDirectory(lastChapters)) return@LaunchedEffect
-            // A cross-volume turn already fetched this exact catalogue. Consume it only once.
             val handed = turnDirectory
             turnDirectory = null
-            chapterResult = if (handed?.volumeId == requested.id) Result.success(handed.chapters)
+            if (handed?.volumeId != requested.id && services.canReuseDirectory(lastChapters)) return@LaunchedEffect
+            chapterResult = null
+            val result = if (handed?.volumeId == requested.id) Result.success(handed.chapters)
                 else novelResult { services.chapters(work, requested) }
-            lastChapters = monotonicTimeMillis().takeIf { !chapterResult?.getOrNull().isNullOrEmpty() }
+            ensureActive()
+            result.getOrNull()?.let { rows ->
+                retainedChapters = rows
+                directoryMemory?.publish(requested, rows)
+            }
+            lastChapters = monotonicTimeMillis().takeIf { !result.getOrNull().isNullOrEmpty() }
+            chapterResult = result
         }
+    }
+    // A shelf update belongs to the specific observation shown. A failed fetch,
+    // offline fallback or a direct jump into an older chapter must not consume it.
+    LaunchedEffect(visit, active, readingTarget, detailResult, chapterResult, offlineDirectory) {
+        val update = updateAtEntry ?: return@LaunchedEffect
+        val observed = update.observed ?: return@LaunchedEffect
+        val complete = detailResult?.getOrNull() ?: return@LaunchedEffect
+        if (!active || reading != null || offlineDirectory || chapterResult?.getOrNull().isNullOrEmpty()) return@LaunchedEffect
+        val latest = complete.book.latest.ifBlank {
+            if (volumeId == complete.volumes.lastOrNull()?.id) chapters.lastOrNull()?.title.orEmpty() else ""
+        }
+        if (complete.book.key == observed.key && latest.isNotBlank() && latest == observed.latest)
+            services.acknowledgeUpdate(update)
     }
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val opened = documentResult?.getOrNull()
@@ -431,7 +501,7 @@ internal fun NovelWorkspace(
 
     fun openBook(book: NovelBook, alternatives: List<NovelBook> = emptyList()) {
         val matching = (listOf(book) + alternatives).distinctBy(NovelBook::key)
-        if (selection?.book?.key != book.key) volumeId = null
+        if (selection?.book?.key != book.key) chosenVolume = null
         val lookupKey = book.key
         // A filtered result carries its complete edition list. Never append excluded sites
         // from another query. Personal entries can still use the most recent cached match.
@@ -439,7 +509,6 @@ internal fun NovelWorkspace(
             catalogues.values.toList().asReversed().firstNotNullOfOrNull { it.groupFor(lookupKey) }.orEmpty()
         selection = NovelSelection(book, (matching + known).distinctBy(NovelBook::key))
         sourceSheetOwner = null
-        services.acknowledgeUpdate(book.key)
         reading = null
     }
 
@@ -448,7 +517,7 @@ internal fun NovelWorkspace(
         val source = origin ?: reading?.takeIf { it.book.key == book.key }?.origin
             ?: if (selection?.book?.key == book.key) NovelReaderOrigin.DIRECTORY else NovelReaderOrigin.LIST
         if (selection?.book?.key != book.key) openBook(book)
-        volumeId = volumeKey
+        chosenVolume = volumeKey
         directoryTarget = null
         reading = NovelReadingTarget(book, volumeKey, chapter, position, source)
     }
@@ -465,7 +534,7 @@ internal fun NovelWorkspace(
 
     fun leaveBook() {
         selection = null
-        volumeId = null
+        chosenVolume = null
         personalSheet = bookOriginSheet
         bookOriginSheet = null
     }
@@ -517,7 +586,7 @@ internal fun NovelWorkspace(
     val destinationReady = !pendingDestination && searchRequest == consumedSearch
     val findAvailable = when {
         reading != null -> opened != null && !needsRestart
-        selection != null -> detail != null
+        selection != null -> volumeId != null && chapters.isNotEmpty()
         else -> tab.feed == null && personalSheet == null && !importing
     }
     SideEffect {
@@ -674,7 +743,7 @@ internal fun NovelWorkspace(
         pendingTurn = null
         result.onSuccess { next ->
             turnDirectory = fetched
-            volumeId = next.volumeId
+            chosenVolume = next.volumeId
             reading = next
         }.onFailure { problem = it.novelMessage("相邻章节加载失败") }
     }
@@ -749,27 +818,52 @@ internal fun NovelWorkspace(
         } else if (current != null) {
             val openSources: (() -> Unit)? = if (current.alternatives.size > 1)
                 ({ sourceSheetOwner = current.book.key }) else null
-            if (detail == null) {
-                NovelWorkStatus(current.book.title, detailResult?.exceptionOrNull()?.novelMessage("作品加载失败"),
-                    onBack = ::goBack, onRetry = { detailRetry++ }, backdrop = bookBackdrop,
-                    onOpenSources = openSources)
-            } else saveable.SaveableStateProvider("detail/" + detail.book.sourceId + "/" + detail.book.id) {
+            if (detail != null) saveable.SaveableStateProvider("detail/" + detail.book.sourceId + "/" + detail.book.id) {
                 val resume = resumableBooks[detail.book.key]
-                val workTransfers = remember(transfers, detail.book.key) { transfers.filterKeys { it.book == detail.book.key } }
-                val offline = remember(library.downloads, detail.book.key) {
-                    library.downloads.asSequence().filter { it.book.key == detail.book.key }.mapTo(mutableSetOf()) { it.chapter.id }
+                val workTransfers = remember(transfers, detail.book.key, volumeId) {
+                    transfers.filter { (key, task) -> key.book == detail.book.key && task.volumeId == volumeId }
                 }
+                val offline = remember(library.downloads, detail.book.key, volumeId) {
+                    library.downloads.asSequence().filter { it.book.key == detail.book.key && it.volumeId == volumeId }
+                        .mapTo(mutableSetOf()) { it.chapter.id }
+                }
+                val chapterPositions = remember(detail.book.key, volumeId, library.chapterProgress, recent, library.readUnavailable) {
+                    if (volumeId == null || library.readUnavailable) emptyMap() else services.readingSnapshot().chapterProgress
+                        .asSequence().filter { it.book.key == detail.book.key && it.volumeId == volumeId && it.blockIndex >= 0 }
+                        .associate { it.chapter.id to it.blockIndex }
+                }
+                val intent = chosenVolume
+                fun ownsDirectory() = activeNow && selection === current && reading == null &&
+                    liveDirectory === directoryToken && chosenVolume == intent
+                val directoryRows = remember(directoryToken) { chapters.associateBy(NovelChapter::id) }
+                fun ownsChapter(chapter: NovelChapter) = ownsDirectory() && directoryRows[chapter.id] == chapter
+                // Provider detail responses sometimes omit the artwork and byline already
+                // present on the search result. Keep them for display only, never as locators.
+                val displayDetail = remember(detail, current.book) {
+                    val book = detail.book
+                    val seed = current.book
+                    detail.copy(book = book.copy(
+                        title = book.title.ifBlank { seed.title }, author = book.author.ifBlank { seed.author },
+                        cover = book.cover.ifBlank { seed.cover }, summary = book.summary.ifBlank { seed.summary },
+                        latest = book.latest.ifBlank { seed.latest }, updated = book.updated.ifBlank { seed.updated },
+                    ))
+                }
+                val detailError = detailResult?.exceptionOrNull()?.novelMessage("作品加载失败")
+                val volumeError = chapterResult?.exceptionOrNull()?.novelMessage("目录加载失败")
+                val pendingDetail = detailResult == null || (!libraryReady && volume == null)
+                val pendingRows = !usingOffline && volume != null && chapterResult == null
                 val local = detail.book.sourceId == services.local.id
                 NovelDetailPane(
-                    detail = detail, sourceCount = current.alternatives.size, openVolume = volumeId, chapters = chapters,
-                    chapterLoading = volume != null && !offlineDirectory && chapterResult == null,
-                    directoryRefreshPending = offlineDirectory &&
-                        (if (usingOffline) detailResult == null else chapterResult == null),
-                    chapterError = chapterResult?.exceptionOrNull()?.novelMessage("目录加载失败")?.takeUnless { offlineDirectory },
-                    offlineDirectory = offlineDirectory,
+                    detail = displayDetail, sourceCount = current.alternatives.size, openVolume = volumeId, chapters = chapters,
+                    chapterLoading = chapters.isEmpty() && (pendingDetail || pendingRows),
+                    directoryRefreshPending = pendingDetail || pendingRows,
+                    chapterError = (detailError ?: volumeError)?.takeIf { chapters.isEmpty() },
+                    refreshError = (detailError ?: volumeError)?.takeIf { chapters.isNotEmpty() && !offlineDirectory },
+                    chapterPositions = chapterPositions,
+                    offlineDirectory = offlineDirectory, offlineVolumesOnly = usingOffline,
                     onRetryDirectory = when {
-                        usingOffline && detailResult != null -> ({ detailRetry += 1 })
-                        !usingOffline && offlineDirectory && chapterResult != null -> ({ chapterRetry += 1 })
+                        detailError != null || usingOffline && detailResult != null -> ({ detailRetry += 1 })
+                        volumeError != null || !usingOffline && offlineDirectory && chapterResult != null -> ({ chapterRetry += 1 })
                         else -> null
                     },
                     saved = library.saved.any { it.key == detail.book.key }, following = detail.book.key in library.following,
@@ -781,15 +875,26 @@ internal fun NovelWorkspace(
                     sourceSheetOpen = sourceSheetOwner == current.book.key,
                     canRestoreFocus = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
                         discussion == null && trackingBook == null && personalSheet == null && problem == null,
-                    onVolume = {
-                        if (volumeId == it) chapterRetry++ else volumeId = it
+                    onVolume = { next ->
+                        if (ownsDirectory() && detail.volumes.any { it.id == next }) {
+                            chosenVolume = next
+                            if (directoryTarget?.first != next) directoryTarget = null
+                        }
                     },
-                    onRead = { chapter -> volumeId?.let { read(detail.book, it, chapter) } },
-                    onResume = { resumeBook(detail.book.key, resume) },
-                    onRestart = { chapter -> volumeId?.let { read(detail.book, it, chapter, position = 0) } },
+                    onRead = { chapter ->
+                        if (volumeId != null && ownsChapter(chapter)) read(detail.book, volumeId, chapter)
+                    },
+                    onResume = { if (ownsDirectory()) resumeBook(detail.book.key, resume) },
+                    onRestart = { chapter ->
+                        if (volumeId != null && ownsChapter(chapter)) read(detail.book, volumeId, chapter, position = 0)
+                    },
                     directoryChapter = directoryTarget?.takeIf { it.first == volumeId }?.second,
                     onDirectoryLocated = { directoryTarget = null },
-                    onDownload = { chapter -> volumeId?.let { requestDownload(detail.book, it, chapter) } },
+                    onDownload = { chapter ->
+                        val key = NovelChapterKey(detail.book.key, chapter.id)
+                        if (volumeId != null && ownsChapter(chapter) && workTransfers[key] === services.downloads.value[key])
+                            requestDownload(detail.book, volumeId, chapter)
+                    },
                     onSave = { runWork("无法保存书架") {
                         services.library.setSaved(detail.book, library.saved.none { it.key == detail.book.key })
                     } },
@@ -813,15 +918,21 @@ internal fun NovelWorkspace(
                     onOpenComments = if (detail.book.sourceId == "copy" && detail.book.remoteUuid.isNotBlank()) ({
                         discussion = detail.book
                     }) else null,
-                    onOpenTracking = { trackingBook = detail.book },
+                    onOpenTracking = if (volume == null) null else ({ trackingBook = detail.book }),
                     findRequest = findRequest,
                     sourceLabel = services::label,
-                    onRetryVolume = { chapterRetry++ },
+                    onRetryVolume = {
+                        if (ownsDirectory()) {
+                            if (detailError != null || detail.volumes.isEmpty()) detailRetry++ else chapterRetry++
+                        }
+                    },
                     downloadErrors = workTransfers.mapNotNull { (key, job) ->
                         (job.error ?: "下载已暂停".takeIf { job.status == NovelDownloadStatus.PAUSED })?.let { key.chapterId to it }
                     }.toMap(),
                     onDownloadVolume = if (local) null else ({ requested ->
-                        volumeId?.let { id -> queueChapters(detail.book, id, requested) }
+                        if (volumeId != null && !offlineDirectory && ownsDirectory() && requested.isNotEmpty() &&
+                            requested.all { directoryRows[it.id] == it })
+                            queueChapters(detail.book, volumeId, requested)
                     }),
                 )
             }
@@ -1036,14 +1147,8 @@ private fun NovelWorkStatus(
     onBack: () -> Unit,
     onRetry: () -> Unit,
     backdrop: HazeState = rememberHazeState(),
-    onOpenSources: (() -> Unit)? = null,
     actionLabel: String = "重试",
 ) {
-    val actions: (@Composable () -> Unit)? = if (onOpenSources != null) ({
-        MotionIconButton(onOpenSources, Modifier.size(44.dp), tooltip = "切换阅读来源") {
-            Icon(Icons.Outlined.Tune, "切换阅读来源")
-        }
-    }) else null
     Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitContentInsets()).padding(16.dp)) {
         PageTitleHeader(title, backdrop, navigation = {
             MotionIconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
@@ -1051,7 +1156,7 @@ private fun NovelWorkStatus(
             }
         }, summary = {
             Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }, actions = actions)
+        })
         Box(Modifier.fillMaxSize().mangaHazeSource(backdrop), contentAlignment = Alignment.Center) {
             if (error == null) QuietLoading("正在载入轻小说")
             else EmptyMessage("轻小说暂时无法打开", error, actionLabel, onRetry)

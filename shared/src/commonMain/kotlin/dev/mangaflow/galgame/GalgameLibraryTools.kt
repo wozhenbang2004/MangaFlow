@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -262,23 +263,35 @@ private fun GalLibraryTransferTools(library: GalGameLibrary, enabled: Boolean) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun GalLibraryRecordControls(game: GalGame, library: GalGameLibrary, enabled: Boolean = true) {
+internal fun GalLibraryRecordControls(
+    game: GalGame, library: GalGameLibrary, enabled: Boolean = true,
+    onChanges: ((changed: Boolean, saving: Boolean) -> Unit)? = null,
+) {
     val scope = rememberCoroutineScope()
-    var open by remember(game.id) { mutableStateOf(false) }
-    var status by remember(game.id, open) { mutableStateOf(game.playStatus) }
-    var tags by remember(game.id, open) { mutableStateOf(game.customTags.joinToString("，")) }
-    var notes by remember(game.id, open) { mutableStateOf(game.notes) }
-    var score by remember(game.id, open) { mutableStateOf(game.personalScore) }
-    var hidden by remember(game.id, open) { mutableStateOf(game.hidden) }
-    var locks by remember(game.id, open) { mutableStateOf(game.lockedMetadata) }
+    var editingRecord by remember(game.id) { mutableStateOf(false) }
+    var status by remember(game.id, editingRecord) { mutableStateOf(game.playStatus) }
+    var tags by remember(game.id, editingRecord) { mutableStateOf(game.customTags.joinToString("，")) }
+    var notes by remember(game.id, editingRecord) { mutableStateOf(game.notes) }
+    var score by remember(game.id, editingRecord) { mutableStateOf(game.personalScore) }
+    var hidden by remember(game.id, editingRecord) { mutableStateOf(game.hidden) }
+    var locks by remember(game.id, editingRecord) { mutableStateOf(game.lockedMetadata) }
     var busy by remember(game.id) { mutableStateOf(false) }
     val allowed = enabled && !busy
+    var discard by remember(game.id) { mutableStateOf(false) }
+    val normalizedTags = remember(tags) { normalizedGalTags(tags.split(galTagSeparators)) }
+    val changed = editingRecord && (status != game.playStatus || normalizedTags != game.customTags || notes != game.notes ||
+        score != game.personalScore || hidden != game.hidden || locks != game.lockedMetadata)
+    if (onChanges != null) SideEffect { onChanges(changed, busy) }
+    if (discard) GalDiscardChanges("游玩记录", onCancel = { discard = false }, onDiscard = {
+        discard = false
+        editingRecord = false
+    })
     Spacer(Modifier.height(6.dp))
-    MotionTextButton(onClick = { open = !open }, enabled = allowed) {
-        Text(if (open) "收起游玩记录" else "游玩记录 · ${game.playStatus.title}" +
+    MotionTextButton(onClick = { if (changed) discard = true else editingRecord = !editingRecord }, enabled = allowed) {
+        Text(if (editingRecord) "收起游玩记录" else "游玩记录 · ${game.playStatus.title}" +
             (game.personalScore?.let { " · $it/10" } ?: "") + if (game.hidden) " · 已隐藏" else "")
     }
-    if (!open) return
+    if (!editingRecord) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         GalLibraryMenu(status, GalPlayStatus.entries, { "状态 · ${it.title}" }, allowed) { status = it }
         GalLibraryMenu(score, listOf<Int?>(null) + (1..10).toList(), { it?.let { value -> "评分 · $value/10" } ?: "未评分" }, allowed) {
@@ -286,7 +299,6 @@ internal fun GalLibraryRecordControls(game: GalGame, library: GalGameLibrary, en
         }
         MotionCheckOption("隐藏此游戏", hidden, allowed) { hidden = it }
     }
-    val normalizedTags = normalizedGalTags(tags.split(galTagSeparators))
     MangaFormField(tags, { tags = it.take(1_300) }, label = { Text("标签，用逗号分隔") }, enabled = allowed,
         singleLine = true, modifier = Modifier.fillMaxWidth())
     MangaFormField(notes, { notes = it.take(GAL_MAX_NOTES_LENGTH) }, label = { Text("游玩备注") }, enabled = allowed,
@@ -299,14 +311,12 @@ internal fun GalLibraryRecordControls(game: GalGame, library: GalGameLibrary, en
             }
         }
     }
-    val changed = status != game.playStatus || normalizedTags != game.customTags || notes != game.notes ||
-        score != game.personalScore || hidden != game.hidden || locks != game.lockedMetadata
     MotionButton(onClick = {
         busy = true
         scope.launch {
             try {
                 library.updatePlayRecord(game.id, status, normalizedTags, notes, score, hidden, locks)
-                open = false
+                editingRecord = false
                 PlatformNotices.show("游玩记录已保存。")
             } catch (cancelled: CancellationException) {
                 throw cancelled

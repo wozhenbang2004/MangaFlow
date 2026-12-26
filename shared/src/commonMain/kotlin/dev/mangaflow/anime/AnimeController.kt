@@ -402,7 +402,6 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private val sourceSearchJobs = mutableMapOf<String, Job>()
     private val sourceSearchRequests = mutableMapOf<String, Long>()
     private var sourceSearchSequence = 0L
-    private var sourceQuery = ""
     private var foreground = true
     private var applicationForeground = true
     private var resolvingSourceId: String? = null
@@ -1537,10 +1536,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun stageSearchCandidates(subjectId: String, candidates: List<AnimeSourceTitle>) {
         if (mutableState.value.detail?.subject?.id != subjectId) return
         val current = currentVideoCandidates(candidates)
-        sourceQuery = mutableState.value.detail?.subject?.title.orEmpty()
-        mutableState.update { state -> state.copy(sourceResults = current.groupBy { it.sourceId }.map { (id, items) ->
+        ++searchGeneration
+        sourceSearchJobs.values.forEach { it.cancel() }
+        sourceSearchJobs.clear()
+        val results = current.groupBy { it.sourceId }.map { (id, items) ->
             AnimeSourceResult(id, sources.provider(id)?.name ?: id, items.distinctBy { it.id to it.url })
-        }) }
+        }
+        mutableState.update { state ->
+            state.copy(sourceSearchTerm = state.detail?.subject?.title.orEmpty().trim(), sourceResults = results)
+        }
     }
 
     fun resume(subjectId: String) {
@@ -2013,7 +2017,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             groupSourceCandidates = candidates, associationChoices = emptyMap(),
             nativeMetadataSearch = null, nativeMetadataError = null,
             detailFromCache = visitedDetail != null, related = visitedRelated.copy(loading = false),
-            sourceCatalogs = emptyList(), sourceResults = emptyList(), episodeOptions = emptyMap(),
+            sourceCatalogs = emptyList(), sourceSearchTerm = "", sourceResults = emptyList(), episodeOptions = emptyMap(),
             sourceBindings = onlineBindings(library.state.value, subject.id),
             sourceCatalogErrors = emptyMap(),
             previewCatalog = null, previewLoading = false, sourceError = null, selectedEpisodeId = null,
@@ -3164,7 +3168,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             episodeProgress = refreshCatalogueLegacyOffsets(it, null), nativeMetadataSearch = null, nativeMetadataError = null,
             detailScores = emptyList(), detailScoreChecks = emptyMap(),
             groupSourceCandidates = emptyList(), associationChoices = emptyMap(),
-            sourceResults = emptyList(), sourceCatalogs = emptyList(), episodeOptions = emptyMap(),
+            sourceSearchTerm = "", sourceResults = emptyList(), sourceCatalogs = emptyList(), episodeOptions = emptyMap(),
             previewCatalog = null, previewLoading = false, sourceError = null, preferredSourceId = null,
             sourceGroups = emptyMap(), sourceBindings = emptyList(), sourceCatalogErrors = emptyMap(),
             related = AnimeRelatedState(), detailFromCache = false) }
@@ -3187,17 +3191,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (mutableState.value.detail == null) return
         val keyword = query.trim()
         if (keyword.isBlank()) return
-        val sameQuery = keyword == sourceQuery
+        val sameQuery = keyword == mutableState.value.sourceSearchTerm
         if (!sameQuery) {
             ++searchGeneration
-            sourceQuery = keyword
             sourceJob?.cancel()
             sourceSearchJobs.values.forEach { it.cancel() }
             sourceSearchJobs.clear()
         }
         val enabled = sources.providers
         val retained = if (sameQuery) mutableState.value.sourceResults.associateBy { it.providerId } else emptyMap()
-        mutableState.update { it.copy(sourceError = null, sourceResults =
+        mutableState.update { it.copy(sourceError = null, sourceSearchTerm = keyword, sourceResults =
             enabled.map { source -> retained[source.id] ?: AnimeSourceResult(source.id, source.name) }) }
         enabled.forEach { requestSourceSearch(it.id, append = false) }
     }
@@ -3208,20 +3211,20 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private fun requestSourceSearch(sourceId: String, append: Boolean, forceRefresh: Boolean = false) {
         val detail = mutableState.value.detail ?: return
         val provider = sources.provider(sourceId) ?: return
-        if (sourceQuery.isBlank()) sourceQuery = detail.subject.title
-        val previous = mutableState.value.sourceResults.firstOrNull { it.providerId == sourceId }
-            ?: AnimeSourceResult(sourceId, provider.name)
+        val keyword = mutableState.value.sourceSearchTerm.ifBlank { detail.subject.title.trim() }
+        if (keyword.isBlank()) return
+        val existing = mutableState.value.sourceResults.firstOrNull { it.providerId == sourceId }
+        val previous = existing ?: AnimeSourceResult(sourceId, provider.name)
         if (sourceSearchJobs[sourceId]?.isActive == true || append && !previous.hasMore) return
         val page = if (append) previous.page + 1 else 1
-        val keyword = sourceQuery
         val owner = detailGeneration
         val generation = searchGeneration
         val epoch = library.state.value.restoreEpoch
         val request = ++sourceSearchSequence
         sourceSearchRequests[sourceId] = request
         sourceSearchJobs.remove(sourceId)?.cancel()
-        if (mutableState.value.sourceResults.none { it.providerId == sourceId }) mutableState.update {
-            it.copy(sourceResults = it.sourceResults + previous)
+        if (mutableState.value.sourceSearchTerm.isBlank() || existing == null) mutableState.update {
+            it.copy(sourceSearchTerm = keyword, sourceResults = if (existing == null) it.sourceResults + previous else it.sourceResults)
         }
         updateSourceResult(previous.copy(loading = !append, loadingMore = append, error = null))
         sourceSearchJobs[sourceId] = scope.launch {
@@ -3939,25 +3942,55 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (detail.ownsResumeEpisode(episode.subjectId, episode.id)) playEpisode(episode.id, onlineOnly = true)
     }
 
+    /** Validate the visible target before lifting a pin, clearing a resolution or bringing the player forward. */
+    internal fun playAutomaticFromPicker(episode: AnimeEpisode, visit: Pair<Long, Long>,
+        fromContinuation: Boolean, keepSource: String?): Boolean {
+        val detail = sourceChoiceDetail(episode.subjectId, visit) ?: return false
+        if (!detail.ownsResumeEpisode(episode.subjectId, episode.id) ||
+            fromContinuation && continuationEpisode(episode.subjectId)?.id != episode.id) {
+            notice("播放目标已变化，请重新选择剧集。")
+            return false
+        }
+        if (episodeAvailability(episode.id) == AnimeEpisodeAvailability.UPCOMING) {
+            notice("本集尚未放送，请选择其他剧集。")
+            return false
+        }
+        val keepPlaying = keepSource != null && isPlayingVideoFromSource(episode.subjectId, episode.id, keepSource)
+        if (!useAutomaticPlaybackSource(episode.subjectId, visit)) return false
+        if (!keepPlaying) {
+            dismissNotice()
+            restoreFullPlayback()
+            playAutomaticOnline(episode)
+        }
+        return true
+    }
+
     fun play(episodeId: String, option: AnimeEpisodeOption? = null) {
         if (option == null) {
             restoreFullPlayback()
             playEpisode(episodeId)
             return
         }
-        val detail = mutableState.value.detail ?: return
+        val subjectId = mutableState.value.detail?.subject?.id ?: return
+        playSelectedLine(subjectId, episodeId, option)
+    }
+
+    internal fun playSelectedLine(subjectId: String, episodeId: String, option: AnimeEpisodeOption): Boolean {
+        val detail = mutableState.value.detail?.takeIf { it.ownsResumeEpisode(subjectId, episodeId) } ?: return false
         val line = currentPlaybackLine(episodeId, option)?.takeIf { canAttemptPlaybackLine(episodeId, it) }
         if (line == null) {
-            notice("所选线路已变化，请从来源面板重新选择。")
-            return
+            notice("所选线路已变化，请重新选择。")
+            return false
         }
+        dismissNotice()
         restoreFullPlayback()
         changePlaybackSourcePreference(detail.subject, line.sourceId)
         val previous = rollback?.takeIf {
             it.playback.localMedia == null && it.playback.episode.id == episodeId && samePlaybackLine(it.playback.option, line)
         }
-        if (previous != null && tryRestorePreviousPlayback(previous, onStale = { playEpisode(episodeId, line) })) return
+        if (previous != null && tryRestorePreviousPlayback(previous, onStale = { playEpisode(episodeId, line) })) return true
         playEpisode(episodeId, line)
+        return true
     }
 
     internal fun playFromSource(episodeId: String, sourceId: String, subjectId: String): Boolean {
@@ -8887,7 +8920,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     nativeMetadataSearch = null, nativeMetadataError = null,
                     detailScores = emptyList(), detailScoreChecks = emptyMap(),
                     groupSourceCandidates = emptyList(), associationChoices = emptyMap(),
-                    detailFromCache = cached != null, related = AnimeRelatedState(), sourceResults = emptyList(),
+                    detailFromCache = cached != null, related = AnimeRelatedState(), sourceSearchTerm = "", sourceResults = emptyList(),
                     sourceCatalogs = emptyList(), sourceBindings = emptyList(), sourceCatalogErrors = emptyMap(),
                     episodeOptions = emptyMap(), previewCatalog = null, previewLoading = false,
                     preferredSourceId = null, sourceGroups = emptyMap()) }

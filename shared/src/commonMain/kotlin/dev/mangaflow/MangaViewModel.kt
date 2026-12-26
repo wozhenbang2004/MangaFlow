@@ -3065,24 +3065,38 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         _detail.value = null
     }
 
-    fun readChapter(chapter: Chapter) {
+    fun readChapter(chapter: Chapter) = openCatalogChapter(chapter.id)
+
+    fun restartChapter(chapter: Chapter) = openCatalogChapter(chapter.id, startAtBeginning = true)
+
+    internal fun continueFromDetail(progress: ReadingProgress) {
         val current = _detail.value ?: return
+        if (current.manga.id != progress.manga.id) return
         val chapters = current.detail?.chapters ?: downloadedChapters(current.manga.id)
-        if (findSourceChapter(chapters, chapter.id) == null) return
-        val needsCatalog = current.loading || current.error != null || current.detail == null ||
-            current.manga.sourceUrl != LOCAL_SOURCE_URL && !repository.isCatalogFresh(current.manga.id)
-        beginReading(ReadingSession(current.manga, selectedChapters(chapters, chapter), chapter.id, chaptersLoading = needsCatalog))
-        if (needsCatalog) loadReadingCatalog()
+        // A saved edition outside this catalogue still needs the history recovery path.
+        if (findSourceChapter(chapters, progress.chapterId) == null) continueReading(progress)
+        else openCatalogChapter(progress.chapterId)
     }
 
-    fun restartChapter(chapter: Chapter) {
+    internal fun readCatalogDownload(entry: DownloadEntry, startAtBeginning: Boolean) {
+        val current = _detail.value ?: return
+        if (current.manga.id != entry.manga.id) return
+        val target = DownloadedMangaReadTarget(entry, DownloadedMangaReadChoice.Original)
+        if (downloads.mangaEntries(current.manga.id).none(target::matches)) {
+            viewModelScope.launch { messages.send("下载已变化，请重新选择这一章。") }
+            return
+        }
+        openCatalogChapter(entry.chapter.id, startAtBeginning)
+    }
+
+    private fun openCatalogChapter(chapterId: String, startAtBeginning: Boolean = false) {
         val current = _detail.value ?: return
         val chapters = current.detail?.chapters ?: downloadedChapters(current.manga.id)
-        if (chapters.none { it.id == chapter.id }) return
+        val selected = findSourceChapter(chapters, chapterId) ?: return
         val needsCatalog = current.loading || current.error != null || current.detail == null ||
             current.manga.sourceUrl != LOCAL_SOURCE_URL && !repository.isCatalogFresh(current.manga.id)
-        beginReading(ReadingSession(current.manga, chapters, chapter.id,
-            chaptersLoading = needsCatalog, startAtBeginning = true))
+        beginReading(ReadingSession(current.manga, selectedChapters(chapters, selected), selected.id,
+            chaptersLoading = needsCatalog, startAtBeginning = startAtBeginning))
         if (needsCatalog) loadReadingCatalog()
     }
 

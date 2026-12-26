@@ -265,9 +265,11 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         }
     }
 
-    fun acknowledgeUpdate(key: NovelBookKey) {
+    fun acknowledgeUpdate(observation: NovelFollowResult) {
+        val key = observation.observed?.key ?: return
         mutableFollowing.update { current ->
             val result = current[key] ?: return@update current
+            if (result !== observation || !result.updated) return@update current
             current + (key to result.copy(updated = false))
         }
     }

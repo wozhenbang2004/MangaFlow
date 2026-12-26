@@ -117,7 +117,10 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.sceneArrival
+import dev.mangaflow.ui.KeepSearchSceneStable
 import dev.mangaflow.ui.screenFitContentInsets
+import dev.mangaflow.ui.screenFitSceneInsets
+import dev.mangaflow.ui.searchKeyboardVisible
 import dev.mangaflow.ui.useLandscapeDestinationTabs
 import kotlin.math.roundToInt
 
@@ -162,6 +165,12 @@ internal class GalWorkVisitState {
     var choice by mutableStateOf<GalOnlineGame?>(null)
     var details by mutableStateOf<Map<String, GalOnlineGame>>(emptyMap())
     var completed by mutableStateOf<Set<String>>(emptySet())
+    // Visit-local catalogue metadata only. Resolved downloads, passwords and entered text stay
+    // with their current operation and never enter the saved navigation state.
+    val releases = linkedMapOf<String, GalReleasePage>()
+    var findingSources by mutableStateOf(false)
+    var sourceMatches by mutableStateOf<Map<GalSource, GalRelatedResults>>(emptyMap())
+    var matchIdentity by mutableStateOf<GalSourceIdentity?>(null)
 }
 
 @Composable
@@ -180,6 +189,9 @@ internal fun GalWorkDetailLayout(
     secondary: @Composable (asMenu: Boolean, editionsVisible: Boolean) -> Unit,
     body: @Composable () -> Unit,
 ) {
+    // A software keyboard must never turn a portrait detail into a closed landscape panel.
+    KeepSearchSceneStable(active)
+    val typing = active && searchKeyboardVisible()
     var paneChoice by rememberSaveable(visitId) { mutableStateOf<Boolean?>(null) }
     // Keep one arrival across the narrow/wide layout breakpoint and tab changes.
     val entrance = rememberSceneArrival(visitId, active)
@@ -206,7 +218,7 @@ internal fun GalWorkDetailLayout(
     Surface(modifier.fillMaxSize().motionInputGate(active), color = DetailSceneNight) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val insets = screenFitContentInsets()
-            val padding = insets.asPaddingValues()
+            val padding = screenFitSceneInsets().asPaddingValues()
             val direction = LocalLayoutDirection.current
             val startInset = padding.calculateStartPadding(direction)
             val usableWidth = (maxWidth - startInset - padding.calculateEndPadding(direction)).coerceAtLeast(0.dp)
@@ -340,9 +352,11 @@ internal fun GalWorkDetailLayout(
                                     placeSecondary(true, tab == GalDetailTab.EDITIONS)
                                 }
                             }
-                            GalDetailScene(game, compact, short || narrow || reading, showMetadata, edge,
-                    modifier = Modifier.fillMaxWidth().height(sceneHeight).sceneArrival(entrance, 0, 5.dp)) {
-                    Row(Modifier.sceneArrival(entrance, 2, 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            // Give the active editor the full remaining height. The workspace and
+                            // its scroll state stay mounted throughout the IME animation.
+                            if (!typing) GalDetailScene(game, compact, short || narrow || reading, showMetadata, edge,
+                                modifier = Modifier.fillMaxWidth().height(sceneHeight).sceneArrival(entrance, 0, 5.dp)) {
+                                Row(Modifier.sceneArrival(entrance, 2, 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                     placePrimary(tab == GalDetailTab.EDITIONS, openEditions)
                                     if (!narrow) placeSecondary(false, tab == GalDetailTab.EDITIONS)
                                 }

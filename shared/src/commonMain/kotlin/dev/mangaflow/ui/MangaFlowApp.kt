@@ -2723,6 +2723,7 @@ private fun MangaFlowContent(
                                 onRetry = { model.retryDetail(keepLocalDirectory = desktop) },
                                 onToggleFavorite = { model.toggleFavorite(current.state.manga) },
                                 onFavoriteResult = { changed -> model.toggleFavorite(current.state.manga, changed) },
+                                onReadDownloaded = model::readCatalogDownload,
                                 onRead = model::readChapter, onAuthor = { _, name ->
                                     model.closeDetail()
                                     changeSection(Section.DISCOVER)
@@ -2773,7 +2774,7 @@ private fun MangaFlowContent(
                                     tagSearchVisible = true
                                 },
                                 onRestart = model::restartChapter,
-                                onContinue = model::continueReading,
+                                onContinue = model::continueFromDetail,
                                 onDownload = { chapter, route -> onRequestNotifications(); model.downloadChapter(chapter, route) },
                                 onDownloadVariant = { chapter, variant, route ->
                                     onRequestNotifications()
