@@ -1,21 +1,20 @@
 package dev.mangaflow.ui
 
+import androidx.compose.foundation.interaction.FocusInteraction
+import androidx.compose.foundation.interaction.HoverInteraction
+import androidx.compose.foundation.interaction.Interaction
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyGridLayoutInfo
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -35,10 +34,15 @@ import dev.mangaflow.storage.ReadingProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -126,31 +130,45 @@ internal fun mangaCoverIdentity(manga: Manga, repository: MangaRepository): Mang
 internal fun Modifier.browseIntentWarmup(
     manga: Manga, repository: MangaRepository, interaction: MutableInteractionSource, enabled: Boolean = true,
 ): Modifier {
-    if (!enabled || !LocalBrowseWarmupEnabled.current) return this
+    if (!enabled || !LocalBrowseWarmupEnabled.current || manga.sourceId == "local" ||
+        repository !is UnifiedMangaRepository) return this
     val context = LocalMangaContext.current
     val policy = remember(context) { ExperiencePolicyStore.get(context) }
-    val pressed by interaction.collectIsPressedAsState()
-    val hovered by interaction.collectIsHoveredAsState()
-    val focused by interaction.collectIsFocusedAsState()
-    val intent = pressed || hovered || focused
     var attempted by remember(repository, manga.id) { mutableStateOf(false) }
-    LaunchedEffect(repository, manga.id, intent) {
-        if (!intent || attempted || manga.sourceId == "local" || repository !is UnifiedMangaRepository) return@LaunchedEffect
-        // A passing pointer, scroll start or quick tap must not fan out metadata requests.
-        delay(180L)
-        policy.state.map { it.browseWarmup }.distinctUntilChanged().collectLatest { allowed ->
-            if (!allowed || attempted) return@collectLatest
-            try {
-                withTimeoutOrNull(2_500L) {
-                    policy.withBrowseWarmupAdmission(manga.sourceId) {
-                        attempted = true
-                        withContext(Dispatchers.IO) { repository.prewarmDetail(manga.id) }
+    LaunchedEffect(repository, manga.id, interaction, policy) {
+        // Observe all three signals once, outside composition. A press on an already
+        // focused or hovered card does not restart the delay or its admitted job.
+        val contacts = mutableSetOf<Interaction>()
+        var pending: Job? = null
+        interaction.interactions.collect { event ->
+            when (event) {
+                is PressInteraction.Press, is HoverInteraction.Enter, is FocusInteraction.Focus -> contacts.add(event)
+                is PressInteraction.Release -> contacts.remove(event.press)
+                is PressInteraction.Cancel -> contacts.remove(event.press)
+                is HoverInteraction.Exit -> contacts.remove(event.enter)
+                is FocusInteraction.Unfocus -> contacts.remove(event.focus)
+                else -> return@collect
+            }
+            if (contacts.isEmpty()) {
+                pending?.cancel()
+                pending = null
+            } else if (pending == null && !attempted) pending = launch {
+                delay(180L)
+                policy.state.map { it.browseWarmup }.distinctUntilChanged().collectLatest { allowed ->
+                    if (!allowed || attempted) return@collectLatest
+                    try {
+                        withTimeoutOrNull(2_500L) {
+                            policy.withBrowseWarmupAdmission(manga.sourceId) {
+                                attempted = true
+                                withContext(Dispatchers.IO) { repository.prewarmDetail(manga.id) }
+                            }
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        // A speculative catalogue failure never replaces the visible page with an error.
                     }
                 }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                // A speculative catalogue failure never replaces the visible page with an error.
             }
         }
     }
@@ -159,14 +177,7 @@ internal fun Modifier.browseIntentWarmup(
 
 private data class BrowseViewport(val first: Int, val last: Int, val backwards: Boolean)
 
-@Composable
-private fun rememberBrowseIndexes(items: List<Manga>, itemKey: (Manga) -> String): State<Map<String, Int>> =
-    remember(items, itemKey) {
-        // The settled viewport is only observed while browse warmup is allowed.
-        derivedStateOf {
-            buildMap(items.size) { items.forEachIndexed { index, manga -> put(itemKey(manga), index) } }
-        }
-    }
+private class BrowseCoverIndex(val books: List<Manga>, val offsets: Map<String, Int>)
 
 private inline fun <T> coverViewport(
     visible: List<T>, indexes: Map<String, Int>, backwards: Boolean, key: (T) -> Any,
@@ -187,10 +198,9 @@ internal fun BrowseCoverWarmup(
     itemKey: (Manga) -> String = Manga::id,
 ) {
     if (!active || items.isEmpty()) return
-    val indexes = rememberBrowseIndexes(items, itemKey)
-    BrowseCoverWarmup(items, repository, grid, columns) {
+    BrowseCoverWarmup(items, repository, grid, columns, itemKey, { items }) { indexes ->
         if (grid.isScrollInProgress) null
-        else coverViewport(grid.layoutInfo.visibleItemsInfo, indexes.value, grid.lastScrolledBackward) { it.key }
+        else coverViewport(grid.layoutInfo.visibleItemsInfo, indexes, grid.lastScrolledBackward) { it.key }
     }
 }
 
@@ -200,10 +210,9 @@ internal fun BrowseCoverWarmup(
     itemKey: (Manga) -> String = Manga::id,
 ) {
     if (!active || items.isEmpty()) return
-    val indexes = rememberBrowseIndexes(items, itemKey)
-    BrowseCoverWarmup(items, repository, list, 2) {
+    BrowseCoverWarmup(items, repository, list, 2, itemKey, { items }) { indexes ->
         if (list.isScrollInProgress) null
-        else coverViewport(list.layoutInfo.visibleItemsInfo, indexes.value, list.lastScrolledBackward) { it.key }
+        else coverViewport(list.layoutInfo.visibleItemsInfo, indexes, list.lastScrolledBackward) { it.key }
     }
 }
 
@@ -213,30 +222,43 @@ internal fun HistoryCoverWarmup(
     list: LazyListState, itemKey: (Manga) -> String,
 ) {
     if (!active || groups.isEmpty()) return
-    val covers = remember(groups) {
-        buildList {
-            for (day in groups.values) day.mapTo(this, ReadingProgress::manga)
-        }
+    BrowseCoverWarmup(groups, repository, list, 2, itemKey, {
+        buildList { for (day in groups.values) day.mapTo(this, ReadingProgress::manga) }
+    }) { indexes ->
+        if (list.isScrollInProgress) null
+        else coverViewport(list.layoutInfo.visibleItemsInfo, indexes, list.lastScrolledBackward) { it.key }
     }
-    BrowseCoverWarmup(covers, repository, true, list, itemKey)
 }
 
 /** At most the next row of already-listed covers; this never discovers/fetches other works. */
 @Composable
 private fun BrowseCoverWarmup(
-    items: List<Manga>, repository: MangaRepository, owner: Any, count: Int,
-    viewport: () -> BrowseViewport?,
+    content: Any, repository: MangaRepository, owner: Any, count: Int,
+    itemKey: (Manga) -> String, books: () -> List<Manga>, viewport: (Map<String, Int>) -> BrowseViewport?,
 ) {
     val context = LocalMangaContext.current
     val policy = remember(context) { ExperiencePolicyStore.get(context) }
-    val currentViewport by rememberUpdatedState(viewport)
     val warmed = remember(context, repository, owner) { linkedSetOf<String>() }
-    LaunchedEffect(context, repository, items, owner, count) {
+    LaunchedEffect(context, repository, content, owner, count, itemKey) {
+        var retained: BrowseCoverIndex? = null
         policy.state.map { it.browseWarmup }.distinctUntilChanged().collectLatest { allowed ->
             if (!allowed) return@collectLatest
+            // Keep history flattening and full-list indexing off the UI thread.
+            // Only the settled viewport and its visible keys are read in snapshotFlow.
+            val catalog = retained ?: withContext(Dispatchers.Default) {
+                val items = books()
+                val worker = currentCoroutineContext()
+                BrowseCoverIndex(items, buildMap(items.size) {
+                    items.forEachIndexed { position, manga ->
+                        if (position % 128 == 0) worker.ensureActive()
+                        put(itemKey(manga), position)
+                    }
+                })
+            }.also { retained = it }
+            val items = catalog.books
             var previousFirst: Int? = null
             var wasMoving = false
-            snapshotFlow { currentViewport() }.collectLatest window@{ visible ->
+            snapshotFlow { viewport(catalog.offsets) }.collectLatest window@{ visible ->
                 if (visible == null) {
                     // Cancel pending work on scroll start. Ignore layout publications until it settles.
                     wasMoving = true

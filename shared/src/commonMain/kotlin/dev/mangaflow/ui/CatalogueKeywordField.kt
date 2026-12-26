@@ -28,21 +28,23 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun CatalogueKeywordField(value: String, onChange: (String) -> Unit, hint: String,
-    enabled: Boolean, modifier: Modifier = Modifier) {
+    enabled: Boolean, modifier: Modifier = Modifier, focusRequester: FocusRequester? = null) {
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val requester = remember { FocusRequester() }
+    val requester = focusRequester ?: remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
     val accent = colors.primary
+    val highlighted = focused && enabled
     Row(modifier.fillMaxWidth().heightIn(min = 44.dp)
-        .background(colors.onSurface.copy(alpha = .045f), RoundedCornerShape(12.dp))
-        .desktopFieldFocusLine(focused && enabled, accent).padding(start = 12.dp),
+        .background(if (highlighted) accent.copy(alpha = .075f) else colors.onSurface.copy(alpha = .05f),
+            RoundedCornerShape(10.dp))
+        .desktopFieldFocusLine(highlighted, accent).padding(start = 12.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Outlined.Search, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+        Icon(Icons.Outlined.Search, null, Modifier.size(18.dp), tint = if (highlighted) accent else colors.onSurfaceVariant)
         BasicTextField(value, onValueChange = { if (enabled) onChange(it) }, enabled = enabled, singleLine = true,
             modifier = Modifier.weight(1f).focusRequester(requester).onFocusChanged { focused = it.isFocused }
-                .padding(horizontal = 10.dp, vertical = 12.dp).semantics { contentDescription = hint },
+                .padding(horizontal = 9.dp, vertical = 12.dp).semantics { contentDescription = hint },
             textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
             cursorBrush = SolidColor(accent), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { keyboard?.hide(); focus.clearFocus() }),

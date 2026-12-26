@@ -79,6 +79,7 @@ import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SportsEsports
@@ -162,6 +163,9 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.LocalCutoutRoutes
 import dev.mangaflow.ui.LocalLandscapeDock
 import dev.mangaflow.ui.screenFitContentInsets
+import dev.mangaflow.ui.rememberSearchInputRequest
+import dev.mangaflow.ui.searchKeyboardVisible
+import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.useLandscapeDestinationTabs
 import coil3.compose.AsyncImage
 import coil3.decode.DataSource
@@ -176,6 +180,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.AnchoredActionMenu
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.LocalDesktopExteriorNavigationActive
@@ -308,6 +313,7 @@ internal fun GalgameStage(
     onRefreshSources: (() -> Unit)? = null,
     libraryFilter: GalLibraryFilter = GalLibraryFilter(),
     onLibraryFilter: (GalLibraryFilter) -> Unit = {},
+    statusCounts: Map<GalPlayStatus, Int> = emptyMap(),
 ) {
     var searchOpen by rememberSaveable(view == GalView.DISCOVER) { mutableStateOf(false) }
     var handledSearch by rememberSaveable { mutableStateOf(0) }
@@ -318,6 +324,8 @@ internal fun GalgameStage(
         }
     }
     val showSearch = searchOpen || query.isNotEmpty()
+    val android = platformKind == PlatformKind.ANDROID
+    val imeVisible = android && active && showSearch && searchKeyboardVisible()
     val searchFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -327,7 +335,8 @@ internal fun GalgameStage(
         keyboard?.hide()
         focusManager.clearFocus()
     }
-    BackHandler(enabled = active && showSearch, onBack = closeSearch)
+    // The IME owns the first back. A second back restores the exact gallery or stage.
+    BackHandler(enabled = active && showSearch && !imeVisible, onBack = closeSearch)
 
     val discover = view == GalView.DISCOVER
     val stagePrimary = if (discover) onDetails else onPlay
@@ -456,10 +465,12 @@ internal fun GalgameStage(
 
     BoxWithConstraints(modifier.fillMaxSize().background(GalNight).motionInputGate(active)
         .onKeyEvent { event ->
-            if (!active || !showSearch || event.galShortcut || platformKind != PlatformKind.DESKTOP) false
+            if (!active || !showSearch || event.galShortcut || (!android && platformKind != PlatformKind.DESKTOP)) false
             else when (event.key) {
                 Key.Escape -> {
-                    if (event.type == KeyEventType.KeyUp) closeSearch()
+                    if (event.type == KeyEventType.KeyUp) {
+                        if (imeVisible) keyboard?.hide() else closeSearch()
+                    }
                     true
                 }
                 Key.F6 -> {
@@ -503,7 +514,10 @@ internal fun GalgameStage(
             availableHeight >= 202.dp * typeScale.coerceAtMost(1.5f)
         val desktopPreview = desktopLibrary && !scenic && current != null &&
             availableWidth >= 748.dp + 112.dp * (typeScale - 1f) && availableHeight >= 280.dp
-        val splitCollection = desktopPreview || !desktopLibrary && !scenic && !galleryOpen && landscapeDock && current != null
+        // On a phone keep one results grid and one tap behaviour as the IME opens and closes.
+        val compactSearch = android && showSearch && availableWidth < 900.dp * typeScale
+        val splitCollection = desktopPreview ||
+            !desktopLibrary && !scenic && !galleryOpen && !compactSearch && landscapeDock && current != null
         val selectionDock = collection && !scenic && !splitCollection && !showSearch &&
             current != null && availableHeight >= 480.dp * typeScale.coerceAtMost(1.35f)
         val hasStage = !discoveryFeature && current != null && (scenic || splitCollection && !desktopLibrary)
@@ -547,7 +561,9 @@ internal fun GalgameStage(
         val forward = if (direction == LayoutDirection.Rtl) -1 else 1
         ObserveGalController(enabled) { action ->
             if (showSearch) {
-                if (action == GalControllerAction.BACK) closeSearch()
+                if (action == GalControllerAction.BACK) {
+                    if (imeVisible) keyboard?.hide() else closeSearch()
+                }
                 return@ObserveGalController
             }
             when (action) {
@@ -670,7 +686,7 @@ internal fun GalgameStage(
                 )
             }
             if ((collection || recent) && !loadingLibrary && !showSearch && !short) {
-                GalCollectionRail(view, games.size, libraryFilter, enabled, onLibraryFilter,
+                GalCollectionRail(view, statusCounts, libraryFilter, enabled, onLibraryFilter, scene.takeIf { liveGlass },
                     modifier = Modifier.fillMaxWidth().windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal))
                         .padding(horizontal = side).sceneArrival(stageScene, 1))
             }
@@ -804,7 +820,8 @@ internal fun GalgameStage(
                     }
                 }
                 val placeGrid = remember { movableContentOf<Modifier> { frame -> latestGrid(frame) } }
-                Row(Modifier.weight(1f).fillMaxWidth().then(browseArrival).windowInsetsPadding(safeBottom)) {
+                Row(Modifier.weight(1f).fillMaxWidth().then(browseArrival).windowInsetsPadding(safeBottom)
+                    .dismissSearchKeyboardOnScroll(showSearch && active)) {
                     if (desktopPreview) {
                         placeGrid(Modifier.width(gridWidth).fillMaxHeight())
                         // The roster and selected work scroll independently. Give the launcher first claim
@@ -896,51 +913,73 @@ internal fun GalgameStage(
 
 @Composable
 private fun GalCollectionRail(
-    view: GalView, count: Int, filter: GalLibraryFilter, enabled: Boolean,
-    onChange: (GalLibraryFilter) -> Unit, modifier: Modifier,
+    view: GalView, counts: Map<GalPlayStatus, Int>, filter: GalLibraryFilter, enabled: Boolean,
+    onChange: (GalLibraryFilter) -> Unit, backdrop: HazeState?, modifier: Modifier,
 ) {
+    val states = remember(filter.status) {
+        val quick = listOf(null, GalPlayStatus.WANT_TO_PLAY, GalPlayStatus.PLAYING, GalPlayStatus.COMPLETED)
+        if (filter.status in quick) quick else quick + filter.status
+    }
+    val labels = remember(states) { states.map { it?.title ?: "全部" } }
+    val total = remember(counts) { counts.values.sum() }
+    val totals = remember(states, counts) {
+        states.map { if (it == null) total else counts[it] ?: 0 }
+    }
+    val selected = states.indexOf(filter.status)
     val reset = GalLibraryFilter(sort = filter.sort)
-    Row(modifier.horizontalScroll(rememberScrollState())
-        .background(GalNight.copy(alpha = .91f), RoundedCornerShape(14.dp)).padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("${view.title} · $count 部", color = GalInk, fontWeight = FontWeight.SemiBold,
-            style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() }.padding(end = 4.dp))
-        @Composable
-        fun Option(label: String, selected: Boolean, change: () -> Unit) {
-            MotionTextButton(onClick = change, enabled = enabled,
-                modifier = Modifier.heightIn(min = 44.dp).semantics { stateDescription = if (selected) "已选" else "未选" },
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.textButtonColors(
-                    containerColor = if (selected) GalAccent.copy(alpha = .16f) else GalInk.copy(alpha = .045f),
-                    contentColor = if (selected) GalAccent else GalMuted),
-                contentPadding = PaddingValues(horizontal = 10.dp)) {
-                if (selected) {
-                    Icon(Icons.Outlined.Check, null, Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
+    var sorting by remember(view, enabled) { mutableStateOf(false) }
+    Column(modifier) {
+        BoxWithConstraints(Modifier.fillMaxWidth().background(GalNight.copy(alpha = .92f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 8.dp)) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val wide = maxWidth >= 690.dp * scale
+            val showSort = maxWidth >= 530.dp * scale
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (wide) Text("${view.title} · ${totals[selected]} 部", color = GalInk, fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() }.padding(end = 8.dp))
+                CollectionTabs(labels, selected, { i ->
+                    if (enabled && selected != i) onChange(filter.copy(status = states[i]))
+                }, Modifier.weight(1f), enabled = enabled && !sorting, counts = totals, accent = GalAccent, muted = GalMuted)
+                if (showSort) Text(filter.sort.title, color = GalMuted, style = MaterialTheme.typography.labelMedium)
+                Box {
+                    val label = "游戏排序，当前${filter.sort.title}"
+                    GalStageIcon(label, { sorting = true }, enabled, Modifier.size(44.dp), expanded = sorting) {
+                        Icon(Icons.AutoMirrored.Outlined.Sort, label, Modifier.size(20.dp), tint = GalInk)
+                    }
+                    AnchoredActionMenu(sorting, if (sorting) GalLibrarySort.entries.map { sort ->
+                        ActionMenuEntry(sort.title, selected = filter.sort == sort) {
+                            if (enabled) onChange(filter.copy(sort = sort))
+                        }
+                    } else emptyList(), onDismiss = { sorting = false }, backdrop = backdrop)
                 }
-                Text(label, style = MaterialTheme.typography.labelLarge)
+                // Keep the visible tabs stationary when a status is selected. “全部” clears
+                // the status alone, while the extra action resets other active filters too.
+                if (filter.copy(status = null) != reset) {
+                    GalStageIcon("清除筛选，保留排序", { onChange(reset) }, enabled, Modifier.size(44.dp)) {
+                        Icon(Icons.Outlined.ClearAll, "清除筛选，保留排序", Modifier.size(20.dp), tint = GalInk)
+                    }
+                }
             }
         }
-        if (filter != reset) GalStageIcon("清除筛选", { onChange(reset) }, enabled, Modifier.size(44.dp)) {
-            Icon(Icons.Outlined.ClearAll, "清除筛选", Modifier.size(20.dp), tint = GalInk)
+        // A hidden-only or engine filter must remain visible and individually removable.
+        if (filter.visibility != GalLibraryVisibility.VISIBLE || filter.tag != null || filter.engine != null) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                @Composable
+                fun Applied(label: String, clear: () -> Unit) {
+                    MotionTextButton(clear, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(label, color = GalInk, style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.width(6.dp))
+                        Icon(Icons.Outlined.Close, "清除$label", Modifier.size(15.dp), tint = GalMuted)
+                    }
+                }
+                if (filter.visibility != GalLibraryVisibility.VISIBLE)
+                    Applied(filter.visibility.title) { onChange(filter.copy(visibility = GalLibraryVisibility.VISIBLE)) }
+                filter.tag?.let { Applied(it) { onChange(filter.copy(tag = null)) } }
+                filter.engine?.let { Applied(it.title) { onChange(filter.copy(engine = null)) } }
+            }
         }
-        val status = filter.status ?: GalPlayStatus.PLAYING
-        Option(status.title, filter.status != null) {
-            onChange(filter.copy(status = status.takeIf { filter.status == null }))
-        }
-        val order = if (view == GalView.RECENT) GalLibrarySort.TIME else GalLibrarySort.RECENT
-        Option(order.title, filter.sort == order) {
-            onChange(filter.copy(sort = if (filter.sort == order) GalLibrarySort.DEFAULT else order))
-        }
-        Option(GalLibrarySort.SCORE.title, filter.sort == GalLibrarySort.SCORE) {
-            onChange(filter.copy(sort = if (filter.sort == GalLibrarySort.SCORE) GalLibrarySort.DEFAULT else GalLibrarySort.SCORE))
-        }
-        if (filter.sort != GalLibrarySort.DEFAULT && filter.sort != order && filter.sort != GalLibrarySort.SCORE)
-            Option(filter.sort.title, true) { onChange(filter.copy(sort = GalLibrarySort.DEFAULT)) }
-        if (filter.visibility != GalLibraryVisibility.VISIBLE)
-            Option(filter.visibility.title, true) { onChange(filter.copy(visibility = GalLibraryVisibility.VISIBLE)) }
-        filter.tag?.let { Option(it, true) { onChange(filter.copy(tag = null)) } }
-        filter.engine?.let { Option(it.title, true) { onChange(filter.copy(engine = null)) } }
     }
 }
 
@@ -1034,6 +1073,8 @@ private fun GalStageHeader(
     }
     val input = LocalInputModeManager.current
     var searchHadKeyboardFocus by remember { mutableStateOf(false) }
+    val android = platformKind == PlatformKind.ANDROID
+    var focusPending by rememberSearchInputRequest(showSearch, searchRequest, autofocus = true)
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val iconNavigation = availableWidth < 360.dp * scale && useLandscapeDestinationTabs()
     val tabSize = if (compactLandscape) 12.sp else 14.sp
@@ -1243,7 +1284,7 @@ private fun GalStageHeader(
                                         style = MaterialTheme.typography.labelMedium)
                                     if (showClear) GalStageIcon("清空关键词", {
                                         onQuery("")
-                                        searchFocus.requestFocus()
+                                        if (searchFocus.requestFocus() && android) keyboard?.show()
                                     }, enabled = active, modifier = Modifier.size(44.dp)) {
                                         Icon(Icons.Outlined.ClearAll, "清空关键词", Modifier.size(18.dp), tint = GalInk)
                                     }
@@ -1336,10 +1377,13 @@ private fun GalStageHeader(
     }
     LaunchedEffect(showSearch, active, searchRequest, discover) {
         if (!active) return@LaunchedEffect
-        if (showSearch && !returningToGame) {
+        if (showSearch && !returningToGame && (!android || focusPending)) {
             withFrameNanos { }
             snapshotFlow { window.isWindowFocused }.first { it }
-            runCatching { searchFocus.requestFocus() }
+            if (runCatching { searchFocus.requestFocus() }.getOrDefault(false) && android) {
+                focusPending = false
+                keyboard?.show()
+            }
         } else if (!showSearch && !returningToGame && searchHadKeyboardFocus) {
             searchHadKeyboardFocus = false
             withFrameNanos { }

@@ -24,63 +24,74 @@ import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.motionPress
 
-/** The Android global row groups identity, continuation, site measurements, then source actions. */
+/** Share only the geometry. Each catalogue owns its identity, scores, progress and actions. */
+@Composable
+internal fun CompactSearchWorkLayout(
+    modifier: Modifier, cover: @Composable () -> Unit, identity: @Composable () -> Unit,
+    details: @Composable () -> Unit, actions: @Composable () -> Unit,
+    hasContinuation: Boolean = false, manyActions: Boolean = false,
+) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val available = maxWidth - 86.dp
+        val fullDetails = available < (if (hasContinuation) 244.dp else 172.dp) * scale
+        val fullActions = fullDetails || manyActions && available < 320.dp * scale
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                cover()
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    identity()
+                    if (!fullDetails) details()
+                    if (!fullActions) actions()
+                }
+            }
+            if (fullDetails) details()
+            if (fullActions) actions()
+        }
+    }
+}
+
 @Composable
 internal fun CompactGlobalSearchRow(
     modifier: Modifier, identity: @Composable () -> Unit, cover: @Composable () -> Unit,
     progress: ReadingProgress?, resume: (@Composable () -> Unit)?, resumeSource: String? = null,
     metrics: @Composable () -> Unit, sourceCount: Int, sources: @Composable () -> Unit,
 ) {
-    BoxWithConstraints(modifier.fillMaxWidth()) {
-        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val fullSupplement = maxWidth < 88.dp + 172.dp * scale
-        val showFullSources = fullSupplement || sourceCount > 2
-        val supplement: @Composable () -> Unit = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (progress != null && resume != null) {
-                    val colors = MaterialTheme.colorScheme
-                    Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(12.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            if (resumeSource != null) Text("独立续读 · $resumeSource",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (progress.chapterTitle.isNotBlank())
-                                Text(mangaNumberText(progress.chapterTitle), style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(mangaNumberText(progress.phoneResumeLocation().substringBefore(" · ")),
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                        resume()
-                    }
-                    detailReadingFraction(progress)?.let { fraction ->
-                        Box(Modifier.fillMaxWidth().height(3.dp)
-                            .background(colors.onSurface.copy(alpha = .08f), RoundedCornerShape(2.dp))) {
-                            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight()
-                                .background(colors.primary, RoundedCornerShape(2.dp)))
-                        }
-                    }
-                    }
-                }
-                metrics()
-            }
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                cover()
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { identity() }
-                    if (!fullSupplement && progress == null) supplement()
-                    if (!showFullSources && progress == null) sources()
+    CompactSearchWorkLayout(modifier, cover, identity, details = {
+        if (progress != null && resume != null) SearchReadingPosition(progress, resumeSource, resume)
+        metrics()
+    }, actions = sources, hasContinuation = progress != null && resume != null, manyActions = sourceCount > 2)
+}
+
+@Composable
+private fun SearchReadingPosition(
+    progress: ReadingProgress, resumeSource: String?, resume: @Composable () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val location = progress.phoneResumeLocation(caption = "")
+    val fraction = detailReadingFraction(progress)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.weight(1f).padding(vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            if (!resumeSource.isNullOrBlank()) Text("独立续读 · $resumeSource",
+                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (progress.chapterTitle.isNotBlank())
+                Text(mangaNumberText(progress.chapterTitle), style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(mangaNumberText(location), style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum"), color = colors.onSurfaceVariant)
+                if (fraction != null) Box(Modifier.weight(1f).height(3.dp)
+                    .background(colors.onSurface.copy(alpha = .10f), RoundedCornerShape(2.dp))) {
+                    Box(Modifier.fillMaxWidth(fraction).fillMaxHeight()
+                        .background(colors.primary, RoundedCornerShape(2.dp)))
                 }
             }
-            if (fullSupplement || progress != null) supplement()
-            if (showFullSources || progress != null) sources()
         }
+        resume()
     }
 }
 

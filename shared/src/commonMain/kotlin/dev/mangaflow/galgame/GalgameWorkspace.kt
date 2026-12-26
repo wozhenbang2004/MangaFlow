@@ -647,10 +647,15 @@ internal fun GalgameWorkspace(
         return installed.id
     }
 
-    val sortedLibrary = remember(items, view, libraryFilter) {
-        galLibraryResults(items, view, "", libraryFilter)
+    val baseFilter = libraryFilter.copy(status = null)
+    val sortedLibrary = remember(items, view, baseFilter) {
+        galLibraryResults(items, view, "", baseFilter)
     }
-    val filtered = remember(sortedLibrary, query) { sortedLibrary.filterGalLibraryQuery(query) }
+    val statusCounts = remember(sortedLibrary) { sortedLibrary.groupingBy { it.playStatus }.eachCount() }
+    val selectedLibrary = remember(sortedLibrary, libraryFilter.status) {
+        if (libraryFilter.status == null) sortedLibrary else sortedLibrary.filter { it.playStatus == libraryFilter.status }
+    }
+    val filtered = remember(selectedLibrary, query) { selectedLibrary.filterGalLibraryQuery(query) }
     val sourceHighlights = remember { galSourceHighlights }
     val highlightsBySource = remember(sourceHighlights) { sourceHighlights.groupBy(GalOnlineGame::source) }
     val highlightsByPage = remember(sourceHighlights) {
@@ -913,6 +918,7 @@ internal fun GalgameWorkspace(
             },
             libraryFilter = libraryFilter,
             onLibraryFilter = { libraryFilter = it },
+            statusCounts = statusCounts,
             sourceStatus = when {
                 !discover -> null
                 sourceList.isEmpty() -> "启用来源"

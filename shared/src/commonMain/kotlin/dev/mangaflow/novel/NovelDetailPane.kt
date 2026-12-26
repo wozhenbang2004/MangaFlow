@@ -119,7 +119,8 @@ import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
-import dev.mangaflow.ui.motion.BackHandler
+import dev.mangaflow.ui.SearchLayerBackHandler
+import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalMotionSheetAcceptsCallbacks
@@ -362,12 +363,13 @@ internal fun NovelDetailPane(
         }
     }
     NovelBookBackEffect(sheet != null || searchOpen || filtered, onLayerBackChange, dismissLayer)
-    BackHandler((searchOpen || filtered) && sheet == null && !sourceSheetOpen && canRestoreFocus, dismissLayer)
+    SearchLayerBackHandler((searchOpen || filtered) && sheet == null && !sourceSheetOpen && canRestoreFocus, dismissLayer)
 
     BoxWithConstraints(
         Modifier.fillMaxSize()
             .windowInsetsPadding(screenFitContentInsets())
-            .imePadding().onPreviewKeyEvent { event ->
+            .imePadding().dismissSearchKeyboardOnScroll(searchOpen && canRestoreFocus)
+            .onPreviewKeyEvent { event ->
             if (!desktop || !canRestoreFocus || sheet != null || sourceSheetOpen ||
                 !event.isCtrlPressed || event.key != Key.F) false
             else {

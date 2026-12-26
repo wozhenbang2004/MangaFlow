@@ -8,6 +8,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -59,6 +60,7 @@ internal fun MangaSearchDraft(
     target: SearchTarget, history: MangaSearchHistory, discovery: List<Manga>,
     active: Boolean, maxHeight: Dp, onChoose: (String) -> Unit,
 ) {
+    if (target != SearchTarget.TITLE && target != SearchTarget.AUTHOR) return
     val author = target == SearchTarget.AUTHOR
     val recent = history.terms(target)
     val suggestions = remember(author, recent, discovery) {
@@ -68,13 +70,16 @@ internal fun MangaSearchDraft(
             .map { it.trim() }.filter { it.length in 1..120 && it.lowercase() !in used }
             .distinctBy { it.lowercase() }.take(5).toList()
     }
-    Column(Modifier.fillMaxWidth().heightIn(max = maxHeight)
-        .desktopSearchResultsGroup(active && (recent.isNotEmpty() || suggestions.isNotEmpty()))
-        .verticalScroll(rememberScrollState(), enabled = active)
-        .padding(horizontal = 12.dp, vertical = 8.dp)) {
-        MediaSearchDraft("", recent, suggestions, if (author) "输入漫画作者名。" else "输入漫画名或别名。",
-            if (author) "发现页的作者" else "从发现页找漫画",
-            if (author) "清除作者搜索记录" else "清除漫画搜索记录",
-            active, onChoose, onClear = { history.clear(target) }, onRemove = { history.remove(target, it) })
+    // A scroll position or an in-progress deletion belongs to just one search target.
+    key(target) {
+        Column(Modifier.fillMaxWidth().heightIn(max = maxHeight)
+            .desktopSearchResultsGroup(active && (recent.isNotEmpty() || suggestions.isNotEmpty()))
+            .verticalScroll(rememberScrollState(), enabled = active)
+            .padding(horizontal = 12.dp, vertical = 8.dp)) {
+            MediaSearchDraft("", recent, suggestions, if (author) "输入漫画作者名" else "输入漫画名或别名",
+                if (author) "从发现页找作者" else "从发现页找漫画",
+                if (author) "清除作者搜索记录" else "清除漫画搜索记录",
+                active, onChoose, onClear = { history.clear(target) }, onRemove = { history.remove(target, it) })
+        }
     }
 }

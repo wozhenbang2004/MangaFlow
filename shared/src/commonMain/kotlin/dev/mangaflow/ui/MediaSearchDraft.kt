@@ -1,48 +1,36 @@
 package dev.mangaflow.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.motionPress
 
 internal fun mediaSearchFitsTwoColumns(width: Dp, height: Dp, fontScale: Float): Boolean =
     width >= 760.dp * fontScale && height >= 246.dp * fontScale
@@ -55,90 +43,154 @@ internal fun MediaSearchDraft(
     active: Boolean, onSubmit: (String) -> Unit, onClear: () -> Unit,
     onRemove: ((String) -> Unit)? = null,
 ) {
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-    val wide = maxWidth >= 680.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-    if (wide && term.isEmpty() && recents.isNotEmpty() && suggestions.isNotEmpty()) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-            Column(Modifier.weight(1f)) {
-                MediaSearchTerms("最近搜过", recents, active, onSubmit, clearLabel, onClear, onRemove)
-            }
-            Column(Modifier.weight(1f)) { MediaSearchTerms(discoverLabel, suggestions, active, onSubmit) }
-        }
-    } else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (term.isNotEmpty()) {
-            MotionTextButton(onClick = { onSubmit(term) }, enabled = active,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp), shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp), colors = ButtonDefaults.textButtonColors(
-                    containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .06f),
-                    contentColor = MaterialTheme.colorScheme.onSurface)) {
-                Icon(Icons.Outlined.Search, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("搜索「$term」", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp))
-            }
-        } else if (recents.isEmpty()) {
-            if (hint.isNotBlank()) Text(hint, Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } else {
-            MediaSearchTerms("最近搜过", recents, active, onSubmit, clearLabel, onClear, onRemove)
-        }
-        if (suggestions.isNotEmpty()) MediaSearchTerms(
-            if (term.isEmpty()) discoverLabel else "相关搜索", suggestions, active, onSubmit)
+    val query = term.trim()
+    val recent = if (query.isNotEmpty()) emptyList() else remember(recents) {
+        recents.asSequence().filter(String::isNotBlank).distinctBy { it.lowercase() }.toList()
     }
+    val hints = remember(suggestions, query) {
+        // All three owners already exclude displayed history when selecting discovery hints.
+        suggestions.asSequence().map(String::trim).filter { it.isNotEmpty() && !it.equals(query, true) }
+            .distinctBy { it.lowercase() }.toList()
+    }
+    if (query.isNotEmpty()) {
+        Column(Modifier.fillMaxWidth()) {
+            SearchSuggestion(query, active, onSubmit, submit = true)
+            if (hints.isNotEmpty()) SearchSuggestions("相关搜索", hints, active, onSubmit, query)
+        }
+        return
+    }
+    if (recent.isEmpty() && hints.isEmpty()) {
+        if (hint.isNotBlank()) Text(hint, Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+    val history: @Composable () -> Unit = {
+        if (recent.isNotEmpty()) SearchRecents(recent, clearLabel, active, onSubmit, onClear, onRemove)
+    }
+    val discovery: @Composable () -> Unit = {
+        if (hints.isNotEmpty()) SearchSuggestions(discoverLabel, hints, active, onSubmit)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val wide = maxWidth >= 680.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        if (wide && recent.isNotEmpty() && hints.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                Column(Modifier.weight(1f)) { history() }
+                Column(Modifier.weight(1f)) { discovery() }
+            }
+        } else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            history()
+            discovery()
+        }
     }
 }
 
+@Composable
+private fun SearchSuggestion(
+    value: String, active: Boolean, onSubmit: (String) -> Unit, query: String = "", submit: Boolean = false,
+) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val ink = if (submit) colors.primary else colors.onSurfaceVariant
+    val target = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        .then(if (submit) Modifier.background(colors.primary.copy(alpha = .08f), RoundedCornerShape(10.dp)) else Modifier)
+        .clickable(interactionSource = interaction, indication = null, enabled = active, role = Role.Button,
+            onClickLabel = "搜索$value", onClick = { onSubmit(value) })
+        .motionPress(interaction, active, pressedScale = .985f)
+        .padding(horizontal = 10.dp, vertical = 5.dp)
+    Row(target, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Icon(Icons.Outlined.Search, null, Modifier.size(17.dp), tint = ink)
+        Text(searchMatchText(if (submit) "搜索「$value」" else value, query, colors.primary),
+            Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (submit) FontWeight.SemiBold else FontWeight.Normal,
+            color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (submit) Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = ink)
+    }
+}
+
+@Composable
+private fun SearchSuggestions(
+    title: String, values: List<String>, active: Boolean, onSubmit: (String) -> Unit, query: String = "",
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.heightIn(min = 40.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        for (value in values) key(value) { SearchSuggestion(value, active, onSubmit, query) }
+    }
+}
+
+private const val RecentBatchSize = 6
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MediaSearchTerms(
-    title: String, terms: List<String>, active: Boolean, onSubmit: (String) -> Unit,
-    clearLabel: String = "", onClear: (() -> Unit)? = null, onRemove: ((String) -> Unit)? = null,
+private fun SearchRecents(
+    terms: List<String>, clearLabel: String, active: Boolean, onSubmit: (String) -> Unit,
+    onClear: () -> Unit, onRemove: ((String) -> Unit)?,
 ) {
-    val unique = remember(terms) {
-        terms.asSequence().filter(String::isNotBlank).distinctBy { it.lowercase() }.toList()
-    }
-    var editing by remember(clearLabel) { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val access = LocalPlatformAccessibilityPreferences.current
+    val compact = platformKind == PlatformKind.DESKTOP && !access.touchExploration
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    var editing by remember(clearLabel, active) { mutableStateOf(false) }
+    var confirm by remember(clearLabel, active, terms) { mutableStateOf(false) }
+    var limit by remember(clearLabel) { mutableIntStateOf(RecentBatchSize) }
     val deleting = editing && onRemove != null
-    if (unique.isEmpty()) return
-    Column(Modifier.fillMaxWidth().padding(start = 4.dp)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (onRemove != null) MotionTextButton({ editing = !editing },
-                Modifier.heightIn(min = 44.dp), enabled = active) {
-                Text(if (editing) "完成" else "管理", style = MaterialTheme.typography.labelMedium)
-            }
-            if (onClear != null && (onRemove == null || deleting)) MotionIconButton(onClick = onClear, enabled = active,
-                modifier = Modifier.size(44.dp), tooltip = clearLabel) {
-                Icon(Icons.Outlined.DeleteOutline, clearLabel, Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    @Composable
+    fun Command(text: String, description: String, destructive: Boolean, action: () -> Unit) {
+        MotionTextButton(action, Modifier.heightIn(min = 44.dp).semantics { contentDescription = description },
+            enabled = active, contentPadding = PaddingValues(horizontal = 8.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = if (destructive) colors.error else colors.primary)) {
+            Text(text, style = MaterialTheme.typography.labelMedium)
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.History, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+            Text(if (confirm) "清空记录？" else "最近搜过", Modifier.weight(1f).padding(start = 6.dp).semantics { heading() },
+                style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+            if (confirm) {
+                Command("取消", "取消清空", false) { confirm = false }
+                Command("清空", "确认$clearLabel", true) {
+                    confirm = false
+                    editing = false
+                    onClear()
+                }
+            } else {
+                if (deleting || onRemove == null) Command("清空", clearLabel, true) { confirm = true }
+                if (onRemove != null) Command(if (editing) "完成" else "管理",
+                    if (editing) "结束管理搜索记录" else "管理搜索记录", false) { editing = !editing }
             }
         }
+        // Anime history is persistent and unbounded. Compose the first batch, then expand on request.
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (term in unique) key(term) {
+            itemVerticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 0.dp)) {
+            for (term in terms.take(limit)) key(term) {
                 val interaction = remember { MutableInteractionSource() }
-                val hovered by interaction.collectIsHoveredAsState()
-                val colors = MaterialTheme.colorScheme
-                val emphasized = hovered && active
-                MotionTextButton(onClick = {
-                    if (deleting) onRemove?.invoke(term) else onSubmit(term)
-                }, enabled = active, interactionSource = interaction,
-                    modifier = Modifier.widthIn(max = 240.dp).heightIn(min = 44.dp)
-                        .semantics { if (deleting) contentDescription = "移除记录，$term" },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.textButtonColors(
-                        containerColor = if (emphasized) colors.primary.copy(alpha = .12f) else colors.onSurface.copy(alpha = .045f),
-                        contentColor = if (emphasized) colors.primary else colors.onSurface),
-                    contentPadding = PaddingValues(horizontal = 10.dp)) {
-                    if (deleting) {
-                        Icon(Icons.Outlined.Close, null, Modifier.size(16.dp), tint = colors.error)
-                        Spacer(Modifier.width(6.dp))
+                val target = Modifier.widthIn(min = if (compact) 38.dp else 48.dp, max = 240.dp * scale)
+                    .heightIn(min = if (compact) 38.dp else 48.dp)
+                    .clickable(enabled = active && !confirm, interactionSource = interaction, indication = null,
+                        role = Role.Button, onClickLabel = if (deleting) "删除这条搜索记录" else "再次搜索",
+                        onClick = { if (deleting) onRemove?.invoke(term) else onSubmit(term) })
+                    .motionPress(interaction, enabled = active && !confirm, pressedScale = .97f)
+                Box(target, contentAlignment = Alignment.Center) {
+                    val tint = if (deleting) colors.error else colors.onSurface
+                    Row(Modifier.widthIn(min = 38.dp).background(tint.copy(alpha = if (access.increaseContrast) .12f else .06f),
+                        RoundedCornerShape(9.dp)).padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (deleting) Icon(Icons.Outlined.Close, null, Modifier.size(15.dp), tint = colors.error)
+                        Text(term, style = MaterialTheme.typography.bodyMedium, color = colors.onSurface,
+                            maxLines = if (deleting) 2 else 1, overflow = TextOverflow.Ellipsis)
                     }
-                    Text(term, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            if (terms.size > limit) Command("更多 · ${terms.size - limit}", "显示更多搜索记录", false) {
+                limit += RecentBatchSize
+            }
+            if (limit > RecentBatchSize && terms.size > RecentBatchSize)
+                Command("收起", "收起搜索记录", false) { limit = RecentBatchSize }
         }
     }
 }

@@ -5,6 +5,9 @@ import coil3.ImageLoader
 import dev.mangaflow.data.Page
 import dev.mangaflow.experience.readerPageCacheKey
 import dev.mangaflow.experience.ExperienceRuntimePreferences
+import dev.mangaflow.platform.storage.StorageFile
+import okio.FileSystem
+import okio.SYSTEM
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
@@ -48,6 +51,8 @@ private val dimensionReads = Array(16) { Mutex() }
  * originalPage is supplied only by a caller that resolved this exact owning chapter/page
  * to its unmodified saved file. Protected page aliases require the original exact cache identity;
  * a session-bearing URL or changed remote/retry URL is never an unscoped dimension alias.
+ * Preflight can also request the byte count. In that case read both from one live snapshot,
+ * even if this identity has a previous dimension entry.
  */
 internal suspend fun readerImageDimensions(
     imageLoader: ImageLoader,
@@ -57,29 +62,44 @@ internal suspend fun readerImageDimensions(
     refresh: Boolean = false,
     originalCacheIdentity: String? = null,
     runtime: ExperienceRuntimePreferences,
+    onOriginalBytes: ((Long) -> Unit)? = null,
 ): IntSize? {
     val file = readerFilePath(page.url)
     val identity = diskCacheKey ?: readerPageCacheKey(page, emptyMap())
-    fun publish(dimensions: IntSize?): IntSize? = dimensions?.takeIf {
+    val useCached = !refresh && onOriginalBytes == null
+    fun publish(dimensions: IntSize?, cached: Boolean = false): IntSize? = dimensions?.takeIf {
         it.width > 0 && it.height > 0
     }?.also { size ->
-        ReaderDimensionCache.put(identity, size)
+        if (!cached) ReaderDimensionCache.put(identity, size)
         originalPage?.takeIf { original ->
             original.index == page.index && (original.url == page.url || file != null)
         }?.let { original ->
             val originalIdentity = originalCacheIdentity ?: readerPageCacheKey(original, emptyMap())
                 .takeIf { it == original.url && identity == page.url }
-            originalIdentity?.let { ReaderDimensionCache.put(it, size) }
+            if (originalIdentity != null && originalIdentity != identity) ReaderDimensionCache.put(originalIdentity, size)
         }
     }
-    if (!refresh) ReaderDimensionCache.get(identity)?.let { return publish(it) }
+    if (useCached) ReaderDimensionCache.get(identity)?.let { return publish(it, cached = true) }
     return withContext(Dispatchers.IO) {
         dimensionReads[(identity.hashCode() and Int.MAX_VALUE) % dimensionReads.size].withLock {
-            if (!refresh) ReaderDimensionCache.get(identity)?.let { return@withLock publish(it) }
+            if (useCached) ReaderDimensionCache.get(identity)?.let { return@withLock publish(it, cached = true) }
             val dimensions = try {
-                if (file != null) readNativeReaderSize(file, runtime)
-                else diskCacheKey?.let { key ->
-                    imageLoader.diskCache?.openSnapshot(key)?.use { snapshot ->
+                if (file != null) {
+                    if (onOriginalBytes != null) {
+                        val bytes = FileSystem.SYSTEM.metadataOrNull(StorageFile(file).nativePath)
+                            ?.takeIf { it.isRegularFile }?.size ?: return@withLock null
+                        onOriginalBytes(bytes)
+                        if (bytes <= 0L) return@withLock null
+                    }
+                    readNativeReaderSize(file, runtime)
+                } else diskCacheKey?.let { key ->
+                    val cache = imageLoader.diskCache ?: return@let null
+                    cache.openSnapshot(key)?.use { snapshot ->
+                        if (onOriginalBytes != null) {
+                            val bytes = cache.fileSystem.metadata(snapshot.data).size ?: return@use null
+                            onOriginalBytes(bytes)
+                            if (bytes <= 0L) return@use null
+                        }
                         readNativeReaderSize(snapshot.data.toString(), runtime)
                     }
                 }

@@ -38,7 +38,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.input.key.Key
@@ -191,7 +190,7 @@ internal fun AnimeLibrary(
             focusPending = false
         }
     }
-    BackHandler(contentActive && searching) { finishSearch() }
+    SearchLayerBackHandler(contentActive && searching) { finishSearch() }
     // The history shortcut selects this tab without resetting the saved library filters.
     val folder = viewState.folder.takeUnless { showingHistory }
     val order = if (showingHistory) 0 else viewState.order.coerceIn(orderLabels.indices)
@@ -211,6 +210,23 @@ internal fun AnimeLibrary(
     val folders = remember(state.library) {
         state.library.map { it.folder }.filter { it.isNotBlank() }.distinct().sorted()
     }
+    // History always covers all folders. Switching back restores the collection's folder.
+    val collectionFolder = viewState.folder
+    val counts = remember(state.library, pendingHistory, collectionFolder, state.libraryReadUnavailable) {
+        if (state.libraryReadUnavailable) null else {
+            var all = 0
+            var followed = 0
+            var history = 0
+            for (entry in state.library) {
+                val resume = entry.resume?.takeUnless { entry.subject.id in pendingHistory }
+                if (resume?.belongsToWatchHistory(entry.subject.id) == true) history++
+                if (collectionFolder != null && collectionFolder != entry.folder) continue
+                if (entry.followed || resume != null) all++
+                if (entry.followed) followed++
+            }
+            listOf(all, followed, history)
+        }
+    }
     val sortedEntries = remember(state.library, pendingHistory, filter, folder, order, state.libraryReadUnavailable) {
         if (showingHistory) return@remember if (state.libraryReadUnavailable) emptyList() else
             state.library.filter { it.subject.id !in pendingHistory && it.resume?.belongsToWatchHistory(it.subject.id) == true }
@@ -229,14 +245,18 @@ internal fun AnimeLibrary(
                 else -> it.followed || it.resume != null
             } }.sortedWith(byPreference).toList()
     }
-    val entries = remember(sortedEntries, term) {
-        if (term.isEmpty()) sortedEntries else sortedEntries.filter { entry ->
-            val subject = entry.subject
-            subject.title.contains(term, ignoreCase = true) || subject.originalTitle.orEmpty().contains(term, ignoreCase = true) ||
-                entry.folder.contains(term, ignoreCase = true) || subject.year?.toString() == term ||
-                subject.aliases.any { it.contains(term, ignoreCase = true) }
+    val terms = remember(term) { readingTerms(term) }
+    val matches = rememberReadingMatches(sortedEntries, terms, keepPrevious = false) { entry ->
+        val subject = entry.subject
+        buildString {
+            appendLine(subject.title)
+            appendLine(subject.originalTitle.orEmpty())
+            appendLine(entry.folder)
+            subject.year?.let { appendLine(it.toString()) }
+            subject.aliases.forEach { appendLine(it) }
         }
     }
+    val entries = matches.orEmpty()
     val showContinuation = term.isEmpty() && filter == 0 && folder == null && order == 0 && !state.libraryReadUnavailable
     val continuation = remember(entries, showContinuation, controller, state.detail) {
         if (!showContinuation) return@remember null
@@ -292,23 +312,19 @@ internal fun AnimeLibrary(
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (searching) {
-                    AnimeTextField(viewState.searchQuery.orEmpty(), {
+                    ReadingQueryField(viewState.searchQuery.orEmpty(), {
                         if (contentActive && viewState.searchQuery != null) viewState.searchQuery = it
-                    },
-                        if (showingHistory) "查找观看历史" else "查找当前片单", Modifier.weight(1f),
-                        enabled = contentActive, inputModifier = Modifier.focusRequester(searchFocus),
-                        showLabel = false, emptyHint = "片名、别名、文件夹或年份",
-                        onSubmit = { keyboard?.hide(); focus.clearFocus() })
-                    AnimeQuietLabel("${entries.size} 部")
+                    }, if (showingHistory) "查找观看历史" else "片名、别名、年份或拼音",
+                        searchFocus, Modifier.weight(1f), contentActive)
+                    AnimeQuietLabel(if (matches == null) "查找中" else "${entries.size} 部")
                     MotionIconButton(onClick = ::finishSearch, enabled = contentActive,
                         modifier = Modifier.size(44.dp), tooltip = "关闭查找") {
                         Icon(Icons.Outlined.Close, "关闭查找", Modifier.size(20.dp))
                     }
                 } else {
-                    MotionTabs(filter, filterLabels, onSelect = { viewState.filter = it },
-                        modifier = Modifier.weight(1f).motionInputGate(contentActive),
-                        controlHeight = 44.dp, treatment = MotionTabTreatment.Underline,
-                        tooltips = listOf("全部番剧", "已追番", "观看历史"))
+                    CollectionTabs(filterLabels, filter, { viewState.filter = it },
+                        Modifier.weight(1f), enabled = contentActive, counts = counts,
+                        descriptions = listOf("全部番剧", "已追番", "观看历史"))
                     val searchLabel = if (showingHistory) "查找观看历史" else "查找当前片单"
                     MotionIconButton(onClick = ::startSearch, enabled = contentActive && !state.libraryReadUnavailable,
                         modifier = Modifier.size(44.dp), tooltip = searchLabel) {
@@ -356,15 +372,19 @@ internal fun AnimeLibrary(
             val positionKey = "$filter:${folder?.length ?: -1}:$folder:$order"
             Box(Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop).background(listBackground)) {
                 positions.SaveableStateProvider(if (term.isEmpty()) positionKey else "find:$filter") {
-                    val position = if (term.isEmpty() && filter != 1 && folder == null && order == 0) scroll else rememberLazyListState()
+                    val savedPosition = if (term.isEmpty() && filter != 1 && folder == null && order == 0) scroll
+                        else rememberLazyListState()
+                    // A one-row loading state must not clamp the restored result position.
+                    val position = if (matches == null) remember { LazyListState() } else savedPosition
                     if (term.isNotEmpty()) {
                         var previousTerm by rememberSaveable { mutableStateOf(term) }
                         LaunchedEffect(term) {
-                            if (previousTerm != term) position.requestScrollToItem(0)
+                            if (previousTerm != term) savedPosition.requestScrollToItem(0)
                             previousTerm = term
                         }
                     }
-                    LazyColumn(Modifier.fillMaxSize().motionInputGate(contentActive),
+                    LazyColumn(Modifier.fillMaxSize().motionInputGate(contentActive)
+                        .dismissSearchKeyboardOnScroll(contentActive && searching),
                         state = position, userScrollEnabled = contentActive,
                         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = contentBottomPadding),
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -389,7 +409,9 @@ internal fun AnimeLibrary(
                         if (!searching && !showingHistory && state.reviews.isNotEmpty()) item(key = "reviews") {
                             AnimeSelection("待核对的追番记录", "${state.reviews.size} 项待确认", false, onReview)
                         }
-                        if (entries.isEmpty() && !state.libraryReadUnavailable) item(key = "empty-library") {
+                        if (matches == null && !state.libraryReadUnavailable) item(key = "finding") {
+                            QuietLoading(if (showingHistory) "正在查找观看历史" else "正在查找片单")
+                        } else if (entries.isEmpty() && !state.libraryReadUnavailable) item(key = "empty-library") {
                             val canClear = !showingHistory && (folder != null || (filter != 0 && state.library.any {
                                 it.followed || it.resume != null
                             }))
@@ -400,7 +422,7 @@ internal fun AnimeLibrary(
                                 filter == 1 -> "还没有追番"
                                 else -> "片单还是空的"
                             }, when {
-                                term.isNotEmpty() -> "可以试试原名、别名、文件夹或年份。"
+                                term.isNotEmpty() -> "可以组合输入片名、拼音、文件夹或年份。"
                                 folder != null -> null
                                 filter == 2 -> "看过的番剧和进度会出现在这里。"
                                 else -> "在番剧详情页点追番，把想看的作品收进来。"

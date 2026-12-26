@@ -59,6 +59,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okio.*
+import okio.ByteString.Companion.toByteString
 
 internal class ExperienceNetworkTransport(val client: NetworkClient, val close: () -> Unit)
 internal expect fun createExperienceNetworkClient(route: DownloadRouteSnapshot? = null,
@@ -269,17 +270,21 @@ internal fun experienceOrigin(url: String) = url.toHttpUrlOrNull()?.host ?: "loc
 
 private val publicImageHeaders = setOf("referer", "user-agent", "accept", "accept-language", "accept-encoding", "origin")
 
-private fun readerPageHeaders(page: Page, headers: Map<String, String>): Map<String, String> = buildMap {
-    headers.forEach { (name, value) -> put(name.lowercase(), value) }
-    page.headers.forEach { (name, value) -> put(name.lowercase(), value) }
+private fun readerPageHeaders(page: Page, headers: Map<String, String>): Map<String, String> {
+    // An alternate page must never inherit the primary site's cookies or authorization.
+    val owned = if (page.sourceRouteId.isNotBlank()) emptyMap() else headers
+    if (owned.isEmpty() && page.headers.isEmpty()) return emptyMap()
+    return buildMap(owned.size + page.headers.size) {
+        owned.forEach { (name, value) -> put(name.lowercase(), value) }
+        page.headers.forEach { (name, value) -> put(name.lowercase(), value) }
+    }
 }
 
 /** Protected images cannot reuse an old session's mutable URL or credential-bearing cache entry. */
-internal fun readerPageCacheKey(page: Page, headers: Map<String, String>, source: String = ""): String {
-    // An alternate page must never inherit the primary site's cookies or authorization.
-    val ownedHeaders = if (page.sourceRouteId.isNotBlank()) emptyMap() else headers
-    val merged = readerPageHeaders(page, ownedHeaders)
-    val actualSource = page.sourceRouteId.ifBlank { source }
+internal fun readerPageCacheKey(page: Page, headers: Map<String, String>, source: String = ""): String =
+    readerIdentity(page, readerPageHeaders(page, headers), page.sourceRouteId.ifBlank { source })
+
+private fun readerIdentity(page: Page, merged: Map<String, String>, actualSource: String): String {
     val scoped = page.sourceRouteId.isNotBlank() || page.sourceRevision.isNotBlank() ||
         page.sourceSessionEpoch.isNotBlank() ||
         page.sourceImageToken.isNotBlank() || page.headerSecretRef.isNotBlank() ||
@@ -296,9 +301,7 @@ internal fun readerPageCacheKey(page: Page, headers: Map<String, String>, source
         if (page.localArtifactGeneration.isNotBlank()) field(page.localArtifactGeneration)
         merged.entries.sortedBy { it.key }.forEach { (name, value) -> field(name); field(value) }
     }
-    return "reader-owned:" + sha256(identity.encodeToByteArray()).joinToString("") {
-        (it.toInt() and 255).toString(16).padStart(2, '0')
-    }
+    return "reader-owned:" + sha256(identity.encodeToByteArray()).toByteString().hex()
 }
 
 /** Visible, original-byte and decoded warm requests use the same exact source/cache ownership. */
@@ -306,14 +309,14 @@ internal fun readerPageRequest(
     context: PlatformContext, page: Page, headers: Map<String, String>, source: String = "",
 ): ImageRequest.Builder {
     val actualSource = page.sourceRouteId.ifBlank { source }
-    val key = readerPageCacheKey(page, headers, actualSource)
+    val merged = readerPageHeaders(page, headers)
+    val key = readerIdentity(page, merged, actualSource)
     if (page.url.startsWith("file:")) dev.mangaflow.storage.StorageCacheStore.get(context).noteMemoryFile(page.url, key)
     return ImageRequest.Builder(imagePlatformContext(context)).data(page.url)
         .readerPriority(actualSource.takeIf { it.isNotBlank() })
         .memoryCacheKey(key).diskCacheKey(key)
         .httpHeaders(coil3.network.NetworkHeaders.Builder().apply {
-            readerPageHeaders(page, if (page.sourceRouteId.isNotBlank()) emptyMap() else headers)
-                .forEach { (name, value) -> set(name, value) }
+            merged.forEach { (name, value) -> set(name, value) }
         }.build())
 }
 
@@ -403,7 +406,10 @@ internal suspend fun inspectReaderPreparedArtifacts(
     var preview: Boolean? = null
     try {
         val loader = SingletonImageLoader.get(imagePlatformContext(context))
-        preview = memoryCacheKey?.let { key -> loader.memoryCache?.keys?.contains(key) }
+        preview = memoryCacheKey?.let { key ->
+            val cache = loader.memoryCache
+            if (cache is ExperienceMemoryCache) cache.containsPreview(key) else cache?.keys?.contains(key)
+        }
         val key = diskCacheKey ?: readerPageCacheKey(page, headers, source)
         suspend fun inspect(fileSystem: FileSystem, path: Path): ReaderPreparedArtifacts {
             val metadata = fileSystem.metadataOrNull(path)
@@ -533,19 +539,16 @@ private suspend fun inspectReaderPageBytes(
     val local = readerFilePath(page.url)
     val remote = page.url.startsWith("https:") || page.url.startsWith("http:")
     if (local == null && !remote) return ReaderPagePreflight(ReaderPagePreflightStatus.UNVERIFIED)
-    val retainedBytes = try { withContext(Dispatchers.IO) {
-        if (local != null) StorageFile(local).takeIf { it.isFile }?.length()
-        else loader.diskCache?.let { cache -> cache.openSnapshot(key)?.use { snapshot ->
-            cache.fileSystem.metadata(snapshot.data).size
-        } }
-    } } catch (cancelled: CancellationException) { throw cancelled }
-    catch (_: Exception) { null }
-    if (retainedBytes == null) return ReaderPagePreflight(ReaderPagePreflightStatus.UNVERIFIED, diskCacheKey = key)
-    if (retainedBytes <= 0L) return ReaderPagePreflight(ReaderPagePreflightStatus.FAILED,
-        diskCacheKey = key, failure = IOException("预取图片为空"))
-    val dimensions = try { readerImageDimensions(loader, page, key, refresh = true, runtime = policy.state.value.runtime) }
+    var retainedBytes: Long? = null
+    val dimensions = try {
+        readerImageDimensions(loader, page, key, refresh = true, runtime = policy.state.value.runtime,
+            onOriginalBytes = { retainedBytes = it })
+    }
     catch (_: OutOfMemoryError) { return ReaderPagePreflight(ReaderPagePreflightStatus.DEFERRED, diskCacheKey = key) }
     currentCoroutineContext().ensureActive()
+    val bytes = retainedBytes ?: return ReaderPagePreflight(ReaderPagePreflightStatus.UNVERIFIED, diskCacheKey = key)
+    if (bytes <= 0L) return ReaderPagePreflight(ReaderPagePreflightStatus.FAILED,
+        diskCacheKey = key, failure = IOException("预取图片为空"))
     if (!warmMemory) return ReaderPagePreflight(ReaderPagePreflightStatus.UNVERIFIED, dimensions, key)
     if (!policy.canDecodePrefetch() && !work.isForeground)
         return ReaderPagePreflight(ReaderPagePreflightStatus.DEFERRED, dimensions, key)

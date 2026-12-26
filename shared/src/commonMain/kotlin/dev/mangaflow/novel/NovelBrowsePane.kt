@@ -362,14 +362,9 @@ internal fun NovelBrowsePane(
             searchHistory.record(term)
             chosenSearchBook = novelResultKey(book)
         }
-        if (editing && searchActive) {
-            // Keep the result viewport. Only a keyboard user needs focus moved back to the opened row.
-            savedResultFocus = novelResultKey(book).takeIf { desktop && keyboardInput() }
-            releaseInput()
-        } else {
-            savedResultFocus = novelResultKey(book).takeIf { keyboardInput() }
-            finishEditing()
-        }
+        // Keep the result viewport. Only keyboard users need focus moved back to the opened row.
+        savedResultFocus = novelResultKey(book).takeIf { keyboardInput() }
+        if (editing && searchActive) releaseInput() else finishEditing()
     }
     val acceptsResult = active && !sourcesOpen && term == resultQuery.trim()
     val openGroup: (List<NovelBook>) -> Unit = { group ->
@@ -415,13 +410,13 @@ internal fun NovelBrowsePane(
                     onTab(it)
                 }, onNavigation = onNavigation, backdrop = backdrop, arrival = arrival,
                 modifier = Modifier.padding(horizontal = headerPadding, vertical = 2.dp)
-                    .graphicsLayer { if (desktop) alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
+                    .graphicsLayer { alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
                     .motionInputGate(active && chromeReady && !sourcesOpen),
                 actions = {
                     NovelSourceControl(activeSources, state, window.width >= 600.dp, selectedSources.isNotEmpty()) {
                         sourcesOpen = true
                     }
-                    if ((desktop || !searchActive) && tab != NovelTab.POPULAR) DiscoveryLayoutControl(
+                    if ((desktop || !searchActive || editing || searchPresent) && tab != NovelTab.POPULAR) DiscoveryLayoutControl(
                         columns = layout, actualColumns = actualColumns, backdrop = backdrop,
                         enabled = chromeReady && !sourcesOpen && !searchActive,
                         onChange = { if (tab == NovelTab.LATEST) updatesLayout = it else discoveryLayout = it },
@@ -505,7 +500,9 @@ internal fun NovelBrowsePane(
             Column(
                 Modifier.fillMaxWidth().heightIn(max = maxHeight).motionInputGate(active && editorReady),
             ) {
-                val sourceHeight = if (maxHeight >= 110.dp) 48.dp else 0.dp
+                // A short landscape viewport needs room for a full result before adding source chrome.
+                val minimum = if (desktop) 110.dp else 48.dp + 86.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                val sourceHeight = if (maxHeight >= minimum) 48.dp else 0.dp
                 if (sourceHeight > 0.dp) NovelSourceStatus(activeSources, state,
                     onOpen = { sourcesOpen = true }, onRetry = onRetry,
                     modifier = Modifier.fillMaxWidth().height(sourceHeight).padding(horizontal = 12.dp)
@@ -703,14 +700,15 @@ private fun NovelBrowseResults(
             list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         }
         val rowTargets = remember(list) { mutableMapOf<String, FocusRequester>() }
-        val searchFocus = if (compact && desktop && panelActive) LocalDesktopSearchFocus.current else null
+        val searchFocus = if (compact && (desktop || phoneSearch) && panelActive) LocalDesktopSearchFocus.current else null
         LaunchedEffect(returnFocus, groups, state.pending.isEmpty(), windowFocused, searchFocus) {
             if (returnFocus == null || !windowFocused) return@LaunchedEffect
             val index = groups.indexOfFirst { novelResultKey(it.first()) == returnFocus }
             if (index < 0 && state.pending.isNotEmpty()) return@LaunchedEffect
             if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.key == returnFocus }) list.scrollToItem(index)
             withFrameNanos {}
-            if (keyboardInput() && rowTargets[returnFocus]?.requestFocus() != true) searchFocus?.field?.requestFocus()
+            if (keyboardInput() && rowTargets[returnFocus]?.requestFocus() != true && desktop)
+                searchFocus?.field?.requestFocus()
             onReturnFocusHandled()
         }
         val chosen by rememberUpdatedState(selectedResult)
@@ -756,7 +754,7 @@ private fun NovelBrowseResults(
             val stackActions = contentWidth < 180.dp * scale
             LazyColumn(
                 state = list, userScrollEnabled = !compact || panelActive,
-                modifier = if (desktop) Modifier.desktopSearchPaneKey(searchFocus?.field?.let { field ->
+                modifier = if (desktop || searchFocus != null) Modifier.desktopSearchPaneKey(searchFocus?.field?.let { field ->
                     { field.requestFocus() }
                 }).focusGroup() else Modifier,
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 8.dp),
@@ -770,8 +768,8 @@ private fun NovelBrowseResults(
                     val actionsBelow = (fullWidthActions && (resume != null || group.size > 1)) ||
                         (phoneSearch && (resume != null || group.size > 2))
                     val interaction = remember { MutableInteractionSource() }
-                    val focused = if (desktop) interaction.collectIsFocusedAsState().value else false
-                    val targetModifier = if (desktop || (!compact && returnFocus == rowKey)) {
+                    val focused = if (desktop || phoneSearch) interaction.collectIsFocusedAsState().value else false
+                    val targetModifier = if (desktop || searchFocus != null || (!compact && returnFocus == rowKey)) {
                         val target = remember(rowKey) { FocusRequester() }
                         DisposableEffect(rowKey, target) {
                             rowTargets[rowKey] = target

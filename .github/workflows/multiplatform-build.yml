@@ -35,6 +35,9 @@ concurrency:
 jobs:
   desktop:
     name: ${{ matrix.target }} application
+    outputs:
+      # A publish-only rerun must pick the successful packaging attempt, not merge prior binaries.
+      installer_name: mangaflow-native-${{ matrix.target }}-${{ github.run_number }}-${{ github.run_attempt }}
     strategy:
       fail-fast: false
       matrix:
@@ -112,7 +115,12 @@ jobs:
           chmod +x gradlew
           # Windows installers do not retain an app image; incremental staging requires one.
           output=$(mktemp)
-          if ! ./gradlew --no-daemon --console=plain --max-workers=2 -PmangaVersionName="$MANGA_VERSION" :desktopApp:createReleaseDistributable :desktopApp:packageReleaseDistributionForCurrentOS 2>&1 | tee "$output"; then
+          # compileKotlinDesktop exhausted the inherited 3 GiB heap on the hosted runner.
+          # Keep the Gradle process and local builds at their existing budgets.
+          if ! ./gradlew --no-daemon --console=plain --max-workers=2 \
+            -Pkotlin.daemon.jvmargs=-Xmx6g \
+            -PmangaVersionName="$MANGA_VERSION" \
+            :desktopApp:createReleaseDistributable :desktopApp:packageReleaseDistributionForCurrentOS 2>&1 | tee "$output"; then
             python - "$output" <<'PY'
           import pathlib
           import re
@@ -283,7 +291,8 @@ jobs:
     needs: desktop
     if: github.repository == 'wozhenbang2004/MangaFlow' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # Android builds serialize across pushes. Reserve time for the matching version and uploads.
+    timeout-minutes: 150
     permissions:
       contents: write
       actions: read
@@ -293,9 +302,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: mangaflow-native-*
+          name: ${{ needs.desktop.outputs.installer_name || 'missing-windows-installer' }}
           path: dist/native
-          merge-multiple: true
       - name: Resolve exact source version and publish immutable installers
         env:
           GH_TOKEN: ${{ github.token }}

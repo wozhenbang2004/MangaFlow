@@ -484,7 +484,7 @@ internal fun DetailCatalog(
     var sourceAnchor by remember(mangaId) { mutableStateOf<Rect?>(null) }
     var sourcePresent by remember(mangaId) { mutableStateOf(false) }
     var sourceCloseRequested by remember(mangaId) { mutableStateOf(false) }
-    BackHandler(active && !sourcePresent && selectedChapterId == null && (mobileSearch || desktop && (searching || filterOpen))) { closeSearch() }
+    SearchLayerBackHandler(active && !sourcePresent && selectedChapterId == null && (mobileSearch || desktop && (searching || filterOpen))) { closeSearch() }
     LaunchedEffect(active, chapters, sourceLoading) {
         val selected = sourceChapter
         val current = selected?.let { original ->
@@ -500,7 +500,7 @@ internal fun DetailCatalog(
 
     val motion = LocalMotionEnabled.current
     val showBusy = rememberDelayedBusy(loading)
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().dismissSearchKeyboardOnScroll(active && mobileSearch && !sourcePresent)) {
         if (desktop) BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 16.dp, end = 14.dp, bottom = 5.dp)) {
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val canRevealFilters = search.isEmpty() && chapters.size > 1 &&

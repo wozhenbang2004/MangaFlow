@@ -2,12 +2,10 @@ package dev.mangaflow.novel
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -23,13 +21,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.rememberHazeState
+import dev.mangaflow.ui.CollectionTabs
+import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.MangaLayout
@@ -37,10 +34,7 @@ import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.ReadingQueryField
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.GlyphMotion
-import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionTabTreatment
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.sceneArrival
@@ -93,7 +87,8 @@ internal fun NovelPersonalPane(
     val arrival = rememberSceneArrival(tab, active)
     val terms = remember(query) { readingTerms(query.orEmpty()) }
     val clear = { onQuery(null) }
-    Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitContentInsets()).imePadding(),
+    Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitContentInsets()).imePadding()
+        .dismissSearchKeyboardOnScroll(active && query != null),
         horizontalAlignment = Alignment.CenterHorizontally) {
         NovelWorkspaceHeader(tab, onTab, navigation, navigationVisible = navigationVisible,
             modifier = Modifier.widthIn(max = contentLimit).padding(
@@ -153,29 +148,12 @@ internal fun NovelPersonalPane(
 @Composable
 internal fun NovelCollectionBar(
     labels: List<String>, selected: Int, onSelect: (Int) -> Unit, inset: Dp,
+    counts: List<Int>? = null, enabled: Boolean = true,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     Row(Modifier.fillMaxWidth().padding(horizontal = inset), verticalAlignment = Alignment.CenterVertically) {
-        BoxWithConstraints(Modifier.weight(1f)) {
-            val density = LocalDensity.current
-            val railWidth = maxOf(60.dp, 52.dp * density.fontScale) * labels.size
-            val viewport = minOf(maxWidth, 84.dp * labels.size)
-            val width = maxOf(railWidth, viewport)
-            val scroll = rememberScrollState()
-            val animate = LocalMotionEnabled.current
-            LaunchedEffect(selected, width, viewport, density, labels.size) {
-                val target = with(density) {
-                    (width / labels.size * (selected + .5f) - viewport / 2).coerceIn(0.dp, width - viewport).roundToPx()
-                }
-                if (animate) scroll.animateScrollTo(target) else scroll.scrollTo(target)
-            }
-            Box(Modifier.width(viewport).horizontalScroll(scroll)) {
-                MotionTabs(selected, labels, onSelect, Modifier.width(width), controlHeight = 46.dp,
-                    treatment = MotionTabTreatment.Underline, foreground = MaterialTheme.colorScheme.primary,
-                    indicator = MaterialTheme.colorScheme.primary, selectedFontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp)
-            }
-        }
+        CollectionTabs(labels, selected, onSelect, Modifier.weight(1f),
+            counts = counts, enabled = enabled, unit = "本")
         actions()
     }
 }

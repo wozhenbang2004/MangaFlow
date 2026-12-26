@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -44,6 +45,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -115,6 +117,7 @@ internal fun CopyExploreScreen(
     modifier: Modifier = Modifier,
     active: Boolean = true,
     visitActive: Boolean = active,
+    findRequest: Int = 0,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val backdrop = rememberHazeState()
@@ -122,6 +125,18 @@ internal fun CopyExploreScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     var directoryOpen by rememberSaveable { mutableStateOf(false) }
     var topicQuery by rememberSaveable { mutableStateOf("") }
+    val browsingTopics = state.section == CopyExploreSection.TOPICS && state.topic == null
+    // A topic directory query survives opening a topic. Searches inside a catalogue belong only
+    // to that exact set of remote filters, and never change the controller's pagination cursor.
+    var finding by key(state.contentKey) { rememberSaveable { mutableStateOf(false) } }
+    var comicQuery by key(state.contentKey) { rememberSaveable { mutableStateOf("") } }
+    val filteredTopicsGrid = if (topicQuery.isNotBlank())
+        rememberSaveable(topicQuery.trim(), saver = LazyGridState.Saver) { LazyGridState() } else null
+    var requestInput by remember(state.contentKey) { mutableStateOf(false) }
+    val terms = remember(comicQuery) { readingTerms(comicQuery) }
+    val comics = rememberReadingMatches(state.items, terms, keepPrevious = false) {
+        it.readingSearchText(it.latestChapter)
+    }
     var layout by rememberSaveable { mutableIntStateOf(0) }
     val topicResults = remember(state.topics, topicQuery) { state.topics.matchTopics(topicQuery) }
     var actionsId by remember { mutableStateOf<String?>(null) }
@@ -129,6 +144,22 @@ internal fun CopyExploreScreen(
         LinkedHashMap<String, LazyGridState>()
     }
     val releaseInput: () -> Unit = { keyboard?.hide(); focus.clearFocus(force = true) }
+    val startFind: () -> Unit = {
+        if (active && !directoryOpen) {
+            actionsId = null
+            finding = !browsingTopics
+            requestInput = true
+        }
+    }
+    val finishFind: () -> Unit = {
+        releaseInput()
+        requestInput = false
+        actionsId = null
+        finding = false
+        comicQuery = ""
+        if (browsingTopics) topicQuery = ""
+    }
+    LaunchedEffect(findRequest) { if (findRequest > 0) startFind() }
     val goBack: () -> Unit = {
         if (active) {
             releaseInput()
@@ -147,7 +178,9 @@ internal fun CopyExploreScreen(
     }
     LaunchedEffect(state.contentKey) { actionsId = null }
     // An inner topic return keeps this route alive; do not complete the outer frame's back state.
-    MotionBackHandler(enabled = active && state.topic != null && !directoryOpen, state = null, onBack = goBack)
+    MotionBackHandler(enabled = active && state.topic != null && !directoryOpen && !finding, state = null, onBack = goBack)
+    SearchLayerBackHandler(active && !directoryOpen && actionsId == null &&
+        (finding || browsingTopics && topicQuery.isNotEmpty()), finishFind)
 
     BoxWithConstraints(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val desktop = platformKind == PlatformKind.DESKTOP
@@ -159,16 +192,23 @@ internal fun CopyExploreScreen(
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
             .mangaHazeSource(backdrop).motionInputGate(active)
             .semantics { paneTitle = state.topic?.title ?: "拷贝漫画" }) {
-            CopyExploreHeader(state, backdrop, controlsActive, inset, layout, topicQuery, topicResults.size,
-                onBack = goBack,
+            CopyExploreHeader(state, backdrop, controlsActive, inset, layout,
+                query = if (browsingTopics) topicQuery else comicQuery,
+                matches = if (browsingTopics) topicResults.size else comics?.size,
+                finding = finding, onFind = startFind, onFinish = finishFind,
+                requestInput = requestInput, onFocused = { requestInput = false },
+                onBack = if (browsingTopics && topicQuery.isNotEmpty()) finishFind else goBack,
                 onSection = { section ->
                     releaseInput()
                     if (section == CopyExploreSection.TOPICS && state.topic != null) controller.closeTopic()
                     else controller.selectSection(section)
                 },
                 onLayout = { actionsId = null; layout = it },
-                onQuery = { topicQuery = it }, onRefresh = controller::refresh)
-            if (state.section == CopyExploreSection.CATALOG) {
+                onQuery = {
+                    actionsId = null
+                    if (browsingTopics) topicQuery = it else comicQuery = it
+                }, onRefresh = controller::refresh)
+            if (!finding && state.section == CopyExploreSection.CATALOG) {
                 CopyCatalogControls(state, controller, backdrop, controlsActive, inset, openDirectory)
             }
             MotionTabContent(selected = state, modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -177,13 +217,25 @@ internal fun CopyExploreScreen(
                 }, soft = true) { pane ->
                 val paneActive = active && pane.contentKey == state.contentKey && !directoryOpen
                 val topicList = pane.section == CopyExploreSection.TOPICS && pane.topic == null
-                val query = if (topicList) topicQuery.trim() else ""
+                val current = pane.contentKey == state.contentKey
+                val query = when {
+                    topicList -> topicQuery.trim()
+                    current && finding -> comicQuery.trim()
+                    else -> ""
+                }
+                val books = if (current && !topicList) comics else pane.items
                 val topics = if (topicList && pane.contentKey != state.contentKey)
                     remember(pane.topics, query) { pane.topics.matchTopics(query) } else topicResults
-                val positionKey = pane.contentKey + if (topicList) ":query:$query" else ""
+                val positionKey = pane.contentKey
                 val savedGrid = remember(positions, positionKey) { positions.positionFor(positionKey) }
-                val initial = pane.loading && (if (topicList) pane.topics.isEmpty() else pane.items.isEmpty())
-                val grid = if (initial) remember(positionKey) { LazyGridState() } else savedGrid
+                // Typing a long name must not evict the unfiltered catalogue's scroll position.
+                val resultGrid = when {
+                    topicList -> filteredTopicsGrid ?: savedGrid
+                    query.isEmpty() -> savedGrid
+                    else -> key(positionKey, query) { rememberLazyGridState() }
+                }
+                val initial = books == null || pane.loading && (if (topicList) pane.topics.isEmpty() else pane.items.isEmpty())
+                val grid = if (initial) remember(positionKey) { LazyGridState() } else resultGrid
                 val list = layout == 2 && !topicList
                 val compact = layout == 1 && !topicList
                 BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -219,19 +271,25 @@ internal fun CopyExploreScreen(
                             fillViewport = false, onMore = controller::loadMore)
                     }
                     LazyVerticalGrid(columns = GridCells.Fixed(columns), state = grid,
-                        modifier = Modifier.fillMaxSize().motionInputGate(paneActive),
+                        modifier = Modifier.fillMaxSize().motionInputGate(paneActive)
+                            .dismissSearchKeyboardOnScroll(paneActive && (topicList || finding))
+                            .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Bottom)),
                         contentPadding = PaddingValues(start = inset, end = inset, top = if (list) 4.dp else 12.dp,
-                            bottom = 28.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
+                            bottom = 28.dp),
                         horizontalArrangement = Arrangement.spacedBy(gap),
                         verticalArrangement = Arrangement.spacedBy(if (list) 0.dp else if (compact && !topicList) 14.dp else 22.dp)) {
-                        pane.topic?.let { topic ->
+                        pane.topic?.takeUnless { current && query.isNotEmpty() }?.let { topic ->
                             item(key = "topic-heading", span = { GridItemSpan(maxLineSpan) }) {
                                 CopyTopicHeading(topic, repository, paneActive)
                             }
                         }
                         if (initial) {
                             item(key = "loading", span = { GridItemSpan(maxLineSpan) }) {
-                                QuietLoading(if (topicList) "正在读取专题…" else "正在读取漫画…")
+                                QuietLoading(when {
+                                    books == null -> "正在查找已加载漫画…"
+                                    topicList -> "正在读取专题…"
+                                    else -> "正在读取漫画…"
+                                })
                             }
                         } else {
                             if (topicList) items(topics, key = { "topic:" + it.path },
@@ -240,7 +298,7 @@ internal fun CopyExploreScreen(
                                     releaseInput()
                                     controller.openTopic(topic)
                                 }
-                            } else items(pane.items, key = { "comic:" + it.id },
+                            } else items(books.orEmpty(), key = { "comic:" + it.id },
                                 contentType = { "copy-comic" }) { manga ->
                                 Box {
                                     val open = { if (paneActive) { releaseInput(); onOpen(manga) } }
@@ -278,13 +336,13 @@ internal fun CopyExploreScreen(
                                     }
                                 }
                             }
-                            val empty = if (topicList) topics.isEmpty() else pane.items.isEmpty()
+                            val empty = if (topicList) topics.isEmpty() else books.isNullOrEmpty()
                             if (empty && pane.error == null) item(key = "empty",
                                 span = { GridItemSpan(maxLineSpan) }) {
                                 EmptyMessage(
-                                    if (topicList && query.isNotEmpty()) "已加载专题中没有匹配项" else "暂无内容",
-                                    if (topicList && query.isNotEmpty()) {
-                                        if (pane.hasMore) "继续加载后会保留关键词，再匹配新增专题。" else "可以修改关键词查看其他专题。"
+                                    if (query.isEmpty()) "暂无内容" else if (topicList) "已加载专题中没有匹配项" else "已加载漫画中没有匹配项",
+                                    if (query.isNotEmpty()) {
+                                        if (pane.hasMore) "继续加载后会保留关键词，自动查找新增内容。" else "可以修改或清除关键词。"
                                     } else if (pane.hasMore) "还有后续页面，可以继续加载。"
                                     else "拷贝暂时没有返回内容，可以稍后刷新。",
                                 )
@@ -325,7 +383,8 @@ private val copyLayouts = listOf("标准", "紧凑", "列表")
 @Composable
 private fun CopyExploreHeader(
     state: CopyExploreState, backdrop: HazeState, active: Boolean, inset: Dp, layout: Int,
-    query: String, matches: Int, onBack: () -> Unit, onSection: (CopyExploreSection) -> Unit,
+    query: String, matches: Int?, finding: Boolean, onFind: () -> Unit, onFinish: () -> Unit,
+    requestInput: Boolean, onFocused: () -> Unit, onBack: () -> Unit, onSection: (CopyExploreSection) -> Unit,
     onLayout: (Int) -> Unit, onQuery: (String) -> Unit, onRefresh: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -338,20 +397,46 @@ private fun CopyExploreHeader(
             indicator = colors.primary, selectedFontWeight = FontWeight.SemiBold)
     }
     val keyword: @Composable (Modifier) -> Unit = { modifier ->
-        CatalogueKeywordField(query, onQuery, "查找已加载专题", active, modifier)
+        val requester = remember { FocusRequester() }
+        val keyboard = LocalSoftwareKeyboardController.current
+        CatalogueKeywordField(query, onQuery, if (topics) "查找已加载专题" else "查找已加载漫画 · 书名、作者或拼音",
+            active, modifier, requester)
+        LaunchedEffect(active, requestInput) {
+            if (active && requestInput) {
+                if (requester.requestFocus() && platformKind == PlatformKind.ANDROID) keyboard?.show()
+                onFocused()
+            }
+        }
     }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = (inset - 10.dp).coerceAtLeast(4.dp))) {
-        val stacked = maxWidth < 132.dp + 212.dp * scale
+        val stacked = maxWidth < 176.dp + 212.dp * scale
         val roomy = maxWidth >= 754.dp * scale
-        val showCount = maxWidth >= 500.dp * scale
+        val showCount = maxWidth >= 556.dp * scale
+        val showFindCount = maxWidth >= 48.dp + 338.dp * scale
         val count = when {
+            matches == null -> "查找中…"
+            finding && query.isNotBlank() -> "$matches / ${state.items.size} 部"
             !topics -> "${state.items.size} 部"
             query.isBlank() -> "$matches 个专题"
             else -> "$matches / ${state.topics.size} 个专题"
         }
         Column(Modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
-                val backLabel = if (state.topic == null) "返回" else "返回专题目录"
+                if (finding) {
+                    MotionIconButton(onFinish, Modifier.size(44.dp), enabled = active, tooltip = "退出查找") {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "退出查找", Modifier.size(21.dp))
+                    }
+                    keyword(Modifier.weight(1f).semantics { if (!showFindCount) stateDescription = count })
+                    if (showFindCount) Text(count, Modifier.width(134.dp * scale).padding(horizontal = 10.dp),
+                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    return@Row
+                }
+                val backLabel = when {
+                    topics && query.isNotEmpty() -> "清除专题查找"
+                    state.topic != null -> "返回专题目录"
+                    else -> "返回"
+                }
                 MotionIconButton(onBack, Modifier.size(44.dp), enabled = active, tooltip = backLabel) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(21.dp))
                 }
@@ -367,7 +452,8 @@ private fun CopyExploreHeader(
                 if (!stacked) sections(Modifier.width((if (roomy) 152.dp else 112.dp) * scale))
                 if (!stacked) Spacer(Modifier.weight(1f))
                 if (showCount) {
-                    Text(count, Modifier.padding(end = 12.dp).semantics { contentDescription = "已加载$count" },
+                    Text(count, Modifier.width((if (topics) 138.dp else 96.dp) * scale)
+                        .padding(end = 12.dp).semantics { contentDescription = "已加载$count" },
                         style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 1)
                 }
                 if (topics) {
@@ -379,6 +465,10 @@ private fun CopyExploreHeader(
                         foreground = colors.primary, selectedFontWeight = FontWeight.SemiBold)
                 } else CopyChoiceMenu("视图", copyLayouts, layout, active, backdrop, Modifier.size(44.dp),
                     iconOnly = true, onChoose = onLayout)
+                if (!topics) MotionIconButton(onFind, Modifier.size(44.dp), enabled = active,
+                    tooltip = "查找已加载漫画") {
+                    Icon(Icons.Outlined.Search, "查找已加载漫画", Modifier.size(20.dp))
+                }
                 MotionIconButton(onRefresh, Modifier.size(44.dp),
                     enabled = active && !state.loading && !state.refreshing && !state.loadingMore,
                     tooltip = "刷新当前内容") {
@@ -387,11 +477,11 @@ private fun CopyExploreHeader(
                     else Icon(Icons.Outlined.Refresh, "刷新当前内容", Modifier.size(20.dp))
                 }
             }
-            if (stacked) sections(Modifier.fillMaxWidth())
+            if (stacked && !finding) sections(Modifier.fillMaxWidth())
             if (topics && !roomy) Row(Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                keyword(Modifier.weight(1f))
-                if (!showCount) Text(count, Modifier.padding(start = 8.dp).widthIn(max = 112.dp * scale),
+                keyword(Modifier.weight(1f).semantics { if (!showFindCount) stateDescription = count })
+                if (!showCount && showFindCount) Text(count, Modifier.width(118.dp * scale).padding(start = 8.dp),
                     style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }

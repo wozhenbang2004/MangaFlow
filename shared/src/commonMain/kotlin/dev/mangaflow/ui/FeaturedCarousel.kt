@@ -387,7 +387,17 @@ private fun DesktopFeaturedRecommendations(
         lifecycle.isAtLeast(Lifecycle.State.RESUMED)
     val rotating = mayRotate && viewportStill && !hovered && !dragging && !(focused && keyboard)
     val coverKeys = manga.map { entry -> key(entry.id) { mangaCoverIdentity(entry, repository).cacheKey } }
-    val readyCovers = remember(coverKeys) { mutableStateMapOf<String, Boolean>() }
+    // A retained preview will not replay onSuccess when another book changes.
+    // Keep readiness only for the exact cover identities still in this repository.
+    val readyCovers = remember(repository) { mutableStateMapOf<String, Boolean>() }
+    val activeKeys = remember(coverKeys) { coverKeys.toSet() }
+    val latestKeys by rememberUpdatedState(activeKeys)
+    LaunchedEffect(repository, activeKeys) {
+        readyCovers.keys.toList().forEach { if (it !in activeKeys) readyCovers.remove(it) }
+    }
+    fun markReady(cacheKey: String) {
+        if (cacheKey in latestKeys) readyCovers[cacheKey] = true
+    }
     var warmOffset by remember(index, coverKeys) { mutableStateOf(1) }
     val move: (Int) -> Boolean = { step ->
         if (manga.size < 2) false else {
@@ -397,7 +407,7 @@ private fun DesktopFeaturedRecommendations(
         }
     }
     val latestMove by rememberUpdatedState(move)
-    LaunchedEffect(rotating, index, coverKeys) {
+    LaunchedEffect(rotating, index, coverKeys, repository, manga.map { it.id }) {
         if (!rotating) return@LaunchedEffect
         while (true) {
             delay(6_000L)
@@ -429,12 +439,15 @@ private fun DesktopFeaturedRecommendations(
         val railWidth = minOf(maxWidth * .27f, (144.dp * scale + 12.dp) * previewCount)
         val previews = List(previewCount) { (index + it + 1) % manga.size }
         val decode = with(density) { (height.roundToPx().coerceAtLeast(1) + 127) / 128 * 128 }
-        if (mayRotate) {
+        if (rotating) {
             val next = (index + warmOffset) % manga.size
-            if (readyCovers[coverKeys[next]] != true)
+            // A visible preview already owns the original download and signals
+            // readiness. Its decoded thumbnail also bridges the full-size request.
+            // Never race that transfer with an invisible second painter.
+            if (readyCovers[coverKeys[next]] != true && previews.none { coverKeys[it] == coverKeys[next] })
                 key(coverKeys[next]) {
                     rememberFeaturedArtwork(manga[next], repository, decode, decode, onColor = {},
-                        onReady = { readyCovers[coverKeys[next]] = true })
+                        onReady = { markReady(coverKeys[next]) })
                 }
         }
         Column(Modifier.fillMaxWidth().semantics {
@@ -505,7 +518,7 @@ private fun DesktopFeaturedRecommendations(
                         val key = mangaCoverIdentity(entry, repository).cacheKey
                         DesktopBrowseActions(desktopActions?.invoke(entry).orEmpty(), enabled) {
                             DesktopFeaturedSpread(entry, repository, enabled, showSource, short, decode,
-                                onReady = { readyCovers[key] = true }, onOpen = onOpen, onRatings = onRatings)
+                                onReady = { markReady(key) }, onOpen = onOpen, onRatings = onRatings)
                         }
                     }
                 }
@@ -513,7 +526,7 @@ private fun DesktopFeaturedRecommendations(
                     val entry = manga[page]
                     val cacheKey = coverKeys[page]
                     DesktopFeaturedPreview(entry, repository, visible, showSource, portrait, onOpen, desktopActions,
-                        onReady = { readyCovers[cacheKey] = true })
+                        onReady = { markReady(cacheKey) })
                 }
                 if (split) Row(Modifier.fillMaxWidth().height(height),
                     horizontalArrangement = Arrangement.spacedBy(14.dp)) {

@@ -2179,7 +2179,7 @@ private fun AnimePlayerEpisodes(
         requestInput = false
         query = ""
     }
-    BackHandler(active && searchVisible && platformKind == PlatformKind.ANDROID) { dismissSearch() }
+    SearchLayerBackHandler(active && searchVisible && platformKind == PlatformKind.ANDROID) { dismissSearch() }
     val native = subjectId?.startsWith("native:") == true
     val (main, extra) = remember(episodes, native) {
         if (native) episodes to emptyList() else episodes.partition { it.kind == AnimeEpisodeKind.MAIN }
@@ -2299,7 +2299,8 @@ private fun AnimePlayerEpisodes(
             val listRows = desktopRail || term.isNotBlank()
             val columns = if (listRows) 1 else animeEpisodeGridColumns(maxWidth - panelPadding * 2, fontScale)
             LazyVerticalGrid(GridCells.Fixed(columns),
-                modifier = Modifier.fillMaxSize(), state = scroll, userScrollEnabled = active,
+                modifier = Modifier.fillMaxSize().dismissSearchKeyboardOnScroll(active && searchVisible),
+                state = scroll, userScrollEnabled = active,
                 contentPadding = PaddingValues(start = panelPadding, end = panelPadding, top = 4.dp, bottom = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(if (listRows) 3.dp else 8.dp)) {

@@ -38,6 +38,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.reader.NovelReaderPane
 import dev.mangaflow.ui.ActionPrompt
@@ -47,6 +49,8 @@ import dev.mangaflow.ui.PageTitleHeader
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.screenFitContentInsets
+import dev.mangaflow.ui.searchKeyboardVisible
+import dev.mangaflow.ui.motion.MotionBackHandler
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import kotlinx.coroutines.CancellationException
@@ -385,6 +389,12 @@ internal fun NovelWorkspace(
     val localSurface = bookOpen || browseBack != null || historyConfirmation != null || saveConfirmation != null ||
         problem != null || discussion != null || trackingBook != null || personalSheet != null ||
         sourceSheetOwner != null || query.isNotEmpty() || personalQuery != null
+    val nestedBack = localSurface || (navigationVisible && tab != NovelTab.DISCOVER)
+    // These pages swap inside one live root. A completed outer route preview would
+    // gate that same root before it could handle the return to the directory.
+    val keyboardOwnsBack = platformKind == PlatformKind.ANDROID && nestedBack && searchKeyboardVisible()
+    MotionBackHandler(enabled = active && platformKind != PlatformKind.DESKTOP && nestedBack && !keyboardOwnsBack,
+        state = null, onBack = ::goBack)
     val destinationReady = !pendingDestination && searchRequest == consumedSearch
     val findAvailable = when {
         reading != null -> document != null && !needsRestart
@@ -393,7 +403,7 @@ internal fun NovelWorkspace(
     }
     SideEffect {
         if (active) {
-            onNestedBackChange(localSurface || (navigationVisible && tab != NovelTab.DISCOVER))
+            onNestedBackChange(nestedBack)
             onNestedContentChange(bookOpen)
             if (destinationReady) onDestinationChange(tab)
             onFindAvailable(findAvailable)

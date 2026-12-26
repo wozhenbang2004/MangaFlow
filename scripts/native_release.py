@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -15,8 +16,10 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
-REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "wozhenbang2004/MangaFlow")
+PUBLISH_REPOSITORY = "wozhenbang2004/MangaFlow"
+REPOSITORY = os.environ.get("GITHUB_REPOSITORY", PUBLISH_REPOSITORY)
 API = f"https://api.github.com/repos/{REPOSITORY}"
+DOWNLOAD = f"https://github.com/{REPOSITORY}/releases/download/"
 
 
 class ReleaseHttpError(RuntimeError):
@@ -25,7 +28,8 @@ class ReleaseHttpError(RuntimeError):
         self.code = code
 
 
-def request_json(url: str, *, data: bytes | None = None, content_type: str = "application/json", missing: bool = False):
+def request_json(url: str, *, data: bytes | None = None, content_type: str = "application/json",
+                 missing: bool = False, deadline: float | None = None):
     token = os.environ["GH_TOKEN"]
     request = Request(url, data=data, headers={
         "Authorization": f"Bearer {token}",
@@ -38,31 +42,51 @@ def request_json(url: str, *, data: bytes | None = None, content_type: str = "ap
     # before retrying because GitHub may have accepted their bytes already.
     attempts = 4 if data is None else 1
     for attempt in range(attempts):
+        timeout = 45 if data is None else 180
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("Android release handoff timed out. Windows installers remain in workflow artifacts.")
         try:
-            with urlopen(request, timeout=45) as response:
+            with urlopen(request, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as error:
             if missing and error.code == 404:
                 return None
-            if data is None and error.code in {408, 429, 500, 502, 503, 504} and attempt < attempts - 1:
-                time.sleep(2 ** attempt)
-                continue
-            raise ReleaseHttpError(error.code) from None
+            if data is not None or error.code not in {408, 429, 500, 502, 503, 504} or attempt == attempts - 1:
+                raise ReleaseHttpError(error.code) from None
         except (OSError, HTTPException):
-            if data is None and attempt < attempts - 1:
-                time.sleep(2 ** attempt)
-                continue
-            raise
+            if attempt == attempts - 1:
+                raise
+        delay = 2 ** attempt
+        time.sleep(delay if deadline is None else min(delay, max(0, deadline - time.monotonic())))
 
 
 def plan() -> None:
     sha = os.environ["GITHUB_SHA"]
+    if not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise RuntimeError("Invalid native source revision")
     version = None
+    # A manual Android run for the same SHA can start while Windows is packaging.
+    # The attachment job must keep the version already embedded in its installers.
+    staged_numbers = set()
+    for path in Path("dist/native").glob("MangaFlow-*-windows-x64.*"):
+        match = re.fullmatch(r"MangaFlow-0\.1\.(\d+)-windows-x64\.(?:exe|msi)", path.name)
+        if match:
+            staged_numbers.add(int(match.group(1)))
+    if len(staged_numbers) > 1:
+        raise RuntimeError("Windows artifacts belong to different release numbers")
+    push = os.environ["GITHUB_EVENT_NAME"] == "push"
+    url = f"{API}/actions/workflows/android-release.yml/runs?head_sha={sha}&branch=main&per_page=100"
     for attempt in range(20):
-        runs = request_json(f"{API}/actions/workflows/android-release.yml/runs?head_sha={sha}&branch=main&per_page=20")
-        matching = [run for run in runs["workflow_runs"] if run["head_sha"] == sha and run["event"] in {"push", "workflow_dispatch"}]
+        runs = request_json(url + ("&event=push" if push else ""))
+        matching = [run for run in runs["workflow_runs"]
+                    if run["head_sha"] == sha and run["head_branch"] == "main"
+                    and (run["event"] == "push" or not push and run["event"] == "workflow_dispatch")
+                    and (not staged_numbers or run["run_number"] in staged_numbers)]
         if matching:
-            number = max(matching, key=lambda run: run["id"])["run_number"]
+            run = max(matching, key=lambda item: item["id"])
+            number = int(run["run_number"])
             version = f"0.1.{number}"
             break
         if attempt != 19:
@@ -71,6 +95,7 @@ def plan() -> None:
         raise RuntimeError("No matching main Android release run exists for this exact source commit")
     with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as output:
         output.write(f"MANGA_VERSION={version}\nMANGA_TAG=v{version}\nMANGA_BUILD_NUMBER={number}\n")
+        output.write(f"MANGA_ANDROID_RUN_ID={int(run['id'])}\n")
     print(f"Native application version: {version}; source: {sha}")
 
 
@@ -83,12 +108,23 @@ def file_sha(path: Path) -> str:
     return digest.hexdigest()
 
 
-def runtime_fingerprint(root: Path) -> str:
+def runtime_fingerprint(entries: list[dict]) -> str:
+    # Use the same relative paths and digests on both runners without reading the JRE twice.
     digest = hashlib.sha256()
-    for path in sorted((item for item in root.rglob("*") if item.is_file()),
-                       key=lambda item: item.relative_to(root).as_posix()):
-        digest.update((path.relative_to(root).as_posix() + "\0" + file_sha(path) + "\n").encode("utf-8"))
+    for entry in sorted(entries, key=lambda item: item["path"]):
+        if entry["path"].startswith("runtime/"):
+            relative = entry["path"].removeprefix("runtime/")
+            digest.update((relative + "\0" + entry["sha256"] + "\n").encode("utf-8"))
     return digest.hexdigest()
+
+
+def file_build(entry: dict) -> int:
+    digest = entry.get("sha256", "")
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        return 0
+    match = re.fullmatch(re.escape(DOWNLOAD) + r"v0\.1\.([1-9]\d*)/MangaFlow-file-" + digest + r"\.bin",
+                         entry.get("url", ""))
+    return int(match.group(1)) if match else 0
 
 
 def previous_file_assets() -> dict[str, dict]:
@@ -97,7 +133,7 @@ def previous_file_assets() -> dict[str, dict]:
     Protocol 2 covers app, runtime and launcher; protocol 1 remains for older
     installed clients. Never reuse unverified or non-content-addressed URLs.
     """
-    prefix = f"https://github.com/{REPOSITORY}/releases/download/"
+    number = int(os.environ["MANGA_BUILD_NUMBER"])
     releases = request_json(f"{API}/releases?per_page=20")
     for release in releases:
         if release.get("draft") or release.get("prerelease") or release["tag_name"] == os.environ["MANGA_TAG"]:
@@ -108,7 +144,7 @@ def previous_file_assets() -> dict[str, dict]:
             key=lambda item: not item["name"].endswith("-windows-x64.update-v2.json"),
         )
         for asset in candidates:
-            if not asset.get("digest", "").startswith("sha256:") or not 0 < asset["size"] <= 2 * 1024 * 1024:
+            if not (asset.get("digest") or "").startswith("sha256:") or not 0 < asset["size"] <= 2 * 1024 * 1024:
                 continue
             try:
                 request = Request(asset["browser_download_url"], headers={"User-Agent": "MangaFlow-release"})
@@ -121,9 +157,7 @@ def previous_file_assets() -> dict[str, dict]:
                     continue
                 previous = {
                     entry["sha256"]: entry for entry in manifest["files"]
-                    if entry.get("url", "").startswith(prefix) and
-                    entry.get("url", "").endswith(f"/MangaFlow-file-{entry['sha256']}.bin") and
-                    isinstance(entry.get("size"), int)
+                    if 0 < file_build(entry) < number and isinstance(entry.get("size"), int)
                 }
                 if previous:
                     return previous
@@ -170,14 +204,14 @@ def stage_incremental(image: Path, destination: Path, version: str) -> None:
             url = previous["url"]
         else:
             name = f"MangaFlow-file-{digest}.bin"
-            url = f"https://github.com/{REPOSITORY}/releases/download/{os.environ['MANGA_TAG']}/{name}"
+            url = f"{DOWNLOAD}{os.environ['MANGA_TAG']}/{name}"
             if name not in new_assets:
                 shutil.copy2(path, destination / name)
                 new_assets.add(name)
         entries.append({"path": relative, "size": path.stat().st_size, "sha256": digest,
                         "checksum": format(checksum & 0xffffffff, "x"), "url": url})
 
-    fingerprint = runtime_fingerprint(runtime)
+    fingerprint = runtime_fingerprint(entries)
     common = {"version": version, "sourceCommit": os.environ["GITHUB_SHA"]}
     legacy = {**common, "protocol": 1, "runtimeFingerprint": fingerprint,
               "files": [entry for entry in entries if entry["path"].startswith("app/")]}
@@ -199,8 +233,8 @@ def stage() -> None:
     destination = Path("dist/native")
     destination.mkdir(parents=True, exist_ok=True)
     files = sorted([*(root / "exe").glob("*.exe"), *(root / "msi").glob("*.msi")])
-    if not files:
-        raise RuntimeError("The Windows package task produced no installer")
+    if not files or len({path.suffix.lower() for path in files}) != len(files):
+        raise RuntimeError("Expected one unambiguous installer per Windows package type")
     for path in files:
         name = f"MangaFlow-{version}-windows-x64{path.suffix.lower()}"
         shutil.copy2(path, destination / name)
@@ -208,44 +242,54 @@ def stage() -> None:
     stage_incremental(root / "app" / "MangaFlow", destination, version)
 
 
-def release_handoff_blocker(sha: str, number: str) -> str | None:
-    """A successful EXE build is not a failure when its Android release is superseded.
-
-    Keep published-release integrity strict; only skip an unpublishable attachment.
-    Workflow artifacts retain the exact Windows installers for that source SHA.
-    """
-    main = request_json(f"{API}/git/ref/heads/main")
-    if main["object"]["sha"] != sha:
-        return "newer main commit owns the next Android release"
-
-    runs = request_json(
-        f"{API}/actions/workflows/android-release.yml/runs?head_sha={sha}&branch=main&per_page=20"
-    )
-    matching = [run for run in runs["workflow_runs"]
-                if run["head_sha"] == sha and str(run["run_number"]) == number]
-    if matching and matching[0]["status"] == "completed" and matching[0]["conclusion"] != "success":
-        return f"matching Android release finished as {matching[0]['conclusion']}"
-    return None
+def wait_for_release(tag: str, sha: str, number: int) -> int | None:
+    """Follow the admitted Android run even after another ordinary push to main."""
+    # One admitted build may still own the release slot. Each Android job can take 60 min.
+    deadline = time.monotonic() + 125 * 60
+    run_id = int(os.environ["MANGA_ANDROID_RUN_ID"])
+    completed_reads = 0
+    while time.monotonic() < deadline:
+        release = request_json(f"{API}/releases/tags/{tag}", missing=True, deadline=deadline)
+        if release is not None and not release["draft"]:
+            return release["id"]
+        run = request_json(f"{API}/actions/runs/{run_id}", deadline=deadline)
+        if run["id"] != run_id or run["head_sha"] != sha or run["run_number"] != number or run["head_branch"] != "main":
+            raise RuntimeError("Android handoff no longer matches the staged Windows build")
+        # Allow the tag endpoint to catch up after completion. Superseded Android
+        # runs may finish successfully without publishing anything.
+        completed_reads = completed_reads + 1 if run["status"] == "completed" else 0
+        if completed_reads >= 4:
+            print(f"::warning::Android run {run_id} ended ({run['conclusion']}) without publishing {tag}. "
+                  "Windows installers remain in workflow artifacts.")
+            return None
+        time.sleep(min(5 if completed_reads else 30, max(0, deadline - time.monotonic())))
+    raise TimeoutError("Android release handoff timed out. Windows installers remain in workflow artifacts.")
 
 
 def all_release_assets(release_id: int) -> dict[str, dict]:
     """The release's embedded assets may be truncated; paginate for safe reruns."""
     assets: dict[str, dict] = {}
-    for page in range(1, 16):
+    for page in range(1, 46):  # up to 4000 staged files plus the Android assets
         batch = request_json(f"{API}/releases/{release_id}/assets?per_page=100&page={page}")
-        assets.update((asset["name"], asset) for asset in batch)
+        for asset in batch:
+            if asset["name"] in assets:
+                raise RuntimeError("Ambiguous release attachment list")
+            assets[asset["name"]] = asset
         if len(batch) < 100:
             return assets
     raise RuntimeError("Release asset list exceeds the supported pagination limit")
 
 
 def verify_native_asset(asset: dict, path: Path, digest: str) -> None:
-    if asset["size"] != path.stat().st_size or asset.get("digest") != digest:
+    if (asset.get("state") != "uploaded" or asset.get("name") != path.name
+            or asset["size"] != path.stat().st_size or asset.get("digest") != digest):
         raise RuntimeError(f"An immutable native asset exists without a matching size and SHA-256: {path.name}")
 
 
 def upload_native_asset(release_id: int, path: Path, digest: str) -> dict:
     content = path.read_bytes()
+    if "sha256:" + hashlib.sha256(content).hexdigest() != digest:
+        raise RuntimeError(f"Staged asset changed before upload: {path.name}")
     url = (f"https://uploads.github.com/repos/{REPOSITORY}/releases/{release_id}/assets"
            f"?name={quote(path.name)}")
     if path.suffix in {".msi", ".exe"}:
@@ -273,57 +317,116 @@ def upload_native_asset(release_id: int, path: Path, digest: str) -> dict:
                 raise RuntimeError(f"Unable to publish {path.name} after five attempts") from failure
             time.sleep(3 * (2 ** attempt))
             continue
+        if uploaded.get("digest") is None:
+            uploaded = request_json(f"{API}/releases/assets/{uploaded['id']}")
         verify_native_asset(uploaded, path, digest)
         return uploaded
     raise AssertionError("Upload retry loop exhausted")
 
 
-def publish() -> None:
-    tag = os.environ["MANGA_TAG"]
-    sha = os.environ["GITHUB_SHA"]
-    release = None
-    # Android owns the signed release and its tag. Native packaging must never create a competing one.
-    for attempt in range(80):
-        release = request_json(f"{API}/releases/tags/{quote(tag, safe='')}", missing=True)
-        if release is not None and not release.get("draft"):
+def staged_files(version: str, sha: str, number: int) -> dict[Path, str]:
+    """Validate the complete flat artifact before writing any public attachment."""
+    root = Path("dist/native")
+    stem = f"MangaFlow-{version}-windows-x64"
+    files = {path.name: path for path in root.iterdir()}
+    installers = files.keys() & {stem + ".exe", stem + ".msi"}
+    legacy, complete = stem + ".update.json", stem + ".update-v2.json"
+    if (not installers or not {legacy, complete} <= files.keys()
+            or any(path.is_symlink() or not path.is_file() for path in files.values())
+            or any(files[name].stat().st_size == 0 for name in installers)):
+        raise RuntimeError("Windows installer or update catalogs are missing or invalid")
+    manifest = json.loads(files[complete].read_text(encoding="utf-8"))
+    entries = manifest["files"]
+    if (manifest["version"] != version or manifest["sourceCommit"] != sha
+            or manifest["protocol"] != 2 or not 3 <= len(entries) <= 4000
+            or manifest["runtimeFingerprint"] != runtime_fingerprint(entries)):
+        raise RuntimeError("Windows inventory does not belong to this run")
+    app = [item for item in entries if item["path"].startswith("app/")]
+    if json.loads(files[legacy].read_text(encoding="utf-8")) != {**manifest, "protocol": 1, "files": app}:
+        raise RuntimeError("Legacy Windows inventory does not match the complete inventory")
+    expected = installers | {legacy, complete}
+    paths = set()
+    for entry in entries:
+        path = entry["path"]
+        owner = file_build(entry)
+        if (not 0 < owner <= number or path.casefold() in paths or "\\" in path or ":" in path
+                or type(entry["size"]) is not int or entry["size"] < 0
+                or not re.fullmatch(r"[a-f0-9]{1,8}", entry["checksum"])
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+                or not (path == "MangaFlow.exe" or path.startswith(("app/", "runtime/")))):
+            raise RuntimeError("Invalid Windows incremental file reference")
+        paths.add(path.casefold())
+        if owner == number:
+            name = f"MangaFlow-file-{entry['sha256']}.bin"
+            if name not in files or files[name].stat().st_size != entry["size"]:
+                raise RuntimeError(f"Missing or truncated Windows file asset: {name}")
+            expected.add(name)
+    if (expected != files.keys() or not {"mangaflow.exe", "app/mangaflow.cfg"} <= paths
+            or not any(path.startswith("runtime/") for path in paths)):
+        raise RuntimeError("Incomplete Windows inventory or unexpected staged attachments")
+    digests = {}
+    for path in files.values():
+        digest = file_sha(path)
+        if path.suffix == ".bin" and path.name != f"MangaFlow-file-{digest}.bin":
+            raise RuntimeError("Incremental file asset name does not match its SHA-256")
+        digests[path] = "sha256:" + digest
+    return digests
+
+
+def android_assets(release_id: int, tag: str, sha: str) -> dict[str, dict]:
+    release = request_json(f"{API}/releases/tags/{tag}")
+    if (release["id"] != release_id or release["tag_name"] != tag or release["target_commitish"] != sha
+            or release["draft"] or release["prerelease"]):
+        raise RuntimeError("The matching Android release changed or is not public")
+    reference = request_json(f"{API}/git/ref/tags/{tag}")["object"]
+    for _ in range(4):
+        if reference["type"] != "tag":
             break
-        # A new push must not turn an already built EXE into a failed workflow.
-        # It cannot be published to another SHA's signed Android release either.
-        blocker = release_handoff_blocker(sha, os.environ["MANGA_BUILD_NUMBER"])
-        if blocker is not None:
-            print(f"::notice::Windows installers built and retained as workflow artifacts. "
-                  f"Skipping release attachment: {blocker}.")
-            return
-        if attempt != 79:
-            time.sleep(15)
-    if release is None or release.get("draft"):
-        raise RuntimeError("The matching signed Android release was not published within "
-                           "the wait window; the Windows installers remain in workflow artifacts")
-    reference = request_json(f"{API}/git/ref/tags/{quote(tag, safe='')}")["object"]
-    while reference["type"] == "tag":
         reference = request_json(f"{API}/git/tags/{reference['sha']}")["object"]
     if reference["type"] != "commit" or reference["sha"] != sha:
         raise RuntimeError("Release tag does not match the native application's exact source commit")
-    files = sorted((path for path in Path("dist/native").rglob("*")
-                    if path.is_file() and path.suffix.lower() in {".exe", ".msi", ".bin", ".json"}),
-                   key=lambda path: (path.suffix == ".json", path.name))
-    if not any(path.suffix in {".exe", ".msi"} for path in files):
-        raise RuntimeError("No Windows installers were downloaded from this workflow")
-    existing = all_release_assets(release["id"])
-    for path in files:
-        if path.suffix == ".bin":
-            if path.name != f"MangaFlow-file-{file_sha(path)}.bin":
-                raise RuntimeError("Incremental file asset name does not match its SHA-256")
-        elif not path.name.startswith(f"MangaFlow-{os.environ['MANGA_VERSION']}-windows-x64."):
-            raise RuntimeError("Native asset name does not match this release version")
-        digest = "sha256:" + file_sha(path)
-        if path.name in existing:
-            verify_native_asset(existing[path.name], path, digest)
-            print(f"Preserved immutable existing asset: {path.name}")
-            continue
-        uploaded = upload_native_asset(release["id"], path, digest)
-        existing[path.name] = uploaded
-        print(f"Published {uploaded['browser_download_url']}")
+    assets = all_release_assets(release_id)
+    for name in (f"MangaFlow-{tag[1:]}.apk", "latest.json"):
+        asset = assets.get(name, {})
+        if (asset.get("state") != "uploaded" or asset["size"] <= 0
+                or not re.fullmatch(r"sha256:[a-f0-9]{64}", asset.get("digest") or "")):
+            raise RuntimeError(f"Android release lacks a confirmed attachment: {name}")
+    return assets
+
+
+def publish() -> None:
+    number = int(os.environ["MANGA_BUILD_NUMBER"])
+    version, tag, sha = os.environ["MANGA_VERSION"], os.environ["MANGA_TAG"], os.environ["GITHUB_SHA"]
+    if (os.environ["GITHUB_REPOSITORY"] != PUBLISH_REPOSITORY or os.environ["GITHUB_REF"] != "refs/heads/main"
+            or version != f"0.1.{number}" or tag != f"v{version}" or not re.fullmatch(r"[a-f0-9]{40}", sha)):
+        raise RuntimeError("Native release plan does not match this main workflow")
+    files = staged_files(version, sha, number)
+    release_id = wait_for_release(tag, sha, number)
+    if release_id is None:
+        return
+
+    # Verify all prior attachments before the first write, then read back installers
+    # and file blobs before exposing the inventories. Never replace existing bytes.
+    expected = {path.name for path in files}
+    required = set()
+    for phase in ("payload", "catalog", "confirm"):
+        existing = android_assets(release_id, tag, sha)
+        native = {name for name in existing if name.startswith("MangaFlow-file-") or "-windows-x64." in name}
+        if not required <= native <= expected:
+            raise RuntimeError("Unexpected or missing Windows attachments on this release")
+        for path, digest in files.items():
+            if path.name in existing:
+                verify_native_asset(existing[path.name], path, digest)
+        if phase == "confirm":
+            break
+        for path in sorted(files):
+            if (path.suffix == ".json") != (phase == "catalog"):
+                continue
+            required.add(path.name)
+            if path.name not in existing:
+                uploaded = upload_native_asset(release_id, path, files[path])
+                print(f"Published {uploaded['browser_download_url']}")
+    print(f"Confirmed {len(files)} Windows release assets for {tag} at {sha}")
 
 
 

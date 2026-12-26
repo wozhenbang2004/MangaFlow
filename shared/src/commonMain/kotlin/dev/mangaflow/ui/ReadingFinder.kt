@@ -1,21 +1,8 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.background
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.ui.graphics.graphicsLayer
-import dev.mangaflow.ui.motion.LocalMotionEnabled
-import dev.mangaflow.ui.motion.MangaMotion
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -24,16 +11,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
@@ -46,8 +29,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionTabTreatment
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -187,36 +168,7 @@ internal fun ReadingQueryField(
     query: String, onQuery: (String) -> Unit, hint: String,
     requester: FocusRequester, modifier: Modifier, active: Boolean = true,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val keyboard = LocalSoftwareKeyboardController.current
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val emphasis = if (focused && active) 1f else 0f
-    val focusInk = if (LocalMotionEnabled.current)
-        animateFloatAsState(emphasis, tween(MangaMotion.Quick), label = "reading-query-focus") else null
-    Box(modifier) {
-        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp)
-            .graphicsLayer { alpha = focusInk?.value ?: emphasis }
-            .background(colors.primary, RoundedCornerShape(2.dp)))
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        BasicTextField(query, onValueChange = onQuery, singleLine = true, enabled = active, interactionSource = interaction,
-            modifier = Modifier.weight(1f).focusRequester(requester).semantics { contentDescription = hint },
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-            cursorBrush = SolidColor(colors.primary), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { keyboard?.hide() }),
-            decorationBox = { input ->
-                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) Text(hint, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    input()
-                }
-            })
-        if (query.isNotEmpty()) MotionIconButton(onClick = { onQuery(""); requester.requestFocus() },
-            enabled = active, modifier = Modifier.size(48.dp), tooltip = "清除搜索") {
-            Icon(Icons.Outlined.Close, "清除搜索", Modifier.size(18.dp))
-        }
-    }
-    }
+    CatalogueKeywordField(query, onQuery, hint, active, modifier, focusRequester = requester)
 }
 
 @Composable
@@ -249,9 +201,7 @@ internal fun LibraryFindToolbar(
             } else if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.padding(end = 12.dp).size(14.dp), strokeWidth = 1.5.dp)
         }
         val filters: @Composable (Modifier) -> Unit = { placement ->
-            MotionTabs(selected, options, onSelect, modifier = placement,
-                treatment = MotionTabTreatment.Soft, controlHeight = if (desktop) 36.dp else 44.dp,
-                enabled = active, role = Role.RadioButton)
+            CollectionTabs(options, selected, onSelect, placement, enabled = active)
         }
         LiquidGlassSurface(backdrop, role = GlassSurfaceRole.SEARCH, materialExpansion = { 1f }) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {

@@ -212,10 +212,12 @@ internal fun List<ReadingProgress>.latestDiscoveryReading(work: Manga): ReadingP
     asSequence().filter { it.manga.id == work.id && it.manga.sourceId == work.sourceId && it.chapterId.isNotBlank() }
         .maxByOrNull(ReadingProgress::updatedAt)
 
-private fun List<ReadingProgress>.discoveryProgressIndex(): Map<Pair<String, String>, ReadingProgress> {
+private fun List<ReadingProgress>.discoveryProgressIndex(
+    eligible: Set<String>? = null,
+): Map<Pair<String, String>, ReadingProgress> {
     val indexed = mutableMapOf<Pair<String, String>, ReadingProgress>()
     for (record in this) {
-        if (record.chapterId.isBlank()) continue
+        if (record.chapterId.isBlank() || eligible != null && record.manga.sourceId !in eligible) continue
         val key = record.manga.sourceId to record.manga.id
         val before = indexed[key]
         if (before == null || record.updatedAt > before.updatedAt) indexed[key] = record
@@ -1247,6 +1249,14 @@ private fun rememberFeaturedIds(state: BrowseState, adultProfile: Boolean): List
     val day = today.year * 366 + today.dayOfYear
     val edition = "${browseContentKey(state)}:$day"
     val picks = remember(state.items, edition, savedEdition, savedIds) {
+        // Appending a page normally leaves all six jackets intact. Stop at the
+        // last surviving ID instead of materializing a set for the whole feed.
+        if (edition == savedEdition && savedIds.size == 6) {
+            val missing = savedIds.toMutableSet()
+            for (work in state.items) {
+                if (work.coverUrl.isNotBlank() && missing.remove(work.id) && missing.isEmpty()) return@remember savedIds
+            }
+        }
         val available = state.items.asSequence().filter { it.coverUrl.isNotBlank() }.map(Manga::id).toCollection(LinkedHashSet())
         val retained = if (edition == savedEdition) savedIds.filter { it in available } else emptyList()
         if (retained.size == 6) savedIds else {
@@ -1360,7 +1370,7 @@ private fun DiscoveryPane(
         when {
             !allowHistory -> emptyMap()
             unified == null -> history.discoveryProgressIndex()
-            else -> history.filter { it.manga.sourceId in eligible }.discoveryProgressIndex()
+            else -> history.discoveryProgressIndex(eligible)
         }
     }
     val picks = if (recommended && allowHistory && progressIndex.isNotEmpty()) remember(state.items, progressIndex, eligible, unified) {
@@ -1406,7 +1416,13 @@ private fun DiscoveryPane(
                 .distinctBy(Manga::id).take(6).toList() else emptyList()
         }
         else -> remember(state.items, featuredIds) {
-            featuredIds.mapNotNull { id -> state.items.firstOrNull { it.id == id } }
+            val missing = featuredIds.toMutableSet()
+            val found = mutableMapOf<String, Manga>()
+            for (work in state.items) {
+                if (missing.isEmpty()) break
+                if (missing.remove(work.id)) found[work.id] = work
+            }
+            featuredIds.mapNotNull(found::get)
         }
     }
     val showFeatured = recommended && (!adultProfile || aggregateAdult) &&

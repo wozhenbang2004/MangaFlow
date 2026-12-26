@@ -4,7 +4,6 @@ import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -16,6 +15,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Check
@@ -34,12 +34,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalViewConfiguration
-import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.Role
@@ -48,7 +48,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
@@ -68,6 +67,7 @@ import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionSwap
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 
 /** The search hit's actual body sources, kept separate from rating-site marks. */
@@ -85,73 +85,80 @@ internal fun SearchSourceMarks(
         (matches + alignedSources).distinctBy(::federatedMangaIdentity).groupBy { it.sourceId }.values.toList()
     }
     val directSources = remember(matches) { matches.mapTo(mutableSetOf()) { it.sourceId } }
-    val sources = grouped.map { it.first() }
+    val sources = remember(grouped) { grouped.map { it.first() } }
     if (sources.isEmpty()) return
+    val minimum = if (platformKind == PlatformKind.DESKTOP && !LocalTouchExplorationEnabled.current) 32.dp else 48.dp
     if (showNames && onSource != null) {
         val first = sources.first()
         val name = first.sourceName.ifBlank { sourceDisplayName(first.sourceId) }
         val additional = sources.size - 1
         val interaction = remember(first.sourceId) { MutableInteractionSource() }
-        Row(modifier.heightIn(min = 34.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f, fill = false).heightIn(min = 32.dp).clip(RoundedCornerShape(6.dp))
+        val linked = first.sourceId !in directSources
+        val hits = grouped.first().size
+        Row(modifier.heightIn(min = minimum), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f, fill = false).heightIn(min = minimum).clip(RoundedCornerShape(6.dp))
                 .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-                    onClickLabel = "查看${name}的正文条目", onClick = { onSource(grouped.first()) })
-                .motionPress(interaction, pressedScale = .98f).padding(horizontal = 4.dp),
+                    onClickLabel = if (hits > 1) "选择正文条目" else "打开正文来源",
+                    onClick = { onSource(grouped.first()) })
+                .motionPress(interaction, pressedScale = .98f)
+                .clearAndSetSemantics {
+                    contentDescription = name + (if (linked) "，已核对同一作品" else "") +
+                        if (hits > 1) "，$hits 个条目" else ""
+                }.padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 ChapterSourceLogo(first.sourceId, name, Modifier.size(15.dp), muted = true)
                 Text(name, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodySmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (first.sourceId !in directSources) Icon(Icons.Outlined.Link, null, Modifier.size(12.dp))
-                if (grouped.first().size > 1) DesktopIndexNote(grouped.first().size.toString())
+                if (linked) Icon(Icons.Outlined.Link, null, Modifier.size(12.dp))
+                if (hits > 1) DesktopIndexNote(hits.toString())
             }
             if (additional > 0) {
                 val more = remember { MutableInteractionSource() }
-                Text("+$additional", Modifier.clip(RoundedCornerShape(6.dp)).clickable(interactionSource = more,
-                    indication = null, role = Role.Button, onClickLabel = "选择其他正文来源",
-                    onClick = { onSource(grouped.flatten()) }).motionPress(more, pressedScale = .97f)
-                    .semantics { contentDescription = "另有 $additional 个正文来源，选择条目" }
-                    .padding(horizontal = 7.dp, vertical = 8.dp),
-                    style = mangaMetricValueStyle(12.sp, 16.sp), color = MaterialTheme.colorScheme.primary)
+                Box(Modifier.sizeIn(minWidth = minimum, minHeight = minimum).clip(RoundedCornerShape(6.dp))
+                    .clickable(interactionSource = more, indication = null, role = Role.Button,
+                        onClickLabel = "选择正文来源", onClick = { onSource(grouped.flatten()) })
+                    .motionPress(more, pressedScale = .97f)
+                    .clearAndSetSemantics { contentDescription = "另有 $additional 个正文来源" },
+                    contentAlignment = Alignment.Center) {
+                    Text("+$additional", Modifier.padding(horizontal = 5.dp),
+                        style = mangaMetricValueStyle(12.sp, 16.sp), color = MaterialTheme.colorScheme.primary)
+                }
             }
         }
         return
     }
     if (onSource != null) {
-        val configuration = LocalViewConfiguration.current
-        val compactTargets = remember(configuration) {
-            object : ViewConfiguration by configuration {
-                override val minimumTouchTargetSize = DpSize(24.dp, 24.dp)
-            }
-        }
-        CompositionLocalProvider(LocalViewConfiguration provides compactTargets) {
-            Row(modifier.height(28.dp).horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically) {
-                grouped.forEach { sourceMatches ->
-                    val source = sourceMatches.first()
+        val labelWidth = 112.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        Row(modifier.heightIn(min = minimum).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(if (labelEachSource) 6.dp else 2.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            grouped.forEach { sourceMatches ->
+                val source = sourceMatches.first()
+                key(source.sourceId) {
                     val name = source.sourceName.ifBlank { sourceDisplayName(source.sourceId) }
-                    val interaction = remember(source.sourceId) { MutableInteractionSource() }
+                    val interaction = remember { MutableInteractionSource() }
                     val linkedOnly = source.sourceId !in directSources
-                    val description = if (linkedOnly) "$name，已核对同一作品，点击查看正文来源"
-                        else if (tagSearch && sourceMatches.size == 1) "打开${name}的标签命中结果"
-                        else if (sourceMatches.size == 1) "打开${name}的搜索结果"
-                        else "$name，${sourceMatches.size}条搜索结果，选择条目"
-                    Row(Modifier.height(28.dp).widthIn(min = 26.dp).clip(RoundedCornerShape(6.dp))
+                    val description = when {
+                        linkedOnly -> "$name，已核对同一作品"
+                        sourceMatches.size > 1 -> "$name，${sourceMatches.size} 条搜索结果"
+                        tagSearch -> "$name，标签命中"
+                        else -> name
+                    }
+                    Row(Modifier.heightIn(min = minimum).widthIn(min = minimum).clip(RoundedCornerShape(7.dp))
                         .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-                            onClickLabel = description, onClick = { onSource(sourceMatches) })
-                        .motionPress(interaction, pressedScale = .94f)
-                        .semantics(mergeDescendants = true) { contentDescription = description }
-                        .padding(horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                            onClickLabel = if (sourceMatches.size > 1) "选择正文条目" else "打开正文来源",
+                            onClick = { onSource(sourceMatches) })
+                        .motionPress(interaction, pressedScale = .96f)
+                        .clearAndSetSemantics { contentDescription = description }
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically) {
-                        ChapterSourceLogo(source.sourceId, name, Modifier.size(14.dp), muted = true)
-                        if (labelEachSource) Text(name,
-                            Modifier.widthIn(max = 112.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)),
-                            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (linkedOnly) Icon(Icons.Outlined.Link, null,
-                            Modifier.size(11.dp),
+                        ChapterSourceLogo(source.sourceId, name, Modifier.size(15.dp), muted = true)
+                        if (labelEachSource) Text(name, Modifier.widthIn(max = labelWidth),
+                            style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (linkedOnly) Icon(Icons.Outlined.Link, null, Modifier.size(12.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (sourceMatches.size > 1) Text(sourceMatches.size.toString(),
-                            modifier = Modifier.clearAndSetSemantics {},
                             style = mangaMetricValueStyle(12.sp, 16.sp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
@@ -264,6 +271,51 @@ internal fun SearchSourceSummary(
     }
 }
 
+/** Search providers keep their own counts and retry policy. Only the presentation is shared. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SearchProviderLine(
+    name: String, status: String, issue: String?, modifier: Modifier = Modifier,
+    onRetry: (() -> Unit)? = null, mark: @Composable () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember(name, issue) { mutableStateOf(false) }
+    val canExpand = !issue.isNullOrBlank()
+    val toggle = if (canExpand) {
+        val interaction = remember { MutableInteractionSource() }
+        Modifier.clip(RoundedCornerShape(9.dp))
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button,
+                onClickLabel = if (expanded) "收起错误详情" else "查看错误详情", onClick = { expanded = !expanded })
+            .motionPress(interaction, pressedScale = .985f)
+            .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
+    } else Modifier
+    Column(modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.weight(1f).heightIn(min = if (canExpand) 48.dp else 40.dp).then(toggle)
+                .semantics(mergeDescendants = true) { }.padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                Box(Modifier.size(18.dp).clearAndSetSemantics { }, contentAlignment = Alignment.Center) { mark() }
+                FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically) {
+                    Text(name, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(status, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        color = if (issue != null) colors.error else colors.onSurfaceVariant)
+                }
+                if (canExpand) Icon(Icons.Outlined.Info, null, Modifier.size(16.dp), tint = colors.error)
+            }
+            if (issue != null && onRetry != null) MotionTextButton(onRetry, Modifier.heightIn(min = 48.dp)
+                .semantics { contentDescription = "重试$name" }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                Text("重试", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+        if (expanded && !issue.isNullOrBlank()) SelectionContainer {
+            Text(issue, Modifier.padding(start = 27.dp, end = 6.dp, bottom = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = colors.error)
+        }
+    }
+}
+
 /** Keep the status and recovery action reachable even when the sources outgrow the toolbar. */
 @Composable
 internal fun SearchSourceProgress(
@@ -271,6 +323,7 @@ internal fun SearchSourceProgress(
     modifier: Modifier, wide: Boolean,
 ) {
     val sources = search.searchSources.values
+    if (sources.isEmpty()) return
     val finished = sources.count { !it.loading }
     val failed = sources.count { !it.loading && it.error != null }
     val busy = search.loading || search.refreshing || search.loadingMore
@@ -282,9 +335,9 @@ internal fun SearchSourceProgress(
     val interaction = remember { MutableInteractionSource() }
     val label = when {
         busy && finished == sources.size -> if (search.loadingMore) "加载更多" else "正在更新"
-        busy -> "已返回 $finished/${sources.size}"
+        busy -> "已查询 $finished/${sources.size}"
         failed == sources.size -> "来源暂不可用"
-        failed > 0 -> "$failed 个来源失败"
+        failed > 0 -> "$failed 个来源需重试"
         finished < sources.size || search.error != null -> "查询未完成"
         else -> "${sources.size} 个来源"
     }
@@ -295,6 +348,7 @@ internal fun SearchSourceProgress(
                     onClickLabel = "查看各来源查询结果", onClick = { expanded = !expanded })
                 .motionPress(interaction, enabled = active, pressedScale = .98f)
                 .semantics(mergeDescendants = true) {
+                    stateDescription = if (expanded) "已展开" else "已收起"
                     contentDescription = "共 ${sources.size} 个来源，已结束 $finished 个，失败 $failed 个"
                 }.padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -331,28 +385,26 @@ internal fun SearchSourceProgress(
                 if (search.fromCache && search.items.isNotEmpty() && (busy || failed > 0))
                     Text("保留上次可用的结果。", Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                sources.sortedByDescending { it.error != null }.forEach { lane ->
+                val ordered = remember(search.searchSources) { sources.sortedByDescending { !it.loading && it.error != null } }
+                ordered.forEach { lane ->
                     key(lane.sourceId) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ChapterSourceLogo(lane.sourceId, lane.sourceName, Modifier.size(18.dp), muted = lane.loading)
-                            Column(Modifier.weight(1f)) {
-                                Text(lane.sourceName, style = MaterialTheme.typography.bodyMedium)
-                                lane.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error) }
-                            }
-                            Text(when {
-                                lane.loading -> "查询中"
-                                lane.error != null -> "未完成"
-                                lane.hasMore -> "还有更多"
-                                else -> "已完成"
-                            }, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                        val name = lane.sourceName.ifBlank { sourceDisplayName(lane.sourceId) }
+                        val status = when {
+                            lane.loading -> "查询中"
+                            lane.error != null -> "需重试"
+                            lane.hasMore -> "还有更多"
+                            else -> "已完成"
+                        }
+                        SearchProviderLine(name, status, lane.error.takeUnless { lane.loading },
+                            Modifier.padding(horizontal = 12.dp)) {
+                            ChapterSourceLogo(lane.sourceId, name, Modifier.size(17.dp), muted = lane.loading)
                         }
                     }
                 }
             }
         }
         if (wide && failed > 0 && search.items.isNotEmpty())
-            dev.mangaflow.ui.motion.MotionTextButton(onClick = onRetry, enabled = active && !busy) {
+            MotionTextButton(onClick = onRetry, enabled = active && !busy) {
                 Text("重试失败来源", style = MaterialTheme.typography.labelMedium)
             }
     }
@@ -376,7 +428,7 @@ internal fun FederatedSearchChoices(
     val frozen = remember(matches) { matches.distinctBy(::federatedMangaIdentity) }
     val entries = remember(frozen) { searchEntryPresentations(frozen) }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val heading = frozen.firstOrNull()?.title.orEmpty()
+    val title = frozen.firstOrNull()?.title.orEmpty()
     var query by remember(frozen) { mutableStateOf("") }
     val terms = remember(query) { readingTerms(query) }
     val list = key(terms) { rememberLazyListState() }
@@ -385,7 +437,7 @@ internal fun FederatedSearchChoices(
         entry.manga.readingSearchText(listOf(entry.manga.latestChapter, entry.manga.status).joinToString("\n"))
     }
     val shown = filtered.orEmpty()
-    var pendingOpen by remember { mutableStateOf<Manga?>(null) }
+    var pendingOpen by remember(frozen) { mutableStateOf<Manga?>(null) }
     MotionBottomSheet(onDismissRequest = {
         onDismiss()
         pendingOpen?.let(onOpen)
@@ -395,7 +447,7 @@ internal fun FederatedSearchChoices(
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp).heightIn(min = 44.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                    Text(heading, style = browseTitleStyle(20.sp, 26.sp),
+                    Text(title, Modifier.semantics { heading() }, style = browseTitleStyle(20.sp, 26.sp),
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     val counts = when {
                         filtered == null -> "查找中…"
@@ -411,8 +463,7 @@ internal fun FederatedSearchChoices(
             }
             if (entries.size >= 5) {
                 ReadingQueryField(query, { query = it }, "查找来源、书名、作者或章节", remember { FocusRequester() },
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-                        .background(colors.surfaceContainerLow, RoundedCornerShape(14.dp)).padding(start = 12.dp))
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
             }
             Box(Modifier.weight(1f, fill = false).fillMaxWidth()) {
             LazyColumn(Modifier.fillMaxWidth(), state = list,
@@ -425,24 +476,27 @@ internal fun FederatedSearchChoices(
                 items(shown, key = { federatedMangaIdentity(it.manga) }, contentType = { "native-search-choice" }) { entry ->
                     val manga = entry.manga
                     var identityVisible by remember(federatedMangaIdentity(manga)) { mutableStateOf(false) }
-                    val interaction = remember(manga.id) { MutableInteractionSource() }
+                    val interaction = remember(manga.sourceId, manga.id) { MutableInteractionSource() }
                     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
-                        .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
+                        .catalogueRowFeedback(interaction)
+                        .combinedClickable(enabled = pendingOpen == null, interactionSource = interaction, indication = null, role = Role.Button,
                             onClickLabel = "打开${entry.sourceName}的${manga.title}",
                             onLongClickLabel = if (identityVisible) "收起来源标识" else "查看来源标识",
                             onLongClick = { identityVisible = !identityVisible },
-                            onClick = { pendingOpen = manga; dismiss() })
-                        .motionPress(interaction, pressedScale = .99f)
+                            onClick = { if (pendingOpen == null) { pendingOpen = manga; dismiss() } })
+                        .motionPress(interaction, enabled = pendingOpen == null, pressedScale = .99f)
                         .padding(horizontal = 8.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        if (entry.sameSourceCount > 1) MangaCover(manga, repository,
-                            Modifier.size(28.dp, 40.dp).mangaCoverCard(4.dp))
-                        else ChapterSourceLogo(manga.sourceId, entry.sourceName, Modifier.size(16.dp))
+                        Box(Modifier.width(36.dp), contentAlignment = Alignment.Center) {
+                            if (entry.sameSourceCount > 1) MangaCover(manga, repository,
+                                Modifier.size(36.dp, 52.dp).mangaCoverCard(5.dp, shadowRadius = 3.dp))
+                            else ChapterSourceLogo(manga.sourceId, entry.sourceName, Modifier.size(19.dp))
+                        }
                         Column(Modifier.weight(1f).padding(start = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                 if (entry.sameSourceCount > 1)
-                                    ChapterSourceLogo(manga.sourceId, entry.sourceName, Modifier.size(14.dp))
+                                    ChapterSourceLogo(manga.sourceId, entry.sourceName, Modifier.size(15.dp))
                                 Text(searchMatchText(entry.primary, query, colors.primary),
                                     fontFamily = if (entry.primaryIsTitle) mangaFontFamily(MangaFontScene.WORK_TITLE) else null,
                                     fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
@@ -453,12 +507,14 @@ internal fun FederatedSearchChoices(
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                             // Only genuinely indistinguishable metadata needs a native identifier up front.
                             if (entry.ambiguous || identityVisible) Text(entry.identity,
-                                fontSize = 10.sp, lineHeight = 13.sp, color = colors.onSurfaceVariant,
-                                maxLines = if (identityVisible) 3 else 1,
+                                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+                                maxLines = if (identityVisible) Int.MAX_VALUE else 1,
                                 overflow = if (identityVisible) TextOverflow.Ellipsis else TextOverflow.MiddleEllipsis)
                         }
-                        if (desktop) MotionIconButton(onClick = { identityVisible = !identityVisible },
-                            modifier = Modifier.size(34.dp), tooltip = if (identityVisible) "收起来源标识" else "查看来源标识") {
+                        if (desktop || entry.ambiguous || identityVisible) MotionIconButton(
+                            onClick = { identityVisible = !identityVisible }, enabled = pendingOpen == null,
+                            modifier = Modifier.size(if (desktop && !LocalTouchExplorationEnabled.current) 36.dp else 48.dp),
+                            tooltip = if (identityVisible) "收起来源标识" else "查看来源标识") {
                             Icon(Icons.Outlined.Info, if (identityVisible) "收起来源标识" else "查看来源标识", Modifier.size(16.dp))
                         }
                     }

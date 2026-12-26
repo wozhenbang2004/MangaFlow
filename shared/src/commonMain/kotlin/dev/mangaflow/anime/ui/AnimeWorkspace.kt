@@ -979,7 +979,8 @@ private fun AnimeWorkspaceContent(
     }
 
     val canGoBack = route.depth > 0 || baseDestination != AnimeWorkspaceDestination.HOME
-    MotionBackHandler(active && canGoBack && !overlayVisible && !searchExpanded && !searchPresent,
+    val libraryKeyboard = findingInLibrary && platformKind == PlatformKind.ANDROID && searchKeyboardVisible()
+    MotionBackHandler(active && canGoBack && !overlayVisible && !searchExpanded && !searchPresent && !libraryKeyboard,
         state = null, onBack = ::back)
 
     Column(modifier.fillMaxSize()) {
@@ -1227,6 +1228,7 @@ private fun AnimeWorkspaceContent(
                 modifier = Modifier.fillMaxSize()
                     .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                     .padding(vertical = 2.dp)) { height, inputActive ->
+                if (height <= 0.dp) return@ExpandingSearchBar
                 val keyboard = LocalSoftwareKeyboardController.current
                 val focus = LocalFocusManager.current
                 fun releaseSearchInput() {
@@ -1314,11 +1316,15 @@ private fun AnimeWorkspaceContent(
                     anchor?.let { (row, offset) -> searchScroll.requestScrollToItem(row, offset) }
                 }
                 val searchFocus = LocalDesktopSearchFocus.current
+                // Editing on a phone can replace many results with a single tall suggestion item.
+                // Keep its offset out of the list that owns the last submitted search.
+                val visibleScroll = if (platformKind == PlatformKind.ANDROID && !ownsResults)
+                    remember(term, matchingReference) { LazyListState() } else searchScroll
                 LazyColumn(Modifier.align(Alignment.TopCenter).widthIn(max = if (twoColumns) 1100.dp else MangaLayout.ListWidth)
                     .desktopSearchResultsGroup(inputActive && (!ownsResults || search.groups.isNotEmpty()))
                     .fillMaxWidth().heightIn(max = height).motionInputGate(inputActive)
                     .then(if (desktop) Modifier else Modifier.bottomPullLoad(searchPull)),
-                    state = searchScroll, userScrollEnabled = inputActive,
+                    state = visibleScroll, userScrollEnabled = inputActive,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     browseCandidate?.let { candidate -> item(key = "source-association") {
@@ -1346,7 +1352,12 @@ private fun AnimeWorkspaceContent(
                         else -> animeSearchResults(search, controller, matchingReference, inputActive,
                             shares = publicShares.takeIf { searchIndex != null && !matchingReference },
                             onRetryShares = { shareRefresh++ }, backdrop = backdrop,
-                            onOpenGroup = { openSearchResult(it) },
+                            onOpenGroup = { group ->
+                                if (inputActive) {
+                                    if (platformKind == PlatformKind.ANDROID) releaseSearchInput()
+                                    openSearchResult(group)
+                                }
+                            },
                             workActions = workActions.forCurrent { subject ->
                                 val current = controller.searchState.value
                                 if (inputActive && searchExpanded && !current.indexOnly &&

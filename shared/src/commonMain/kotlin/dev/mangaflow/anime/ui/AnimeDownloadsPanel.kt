@@ -24,7 +24,6 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -174,22 +173,10 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                 }
             } else Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                BoxWithConstraints(Modifier.weight(1f)) {
-                    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                    val compact = maxWidth < 292.dp * scale
-                    val labels = if (compact) listOf("全部", "未完", "离线", "失败")
-                        else listOf("全部", "待完成", "可离线", "失败")
-                    val summaries = remember(counts) {
-                        listOf("全部下载", "待完成", "可离线", "下载失败").mapIndexed { index, name ->
-                            "$name · ${counts[index]} 集"
-                        }
-                    }
-                    MotionTabs(filter, if (maxWidth >= 524.dp * scale) summaries else labels,
-                        onSelect = { filter = it; selectedSubjectId = null },
-                        modifier = Modifier.fillMaxWidth().motionInputGate(!actionsPresent), controlHeight = 44.dp,
-                        treatment = MotionTabTreatment.Soft, fullWidthIndicator = true, hoverLens = true,
-                        tooltips = summaries, enabled = !actionsPresent)
-                }
+                CollectionTabs(listOf("全部", "待完成", "可离线", "失败"), filter,
+                    { filter = it; selectedSubjectId = null }, Modifier.weight(1f),
+                    enabled = !actionsPresent, counts = counts, unit = "集",
+                    descriptions = listOf("全部下载", "待完成", "可离线", "下载失败"))
                 Box {
                     MotionIconButton(onClick = { actionsOpen = true }, enabled = !actionsPresent,
                         modifier = Modifier.size(44.dp), tooltip = "下载选项") {

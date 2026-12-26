@@ -122,6 +122,8 @@ import dev.mangaflow.ui.DesktopSectionTabs
 import dev.mangaflow.ui.desktopTabContentWidth
 import dev.mangaflow.ui.rememberSearchReceipt
 import dev.mangaflow.ui.searchReceipt
+import dev.mangaflow.ui.SearchLayerBackHandler
+import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.DetailAction
 import dev.mangaflow.ui.DetailTag
 import dev.mangaflow.ui.screenFitContentInsets
@@ -359,7 +361,7 @@ internal fun AnimeDetailPane(
         val matches = if (search.isEmpty()) selectedEpisodes else episodeIndex?.find(search).orEmpty()
         if (episodeReversed) matches.asReversed() else matches
     }
-    BackHandler(android && active && detailTab == 0 && episodeSearch && !statusPresent && episodeMenuOwner == null) {
+    SearchLayerBackHandler(android && active && detailTab == 0 && episodeSearch && !statusPresent && episodeMenuOwner == null) {
         closeEpisodeSearch()
     }
     val reportSearchExit by rememberUpdatedState(registerEpisodeSearchExit)
@@ -936,8 +938,9 @@ internal fun AnimeDetailPane(
                                     }
                                 }
                             }
-                            else -> Column(Modifier.fillMaxSize().animeLocalFind(paneActive, episodeSearch,
-                                detail.episodes.size > 1, ::startEpisodeSearch, ::closeEpisodeSearch)) {
+                            else -> Column(Modifier.fillMaxSize()
+                                .dismissSearchKeyboardOnScroll(paneActive && episodeSearch)
+                                .animeLocalFind(paneActive, episodeSearch, detail.episodes.size > 1, ::startEpisodeSearch, ::closeEpisodeSearch)) {
                                 if (!episodeSearch) AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                     sourceSearchInProgress, hasSourceIssues, paneActive,
                                     Modifier.padding(horizontal = horizontal).detailEntrance(arrival, DetailBeat.Episodes),

@@ -27,6 +27,9 @@ internal class ExperienceMemoryCache(private val cache: MemoryCache, private val
     private var limit = (automaticTotal * .18).toLong().coerceAtLeast(0L)
     private var revision = -1L
     private var idleMillis = 0L
+    // The delegate is private, strong-only and built with Long.MAX_VALUE. Only this
+    // wrapper removes entries or requests an LRU trim. Track membership without
+    // asking Coil for a full key snapshot for each preview in a reader window.
     private val accessed = mutableMapOf<MemoryCache.Key, Long>()
     private val mutableExpiryDeadline = MutableStateFlow<Long?>(null)
     internal val expiryDeadline = mutableExpiryDeadline.asStateFlow()
@@ -42,6 +45,11 @@ internal class ExperienceMemoryCache(private val cache: MemoryCache, private val
     override val size: Long get() = synchronized(lock) { cache.size }
     override val maxSize: Long get() = synchronized(lock) { limit }
     override val keys: Set<MemoryCache.Key> get() = synchronized(lock) { cache.keys }
+    internal fun containsPreview(key: MemoryCache.Key): Boolean = synchronized(lock) {
+        val last = accessed[key] ?: return@synchronized false
+        // Inspection must not promote a speculative page or renew its idle deadline.
+        idleMillis == 0L || monotonicTimeMillis() - last < idleMillis
+    }
     override fun get(key: MemoryCache.Key): MemoryCache.Value? = synchronized(lock) {
         val now = monotonicTimeMillis()
         val last = accessed[key]
@@ -134,26 +142,28 @@ internal class ExperienceMemoryCache(private val cache: MemoryCache, private val
             (idleMillis / 60_000L).toInt(), now, nextExpiry(), lastReclaimedAt,
             expiredEntries, expiredBytes, evictedEntries, evictedBytes, clearedEntries, clearedBytes, rangeEntries, rangeBytes)
     }
-    private fun trimExpired(now: Long) {
-        if (idleMillis > 0L) {
-            val before = cache.size
-            var removed = 0
-            val iterator = accessed.iterator()
-            while (iterator.hasNext()) {
-                val (key, last) = iterator.next()
-                if (now - last >= idleMillis) {
-                    if (cache.remove(key)) removed++
-                    iterator.remove()
-                }
+    private fun trimExpired(now: Long, retentionChanged: Boolean = false) {
+        if (idleMillis == 0L || accessed.isEmpty()) return
+        // The timer can run early after a hit, but never late unless the user
+        // shortened the retention interval. Do not rescan the LRU on every insert.
+        if (!retentionChanged && (mutableExpiryDeadline.value ?: now) > now) return
+        val before = cache.size
+        var removed = 0
+        val iterator = accessed.iterator()
+        while (iterator.hasNext()) {
+            val (key, last) = iterator.next()
+            if (now - last >= idleMillis) {
+                if (cache.remove(key)) removed++
+                iterator.remove()
             }
-            recordRemoval(Removal.EXPIRED, removed, before, now)
         }
-        accessed.keys.retainAll(cache.keys)
+        recordRemoval(Removal.EXPIRED, removed, before, now)
         updateExpiryDeadline(now)
     }
     private fun trimCapacity(target: Long, now: Long) {
         val before = cache.size
-        val entries = cache.keys.size
+        if (before <= target) return
+        val entries = accessed.size
         cache.trimToSize(target)
         val retained = cache.keys
         accessed.keys.retainAll(retained)
@@ -206,7 +216,7 @@ internal class ExperienceMemoryCache(private val cache: MemoryCache, private val
         val protectedLimit = (automaticTotal * fraction).toLong().coerceAtLeast(0L)
         limit = manualBytes?.coerceAtLeast(0L) ?: protectedLimit
         val now = monotonicTimeMillis()
-        trimExpired(now)
+        trimExpired(now, retentionChanged)
         trimCapacity(limit, now)
         updateExpiryDeadline(now, reset = retentionChanged)
     }

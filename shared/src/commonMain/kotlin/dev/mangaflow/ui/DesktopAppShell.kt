@@ -140,10 +140,11 @@ internal fun Modifier.desktopSearchPaneKey(target: (() -> Boolean)?): Modifier =
         else if (event.type == KeyEventType.KeyUp) target() else true
     }
 
-/** For panels without a retained per-item focus map, enter the visible focus group. */
+/** F6 or down-arrow enters a visible group without a retained per-item focus map.
+ * Registering the group does not request focus, including on Android touch screens. */
 @Composable
 internal fun Modifier.desktopSearchResultsGroup(enabled: Boolean): Modifier {
-    if (!enabled || platformKind != PlatformKind.DESKTOP) return this
+    if (!enabled || (platformKind != PlatformKind.DESKTOP && platformKind != PlatformKind.ANDROID)) return this
     val focus = LocalDesktopSearchFocus.current ?: return this
     val requester = remember { FocusRequester() }
     DisposableEffect(focus, requester) {

@@ -6,8 +6,18 @@ import dev.mangaflow.platform.*
 
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.platform.LocalWindowInfo
+import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionBackHandler
 import dev.mangaflow.ui.motion.MotionBackState
 import androidx.compose.animation.core.animateDpAsState
@@ -120,6 +130,51 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import kotlinx.coroutines.flow.first
 
+// Keep IME animation pixels in layout. Search and the landscape dock need only the two edges.
+@Composable
+internal fun searchKeyboardVisible(): Boolean {
+    val ime = WindowInsets.ime
+    val density = LocalDensity.current
+    return remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }.value
+}
+
+// Keep the active find layer in charge of Back while the IME animates out.
+@Composable
+internal fun SearchLayerBackHandler(enabled: Boolean, onBack: () -> Unit) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    val ime = enabled && platformKind == PlatformKind.ANDROID && searchKeyboardVisible()
+    BackHandler(enabled) {
+        if (ime && keyboard != null) keyboard.hide() else onBack()
+    }
+}
+
+// A restored field keeps its query, but only an explicit opening should summon Android's IME.
+@Composable
+internal fun rememberSearchInputRequest(open: Boolean, request: Int, autofocus: Boolean): MutableState<Boolean> =
+    if (platformKind == PlatformKind.ANDROID) {
+        rememberSaveable(open, request, autofocus) { mutableStateOf(open && autofocus) }
+    } else remember(open, request, autofocus) { mutableStateOf(open && autofocus) }
+
+/** Observe a real drag in the results, leaving pull-to-refresh, horizontal chips and flings alone. */
+@Composable
+internal fun Modifier.dismissSearchKeyboardOnScroll(enabled: Boolean): Modifier {
+    if (!enabled || platformKind != PlatformKind.ANDROID) return this
+    val keyboard = LocalSoftwareKeyboardController.current ?: return this
+    val visible = searchKeyboardVisible()
+    return nestedScroll(remember(keyboard, visible) {
+        object : NestedScrollConnection {
+            var pending = visible
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (pending && source == NestedScrollSource.UserInput && consumed.y < 0f) {
+                    pending = false
+                    keyboard.hide()
+                }
+                return Offset.Zero
+            }
+        }
+    })
+}
+
 private val SearchShellShape = RoundedCornerShape(24.dp)
 
 private fun searchRevealWindow(progress: Float, from: Float, to: Float): Float {
@@ -188,9 +243,8 @@ internal fun ExpandingSearchBar(
     val showInputOutline = inputFocused && expanded && active && !scopeExpanded &&
         (!motion || keyboardFocusVisible)
     // A window resize or a return from another app must not reopen a dismissed keyboard.
-    var focusPending by remember(expanded, focusInputOnExpand, focusRequest) {
-        mutableStateOf(expanded && focusInputOnExpand && searchTarget != SearchTarget.TAG)
-    }
+    var focusPending by rememberSearchInputRequest(expanded, focusRequest,
+        focusInputOnExpand && searchTarget != SearchTarget.TAG)
     val hasScope = searchTarget != null
     val inputEndInset = if (hasScope) 88.dp else 44.dp
     val displayedQuery = if (expanded) query else retainedQuery
@@ -244,18 +298,25 @@ internal fun ExpandingSearchBar(
         onExpandedChange(false)
     }
     // The IME owns its first back. The next back previews this shell, not the route beneath it.
-    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val android = platformKind == PlatformKind.ANDROID
+    val imeVisible = expanded && active && searchKeyboardVisible()
     MotionBackHandler(active && expanded && !imeVisible && !scopeExpanded, state = back.takeIf { motion }, onBack = dismiss)
     MotionBackHandler(active && expanded && scopeExpanded, state = null, onBack = { scopeExpanded = false })
 
     // Only the overlay takes IME insets. The toolbar and browsing content keep their layout.
-    BoxWithConstraints(modifier.imePadding().onKeyEvent { event ->
-        if (platformKind != PlatformKind.DESKTOP || !active || !expanded ||
+    val bounds = if (android) modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+        else modifier.imePadding()
+    BoxWithConstraints(bounds.onKeyEvent { event ->
+        if ((!android && platformKind != PlatformKind.DESKTOP) || !active || !expanded ||
             event.key != Key.Escape || event.isAltPressed || event.isMetaPressed || event.isCtrlPressed) {
             false
         } else {
             if (event.type == KeyEventType.KeyUp) {
-                if (scopeExpanded) scopeExpanded = false else dismiss()
+                when {
+                    scopeExpanded -> scopeExpanded = false
+                    android && imeVisible -> keyboard?.hide()
+                    else -> dismiss()
+                }
             }
             true
         }
@@ -263,15 +324,25 @@ internal fun ExpandingSearchBar(
         val endInset = 8.dp
         val availableWidth = (maxWidth - endInset).coerceAtLeast(44.dp)
         val minPanelWidth = minOf(availableWidth, inputEndInset + 16.dp + 64.dp)
-        val desktopWorkspace = platformKind == PlatformKind.DESKTOP || fitsDesktopIndex(maxWidth, 660.dp)
-        val panelLimit = if (desktopWorkspace) 1100.dp else 448.dp
+        val desktopWorkspace = platformKind == PlatformKind.DESKTOP
+        val panelLimit = when {
+            desktopWorkspace -> 1100.dp
+            android -> 632.dp
+            else -> 448.dp
+        }
         val panelWidth = (maxWidth - 64.dp).coerceIn(minPanelWidth, minOf(availableWidth, panelLimit))
         // Keep the caret and scope in place while typing. The field reclaims the
         // clear slot in small windows and uses the IME's delete action there.
-        val clearSlot = panelWidth >= inputEndInset + 60.dp + 74.dp * density.fontScale.coerceAtLeast(1f)
-        val remaining = (maxHeight - inputHeight - 20.dp).coerceAtLeast(0.dp)
-        val resultsRoom = if (desktopWorkspace) minOf(remaining, maxHeight * .67f)
-            else minOf(remaining, 360.dp)
+        val scale = density.fontScale.coerceAtLeast(1f)
+        val textRoom = if (android) (54.dp * scale).coerceAtMost(92.dp) else 74.dp * scale
+        val clearSlot = panelWidth >= inputEndInset + 60.dp + textRoom
+        val lowerGap = if (android) ((maxHeight - 180.dp) * .08f).coerceIn(4.dp, 20.dp) else 20.dp
+        val remaining = (maxHeight - inputHeight - lowerGap).coerceAtLeast(0.dp)
+        val resultsRoom = when {
+            desktopWorkspace -> minOf(remaining, maxHeight * .67f)
+            android -> minOf(remaining, (maxHeight * .68f).coerceIn(360.dp, 620.dp))
+            else -> minOf(remaining, 360.dp)
+        }
         // An empty title/author query is exactly the toolbar height, without an empty result gutter.
         val inputOnly = expanded && query.isBlank() && searchTarget != SearchTarget.TAG && !scopeCopyOnly && !showEmptyResults
         val panelHeight = if (inputOnly) inputHeight else foregroundHeight.coerceIn(inputHeight, inputHeight + resultsRoom)
@@ -353,7 +424,8 @@ internal fun ExpandingSearchBar(
                 .graphicsLayer { alpha = visibleForeground.value }) {
                 Column(Modifier.width(panelWidth).heightIn(max = inputHeight + resultsRoom)
                     .onSizeChanged { foregroundHeight = with(density) { it.height.toDp() } }
-                    .semantics { paneTitle = placeholder }.pointerInput(Unit) {}) {
+                    .semantics { paneTitle = placeholder }.pointerInput(Unit) {}
+                    .dismissSearchKeyboardOnScroll(expanded && active && !scopeExpanded)) {
                     val colors = MaterialTheme.colorScheme
                     val hasResults = !inputOnly && foregroundHeight > inputHeight
                     // Scope the persistent keyboard/accessibility focus cue to the input row,
@@ -391,7 +463,7 @@ internal fun ExpandingSearchBar(
                                 }
                                 if (expanded && active && query.isNotBlank()) onSearch()
                             }),
-                            modifier = Modifier.weight(1f).fillMaxHeight().desktopSearchPaneKey(resultFocus.results)
+                            modifier = Modifier.weight(1f).fillMaxHeight().desktopSearchPaneKey(if (android && imeVisible) null else resultFocus.results)
                                 .focusRequester(requester)
                                 .onPreviewKeyEvent { event ->
                                     !imeVisible && expanded && active && !scopeExpanded &&
@@ -459,14 +531,14 @@ internal fun ExpandingSearchBar(
                     backdrop = backdrop, maxWidth = (panelWidth - 52.dp).coerceAtLeast(36.dp),
                     onExpandedChange = {
                         if (it) {
-                            if (inputFocused && imeVisible && focusInputOnExpand) focusPending = true
+                            if (inputFocused && imeVisible && (android || focusInputOnExpand)) focusPending = true
                             keyboard?.hide()
                             focus.clearFocus(force = true)
                         }
                         scopeExpanded = it
                     },
                     onTarget = { target ->
-                        if (target != searchTarget) focusPending = focusInputOnExpand && target != SearchTarget.TAG
+                        if (target != searchTarget) focusPending = (android || focusInputOnExpand) && target != SearchTarget.TAG
                         onSearchTarget(target)
                     },
                     modifier = Modifier.align(Alignment.TopEnd).padding(end = 44.dp)

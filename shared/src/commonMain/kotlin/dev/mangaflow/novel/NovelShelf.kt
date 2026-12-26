@@ -62,8 +62,26 @@ internal fun NovelShelf(
         it.searchFields(sourceLabel(it.sourceId), positions[it.key]?.chapter)
     }
     val filters = remember { listOf("全部", "续读", "追更", "离线", "有更新") }
-    val visible = remember(matches, filter, positions, library.following, offline, order, following) {
-        val books = matches.orEmpty().filter { book ->
+    val counts = remember(matches, positions, library.following, offline, following, localId) {
+        matches?.let { books ->
+            var reading = 0
+            var tracked = 0
+            var available = 0
+            var updated = 0
+            for (book in books) {
+                val key = book.key
+                if (key in positions) reading++
+                if (key in library.following) {
+                    tracked++
+                    if (following[key]?.updated == true) updated++
+                }
+                if (book.sourceId == localId || key in offline) available++
+            }
+            listOf(books.size, reading, tracked, available, updated)
+        }
+    }
+    val visible = remember(matches, filter, positions, library.following, offline, order, following, localId) {
+        val books = if (filter == 0) matches.orEmpty() else matches.orEmpty().filter { book ->
             when (filter) {
                 1 -> book.key in positions
                 2 -> book.key in library.following
@@ -86,7 +104,7 @@ internal fun NovelShelf(
         return
     }
     Column(Modifier.fillMaxSize()) {
-        NovelCollectionBar(filters, filter, { filter = it }, inset) {
+        NovelCollectionBar(filters, filter, { filter = it }, inset, counts, active) {
             val label = if (list) "切换到封面墙" else "切换到图文列表"
             MotionIconButton({ list = !list }, Modifier.size(44.dp), enabled = active, tooltip = label) {
                 Icon(if (list) Icons.Outlined.GridView else Icons.Outlined.ViewList, label, Modifier.size(20.dp))

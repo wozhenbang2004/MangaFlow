@@ -2,6 +2,7 @@
 
 import gzip
 import hashlib
+from http.client import HTTPException
 import io
 import re
 import struct
@@ -85,7 +86,7 @@ def build_deltas(releases, target, destination, repository, tag):
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 base_data = response.read(size + 1)
-        except OSError as failure:
+        except (OSError, HTTPException) as failure:
             print(f"::warning::Could not retrieve Android delta base {base_tag}: {failure}")
             continue
         base_digest = hashlib.sha256(base_data).hexdigest()

@@ -585,13 +585,13 @@ fun LibraryScreen(
     } else emptyList()
     val slices = remember(localBrowse, ready, books.size, revisit.size, illustrated.size) {
         buildList {
-            add(0 to "全部 ${books.size}")
+            add(Triple(0, "全部", books.size))
             if (localBrowse && ready in 1 until books.size) {
-                add(1 to "可续读 $ready")
-                add(2 to "从头读 ${books.size - ready}")
+                add(Triple(1, "可续读", ready))
+                add(Triple(2, "从头读", books.size - ready))
             }
-            if (revisit.isNotEmpty()) add(RevisitFilter to "回访 ${revisit.size}")
-            if (illustrated.size in 1 until books.size) add(PictureFilter to "有藏图 ${illustrated.size}")
+            if (revisit.isNotEmpty()) add(Triple(RevisitFilter, "回访", revisit.size))
+            if (illustrated.size in 1 until books.size) add(Triple(PictureFilter, "有藏图", illustrated.size))
         }
     }
     val showSlices = slices.size > 1
@@ -673,8 +673,14 @@ fun LibraryScreen(
         trashBounds = null
         if (!active) onCancelOpen()
     }
+    val dismissInput = finding && platformKind == PlatformKind.ANDROID && keyboard != null && searchKeyboardVisible()
     BackHandler(findActive && opening == null && (finding || showHistory || managing)) {
-        if (managing) managing = false else if (finding) closeFind() else showHistory = false
+        when {
+            managing -> managing = false
+            dismissInput -> keyboard?.hide()
+            finding -> closeFind()
+            else -> showHistory = false
+        }
     }
     if (showCollections) PageCollectionsSheet(
         pictureBook?.let { picturesByWork[it].orEmpty() } ?: collections, repository,
@@ -747,7 +753,8 @@ fun LibraryScreen(
         wallpaper()
         Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth()
-            .then(if (finding && !desktop) Modifier.imePadding() else Modifier)) {
+            .then(if (finding && !desktop) Modifier.imePadding() else Modifier)
+            .dismissSearchKeyboardOnScroll(findActive && finding)) {
             if (!libraryReady) LibraryRestoreStatus(libraryStore, Modifier.padding(top = headerPadding))
             else if (!preparingMatches) CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
             MotionTabContent(if (showHistory) 1 else 0, Modifier.fillMaxSize()) { tab ->
@@ -927,20 +934,15 @@ fun LibraryScreen(
                                 val sliceTabs: @Composable () -> Unit = {
                                     val enabled = findActive && !showHistory && !managing
                                     val labels = remember(slices) { slices.map { it.second } }
-                                    SectionTabViewport(sliceIndex, slices.size, tabsWidth,
-                                        Modifier.width(if (stacked) headingWidth else tabsWidth), enabled) { width ->
-                                        MotionTabs(sliceIndex, labels, { index ->
-                                            val choice = slices[index].first
-                                            if (choice != appliedFilter) {
-                                                onCancelOpen()
-                                                shelfFilter = choice
-                                            }
-                                        }, modifier = Modifier.width(width), enabled = enabled,
-                                            treatment = MotionTabTreatment.Underline, controlHeight = 48.dp,
-                                            foreground = MaterialTheme.colorScheme.primary,
-                                            indicator = MaterialTheme.colorScheme.primary,
-                                            selectedFontWeight = FontWeight.SemiBold)
-                                    }
+                                    val counts = remember(slices) { slices.map { it.third } }
+                                    CollectionTabs(labels, sliceIndex, { index ->
+                                        val choice = slices[index].first
+                                        if (choice != appliedFilter) {
+                                            onCancelOpen()
+                                            shelfFilter = choice
+                                        }
+                                    }, Modifier.width(if (stacked) headingWidth else tabsWidth),
+                                        enabled = enabled, counts = counts, unit = "本")
                                 }
                                 Column(Modifier.fillMaxWidth().sceneArrival(scene, 2, 8.dp)) {
                                     Row(Modifier.fillMaxWidth().heightIn(min = 40.dp),
@@ -958,7 +960,7 @@ fun LibraryScreen(
                                                     else if (androidManga) browseTitleStyle(20.sp, 26.sp)
                                                     else MaterialTheme.typography.titleLarge,
                                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                            if (!showSlices) Text(visibleFavorites.size.toString() + if (partial) "+" else "",
+                                            if (!showSlices || stacked) Text(visibleFavorites.size.toString() + if (partial) "+" else "",
                                                 style = mangaMetricValueStyle(),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 modifier = Modifier.semantics {

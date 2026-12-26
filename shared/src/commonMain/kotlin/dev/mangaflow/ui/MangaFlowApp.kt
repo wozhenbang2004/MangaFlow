@@ -33,7 +33,6 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.systemBars
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.union
 
 import dev.mangaflow.data.chapterSourceMangaId
@@ -84,6 +83,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
@@ -1200,10 +1200,13 @@ private fun MangaFlowContent(
     val ordinarySearch = rememberSaveable { mutableStateOf(false) }
     val restrictedSearch = rememberSaveable { mutableStateOf(false) }
     var searchExpanded by (if (restrictedMode) restrictedSearch else ordinarySearch)
-    val retainAndroidSearch = platformKind == PlatformKind.ANDROID && !restrictedMode
-    var androidSearchReturnedFromDetail by rememberSaveable { mutableStateOf(false) }
+    val retainAndroidSearch = platformKind == PlatformKind.ANDROID
+    // A detail return is local to the originating search. Never retain its query in this flag.
+    val ordinarySearchReturn = rememberSaveable { mutableStateOf(false) }
+    val restrictedSearchReturn = rememberSaveable { mutableStateOf(false) }
+    var androidSearchReturnedFromDetail by (if (restrictedMode) restrictedSearchReturn else ordinarySearchReturn)
     var desktopNavigationMode by rememberSaveable { mutableIntStateOf(0) }
-    var desktopSearchRequest by remember { mutableIntStateOf(0) }
+    var mangaSearchRequest by remember { mutableIntStateOf(0) }
     var desktopSearchReturnedFromDetail by remember { mutableStateOf(false) }
     val mangaSearchHistory = rememberMangaSearchHistory()
     var desktopFindRequest by remember { mutableIntStateOf(0) }
@@ -1437,7 +1440,10 @@ private fun MangaFlowContent(
     LaunchedEffect(openUpdatesRequest) {
         if (openUpdatesRequest > 0) {
             tagSearchVisible = false
-            if (!animeMode) browseActions.clearSearch()
+            if (!animeMode) {
+                if (retainAndroidSearch) searchExpanded = false
+                browseActions.clearSearch()
+            }
             model.closeReader()
             model.closeDetail()
             changeSection(Section.SETTINGS)
@@ -1446,7 +1452,10 @@ private fun MangaFlowContent(
     LaunchedEffect(openDownloadsRequest) {
         if (openDownloadsRequest > 0) {
             tagSearchVisible = false
-            if (!animeMode) browseActions.clearSearch()
+            if (!animeMode) {
+                if (retainAndroidSearch) searchExpanded = false
+                browseActions.clearSearch()
+            }
             model.closeReader()
             model.closeDetail()
             changeSection(Section.DOWNLOADS)
@@ -1816,8 +1825,9 @@ private fun MangaFlowContent(
             if (desktop && restrictedMode) scopedBrowse.setActive(true)
             if (!searchExpanded) browseActions.resumeBrowseSearch()
             desktopSearchReturnedFromDetail = false
+            if (retainAndroidSearch) androidSearchReturnedFromDetail = false
             searchExpanded = true
-            desktopSearchRequest++
+            mangaSearchRequest++
         }
     }
     if (recentReadingOpen) androidx.compose.runtime.key(restrictedMode) {
@@ -1970,6 +1980,7 @@ private fun MangaFlowContent(
     val shellOverlayOpen = sourceManagement != null || sourceResumeChoice != null || authorWorks != null ||
         recentReadingOpen || tagSearchVisible || experienceOpen || profileSourcesOpen || sourceSettingsOpen ||
         sourceDetailsEntry != null || copySyncOpen || lanReadingSyncOpen || mangaTrackingOpen || adultProgressOpen
+    var copyFindRequest by remember(frame.key) { mutableIntStateOf(0) }
     var libraryFindRequest by remember(section, frame.key, contentProfile) { mutableIntStateOf(0) }
     val desktopShortcutsActive = desktop && !drawerVisible && !rootHandoff && !shellOverlayOpen
     val previousSection = rootTrail.target(-1)
@@ -1979,9 +1990,14 @@ private fun MangaFlowContent(
     val galOwnsBack = section == Section.GALGAME && galNestedBack
     val desktopSearchExpanded = desktop && searchExpanded && !animeMode && !galMode && section != Section.NOVEL
     val desktopSearchOpen = desktopSearchExpanded && frame is Frame.Root
-    // Retain search positions while a detail or reader replaces the root.
-    val desktopSearchPositions = if (desktopSearchExpanded) {
-        key(profileKey) { rememberBrowsePositions() }
+    // Keep the grid outside the retiring root while a detail or reader covers it.
+    // Private search keys stay in memory and retire with this profile's search.
+    val searchPositions = if (desktopSearchExpanded ||
+        retainAndroidSearch && section == Section.DISCOVER && searchExpanded) {
+        key(profileKey) {
+            if (restrictedMode && retainAndroidSearch) remember { LinkedHashMap<String, LazyGridState>() }
+            else rememberBrowsePositions()
+        }
     } else null
     val canReturnDesktop = reading != null || detail != null || copyExploreOpen || animeOwnsBack || novelOwnsBack ||
         galOwnsBack || desktopSearchOpen || previousSection != null
@@ -2156,7 +2172,9 @@ private fun MangaFlowContent(
                         frame is Frame.Detail && frame.state.rankedWork == null)
                     if (desktopSearchOpen) {
                         desktopSearchReturnedFromDetail = false
-                        desktopSearchRequest++
+                        mangaSearchRequest++
+                    } else if (event.key == Key.F && frame is Frame.CopyExplore) {
+                        copyFindRequest++
                     } else if (event.key == Key.F && frame is Frame.Root && section == Section.SETTINGS) {
                         settingsFindRequest++
                     } else if (event.key == Key.F && frame is Frame.Root && section == Section.LIBRARY) {
@@ -2197,7 +2215,9 @@ private fun MangaFlowContent(
         },
     ) {
     val drawerAcceptsSwipes = frame is Frame.Root && !desktopNavigationVisible &&
-        section != Section.ANIME && section != Section.GALGAME
+        section != Section.ANIME && section != Section.GALGAME &&
+        (drawerVisible || platformKind != PlatformKind.ANDROID ||
+            !(section == Section.DISCOVER && searchExpanded || novelOwnsBack))
     EdgeAnchoredNavigationDrawer(onLeft = cutoutMenuOnLeft,
         modifier = Modifier.fillMaxSize().then(
             // A windowed player hides the navigation rail, but still uses the live window backing.
@@ -2454,9 +2474,10 @@ private fun MangaFlowContent(
                     enabled = current.key == frame.key && !drawerVisible && !rootHandoff && libraryOpening == null &&
                         !shellOverlayOpen && !galOwnsBack &&
                         (if (desktop) desktopBackAction != null && (current !is Frame.Root || !animeOwnsBack)
-                         else reading != null || detail != null || copyExploreOpen || novelOwnsBack ||
+                         else reading != null || detail != null || copyExploreOpen ||
                              (previousSection != null || current is Frame.Root && landscapeLauncher) &&
-                                 !animeOwnsBack && !(current is Frame.Root && section == Section.DISCOVER && searchExpanded)),
+                                 !animeOwnsBack && !novelOwnsBack &&
+                                 !(current is Frame.Root && section == Section.DISCOVER && searchExpanded)),
                     state = currentBack,
                 ) {
                     when {
@@ -2464,7 +2485,6 @@ private fun MangaFlowContent(
                         reading != null -> model.returnToMangaDetail()
                         detail != null -> model.closeDetail()
                         copyExploreOpen -> backFromCopyExplore()
-                        novelOwnsBack -> novelBackRequest++
                         previousSection != null -> revisitRoot(-1)
                         else -> changeSection(Section.DISCOVER)
                     }
@@ -2486,6 +2506,7 @@ private fun MangaFlowContent(
                         val interactive = visibleVisit && !currentBack.gesturing && !currentBack.completed
                         CopyExploreScreen(
                             controller = model.copyExplore, repository = model.repository,
+                            findRequest = copyFindRequest,
                             active = interactive,
                             // An Android back preview blocks input but does not open a new visit when cancelled.
                             visitActive = if (platformKind == PlatformKind.ANDROID) visibleVisit else interactive,
@@ -2690,10 +2711,11 @@ private fun MangaFlowContent(
                                 onRead = model::readChapter, onAuthor = { _, name ->
                                     model.closeDetail()
                                     changeSection(Section.DISCOVER)
+                                    if (retainAndroidSearch) androidSearchReturnedFromDetail = true
                                     if (restrictedMode) {
                                         scopedBrowse.openSearch(SearchTarget.AUTHOR, name)
                                         searchExpanded = true
-                                        desktopSearchRequest++
+                                        mangaSearchRequest++
                                     } else {
                                         browseActions.setSearchTarget(SearchTarget.AUTHOR)
                                         browseActions.setQuery(name)
@@ -2768,11 +2790,11 @@ private fun MangaFlowContent(
                         val playerOwnsScreen = current.section == Section.ANIME && animeImmersive
                         var browseRoutesVisible by remember(current.key) { mutableStateOf(false) }
                         var searchPresent by remember { mutableStateOf(false) }
-                        val searchVisible = !animeMode && !galMode &&
-                            current.section != Section.NOVEL && (searchExpanded || searchPresent)
-                        val imeVisible = platformKind == PlatformKind.ANDROID && WindowInsets.ime.getBottom(LocalDensity.current) > 0
+                        val searchVisible = !animeMode && !galMode && current.section != Section.NOVEL &&
+                            (desktop || current.section == Section.DISCOVER) && (searchExpanded || searchPresent)
                         val showDirectRoutes = !desktop && current.section == Section.GALGAME &&
-                            landscapeLauncher && !imeVisible && browseRoutesVisible
+                            landscapeLauncher && browseRoutesVisible &&
+                            (platformKind != PlatformKind.ANDROID || !searchKeyboardVisible())
                         val edgePlacement = cutoutPlacement.takeIf { showDirectRoutes }
                         val routes = if (showDirectRoutes) galgameLandscapeRoutes(
                             useCutout = edgePlacement != null,
@@ -3354,7 +3376,7 @@ private fun MangaFlowContent(
                                     tabInk = rememberBrowseTabInk(discoveryLabels), actionInset = 8.dp,
                                     quietShadow = platformKind == PlatformKind.ANDROID && !restrictedMode,
                                     modifier = Modifier.align(Alignment.TopCenter).onSizeChanged { chromeHeightPx = it.height }
-                                        .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
+                                        .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                                         .padding(horizontal = 8.dp, vertical = 2.dp),
                                     controlsAlpha = {
                                         if (current.section != Section.DISCOVER) 1f
@@ -3453,7 +3475,7 @@ private fun MangaFlowContent(
                                 },
                                 focusInputOnExpand = if (desktop) !desktopSearchReturnedFromDetail
                                     else !retainAndroidSearch || !androidSearchReturnedFromDetail,
-                                focusRequest = if (desktop) desktopSearchRequest else 0,
+                                focusRequest = if (desktop || retainAndroidSearch) mangaSearchRequest else 0,
                                 onPresenceChange = { searchPresent = it },
                                 onForegroundState = { searchForeground = it },
                                 onQuery = browseActions::setQuery,
@@ -3462,7 +3484,7 @@ private fun MangaFlowContent(
                                     browseActions.submitSearch()
                                 },
                                 modifier = Modifier.fillMaxSize()
-                                    .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
+                                    .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                                     .padding(horizontal = if (desktop) 0.dp else 8.dp, vertical = 2.dp),
                             ) { maxHeight, searchActive ->
                                 if (maxHeight <= 0.dp) return@ExpandingSearchBar
@@ -3480,7 +3502,7 @@ private fun MangaFlowContent(
                                             model.chooseSearchSuggestion(term)
                                             if (desktop) {
                                                 desktopSearchReturnedFromDetail = false
-                                                desktopSearchRequest += 1
+                                                mangaSearchRequest += 1
                                             } else {
                                                 keyboard?.hide()
                                                 focus.clearFocus(force = true)
@@ -3508,10 +3530,10 @@ private fun MangaFlowContent(
                                         onClearCopyGroupTerms = if (copyGroupEnabled) model::clearRecentCopyGroupTerms else null,
                                         maxHeight = maxHeight, repository = model.repository,
                                         backdrop = searchBackdrop,
-                                        desktopMainContent = desktop, searchPositions = desktopSearchPositions,
+                                        desktopMainContent = desktop, searchPositions = searchPositions,
                                         onEditQuery = if (desktop) ({
                                             desktopSearchReturnedFromDetail = false
-                                            desktopSearchRequest += 1
+                                            mangaSearchRequest += 1
                                         }) else null,
                                         desktopActions = if (desktop) ({ manga: Manga -> listOf(
                                             DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = { openResult(manga) }),
