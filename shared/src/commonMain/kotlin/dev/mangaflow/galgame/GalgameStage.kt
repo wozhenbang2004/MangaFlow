@@ -52,7 +52,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.material.icons.outlined.ClearAll
 import androidx.compose.foundation.verticalScroll
@@ -92,6 +94,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
@@ -164,6 +167,10 @@ import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.LocalCutoutRoutes
 import dev.mangaflow.ui.LocalLandscapeDock
+import androidx.compose.ui.layout.onPlaced
+import dev.mangaflow.ui.KeepSearchSceneStable
+import dev.mangaflow.ui.SearchLayerBackHandler
+import dev.mangaflow.ui.screenFitSceneInsets
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.rememberSearchInputRequest
 import dev.mangaflow.ui.searchKeyboardVisible
@@ -240,6 +247,17 @@ private data class GalPreviewArt(val source: String, val painter: Painter, val a
 /** A held confirmation stays with the starting tile until release, even after its focus is lost. */
 private class GalTileInput {
     val requesters = mutableStateMapOf<String, FocusRequester>()
+    var enterVisible: (() -> Boolean)? = null
+
+    // Lazy containers may retain prefetched, off-screen tiles. Read layout only on a key press.
+    fun focusVisible(selected: String, visible: List<Pair<String, Boolean>>): Boolean {
+        val target = visible.firstOrNull { it.first == selected && it.first in requesters }
+            ?: visible.firstOrNull { it.second && it.first in requesters }
+            ?: visible.firstOrNull { it.first in requesters }
+            ?: return false
+        return requesters[target.first]?.requestFocus() == true
+    }
+
     val visibleCovers = mutableStateMapOf<String, GalPreviewArt>()
     var focusedId: String? = null
         private set
@@ -340,23 +358,40 @@ internal fun GalgameStage(
         }
     }
     val showSearch = if (discover) catalogue.searching else localSearchOpen || query.isNotEmpty()
+    KeepSearchSceneStable(showSearch)
     val android = platformKind == PlatformKind.ANDROID
     val imeVisible = android && active && showSearch && searchKeyboardVisible()
     val searchFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    fun releaseSearchInput() {
+        if (android && showSearch) {
+            keyboard?.hide()
+            focusManager.clearFocus(force = true)
+        }
+    }
+    val openTools = {
+        releaseSearchInput()
+        onSourceTools()
+    }
+    val openDetails: (GalGame) -> Unit = { game ->
+        releaseSearchInput()
+        onDetails(game)
+    }
     val closeSearch = {
         if (discover) catalogue.onSearch(false) else {
             localSearchOpen = false
             onQuery("")
         }
         keyboard?.hide()
-        focusManager.clearFocus()
+        focusManager.clearFocus(force = true)
     }
-    // The IME owns the first back. A second back restores the exact gallery or stage.
-    BackHandler(enabled = active && showSearch && !imeVisible, onBack = closeSearch)
+    SearchLayerBackHandler(active && showSearch, closeSearch)
 
-    val stagePrimary = if (discover) onDetails else onPlay
+    val stagePrimary: (GalGame) -> Unit = if (discover) openDetails else { game ->
+        releaseSearchInput()
+        onPlay(game)
+    }
     val recent = view == GalView.RECENT
     val desktopLibrary = platformKind == PlatformKind.DESKTOP && !discover && view != GalView.STAGE
     val collection = view == GalView.LIBRARY || view == GalView.FAVORITES
@@ -395,12 +430,6 @@ internal fun GalgameStage(
     val localPanes = rememberSaveableStateHolder()
     val catalogueGrid = key(catalogue.catalogueName) { rememberLazyGridState() }
     val catalogueSelection = rememberSaveable(catalogue.catalogueName) { mutableStateOf<String?>(null) }
-    val gridSource = catalogue.range.name.takeIf { discover }
-    val gridState = if (galleryOpen) catalogueGrid else key(view, query.trim(), gridSource) {
-        rememberLazyGridState(initialFirstVisibleItemIndex = currentIndex.coerceAtLeast(0))
-    }
-    val lastGridSelection = if (galleryOpen) catalogueSelection else
-        rememberSaveable(view, query.trim(), gridSource) { mutableStateOf<String?>(null) }
     val feedback = rememberFeelFeedback()
     val primaryFocus = remember { FocusRequester() }
     var focusedPrimary by rememberSaveable { mutableStateOf(false) }
@@ -409,7 +438,16 @@ internal fun GalgameStage(
     var pendingGameId by remember(view) { mutableStateOf<String?>(null) }
     var draggingShelf by remember(view) { mutableStateOf(false) }
     val enabled = active && !busy
-    val tileInput = remember(view, scenic, enabled, showList) { GalTileInput() }
+    val tileInput = remember(view, scenic, enabled, showList, showSearch, query.trim(), catalogue.range.name) { GalTileInput() }
+    var fieldFocused by remember(showSearch) { mutableStateOf(false) }
+    val emptyFocus = remember { FocusRequester() }
+    val emptyGroup = if (showSearch) Modifier.focusRequester(emptyFocus).focusGroup() else Modifier
+    fun enterResults(): Boolean {
+        if (!enabled || imeVisible) return false
+        return runCatching {
+            if (current == null) emptyFocus.requestFocus() else tileInput.enterVisible?.invoke() == true
+        }.getOrDefault(false)
+    }
     val keyboardNavigation = rememberKeyboardNavigation()
     val browseToggle = remember { FocusRequester() }
     var targetAfterLayout by remember(view) { mutableStateOf<String?>(null) }
@@ -501,18 +539,20 @@ internal fun GalgameStage(
                     }
                     true
                 }
-                Key.F6 -> {
-                    if (event.type == KeyEventType.KeyUp) {
-                        val target = if (tileInput.focusedId != null) searchFocus
-                            else current?.id?.let(tileInput.requesters::get)
-                                ?: tileInput.requesters.values.firstOrNull() ?: searchFocus
-                        runCatching { target.requestFocus() }
-                    }
-                    true
-                }
                 else -> false
             }
         }.onPreviewKeyEvent { event ->
+            if (active && showSearch && !imeVisible && !event.galShortcut && (android || platformKind == PlatformKind.DESKTOP)) {
+                if (event.key == Key.F6) {
+                    if (event.type == KeyEventType.KeyUp) {
+                        if (fieldFocused) enterResults() else runCatching { searchFocus.requestFocus() }
+                    }
+                    return@onPreviewKeyEvent true
+                }
+                if (fieldFocused && event.key == Key.DirectionDown && event.type == KeyEventType.KeyDown && enterResults()) {
+                    return@onPreviewKeyEvent true
+                }
+            }
             if (event.galShortcut) tileInput.cancel()
             if (tileInput.isHeld(event.key) && (tileInput.focusedId == null || event.galShortcut)) {
                 if (event.type == KeyEventType.KeyUp) tileInput.release(null, event.key)
@@ -520,13 +560,14 @@ internal fun GalgameStage(
             } else false
         }) {
         val contentInsets = screenFitContentInsets()
+        val sceneInsets = if (showSearch) screenFitSceneInsets() else contentInsets
         val density = LocalDensity.current
         val direction = LocalLayoutDirection.current
         val availableWidth = (maxWidth - with(density) {
-            (contentInsets.getLeft(density, direction) + contentInsets.getRight(density, direction)).toDp()
+            (sceneInsets.getLeft(density, direction) + sceneInsets.getRight(density, direction)).toDp()
         }).coerceAtLeast(0.dp)
         val availableHeight = (maxHeight - with(density) {
-            (contentInsets.getTop(density) + contentInsets.getBottom(density)).toDp()
+            (sceneInsets.getTop(density) + sceneInsets.getBottom(density)).toDp()
         }).coerceAtLeast(0.dp)
         val typeScale = density.fontScale.coerceAtLeast(1f)
         val compactLandscape = isCompactLandscapeViewport(availableWidth, availableHeight)
@@ -679,28 +720,31 @@ internal fun GalgameStage(
                 active = active,
                 searchRequest = handledSearch,
                 searchFocus = searchFocus,
+                onSearchFocus = { fieldFocused = it },
                 resultCount = games.size,
                 returningToGame = returningToGame,
                 hasArtwork = hasStage,
                 backdrop = scene.takeIf { liveGlass },
                 highContrast = highContrast,
-                sourceToolsLabel = sourceToolsLabel, onSourceTools = onSourceTools,
+                sourceToolsLabel = sourceToolsLabel, onSourceTools = openTools,
                 scopeRail = scopeRail,
                 galleryOpen = galleryOpen,
                 listLayout = listLayout,
                 onSwitchLayout = if (collection && !scenic && !showSearch && games.size > 1) ({
                     targetAfterLayout = current?.id?.takeIf { keyboardNavigation() }
-                    lastGridSelection.value = null
                     listLayout = !listLayout
                     feedback.perform(FeelEvent.Selection)
                 }) else null,
                 browseToggle = browseToggle,
                 onToggleGallery = if (discover && !showSearch && (games.size > 1 || galleryOpen))
                     ({ setDiscoveryCatalogue(!galleryOpen) }) else null,
-                onNavigate = onNavigate,
+                onNavigate = { releaseSearchInput(); onNavigate() },
                 onView = onView,
                 onQuery = { text -> openSearch(); onQuery(text) },
-                onSubmit = { if (discover && query.isNotBlank()) catalogue.onSubmit(query) },
+                onSubmit = { term ->
+                    if (discover && term.isNotBlank()) catalogue.onSubmit(term)
+                    releaseSearchInput()
+                },
                 onImport = onImport,
                 onDownloads = onDownloads, onCalendar = onCalendar, onRankings = onRankings,
                 onOpenSearch = ::openSearch,
@@ -716,7 +760,7 @@ internal fun GalgameStage(
 
             if (scopeRail) {
                 MaterialTheme(colorScheme = GalCatalogColors) {
-                    GalCatalogueRail(catalogue, games.size, sourceStatus, onSourceTools, onRefreshSources, enabled,
+                    GalCatalogueRail(catalogue, games.size, sourceStatus, openTools, onRefreshSources, enabled,
                         Modifier.fillMaxWidth().windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal))
                             .padding(horizontal = side))
                 }
@@ -731,7 +775,9 @@ internal fun GalgameStage(
                         .padding(horizontal = side).sceneArrival(stageScene, 1),
                 )
             }
-            if ((collection || recent) && !loadingLibrary && !showSearch &&
+            // Recent activity has an independent scope outside the library filters.
+            val recentSearchRail = recent && availableHeight >= 460.dp * typeScale.coerceAtMost(1.4f)
+            if ((collection || recent) && !loadingLibrary && (!showSearch || recentSearchRail) &&
                 (!short || recent && availableHeight >= 258.dp * typeScale.coerceAtMost(1.4f))) {
                 GalCollectionRail(view, statusCounts, libraryFilter, enabled, onLibraryFilter, scene.takeIf { liveGlass },
                     recentScope, recentCounts, onRecentScope,
@@ -743,18 +789,22 @@ internal fun GalgameStage(
                 MaterialTheme(colorScheme = GalCatalogColors) {
                     GalCatalogueDraft(catalogue, enabled, onSubmit = { term ->
                         catalogue.onSubmit(term)
-                        keyboard?.hide()
-                    }, modifier = frame)
+                        if (android) releaseSearchInput() else if (keyboardNavigation()) searchFocus.requestFocus()
+                    }, onFill = { term ->
+                        onQuery(term)
+                        if (searchFocus.requestFocus() && android) keyboard?.show()
+                    }, modifier = frame.then(emptyGroup))
                 }
                 return@Column
             }
             if (current == null) {
                 val manageSources = discover && catalogue.range.sources.isEmpty()
                 GalStageEmpty(view, query, busy, loadingLibrary, emptyMessage, compactLandscape,
-                    if (manageSources) onSourceTools else null,
+                    if (manageSources) openTools else null,
                     onImport, { onQuery("") }, { onView(GalView.LIBRARY) }, onRetryEmpty, onClearFilters, onExpandSearch,
                     Modifier.weight(1f).fillMaxWidth().sceneArrival(stageScene, 2)
-                        .windowInsetsPadding(safeBottom).padding(horizontal = side))
+                        .windowInsetsPadding(safeBottom).padding(horizontal = side).then(emptyGroup)
+                        .dismissSearchKeyboardOnScroll(showSearch && active))
                 return@Column
             }
 
@@ -793,9 +843,9 @@ internal fun GalgameStage(
                     onPlay = { selectedAction(stagePrimary) },
                     installedRelease = installedRelease,
                     installedAction = installedAction,
-                    onPlayInstalled = { local -> selectedAction { onPlayInstalled(local) } },
+                    onPlayInstalled = { local -> selectedAction { releaseSearchInput(); onPlayInstalled(local) } },
                     onDetails = if (!discover && (dock || desktopLibrary || current.hasGalLaunchTarget() || current.browserPlayable ||
-                        current.hidden && current.storedGalOnlineGame() != null)) ({ selectedAction(onDetails) }) else null,
+                        current.hidden && current.storedGalOnlineGame() != null)) ({ selectedAction(openDetails) }) else null,
                     onToggleFavorite = { selectedAction(onToggleFavorite) },
                     modifier = frame.sceneArrival(stageScene, 2),
                 )
@@ -875,13 +925,25 @@ internal fun GalgameStage(
                     fun Browser() {
                         if (showList) {
                             GalGameList(games, current.id, currentIndex, gridGutter, compactLandscape, splitCollection || selectionDock,
-                                enabled, tileInput, selectGame, recordFocus, primaryAction, stagePrimary, onDetails, frame,
+                                enabled, tileInput, selectGame, recordFocus, primaryAction, stagePrimary, openDetails, frame,
                                 recentScope = recentScope.takeIf { recent }, libraryActions = desktopLibrary || selectionDock)
                         } else {
-                            val state = if (discover) gridState else rememberLazyGridState(initialFirstVisibleItemIndex = currentIndex)
-                            val last = if (discover) lastGridSelection else rememberSaveable { mutableStateOf<String?>(null) }
+                            val position = catalogue.position.takeIf { discover && showSearch }
+                            val state = if (galleryOpen) catalogueGrid else rememberSaveable(position, saver = LazyGridState.Saver) {
+                                LazyGridState(position?.index ?: currentIndex, position?.offset ?: 0)
+                            }
+                            val last = if (galleryOpen) catalogueSelection else rememberSaveable(position) {
+                                mutableStateOf(position?.lastSelection)
+                            }
+                            if (position != null) DisposableEffect(position, state) {
+                                onDispose {
+                                    position.index = state.firstVisibleItemIndex
+                                    position.offset = state.firstVisibleItemScrollOffset
+                                    position.lastSelection = last.value
+                                }
+                            }
                             GalGameGrid(games, current.id, currentIndex, gridGutter, gridMinWidth, gridGap, gridHeight,
-                                state, last, enabled, tileInput, selectGame, recordFocus, onDetails,
+                                state, last, enabled, tileInput, selectGame, recordFocus, openDetails,
                                 previewFirst = splitCollection || selectionDock, local = !discover,
                                 selectedOrigin = catalogue.selectedOrigin,
                                 pictureLimit = when {
@@ -1128,6 +1190,7 @@ private fun GalStageHeader(
     active: Boolean,
     searchRequest: Int,
     searchFocus: FocusRequester,
+    onSearchFocus: (Boolean) -> Unit,
     resultCount: Int,
     returningToGame: Boolean,
     hasArtwork: Boolean,
@@ -1148,7 +1211,7 @@ private fun GalStageHeader(
     onDownloads: () -> Unit,
     onCalendar: () -> Unit,
     onRankings: () -> Unit,
-    onSubmit: () -> Unit,
+    onSubmit: (String) -> Unit,
     onOpenSearch: () -> Unit,
     onCloseSearch: () -> Unit,
     modifier: Modifier,
@@ -1170,12 +1233,14 @@ private fun GalStageHeader(
     var searchHadKeyboardFocus by remember { mutableStateOf(false) }
     val android = platformKind == PlatformKind.ANDROID
     var focusPending by rememberSearchInputRequest(showSearch, searchRequest, autofocus = true)
+    var inputPlaced by remember(showSearch) { mutableStateOf(false) }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val iconNavigation = availableWidth < 360.dp * scale && useLandscapeDestinationTabs()
     val tabSize = if (compactLandscape) 12.sp else 14.sp
     val glyphSize = if (short) 17.dp else 20.dp
     val tabWidths = if (iconNavigation) emptyList() else measureGalCompactTabs(GalViewLabels, tabSize, FontWeight.Bold)
-    val showNavigation = LocalLandscapeDock.current == null && LocalCutoutRoutes.current == null
+    val showNavigation = LocalLandscapeDock.current == null && LocalCutoutRoutes.current == null &&
+        (!showSearch || availableWidth >= 360.dp * scale)
     val discover = view == GalView.DISCOVER
     val changeLayout = onToggleGallery ?: onSwitchLayout
     val layoutLabel = when {
@@ -1197,7 +1262,8 @@ private fun GalStageHeader(
         directLayout -> 48.dp
         else -> 0.dp
     }
-    val directTools = !scopeRail && room - layoutWidth >= (if (showSearch) 254.dp else 152.dp)
+    // The overflow menu is absent while searching. Keep library filters within reach on phones.
+    val directTools = !scopeRail && (showSearch || room - layoutWidth >= 152.dp)
     val sourceNameVisible = directTools && discover && room - layoutWidth >= 586.dp * scale
     val toolsWidth = when {
         sourceNameVisible -> 156.dp * scale
@@ -1217,8 +1283,8 @@ private fun GalStageHeader(
     val fieldRoom = (room - toolsWidth - 64.dp).coerceAtLeast(0.dp)
     val fixedSearchWidth = if (discover) fieldRoom >= 600.dp * scale
         else wide && !compactLandscape && fieldRoom >= 320.dp * scale
-    val showClear = query.isNotEmpty() && fieldRoom >= 160.dp
-    val showCount = !scopeRail && query.isNotBlank() && fieldRoom >= 316.dp * scale && resultCount > 0
+    val clearSlot = fieldRoom >= 148.dp
+    val countSlot = !scopeRail && fieldRoom >= 316.dp * scale
     var moreOpen by remember(view) { mutableStateOf(false) }
     LaunchedEffect(active, showSearch) { if (!active || showSearch) moreOpen = false }
 
@@ -1326,12 +1392,23 @@ private fun GalStageHeader(
                     val interaction = remember { MutableInteractionSource() }
                     val searchShape = RoundedCornerShape(24.dp)
                     val searchColor = GalPanel.copy(alpha = 1f)
+                    // Keep ongoing IME composition and selection. A filled suggestion starts editing
+                    // at its end even if the previous field was empty with a caret at zero.
+                    var editor by remember { mutableStateOf(TextFieldValue(query, TextRange(query.length))) }
+                    val previous = editor
+                    val displayed = if (previous.text == query) previous else TextFieldValue(query, TextRange(query.length))
+                    if (displayed !== previous) SideEffect { if (editor === previous) editor = displayed }
                     BasicTextField(
-                        value = query,
-                        onValueChange = { onQuery(it.take(160)) },
+                        value = displayed,
+                        onValueChange = { next ->
+                            val value = if (next.text.length <= 160) next else next.copy(text = next.text.take(160))
+                            val changed = value.text != editor.text
+                            editor = value
+                            if (changed) onQuery(value.text)
+                        },
                         enabled = active,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { onSubmit(); keyboard?.hide() }),
+                        keyboardActions = KeyboardActions(onSearch = { onSubmit(editor.text) }),
                         interactionSource = interaction,
                         singleLine = true,
                         textStyle = (if (compactLandscape) MaterialTheme.typography.bodySmall
@@ -1340,8 +1417,12 @@ private fun GalStageHeader(
                         modifier = (if (fixedSearchWidth) Modifier.width(minOf(560.dp, fieldRoom)) else Modifier.weight(1f))
                             .semantics { contentDescription = if (discover) "搜索线上游戏" else "搜索${view.title}" }
                             .focusRequester(searchFocus).onFocusChanged {
-                                if (it.isFocused && input.inputMode == InputMode.Keyboard) searchHadKeyboardFocus = true
-                            },
+                                onSearchFocus(it.isFocused)
+                                if (it.isFocused) {
+                                    focusPending = false
+                                    if (input.inputMode == InputMode.Keyboard) searchHadKeyboardFocus = true
+                                }
+                            }.onPlaced { inputPlaced = it.size.width > 0 && it.size.height > 0 },
                         decorationBox = { textInput ->
                             Box(Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 36.dp else 40.dp),
                                 contentAlignment = Alignment.CenterStart) {
@@ -1365,7 +1446,7 @@ private fun GalStageHeader(
                                         .border(1.dp, ink.copy(alpha = if (highContrast) .55f else .14f), searchShape))
                                 }
                                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                                    .padding(start = 14.dp, end = if (showClear) 0.dp else 12.dp),
+                                    .padding(start = 14.dp, end = if (clearSlot) 0.dp else 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     if (fieldRoom >= 214.dp * scale) Icon(Icons.Outlined.Search, null,
@@ -1376,9 +1457,12 @@ private fun GalStageHeader(
                                             style = if (compactLandscape) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium)
                                         textInput()
                                     }
-                                    if (showCount) Text("$resultCount 部", color = GalMuted, maxLines = 1,
-                                        style = MaterialTheme.typography.labelMedium)
-                                    if (showClear) GalStageIcon("清空关键词", {
+                                    if (countSlot) Box(Modifier.width(58.dp * scale), contentAlignment = Alignment.CenterEnd) {
+                                        if (query.isNotBlank()) Text("$resultCount 部", color = GalMuted, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    if (clearSlot && query.isEmpty()) Spacer(Modifier.size(44.dp))
+                                    if (clearSlot && query.isNotEmpty()) GalStageIcon("清空关键词", {
                                         onQuery("")
                                         if (searchFocus.requestFocus() && android) keyboard?.show()
                                     }, enabled = active, modifier = Modifier.size(44.dp)) {
@@ -1471,14 +1555,13 @@ private fun GalStageHeader(
         }
         if (!inlineTabs && !showSearch) Controls { Box(Modifier.weight(1f)) { Tabs() } }
     }
-    LaunchedEffect(showSearch, active, searchRequest, discover) {
+    LaunchedEffect(showSearch, active, searchRequest, discover, inputPlaced, focusPending) {
         if (!active) return@LaunchedEffect
-        if (showSearch && !returningToGame && (!android || focusPending)) {
-            withFrameNanos { }
+        if (showSearch && inputPlaced && !returningToGame && focusPending) {
             snapshotFlow { window.isWindowFocused }.first { it }
-            if (runCatching { searchFocus.requestFocus() }.getOrDefault(false) && android) {
+            if (runCatching { searchFocus.requestFocus() }.getOrDefault(false)) {
                 focusPending = false
-                keyboard?.show()
+                if (android) keyboard?.show()
             }
         } else if (!showSearch && !returningToGame && searchHadKeyboardFocus) {
             searchHadKeyboardFocus = false
@@ -1974,6 +2057,20 @@ private fun GalGameGrid(
 ) {
     val compact = cardHeight != null
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
+    DisposableEffect(tileInput, state, selectedId) {
+        val enter = {
+            val layout = state.layoutInfo
+            tileInput.focusVisible(selectedId, layout.visibleItemsInfo.mapNotNull { item ->
+                val id = item.key as? String ?: return@mapNotNull null
+                val top = item.offset.y
+                val bottom = top + item.size.height
+                if (bottom <= layout.viewportStartOffset || top >= layout.viewportEndOffset) null
+                else id to (top >= layout.viewportStartOffset && bottom <= layout.viewportEndOffset)
+            })
+        }
+        tileInput.enterVisible = enter
+        onDispose { if (tileInput.enterVisible === enter) tileInput.enterVisible = null }
+    }
     // Merging a late provider may change a work ID or which tile is first. Only a new
     // user-selected origin is allowed to pull the viewport away from the current row.
     val anchor = if (local) selectedId else selectedOrigin
@@ -2091,6 +2188,19 @@ private fun GalGameList(
     val state = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex)
     var lastSelection by rememberSaveable { mutableStateOf<String?>(null) }
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
+    DisposableEffect(tileInput, state, selectedId) {
+        val enter = {
+            val layout = state.layoutInfo
+            tileInput.focusVisible(selectedId, layout.visibleItemsInfo.mapNotNull { item ->
+                val id = item.key as? String ?: return@mapNotNull null
+                val bottom = item.offset + item.size
+                if (bottom <= layout.viewportStartOffset || item.offset >= layout.viewportEndOffset) null
+                else id to (item.offset >= layout.viewportStartOffset && bottom <= layout.viewportEndOffset)
+            })
+        }
+        tileInput.enterVisible = enter
+        onDispose { if (tileInput.enterVisible === enter) tileInput.enterVisible = null }
+    }
     LaunchedEffect(selectedId, selectedIndex, state, motion) {
         if (lastSelection == selectedId) return@LaunchedEffect
         withFrameNanos { }

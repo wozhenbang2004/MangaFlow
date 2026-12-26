@@ -83,7 +83,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
@@ -1993,8 +1992,7 @@ private fun MangaFlowContent(
     val searchPositions = if (desktopSearchExpanded ||
         retainAndroidSearch && section == Section.DISCOVER && searchExpanded) {
         key(profileKey) {
-            if (restrictedMode && retainAndroidSearch) remember { LinkedHashMap<String, LazyGridState>() }
-            else rememberBrowsePositions()
+            rememberSearchPositions(inMemoryOnly = restrictedMode)
         }
     } else null
     val canReturnDesktop = reading != null || detail != null || copyExploreOpen || animeOwnsBack || novelOwnsBack ||
@@ -2833,7 +2831,9 @@ private fun MangaFlowContent(
                             },
                         ) else null
                         val dock = routes?.let { kayoDockLayout(window, it, edgePlacement, desktopNavigationMode) }
-                        CompositionLocalProvider(LocalCutoutRoutes provides edgePlacement, LocalLandscapeDock provides dock?.placement) {
+                        val searchScenes = remember(current.key) { mutableIntStateOf(0) }
+                        CompositionLocalProvider(LocalCutoutRoutes provides edgePlacement, LocalLandscapeDock provides dock?.placement,
+                            LocalSearchScenes provides searchScenes) {
                         val rootWallpaperActive = current.key == frame.key && !recentReadingOpen && !tagSearchVisible
                         val chromeDensity = LocalDensity.current
                         val chromeTopInset = screenFitContentInsets().asPaddingValues().calculateTopPadding()
@@ -3393,6 +3393,9 @@ private fun MangaFlowContent(
                                     modifier = Modifier.align(Alignment.TopCenter)
                                         .onSizeChanged { chromeHeightPx = it.height }
                                         .motionInputGate(rootActive && !searchVisible)
+                                        .graphicsLayer {
+                                            alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f)
+                                        }
                                         .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
                                 )
                             } else if (current.section == Section.DISCOVER) {
@@ -3460,8 +3463,8 @@ private fun MangaFlowContent(
                             val target = browse.searchTarget
                             val plainSearch = !restrictedMode && browse.selectedTags.isEmpty() &&
                                 (target == SearchTarget.TITLE || target == SearchTarget.AUTHOR)
-                            fun recordSearch() {
-                                if (plainSearch) mangaSearchHistory.record(target, browse.query)
+                            fun recordSearch(term: String = browse.query) {
+                                if (plainSearch) mangaSearchHistory.record(target, term)
                             }
                             fun leaveResults() {
                                 recordSearch()
@@ -3479,7 +3482,7 @@ private fun MangaFlowContent(
                                 model.openManga(manga)
                             }
                             ExpandingSearchBar(
-                                expanded = mangaOverlay,
+                                expanded = mangaOverlay, externalTrigger = desktop,
                                 query = browse.query,
                                 placeholder = when (target) {
                                     SearchTarget.TRANSLATION_GROUP -> "搜索汉化组名称"
@@ -3505,8 +3508,8 @@ private fun MangaFlowContent(
                                 onPresenceChange = { searchPresent = it },
                                 onForegroundState = { searchForeground = it },
                                 onQuery = browseActions::setQuery,
-                                onSearch = {
-                                    recordSearch()
+                                onSearch = { submitted ->
+                                    recordSearch(submitted)
                                     browseActions.submitSearch()
                                 },
                                 modifier = Modifier.fillMaxSize()
@@ -3516,16 +3519,22 @@ private fun MangaFlowContent(
                                 if (maxHeight <= 0.dp) return@ExpandingSearchBar
                                 // Retain the current pane throughout dismissal, even if clearing the query
                                 // has already restored the discovery feed in the view model.
-                                val draft = target.takeIf { plainSearch && browse.query.isBlank() }
+                                val awaitingFirstHit = browse.items.isEmpty() && browse.error == null &&
+                                    (browse.loading || browse.refreshing || browse.emptySearchRecheckPending) &&
+                                    browse.searchSources.isEmpty()
+                                val draft = if (plainSearch && (browse.query.isBlank() || awaitingFirstHit))
+                                    target to browse.query else null
                                 var retainedDraft by remember { mutableStateOf(draft) }
                                 SideEffect { if (mangaOverlay) retainedDraft = draft }
-                                val draftTarget = if (mangaOverlay) draft else retainedDraft
-                                if (draftTarget != null) {
+                                val shownDraft = if (mangaOverlay) draft else retainedDraft
+                                if (shownDraft != null) {
+                                    val (draftTarget, draftQuery) = shownDraft
                                     MangaSearchDraft(draftTarget, mangaSearchHistory, displayedDiscovery.items,
-                                        searchActive, maxHeight) { term ->
-                                        if (searchActive && plainSearch && target == draftTarget) {
+                                        searchActive, maxHeight, draftQuery) { term ->
+                                        if (searchActive && plainSearch && target == draftTarget && browse.query == draftQuery) {
                                             mangaSearchHistory.record(draftTarget, term)
-                                            model.chooseSearchSuggestion(term)
+                                            if (term == draftQuery.trim()) browseActions.submitSearch()
+                                            else model.chooseSearchSuggestion(term)
                                             if (desktop) {
                                                 desktopSearchReturnedFromDetail = false
                                                 mangaSearchRequest += 1

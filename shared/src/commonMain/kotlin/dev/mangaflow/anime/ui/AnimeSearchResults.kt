@@ -33,6 +33,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -236,6 +238,7 @@ internal fun LazyListScope.animeSearchResults(
     shares: IndexState?, onRetryShares: () -> Unit, backdrop: HazeState,
     history: Map<String, AnimeLibraryEntry>, onResume: (AnimeLibraryEntry) -> Unit,
     onBrowseVersions: ((AnimeSearchGroup) -> Unit)? = null,
+    focusTarget: Pair<String, FocusRequester>? = null,
 ) {
     val groups = search.groups
     val providerNames = search.sources.associate { it.providerId to it.name }
@@ -393,6 +396,8 @@ internal fun LazyListScope.animeSearchResults(
                 },
                 onResume = entry?.let { saved -> { onResume(saved) } },
                 splitVersionFacts = splitVersionFacts, matchedQuery = search.query,
+                modifier = if (focusTarget != null && focusTarget.first == group.key)
+                    Modifier.focusRequester(focusTarget.second) else Modifier,
                 onVersions = if (onBrowseVersions == null || versions.isEmpty()) null else ({ onBrowseVersions(group) }))
         }
     }
@@ -438,12 +443,13 @@ internal fun AnimeSearchWorkRow(
     onResume: (() -> Unit)? = null,
     splitVersionFacts: Boolean = false,
     matchedQuery: String = "",
+    modifier: Modifier = Modifier,
     onVersions: (() -> Unit)? = null,
 ) {
     val interaction = remember(subject.id) { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
     val muted = colors.onSurfaceVariant
-    val target = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).catalogueRowFeedback(interaction)
+    val target = modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).catalogueRowFeedback(interaction)
         .motionPress(interaction, enabled = active, pressedScale = .985f)
         .combinedClickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = openLabel, onClick = onOpen, onLongClick = onLongClick,

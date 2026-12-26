@@ -120,6 +120,7 @@ internal val DesktopNavigationRailWidth = 64.dp
 
 /** The search field and its result list live in separate slots of this window. */
 internal class DesktopSearchFocus {
+    var editing by mutableStateOf(false)
     var field by mutableStateOf<FocusRequester?>(null)
     var results by mutableStateOf<(() -> Boolean)?>(null)
 }

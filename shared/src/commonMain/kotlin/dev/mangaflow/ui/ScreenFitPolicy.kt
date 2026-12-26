@@ -14,12 +14,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -32,6 +35,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.ScreenFitMode
 import dev.mangaflow.storage.ScreenFitState
 import dev.mangaflow.storage.ScreenFitStore
@@ -60,12 +65,43 @@ internal fun ScreenFitProvider(content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalScreenFit provides state, content = content)
 }
 
+// An overlay owns its IME. A SAFE root normally takes the full safeDrawing insets, which
+// would otherwise also resize the scene behind the glass on each frame of keyboard motion.
+internal val LocalSearchScenes = staticCompositionLocalOf<MutableIntState?> { null }
+
 @Composable
-internal fun screenFitViewportInsets(): WindowInsets = when (LocalScreenFit.current.mode) {
-    ScreenFitMode.AUTO -> WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
+internal fun KeepSearchSceneStable(present: Boolean) {
+    if (!present || platformKind != PlatformKind.ANDROID) return
+    val owners = LocalSearchScenes.current ?: return
+    DisposableEffect(owners) {
+        owners.intValue++
+        onDispose { owners.intValue-- }
+    }
+}
+
+@Composable
+private fun sceneSafeArea(): WindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+
+@Composable
+private fun viewportInsets(safe: WindowInsets): WindowInsets = when (LocalScreenFit.current.mode) {
+    ScreenFitMode.AUTO -> safe.only(WindowInsetsSides.Horizontal)
     ScreenFitMode.FILL -> WindowInsets(0, 0, 0, 0)
     ScreenFitMode.AVOID_CUTOUT -> WindowInsets.displayCutout
-    ScreenFitMode.SAFE -> WindowInsets.safeDrawing
+    ScreenFitMode.SAFE -> safe
+}
+
+@Composable
+internal fun screenFitViewportInsets(): WindowInsets = viewportInsets(
+    if (LocalScreenFit.current.mode == ScreenFitMode.SAFE && (LocalSearchScenes.current?.intValue ?: 0) > 0)
+        sceneSafeArea() else WindowInsets.safeDrawing
+)
+
+/** Dimensions for covers, columns and stage breakpoints. The scrolling pane still avoids the IME. */
+@Composable
+internal fun screenFitSceneInsets(): WindowInsets {
+    if (platformKind != PlatformKind.ANDROID) return screenFitContentInsets()
+    val safe = sceneSafeArea()
+    return safe.withCutoutRoutes().exclude(viewportInsets(safe))
 }
 
 /** Residual protection belongs to headers, list content padding and floating controls. */

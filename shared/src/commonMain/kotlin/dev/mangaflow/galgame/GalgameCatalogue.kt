@@ -11,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +68,7 @@ internal class GalCatalogResults(
     val pending: Set<GalSource>,
     val suggestions: List<String>,
     val retry: (GalSource?, Boolean) -> Unit,
+    val forget: (String?) -> Unit,
 )
 
 @Composable
@@ -113,7 +115,7 @@ internal fun rememberGalCatalogue(
                 completedAt = current.completedAt + (provider to monotonicTimeMillis())))
         }
     }
-    val suggestions = if (drafting) remember(range, browseHistory[""], recents) {
+    val suggestions = if (drafting) remember(range, browseHistory[""], recents, highlightsBySource) {
         val catalogue = browseHistory[""]?.results.orEmpty()
         sourceList.asSequence().flatMap { provider ->
             (highlightsBySource[provider].orEmpty() + catalogue[provider]?.games.orEmpty()).asSequence().take(3)
@@ -156,12 +158,73 @@ internal fun rememberGalCatalogue(
         publishBatch(latest.copy(pending = latest.pending + wanted))
         retries = retries + wanted.associateWith { (retries[it] ?: 0) + 1 }
     }
-    return GalCatalogResults(groups, feeds, pending, suggestions, ::retryDiscover)
+    fun forget(term: String?) {
+        // History controls are only exposed in the empty editor. Keep the normal catalogue intact.
+        if (!drafting) return
+        browseHistory = browseHistory.filterKeys { it.isEmpty() || term != null && !it.equals(term, true) }
+    }
+    return GalCatalogResults(groups, feeds, pending, suggestions, ::retryDiscover, ::forget)
+}
+
+private class GalCardCache {
+    var previous = emptyMap<String, Pair<GalCatalogGroup, GalGame>>()
+}
+
+/** Each source may arrive separately. Only remap new or merged works, without repeating
+ * alias normalization and library identity lookups for unchanged origins. */
+@Composable
+internal fun rememberGalCatalogCards(
+    groups: List<GalCatalogGroup>, lookup: GalGameLibrary.DiscoveryLookup, scope: Any, term: String,
+): List<GalGame> {
+    val cache = remember(scope, term, lookup) { GalCardCache() }
+    val cards = remember(groups, cache) {
+        groups.map { group ->
+            val known = cache.previous[group.id]
+            if (known != null && known.first == group) known
+            else {
+                val game = group.stageGame()
+                val favorite = group.origins.any { lookup.entry(it)?.favorite == true }
+                group to if (favorite) game.copy(favorite = true) else game
+            }
+        }
+    }
+    val indexed = remember(cards) { cards.associateBy { it.first.id } }
+    SideEffect { cache.previous = indexed }
+    return remember(cards) { cards.map { it.second } }
+}
+
+// Only lightweight anchors live beyond the visible search. A retained LazyGridState would also
+// keep its last layout and item providers alive for each query and range.
+internal class GalSearchPosition {
+    var origin: String? = null
+    var lastSelection: String? = null
+    var index = 0
+    var offset = 0
+}
+
+internal class GalSearchPositions {
+    private val history = linkedMapOf<Pair<String, String>, GalSearchPosition>()
+
+    fun position(term: String, range: String) = history[term to range] ?: GalSearchPosition()
+
+    fun save(term: String, range: String, position: GalSearchPosition) {
+        if (term.isEmpty()) return
+        val key = term to range
+        history.remove(key)
+        if (position.origin == null && position.index == 0 && position.offset == 0) return
+        history[key] = position
+        if (history.size > 16) history.remove(history.keys.first())
+    }
+
+    fun forget(term: String?) {
+        if (term == null) history.clear() else history.keys.removeAll { it.first.equals(term, true) }
+    }
 }
 
 internal class GalCatalogControls(
     val range: GalCatalogScope,
     val catalogueName: String,
+    val position: GalSearchPosition,
     val searching: Boolean,
     val failed: Int,
     val waiting: Int,
@@ -233,7 +296,7 @@ internal fun GalCatalogueRail(
 
 @Composable
 internal fun GalCatalogueDraft(
-    controls: GalCatalogControls, enabled: Boolean, onSubmit: (String) -> Unit, modifier: Modifier,
+    controls: GalCatalogControls, enabled: Boolean, onSubmit: (String) -> Unit, onFill: (String) -> Unit, modifier: Modifier,
 ) {
     val scroll = rememberScrollState()
     Box(modifier.dismissSearchKeyboardOnScroll(enabled), contentAlignment = Alignment.TopCenter) {
@@ -242,7 +305,7 @@ internal fun GalCatalogueDraft(
                 term = "", recents = controls.recents, suggestions = controls.suggestions,
                 hint = "输入游戏名，搜索${controls.range.title}中的作品",
                 discoverLabel = "从目录中探索", clearLabel = "清空本次游戏搜索记录",
-                active = enabled, onSubmit = onSubmit, onRemove = controls.onRemove, onClear = controls.onClear,
+                active = enabled, onSubmit = onSubmit, onFill = onFill, onRemove = controls.onRemove, onClear = controls.onClear,
             )
         }
         DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))

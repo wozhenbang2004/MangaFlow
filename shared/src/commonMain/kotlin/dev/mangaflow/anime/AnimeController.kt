@@ -1156,8 +1156,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun search(query: String, indexOnly: Boolean = true,
         provider: AnimeDiscoveryProvider = AnimeDiscoveryProvider.DOUBAN) {
         val keyword = query.trim()
-        if (keyword.isNotEmpty()) mutate { library.rememberSearch(keyword) }
+        if (keyword.isNotEmpty() && !indexOnly) mutate { library.rememberSearch(keyword) }
         unifiedSearch.search(keyword, indexOnly, provider)
+    }
+
+    /** Restoring a submitted result or matching a catalogue reference is not a new history action. */
+    internal fun searchWithoutHistory(term: String, indexOnly: Boolean, provider: AnimeDiscoveryProvider) {
+        unifiedSearch.search(term, indexOnly, provider)
     }
 
     fun clearSearchHistory() = mutate { library.clearSearchHistory() }

@@ -78,4 +78,5 @@ internal data class NovelBrowseState(
     val canLoadOnScroll: Boolean = false,
     val sourceCounts: Map<String, Int> = emptyMap(),
     val refreshing: Boolean = false,
+    val partialTerms: Map<String, String> = emptyMap(),
 )

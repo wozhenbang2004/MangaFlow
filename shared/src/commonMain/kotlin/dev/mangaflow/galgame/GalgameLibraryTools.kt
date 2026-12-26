@@ -66,6 +66,29 @@ internal data class GalLibraryFilter(
 private val galLibrarySearchSpace = Regex("\\s+")
 private val galTagSeparators = Regex("[,，、;；\\n]")
 
+private fun GalGame.matchesLibraryFilter(view: GalView, filter: GalLibraryFilter): Boolean {
+    val inView = when (view) {
+        GalView.FAVORITES -> favorite
+        GalView.RECENT -> activityAt(GalRecentScope.ALL) > 0L
+        GalView.DISCOVER -> false
+        else -> true
+    }
+    val visible = when (filter.visibility) {
+        GalLibraryVisibility.VISIBLE -> !hidden
+        GalLibraryVisibility.HIDDEN -> hidden
+        GalLibraryVisibility.ALL -> true
+    }
+    return inView && visible && (filter.status == null || playStatus == filter.status) &&
+        (currentGalDownloadPlatform != GalDownloadPlatform.ANDROID || filter.engine == null || engine == filter.engine) &&
+        (filter.tag == null || customTags.any { it.equals(filter.tag, ignoreCase = true) })
+}
+
+/** Empty-state recovery only needs the first match, never a second sorted library. */
+internal fun List<GalGame>.hasGalLibraryMatch(query: String, view: GalView, filter: GalLibraryFilter? = null): Boolean {
+    val terms = galSearchTerms(query)
+    return any { (filter == null || it.matchesLibraryFilter(view, filter)) && it.matchesLibraryTerms(terms) }
+}
+
 internal fun galLibraryResults(
     items: List<GalGame>,
     view: GalView,
@@ -75,22 +98,7 @@ internal fun galLibraryResults(
 ): List<GalGame> {
     if (view == GalView.DISCOVER) return emptyList()
     val terms = galSearchTerms(query)
-    val matched = items.filter { game ->
-        val inView = when (view) {
-            GalView.FAVORITES -> game.favorite
-            GalView.RECENT -> game.activityAt(GalRecentScope.ALL) > 0L
-            else -> true
-        }
-        val visible = when (filter.visibility) {
-            GalLibraryVisibility.VISIBLE -> !game.hidden
-            GalLibraryVisibility.HIDDEN -> game.hidden
-            GalLibraryVisibility.ALL -> true
-        }
-        inView && visible && (filter.status == null || game.playStatus == filter.status) &&
-            (currentGalDownloadPlatform != GalDownloadPlatform.ANDROID || filter.engine == null || game.engine == filter.engine) &&
-            (filter.tag == null || game.customTags.any { it.equals(filter.tag, ignoreCase = true) }) &&
-            game.matchesLibraryTerms(terms)
-    }
+    val matched = items.filter { it.matchesLibraryFilter(view, filter) && it.matchesLibraryTerms(terms) }
     if (matched.size < 2) return matched
     val names = matched.associate { it.id to it.title.lowercase() }
     val byName = compareBy<GalGame> { names.getValue(it.id) }

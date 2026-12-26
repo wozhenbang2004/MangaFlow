@@ -1,6 +1,8 @@
 package dev.mangaflow.novel
 
 import dev.mangaflow.data.titleFragments
+import dev.mangaflow.experience.ContentCacheKind
+import dev.mangaflow.experience.ContentCachePreferences
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -11,6 +13,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
@@ -24,6 +28,7 @@ internal class NovelCatalogue(
     val sources: List<NovelSource>,
 ) {
     private val searchFragments by lazy { titleFragments(query).take(3) }
+    private val exactTitle by lazy { novelComparisonText(query) }
     private data class SourcePage(val rows: List<Candidate>, val next: Int?, val lastPage: Int,
         val loadedAt: Long, val term: String, val manualOnly: Boolean)
     private data class Failure(val page: Int, val message: String, val failedAt: Long)
@@ -43,17 +48,24 @@ internal class NovelCatalogue(
     var state by mutableStateOf(NovelBrowseState(pending = sources.mapTo(linkedSetOf(), NovelSource::id)))
         private set
 
-    suspend fun fresh() = supervisorScope {
+    suspend fun fresh(policy: ContentCachePreferences) = supervisorScope {
+        val kind = when {
+            query.isNotEmpty() -> ContentCacheKind.SEARCH
+            feed == NovelFeed.POPULAR -> ContentCacheKind.RANKING
+            else -> ContentCacheKind.DISCOVERY
+        }
+        val freshFor = minOf(5 * 60_000L, policy.freshMillis(kind))
+        val retryAfter = minOf(30_000L, policy.freshMillis(kind, failure = true))
         launch { projectRows() }
         val now = monotonicTimeMillis()
         load(sources.mapNotNull { source ->
             val page = pages[source.id]
             val failed = failures[source.id]
             when {
-                failed != null -> (source to failed.page).takeIf { now - failed.failedAt >= 30_000L }
+                failed != null -> (source to failed.page).takeIf { now - failed.failedAt >= retryAfter }
                 page == null -> source to 0
                 // A background first-page update must not collapse a paged visit on return.
-                page.lastPage == 0 && now - page.loadedAt >= 5 * 60_000L -> source to 0
+                page.lastPage == 0 && now - page.loadedAt >= freshFor -> source to 0
                 else -> null
             }
         })
@@ -104,7 +116,9 @@ internal class NovelCatalogue(
                         var used = firstTerm
                         var found = if (query.isNotBlank()) source.search(used, page) else source.feed(feed, page)
                         if (page == 0 && query.isNotBlank() && found.books.isEmpty()) {
+                            currentCoroutineContext().ensureActive()
                             for (fragment in searchFragments) {
+                                currentCoroutineContext().ensureActive()
                                 used = fragment
                                 found = source.search(fragment, page)
                                 if (found.books.isNotEmpty()) break
@@ -170,7 +184,7 @@ internal class NovelCatalogue(
             val anchors = buildMap<NovelBookKey, Int> {
                 previous.forEachIndexed { index, group -> put(group.first().key, index) }
             }
-            val rows = groupNovelResults(lists, anchors)
+            val rows = groupNovelResults(lists, anchors, if (query.isNotBlank()) exactTitle else null)
             val index = buildMap<NovelBookKey, List<NovelBook>>(rows.size) {
                 for (row in rows) for (book in row) put(book.key, row)
             }
@@ -189,6 +203,7 @@ internal class NovelCatalogue(
             groups, requests.keys.toSet(), failures.mapValues { it.value.message },
             hasMore = available.isNotEmpty(), canLoadOnScroll = available.any { !it.manualOnly },
             sourceCounts = pages.mapValues { it.value.rows.size }, refreshing = requests.values.any { it.refreshing },
+            partialTerms = pages.filterValues { it.term != query && it.rows.isNotEmpty() }.mapValues { it.value.term },
         )
     }
 }
@@ -202,6 +217,7 @@ private data class Candidate(val book: NovelBook) {
 private fun groupNovelResults(
     lists: List<List<Candidate>>,
     formerRepresentatives: Map<NovelBookKey, Int>,
+    exactTitle: String?,
 ): List<List<NovelBook>> {
     val byTitle = linkedMapOf<String, MutableList<MutableList<Candidate>>>()
     for (index in 0 until (lists.maxOfOrNull { it.size } ?: 0)) {
@@ -215,8 +231,13 @@ private fun groupNovelResults(
             if (match != null) match.add(candidate) else groups += mutableListOf(candidate)
         }
     }
-    return buildList(byTitle.size) {
-        for (groups in byTitle.values) for (group in groups) {
+    // Only search promotes an exact normalized title. Keep all other titles and each
+    // provider's native browse order intact, including editions that could not be merged.
+    val exact = exactTitle?.let { byTitle.remove(it) }
+    val ordered = if (exact == null) byTitle.values.asSequence()
+        else sequenceOf(exact) + byTitle.values.asSequence()
+    return buildList(byTitle.size + (exact?.size ?: 0)) {
+        for (groups in ordered) for (group in groups) {
             if (group.size == 1) {
                 add(listOf(group[0].book))
                 continue

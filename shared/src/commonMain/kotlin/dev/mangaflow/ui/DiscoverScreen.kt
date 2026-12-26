@@ -593,7 +593,7 @@ internal fun DiscoverySearchResults(
     onRefresh: (() -> Unit)? = null,
     history: List<ReadingProgress> = emptyList(),
     onContinue: ((ReadingProgress) -> Unit)? = null,
-    searchPositions: LinkedHashMap<String, LazyGridState>? = null,
+    searchPositions: LinkedHashMap<String, MangaSearchPosition>? = null,
 ) {
     val adultProfile = sourceControls != null
     val historyByWork = remember(history, adultProfile) {
@@ -609,8 +609,21 @@ internal fun DiscoverySearchResults(
     val searchKey = browseContentKey(search)
     val federated = search.isFederatedSearch
     var sourceChoices by remember(searchKey) { mutableStateOf<List<Manga>?>(null) }
-    var selectedResultId by rememberSaveable(searchKey) { mutableStateOf<String?>(null) }
-    var returnResultId by rememberSaveable(searchKey) { mutableStateOf<String?>(null) }
+    if (maxHeight <= 0.dp) return
+    val positions = searchPositions ?: rememberSearchPositions(inMemoryOnly = adultProfile)
+    val returningToResults = remember(searchKey) { searchKey in positions }
+    val position = remember(searchKey) {
+        val saved = positions.remove(searchKey) ?: MangaSearchPosition()
+        positions[searchKey] = saved
+        while (positions.size > 24) positions.remove(positions.keys.first())
+        saved
+    }
+    val retainedResults = remember(position) { LazyGridState(position.index, position.offset) }
+    DisposableEffect(position, retainedResults) {
+        position.visible = retainedResults
+        onDispose { position.detach(retainedResults) }
+    }
+    var selectedResultId by position.selected
     val keyboardNavigation = rememberKeyboardNavigation()
     var sourceToolsPresent by remember { mutableStateOf(false) }
     var ratingSelection by remember(searchKey) { mutableStateOf<Manga?>(null) }
@@ -626,10 +639,13 @@ internal fun DiscoverySearchResults(
             reveal = null
         }
     }
+    fun markResult(work: Manga) {
+        selectedResultId = work.id
+        position.visit = MangaSearchVisit(work.sourceId, work.id, keyboardNavigation())
+    }
     val openResult: (Manga) -> Unit = { manga ->
         if (contentActive) {
-            selectedResultId = manga.id
-            returnResultId = manga.id.takeIf { keyboardNavigation() }
+            markResult(manga)
             val matches = search.sourceMatches[manga.id].orEmpty()
             if (adultProfile && manga.id in search.sourceChoiceIds && matches.size > 1) {
                 transition?.select?.invoke(null)
@@ -647,15 +663,6 @@ internal fun DiscoverySearchResults(
             else if (matches.isNotEmpty()) sourceChoices = matches
         }
     }
-    val positions = searchPositions ?: rememberBrowsePositions()
-    if (maxHeight <= 0.dp) return
-    val returningToResults = remember(searchKey) { searchKey in positions }
-    val retainedResults = remember(searchKey) {
-        val saved = positions.remove(searchKey) ?: LazyGridState()
-        positions[searchKey] = saved
-        while (positions.size > 24) positions.remove(positions.keys.first())
-        saved
-    }
     LaunchedEffect(contentActive, retainedResults) { if (!contentActive) retainedResults.stopScroll() }
     var followStart by remember(retainedResults) {
         mutableStateOf(retainedResults.firstVisibleItemIndex == 0 && retainedResults.firstVisibleItemScrollOffset == 0)
@@ -666,7 +673,9 @@ internal fun DiscoverySearchResults(
         }
     }
     val resultKeys = remember(search.items) { search.items.map(Manga::id) }
-    LaunchedEffect(reveal, contentActive, search.items, search.sourceMatches) {
+    val merging = search.loading || search.refreshing || search.loadingMore ||
+        search.emptySearchRecheckPending || search.searchSources.values.any { it.loading }
+    LaunchedEffect(reveal, contentActive, search.items, search.sourceMatches, merging) {
         val target = reveal ?: return@LaunchedEffect
         if (!contentActive) return@LaunchedEffect
         fun ownsTarget(work: Manga) = work.sourceId == target.first && work.id == target.second
@@ -679,7 +688,7 @@ internal fun DiscoverySearchResults(
             followStart = false
             selectedResultId = search.items[index].id
             retainedResults.requestScrollToItem(index)
-        }
+        } else if (merging) return@LaunchedEffect
         reveal = null
     }
     LaunchedEffect(retainedResults, resultKeys, followStart, contentActive) {
@@ -702,8 +711,7 @@ internal fun DiscoverySearchResults(
         } else null
     fun continueResult(id: String, record: ReadingProgress) {
         if (!contentActive || onContinue == null) return
-        selectedResultId = id
-        returnResultId = id.takeIf { keyboardNavigation() }
+        search.items.firstOrNull { it.id == id }?.let { markResult(it) } ?: return
         transition?.select?.invoke(null)
         onContinue(record)
     }
@@ -715,6 +723,7 @@ internal fun DiscoverySearchResults(
     val firstResults = remember(searchKey, resultKeys.isNotEmpty()) { resultKeys.take(10) }
     if (searchFocus != null && rowTargets != null && canFocusResults) DisposableEffect(searchFocus, retainedResults) {
         val enter: () -> Boolean = {
+            position.visit = null
             val layout = retainedResults.layoutInfo
             val rows = layout.visibleItemsInfo
             // Prefer the first entirely visible work. A short window may only show a partial row.
@@ -728,25 +737,48 @@ internal fun DiscoverySearchResults(
         searchFocus.results = enter
         onDispose { if (searchFocus.results === enter) searchFocus.results = null }
     }
-    // Set the return marker on activation. Only a new/returning foreground may consume it.
-    val currentResultKeys by rememberUpdatedState(resultKeys)
-    LaunchedEffect(contentActive, canFocusResults, retainedResults, rowTargets) {
-        if (!contentActive || !canFocusResults || rowTargets == null) return@LaunchedEffect
-        val id = returnResultId ?: return@LaunchedEffect
-        if (keyboardNavigation()) {
-            val index = currentResultKeys.indexOf(id)
-            if (index >= 0) {
-                if (retainedResults.layoutInfo.visibleItemsInfo.none { it.key == id }) retainedResults.scrollToItem(index)
-                val (requester, _) = snapshotFlow { rowTargets[id] to (id in currentResultKeys) }
-                    .first { (target, present) -> target != null || !present }
+    // Only a returning foreground may consume the marker. A fast source can publish unrelated
+    // rows first. Wait for the work (including a newly grouped version) or the end of this merge.
+    val currentSearch by rememberUpdatedState(search)
+    val waitingForSources by rememberUpdatedState(merging)
+    LaunchedEffect(contentActive, showResults, retainedResults, rowTargets) {
+        if (!contentActive || !showResults) return@LaunchedEffect
+        val visit = position.visit ?: return@LaunchedEffect
+        fun interrupted() = position.visit !== visit || searchFocus?.editing == true ||
+            retainedResults.isScrollInProgress
+        fun findRow(): String? {
+            if (interrupted()) return ""
+            val snapshot = currentSearch
+            snapshot.items.firstOrNull(visit::matches)?.let { return it.id }
+            val replacement = snapshot.items.singleOrNull { work ->
+                snapshot.sourceMatches[work.id].orEmpty().any(visit::matches)
+            }
+            return replacement?.id ?: if (waitingForSources) null else ""
+        }
+        val destination = snapshotFlow { findRow() }.first { it != null }.orEmpty()
+        val index = currentSearch.items.indexOfFirst { it.id == destination }
+        if (destination.isNotEmpty() && index >= 0 && !interrupted()) {
+            followStart = false
+            selectedResultId = destination
+            withFrameNanos { }
+            if (!interrupted() && retainedResults.layoutInfo.visibleItemsInfo.none { it.key == destination }) {
+                val currentIndex = currentSearch.items.indexOfFirst { it.id == destination }
+                if (currentIndex >= 0) retainedResults.scrollToItem(currentIndex)
+            }
+            if (visit.keyboard && rowTargets != null && keyboardNavigation()) {
+                snapshotFlow {
+                    interrupted() || rowTargets[destination] != null || currentSearch.items.none { it.id == destination }
+                }.first { it }
                 withFrameNanos { }
-                if (keyboardNavigation() && requester === rowTargets[id]) requester?.requestFocus()
+                if (!interrupted() && keyboardNavigation() &&
+                    retainedResults.layoutInfo.visibleItemsInfo.any { it.key == destination })
+                    rowTargets[destination]?.requestFocus()
             }
         }
-        returnResultId = null
+        if (position.visit === visit) position.visit = null
     }
     val initialSearchWait = showResults && search.items.isEmpty() &&
-        (search.loading || search.refreshing || search.loadingMore || phoneSearch && search.emptySearchRecheckPending)
+        (search.loading || search.refreshing || search.loadingMore || search.emptySearchRecheckPending)
     val slowSearch = (desktopSearch || phoneSearch) && rememberDelayedBusy(initialSearchWait && contentActive)
     val desktopMotion = desktopSearch && contentActive && LocalMotionEnabled.current
     // Only the waiting or empty state uses this fade. Real results have their own row sequence.
@@ -943,7 +975,9 @@ internal fun DiscoverySearchResults(
                                     rowTargets[manga.id] = requester
                                     onDispose { if (rowTargets[manga.id] === requester) rowTargets.remove(manga.id) }
                                 }
-                                Modifier.focusRequester(requester)
+                                Modifier.focusRequester(requester).onFocusChanged { focus ->
+                                    if (focus.hasFocus && selectedResultId != manga.id) position.visit = null
+                                }
                             } else Modifier
                             val placement = if (animateMatches) Modifier.animateItem(
                                 fadeInSpec = if (firstBatch?.contains(manga.id) == false) tween(MangaMotion.Quick) else null,
@@ -989,8 +1023,7 @@ internal fun DiscoverySearchResults(
                                         tagSearch = search.searchTarget == SearchTarget.TAG,
                                         onSource = if (federated) { matches ->
                                             if (contentActive) {
-                                                selectedResultId = manga.id
-                                                returnResultId = manga.id.takeIf { keyboardNavigation() }
+                                                markResult(manga)
                                                 openSource(matches)
                                             }
                                         } else null) { openResult(manga) }
@@ -1049,7 +1082,7 @@ internal fun DiscoverySearchResults(
 private fun SearchFeedback(search: BrowseState, index: Boolean, adult: Boolean, active: Boolean, showSkeleton: Boolean,
     onEdit: (() -> Unit)?, onRetry: () -> Unit, onMore: () -> Unit, onTarget: (SearchTarget) -> Unit,
     onTag: (MangaTag) -> Unit, desktop: Boolean, modifier: Modifier = Modifier, paired: Boolean = false) {
-    val loading = search.loading || search.refreshing || search.loadingMore
+    val loading = search.loading || search.refreshing || search.loadingMore || search.emptySearchRecheckPending
     val failures = search.searchSources.values.filter { it.error != null }
     val allFailed = search.searchSources.isNotEmpty() && failures.size == search.searchSources.size
     val scroll = rememberScrollState()
@@ -1671,7 +1704,7 @@ private fun DiscoveryPane(
     LazyVerticalGrid(
         columns = GridCells.Fixed(visibleColumns), state = grid,
         contentPadding = PaddingValues(start = inset, end = inset, top = if (artworkStage) 0.dp else topPadding,
-            bottom = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
+            bottom = 32.dp + screenFitSceneInsets().asPaddingValues().calculateBottomPadding()),
         horizontalArrangement = Arrangement.spacedBy(gap),
         verticalArrangement = Arrangement.spacedBy(if (indexed && (ranking || columns == 1)) 0.dp
             else if (!ranking && columns == 1) 12.dp else 6.dp),
@@ -3173,9 +3206,48 @@ internal fun recentReadingLocation(progress: ReadingProgress, caption: String = 
 private fun browseUpdatedAt(timestamp: Long): String =
     "列表生成 / 保存于 " + formatInstantMillis(timestamp, "HH:mm")
 
+internal class MangaSearchVisit(val source: String, val id: String, val keyboard: Boolean) {
+    fun matches(work: Manga) = work.sourceId == source && work.id == id
+}
+
+// Keep the query and its exact card outside the outgoing root. Only the visible query owns
+// a grid, so its item provider, prefetch state and layout are released with the composition.
+internal class MangaSearchPosition(
+    var index: Int = 0, var offset: Int = 0, selection: String? = null, visit: MangaSearchVisit? = null,
+) {
+    val selected = mutableStateOf(selection)
+    var visit by mutableStateOf(visit)
+    var visible: LazyGridState? = null
+    fun detach(grid: LazyGridState) {
+        if (visible !== grid) return
+        index = grid.firstVisibleItemIndex
+        offset = grid.firstVisibleItemScrollOffset
+        visible = null
+    }
+}
+
 @Composable
-internal fun rememberBrowsePositions(): LinkedHashMap<String, LazyGridState> =
-    rememberSaveable(saver = BrowsePositionsSaver) { LinkedHashMap() }
+internal fun rememberSearchPositions(inMemoryOnly: Boolean): LinkedHashMap<String, MangaSearchPosition> =
+    if (inMemoryOnly) remember { LinkedHashMap() }
+    else rememberSaveable(saver = SearchPositionsSaver) { LinkedHashMap() }
+
+private val SearchPositionsSaver = listSaver<LinkedHashMap<String, MangaSearchPosition>, Any>(
+    save = { positions -> positions.entries.flatMap { (key, p) ->
+        listOf(key, p.visible?.firstVisibleItemIndex ?: p.index, p.visible?.firstVisibleItemScrollOffset ?: p.offset,
+            p.selected.value.orEmpty(), p.visit?.source.orEmpty(), p.visit?.id.orEmpty(), p.visit?.keyboard ?: false)
+    } },
+    restore = { saved -> LinkedHashMap<String, MangaSearchPosition>().apply {
+        saved.chunked(7).forEach { entry ->
+            if (entry.size == 7 && entry[6] is Boolean) {
+                val visit = (entry[5] as String).takeIf { it.isNotEmpty() }?.let {
+                    MangaSearchVisit(entry[4] as String, it, entry[6] as Boolean)
+                }
+                put(entry[0] as String, MangaSearchPosition(entry[1] as Int, entry[2] as Int,
+                    (entry[3] as String).ifEmpty { null }, visit))
+            }
+        }
+    } },
+)
 
 private val BrowsePositionsSaver = listSaver<LinkedHashMap<String, LazyGridState>, Any>(
     save = { positions -> positions.entries.flatMap { (key, state) ->

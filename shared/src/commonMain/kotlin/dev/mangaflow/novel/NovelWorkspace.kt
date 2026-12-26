@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
+import dev.mangaflow.experience.contentCachePreferences
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
@@ -226,18 +227,20 @@ internal fun NovelWorkspace(
     val selectedSources = filter.value
     val readingShelf = readingShelfRequested && tab == NovelTab.DISCOVER && typedQuery.isEmpty() && selectedSources.isEmpty()
     val requestedSources = if (requestQuery.isNotEmpty()) searchSources.value else feedFilter.value
+    val searchOptions = remember(services.online) {
+        services.online.map { NovelSourceOption(it.id, it.label, it.canSearch) }
+    }
     val scopeKey = remember(services.online, tab.feed, requestQuery, requestedSources) {
-        val feed = tab.feed ?: NovelFeed.DISCOVER
+        // Title searches have the same capabilities no matter which tab opened the editor.
+        val feed = if (requestQuery.isNotBlank()) NovelFeed.DISCOVER else tab.feed ?: NovelFeed.DISCOVER
         val ids = services.online.mapNotNull { source ->
             val available = if (requestQuery.isNotBlank()) source.canSearch else feed in source.feeds
             source.id.takeIf { available && (requestedSources.isEmpty() || it in requestedSources) }
         }
         NovelCatalogueKey(feed, requestQuery, ids)
     }
-    val sourceOptions = remember(services.online, tab.feed, typedQuery.isNotBlank()) {
-        services.online.map { source ->
-            NovelSourceOption(source.id, source.label, if (typedQuery.isNotBlank()) source.canSearch else tab.feed in source.feeds)
-        }
+    val sourceOptions = if (typedQuery.isNotBlank()) searchOptions else remember(services.online, tab.feed) {
+        services.online.map { source -> NovelSourceOption(source.id, source.label, tab.feed in source.feeds) }
     }
     LaunchedEffect(typedQuery) {
         if (typedQuery == committedQuery) return@LaunchedEffect
@@ -338,12 +341,13 @@ internal fun NovelWorkspace(
     DisposableEffect(catalogue, browseVisible) {
         onDispose { catalogue.cancelRequests() }
     }
+    val browseContext = LocalMangaContext.current
     LaunchedEffect(catalogue, browseVisible) {
         if (!browseVisible) return@LaunchedEffect
         // A restored reading visit needs no provider requests. Switching back and forth in
         // one visit can still use a recommendation batch that has already started.
         snapshotFlow { visibleCatalogue === catalogue }.first { it }
-        catalogue.fresh()
+        catalogue.fresh(contentCachePreferences(browseContext))
     }
     LaunchedEffect(active, visit, offlineReader) {
         val work = current?.book ?: return@LaunchedEffect
@@ -823,17 +827,17 @@ internal fun NovelWorkspace(
             }
         } else if (tab.feed != null) {
             saveable.SaveableStateProvider("browse/" + tab.name) {
-                val continueFromFeed by rememberUpdatedState<(NovelCheckpoint) -> Unit> { point ->
+                val continueFromFeed by rememberUpdatedState<(NovelBookKey, NovelCheckpoint) -> Unit> { row, point ->
                     val key = point.book.key
                     val represented = if (readingShelf) {
                         showRecent && recentShelf?.groups?.any { it.first().key == key } == true
-                    } else visibleCatalogue === catalogue && catalogue.groupFor(key)?.firstOrNull()?.key == key
+                    } else visibleCatalogue === catalogue && catalogue.groupFor(key)?.firstOrNull()?.key == row
                     if (active && represented && selection == null && key in resumableBooks) resumeBook(key, point)
                 }
                 val quickRead = remember(catalogue, readingShelf, resumableBooks) {
-                    NovelBrowseReading(resumableBooks) { point ->
+                    NovelBrowseReading(resumableBooks) { row, point ->
                         val visible = if (readingShelf) showRecent else visibleCatalogue === catalogue
-                        if (visible) continueFromFeed(point)
+                        if (visible) continueFromFeed(row, point)
                     }
                 }
                 CompositionLocalProvider(LocalNovelBrowseReading provides quickRead) {
@@ -854,17 +858,23 @@ internal fun NovelWorkspace(
                         navigationVisible = navigationVisible, navigationRequest = consumedDestination,
                         tab = tab, onTab = selectTab, query = query, onQuery = { query = it },
                         sourceOptions = sourceOptions,
+                        searchOptions = searchOptions, searchSources = searchSources.value,
+                        onApplySearchSources = { searchSources.value = it },
                         selectedSources = selectedSources,
                         onApplySources = { filter.value = it },
                         onResetSources = { filter.value = emptySet() },
                         state = recentShelf ?: if (catalogueVisible) catalogue.state else NovelBrowseState(pending = scopeKey.sourceIds.toSet()),
                         resultQuery = catalogue.query,
-                        onOpen = { book, _ ->
+                        onOpen = { book, offered ->
                             if (readingShelf) {
                                 if (showRecent && selection == null) services.currentProgress()
                                     .firstOrNull { it.book.key == book.key }?.let { openBook(it.book) }
                             } else if (visibleCatalogue === catalogue) catalogue.groupFor(book.key)?.let { current ->
-                                if (current.first().key == book.key) openBook(current.first(), current)
+                                // Only the exact edition shown in this group may open. A late
+                                // regroup must not redirect an old click to a new representative.
+                                val primary = offered.firstOrNull()?.key
+                                if (primary == current.first().key && offered.any { it.key == book.key })
+                                    current.firstOrNull { it.key == book.key }?.let { openBook(it, current) }
                             }
                         },
                         onRetry = { id -> scope.launch { if (visibleCatalogue === catalogue) catalogue.retry(id) } },

@@ -297,7 +297,8 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
 
     suspend fun rememberSearch(query: String) = update {
         val text = query.trim()
-        if (text.isEmpty()) it else it.copy(searchHistory = listOf(text) + it.searchHistory.filterNot { old -> old == text })
+        if (text.length !in 1..200 || it.searchHistory.firstOrNull() == text) it
+        else it.copy(searchHistory = listOf(text) + it.searchHistory.filterNot { old -> old.equals(text, ignoreCase = true) })
     }
 
     suspend fun clearSearchHistory() = update { it.copy(searchHistory = emptyList()) }

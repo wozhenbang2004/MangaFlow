@@ -264,12 +264,6 @@ internal fun GalgameWorkspace(
     val range = remember(enabledSources, rangeName) { GalCatalogScope(enabledSources, rangeName) }
     val source = range.provider
     val sourceList = range.sources
-    // Keep only confirmed searches for the lifetime of this workspace. No on-disk query log.
-    var recents by remember(context) { mutableStateOf(emptyList<String>()) }
-    fun recordQuery(text: String) {
-        val term = text.take(160).trim()
-        if (term.isNotEmpty()) recents = listOf(term) + recents.filterNot { it.equals(term, true) }.take(9)
-    }
     var sourcePickerOpen by remember { mutableStateOf(false) }
     var discoveryTool by remember { mutableStateOf<GalDiscoveryTool?>(null) }
     val discoveryToolState = rememberSaveableStateHolder()
@@ -317,11 +311,23 @@ internal fun GalgameWorkspace(
     var accountRevision by remember { mutableStateOf(0) }
     val catalogueScope = remember(context, hiddenSources, accountRevision, touchGalConfigured) { Any() }
     var selectedDiscoverId by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectedSearchId by rememberSaveable(queryText) { mutableStateOf<String?>(null) }
+    // Confirmed searches stay in memory across source toggles, but never across accounts.
+    var recents by remember(context, accountRevision) { mutableStateOf(emptyList<String>()) }
+    fun recordQuery(text: String) {
+        val term = text.take(160).trim()
+        if (term.isNotEmpty()) recents = listOf(term) + recents.filterNot { it.equals(term, true) }.take(9)
+    }
+    val searchPositions = remember(catalogueScope) { GalSearchPositions() }
+    val searchPosition = remember(searchPositions, queryText, rangeName) { searchPositions.position(queryText, rangeName) }
+    var selectedSearchId by rememberSaveable(catalogueScope, queryText, rangeName) { mutableStateOf(searchPosition.origin) }
+    SideEffect { searchPosition.origin = selectedSearchId }
+    DisposableEffect(searchPosition) {
+        onDispose { searchPositions.save(queryText, rangeName, searchPosition) }
+    }
     val librarySelections = rememberSaveable(saver = galSelectionSaver) { mutableStateMapOf<String, String>() }
     val localSearch = view != GalView.DISCOVER && query.isNotBlank()
-    var searchSelection by rememberSaveable(view.name, query.trim()) { mutableStateOf<String?>(null) }
     val localKey = if (view == GalView.RECENT) "${view.name}:${recentScope.name}" else view.name
+    var searchSelection by rememberSaveable(localKey, query.trim()) { mutableStateOf<String?>(null) }
     val selectedId = if (localSearch) searchSelection else librarySelections[localKey]
     var importing by rememberSaveable { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
@@ -435,21 +441,16 @@ internal fun GalgameWorkspace(
     }
     fun chooseScope(name: String) {
         if (!searching) setCatalogue(name)
-        else if (searchSource != name) {
-            searchSource = name
-            selectedSearchId = null
-        }
+        else searchSource = name
     }
     fun clearDisabledSource(option: GalSource) {
         if (sourceName == option.name) setCatalogue("all")
-        // Do not silently send the current term to unrelated providers.
-        if (searchSource == option.name) selectedSearchId = null
+        // Keep an unavailable search scope explicit. Only a user choice may widen the search.
     }
     fun searchTitle(title: String) {
         searchSource = "all"
         searchOpen = true
         discoverQuery = title.take(160)
-        selectedSearchId = null
         selectView(GalView.DISCOVER)
     }
 
@@ -719,7 +720,8 @@ internal fun GalgameWorkspace(
         if (view != GalView.RECENT || recentScope == GalRecentScope.ALL) selectedLibrary
         else selectedLibrary.filter { it.activityAt(recentScope) > 0L }
     }
-    val filtered = remember(timeline, query) { timeline.filterGalLibraryQuery(query) }
+    val localTerm = query.trim()
+    val filtered = remember(timeline, localTerm) { timeline.filterGalLibraryQuery(localTerm) }
     val sourceHighlights = remember { galSourceHighlights }
     val highlightsBySource = remember(sourceHighlights) { sourceHighlights.groupBy(GalOnlineGame::source) }
     val highlightsByPage = remember(sourceHighlights) {
@@ -742,13 +744,13 @@ internal fun GalgameWorkspace(
     }
     val discover = view == GalView.DISCOVER
     val clearFilter = GalLibraryFilter(sort = libraryFilter.sort)
-    val resetTimeline = remember(view, recentScope, filtered, selectedLibrary, query) {
+    val resetTimeline = remember(view, recentScope, filtered, selectedLibrary, localTerm) {
         view == GalView.RECENT && recentScope != GalRecentScope.ALL &&
-            filtered.isEmpty() && selectedLibrary.filterGalLibraryQuery(query).isNotEmpty()
+            filtered.isEmpty() && selectedLibrary.hasGalLibraryMatch(localTerm, view)
     }
-    val filtersHideResults = remember(view, items, query, libraryFilter, filtered) {
-        !discover && libraryFilter != clearFilter && filtered.isEmpty() && items.isNotEmpty() &&
-            galLibraryResults(items, view, query, clearFilter).isNotEmpty()
+    val filtersHideResults = remember(view, items, localTerm, libraryFilter, filtered, resetTimeline) {
+        !discover && !resetTimeline && libraryFilter != clearFilter && filtered.isEmpty() && items.isNotEmpty() &&
+            items.hasGalLibraryMatch(localTerm, view, clearFilter)
     }
     val results = rememberGalCatalogue(context, catalogueScope, range, queryText, drafting,
         active = discover && active, recents = recents, highlightsBySource = highlightsBySource)
@@ -757,11 +759,7 @@ internal fun GalgameWorkspace(
     val pending = results.pending
     val onlineById = remember(groups) { groups.associateBy(GalCatalogGroup::id) }
     val lookup = remember(library, items) { library.DiscoveryLookup(items) }
-    val stageItems = if (discover) remember(groups, lookup) {
-        groups.map { group ->
-            group.stageGame().copy(favorite = group.origins.any { lookup.entry(it)?.favorite == true })
-        }
-    } else libraryDisplay
+    val stageItems = if (discover) rememberGalCatalogCards(groups, lookup, catalogueScope, queryText) else libraryDisplay
     val discoverySelection = if (queryText.isEmpty()) selectedDiscoverId else selectedSearchId
     val groupsByOrigin = remember(groups) {
         buildMap {
@@ -837,7 +835,7 @@ internal fun GalgameWorkspace(
     val canExpandSearch = discover && queryText.isNotEmpty() && sourceList.isNotEmpty() && sourceList.size < enabledSources.size &&
         pending.isEmpty() && feeds.size == sourceList.size
     val catalogue = GalCatalogControls(
-        range = range, catalogueName = sourceName ?: "all", searching = searching,
+        range = range, catalogueName = sourceName ?: "all", searching = searching, position = searchPosition,
         failed = failedCount, waiting = pending.size,
         selectedOrigin = discoverySelection.takeIf { activeSelection != null }, onChoose = ::chooseScope,
         onSearch = { visible ->
@@ -845,7 +843,6 @@ internal fun GalgameWorkspace(
             if (!visible) {
                 discoverQuery = ""
                 searchSource = "all"
-                selectedSearchId = null
             }
         },
         recents = recents, suggestions = results.suggestions,
@@ -853,8 +850,16 @@ internal fun GalgameWorkspace(
             recordQuery(text)
             discoverQuery = text.take(160)
         },
-        onRemove = { term -> recents = recents - term },
-        onClear = { recents = emptyList() },
+        onRemove = { term ->
+            recents = recents.filterNot { it.equals(term, true) }
+            searchPositions.forget(term)
+            results.forget(term)
+        },
+        onClear = {
+            recents = emptyList()
+            searchPositions.forget(null)
+            results.forget(null)
+        },
     )
 
     fun openSourcePage(online: GalOnlineGame) {
@@ -900,6 +905,7 @@ internal fun GalgameWorkspace(
     fun openStageGame(game: GalGame, launch: Boolean) {
         if (!discover) return openLocalOrDetail(game, launch)
         val online = onlineById[game.id]?.main ?: return
+        if (queryText.isNotEmpty()) selectedSearchId = online.stageId
         recordQuery(queryText)
         openDetail(online)
     }

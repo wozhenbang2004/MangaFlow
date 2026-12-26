@@ -6,6 +6,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.History
@@ -17,7 +18,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -30,11 +34,16 @@ import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.motionPress
 
 internal fun mediaSearchFitsTwoColumns(width: Dp, height: Dp, fontScale: Float): Boolean =
     width >= 760.dp * fontScale && height >= 246.dp * fontScale
+
+internal val LocalSearchFill = compositionLocalOf<((String) -> Unit)?> { null }
 
 /** Each workspace supplies its own history and suggestions and owns any resulting query. */
 @Composable
@@ -42,7 +51,8 @@ internal fun MediaSearchDraft(
     term: String, recents: List<String>, suggestions: List<String>,
     hint: String, discoverLabel: String, clearLabel: String,
     active: Boolean, onSubmit: (String) -> Unit, onClear: () -> Unit,
-    onRemove: ((String) -> Unit)? = null,
+    onRemove: ((String) -> Unit)? = null, searching: Boolean = false,
+    onFill: ((String) -> Unit)? = LocalSearchFill.current,
 ) {
     val query = term.trim()
     val recent = if (query.isNotEmpty()) emptyList() else remember(recents) {
@@ -57,8 +67,9 @@ internal fun MediaSearchDraft(
         Column(Modifier.fillMaxWidth()) {
             // In the anime draft the surrounding lazy item survives changes to the term.
             // A press begun on a different term must retire with that term.
-            key(query) { SearchSuggestion(query, active, onSubmit, submit = true) }
-            if (hints.isNotEmpty()) SearchSuggestions("相关搜索", hints, active, onSubmit, query)
+            val pending = rememberDelayedBusy(active && searching, 340L)
+            key(query) { SearchSuggestion(query, active, onSubmit, submit = true, pending = pending) }
+            if (hints.isNotEmpty()) SearchSuggestions("相关搜索", hints, active, onSubmit, onFill, query)
         }
         return
     }
@@ -74,7 +85,7 @@ internal fun MediaSearchDraft(
             if (recent.isNotEmpty()) SearchRecents(recent, clearLabel, active, onSubmit, onClear, onRemove)
         }
         Column {
-            if (hints.isNotEmpty()) SearchSuggestions(discoverLabel, hints, active, onSubmit)
+            if (hints.isNotEmpty()) SearchSuggestions(discoverLabel, hints, active, onSubmit, onFill)
         }
     }) { groups, constraints ->
         val both = recent.isNotEmpty() && hints.isNotEmpty()
@@ -97,7 +108,7 @@ internal fun MediaSearchDraft(
 
 @Composable
 private fun SearchSuggestion(
-    value: String, active: Boolean, onSubmit: (String) -> Unit, query: String = "", submit: Boolean = false,
+    value: String, active: Boolean, onSubmit: (String) -> Unit, query: String = "", submit: Boolean = false, pending: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
@@ -109,7 +120,9 @@ private fun SearchSuggestion(
         .motionPress(interaction, active, pressedScale = .985f)
         .padding(horizontal = 10.dp, vertical = 5.dp)
     Row(target, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Icon(Icons.Outlined.Search, null, Modifier.size(17.dp), tint = ink)
+        if (pending) MotionBusyIndicator(Modifier.size(17.dp).semantics { contentDescription = "正在搜索" },
+            strokeWidth = 1.5.dp, color = ink)
+        else Icon(Icons.Outlined.Search, null, Modifier.size(17.dp), tint = ink)
         Text(searchMatchText(if (submit) "搜索「$value」" else value, query, colors.primary),
             Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
             fontWeight = if (submit) FontWeight.SemiBold else FontWeight.Normal,
@@ -120,14 +133,28 @@ private fun SearchSuggestion(
 
 @Composable
 private fun SearchSuggestions(
-    title: String, values: List<String>, active: Boolean, onSubmit: (String) -> Unit, query: String = "",
+    title: String, values: List<String>, active: Boolean, onSubmit: (String) -> Unit,
+    onFill: ((String) -> Unit)?, query: String = "",
 ) {
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.heightIn(min = 40.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        for (value in values) key(value) { SearchSuggestion(value, active, onSubmit, query) }
+        val ltr = LocalLayoutDirection.current == LayoutDirection.Ltr
+        for (value in values) key(query, value) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SearchSuggestion(value, active, onSubmit, query) }
+                if (onFill != null) MotionIconButton(
+                    onClick = { onFill(value) }, enabled = active, modifier = Modifier.size(48.dp),
+                    tooltip = "填入搜索框继续编辑",
+                ) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "填入「$value」继续编辑",
+                        Modifier.size(18.dp).graphicsLayer { rotationZ = if (ltr) 45f else -45f },
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
     }
 }
 

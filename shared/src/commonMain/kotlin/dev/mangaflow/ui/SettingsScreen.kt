@@ -1031,8 +1031,8 @@ private fun MobileSettingsSearch(
             if (it) query = ""
             expanded = it
         }, onPresenceChange = { present = it }, onForegroundState = { reveal = it },
-            onQuery = { query = it }, onSearch = {
-                val only = matches.singleOrNull()
+            onQuery = { query = it }, onSearch = { submitted ->
+                val only = matchingSettings(links, readingTerms(submitted)).singleOrNull()
                 if (only != null) queueSetting(only) else choosing = true
             },
             placeholder = "查找设置", showEmptyResults = true,

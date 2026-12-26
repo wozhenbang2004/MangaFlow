@@ -976,7 +976,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
 
         fun BrowseSnapshot.restoreForSelection(selection: BrowseState, reusable: Boolean): BrowseState {
             val restored = restore(selection)
-            return if (debounce && platformKind == PlatformKind.ANDROID && selection.isFederatedSearch &&
+            return if (debounce && selection.isFederatedSearch &&
                 !reusable && items.isEmpty() && !hasMore && restored.error == null) {
                 // Do not mark a request as running or disable explicit refresh during the typing delay.
                 restored.copy(emptySearchRecheckPending = true)

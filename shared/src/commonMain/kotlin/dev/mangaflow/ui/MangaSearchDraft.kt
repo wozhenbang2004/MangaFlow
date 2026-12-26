@@ -58,28 +58,39 @@ internal fun rememberMangaSearchHistory(): MangaSearchHistory {
 @Composable
 internal fun MangaSearchDraft(
     target: SearchTarget, history: MangaSearchHistory, discovery: List<Manga>,
-    active: Boolean, maxHeight: Dp, onChoose: (String) -> Unit,
+    active: Boolean, maxHeight: Dp, query: String, onChoose: (String) -> Unit,
 ) {
     if (target != SearchTarget.TITLE && target != SearchTarget.AUTHOR) return
     val author = target == SearchTarget.AUTHOR
     val recent = history.terms(target)
-    val suggestions = remember(author, recent, discovery) {
-        val used = recent.mapTo(mutableSetOf()) { it.lowercase() }
-        discovery.asSequence().take(80)
-            .flatMap { if (author) it.authors.asSequence() else sequenceOf(it.title) }
-            .map { it.trim() }.filter { it.length in 1..120 && it.lowercase() !in used }
-            .distinctBy { it.lowercase() }.take(5).toList()
+    val term = query.trim()
+    val words = remember(term) { readingTerms(term) }
+    // Keep title and author indices separate. Suggestions only supply a keyword, never a
+    // destination. The owning search still resolves the current sources and reading identities.
+    val candidates = remember(author, recent, discovery) {
+        val seen = mutableSetOf<String>()
+        val names = discovery.asSequence().take(80).flatMap { manga ->
+            if (author) manga.authors.asSequence() else sequenceOf(manga.title)
+        }
+        (recent.asSequence() + names).map { it.trim() }
+            .filter { it.length in 1..120 && seen.add(it.lowercase()) }.take(160).toList()
     }
-    // A scroll position or an in-progress deletion belongs to just one search target.
-    key(target) {
+    val matching = rememberReadingMatches(candidates, words, keepPrevious = false) { it }
+    val suggestions = remember(matching, recent, term) {
+        val hidden = if (term.isEmpty()) recent.mapTo(mutableSetOf()) { it.lowercase() } else setOf(term.lowercase())
+        matching.orEmpty().asSequence().filter { it.lowercase() !in hidden }.take(5).toList()
+    }
+    // Deletion/scroll state belongs to this scope. Do not leave a new term halfway down the list.
+    key(target, term) {
         Column(Modifier.fillMaxWidth().heightIn(max = maxHeight)
-            .desktopSearchResultsGroup(active && (recent.isNotEmpty() || suggestions.isNotEmpty()))
+            .desktopSearchResultsGroup(active && (term.isNotEmpty() || recent.isNotEmpty() || suggestions.isNotEmpty()))
             .verticalScroll(rememberScrollState(), enabled = active)
             .padding(horizontal = 12.dp, vertical = 8.dp)) {
-            MediaSearchDraft("", recent, suggestions, if (author) "输入漫画作者名" else "输入漫画名或别名",
+            MediaSearchDraft(term, recent, suggestions, if (author) "输入漫画作者名" else "输入漫画名或别名",
                 if (author) "从发现页找作者" else "从发现页找漫画",
                 if (author) "清除作者搜索记录" else "清除漫画搜索记录",
-                active, onChoose, onClear = { history.clear(target) }, onRemove = { history.remove(target, it) })
+                active, onChoose, onClear = { history.clear(target) }, onRemove = { history.remove(target, it) },
+                searching = term.isNotEmpty())
         }
     }
 }

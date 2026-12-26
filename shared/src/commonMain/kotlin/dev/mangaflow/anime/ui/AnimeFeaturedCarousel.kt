@@ -549,7 +549,9 @@ private fun AnimeFeaturedPosterStrip(
                     contentAlignment = Alignment.Center) {
                     var photoReady by remember(entry.sourceId, entry.coverUrl) { mutableStateOf(false) }
                     if (!photoReady) Icon(Icons.Outlined.Tv, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-                    if (visible && entry.coverUrl.isNotBlank()) {
+                    // The search overlay pauses navigation and prefetch. Keep decoded
+                    // thumbnails mounted beneath its glass until the shelf leaves composition.
+                    if ((visible || photoReady) && entry.coverUrl.isNotBlank()) {
                         // This is a thumbnail, never a second hero bitmap. Keep the original artwork
                         // proportion, even when a source supplied a wide image rather than a poster.
                         val preview = remember(context, entry.sourceId, entry.coverUrl) {

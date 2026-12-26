@@ -87,6 +87,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import dev.mangaflow.ui.CompactSearchResumeButton
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
@@ -937,12 +938,18 @@ internal fun NovelBookSourceSheet(
     backdrop: HazeState,
     onSource: (NovelBook) -> Unit,
     onDismiss: () -> Unit,
+    progress: Map<NovelBookKey, NovelCheckpoint> = emptyMap(),
+    onResumeEdition: ((NovelCheckpoint) -> Unit)? = null,
 ) {
+    val choosing = onResumeEdition != null
     var pendingSource by remember(book.key) { mutableStateOf<NovelBook?>(null) }
+    var pendingResume by remember(book.key) { mutableStateOf<NovelCheckpoint?>(null) }
     MotionBottomSheet(onDismissRequest = {
-        val selected = sources.firstOrNull { it.key == pendingSource?.key && it.key != book.key }
+        val selected = sources.firstOrNull { it.key == pendingSource?.key && (choosing || it.key != book.key) }
+        val resume = pendingResume?.takeIf { point -> sources.any { it.key == point.book.key } }
         onDismiss()
-        if (selected != null) onSource(selected)
+        if (resume != null) onResumeEdition?.invoke(resume)
+        else if (selected != null) onSource(selected)
     }, backdrop = backdrop, desktopCloseButton = true) { dismiss ->
         val acceptsCallbacks = LocalMotionSheetAcceptsCallbacks.current
         Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
@@ -959,15 +966,29 @@ internal fun NovelBookSourceSheet(
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 18.dp),
         ) {
             items(sources, key = { it.key.homeResumeKey() }) { source ->
-                val selected = source.key == book.key
-                val subtitle = listOf(source.title.takeIf { it != book.title }.orEmpty(), source.author,
+                val selected = !choosing && source.key == book.key
+                val point = progress[source.key]
+                val subtitle = listOf(point?.let { "读至 · " + novelChapterLocation(it.chapter, it.blockIndex) }.orEmpty(),
+                    source.title.takeIf { it != book.title }.orEmpty(), source.author,
                     source.latest.ifBlank { source.updated }).filter(String::isNotBlank).joinToString(" · ")
-                NovelDetailChoice(sourceLabel(source.sourceId), subtitle.takeIf { it.isNotBlank() }, selected, source, onClick = {
-                    if (acceptsCallbacks()) {
-                        pendingSource = source.takeUnless { selected }
-                        dismiss()
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        NovelDetailChoice(sourceLabel(source.sourceId), subtitle.takeIf { it.isNotBlank() }, selected, source) {
+                            if (acceptsCallbacks()) {
+                                pendingSource = source.takeUnless { selected }
+                                dismiss()
+                            }
+                        }
                     }
-                })
+                    if (point != null && choosing) CompactSearchResumeButton(
+                        novelChapterLocation(point.chapter, point.blockIndex), source.title, true, null,
+                    ) {
+                        if (acceptsCallbacks()) {
+                            pendingResume = point
+                            dismiss()
+                        }
+                    }
+                }
             }
         }
     }
