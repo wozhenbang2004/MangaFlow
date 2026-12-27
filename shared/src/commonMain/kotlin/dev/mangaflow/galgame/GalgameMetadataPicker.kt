@@ -231,31 +231,33 @@ internal fun GalMetadataPicker(
     GalLookupField(input, active, canSearch, "搜索作品资料") { submit() }
     RecoveryHint(active = offline || batch.replies.values.any { it.result.connectionIssue })
     if (input.composing || batch.requests.isEmpty() && batch.replies.isEmpty()) return
-    for (provider in targets) key(provider) {
-        val request = batch.requests[provider] ?: return@key
-        LaunchedEffect(batch, request, active, offline) {
-            val response = if (!ownsBatch() || offline || galOffline(context) || routes[provider] != provider.routeRevision())
-                GalSourceResults(emptyList(), "搜索已中断，请手动重试。", connectionIssue = offline)
-            else browseGalSource(context, provider, keyword, refresh = provider in batch.replies, owner = owner)
-            currentCoroutineContext().ensureActive()
-            if (batch.released || batch.requests[provider] !== request || owner !== touchGalSessionChanges.value) return@LaunchedEffect
-            if (routes[provider] != provider.routeRevision()) {
-                batch.requests.remove(provider)
-                batch.replies[provider] = GalMetadataReply(GalSourceResults(emptyList(), "线路已变更，请重新搜索。"))
-                return@LaunchedEffect
+    for (provider in targets) {
+        val request = batch.requests[provider]
+        if (request != null) key(provider) {
+            LaunchedEffect(batch, request, active, offline) {
+                val response = if (!ownsBatch() || offline || galOffline(context) || routes[provider] != provider.routeRevision())
+                    GalSourceResults(emptyList(), "搜索已中断，请手动重试。", connectionIssue = offline)
+                else browseGalSource(context, provider, keyword, refresh = provider in batch.replies, owner = owner)
+                currentCoroutineContext().ensureActive()
+                if (!batch.released && batch.requests[provider] === request && owner === touchGalSessionChanges.value) {
+                    if (routes[provider] != provider.routeRevision()) {
+                        batch.replies[provider] = GalMetadataReply(GalSourceResults(emptyList(), "线路已变更，请重新搜索。"))
+                    } else {
+                        val previous = batch.replies[provider]?.result
+                        val games = when {
+                            response.accessDenied || response.needsAuthorization -> emptyList()
+                            response.error != null -> previous?.games.orEmpty()
+                            else -> response.games.filter { it.source == provider && it.validWorkPage() }
+                        }
+                        val visible = if (response.error == null && response.games.isNotEmpty() && games.isEmpty())
+                            GalSourceResults(emptyList(), "作品页与来源编号不一致，请重新核对。")
+                        else response.copy(games = games)
+                        batch.replies[provider] = GalMetadataReply(visible)
+                        if (batch.focused == null && games.isNotEmpty()) batch.focused = provider
+                    }
+                    batch.requests.remove(provider)
+                }
             }
-            val previous = batch.replies[provider]?.result
-            val games = when {
-                response.accessDenied || response.needsAuthorization -> emptyList()
-                response.error != null -> previous?.games.orEmpty()
-                else -> response.games.filter { it.source == provider && it.validWorkPage() }
-            }
-            val visible = if (response.error == null && response.games.isNotEmpty() && games.isEmpty())
-                GalSourceResults(emptyList(), "作品页与来源编号不一致，请重新核对。")
-            else response.copy(games = games)
-            batch.replies[provider] = GalMetadataReply(visible)
-            batch.requests.remove(provider)
-            if (batch.focused == null && games.isNotEmpty()) batch.focused = provider
         }
     }
     val provider = batch.focused ?: targets.first()
@@ -324,13 +326,14 @@ internal fun GalMetadataPicker(
                     GalMatchRow(candidate, chosen, conflict, related, active && !refreshing && current.error == null,
                         onChoose = { choice = if (choice == candidate.stageId) null else candidate.stageId },
                         onApply = {
-                            if (!ownsBatch() || choice != candidate.stageId || provider in batch.requests ||
-                                current.error != null || batch.focused != provider || batch.replies[provider] !== reply ||
-                                provider.routeRevision() != routes[provider]) return@GalMatchRow
-                            onSelect(candidate, conflict)
-                            PlatformNotices.show("已填入作品草稿，保存后生效。")
-                            input.dismiss()
-                            expanded = false
+                            if (ownsBatch() && choice == candidate.stageId && provider !in batch.requests &&
+                                current.error == null && batch.focused == provider && batch.replies[provider] === reply &&
+                                provider.routeRevision() == routes[provider]) {
+                                onSelect(candidate, conflict)
+                                PlatformNotices.show("已填入作品草稿，保存后生效。")
+                                input.dismiss()
+                                expanded = false
+                            }
                         })
                 }
             }

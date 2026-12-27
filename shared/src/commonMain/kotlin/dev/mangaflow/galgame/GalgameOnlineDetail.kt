@@ -614,21 +614,20 @@ internal fun GalOnlinePanel(
                 }
                 GalDetailTab.SOURCES -> {
                     GalSourceChoices(anchor, game, prelinked, enabledSources, acceptsDetailInput, offline, visitState, account) { selected, confirmed ->
-                        if (tabName != GalDetailTab.SOURCES.name || !currentAction() || !recordSettled() || selected.source !in currentSources ||
-                            !selected.validWorkPage() || selected.source == GalSource.TOUCHGAL && !touchGalAccessCurrent(account))
-                            return@GalSourceChoices
-                        val previous = visitState.details[selected.stageId]
-                        if (previous != null && !selected.sameGalWork(previous)) {
-                            PlatformNotices.show("作品页或编号已变化，请重新打开对应条目。")
-                            return@GalSourceChoices
+                        if (tabName == GalDetailTab.SOURCES.name && currentAction() && recordSettled() && selected.source in currentSources &&
+                            selected.validWorkPage() && (selected.source != GalSource.TOUCHGAL || touchGalAccessCurrent(account))) {
+                            val previous = visitState.details[selected.stageId]
+                            if (previous != null && !selected.sameGalWork(previous)) {
+                                PlatformNotices.show("作品页或编号已变化，请重新打开对应条目。")
+                            } else {
+                                if (confirmed && preferred != null && stored != null && stillSelected(stored) && selected.sameGalWork(game) &&
+                                    selected.stageId !in visitState.selectedBuilds && stored in lookup.visibleEditions(listOf(selected))) {
+                                    visitState.selectedBuilds[selected.stageId] = GalVersionSelection(stored)
+                                }
+                                visitState.choice = selected.takeUnless { it.stageId == anchor.stageId }
+                                selectTab(if (confirmed && returnToVersions) GalDetailTab.EDITIONS else GalDetailTab.OVERVIEW)
+                            }
                         }
-                        if (confirmed && preferred != null && stored != null && stillSelected(stored) && selected.sameGalWork(game) &&
-                            selected.stageId !in visitState.selectedBuilds &&
-                            stored in lookup.visibleEditions(listOf(selected))) {
-                            visitState.selectedBuilds[selected.stageId] = GalVersionSelection(stored)
-                        }
-                        visitState.choice = selected.takeUnless { it.stageId == anchor.stageId }
-                        selectTab(if (confirmed && returnToVersions) GalDetailTab.EDITIONS else GalDetailTab.OVERVIEW)
                     }
                 }
             }
@@ -798,12 +797,13 @@ private fun GalSourceChoices(
     // A single provider changing its route or becoming unavailable must neither
     // discard a sibling's result nor authorise a new request to its replacement.
     LaunchedEffect(visit, identity, routes) {
-        if (visit.matchIdentity != identity) return@LaunchedEffect
-        val valid = visit.matchRoutes.filter { (site, route) -> route == routes[site] }
-        if (valid.size != visit.matchRoutes.size) {
-            visit.matchRoutes = valid
-            visit.sourceMatches = visit.sourceMatches.filterKeys { it in valid }
-            pending.keys.toList().filterNot { it in valid }.forEach { pending.remove(it) }
+        if (visit.matchIdentity == identity) {
+            val valid = visit.matchRoutes.filter { (site, route) -> route == routes[site] }
+            if (valid.size != visit.matchRoutes.size) {
+                visit.matchRoutes = valid
+                visit.sourceMatches = visit.sourceMatches.filterKeys { it in valid }
+                pending.keys.toList().filterNot { it in valid }.forEach { pending.remove(it) }
+            }
         }
     }
     fun eligible(site: GalSource) = enabled && latest == identity && account === touchGalSessionChanges.value &&
@@ -826,25 +826,28 @@ private fun GalSourceChoices(
         visit.findingSources = true
         ready.forEach { pending[it] = Any() }
     }
-    if (looking && active) for (provider in targets) key(provider) {
-        if (routes[provider] != visit.matchRoutes[provider]) return@key
-        val ticket = pending[provider] ?: return@key
-        LaunchedEffect(identity, ticket) {
-            val prior = visit.sourceMatches[provider]
-            if (!eligible(provider) || provider != GalSource.AUTHOR && galOffline(context)) {
-                pending.remove(provider)
-                return@LaunchedEffect
+    if (looking && active) for (provider in targets) {
+        val ticket = pending[provider]
+        if (ticket != null && routes[provider] == visit.matchRoutes[provider]) key(provider) {
+            LaunchedEffect(identity, ticket) {
+                val prior = visit.sourceMatches[provider]
+                if (!eligible(provider) || provider != GalSource.AUTHOR && galOffline(context)) {
+                    if (pending[provider] === ticket) pending.remove(provider)
+                } else {
+                    val result = readRelatedGalSource(context, anchor, provider, account, keyword, refresh = prior != null)
+                    currentCoroutineContext().ensureActive()
+                    if (pending[provider] === ticket && currentRequests === requests) {
+                        pending.remove(provider)
+                        if (visit.matchIdentity == identity && visit.findingSources && eligible(provider)) {
+                            val retain = result.error != null && !result.needsAuthorization && !result.accessDenied &&
+                                result.confirmed.isEmpty() && result.candidates.isEmpty()
+                            val visible = if (retain && prior != null)
+                                result.copy(confirmed = prior.confirmed, candidates = prior.candidates) else result
+                            visit.sourceMatches = visit.sourceMatches + (provider to visible)
+                        }
+                    }
+                }
             }
-            val result = readRelatedGalSource(context, anchor, provider, account, keyword, refresh = prior != null)
-            currentCoroutineContext().ensureActive()
-            if (pending[provider] !== ticket || currentRequests !== requests) return@LaunchedEffect
-            pending.remove(provider)
-            if (visit.matchIdentity != identity || !visit.findingSources || !eligible(provider)) return@LaunchedEffect
-            val visible = if (result.error != null && !result.needsAuthorization && !result.accessDenied && prior != null &&
-                result.confirmed.isEmpty() && result.candidates.isEmpty()) {
-                result.copy(confirmed = prior.confirmed, candidates = prior.candidates)
-            } else result
-            visit.sourceMatches = visit.sourceMatches + (provider to visible)
         }
     }
     val colors = MaterialTheme.colorScheme
@@ -862,8 +865,7 @@ private fun GalSourceChoices(
     }
     @Composable
     fun Origin(origin: GalOnlineGame, confirmed: Boolean = true, reply: GalRelatedResults? = null) {
-        if (origin.stageId == game.stageId || origin.stageId == anchor.stageId) return
-        key(origin.stageId, origin.pageUrl) {
+        if (origin.stageId != game.stageId && origin.stageId != anchor.stageId) key(origin.stageId, origin.pageUrl) {
             val evidence = when {
                 !confirmed -> "名称相似 · 待核对"
                 origin.catalogVndbId != null && origin.catalogVndbId == anchor.catalogVndbId -> "VNDB ${origin.catalogVndbId}"
@@ -871,9 +873,9 @@ private fun GalSourceChoices(
                 else -> null
             }
             MotionTextButton(onClick = {
-                if (reply != null && (!visit.findingSources || !eligible(origin.source) || visit.matchIdentity != identity ||
-                    visit.sourceMatches[origin.source] !== reply || origin.source in pending)) return@MotionTextButton
-                if (origin.validWorkPage()) onSelect(origin, confirmed)
+                val available = reply == null || visit.findingSources && eligible(origin.source) && visit.matchIdentity == identity &&
+                    visit.sourceMatches[origin.source] === reply && origin.source !in pending
+                if (available && origin.validWorkPage()) onSelect(origin, confirmed)
             }, enabled = active && origin.source !in pending,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
