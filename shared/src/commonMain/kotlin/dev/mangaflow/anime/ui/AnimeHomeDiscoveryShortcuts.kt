@@ -1,6 +1,5 @@
 package dev.mangaflow.anime.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -24,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.anime.AnimeDiscoveryFeed
+import dev.mangaflow.ui.catalogueRowFeedback
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.localDateAt
 import dev.mangaflow.ui.platform.minusDays
@@ -52,10 +52,9 @@ internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: L
             if (id in followed) id to work.title else null
         }.distinctBy { it.first }
     }
-    val heading = if (scheduled.isEmpty()) "今日放送" else "今日放送 · 在追 ${scheduled.size} 部"
     val scheduleCaption = when {
-        scheduled.isNotEmpty() -> scheduled.first().second
-        todayItems.isEmpty() -> "${today.monthNumber} 月 ${today.dayOfMonth} 日 · 查看时间表"
+        scheduled.isNotEmpty() -> "在追 ${scheduled.size} 部 · " + scheduled.first().second
+        todayItems.isEmpty() -> "${today.monthNumber} 月 ${today.dayOfMonth} 日"
         todayItems.size == 1 -> todayItems.first().title
         else -> "${todayItems.size} 部 · ${todayItems.first().title}"
     }
@@ -65,7 +64,7 @@ internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: L
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val showRanking = ranking != null && (onSchedule == null || maxWidth >= 560.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (onSchedule != null) AnimeHomeShortcut(heading, scheduleCaption,
+            if (onSchedule != null) AnimeHomeShortcut("今日放送", scheduleCaption,
                 Icons.Outlined.CalendarMonth, Modifier.weight(1f), active, onSchedule)
             if (showRanking && ranking != null) AnimeHomeShortcut("榜单", rankingCaption,
                 Icons.Outlined.Leaderboard, Modifier.weight(1f), active, ranking)
@@ -78,21 +77,29 @@ private fun AnimeHomeShortcut(title: String, supporting: String, icon: ImageVect
     modifier: Modifier, active: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    Row(modifier.clip(RoundedCornerShape(12.dp))
+    Row(modifier.clip(RoundedCornerShape(10.dp)).catalogueRowFeedback(interaction)
         .clickable(interactionSource = interaction, indication = null, enabled = active, role = Role.Button,
             onClickLabel = "查看$title", onClick = onClick)
         .motionPress(interaction, enabled = active, pressedScale = 1f)
-        .heightIn(min = 56.dp).padding(horizontal = 4.dp, vertical = 8.dp),
+        .heightIn(min = 44.dp).padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.size(40.dp).background(colors.primary.copy(alpha = .09f), RoundedCornerShape(12.dp)),
-            contentAlignment = Alignment.Center) {
-            Icon(icon, null, Modifier.size(20.dp), tint = colors.primary)
-        }
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.labelLarge, color = colors.onSurface,
-                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(supporting, style = MaterialTheme.typography.labelMedium,
-                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Icon(icon, null, Modifier.size(19.dp), tint = colors.primary)
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val narrow = maxWidth < 174.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val label: @Composable () -> Unit = {
+                Text(title, style = MaterialTheme.typography.labelLarge, color = colors.onSurface,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            val caption: @Composable (Modifier) -> Unit = { slot ->
+                Text(supporting, slot, style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (narrow) Column { label(); caption(Modifier) }
+            else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                label()
+                caption(Modifier.weight(1f))
+            }
         }
         Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
     }

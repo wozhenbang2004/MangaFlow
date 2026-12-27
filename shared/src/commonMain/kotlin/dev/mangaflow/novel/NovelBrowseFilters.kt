@@ -4,7 +4,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -14,9 +17,17 @@ import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.CatalogueKeywordField
 import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.LocalMangaWindow
@@ -24,6 +35,7 @@ import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -42,10 +54,11 @@ internal data class NovelBrowseFilter(
     val library: NovelLibraryChoice = NovelLibraryChoice.ANY,
     val sources: NovelSourceCount = NovelSourceCount.ANY,
     val author: String = "",
+    val topic: String = "",
 ) {
     val needsLibrary get() = library != NovelLibraryChoice.ANY
-    val applied get() = needsLibrary || sources != NovelSourceCount.ANY || author.isNotBlank()
-    val summary get() = listOfNotNull(library.label.takeIf { needsLibrary },
+    val applied get() = needsLibrary || sources != NovelSourceCount.ANY || author.isNotBlank() || topic.isNotBlank()
+    val summary get() = listOfNotNull(topic.takeIf { it.isNotBlank() }, library.label.takeIf { needsLibrary },
         sources.label.takeIf { sources != NovelSourceCount.ANY }, author.takeIf { it.isNotBlank() }?.let { "作者 · $it" })
         .joinToString("  ·  ")
 
@@ -60,15 +73,18 @@ internal data class NovelBrowseFilter(
         // NovelCatalogue permits at most one edition per source in a row.
         if (sources == NovelSourceCount.SINGLE && group.size != 1 ||
             sources == NovelSourceCount.MULTIPLE && group.size < 2) return false
-        if (author.isEmpty() && eligible == null) return true
+        if (author.isEmpty() && topic.isEmpty() && eligible == null) return true
+        // The same native edition must satisfy all selected conditions.
         return group.any { book -> (eligible == null || book.key in eligible) &&
+            (topic.isEmpty() || book.topics.any { it.equals(topic, ignoreCase = true) }) &&
             (author.isEmpty() || book.author.contains(author, ignoreCase = true)) }
     }
 }
 
 private val NovelBrowseFilterSaver = listSaver<NovelBrowseFilter, String>(
-    save = { listOf(it.library.name, it.sources.name, it.author) },
-    restore = { NovelBrowseFilter(NovelLibraryChoice.valueOf(it[0]), NovelSourceCount.valueOf(it[1]), it[2]) }
+    save = { listOf(it.library.name, it.sources.name, it.author, it.topic) },
+    restore = { NovelBrowseFilter(NovelLibraryChoice.valueOf(it[0]), NovelSourceCount.valueOf(it[1]),
+        it[2], it.getOrNull(3).orEmpty()) }
 )
 
 @Composable
@@ -81,6 +97,42 @@ internal class NovelBrowseView(
 )
 
 private class NovelFilterWindow(val ticket: Any, val visible: List<List<NovelBook>>)
+
+/** Whole labels at the actual font size. At very large scales offer the same
+ * complete choices in a keyboard-accessible menu instead of clipping a tab. */
+@Composable
+internal fun NovelDiscoveryTabs(
+    labels: List<String>, index: Int, backdrop: HazeState, modifier: Modifier = Modifier,
+    enabled: Boolean = true, short: List<String> = labels, counts: List<Int?>? = null, choose: (Int) -> Unit,
+) {
+    val density = LocalDensity.current
+    val pixels = rememberTabLabelPixels(if (labels == short) labels else labels + short,
+        14.sp, FontWeight.SemiBold, FontWeight.Medium)
+    val widths = remember(pixels, density) {
+        with(density) { pixels.map { maxOf(44.dp, it.toDp() + 12.dp) } }
+    }
+    val regular = widths.take(labels.size).fold(0.dp) { sum, cell -> sum + cell }
+    val minimum = widths.takeLast(labels.size).fold(0.dp) { sum, cell -> sum + cell }
+    BoxWithConstraints(modifier) {
+        if (maxWidth >= minimum) {
+            CollectionTabs(if (maxWidth >= regular) labels else short, index, choose, enabled = enabled,
+                counts = counts, unit = "本", descriptions = labels)
+        } else {
+            var expanded by remember(enabled) { mutableStateOf(false) }
+            Box {
+                MotionTextButton({ expanded = true }, enabled = enabled, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                    Text(short[index], Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
+                }
+                AnchoredActionMenu(expanded && enabled, labels.mapIndexed { i, name ->
+                    val label = counts?.getOrNull(i)?.let { "$name · $it 本" } ?: name
+                    ActionMenuEntry(label, selected = i == index) { if (enabled && index != i) choose(i) }
+                }, onDismiss = { expanded = false }, backdrop = backdrop, alignToStart = true, maximumWidth = 224.dp)
+            }
+        }
+    }
+}
 
 @Composable
 internal fun rememberNovelBrowseView(
@@ -122,10 +174,15 @@ internal fun rememberNovelBrowseView(
 }
 
 @Composable
-internal fun NovelFilterControl(view: NovelBrowseView, enabled: Boolean, onOpen: () -> Unit) {
+internal fun NovelFilterControl(view: NovelBrowseView, enabled: Boolean, onOpen: () -> Unit, labelled: Boolean = false) {
     val selected = view.filter.applied
-    val label = if (selected) "修改筛选 · ${view.filter.summary}" else "筛选已载入作品"
-    MotionIconButton(onOpen, Modifier.size(44.dp), enabled = enabled && (selected || view.loaded > 0), tooltip = label) {
+    val label = if (selected) "修改分类筛选 · ${view.filter.summary}" else "分类筛选已载入作品"
+    val available = enabled && (selected || view.loaded > 0)
+    if (labelled) MotionTextButton(onOpen, enabled = available,
+        modifier = Modifier.semantics { contentDescription = label }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+        Icon(Icons.Outlined.FilterList, null, Modifier.size(17.dp))
+        Text("分类", Modifier.padding(start = 4.dp), maxLines = 1)
+    } else MotionIconButton(onOpen, Modifier.size(44.dp), enabled = available, tooltip = label) {
         Icon(Icons.Outlined.FilterList, label, Modifier.size(20.dp),
             tint = if (selected) MaterialTheme.colorScheme.primary else LocalContentColor.current)
     }
@@ -134,22 +191,81 @@ internal fun NovelFilterControl(view: NovelBrowseView, enabled: Boolean, onOpen:
 @Composable
 internal fun NovelFilterSummary(
     view: NovelBrowseView, enabled: Boolean, onOpen: () -> Unit, onClear: () -> Unit, modifier: Modifier = Modifier,
+    showIcon: Boolean = false,
 ) {
-    if (!view.checking && view.loaded > 0 && view.state.groups.isEmpty()) return
     val count = when {
         view.checking -> "筛选中"
-        view.updating -> "更新中 · 已显示 ${view.state.groups.size} 本"
+        view.updating -> "更新中"
         else -> "${view.state.groups.size} / ${view.loaded} 本"
     }
-    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        MotionTextButton(onOpen, enabled = enabled, modifier = Modifier.weight(1f, fill = false),
-            contentPadding = PaddingValues(horizontal = 4.dp)) {
-            Text("$count  ·  ${view.filter.summary}", maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelLarge)
+    BoxWithConstraints(modifier) {
+        val showCount = maxWidth >= 220.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            MotionTextButton(onOpen, enabled = enabled, modifier = Modifier.weight(1f, fill = false)
+                .semantics { contentDescription = "修改筛选，${view.filter.summary}，$count" },
+                contentPadding = PaddingValues(horizontal = 4.dp)) {
+                if (showIcon) Icon(Icons.Outlined.FilterList, null, Modifier.size(16.dp))
+                Text(view.filter.summary, modifier = Modifier.weight(1f, fill = false).padding(start = 4.dp),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                if (showCount) Text(count, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            }
+            MotionIconButton(onClear, enabled = enabled, modifier = Modifier.size(44.dp), tooltip = "清空本机筛选") {
+                Icon(Icons.Outlined.Close, "清空本机筛选", Modifier.size(18.dp))
+            }
         }
-        MotionTextButton(onClear, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp)) {
-            Text("清空筛选", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+/** Only labels explicitly supplied on loaded editions can become categories.
+ * The sheet owns this projection, so a closed filter never scans the catalogue. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NovelTopicChoices(rows: List<List<NovelBook>>, value: String, onSelect: (String) -> Unit) {
+    val initial = remember(rows) {
+        rows.asSequence().take(48).flatten().flatMap { it.topics.asSequence() }
+            .filter(String::isNotBlank).distinctBy { it.lowercase() }.toList()
+    }
+    var choices by remember(rows) { mutableStateOf(initial.takeIf { rows.size <= 48 }) }
+    if (choices == null) LaunchedEffect(rows) {
+        choices = withContext(Dispatchers.Default) {
+            val labels = linkedMapOf<String, String>()
+            rows.forEachIndexed { index, group ->
+                if (index % 64 == 0) ensureActive()
+                for (book in group) for (label in book.topics) {
+                    if (label.isNotBlank()) labels.getOrPut(label.lowercase()) { label }
+                }
+            }
+            labels.values.toList()
         }
+    }
+    val topics = choices ?: initial
+    if (topics.isEmpty() && value.isEmpty()) return
+    var limit by rememberSaveable { mutableIntStateOf(8) }
+    val displayed = remember(topics, value, limit) {
+        val shown = topics.take(limit)
+        if (value.isEmpty() || shown.any { it.equals(value, true) }) shown else listOf(value) + shown
+    }
+    val colors = MaterialTheme.colorScheme
+    val missing = remember(choices, value) {
+        value.isNotEmpty() && choices?.none { it.equals(value, ignoreCase = true) } == true
+    }
+    Text("题材", style = MaterialTheme.typography.titleSmall)
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (topic in listOf("") + displayed) key(topic) {
+            val chosen = topic.equals(value, ignoreCase = true)
+            MotionTextButton({ onSelect(if (chosen) "" else topic) }, Modifier.semantics { selected = chosen },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                colors = ButtonDefaults.textButtonColors(
+                    containerColor = colors.primary.copy(alpha = if (chosen) .10f else 0f),
+                    contentColor = if (chosen) colors.primary else colors.onSurfaceVariant)) {
+                Text(if (missing && chosen) "$topic · 当前未载入" else topic.ifEmpty { "不限" },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (topics.size > limit) MotionTextButton({ limit += 12 }) { Text("更多题材") }
     }
 }
 
@@ -176,33 +292,41 @@ internal fun NovelBrowseFilterSheet(
         }
     }
     MotionBottomSheet(onDismissRequest = onDismiss, backdrop = backdrop) { dismiss ->
-        NovelSheetHeading("筛选已载入作品", dismiss)
+        NovelSheetHeading("分类筛选", dismiss)
         Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight * .8f)
-            .imePadding().navigationBarsPadding().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            .imePadding().navigationBarsPadding().padding(horizontal = 20.dp)) {
             val colors = MaterialTheme.colorScheme
-            Text("已载入 ${rows.size} 本。仅在本机筛选，加载下一页后会继续应用。", style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant)
-            Text("阅读状态", style = MaterialTheme.typography.titleSmall)
-            if (recordsReady) CollectionTabs(NovelLibraryChoice.entries.map { it.label }, draft.library.ordinal,
-                { draft = draft.copy(library = NovelLibraryChoice.entries[it]) })
-            else {
-                Text("本机记录暂不可用，可按来源数量和作者筛选。",
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                if (draft.needsLibrary) MotionTextButton({ draft = draft.copy(library = NovelLibraryChoice.ANY) }) {
-                    Text("清除阅读状态")
+            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
+                .padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("仅筛选已载入的 ${rows.size} 本，下一页沿用当前条件。", style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant)
+                NovelTopicChoices(rows, draft.topic) { draft = draft.copy(topic = it) }
+                Text("阅读状态", style = MaterialTheme.typography.titleSmall)
+                if (recordsReady) NovelDiscoveryTabs(NovelLibraryChoice.entries.map { it.label }, draft.library.ordinal,
+                    backdrop, Modifier.fillMaxWidth()) { draft = draft.copy(library = NovelLibraryChoice.entries[it]) }
+                else {
+                    Text("本机记录暂不可用，仍可选择其他条件。",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    if (draft.needsLibrary) MotionTextButton({ draft = draft.copy(library = NovelLibraryChoice.ANY) }) {
+                        Text("清除阅读状态")
+                    }
                 }
+                Text("来源数量", style = MaterialTheme.typography.titleSmall)
+                NovelDiscoveryTabs(NovelSourceCount.entries.map { it.label }, draft.sources.ordinal,
+                    backdrop, Modifier.fillMaxWidth()) { draft = draft.copy(sources = NovelSourceCount.entries[it]) }
+                CatalogueKeywordField(draft.author, { if (it.length <= 80) draft = draft.copy(author = it) },
+                    "作者名或其中几个字", enabled = true)
             }
-            Text("来源数量", style = MaterialTheme.typography.titleSmall)
-            CollectionTabs(NovelSourceCount.entries.map { it.label }, draft.sources.ordinal,
-                { draft = draft.copy(sources = NovelSourceCount.entries[it]) })
-            CatalogueKeywordField(draft.author, { if (it.length <= 80) draft = draft.copy(author = it) },
-                "作者名或其中几个字", enabled = true)
             Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween) {
-                MotionTextButton({ draft = NovelBrowseFilter() }, enabled = draft.applied) { Text("重置") }
-                MotionButton({ onApply(choice); dismiss() }, enabled = valid) {
-                    Text(count?.let { "应用筛选（$it）" } ?: "应用筛选")
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MotionTextButton({ draft = NovelBrowseFilter() }, enabled = draft.applied,
+                    contentPadding = PaddingValues(horizontal = 6.dp)) { Text("重置") }
+                Text(count?.let { "$it 本" }.orEmpty(), Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                MotionButton({ onApply(choice); dismiss() }, enabled = valid,
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)) {
+                    Text("应用", maxLines = 1)
                 }
             }
         }

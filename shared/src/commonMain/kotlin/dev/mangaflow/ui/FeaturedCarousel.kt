@@ -25,6 +25,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -824,8 +827,15 @@ internal fun rememberFeaturedArtwork(
             ?: cache?.get(MemoryCache.Key("manga-cover:" + identity.cacheKey))
         value?.image?.takeIf { mediaCoverUsable(it.width, it.height) }?.asPainter(platformContext)
     }
-    if (!requestEnabled && !animateDecode && decoded == null)
-        return FeaturedArtwork(cached ?: emptyArtwork, ready = false, hasPreview = cached != null)
+    // Dropping a hidden painter must never turn a manual retry into repeated
+    // uncached requests on every reveal. Keep the last good image or the retry action.
+    if (!animateDecode && (!requestEnabled || failed)) {
+        val retained = deliveredPainter ?: cached
+        return FeaturedArtwork(retained ?: emptyArtwork, ready = decoded != null, hasPreview = retained != null,
+            immediateArrival = true, failed = failed, retry = if (!requestEnabled || !failed) null else ({
+                if (failed && revision == attempted) revision++
+            }))
+    }
     val request = remember(context, manga.id, manga.coverUrl, manga.sourceUrl, repository, identity, imageWidthPx,
         imageHeightPx, motion, attempted) {
         ImageRequest.Builder(imagePlatformContext(context)).data(identity.url)
@@ -833,7 +843,8 @@ internal fun rememberFeaturedArtwork(
             .size(imageWidthPx, imageHeightPx)
             .memoryCacheKey("featured-cover:" + identity.cacheKey)
             .apply {
-                if (attempted == 0) placeholderMemoryCacheKey("manga-cover:" + identity.cacheKey)
+                if (attempted == 0 || decoded != null && !animateDecode)
+                    placeholderMemoryCacheKey("manga-cover:" + identity.cacheKey)
                 else {
                     memoryCachePolicy(CachePolicy.WRITE_ONLY)
                     diskCachePolicy(CachePolicy.WRITE_ONLY)
@@ -944,14 +955,14 @@ internal fun DiscoverReadingArtwork(
     var color by remember(selected.id, artworkIdentity) {
         mutableStateOf(FeaturedCoverColors.get(selected.coverUrl))
     }
-    val requestArtwork = allowSelectedArtwork(selected.id, visible)
+    val requestArtwork = allowSelectedArtwork(selected.id, visibleAction)
     val (decoded, artworkArrival) = key(selected.id, artworkIdentity) {
         val current = rememberFeaturedArtwork(selected, repository, artworkWidth, artworkHeight,
             onColor = { color = it }, onReady = {}, sourceIdentity = artworkIdentity, animateDecode = false,
             requestEnabled = requestArtwork)
         current to rememberArtworkArrival(current, visible)
     }
-    val pigment by animateColorAsState(
+    val pigment = animateColorAsState(
         color ?: colors.surfaceVariant,
         if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(),
         label = "discover-scene-pigment",
@@ -989,7 +1000,7 @@ private fun EditorialSpread(
     onOpen: (Manga) -> Unit,
     onRatings: ((Manga) -> Unit)?,
     desktopActions: (Manga) -> List<DesktopMenuAction>,
-    reading: ReadingProgress?, primaryAction: () -> Unit, compactHeight: Boolean, pigment: Color, scene: State<Float>?,
+    reading: ReadingProgress?, primaryAction: () -> Unit, compactHeight: Boolean, pigment: State<Color>, scene: State<Float>?,
     frame: DiscoveryFrame, onManage: (Manga) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1010,7 +1021,7 @@ private fun EditorialSpread(
         // The jacket remains fitted inside a stable frame. A wide cover arriving late
         // cannot move the title, action or index under the pointer.
         Box(Modifier.size(limit, posterHeight).sceneArrival(scene, 0, 8.dp).drawWithCache {
-            val tint = lerp(colors.surface, pigment, .17f)
+            val tint = lerp(colors.surface, pigment.value, .17f)
             val field = Brush.radialGradient(listOf(tint, tint.copy(alpha = 0f)),
                 radius = size.maxDimension.coerceAtLeast(1f) * .7f)
             onDrawBehind { if (!contrast && !accessibility.reduceTransparency) drawRect(field) }
@@ -1050,13 +1061,12 @@ private fun EditorialSpread(
             if (authors.isNotBlank() || chapter.isNotBlank()) {
                 val caption = (if (reading != null) listOf(chapter, authors) else listOf(authors, chapter))
                     .filter(String::isNotBlank).joinToString(" · ")
-                Text(mangaNumberText(caption), Modifier.sceneArrival(scene, 1), style = MaterialTheme.typography.bodyMedium, color = muted,
-                    maxLines = if (compactHeight) 1 else 2, overflow = TextOverflow.Ellipsis)
-            }
-            detailReadingFraction(reading)?.let { fraction ->
-                Box(Modifier.widthIn(max = 260.dp).fillMaxWidth().sceneArrival(scene, 1).height(3.dp).clip(RoundedCornerShape(2.dp))
-                    .background(colors.onSurface.copy(alpha = if (contrast) .26f else .10f))) {
-                    Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.primary))
+                Row(Modifier.sceneArrival(scene, 1), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ChapterReadMark(reading, size = 16.dp)
+                    Text(mangaNumberText(caption), Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.bodyMedium, color = muted,
+                        maxLines = if (compactHeight) 1 else 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (!compactHeight && summary.isNotBlank())
@@ -1095,10 +1105,18 @@ private fun EditorialSpread(
         val compact = availableWidth < 680.dp * fontScale || compactHeight
         val showIndex = sideBySide && frame.sideIndex && works.size > 1
         if (sideBySide) {
-            val wash = if (contrast || accessibility.reduceTransparency) colors.surface
-                else lerp(colors.surface, pigment, .12f)
-            Row(Modifier.fillMaxWidth().background(
-                Brush.horizontalGradient(listOf(wash, colors.surface, colors.surface)), RoundedCornerShape(24.dp))
+            // Keep the page continuous. Tint only the paper near the jacket, with no
+            // enclosing panel or hard edge under the title. Palette updates redraw the
+            // background without recomposing text, focus targets or the artwork index.
+            val backdrop = if (contrast || accessibility.reduceTransparency) Modifier else Modifier.drawWithCache {
+                val near = lerp(colors.surface, pigment.value, .20f)
+                val center = if (layoutDirection == LayoutDirection.Rtl) size.width * .86f else size.width * .14f
+                val field = Brush.radialGradient(
+                    0f to near, .54f to near.copy(alpha = .46f), 1f to near.copy(alpha = 0f),
+                    center = Offset(center, size.height * .52f), radius = (size.height * .62f).coerceAtLeast(1f))
+                onDrawBehind { drawRect(field) }
+            }
+            Row(Modifier.fillMaxWidth().then(backdrop)
                 .padding(vertical = if (compact) 12.dp else 16.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(frame.gap)) {
                 jacket(minOf(286.dp, posterHeight * .79f, availableWidth * .34f))
@@ -1206,14 +1224,16 @@ internal fun DiscoverArtworkStrip(
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val state = rememberLazyListState()
+    val state = rememberLazyListState(initialFirstVisibleItemIndex =
+        works.indexOfFirst { it.id == selectedId }.coerceAtLeast(0))
+    val dragging = state.interactionSource.collectIsDraggedAsState()
     val motion = LocalMotionEnabled.current
     val feedback = rememberFeelFeedback()
     var heldConfirm by remember(active) { mutableStateOf<Key?>(null) }
     var focusedTileId by remember { mutableStateOf<String?>(null) }
     // A touch may also move focus before the parent publishes its selected ID.
     // Both paths share one immediate receipt; placement and resize emit nothing.
-    var intendedSelection by remember(selectedId) { mutableStateOf(selectedId) }
+    var intendedSelection by remember(selectedId, active) { mutableStateOf(selectedId) }
     val selectWork: (String) -> Unit = { id ->
         if (active && id != intendedSelection) {
             intendedSelection = id
@@ -1222,15 +1242,25 @@ internal fun DiscoverArtworkStrip(
         }
     }
     val keyOrder = remember(works) { works.map(Manga::id) }
-    LaunchedEffect(selectedId, keyOrder, gap) {
+    val viewportWidth by remember(state) { derivedStateOf { state.layoutInfo.viewportSize.width } }
+    LaunchedEffect(selectedId, keyOrder, gap, viewportWidth, active) {
+        if (!active || viewportWidth <= 0 || dragging.value) return@LaunchedEffect
         val index = keyOrder.indexOf(selectedId)
+        if (index < 0) return@LaunchedEffect
         val info = state.layoutInfo
-        if (index >= 0 && info.visibleItemsInfo.none {
-                it.key == selectedId && (gap == null ||
-                    (it.offset >= info.viewportStartOffset && it.offset + it.size <= info.viewportEndOffset))
-            }) {
+        val tile = info.visibleItemsInfo.firstOrNull { it.key == selectedId }
+        if (tile == null) {
             if (motion && info.visibleItemsInfo.isNotEmpty()) state.animateScrollToItem(index)
             else state.scrollToItem(index)
+        } else {
+            val before = tile.offset - info.viewportStartOffset
+            val after = tile.offset + tile.size - info.viewportEndOffset
+            val delta = when {
+                before < -1 -> before
+                after > 1 -> after
+                else -> return@LaunchedEffect
+            }.toFloat()
+            if (motion) state.animateScrollBy(delta) else state.scrollBy(delta)
         }
     }
     LazyRow(
@@ -1256,10 +1286,13 @@ internal fun DiscoverArtworkStrip(
             val interaction = remember { MutableInteractionSource() }
             val hovered by interaction.collectIsHoveredAsState()
             val emphasis = animateFloatAsState(
-                if (!contrast && !chosen && !hovered) .80f else 1f,
+                if (!contrast && !chosen && !hovered) .74f else 1f,
                 if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
                 label = "cover-strip-emphasis",
             )
+            val lift = animateFloatAsState(if (chosen) 1f else if (hovered) .5f else 0f,
+                if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+                label = "featured-jacket-lift")
             Box(Modifier.width((height * (2f / 3f)).coerceAtLeast(48.dp))) {
                 DesktopBrowseActions(if (active) desktopActions(work) else emptyList(), active) {
                     var focused by remember { mutableStateOf(false) }
@@ -1301,17 +1334,28 @@ internal fun DiscoverArtworkStrip(
                             role = Role.Button, onClick = { selectWork(work.id) })
                         .motionPress(interaction, enabled = active)
                         .semantics { contentDescription = work.title }) {
-                        val artwork = Modifier.fillMaxSize().padding(bottom = 6.dp)
-                            .clip(RoundedCornerShape(if (desktop) 7.dp else 5.dp))
-                            .graphicsLayer { alpha = emphasis.value }
-                        MangaCover(work, repository, artwork, scale = ContentScale.Fit)
-                        if (chosen) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth(.75f)
-                            .height(if (onArtwork || contrast) 4.dp else 3.dp)
-                            .background(if (onArtwork) Color(0xFF161923) else if (contrast) colors.onSurface
-                                else colors.primary, RoundedCornerShape(2.dp)),
-                            contentAlignment = Alignment.Center) {
-                            if (onArtwork) Box(Modifier.width(20.dp).height(2.dp)
-                                .background(Color.White, RoundedCornerShape(1.dp)))
+                        // Keep all pointer targets fixed. The chosen cover lifts into a fine
+                        // outline so it stays distinct on both light paper and dark artwork.
+                        val corner = if (desktop) 7.dp else 5.dp
+                        val ink = when {
+                            onArtwork -> Color.White
+                            contrast -> colors.onSurface
+                            else -> colors.primary
+                        }
+                        val outline = if (!chosen) Modifier else Modifier
+                            .border(if (contrast) 2.5.dp else 2.dp, ink, RoundedCornerShape(corner + 3.dp))
+                            .then(if (onArtwork) Modifier.padding(2.dp)
+                                .border(1.dp, Color(0xFF161923), RoundedCornerShape(corner + 1.dp)) else Modifier)
+                        Box(Modifier.align(Alignment.Center).width((height - 6.dp) * (2f / 3f) + 6.dp)
+                            .height(height).graphicsLayer {
+                                val amount = lift.value
+                                translationY = (1f - amount) * 2.dp.toPx()
+                                scaleX = .92f + .08f * amount
+                                scaleY = scaleX
+                            }.then(outline), contentAlignment = Alignment.Center) {
+                            val artwork = Modifier.fillMaxSize().padding(if (onArtwork && chosen) 1.dp else 3.dp)
+                                .clip(RoundedCornerShape(corner)).graphicsLayer { alpha = emphasis.value }
+                            MangaCover(work, repository, artwork, scale = ContentScale.Fit)
                         }
                     }
                 }

@@ -14,7 +14,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
-import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -23,7 +22,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
@@ -163,7 +161,7 @@ private fun PhoneDiscoveryPages(
     LaunchedEffect(settled.id, active) {
         if (active && settled.id != selected.id) onSelect(settled.id)
     }
-    val request = allowSelectedArtwork(settled.id, visible)
+    val request = allowSelectedArtwork(settled.id, eligible)
     val pigments = remember(ids) { mutableStateMapOf<String, Color>() }
     val tint = animateColorAsState(pigments[settled.coverUrl] ?: FeaturedCoverColors.get(settled.coverUrl)
         ?: colors.surfaceVariant, if (motion) tween(MangaMotion.Enter) else snap(), label = "phone-highlight-ink")
@@ -187,9 +185,10 @@ private fun PhoneDiscoveryPages(
             val x = if (stack) size.width / 2f else (inset + posterWidth / 2f).toPx()
             val center = Offset(if (layoutDirection == LayoutDirection.Rtl) size.width - x else x,
                 (top + bodyHeight / 2f).toPx())
-            val wash = Brush.radialGradient(listOf(field, colors.surface), center,
-                radius = (posterWidth * 1.85f).toPx().coerceAtLeast(1f))
-            onDrawBehind { drawRect(wash) }
+            val wash = Brush.radialGradient(0f to field, .55f to field.copy(alpha = .54f),
+                1f to field.copy(alpha = 0f), center = center,
+                radius = (posterWidth * 1.54f).toPx().coerceAtLeast(1f))
+            onDrawBehind { if (tintAmount > 0f) drawRect(wash) }
         })
         Column(Modifier.fillMaxWidth().padding(top = top)) {
             HorizontalPager(pager, Modifier.fillMaxWidth().heightIn(min = bodyHeight),
@@ -250,8 +249,8 @@ private fun PhoneDiscoveryPages(
                                 colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary),
                                 contentPadding = PaddingValues(horizontal = if (compactCaption) 9.dp else 13.dp, vertical = 7.dp)) {
                                 Text(label, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (captionWidth >= 192.dp * scale) Icon(if (record != null) Icons.Outlined.PlayArrow
-                                    else Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 4.dp).size(16.dp))
+                                if (captionWidth >= 192.dp * scale) Icon(Icons.AutoMirrored.Outlined.ArrowForward,
+                                    null, Modifier.padding(start = 4.dp).size(16.dp))
                             }
                         }
                         if (onRatings != null) MotionIconButton(onClick = { if (canAct && current) onRatings(work) },
@@ -262,36 +261,44 @@ private fun PhoneDiscoveryPages(
                     }
                 }
                 val caption: @Composable () -> Unit = {
+                    // Book metadata may be incomplete. Keep the source and the primary action
+                    // anchored to this spread instead of centering each page's different line count.
+                    val note = record?.phoneResumeLocation() ?: work.latestChapter.trim().ifBlank {
+                        work.tags.asSequence().map(String::trim).filter(String::isNotBlank)
+                            .distinct().take(2).joinToString(" · ")
+                    }
+                    val author = work.authors.firstOrNull { it.isNotBlank() && it != work.title && it != note }
                     Column(Modifier.width(captionWidth).heightIn(min = captionHeight).then(captionMotion),
-                        verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
-                        Row(Modifier.fillMaxWidth().sceneArrival(pageClock, 0, 6.dp),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            MangaBrowseSource(work, Modifier.weight(1f), foreground = noteInk)
-                            if (works.size > 1) Text(mangaNumberText("${index + 1} / ${works.size}"),
-                                style = mangaMetricValueStyle(12.sp, 16.sp), color = noteInk, maxLines = 1,
-                                modifier = Modifier.clearAndSetSemantics {
-                                    contentDescription = "推荐第 ${index + 1} 部，共 ${works.size} 部"
-                                })
-                        }
-                        Text(work.title, Modifier.sceneArrival(pageClock, 1).semantics { heading() }, style = browseTitleStyle(titleSize,
-                            (titleSize.value * 1.23f).sp, FontWeight.Bold), color = colors.onSurface,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        val author = work.authors.firstOrNull(String::isNotBlank)
-                        val note = record?.phoneResumeLocation() ?: work.latestChapter.ifBlank {
-                            work.tags.filter(String::isNotBlank).take(2).joinToString(" · ")
-                        }
-                        if (author != null && (!short || note.isEmpty())) Text(author, Modifier.sceneArrival(pageClock, 1), color = noteInk,
-                            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (note.isNotBlank()) Text(mangaNumberText(note), Modifier.sceneArrival(pageClock, 1),
-                            color = if (record == null || access.increaseContrast) noteInk else colors.primary,
-                            style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        detailReadingFraction(record)?.let { fraction ->
-                            Box(Modifier.fillMaxWidth().sceneArrival(pageClock, 1).height(3.dp).clip(RoundedCornerShape(2.dp))
-                                .background(colors.onSurface.copy(alpha = if (access.increaseContrast) .24f else .09f))) {
-                                Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.primary))
+                        verticalArrangement = Arrangement.SpaceBetween) {
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(Modifier.fillMaxWidth().sceneArrival(pageClock, 0, 6.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                MangaBrowseSource(work, Modifier.weight(1f), foreground = noteInk)
+                                if (works.size > 1) Text(mangaNumberText("${index + 1} / ${works.size}"),
+                                    style = mangaMetricValueStyle(12.sp, 16.sp), color = noteInk, maxLines = 1,
+                                    modifier = Modifier.clearAndSetSemantics {
+                                        contentDescription = "推荐第 ${index + 1} 部，共 ${works.size} 部"
+                                    })
                             }
+                            Text(work.title, Modifier.sceneArrival(pageClock, 1).semantics { heading() },
+                                style = browseTitleStyle(titleSize, (titleSize.value * 1.23f).sp, FontWeight.Bold)
+                                    .copy(letterSpacing = (-.32f).sp), color = colors.onSurface,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (author != null && (!short || note.isEmpty()))
+                                Text(author, Modifier.sceneArrival(pageClock, 1), color = noteInk,
+                                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        actions(Modifier.fillMaxWidth())
+                        Column(Modifier.fillMaxWidth().padding(top = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (note.isNotBlank()) Row(Modifier.fillMaxWidth().sceneArrival(pageClock, 1),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                ChapterReadMark(record)
+                                Text(mangaNumberText(note), Modifier.weight(1f),
+                                    color = if (record == null || access.increaseContrast) noteInk else colors.primary,
+                                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            actions(Modifier.fillMaxWidth())
+                        }
                     }
                 }
                 val action = Modifier.fillMaxWidth().heightIn(min = bodyHeight)

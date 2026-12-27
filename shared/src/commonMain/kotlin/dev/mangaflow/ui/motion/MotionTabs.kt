@@ -322,7 +322,7 @@ internal fun MotionTabs(
     // Only plain text tabs use unequal slots. Glass scrubbing, icon groups and full
     // capsules have their own geometry and must keep their existing hit regions.
     val fitted = measurements?.takeIf {
-        pageTabs && !compact && !inGlassGroup && !fullWidthIndicator && !hoverLens &&
+        (pageTabs || treatment == MotionTabTreatment.Soft) && !compact && !inGlassGroup && !fullWidthIndicator && !hoverLens &&
             scrubPosition == null && leadingIcon == null && it.cells.size == labels.size &&
             it.pixels.size == labels.size && it.cells.all { width -> width > 0.dp }
     }
@@ -467,11 +467,15 @@ internal fun MotionTabs(
                 ).then(if (movingGroupFill) Modifier else Modifier.motionPress(interaction, enabled,
                     showKeyboardFocus = desktop || !pageTabs, feedbackInk = contactInk)).drawBehind {
                     if (contrastMark && isSelected) {
-                        val markerWidth = minOf(size.width * .35f, 18.dp.toPx())
-                        val stroke = 2.dp.toPx()
-                        drawRoundRect(foreground,
-                            Offset((size.width - markerWidth) / 2f, size.height - 2f * stroke),
-                            Size(markerWidth, stroke), cornerRadius = CornerRadius(stroke / 2f))
+                        // A high-contrast selection follows the cell shape. Reserve the outer
+                        // edge for keyboard focus rather than adding a second horizontal mark.
+                        val insetX = (if (compact) 1.5.dp else 4.dp).toPx()
+                        val insetY = 5.dp.toPx()
+                        val w = size.width - insetX * 2
+                        val h = size.height - insetY * 2
+                        if (w > 0f && h > 0f) drawRoundRect(foreground, Offset(insetX, insetY), Size(w, h),
+                            cornerRadius = CornerRadius(if (movingGroupFill) h / 2f else minOf(10.dp.toPx(), h / 2f)),
+                            style = Stroke(1.75.dp.toPx()))
                     }
                     val touchAlpha = if (!movingGroupFill || !isSelected) pressAlpha?.value ?: 0f else 0f
                     if (touchAlpha > 0f || focused) {

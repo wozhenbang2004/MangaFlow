@@ -225,16 +225,21 @@ internal fun AnimeDiscoveryPicks(
 private fun PickControls(basis: AnimePickBasis, batch: Int, count: Int, active: Boolean, backdrop: HazeState,
     onSelect: (AnimePickBasis, Int) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val compact = maxWidth < 275.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val compact = maxWidth < 122.dp + 124.dp * scale
+        val iconOnly = maxWidth < 118.dp + (if (compact) 86.dp else 168.dp) * scale
         val buttons: @Composable () -> Unit = {
             if (count > 1) {
                 MotionIconButton({ onSelect(basis, (batch + count - 1) % count) },
                     Modifier.size(44.dp), enabled = active, tooltip = "上一批") {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "上一批", Modifier.size(17.dp))
                 }
-                Text("${batch + 1} / $count", Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                MotionTextButton({ onSelect(basis, (batch + 1) % count) }, enabled = active,
+                Text("${batch + 1}/$count", Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), maxLines = 1)
+                val next = { onSelect(basis, (batch + 1) % count) }
+                if (iconOnly) MotionIconButton(next, Modifier.size(44.dp), enabled = active, tooltip = "换一批") {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, "换一批", Modifier.size(17.dp))
+                } else MotionTextButton(next, enabled = active,
                     contentPadding = PaddingValues(horizontal = 6.dp)) {
                     Text("换一批", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(16.dp))

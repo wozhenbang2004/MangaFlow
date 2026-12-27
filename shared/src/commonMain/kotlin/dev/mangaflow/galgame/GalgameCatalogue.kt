@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
+import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.MediaSearchDraft
@@ -526,20 +527,28 @@ internal fun GalCatalogueRail(
         controls.slow > 0 -> "${controls.slow} 较慢"
         controls.waiting > 0 -> "${total - controls.waiting}/$total"
         controls.failed > 0 -> "${controls.failed} 异常"
-        count > 0 -> "$count 部"
+        controls.searching && count > 0 -> "$count 部"
         else -> "$total 源"
     }
     BoxWithConstraints(modifier) {
-        // Keep names readable before spending the remaining room on status text.
-        // Refresh and source management are also available inside the source panel.
-        val showRefresh = maxWidth >= minimum + 92.dp
+        // A long single-site name or large type can exhaust even the short labels. Keep the
+        // selected scope visible and disclose complete choices instead of cutting the last tab.
+        val menu = maxWidth < minimum + 48.dp
+        val selectionWidth = if (menu) 56.dp + 92.dp * scale else minimum
+        val showRefresh = maxWidth >= selectionWidth + 92.dp
         val available = maxWidth - if (showRefresh) 44.dp else 0.dp
-        val roomy = available >= full + 218.dp * scale
-        val compactStatus = available >= minimum + 88.dp * scale
+        val roomy = !menu && available >= full + 218.dp * scale
+        val compactStatus = available >= selectionWidth + 88.dp * scale
         val tabRoom = available - if (roomy) 218.dp * scale else if (compactStatus) 88.dp * scale else 48.dp
         val visibleLabels = if (tabRoom >= full) labels else compactLabels
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            CollectionTabs(visibleLabels, selected, { index -> controls.onChoose(choices[index].first) },
+            if (menu) Box(Modifier.weight(1f)) {
+                GalChoiceMenu(range.title, enabled) {
+                    for ((key, title) in choices) add(ActionMenuEntry(
+                        if (key == "all") "全部来源" else title, selected = key == range.name,
+                    ) { if (enabled && key != range.name) controls.onChoose(key) })
+                }
+            } else CollectionTabs(visibleLabels, selected, { index -> controls.onChoose(choices[index].first) },
                 modifier = Modifier.weight(1f), enabled = enabled, descriptions = labels)
             // A stable end slot keeps source progress, retries and late results from shifting the tabs.
             if (compactStatus) {
@@ -549,7 +558,8 @@ internal fun GalCatalogueRail(
                     contentPadding = PaddingValues(horizontal = 6.dp)) {
                     Icon(statusIcon, null, Modifier.size(16.dp), tint = ink)
                     Spacer(Modifier.width(6.dp))
-                    Text(if (roomy) listOfNotNull("$count 部".takeIf { count > 0 }, status).joinToString(" · ") else summary,
+                    Text(if (roomy) listOfNotNull("$count 部".takeIf { controls.searching && count > 0 }, status)
+                        .joinToString(" · ").ifBlank { summary } else summary,
                         color = ink, style = MaterialTheme.typography.labelMedium,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }

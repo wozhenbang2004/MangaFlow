@@ -122,7 +122,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                         controller.state.value.libraryRestoreEpoch == state.libraryRestoreEpoch &&
                         controller.libraryRestoreEpoch == state.libraryRestoreEpoch && visibleShelf() == shelf
                     val navigation: @Composable (Boolean) -> Unit = { enabled ->
-                        AnimeHomeShelves(shelf, personalized, enabled && current, onSelect = { choice ->
+                        AnimeHomeShelves(shelf, personalized, enabled && current, backdrop, onSelect = { choice ->
                             if (enabled && ownsShelf() && choice != shelf && (choice != AnimeHomeShelf.PICKS || personalized))
                                 scrolls.selectShelf(choice, state.libraryRestoreEpoch)
                         }, onOpenFollowed = { if (enabled && ownsShelf()) onOpenFollowed() })
@@ -426,7 +426,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
             if (ownsHome() && controller.state.value.discoveryFeeds[key]?.page == feed?.page)
                 controller.prepareCachedDiscoveryPage(key)
         },
-        onClearTag = { configure(query.withTags(emptyList())) },
+        onClearTag = { configure(query.clearCatalogueFilters()) },
         featured = featured, contentTopPadding = contentTopPadding,
         onResumeFeatured = { candidate ->
             val shown = candidate.continuation
@@ -457,7 +457,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
         catalogueHeader = { gridWidth ->
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 AnimeHomeCatalogueHeader(query, backdrop, contentActive,
-                    onConfigure = ::configure, onFilter = { if (ownsHome()) showFilters = true },
+                    onConfigure = { if (!showFilters) configure(it) }, onFilter = { if (ownsHome()) showFilters = true },
                     gridActions = {
                         AnimeCatalogueGridActions(gridWidth, state.discoveryColumns, backdrop, contentActive,
                             controller::setDiscoveryColumns, onRefresh = ::refresh,
@@ -475,60 +475,162 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
 private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeState, active: Boolean,
     onConfigure: (AnimeDiscoveryQuery) -> Unit, onFilter: () -> Unit,
     gridActions: @Composable () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val restrictions = remember(query) { query.catalogueFilters() }
     val orders = remember { animeDiscoveryOrders(AnimeDiscoveryProvider.DOUBAN) }
-    fun title(order: AnimeDiscoveryOrder): String = when (order) {
-        AnimeDiscoveryOrder.NEWEST -> "最近上架"
-        AnimeDiscoveryOrder.SCORE -> "高分番剧"
-        else -> "热门番剧"
+    val labels = remember(orders) {
+        orders.map { order -> when (order) {
+            AnimeDiscoveryOrder.NEWEST -> "上新"
+            AnimeDiscoveryOrder.SCORE -> "高分"
+            else -> "热门"
+        } }
     }
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            // Measure after layout, refresh and filter have taken their actual space.
-            BoxWithConstraints(Modifier.weight(1f)) {
-                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                if (maxWidth >= 54.dp * scale * orders.size) {
-                    val names = orders.map { title(it) }
-                    CollectionTabs(orders.map { order ->
-                        when (order) {
-                            AnimeDiscoveryOrder.NEWEST -> "上新"
-                            AnimeDiscoveryOrder.SCORE -> "高分"
-                            else -> "热门"
-                        }
-                    }, orders.indexOf(query.order).coerceAtLeast(0), { index ->
-                        val order = orders[index]
-                        if (active && order != query.order) onConfigure(query.copy(order = order))
-                    }, enabled = active, descriptions = names)
-                } else {
-                    var showOrders by remember { mutableStateOf(false) }
-                    LaunchedEffect(active) { if (!active) showOrders = false }
-                    Row(Modifier.clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = active, role = Role.Button, onClickLabel = "更改番剧排序") { showOrders = true }
-                        .semantics(mergeDescendants = true) { heading() }
-                        .heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(title(query.order), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-                    }
-                    AnchoredActionMenu(showOrders && active, if (!showOrders) emptyList() else orders.map { order ->
-                        val selected = order == query.order
-                        ActionMenuEntry(title(order), selected = selected) { if (!selected) onConfigure(query.copy(order = order)) }
-                    }, onDismiss = { showOrders = false }, backdrop = backdrop, alignToStart = true,
-                        panelModifier = Modifier.selectableGroup(), maximumWidth = 184.dp)
+    val descriptions = remember(orders) {
+        orders.map { order -> when (order) {
+            AnimeDiscoveryOrder.NEWEST -> "最近上架"
+            AnimeDiscoveryOrder.SCORE -> "高分番剧"
+            else -> "热门番剧"
+        } }
+    }
+    val selected = orders.indexOf(query.order).coerceAtLeast(0)
+    val density = LocalDensity.current
+    val textWidths = rememberTabLabelPixels(labels, 14.sp, FontWeight.SemiBold, FontWeight.Medium)
+    val tabsWidth = remember(density, textWidths) {
+        with(density) { textWidths.fold(0.dp) { total, px -> total + maxOf(44.dp, px.toDp() + 12.dp) } }
+    }
+    val choose: (Int) -> Unit = { index ->
+        if (active && index != selected) onConfigure(query.copy(order = orders[index]))
+    }
+    val categories: @Composable (Modifier) -> Unit = { modifier ->
+        AnimeHomeCategories(query, active, modifier, onConfigure, onFilter)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val combined = maxWidth >= 730.dp * scale
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (combined) 16.dp else 6.dp)) {
+                // Sort labels get a stable slot. At very large font scales keep all choices
+                // in one menu rather than a strip with a clipped first or last label.
+                BoxWithConstraints(if (combined) Modifier.width(186.dp * scale) else Modifier.weight(1f)) {
+                    if (maxWidth >= tabsWidth)
+                        CollectionTabs(labels, selected, choose, enabled = active, descriptions = descriptions)
+                    else AnimeHomeChoice(labels[selected], descriptions, selected, active, backdrop,
+                        modifier = Modifier.fillMaxWidth(), onSelect = choose)
                 }
+                if (combined) categories(Modifier.weight(1f))
+                gridActions()
             }
-            gridActions()
-            val filterLabel = if (restrictions.isEmpty()) "筛选番剧" else "筛选番剧，已选 ${restrictions.size} 项"
-            MotionIconButton(onClick = onFilter, enabled = active, modifier = Modifier.size(44.dp), tooltip = filterLabel) {
-                Icon(if (restrictions.isEmpty()) Icons.Outlined.Tune else Icons.Outlined.FilterAlt,
-                    filterLabel, Modifier.size(19.dp), tint = if (restrictions.isEmpty()) colors.onSurfaceVariant else colors.primary)
+            if (!combined) categories(Modifier.fillMaxWidth())
+        }
+    }
+}
+
+private class AnimeHomeCategory(val text: String, val selected: Boolean, val next: AnimeDiscoveryQuery)
+
+/** Display a prefix of whole targets, never a scrollable strip. Applied restrictions stay
+ * first. Further choices add to the same query used by the full filter sheet. */
+@Composable
+private fun AnimeHomeCategories(query: AnimeDiscoveryQuery, active: Boolean, modifier: Modifier,
+    onConfigure: (AnimeDiscoveryQuery) -> Unit, onFilter: () -> Unit) {
+    val filters = remember(query) { query.catalogueFilters() }
+    val choices = remember(query) {
+        buildList {
+            filters.forEach { add(AnimeHomeCategory(it.label, true, it.without())) }
+            if (query.format != AnimeDiscoveryFormat.MOVIE)
+                add(AnimeHomeCategory("电影", false, query.copy(format = AnimeDiscoveryFormat.MOVIE)))
+            val tags = query.selectedTags
+            for (tag in animeDoubanGenreLabels) {
+                if (tag !in tags) add(AnimeHomeCategory(tag, false, query.withTags(tags + tag)))
             }
         }
-        AnimeAppliedFilters(restrictions, active, onFilter, onConfigure,
-            onReset = { onConfigure(query.clearCatalogueFilters()) })
+    }
+    val style = MaterialTheme.typography.labelLarge
+    val density = LocalDensity.current
+    val colors = MaterialTheme.colorScheme
+    val hasFilters = filters.isNotEmpty()
+    val count = filters.size
+    val filterLabel = if (hasFilters) "筛选番剧，已选 $count 项" else "筛选番剧"
+    BoxWithConstraints(modifier) {
+        val compact = maxWidth < 242.dp * density.fontScale.coerceAtLeast(1f)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            BoxWithConstraints(Modifier.weight(1f)) {
+                val available = maxWidth
+                // Even the shortest cell needs 44dp plus the gap. Don't measure the
+                // rest of the directory just to show a handful of phone shortcuts.
+                val capacity = ((available + 4.dp) / 48.dp).toInt().coerceIn(0, choices.size)
+                val names = remember(choices, capacity) { choices.take(capacity).map { it.text } }
+                val labels = rememberTabLabelPixels(names, 14.sp, FontWeight.SemiBold, FontWeight.Medium, style)
+                val shown = remember(labels, available, density, hasFilters) {
+                    var remaining = available
+                    buildList<Dp> {
+                        val mark = if (hasFilters) 18.dp else 0.dp
+                        for (text in labels) {
+                            val cell = maxOf(44.dp, with(density) { text.toDp() } + mark + 16.dp)
+                            if (cell > remaining) {
+                                if (hasFilters && isEmpty() && remaining >= 44.dp) add(remaining)
+                                break
+                            }
+                            add(cell)
+                            remaining -= cell + 4.dp
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    shown.forEachIndexed { index, width ->
+                        val choice = choices[index]
+                        val action = when {
+                            choice.selected -> "移除${choice.text}筛选"
+                            hasFilters -> "同时筛选${choice.text}"
+                            else -> "筛选${choice.text}"
+                        }
+                        key(choice.text) {
+                            val interaction = remember { MutableInteractionSource() }
+                            Row(Modifier.width(width).heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp))
+                                .catalogueRowFeedback(interaction)
+                                .clickable(interactionSource = interaction, indication = null, enabled = active,
+                                    role = Role.Button, onClickLabel = action) { onConfigure(choice.next) }
+                                .semantics { this.selected = choice.selected }
+                                .motionPress(interaction, enabled = active, pressedScale = .97f),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Row(Modifier.fillMaxWidth().background(
+                                    if (choice.selected) colors.secondaryContainer else Color.Transparent,
+                                    RoundedCornerShape(9.dp)).padding(horizontal = 7.dp, vertical = 5.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    if (hasFilters && !choice.selected)
+                                        Icon(Icons.Outlined.Add, null, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+                                    Text(choice.text, Modifier.weight(1f, fill = false), style = style, fontSize = 14.sp,
+                                        fontWeight = if (choice.selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (choice.selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (choice.selected)
+                                        Icon(Icons.Outlined.Close, null, Modifier.size(13.dp), tint = colors.onSecondaryContainer)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (count > 1) MotionIconButton(onClick = { onConfigure(query.clearCatalogueFilters()) },
+                enabled = active, modifier = Modifier.size(44.dp), tooltip = "清除全部筛选") {
+                Icon(Icons.Outlined.ClearAll, "清除全部筛选", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+            }
+            MotionTextButton(onClick = onFilter, enabled = active,
+                modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = filterLabel },
+                contentPadding = PaddingValues(horizontal = 8.dp)) {
+                Icon(if (hasFilters) Icons.Outlined.FilterAlt else Icons.Outlined.Tune, null, Modifier.size(18.dp))
+                val text = when {
+                    compact && hasFilters -> count.toString()
+                    compact -> ""
+                    hasFilters -> "筛选 $count"
+                    else -> "筛选"
+                }
+                if (text.isNotBlank()) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(text, Modifier.clearAndSetSemantics { }, style = style.copy(fontFeatureSettings = "tnum"), maxLines = 1)
+                }
+            }
+        }
     }
 }
 
@@ -968,10 +1070,12 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                         }
                     } else if (pickVisit == null) item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
                         val narrowCalendar = feed.query.calendar && feed.query.weekday != null
+                        val homeFilters = key == animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME) &&
+                            feed.query.catalogueFilters().isNotEmpty()
                         val reset = when {
                             !active -> null
                             narrowCalendar -> onShowFullWeek
-                            feed.query.selectedTags.isNotEmpty() -> onClearTag
+                            homeFilters || feed.query.selectedTags.isNotEmpty() -> onClearTag
                             else -> null
                         }
                         AnimeDiscoveryInlineStatus(when {
@@ -979,7 +1083,11 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                             narrowCalendar -> "这一天暂无放送条目"
                             feed.query.calendar -> "本周暂无放送条目"
                             else -> "没有符合当前条件的番剧"
-                        }, reset, retryLabel = if (narrowCalendar) "查看全周" else "清除标签", showIssue = false)
+                        }, reset, retryLabel = when {
+                            narrowCalendar -> "查看全周"
+                            homeFilters -> "清除筛选"
+                            else -> "清除标签"
+                        }, showIssue = false)
                     }
                 }
             } else if (fullWeek) {
@@ -1715,11 +1823,15 @@ private fun AnimeDiscoveryFilterPanel(tab: AnimeDiscoveryTab, query: AnimeDiscov
     }
 
     val externalOrder = ranking || tab == AnimeDiscoveryTab.HOME
-    val scope = listOfNotNull(animeDiscoveryProviderLabel(provider), animeRankingOrderLabel(provider, order).takeIf { ranking },
+    val scope = if (tab == AnimeDiscoveryTab.HOME) {
+        val count = tags.size + listOf(year.isNotBlank(), region.isNotBlank(), format == AnimeDiscoveryFormat.MOVIE).count { it }
+        listOfNotNull(animeDiscoveryProviderLabel(provider), animeDiscoveryFormatLabel(format ?: AnimeDiscoveryFormat.SERIES),
+            "已选 $count 项".takeIf { count > 0 }).joinToString(" · ")
+    } else listOfNotNull(animeDiscoveryProviderLabel(provider), animeRankingOrderLabel(provider, order).takeIf { ranking },
         year.takeIf(String::isNotBlank)?.let { "${it} 年" },
         season?.takeUnless { provider == AnimeDiscoveryProvider.DOUBAN }?.let(::animeSeasonLabel)).joinToString(" · ")
     val clearAvailable = year.isNotEmpty() || season != null || tags.isNotEmpty() || tagQuery.isNotEmpty() ||
-        region.isNotEmpty() || format != null ||
+        region.isNotEmpty() || format != null && (tab != AnimeDiscoveryTab.HOME || format != AnimeDiscoveryFormat.SERIES) ||
         (!externalOrder && order != defaultOrder)
 
     val desktop = platformKind == PlatformKind.DESKTOP

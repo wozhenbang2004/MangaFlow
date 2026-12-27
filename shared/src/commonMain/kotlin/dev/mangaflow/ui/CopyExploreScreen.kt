@@ -111,6 +111,8 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabContent
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.TabMeasurements
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
@@ -642,6 +644,61 @@ private fun CopyChoiceMenu(
     }
 }
 
+/** Only complete choices go on the page. The full directory stays in one fixed action.
+ * Use the same measured slots for text, hit testing and the moving selection. */
+@Composable
+private fun CopyThemeChoices(
+    labels: List<String>, selected: Int, active: Boolean, backdrop: HazeState,
+    modifier: Modifier, onSelect: (Int) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, lineHeight = 18.sp)
+    val widths = rememberTabLabelPixels(labels, style.fontSize, FontWeight.SemiBold, FontWeight.Medium, style)
+    val cells = remember(widths, density) {
+        with(density) { widths.map { maxOf(44.dp, it.toDp() + 20.dp) } }
+    }
+    BoxWithConstraints(modifier, contentAlignment = Alignment.CenterStart) {
+        val room = maxWidth
+        val visible = remember(cells, room, selected) {
+            val indices = mutableListOf<Int>()
+            var remaining = room
+            // Reserve the applied theme first, even if it came from the full directory.
+            if (selected > 0) {
+                remaining -= cells[selected]
+                indices.add(selected)
+            }
+            for (index in cells.indices) {
+                if (index == selected && selected > 0) continue
+                if (cells[index] > remaining) continue
+                remaining -= cells[index]
+                indices.add(index)
+            }
+            indices.sorted()
+        }
+        if (visible.size < 2 || visible.first() != 0) {
+            CopyChoiceMenu("题材", labels, selected, active, backdrop, Modifier.fillMaxWidth(), onSelect)
+        } else {
+            val titles = remember(visible, labels) { visible.map { labels[it] } }
+            val minimum = visible.fold(0.dp) { total, i -> total + cells[i] }
+            val gap = ((room - minimum) / visible.size).coerceIn(0.dp, 12.dp)
+            val sizes = remember(visible, widths, cells, gap) {
+                TabMeasurements(visible.map { widths[it] }, visible.map { cells[it] + gap })
+            }
+            MotionTabs(visible.indexOf(selected), titles, { i -> if (active) onSelect(visible[i]) },
+                modifier = Modifier.width(minimum + gap * visible.size), enabled = active,
+                controlHeight = 44.dp, fontSize = style.fontSize, indicatorHeight = with(density) {
+                    maxOf(32.dp, style.lineHeight.toDp() + 8.dp)
+                }, treatment = MotionTabTreatment.Soft, foreground = colors.primary,
+                indicator = colors.primary.copy(alpha = .11f), selectedFontWeight = FontWeight.SemiBold,
+                measurements = sizes, tooltips = titles, itemContent = { index, current, ink ->
+                    Text(titles[index], color = ink, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium)
+                })
+        }
+    }
+}
+
 @Composable
 private fun CopyCatalogControls(
     state: CopyExploreState, controller: CopyExploreController, backdrop: HazeState, active: Boolean,
@@ -669,8 +726,9 @@ private fun CopyCatalogControls(
     val issue = state.directoryIssue() != null
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = inset)) {
         val wide = maxWidth >= 688.dp * scale
-        val condensed = maxWidth < 218.dp * scale
-        val showPins = maxWidth >= 176.dp * scale
+        val condensed = maxWidth < 184.dp * scale + 116.dp
+        val showPins = maxWidth >= 100.dp + 76.dp * scale
+        val showChoices = maxWidth >= 60.dp + 72.dp * scale && choices.size > 1
         val label = when {
             issue -> "筛选"
             applied.isEmpty() -> "筛选"
@@ -680,29 +738,21 @@ private fun CopyCatalogControls(
             if (applied.isEmpty()) "" else "，已选" + applied.joinToString("、")
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             // Fixed trailing controls leave the same viewport while loading or clearing a filter.
-            if (choices.size > 1) {
-                val step = (captions.maxOf { it.length }.coerceIn(2, 5) * 13 + 30).dp * scale
-                val rail = step * captions.size
-                Box(Modifier.weight(1f)) {
-                    SectionTabViewport(selected, captions.size, rail,
-                        Modifier.widthIn(max = rail).fillMaxWidth(), enabled = active) { width ->
-                        MotionTabs(selected, captions, { i -> if (active) controller.selectTheme(choices[i]) },
-                            modifier = Modifier.width(width), enabled = active,
-                            controlHeight = 44.dp, fontSize = 13.sp, fullWidthIndicator = true, indicatorHeight = 32.dp,
-                            treatment = MotionTabTreatment.Soft, foreground = colors.primary,
-                            indicator = colors.primary.copy(alpha = .11f), selectedFontWeight = FontWeight.SemiBold,
-                            tooltips = captions)
-                    }
+            if (showChoices) {
+                CopyThemeChoices(captions, selected, active, backdrop, Modifier.weight(1f)) { index ->
+                    if (active) controller.selectTheme(choices[index])
                 }
                 Spacer(Modifier.width(4.dp))
-            } else Spacer(Modifier.weight(1f))
+            }
             if (showPins) {
                 CopyQuickFilters(state, active, backdrop, controller::applyCatalogFilters, onDirectory)
             }
-            MotionTextButton(onDirectory, Modifier.width(when {
-                condensed -> 44.dp
-                else -> 28.dp + 84.dp * scale
-            }).heightIn(min = 44.dp).semantics { contentDescription = description },
+            val filterBounds = when {
+                !showChoices -> Modifier.weight(1f)
+                condensed -> Modifier.width(44.dp)
+                else -> Modifier.width(28.dp + 76.dp * scale)
+            }
+            MotionTextButton(onDirectory, filterBounds.heightIn(min = 44.dp).semantics { contentDescription = description },
                 enabled = active, colors = ButtonDefaults.textButtonColors(contentColor = when {
                     issue -> colors.error
                     applied.isNotEmpty() -> colors.primary
@@ -711,7 +761,9 @@ private fun CopyCatalogControls(
                 if (state.directoryLoading) MotionBusyIndicator(Modifier.size(16.dp)
                     .semantics { contentDescription = "正在读取分类目录" }, strokeWidth = 1.5.dp)
                 else Icon(Icons.Outlined.Tune, null, Modifier.size(18.dp))
-                if (!condensed) Text(label, Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelLarge,
+                if (!condensed || !showChoices) Text(
+                    if (!showChoices) applied.joinToString(" · ").ifBlank { "全部筛选" } else label,
+                    Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelLarge,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (wide) {
@@ -875,8 +927,9 @@ private fun CopyFilterPanel(
     val valid = (themePath.isEmpty() || theme != null) && scopeIndex >= 0 &&
         (orderIndex >= 0 || order == selected.ordering || order == defaults.ordering)
     val draft = CopyCatalogSelection(theme, scopes.getOrNull(scopeIndex), order, original)
-    val summary = if (valid) listOfNotNull(theme?.name, draft.scope?.name, original?.name,
-        orders.getOrNull(orderIndex)?.name?.takeIf { order != defaults.ordering }).joinToString(" · ")
+    val draftParts = listOfNotNull(theme?.name, draft.scope?.name, original?.name,
+        if (order == defaults.ordering) null else orders.getOrNull(orderIndex)?.name ?: "自定排序")
+    val summary = if (valid) draftParts.joinToString(" · ").ifEmpty { "全部题材" }
         else "选项已更新，请重选"
     val issue = state.directoryIssue()
     val themesGrid = rememberLazyGridState()
@@ -892,7 +945,10 @@ private fun CopyFilterPanel(
         val directoryWidth = maxWidth
         val short = maxHeight < 338.dp * scale
         val scrollOptions = short || maxHeight < 560.dp * scale
-        val showSummary = directoryWidth >= 340.dp * scale
+        val showCount = directoryWidth >= 340.dp * scale
+        val inlineGroup = short && directoryWidth >= 92.dp + 216.dp * scale
+        val compactFooter = directoryWidth < 314.dp * scale
+        val iconApply = directoryWidth < 100.dp + 76.dp * scale
         val columnCount = MangaLayout.columns(directoryWidth, if (desktop) 5 else 3, 128.dp * scale, 4.dp, 14.dp)
         val height = minOf(maxHeight, 650.dp)
         val options: @Composable () -> Unit = {
@@ -928,11 +984,13 @@ private fun CopyFilterPanel(
                     Box(Modifier.weight(1f)) { tabs(Modifier.width(160.dp * scale)) }
                     if (state.directoryLoading) MotionBusyIndicator(Modifier.size(16.dp)
                         .semantics { contentDescription = "正在读取分类目录" }, strokeWidth = 1.5.dp)
-                    else if (showSummary) DesktopIndexNote(if (query.isBlank()) "共 ${all.size} 项" else "匹配 ${matches.size} 项")
+                    else if (showCount) DesktopIndexNote(if (query.isBlank()) "共 ${all.size} 项" else "匹配 ${matches.size} 项")
                     close()
                 }
                 // The field keeps its composition and input connection when the keyboard shortens the dialog.
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (inlineGroup) CopyChoiceMenu("目录", listOf("题材", "展会"), group, visible,
+                        backdrop, Modifier.width(78.dp * scale)) { group = it }
                     CatalogueKeywordField(query, setQuery, if (group == 1) "查找展会名称或编号" else "查找题材名称",
                         visible, Modifier.weight(1f).padding(vertical = if (short) 0.dp else 6.dp))
                     if (short) close()
@@ -945,11 +1003,11 @@ private fun CopyFilterPanel(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                             contentPadding = PaddingValues(end = if (desktop) 8.dp else 0.dp, bottom = 8.dp)) {
+                            if (short && !inlineGroup) item(key = "directory-tabs", span = { GridItemSpan(maxLineSpan) }) {
+                                tabs(Modifier.fillMaxWidth())
+                            }
                             if (scrollOptions && (!short || query.isBlank())) item(key = "options", span = { GridItemSpan(maxLineSpan) }) {
-                                Column(Modifier.fillMaxWidth()) {
-                                    if (short) tabs(Modifier.fillMaxWidth())
-                                    options()
-                                }
+                                Column(Modifier.fillMaxWidth()) { options() }
                             }
                             if (query.isBlank()) item(key = "all") {
                                 CopyDirectoryChoice("不限题材", null, themePath.isEmpty(), visible) { themePath = "" }
@@ -973,22 +1031,32 @@ private fun CopyFilterPanel(
                     }
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    MotionTextButton({
+                    val reset: () -> Unit = {
                         themePath = ""
                         scopePath = ""
                         order = defaults.ordering
                         keepOriginal = false
-                    }, enabled = visible && (!valid || draft != defaults)) {
-                        Text("重置")
                     }
-                    if (showSummary) Text(summary, Modifier.weight(1f).padding(horizontal = 8.dp),
-                        style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    val canReset = visible && (!valid || draft != defaults)
+                    if (compactFooter) MotionIconButton(reset, Modifier.size(44.dp), enabled = canReset, tooltip = "重置全部筛选") {
+                        Icon(Icons.Outlined.RestartAlt, "重置全部筛选", Modifier.size(19.dp))
+                    } else MotionTextButton(reset, enabled = canReset) { Text("重置") }
+                    // Never remove the pending selection just because the keyboard came up.
+                    // Keep both commands reachable; the applied value only changes on confirm.
+                    val shortSummary = when {
+                        !valid -> "请重选"
+                        draftParts.size > 1 && compactFooter -> "${draftParts.first()} 等 ${draftParts.size} 项"
+                        else -> summary
+                    }
+                    Text(shortSummary, Modifier.weight(1f).padding(horizontal = if (compactFooter) 4.dp else 8.dp)
+                        .semantics { contentDescription = summary }, style = MaterialTheme.typography.bodySmall,
+                        maxLines = if (short) 1 else 2, overflow = TextOverflow.Ellipsis,
                         color = if (valid) colors.onSurfaceVariant else colors.error)
-                    else Spacer(Modifier.weight(1f))
-                    MotionButton({ onChoose(draft) }, enabled = visible && valid,
-                        modifier = Modifier.semantics { stateDescription = summary },
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
-                        Text(if (valid) "应用筛选" else "请重选", maxLines = 1)
+                    MotionButton({ if (visible && valid) onChoose(draft) }, enabled = visible && valid,
+                        modifier = Modifier.heightIn(min = 44.dp).semantics { stateDescription = summary },
+                        contentPadding = PaddingValues(horizontal = if (compactFooter) 10.dp else 16.dp, vertical = 9.dp)) {
+                        if (iconApply) Icon(Icons.Outlined.Check, "应用筛选", Modifier.size(19.dp))
+                        else Text(if (!valid) "请重选" else if (compactFooter) "应用" else "应用筛选", maxLines = 1)
                     }
                 }
             }
@@ -1022,10 +1090,14 @@ private fun CopyDirectoryChoice(
             containerColor = if (chosen) colors.primary.copy(alpha = .10f) else Color.Transparent,
             contentColor = if (chosen) colors.primary else colors.onSurface),
         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)) {
-        if (chosen) Icon(Icons.Outlined.Check, null, Modifier.size(13.dp))
-        Text(name, Modifier.weight(1f).padding(start = if (chosen) 4.dp else 0.dp),
-            maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+        // A check never takes space from the label after a tap. Keep both lines and the count in place.
+        Box(Modifier.width(17.dp), contentAlignment = Alignment.CenterStart) {
+            if (chosen) Icon(Icons.Outlined.Check, null, Modifier.size(13.dp))
+        }
+        Text(name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodyMedium)
         if (count != null) Text(count.toString(), Modifier.padding(start = 5.dp),
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = mangaMetricValueStyle(), color = colors.onSurfaceVariant)
     }
 }

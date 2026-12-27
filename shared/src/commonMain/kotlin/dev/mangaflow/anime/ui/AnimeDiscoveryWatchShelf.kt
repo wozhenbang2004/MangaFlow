@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
@@ -65,6 +66,7 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -98,18 +100,28 @@ internal fun AnimeHomeChoice(title: String, labels: List<String>, selected: Int,
 
 /** The public grid and the private shelves share navigation, never their scroll or data source. */
 @Composable
-internal fun AnimeHomeShelves(shelf: AnimeHomeShelf, picksEnabled: Boolean, active: Boolean,
+internal fun AnimeHomeShelves(shelf: AnimeHomeShelf, picksEnabled: Boolean, active: Boolean, backdrop: HazeState,
     onSelect: (AnimeHomeShelf) -> Unit, onOpenFollowed: () -> Unit) {
     val shelves = remember(picksEnabled) { AnimeHomeShelf.entries.filter { picksEnabled || it != AnimeHomeShelf.PICKS } }
+    val full = remember(shelves) { shelves.map { it.title } }
+    val compact = remember(shelves) { shelves.map { if (it == AnimeHomeShelf.WATCH) "续看" else it.title } }
+    val selected = shelves.indexOf(shelf).coerceAtLeast(0)
+    val pixels = rememberTabLabelPixels(full + compact + "我的追番", 14.sp, FontWeight.SemiBold, FontWeight.Medium)
+    val density = LocalDensity.current
+    val cells = remember(pixels, density) { with(density) { pixels.map { maxOf(44.dp, it.toDp() + 12.dp) } } }
+    val fullWidth = cells.take(full.size).fold(0.dp) { sum, cell -> sum + cell }
+    val compactWidth = cells.drop(full.size).take(compact.size).fold(0.dp) { sum, cell -> sum + cell }
+    val choose: (Int) -> Unit = { if (active) onSelect(shelves[it]) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val iconOnly = maxWidth < (if (picksEnabled) 348.dp else 258.dp) * scale
-        val compact = maxWidth < 298.dp * scale
-        val titles = shelves.map { if (compact && it == AnimeHomeShelf.WATCH) "续看" else it.title }
+        val iconOnly = maxWidth < fullWidth + cells.last() + 44.dp
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            CollectionTabs(titles, shelves.indexOf(shelf).coerceAtLeast(0), { onSelect(shelves[it]) },
-                Modifier.weight(1f), enabled = active, descriptions = shelves.map { it.title })
+            BoxWithConstraints(Modifier.weight(1f)) {
+                if (maxWidth < compactWidth)
+                    AnimeHomeChoice(compact[selected], full, selected, active, backdrop, onSelect = choose)
+                else CollectionTabs(if (maxWidth < fullWidth) compact else full, selected, choose,
+                    enabled = active, descriptions = full)
+            }
             if (iconOnly) {
                 MotionIconButton(onOpenFollowed, Modifier.size(44.dp), enabled = active, tooltip = "我的追番") {
                     Icon(Icons.Outlined.Bookmarks, "我的追番", Modifier.size(20.dp))

@@ -405,8 +405,9 @@ private fun findExteriorNavigationPlacement(owner: Window, fontScale: Float): Ex
     val collapsedWidth = exteriorTriggerWidth(fontScale)
     val preferredWidth = collapsedWidth + 68 + (535 * fontScale).roundToInt()
     val availableWidth = minOf(preferredWidth, right - x)
-    // Keep room for a scrollable section and a dedicated settings target.
-    val minimumExpandedWidth = collapsedWidth + 174
+    // The open strip must fit five whole destinations plus the reserved update
+    // and settings actions. Otherwise use the existing in-window Kayo menu.
+    val minimumExpandedWidth = collapsedWidth + 5 * 44 + 44 + 52 + 12
     val height = 56
     val gap = 2
     if (availableWidth < minimumExpandedWidth) return null

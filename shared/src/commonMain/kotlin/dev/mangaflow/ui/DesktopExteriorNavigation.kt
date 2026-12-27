@@ -32,6 +32,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.foundation.focusable
@@ -209,8 +210,8 @@ internal fun DesktopExteriorNavigation(
             }
         }
     }
-    // Drag from the mark to a visible destination. Use actual clipped positions after
-    // horizontal scrolling, font scaling and per-monitor density changes.
+    // Drag from the mark to a visible destination. Use actual positions after
+    // title compaction, font scaling and per-monitor density changes.
     val anchorOrigin = remember { mutableStateOf(Offset.Zero) }
     val gesture = if (access.touchExploration) Modifier else Modifier.pointerInput(targets) {
         awaitEachGesture {
@@ -283,7 +284,7 @@ internal fun DesktopExteriorNavigation(
                     val area = Size(visibleWidth, size.height)
                     drawRoundRect(face, size = area, cornerRadius = corners)
                     drawRoundRect(rim, size = area, cornerRadius = corners, style = stroke)
-                    drawContent()
+                    clipRect(right = visibleWidth) { this@onDrawWithContent.drawContent() }
                 }
             }, verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.width(anchor).fillMaxHeight()
@@ -335,21 +336,44 @@ internal fun DesktopExteriorNavigation(
                 // A check can finish while the pointer is crossing the strip. Freeze all hit
                 // regions for this opening and expose a newly arrived offer on the next one.
                 val updateSlot = remember(targets) { update != null }
-                val names = dev.mangaflow.ui.motion.rememberTabLabelPixels(zones.map { it.title }, 13.sp,
-                    FontWeight.Bold, FontWeight.Medium)
-                val titleWidth = with(LocalDensity.current) { (names.maxOrNull() ?: 0f).toDp() }
-                val minWidth = maxOf(48.dp, titleWidth + 38.dp) * zones.size
-                SectionTabViewport(index, zones.size, minWidth,
-                    Modifier.weight(1f).padding(horizontal = 5.dp), interactive, centerSelection = true) { width ->
-                    Row(Modifier.width(width), verticalAlignment = Alignment.CenterVertically) {
+                // The AWT surface never needs a scroll owner. Defer decoration before
+                // shortening a caption, and keep the complete target name for assistive input.
+                val titles = zones.map { it.title }
+                val shortNames = zones.map { it.shortTitle() }
+                val names = rememberTabLabelPixels(titles, 13.sp, FontWeight.Bold, FontWeight.Medium)
+                val brief = rememberTabLabelPixels(shortNames, 13.sp, FontWeight.Bold, FontWeight.Medium)
+                val density = LocalDensity.current
+                BoxWithConstraints(Modifier.weight(1f).padding(horizontal = 5.dp)) {
+                    val room = maxWidth
+                    val longCells = remember(names, density) { with(density) {
+                        names.map { maxOf(44.dp, it.toDp() + 40.dp) }
+                    } }
+                    val shortCells = remember(brief, density) { with(density) {
+                        brief.map { maxOf(44.dp, it.toDp() + 12.dp) }
+                    } }
+                    val natural = longCells.fold(0.dp) { sum, cell -> sum + cell }
+                    val minimum = shortCells.fold(0.dp) { sum, cell -> sum + cell }
+                    val full = room >= natural
+                    val iconsOnly = !full && room < minimum
+                    val extra = (room - if (full) natural else minimum).coerceAtLeast(0.dp) / zones.size.coerceAtLeast(1)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         zones.forEachIndexed { i, zone ->
                             val reveal = Modifier.graphicsLayer {
                                 val edge = (i + 1f) / (zones.size + .55f)
                                 alpha = ((travel.value - edge * .87f) * 6f).coerceIn(0f, 1f)
                             }
+                            val width = when {
+                                iconsOnly -> 1f
+                                full -> (longCells[i] + extra).value
+                                else -> (shortCells[i] + extra).value
+                            }
                             ExteriorDestination(zone, interactive, motion, dragged == i,
-                                Modifier.weight(1f).focusRequester(tabs[i]).then(reveal).onGloballyPositioned {
+                                Modifier.weight(width).focusRequester(tabs[i]).then(reveal).onGloballyPositioned {
                                     targets[i] = it.boundsInRoot()
+                                }, glyph = full || iconsOnly, caption = when {
+                                    iconsOnly -> null
+                                    full -> titles[i]
+                                    else -> shortNames[i]
                                 }) { select.value(i) }
                         }
                     }
@@ -357,16 +381,16 @@ internal fun DesktopExteriorNavigation(
                 Spacer(divider)
                 if (updateSlot) {
                     val slot = zones.size + 1
-                    if (update == null) Spacer(Modifier.width(40.dp)) else {
+                    if (update == null) Spacer(Modifier.width(44.dp)) else {
                         DisposableEffect(targets, slot) { onDispose { targets.remove(slot) } }
                         ExteriorDestination(null, interactive, motion, dragged == slot,
-                            Modifier.width(40.dp).then(visible).onGloballyPositioned {
+                            Modifier.width(44.dp).then(visible).onGloballyPositioned {
                                 targets[slot] = it.boundsInRoot()
                             }, update = update) { select.value(slot) }
                     }
                 }
                 ExteriorDestination(null, interactive, motion, dragged == zones.size,
-                    Modifier.padding(horizontal = 4.dp).width(40.dp).then(visible).onGloballyPositioned {
+                    Modifier.padding(horizontal = 4.dp).width(44.dp).then(visible).onGloballyPositioned {
                         targets[zones.size] = it.boundsInRoot()
                     }) { select.value(zones.size) }
             }
@@ -374,9 +398,17 @@ internal fun DesktopExteriorNavigation(
     }
 }
 
+private fun DesktopZone.shortTitle(): String = when (zoneNumber(icon)) {
+    3 -> "游戏"
+    4 -> "小说"
+    else -> if (title == "成人漫画") "成人" else title
+}
+
 @Composable
 private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Boolean, dragged: Boolean,
-    modifier: Modifier, update: UpdateShortcut? = null, onOpen: () -> Unit) {
+    modifier: Modifier, update: UpdateShortcut? = null, glyph: Boolean = true, caption: String? = null,
+    onOpen: () -> Unit,
+) {
     val source = remember { MutableInteractionSource() }
     val hovered by source.collectIsHoveredAsState()
     val focus = motionFocusVisible(source.collectIsFocusedAsState().value)
@@ -393,39 +425,43 @@ private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Bo
         else -> 0f
     }, if (motion) tween(105) else snap(), label = "destination-emphasis")
     val shape = RoundedCornerShape(10.dp)
-    Row(modifier.height(38.dp).motionInputGate(enabled)
+    Row(modifier.height(44.dp).motionInputGate(enabled)
         .semantics {
             if (zone == null) contentDescription = update?.description ?: "设置" else {
                 selected = chosen
+                contentDescription = zone.title
                 if (shortcuts) zoneNumber(zone.icon)?.let { stateDescription = "快捷键 $it" }
             }
         }
         .personaContact(enabled && !chosen)
         .clickable(enabled = enabled, interactionSource = source, indication = null,
             role = if (zone == null) Role.Button else Role.Tab, onClick = onOpen)
+        .padding(vertical = 3.dp)
         .drawWithContent {
             if (chosen) drawRoundRect(accent.copy(alpha = if (contrast) .12f else .08f),
                 cornerRadius = CornerRadius(10.dp.toPx()))
             drawRoundRect(fill, alpha = emphasis.value, cornerRadius = CornerRadius(10.dp.toPx()))
             drawContent()
-            if (chosen && contrast) {
-                val line = minOf(size.width * .32f, 22.dp.toPx())
-                val h = 3.dp.toPx()
-                drawRoundRect(accent, Offset((size.width - line) / 2f, size.height - h), Size(line, h),
-                    cornerRadius = CornerRadius(h / 2f))
-            }
         }
+        .then(if (chosen && contrast && !focus && !dragged) Modifier.border(1.5.dp, accent, shape) else Modifier)
         .then(if (focus || dragged) Modifier.border(1.5.dp, colors.primary, shape) else Modifier)
         .motionPress(source, enabled, feedbackInk = ink),
         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-        if (update == null) ZoneGlyph(zone?.icon ?: Icons.Outlined.Settings, active, motion, if (chosen) accent else ink)
-        else Box(contentAlignment = Alignment.Center) {
-            ZoneGlyph(update.icon, active, motion, accent)
-            DesktopIconTooltip(update.description, source, enabled)
+        if (glyph) Box(contentAlignment = Alignment.Center) {
+            ZoneGlyph(update?.icon ?: zone?.icon ?: Icons.Outlined.Settings, active, motion,
+                if (chosen || update != null) accent else ink)
+            val help = when {
+                update != null -> update.description
+                zone == null -> "设置"
+                caption == null -> zone.title
+                else -> null
+            }
+            DesktopIconTooltip(help, source, enabled, iconEngaged = active)
         }
-        if (zone != null) {
-            Spacer(Modifier.width(6.dp))
-            Text(zone.title, color = if (chosen) accent else ink, fontSize = 13.sp, fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium,
+        if (zone != null && caption != null) {
+            if (glyph) Spacer(Modifier.width(6.dp))
+            Text(caption, Modifier.clearAndSetSemantics { }, color = if (chosen) accent else ink, fontSize = 13.sp,
+                fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }

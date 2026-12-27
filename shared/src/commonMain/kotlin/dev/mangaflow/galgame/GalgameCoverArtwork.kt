@@ -124,7 +124,7 @@ internal class GalCoverState(val images: GalCoverImages, wide: Boolean) {
 internal fun GalCoverPicture(
     state: GalCoverState, title: String, modifier: Modifier = Modifier, credit: String = "",
     miniature: Boolean = false, contentScale: ContentScale = MediaJacketScale, cacheOnly: Boolean = false,
-    active: Boolean = true,
+    active: Boolean = true, discoveryPreview: Boolean = false,
 ) {
     val url = state.source
     if (url == null) {
@@ -150,7 +150,8 @@ internal fun GalCoverPicture(
             modifier = modifier.fillMaxSize(),
             onSuccess = { result ->
                 val image = result.result.image
-                state.accept(url, revision, result.painter, image.width, image.height)
+                state.accept(url, revision, result.painter, image.width, image.height,
+                    detailImage = image.takeIf { discoveryPreview })
             },
             onError = { state.reject(url, revision) })
     }
