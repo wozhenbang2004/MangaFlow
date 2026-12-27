@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.mangaflow.ui.GameAgendaInfo
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -43,6 +44,8 @@ internal fun GalLocalOverview(
     locationIssue: String?,
     onlineEnabled: Boolean,
     catalogSource: GalSource?,
+    release: GameAgendaInfo?,
+    onRelease: () -> Unit,
     onCatalog: () -> Unit,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
@@ -68,7 +71,11 @@ internal fun GalLocalOverview(
         dismissEnabled = !busy && !savingRecord && !showProfile, maximumWidth = 920.dp,
         supportingContent = {
             Text("记录与攻略", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+            if (release != null) Text(release.summary, style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
             GalLibraryRecordControls(game, library, record, enabled = !busy && !showProfile) {
+                if (release != null && release.work.source != catalogSource) MotionTextButton(onClick = onRelease,
+                    enabled = enabled && !confirm) { Text("查看${release.work.source.title}发售资料") }
                 if (catalogSource != null) MotionTextButton(onClick = onCatalog, enabled = enabled && !confirm) {
                     Text("查看${catalogSource.title}资料")
                 }

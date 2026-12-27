@@ -235,6 +235,7 @@ internal fun NovelDetailPane(
     onResume: () -> Unit,
     directoryChapter: String?,
     matchedChapter: String? = null,
+    noticeChapter: String? = null,
     onDirectoryLocated: () -> Unit,
     onDownload: (NovelChapter) -> Unit,
     onSave: () -> Unit,
@@ -939,7 +940,11 @@ internal fun NovelDetailPane(
                                     searchTerm = query.trim(), position = chapterPositions[chapter.id],
                                     modifier = Modifier.sceneArrival(if (index < 8) arrival else null, 4 + index / 3, 9.dp),
                                     recent = checkpoint?.takeIf { it.volumeId == openVolume && it.chapter.id == chapter.id },
-                                    matched = chapter.id == matchedChapter,
+                                    landing = when (chapter.id) {
+                                        matchedChapter -> "跨源定位"
+                                        noticeChapter -> "追更定位"
+                                        else -> null
+                                    },
                                     localEdition = localEdition,
                                     marks = volumeMarks[chapter.id].orEmpty(), backdrop = backdrop, active = active && records != null,
                                     onOpenMark = { mark ->
@@ -1493,7 +1498,7 @@ private fun NovelChapterRow(
     position: NovelCheckpoint?,
     marks: List<NovelBookmark>, backdrop: HazeState, active: Boolean, onOpenMark: (NovelBookmark) -> Unit,
     recent: NovelCheckpoint?,
-    matched: Boolean,
+    landing: String?,
     localEdition: Boolean,
     onRead: () -> Unit,
     onResume: () -> Unit,
@@ -1523,12 +1528,12 @@ private fun NovelChapterRow(
         else -> null
     }
     val note = if (transfer != null && location != null) "$location · $transfer" else transfer ?: location
-    val status = listOfNotNull("跨源定位".takeIf { matched }, note, separate?.let { "本章记录 · ${it.paragraphPosition()}" },
+    val status = listOfNotNull(landing, note, separate?.let { "本章记录 · ${it.paragraphPosition()}" },
         "${marks.size} 枚书签".takeIf { marks.isNotEmpty() }).joinToString(" · ").takeIf { it.isNotBlank() }
     val hovered by interaction.collectIsHoveredAsState()
     val highlight = when {
         isCurrent -> colors.primary.copy(alpha = .12f)
-        matched -> colors.tertiary.copy(alpha = .12f)
+        landing != null -> colors.tertiary.copy(alpha = .12f)
         readable && hovered -> colors.primary.copy(alpha = .055f)
         else -> colors.onSurface.copy(alpha = .032f)
     }

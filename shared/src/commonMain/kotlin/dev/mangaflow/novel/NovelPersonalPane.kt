@@ -97,6 +97,7 @@ internal fun NovelPersonalPane(
     val arrival = rememberSceneArrival(tab, active)
     val terms = remember(query) { readingTerms(query.orEmpty()) }
     val hasUpdates = remember(library.following, localSourceId) { library.following.any { it.sourceId != localSourceId } }
+    val checking = remember(following, library.following) { following.any { it.key in library.following && it.value.checking } }
     val canImport = active && !imports.busy && libraryReady && !library.readUnavailable
     val clear = { onQuery(null) }
     KeepSearchSceneStable(active && query != null)
@@ -116,8 +117,9 @@ internal fun NovelPersonalPane(
                     Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT，可多选")
                 }
                 if (hasUpdates) MotionIconButton(onClick = onCheckFollowing,
-                    modifier = Modifier.size(44.dp), tooltip = "检查全部追更", glyphMotion = GlyphMotion.Rotate) {
-                    Icon(Icons.Outlined.Refresh, "检查全部追更")
+                    enabled = active && !checking && libraryReady && !library.readUnavailable,
+                    modifier = Modifier.size(44.dp), tooltip = "联网检查全部追更", glyphMotion = GlyphMotion.Rotate) {
+                    Icon(Icons.Outlined.Refresh, if (checking) "正在检查追更" else "联网检查全部追更")
                 }
                 MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp), tooltip = "轻小说书架工具") {
                     Icon(Icons.Outlined.MoreVert, "轻小说书架工具")

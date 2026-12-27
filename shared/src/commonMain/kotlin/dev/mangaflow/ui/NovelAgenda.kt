@@ -3,22 +3,27 @@ package dev.mangaflow.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import dev.mangaflow.MangaViewModel
-import dev.mangaflow.data.hexString
-import dev.mangaflow.novel.NovelBook
+import dev.mangaflow.novel.MAX_NOVEL_NOTICES
+import dev.mangaflow.novel.NOVEL_NOTICE_LIFETIME
 import dev.mangaflow.novel.NovelBookKey
+import dev.mangaflow.novel.NovelCheckpoint
 import dev.mangaflow.novel.NovelFollowResult
 import dev.mangaflow.novel.NovelLibraryState
+import dev.mangaflow.novel.NovelReadingLocation
 import dev.mangaflow.novel.NovelServices
-import dev.mangaflow.novel.homeResumeKey
+import dev.mangaflow.novel.agendaIdentity
+import dev.mangaflow.novel.location
+import dev.mangaflow.novel.novelNoticeLabel
+import dev.mangaflow.novel.paragraphPosition
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.applicationContext
-import dev.mangaflow.platform.monotonicTimeMillis
-import dev.mangaflow.platform.sha256
+import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.platform.localDateAt
@@ -31,151 +36,129 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private val novelAgendaWriter = Mutex()
 private const val NOVEL_NOTICES = "chapter_changes"
-private const val NOVEL_HISTORY_MS = 366L * 86_400_000
+private val legacyFingerprint = Regex("[a-f0-9]{64}")
 
-private data class NovelNotice(val book: String, val chapter: String, val at: Long, val label: String) {
+// The old title-only journal has no trustworthy volume or chapter id. Keep
+// those dates as links to the book, without guessing a chapter from its title.
+private data class LegacyNotice(val book: String, val chapter: String, val at: Long, val label: String) {
     fun encode() = "$book|$chapter|$at|$label"
 }
 
-private fun String.novelAgendaHash() = sha256(encodeToByteArray()).hexString()
-
-private fun NovelBook.agendaIdentity(): String =
-    "${remoteUuid.length}:$remoteUuid${key.homeResumeKey()}".novelAgendaHash()
-
-private fun String.chapterLabel() = trim().take(96).filterNot(Char::isISOControl)
-    .takeUnless { it.isBlank() || "://" in it } ?: "最新章节有变化"
-
-private fun decodeNovelNotice(value: String, now: Long): NovelNotice? {
-    val fields = value.split('|', limit = 4)
-    if (fields.size != 4 || fields[0].length != 64 || fields[1].length != 64) return null
-    val at = fields[2].toLongOrNull()?.takeIf { it > 0L && now - it <= NOVEL_HISTORY_MS } ?: return null
-    return NovelNotice(fields[0], fields[1], at, fields[3].chapterLabel())
-}
-
-private fun NovelServices.trackedBooks(snapshot: NovelLibraryState): List<NovelBook> =
-    snapshot.saved.filter { it.key in snapshot.following && it.sourceId != local.id }
-
-// refreshFollowing checks the whole shelf. Never silently widen a request from a
-// restricted view, even if the shelf changed after the refresh button was drawn.
-private fun NovelServices.canCheckAgenda(books: List<NovelBook>, owners: Map<NovelBookKey, String>): Boolean {
-    val onlineIds = online.mapTo(mutableSetOf()) { it.id }
-    return books.isNotEmpty() && books.all { it.key in owners && it.sourceId in onlineIds }
-}
-
-private fun NovelFollowResult.discoveredAt(now: Long, clock: Long): Long? {
-    if (checking || problem != null || !updated) return null
-    // The service's freshness clock is monotonic. Only its elapsed age can be
-    // subtracted from the wall clock, and only a completed observation has an age.
-    val elapsed = clock - (checkedAt ?: return null)
-    return (now - elapsed).takeIf { elapsed in 0L..NOVEL_HISTORY_MS && it > 0L }
+private suspend fun legacyNotices(
+    context: PlatformContext, services: NovelServices,
+): Map<String, List<LegacyNotice>> = withContext(Dispatchers.IO) {
+    novelAgendaWriter.withLock {
+        val snapshot = services.library.state.value
+        if (snapshot.readUnavailable) return@withLock emptyMap()
+        val storage = preferences(context, "novel_agenda_v1")
+        val saved = storage.getStringSet(NOVEL_NOTICES, emptySet()).orEmpty()
+        if (saved.isEmpty()) return@withLock emptyMap()
+        val now = wallTimeMillis()
+        val owners = snapshot.saved.filter { it.key in snapshot.following }.mapTo(mutableSetOf()) { it.agendaIdentity() }
+        val journal = saved.mapNotNull { value ->
+            val parts = value.split('|', limit = 4)
+            if (parts.size != 4 || parts[0] !in owners || !legacyFingerprint.matches(parts[1])) return@mapNotNull null
+            val at = parts[2].toLongOrNull()?.takeIf { it in 1L..253_402_300_799_999L &&
+                now - it <= NOVEL_NOTICE_LIFETIME } ?: return@mapNotNull null
+            LegacyNotice(parts[0], parts[1], at, parts[3].novelNoticeLabel())
+        }.sortedBy { it.at }.distinctBy { it.book to it.chapter }.asReversed()
+            .groupBy { it.book }.mapValues { it.value.take(MAX_NOVEL_NOTICES) }
+        val retained = journal.values.flatten().mapTo(mutableSetOf()) { it.encode() }
+        currentCoroutineContext().ensureActive()
+        if (saved != retained && services.library.state.value === snapshot) {
+            check(storage.edit().putStringSet(NOVEL_NOTICES, retained).commit())
+        }
+        journal
+    }
 }
 
 private suspend fun novelAgendaSnapshot(
-    context: PlatformContext, services: NovelServices, owners: Map<NovelBookKey, String>,
-): AgendaPart = withContext(Dispatchers.IO) {
-    novelAgendaWriter.withLock {
-        val shelf = services.library.state.value
-        if (shelf.readUnavailable) return@withLock AgendaPart(message = "书架暂不可用", readFailed = true)
-        val checks = services.following.value
-        val books = services.trackedBooks(shelf)
-        val complete = services.canCheckAgenda(books, owners)
-        val now = wallTimeMillis()
-        val clock = monotonicTimeMillis()
-        val storage = preferences(context, "novel_agenda_v1")
-        val saved = storage.getStringSet(NOVEL_NOTICES, emptySet()).orEmpty()
-        val journal = saved.mapNotNull { decodeNovelNotice(it, now) }.groupBy { it.book }
-        val retained = mutableSetOf<String>()
-        val events = mutableListOf<AgendaEvent>()
-        var tracking = 0
-        var checking = false
-        var failed = 0
-        var checked = 0
-        for (book in books) {
-            currentCoroutineContext().ensureActive()
-            val id = book.agendaIdentity()
-            val owner = owners[book.key]
-            if (owner == null) {
-                journal[id]?.forEach { retained.add(it.encode()) }
-                continue
-            }
-            tracking++
-            val check = checks[book.key]?.takeIf { it.observed === book }
-            if (check?.checking == true) checking = true
-            if (check?.problem != null) failed++
-            if (check?.checkedAt != null) checked++
-            val history = journal[id].orEmpty().associateBy { it.chapter }.toMutableMap()
-            val latest = book.latest.trim().takeIf { it.isNotEmpty() }?.novelAgendaHash()
-            val discovered = check?.discoveredAt(now, clock)
-            // No baseline alert. The existing follow service owns detection and
-            // acknowledgement. Re-checks or acknowledgement never re-date a chapter.
-            if (latest != null && discovered != null && latest !in history) {
-                history[latest] = NovelNotice(id, latest, discovered, book.latest.chapterLabel())
-            }
-            val source = services.label(book.sourceId)
-            for (notice in history.values.sortedByDescending { it.at }.take(32)) {
-                val pending = check?.updated == true && latest == notice.chapter
-                val status = if (pending) "本机检查发现 · 待查看" else "本机曾检查到变化"
-                retained.add(notice.encode())
-                // Clock rollback may temporarily hide a real observation. Keep its timestamp.
-                if (notice.at > now) continue
-                events += AgendaEvent("novel:$id:${notice.chapter}", owner, localDateAt(notice.at),
-                    notice.label, AgendaType.UPDATE, "$source · $status")
-            }
+    services: NovelServices, owners: Map<NovelBookKey, String>, shelf: NovelLibraryState,
+    checks: Map<NovelBookKey, NovelFollowResult>, legacy: Map<String, List<LegacyNotice>>,
+): AgendaPart = withContext(Dispatchers.Default) {
+    if (shelf.readUnavailable) return@withContext AgendaPart(message = "书架暂不可用", readFailed = true)
+    val now = wallTimeMillis()
+    val online = services.online.mapTo(mutableSetOf()) { it.id }
+    val books = shelf.saved.filter { it.key in shelf.following && it.key in owners && it.sourceId in online }
+    val allowed = books.mapTo(mutableSetOf()) { it.key }
+    val errors = mutableMapOf<NovelBookKey, NovelFollowResult>()
+    val events = mutableListOf<AgendaEvent>()
+    val locations = buildSet<NovelReadingLocation> {
+        for (book in books) shelf.followHistory[book.key]?.notices?.forEach {
+            add(NovelReadingLocation(book.key, it.volumeId, it.chapterId))
         }
+    }
+    // An exact recent branch takes precedence over chapter history, just as
+    // it does in the reader. Avoid indexing unrelated books and old chapters.
+    val positions: Map<NovelReadingLocation, NovelCheckpoint> = if (locations.isEmpty()) emptyMap() else buildMap {
+        for (point in shelf.chapterProgress) if (point.location in locations) put(point.location, point)
+        for (point in shelf.progress) if (point.location in locations) put(point.location, point)
+    }
+    var remaining = 0
+    var checked = 0
+    var pending = 0
+    var newest = 0L
+    for (book in books) {
         currentCoroutineContext().ensureActive()
-        val changed = retained != saved && shelf === services.library.state.value &&
-            checks === services.following.value
-        val savedOk = !changed || storage.edit().putStringSet(NOVEL_NOTICES, retained).commit()
-        val message = when {
-            !savedOk -> "未能保存本机追更记录"
-            checking -> "正在核对书架最新章"
-            failed > 0 -> "仅重试失败的 $failed 部，保留已有记录"
-            tracking == 0 -> null
-            !complete -> "可见书源有变化，请在书架核对追更范围"
-            checked == 0 -> "按本机发现日期记录最新章变化"
-            else -> "已检查 $checked 部 · 以本机发现日期为准"
+        val owner = owners.getValue(book.key)
+        val check = checks[book.key]?.takeIf { it.observed === book }
+        if (check?.checking == true) remaining++
+        if (check?.problem != null) errors[book.key] = check
+        val history = shelf.followHistory[book.key]
+        if (history != null && history.latest.at <= now) {
+            checked++
+            newest = maxOf(newest, history.latest.at)
         }
-        AgendaPart(events, tracking, checking, message, failed)
-    }
-}
-
-private fun refreshNovelAgenda(
-    model: MangaViewModel, context: PlatformContext, services: NovelServices, owners: Map<NovelBookKey, String>,
-) {
-    val current = services.library.state.value
-    val books = services.trackedBooks(current)
-    if (current.readUnavailable || !services.canCheckAgenda(books, owners) ||
-        books.any { services.following.value[it.key]?.checking == true }) return
-    val checks = services.following.value
-    val retry = books.mapNotNull { book ->
-        checks[book.key]?.takeIf { it.problem != null && it.observed === book }?.let { book.key to it }
-    }.toMap()
-    if (retry.isEmpty()) services.refreshFollowing(force = true)
-    else services.refreshFollowing(retry = retry)
-    // The shelf owns its checks. Finish recording this batch even when the
-    // calendar closes while its requests are in flight. Never wait on later checks.
-    val started = services.following.value
-    val batch = books.mapNotNull { started[it.key]?.request }.toSet()
-    model.services.scope.launch(Dispatchers.IO) {
-        try {
-            services.following.first { rows ->
-                rows.values.none { row -> row.request != null && row.request in batch }
+        if (history?.notices.isNullOrEmpty() && legacy.isEmpty()) continue
+        val id = book.agendaIdentity()
+        val source = services.label(book.sourceId)
+        val latestUnseen = history?.pendingNotice()
+        var slots = MAX_NOVEL_NOTICES
+        for (notice in history?.notices.orEmpty()) {
+            if (now - notice.at !in 0L..NOVEL_NOTICE_LIFETIME) continue
+            val point = positions[NovelReadingLocation(book.key, notice.volumeId, notice.chapterId)]
+                ?.takeIf { it.book.remoteUuid.isBlank() || book.remoteUuid.isBlank() || it.book.remoteUuid == book.remoteUuid }
+            val unseen = latestUnseen == notice
+            if (unseen) pending++
+            val status = when {
+                point != null && notice.matches(point.chapter) -> "读到" + point.paragraphPosition()
+                unseen -> "待查看"
+                else -> "目录更新"
             }
-            novelAgendaSnapshot(context, services, owners)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // The next foreground read can recover the live observations.
+            events += AgendaEvent(notice.eventKey(id), owner, localDateAt(notice.at),
+                notice.volume + " · " + notice.title, AgendaType.UPDATE, "$source · $status · 本机发现")
+            slots--
+        }
+        for (notice in legacy[id].orEmpty()) {
+            if (slots <= 0) break
+            if (notice.at > now) continue
+            events += AgendaEvent("novel:$id:${notice.chapter}", owner, localDateAt(notice.at),
+                notice.label, AgendaType.UPDATE, "$source · 旧版记录 · 查看目录")
+            slots--
         }
     }
+    val message = when {
+        remaining > 0 -> "正在核对末卷 · 剩余 $remaining 部" + if (errors.isNotEmpty()) " · 失败 ${errors.size} 部" else ""
+        errors.isNotEmpty() -> "${errors.size} 部待重试，已保留上次记录" +
+            (errors.values.mapNotNull { it.problem }.distinct().singleOrNull()?.let { " · $it" } ?: "")
+        books.isEmpty() -> null
+        checked == 0 -> "首次检查记录末卷与末章，之后按本机发现日期提醒"
+        else -> listOfNotNull("已核对 $checked/${books.size} 部", if (pending > 0) "$pending 部待查看" else null,
+            "最近 " + formatInstantMillis(newest, "MM-dd HH:mm")).joinToString(" · ")
+    }
+    // Freeze the exact subset and failed attempts shown. A changed, hidden or
+    // newly followed book can never enter this operation via a late callback.
+    val refresh: (() -> Unit)? = if (books.isEmpty() || remaining > 0) null else ({
+        services.refreshFollowing(shelf, errors.takeIf { it.isNotEmpty() }, allowed)
+    })
+    AgendaPart(events, books.size, remaining > 0, message, errors.size, refresh)
 }
 
 @Composable
@@ -191,28 +174,31 @@ internal fun rememberNovelAgenda(model: MangaViewModel, entries: List<TodayEntry
     val context = applicationContext(LocalMangaContext.current)
     val day = localToday()
     var result by remember(context, model, owners, day) { mutableStateOf(readingAgenda("正在读取小说书架")) }
-    LaunchedEffect(context, model, owners, day) {
+    var retry by remember(context, model, owners, day) { mutableIntStateOf(0) }
+    LaunchedEffect(context, model, owners, day, retry) {
+        if (retry > 0) result = result.copy(checking = true, reading = true,
+            refresh = null, message = "正在重新读取追更记录")
         try {
             val services = withContext(Dispatchers.IO) { model.services.novels }
             services.library.awaitLoaded()
-            combine(services.library.state, services.following) { _, _ -> Unit }.conflate().collect {
-                val shelf = services.library.state.value
-                val allowed = !shelf.readUnavailable && services.canCheckAgenda(services.trackedBooks(shelf), owners)
-                val snapshot = try {
-                    novelAgendaSnapshot(context, services, owners)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    AgendaPart(message = "未能读取本机追更记录，请检查存储空间", readFailed = true)
-                }
-                result = if (!allowed) snapshot else snapshot.copy(refresh = {
-                    refreshNovelAgenda(model, context, services, owners)
-                })
+            val legacy = try {
+                legacyNotices(context, services)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
             }
+            combine(services.displayLibrary, services.following) { shelf, checks -> shelf to checks }
+                .flowOn(Dispatchers.Default).conflate().collect { (shelf, checks) ->
+                    val part = novelAgendaSnapshot(services, owners, shelf, checks, legacy.orEmpty())
+                    result = if (legacy == null && !part.readFailed) part.copy(readFailed = true,
+                        refresh = { retry++ }, message = "旧版记录未能读取，已保留新版追更") else part
+                }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            result = result.copy(checking = false, reading = false, readFailed = true, message = "暂时无法读取本机追更记录")
+            result = result.copy(checking = false, reading = false, readFailed = true, refresh = { retry++ },
+                message = "暂时无法读取本机追更记录")
         }
     }
     return result

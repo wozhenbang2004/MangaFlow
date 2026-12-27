@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import dev.mangaflow.MangaViewModel
+import dev.mangaflow.anime.AnimeDetail
 import dev.mangaflow.anime.AnimeEpisode
 import dev.mangaflow.anime.AnimeEpisodeKind
 import dev.mangaflow.anime.AnimeLibraryEntry
@@ -17,26 +18,35 @@ import dev.mangaflow.anime.animeBangumiReferenceId
 import dev.mangaflow.anime.animeMetadataSubjectsMatch
 import dev.mangaflow.anime.canonicalBangumiId
 import dev.mangaflow.anime.sources.AnimeMetadataRepository
+import dev.mangaflow.anime.sources.AnimeScheduleDirectory
 import dev.mangaflow.anime.sources.BANGUMI_PROVIDER
 import dev.mangaflow.anime.ui.animeEpisodeLabel
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.DownloadCategory
+import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.wallTimeMillis
-import dev.mangaflow.ui.platform.localDateAt
 import dev.mangaflow.ui.platform.localToday
+import dev.mangaflow.ui.platform.minusDays
+import dev.mangaflow.ui.platform.plusDays
+import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Instant
 
 private fun AnimeLibraryEntry.activeFollow() =
     followed && (status == AnimeWatchStatus.WATCHING || status == AnimeWatchStatus.WISH)
@@ -55,169 +65,262 @@ private fun AnimeLibraryEntry.scheduleSubject(): AnimeSubject? {
     }
 }
 
-private data class AnimeSchedule(
-    val owner: String, val follow: AnimeLibraryEntry, val reference: AnimeSubject,
+/** The calendar may reveal a row, never authorize playback or a title/number-based match. */
+internal data class AnimeAgendaTarget(val subjectId: String, val referenceId: String, val episodeId: String) {
+    fun accepts(entry: AnimeLibraryEntry): Boolean = entry.subject.id == subjectId && entry.activeFollow() &&
+        entry.scheduleSubject()?.id == referenceId && animeBangumiReferenceId(episodeId) != null
+
+    fun locate(detail: AnimeDetail): AnimeEpisode? {
+        if (detail.subject.id != subjectId || animeBangumiReferenceId(referenceId) == null ||
+            animeBangumiReferenceId(episodeId) == null) return null
+        if (subjectId == referenceId && detail.subject.canonicalBangumiId() == null) return null
+        if (subjectId != referenceId && detail.metadataSubject?.id?.let { it != referenceId } == true) return null
+        return detail.episodes.singleOrNull { it.bangumiKey(subjectId, referenceId) == episodeId }
+    }
+}
+
+private fun AnimeEpisode.bangumiKey(owner: String, reference: String): String? {
+    if (subjectId != owner || kind != AnimeEpisodeKind.MAIN) return null
+    val key = if (owner == reference) id else metadataEpisodeId?.takeIf { metadataSubjectId == reference }
+    return key?.takeIf { animeBangumiReferenceId(it) != null }
+}
+
+private data class Airing(val id: String, val day: LocalDate, val label: String)
+private data class Schedule(val rows: List<Airing>, val fresh: Boolean)
+
+private fun AnimeEpisode.airing(key: String): Airing? {
+    val date = airDate?.trim()?.takeIf { it.length == 10 } ?: return null
+    // Bangumi supplies a calendar date. Only a user's viewing instant needs a time zone.
+    val day = runCatching { LocalDate.parse(date) }.getOrNull()?.takeIf { it.year > 0 } ?: return null
+    return Airing(key, day, animeEpisodeLabel(this))
+}
+
+private fun AnimeScheduleDirectory.schedule(id: String): Schedule = Schedule(
+    episodes.mapNotNull { episode -> episode.bangumiKey(id, id)?.let { episode.airing(it) } }, fresh,
 )
 
-private fun AnimeSchedule.events(complete: List<AnimeEpisode>?, today: LocalDate): List<AgendaEvent> {
-    // Linked catalogues own their progress under local IDs, even after a metadata refresh.
-    // A native episode without an exact mapping can contribute no completion or unread claim.
-    val primary = follow.subject.id == reference.id
-    val local = follow.catalogDetail?.takeIf { it.subject.id == follow.subject.id }
-        ?.episodes.orEmpty().filter {
-            it.subjectId == follow.subject.id && it.metadataSubjectId == reference.id &&
-                it.kind == AnimeEpisodeKind.MAIN && animeBangumiReferenceId(it.metadataEpisodeId) != null
-        }.associateBy { it.metadataEpisodeId }
-    val progress = follow.resume
-    val visit = progress?.updatedAt?.takeIf { it in 1L..wallTimeMillis() }?.let(::localDateAt)
-    val result = mutableListOf<AgendaEvent>()
-    val rows = complete ?: local.values
-    for (episode in rows) {
-        if (episode.kind != AnimeEpisodeKind.MAIN) continue
-        if (complete != null && episode.subjectId != reference.id) continue
-        val id = if (complete != null) episode.id else episode.metadataEpisodeId ?: continue
-        if (animeBangumiReferenceId(id) == null) continue
-        val localId = if (primary) id else local[id]?.id
-        if (localId != null && (localId in follow.completedEpisodeIds ||
-                progress?.completed == true && progress.episodeId == localId)) continue
-        val date = episode.airDate?.trim()?.takeIf { it.length == 10 } ?: continue
-        // airDate is the catalogue's calendar date, not a UTC instant.
-        val day = runCatching { LocalDate.parse(date) }.getOrNull()?.takeIf { it.year > 0 } ?: continue
-        val afterVisit = localId != null && visit != null && day > visit && day < today
+private data class ScheduleOwner(val key: String, val subjectId: String, val reference: AnimeSubject)
+private class ScheduleRequest(val route: DownloadRouteSnapshot?, val generation: Long, val offline: Boolean)
+private class ScheduleRead(
+    val request: ScheduleRequest?,
+    val owners: List<ScheduleOwner>,
+    val schedules: Map<String, Schedule>,
+    val failed: Set<String>,
+    val offline: Boolean,
+)
+
+private fun agendaRoute() = try {
+    DownloadRoutingStore.activeSourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME)
+} catch (_: Exception) { null }
+
+private suspend fun readAnimeSchedules(
+    context: PlatformContext, active: List<TodayEntry>, library: AnimeLibraryStore, epoch: Long,
+    source: Lazy<AnimeMetadataRepository>, request: ScheduleRequest?, previous: ScheduleRead?,
+    progress: suspend (Int, Int) -> Unit,
+): ScheduleRead = withContext(Dispatchers.IO) {
+    val owners = active.mapNotNull { entry ->
+        val row = entry.anime ?: return@mapNotNull null
+        row.scheduleSubject()?.let { ScheduleOwner(entry.key, row.subject.id, it) }
+    }
+    val known = previous?.schedules.orEmpty().toMutableMap()
+    val failed = mutableSetOf<String>()
+    val retry = previous?.failed.orEmpty()
+    val groups = owners.groupBy { it.reference.id }.filterKeys { retry.isEmpty() || it in retry }.values.toList()
+    if (groups.isEmpty()) return@withContext ScheduleRead(request, owners, known, failed, offline = false)
+    val repository = source.value
+    val network = if (request != null) ExperiencePolicyStore.get(context).usage else null
+    val interrupted = atomic(request?.offline == true)
+    fun allowed(): Boolean {
+        if (request == null || interrupted.value) return false
+        if (network?.value?.resources?.networkAvailable == false || request.generation != repository.cacheGeneration ||
+            request.route == null || request.route != agendaRoute()) interrupted.value = true
+        return !interrupted.value
+    }
+    fun current(group: List<ScheduleOwner>): Boolean {
+        val snapshot = library.state.value
+        return !snapshot.readUnavailable && snapshot.restoreEpoch == epoch && group.any { item ->
+            val entry = snapshot.entries[item.subjectId]
+            entry != null && entry.activeFollow() && entry.scheduleSubject()?.id == item.reference.id
+        }
+    }
+    suspend fun read(group: List<ScheduleOwner>): Pair<String, Schedule?> {
+        currentCoroutineContext().ensureActive()
+        val reference = group.first().reference
+        val id = reference.id
+        if (interrupted.value || !current(group)) return id to null
+        val directory = try {
+            if (request == null) repository.cachedSchedule(reference)
+            else if (request.route == null || !allowed()) null
+            else withTimeoutOrNull(30_000L) {
+                repository.refreshSchedule(reference, request.route) { allowed() && current(group) }
+            }
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
+        return id to directory?.takeIf { current(group) }?.schedule(id)
+    }
+    // Keep at most two lookups active. A slow catalogue must not hold up an unrelated one.
+    val cursor = atomic(0)
+    val publish = Mutex()
+    var done = 0
+    coroutineScope {
+        repeat(minOf(groups.size, 2)) {
+            launch {
+                while (true) {
+                    val group = groups.getOrNull(cursor.getAndIncrement()) ?: break
+                    val (id, schedule) = read(group)
+                    publish.withLock {
+                        if (schedule != null) known[id] = schedule
+                        else if (request != null) failed += id
+                        done++
+                        if (request != null && !interrupted.value && done < groups.size) progress(done, groups.size)
+                    }
+                }
+            }
+        }
+    }
+    check(!library.state.value.readUnavailable && library.state.value.restoreEpoch == epoch)
+    ScheduleRead(request, owners, known, failed, request?.offline == true || network?.value?.resources?.networkAvailable == false)
+}
+
+private data class ScheduledChoice(
+    val owner: ScheduleOwner, val airing: Airing, val mapped: Boolean, val watching: Boolean,
+    val visit: Long, val localLabel: String?,
+)
+
+private val editionPriority = compareByDescending<ScheduledChoice> { it.mapped }
+    .thenByDescending { it.watching }.thenByDescending { it.visit }
+    .thenByDescending { it.owner.subjectId == it.owner.reference.id }.thenBy { it.owner.key }
+
+private fun ScheduleRead.project(active: List<TodayEntry>, today: LocalDate, zone: TimeZone): AgendaPart {
+    val current = active.associateBy { it.key }
+    val now = wallTimeMillis()
+    val range = today.minusDays(366)..today.plusDays(366)
+    val choices = linkedMapOf<Pair<String, String>, ScheduledChoice>()
+    val stale = mutableSetOf<String>()
+    val noDirectory = mutableSetOf<String>()
+    for (owner in owners) {
+        val follow = current[owner.key]?.anime ?: continue
+        val reference = owner.reference.id
+        val primary = owner.subjectId == reference
+        val directory = schedules[reference]?.takeIf { it.fresh || it.rows.isNotEmpty() }
+        val local = if (primary && directory != null) emptyMap() else buildMap<String, AnimeEpisode> {
+            val detail = follow.catalogDetail?.takeIf { it.subject.id == owner.subjectId } ?: return@buildMap
+            for (episode in detail.episodes) episode.bangumiKey(owner.subjectId, reference)?.let { put(it, episode) }
+        }
+        if (directory == null && local.isEmpty()) noDirectory += reference
+        else if (directory?.fresh != true) stale += reference
+        // A saved primary catalogue uses its own IDs, without supplementary metadata IDs.
+        val rows = directory?.rows ?: local.mapNotNull { (key, episode) -> episode.airing(key) }
+        val progress = follow.resume
+        val visit = progress?.updatedAt?.takeIf { it in 1L..now } ?: 0L
+        for (row in rows) {
+            if (row.day !in range) continue
+            val localId = if (primary) row.id else local[row.id]?.id
+            if (localId != null && (localId in follow.completedEpisodeIds ||
+                    progress?.completed == true && progress.episodeId == localId)) continue
+            val key = reference to row.id
+            val candidate = ScheduledChoice(owner, row, localId != null, follow.status == AnimeWatchStatus.WATCHING,
+                visit, local[row.id]?.let(::animeEpisodeLabel))
+            val old = choices[key]
+            if (old == null || editionPriority.compare(candidate, old) < 0) choices[key] = candidate
+        }
+    }
+    val events = choices.values.map { choice ->
+        val owner = choice.owner
+        val reference = owner.reference.id
+        val row = choice.airing
+        val day = row.day
+        val visit = choice.visit.takeIf { it > 0L }?.let { Instant.fromEpochMilliseconds(it).toLocalDateTime(zone).date }
+        val afterVisit = choice.mapped && visit != null && day > visit && day < today &&
+            reference !in stale && reference !in failed
         val note = when {
+            reference in failed -> "核对失败 · 保留原排期"
+            reference in stale -> "本机排期 · 待核对"
+            !choice.mapped -> "Bangumi 排期 · 本机剧集待匹配"
             day >= today -> "Bangumi 排期 · 以实际播出为准"
             afterVisit -> "上次观看后已过排期 · 播放待确认"
             else -> "Bangumi 历史排期"
         }
-        result += AgendaEvent("episode:${owner.length}:$owner:${reference.id}:$id", owner, day,
-            animeEpisodeLabel(episode), if (afterVisit) AgendaType.UPDATE else AgendaType.PREMIERE, note)
+        AgendaEvent("episode:${owner.key.length}:${owner.key}:$reference:${row.id}", owner.key, day,
+            choice.localLabel ?: row.label, if (afterVisit) AgendaType.UPDATE else AgendaType.PREMIERE, note,
+            anime = AnimeAgendaTarget(owner.subjectId, reference, row.id))
     }
-    return result
-}
-
-private suspend fun AnimeMetadataRepository.scheduleDirectory(
-    reference: AnimeSubject, online: Boolean,
-): List<AnimeEpisode>? = try {
-    if (online) {
-        val route = DownloadRoutingStore.activeSourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME)
-        val generation = cacheGeneration
-        val fresh = withTimeoutOrNull(30_000L) {
-            detail(reference, allowAutoMatch = false, forceRefresh = true)
+    val missing = active.size - owners.size
+    val message = buildList {
+        when {
+            failed.isNotEmpty() -> add(when {
+                offline -> "当前离线 · 保留已有排期"
+                request?.route == null -> "请检查 Bangumi 线路"
+                else -> "${failed.size} 个目录未核实 · 仅重试失败项"
+            })
+            request != null -> add("已核对 Bangumi 正片排期")
+            noDirectory.isNotEmpty() || stale.isNotEmpty() -> add("${(noDirectory + stale).size} 个目录待核对")
+            events.isEmpty() && owners.isNotEmpty() -> add("暂无可列出的正片排期")
+            owners.isNotEmpty() -> add("本机目录 · 仅列有日期的正片")
         }
-        fresh?.takeIf { it.subject?.canonicalBangumiId() == reference.canonicalBangumiId() &&
-            it.episodeError == null && it.subjectError == null && generation == cacheGeneration &&
-            route == DownloadRoutingStore.activeSourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME) }?.episodes
-    } else cachedDetail(reference)?.takeIf {
-        it.subject.canonicalBangumiId() == reference.canonicalBangumiId()
-    }?.episodes
-} catch (failure: Exception) {
-    currentCoroutineContext().ensureActive()
-    if (!online) throw failure
-    null
-}
-
-private data class AnimeAgendaResult(val part: AgendaPart, val canRefresh: Boolean, val retry: Set<String> = emptySet())
-private data class AnimeAgendaBatch(val events: List<AgendaEvent>, val failed: Int = 0, val retry: String? = null)
-
-private suspend fun readAnimeSchedules(
-    context: PlatformContext, active: List<TodayEntry>, today: LocalDate, online: Boolean,
-    previous: List<AgendaEvent>, retry: Set<String>, progress: suspend (Int, Int) -> Unit,
-): AnimeAgendaResult = withContext(Dispatchers.IO) {
-    val library = AnimeLibraryStore.get(context)
-    val repository = AnimeMetadataRepository(context)
-    val schedules = active.mapNotNull { entry ->
-        val row = entry.anime ?: return@mapNotNull null
-        row.scheduleSubject()?.let { AnimeSchedule(entry.key, row, it) }
-    }
-    val fallback = previous.groupBy { it.owner }
-    val events = mutableListOf<AgendaEvent>()
-    var failed = 0
-    val failedIds = mutableSetOf<String>()
-    val all = schedules.groupBy { it.reference.id }
-    val groups = if (online && retry.isNotEmpty()) {
-        for ((id, items) in all) if (id !in retry) {
-            for (item in items) events += fallback[item.owner].orEmpty()
-        }
-        all.filterKeys { it in retry }.values
-    } else all.values
-    suspend fun read(group: List<AnimeSchedule>): AnimeAgendaBatch {
-        currentCoroutineContext().ensureActive()
-        val reference = group.first().reference
-        val snapshot = library.state.value
-        check(!snapshot.readUnavailable)
-        val visible = group.filter { item ->
-            val current = snapshot.entries[item.follow.subject.id]
-            current != null && current.activeFollow() && current.scheduleSubject()?.id == reference.id
-        }
-        if (visible.isEmpty()) return AnimeAgendaBatch(emptyList())
-        val directory = repository.scheduleDirectory(reference, online)
-        currentCoroutineContext().ensureActive()
-        val retain = online && directory == null
-        val after = library.state.value
-        check(!after.readUnavailable)
-        val rows = visible.flatMap { item ->
-            val id = item.follow.subject.id
-            if (after.entries[id] !== snapshot.entries[id]) emptyList()
-            else if (retain) fallback[item.owner] ?: item.events(null, today)
-            else item.events(directory, today)
-        }
-        return if (retain) AnimeAgendaBatch(rows, visible.size, reference.id) else AnimeAgendaBatch(rows)
-    }
-    // One lookup for linked editions. Limit parallelism and don't allocate a
-    // separate network coroutine for every show on a large shelf at once.
-    var finished = 0
-    for (chunk in groups.chunked(2)) {
-        val batch = coroutineScope { chunk.map { async { read(it) } }.awaitAll() }
-        for (row in batch) {
-            events += row.events
-            failed += row.failed
-            row.retry?.let { failedIds.add(it) }
-        }
-        finished += chunk.size
-        if (online && finished < groups.size) progress(finished, groups.size)
-    }
-    val missing = active.size - schedules.size
-    val message = when {
-        failed > 0 -> "仅重试失败的 $failed 部，保留已有排期"
-        missing > 0 -> "$missing 部待关联 Bangumi 资料"
-        events.isEmpty() -> "暂无可列出的正片排期"
-        online -> "已核对 Bangumi 正片排期"
-        else -> "本机目录 · 仅列标明日期的正片"
-    }
-    AnimeAgendaResult(AgendaPart(events, active.size, message = message, failed = failed), all.isNotEmpty(), failedIds)
+        if (missing > 0) add("$missing 部待关联 Bangumi 资料")
+    }.joinToString(" · ")
+    return AgendaPart(events, active.size, message = message, failed = failed.size)
 }
 
 @Composable
-internal fun rememberAnimeAgenda(model: MangaViewModel, entries: List<TodayEntry>): AgendaPart {
+internal fun rememberAnimeAgenda(
+    model: MangaViewModel, entries: List<TodayEntry>, today: LocalDate = localToday(),
+    zone: TimeZone = TimeZone.currentSystemDefault(),
+): AgendaPart {
     val active = remember(entries) { entries.filter { it.eligible && it.anime?.activeFollow() == true } }
     if (active.isEmpty()) return AgendaPart()
     val context = LocalMangaContext.current
-    val today = localToday()
-    var request by remember(context, model, active, today) { mutableStateOf<Any?>(null) }
-    var retry by remember(context, model, active, today) { mutableStateOf(emptySet<String>()) }
-    var canCheck by remember(context, model, active, today) { mutableStateOf(false) }
-    var result by remember(context, model, active, today) {
-        mutableStateOf(readingAgenda("正在读取本机目录", active.size))
+    val library = remember(context) { AnimeLibraryStore.get(context) }
+    val repository = remember(context) { lazy { AnimeMetadataRepository(context) } }
+    val epoch = library.state.value.restoreEpoch
+    // Position checkpoints update the visible dates, never repeat or cancel a consented online read.
+    val scope = remember(active) {
+        active.associate { item ->
+            val row = requireNotNull(item.anime)
+            item.key to Triple(row.subject, row.nativeMetadata.takeUnless { row.metadataAutoMatchDisabled },
+                row.catalogDetail.takeUnless { row.metadataAutoMatchDisabled })
+        }
     }
-    LaunchedEffect(context, model, active, today, request) {
+    val session = remember(context, model, scope, epoch) { Any() }
+    var request by remember(session) { mutableStateOf<ScheduleRequest?>(null) }
+    var read by remember(session) { mutableStateOf<ScheduleRead?>(null) }
+    var part by remember(session) { mutableStateOf(readingAgenda("正在读取本机目录", active.size)) }
+    var fault by remember(session) { mutableStateOf(false) }
+    LaunchedEffect(session, request) {
         try {
-            val records = readAnimeSchedules(context, active, today, request != null, result.events, retry) { done, total ->
-                withContext(Dispatchers.Main) { result = result.copy(message = "正在核对排期 · $done / $total") }
+            read = readAnimeSchedules(context, active, library, epoch, repository, request, read) { done, total ->
+                withContext(Dispatchers.Main) { part = part.copy(message = "正在核对排期 · $done / $total") }
             }
-            result = records.part
-            canCheck = records.canRefresh
-            retry = records.retry
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            canCheck = true
-            result = result.copy(checking = false, reading = false, readFailed = true, message = "暂时无法读取本机排期，请重试")
+            fault = true
         }
     }
-    return result.copy(refresh = if (!canCheck) null else ({
-        if (!result.checking) {
-            result = result.copy(checking = true, failed = 0, message = "正在核对 Bangumi 排期")
-            request = Any()
+    val snapshot = read
+    LaunchedEffect(session, snapshot, active, today, zone) {
+        if (snapshot != null) {
+            try {
+                val projected = withContext(Dispatchers.Default) { snapshot.project(active, today, zone) }
+                part = if (snapshot.request === request) projected
+                    else projected.copy(checking = true, failed = 0, message = part.message)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                fault = true
+            }
         }
-    }))
+    }
+    if (fault) return part.copy(checking = false, reading = false, readFailed = true, message = "暂时无法读取本机排期，请重试")
+    if (part.checking || snapshot == null || snapshot.owners.isEmpty()) return part
+    return part.copy(refresh = {
+        if (!part.checking && !fault && read === snapshot) {
+            part = part.copy(checking = true, failed = 0, message = "正在核对 Bangumi 排期")
+            request = ScheduleRequest(agendaRoute(), repository.value.cacheGeneration,
+                ExperiencePolicyStore.get(context).usage.value.resources.networkAvailable == false)
+        }
+    })
 }

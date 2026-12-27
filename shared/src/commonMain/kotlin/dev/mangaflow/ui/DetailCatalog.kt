@@ -391,6 +391,7 @@ internal fun DetailCatalog(
     onBatchDownload: ((List<Chapter>) -> Unit)? = null,
     preferredChapterId: String? = null,
     preferredResumeRowKey: String? = null,
+    agendaTarget: MangaAgendaTarget? = null,
     preparations: Map<String, ChapterPreparationState> = emptyMap(),
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -402,7 +403,7 @@ internal fun DetailCatalog(
     var reversed by rememberSaveable(mangaId) { mutableStateOf(false) }
     var chosenGroup by rememberSaveable(mangaId) { mutableStateOf<String?>(null) }
     var groupVisit by rememberSaveable(mangaId) { mutableIntStateOf(0) }
-    var appliedLocate by rememberSaveable(mangaId) { mutableIntStateOf(0) }
+    var appliedLocate by rememberSaveable(mangaId, agendaTarget?.eventId) { mutableIntStateOf(0) }
     var locateSupersededBySearch by rememberSaveable(mangaId) { mutableStateOf<Int?>(null) }
     var chapterQuery by rememberSaveable(mangaId) { mutableStateOf("") }
     var mobileSearch by rememberSaveable(mangaId) { mutableStateOf(false) }
@@ -457,6 +458,7 @@ internal fun DetailCatalog(
         reversed = !reversed
     }
     fun chooseReadingFilter(filter: CatalogReading) {
+        if (agendaTarget != null && locateRevision == 1) appliedLocate = locateRevision
         firstMatchFocus = null
         restoredFocus = null
         // An explicit status continues to apply to the whole catalogue after clearing text.
@@ -464,6 +466,7 @@ internal fun DetailCatalog(
         readingFilter = filter
     }
     fun editSearch(value: String) {
+        if (agendaTarget != null && locateRevision == 1 && value.isNotBlank()) appliedLocate = locateRevision
         firstMatchFocus = null
         restoredFocus = null
         chapterQuery = value
@@ -499,13 +502,30 @@ internal fun DetailCatalog(
     val locateLabel = if (preferredChapterId != null) "续读章节" else "上次阅读"
     fun ownsLocate() = !android ||
         (locateRevision == liveLocateRevision() && locateSupersededBySearch != locateRevision)
-    val locatePending = locateRevision != appliedLocate && resumeId != null && ownsLocate()
+    // The calendar points to a provider directory entry. Never substitute the user's
+    // last read chapter if that entry vanished, moved to an unavailable source or split.
+    val update = agendaTarget?.takeIf { locateRevision == 1 && appliedLocate == 0 && ownsLocate() }
+    var updateRow by remember(chapters, update, loading, sourceLoading) { mutableStateOf<Chapter?>(null) }
+    var resolving by remember(chapters, update, loading, sourceLoading) { mutableStateOf(update != null) }
+    LaunchedEffect(chapters, update, loading, sourceLoading) {
+        if (update == null || loading || sourceLoading) return@LaunchedEffect
+        try {
+            updateRow = withContext(Dispatchers.Default) { update.resolve(chapters) }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { updateRow = null }
+        finally { resolving = false }
+    }
+    val locatePending = locateRevision != appliedLocate && (update != null || resumeId != null) && ownsLocate()
     LaunchedEffect(locateRevision, locatePending) {
         if (locatePending && ownsLocate() && (searching || mobileSearch || filterOpen)) closeSearch()
     }
-    val locateChapter = remember(chapters, resumeId, locatePending, preferredResumeRowKey) {
-        if (!locatePending || resumeId == null) null
-        else directory.destination(resumeId, preferredResumeRowKey)
+    val locateChapter = remember(chapters, resumeId, locatePending, preferredResumeRowKey, update, updateRow) {
+        when {
+            !locatePending -> null
+            update != null -> updateRow
+            resumeId != null -> directory.destination(resumeId, preferredResumeRowKey)
+            else -> null
+        }
     }
     // A temporarily empty directory must not clear a restored group or its scroll position.
     val group = locateChapter?.group ?: chosenGroup?.takeIf { groups.isEmpty() || it in groups }
@@ -692,12 +712,16 @@ internal fun DetailCatalog(
         }
         if (locatePending && locateChapter == null && !loading && !sourceLoading) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("当前目录无法唯一定位续读章节", Modifier.weight(1f), color = DetailMuted, fontSize = 12.sp,
+                Text(when {
+                    resolving -> "正在定位本次更新…"
+                    update != null -> "无法唯一定位这条更新，请核对来源或手动选择"
+                    else -> "当前目录无法唯一定位续读章节"
+                }, Modifier.weight(1f), color = DetailMuted, fontSize = 12.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (!emptyCatalog) {
+                if (!emptyCatalog && !resolving) {
                     if (onLocateSources != null) DetailAction(Icons.Outlined.Public, "查看可用来源",
                         enabled = active, onClick = onLocateSources)
-                    DetailAction(Icons.Outlined.Refresh, "重查续读章节", enabled = active, onClick = onRetry)
+                    if (update == null) DetailAction(Icons.Outlined.Refresh, "重查续读章节", enabled = active, onClick = onRetry)
                 }
                 DetailAction(Icons.Outlined.Close, "关闭定位提示", enabled = active,
                     onClick = { appliedLocate = locateRevision })

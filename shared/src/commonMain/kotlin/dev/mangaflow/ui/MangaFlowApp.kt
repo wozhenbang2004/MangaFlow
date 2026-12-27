@@ -438,9 +438,9 @@ private val TodayKind.module: ContentModule get() = when (this) {
 
 /** In-memory, single-use requests. Work IDs never become saved route or query history. */
 private sealed class TodayVisit(val module: ContentModule) {
-    class Comic(val book: Manga, val point: ReadingProgress?) : TodayVisit(ContentModule.MANGA)
-    class Novel(val key: String, val resume: Boolean, val point: NovelCheckpoint?) : TodayVisit(ContentModule.NOVEL)
-    class Anime(val id: String, val resume: Boolean, val point: AnimeWatchProgress?, val nextId: String?) :
+    class Comic(val book: Manga, val point: ReadingProgress?, val target: MangaAgendaTarget?) : TodayVisit(ContentModule.MANGA)
+    class Novel(val key: String, val resume: Boolean, val point: NovelCheckpoint?, val eventKey: String?) : TodayVisit(ContentModule.NOVEL)
+    class Anime(val id: String, val resume: Boolean, val point: AnimeWatchProgress?, val nextId: String?, val event: AgendaEvent?) :
         TodayVisit(ContentModule.ANIME)
     class Game(val id: String, val addedAt: Long) : TodayVisit(ContentModule.GALGAME)
     class Online(val work: OnlineWork) : TodayVisit(work.kind.module)
@@ -478,7 +478,7 @@ private fun TodayVisit.Comic.open(model: MangaViewModel) {
         return
     }
     if (point == null) {
-        model.openMangaDirectory(work)
+        if (target != null) model.openAgendaDirectory(work, target) else model.openMangaDirectory(work)
         return
     }
     if (current == null || current.chapterId.isBlank() || current != point) {
@@ -2303,9 +2303,9 @@ private fun MangaFlowContent(
             returning = workResults,
             onLeaveWorks = { workResults = it },
             onDismiss = { todayOpen = false; workResults = null },
-            onManga = { book, point -> visit(TodayVisit.Comic(book, point)) },
-            onNovel = { id, resume, point -> visit(TodayVisit.Novel(id, resume, point)) },
-            onAnime = { id, resume, point, next -> visit(TodayVisit.Anime(id, resume, point, next)) },
+            onManga = { book, point, target -> visit(TodayVisit.Comic(book, point, target)) },
+            onNovel = { id, resume, point, event -> visit(TodayVisit.Novel(id, resume, point, event)) },
+            onAnime = { id, resume, point, next, event -> visit(TodayVisit.Anime(id, resume, point, next, event)) },
             onGame = { id, addedAt -> visit(TodayVisit.Game(id, addedAt)) },
             onLocal = { kind, gameStorage -> visit(TodayVisit.Downloads(kind, gameStorage)) },
             onOnline = { work -> visit(TodayVisit.Online(work)) })
@@ -3080,6 +3080,7 @@ private fun MangaFlowContent(
                                 }) else null,
                                 preferredResumeChapter = primaryAdoptedChapter ?: desktopAdoptedVariant,
                                 preferredResumeRowKey = desktopAdoptedVariant?.logicalId,
+                                agendaTarget = current.state.agendaTarget,
                                 onContinuePreferred = {
                                     if (desktopAdoptedVariant != null && adoptedResume != null)
                                         model.continueAdoptedCopyVariant(adoptedResume)
@@ -3430,6 +3431,7 @@ private fun MangaFlowContent(
                                         active = workspaceInputActive,
                                         homeResumeBookKey = (visit as? TodayVisit.Novel)?.key,
                                         homeResumePosition = (visit as? TodayVisit.Novel)?.point,
+                                        homeAgendaEventKey = (visit as? TodayVisit.Novel)?.eventKey,
                                         homeOnlineBook = (online as? OnlineWork.Book)?.book,
                                         homeOnlineEditions = (online as? OnlineWork.Book)?.editions.orEmpty(),
                                         resumeFromHome = (visit as? TodayVisit.Novel)?.resume == true,
@@ -3485,6 +3487,7 @@ private fun MangaFlowContent(
                                         homeResumeId = (visit as? TodayVisit.Anime)?.id,
                                         homeOnlineSubject = (online as? OnlineWork.Show)?.subject,
                                         homeResumeProgress = (visit as? TodayVisit.Anime)?.point,
+                                        homeAgendaEvent = (visit as? TodayVisit.Anime)?.event,
                                         homeContinuationId = (visit as? TodayVisit.Anime)?.nextId,
                                         returningToWorks = returningWork?.module == ContentModule.ANIME,
                                         resumeFromHome = (visit as? TodayVisit.Anime)?.resume == true,

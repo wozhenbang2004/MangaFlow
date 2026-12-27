@@ -65,6 +65,7 @@ private data class AnimeDetailVisit(
     val candidates: List<AnimeSourceTitle>, val scores: List<AnimeSourceScore>,
     val tagQuery: AnimeDiscoveryQuery? = null,
 )
+private class AnimeAgendaVisit(val visit: Pair<Long, Long>, val target: AnimeAgendaTarget)
 private data class AnimeDetailSearchOrigin(
     val subjectId: String, val query: String, val tagMode: Boolean, val tagDraft: String,
     val choosingTags: Boolean, val candidate: AnimeSourceTitle?, val tagQuery: AnimeDiscoveryQuery?,
@@ -223,6 +224,7 @@ internal fun AnimeWorkspace(
     homeContinuationId: String? = null,
     onHomeOpenRejected: () -> Unit = {},
     returningToWorks: Boolean = false,
+    homeAgendaEvent: AgendaEvent? = null,
 ) {
     // Keep a running document scan mounted across search -> detail -> playback.
     // The catalog composes no WebView until the index actually requests a read.
@@ -238,7 +240,8 @@ internal fun AnimeWorkspace(
             searchRequest, backRequest, browseRequest, onBrowseRequestConsumed, onPlaybackVisibility,
             requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange,
             homeResumeId, onHomeResumeConsumed, onFullscreenOrientationChange, onNestedContentChange,
-            resumeFromHome, homeOnlineSubject, homeResumeProgress, homeContinuationId, onHomeOpenRejected, returningToWorks)
+            resumeFromHome, homeOnlineSubject, homeResumeProgress, homeContinuationId, onHomeOpenRejected, returningToWorks,
+            homeAgendaEvent)
     }
 }
 
@@ -271,6 +274,7 @@ private fun AnimeWorkspaceContent(
     homeContinuationId: String? = null,
     onHomeOpenRejected: () -> Unit = {},
     returningToWorks: Boolean = false,
+    homeAgendaEvent: AgendaEvent? = null,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val desktopSectionNavigation = platformKind == PlatformKind.DESKTOP && !navigationVisible
@@ -1238,6 +1242,9 @@ private fun AnimeWorkspaceContent(
         navigationRequest != 0 && navigationRequest == consumedNavigationRequest &&
         searchRequest == consumedSearchRequest && backRequest == consumedBackRequest
     val homeContext = LocalMangaContext.current
+    var agendaVisit by remember(controller, navigationRequest, state.libraryRestoreEpoch) {
+        mutableStateOf<AnimeAgendaVisit?>(null)
+    }
     val consumeHomeResume by rememberUpdatedState(onHomeResumeConsumed)
     val rejectHomeOpen by rememberUpdatedState(onHomeOpenRejected)
     // A minimized player keeps its old view while a selected download acquires its lease.
@@ -1252,7 +1259,7 @@ private fun AnimeWorkspaceContent(
         pendingCompactOpen = null
     }
     LaunchedEffect(controller, homeContext, navigationRequest, homeResumeId, homeOnlineSubject, homeResumeReady,
-        resumeFromHome, homeResumeProgress, homeContinuationId) {
+        resumeFromHome, homeResumeProgress, homeContinuationId, homeAgendaEvent) {
         if (homeOnlineSubject == null && homeResumeId == null) return@LaunchedEffect
         if (!homeResumeReady || handledHomeResumeRequest == navigationRequest) return@LaunchedEffect
         handledHomeResumeRequest = navigationRequest
@@ -1295,9 +1302,16 @@ private fun AnimeWorkspaceContent(
                 else "作品、记录或片源已变化，请重新选择。")
             return@LaunchedEffect
         }
-        if (!resumeFromHome) {
+        val scheduled = homeAgendaEvent?.anime
+        if (scheduled != null && (homeAgendaEvent?.owner != target.key || !scheduled.accepts(entry))) {
+            rejectHomeOpen()
+            PlatformNotices.show("排期或关联作品已变化，请重新选择。")
+            return@LaunchedEffect
+        }
+        if (!resumeFromHome || scheduled != null) {
             detailState.removeState("detail:$subjectId")
             open(entry.subject)
+            if (scheduled != null) agendaVisit = AnimeAgendaVisit(controller.relatedSourceVisit, scheduled)
             return@LaunchedEffect
         }
         val progress = entry.resume
@@ -1493,6 +1507,8 @@ private fun AnimeWorkspaceContent(
                         } else if (shownState != null && shownDetail != null) {
                             Box(Modifier.fillMaxSize()) {
                                 detailState.SaveableStateProvider(shown.key) {
+                                    val agenda = agendaVisit?.takeIf { it.visit == controller.relatedSourceVisit &&
+                                        it.target.subjectId == shownDetail.subject.id }
                                     AnimeDetailPane(shownDetail, shownState, controller, backdrop,
                                         rememberLazyListState(),
                                         onPlay = ::requestPlayback, onOpenRelated = ::openRelated,
@@ -1503,6 +1519,8 @@ private fun AnimeWorkspaceContent(
                                         onHeroCollapsed = { heroCollapsed = it }, contentTopPadding = headerInset,
                                         registerEpisodeSearchExit = { exitEpisodeSearch.value = it },
                                         registerInformationOpen = { openInformation = it },
+                                        agendaTarget = agenda?.target,
+                                        onAgendaHandled = { if (agendaVisit === agenda) agendaVisit = null },
                                         active = active && shown.key == route.key && !overlayVisible && !searchExpanded && !searchPresent)
                                 }
                             }

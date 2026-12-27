@@ -9,3 +9,8 @@ internal actual fun rememberAgendaPermission(result: (Boolean) -> Unit): () -> U
 
 internal actual suspend fun scheduleAgendaReminders(context: PlatformContext, enabled: Boolean): String? =
     if (!enabled || platformKind == PlatformKind.DESKTOP) null else "本平台暂不提供日程提醒。"
+
+internal actual suspend fun agendaDelivery(context: PlatformContext, enabled: Boolean): AgendaDelivery =
+    AgendaDelivery.AVAILABLE
+
+internal actual fun openAgendaNotifications(context: PlatformContext): Boolean = false

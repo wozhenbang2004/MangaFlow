@@ -14,10 +14,12 @@ import dev.mangaflow.data.Manga
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.plugins.scriptSourceImageEpoch
 import dev.mangaflow.data.plugins.sourceImageRevisions
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.storage.BodySourceRegistryEntry
 import dev.mangaflow.storage.ShelfState
 import dev.mangaflow.storage.UnifiedWorkSettings
@@ -51,6 +53,8 @@ private data class ComicStatus(
     val snapshot: MangaAgendaSnapshot,
     val failed: Boolean = false,
     val pauseSource: Boolean = false,
+    val retryAt: Long = 0L,
+    val reason: String? = null,
 )
 
 private fun FollowedComic.target(
@@ -101,7 +105,8 @@ private class ComicAgenda(
         val latest = records.values.maxOfOrNull { it.snapshot.checkedAt } ?: 0L
         val skipped = followed.size - records.size
         val message = when {
-            failed > 0 -> "$failed 部待重试，已保留原有记录"
+            failed > 0 -> "$failed 部待重试，已保留原有记录" +
+                records.values.mapNotNull { it.reason }.distinct().take(2).joinToString("") { " · $it" }
             records.isEmpty() -> "请检查追更作品的首选来源是否已启用"
             skipped > 0 -> "$skipped 部首选来源暂不可用"
             baseline == 0 -> "首次检查只记录当前目录"
@@ -122,7 +127,8 @@ private class ComicAgenda(
                     val target = item.target(context, model, sources, choices[item.work.id] ?: UnifiedWorkSettings())
                         ?: return@mapNotNull null
                     try {
-                        ComicStatus(target, mangaAgendaSnapshot(context, target.key, item.owner, target.label))
+                        ComicStatus(target, mangaAgendaSnapshot(context, target.key, item.owner, target.label,
+                            target.selected, item.addedAt))
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -145,14 +151,18 @@ private class ComicAgenda(
     private suspend fun checkOne(row: ComicStatus, timeout: Long): ComicStatus {
         val target = row.target
         val selected = target.selected
+        if (row.retryAt > wallTimeMillis()) return row.copy(pauseSource = true)
         return try {
             withContext(Dispatchers.IO) {
+                val network = ExperiencePolicyStore.get(context).usage
+                if (network.value.resources.networkAvailable == false)
+                    return@withContext row.copy(failed = true, pauseSource = true, reason = "当前离线")
                 DownloadRoutingStore.get(context)
                 val route = DownloadRoutingStore.sourceRevision(selected.sourceId)
                 fun valid() = model.detail.value == null && model.reading.value == null &&
                     current(target) && DownloadRoutingStore.sourceRevision(selected.sourceId) == route
                 val detail = mangaChecks.withPermit {
-                    check(valid())
+                    check(valid() && network.value.resources.networkAvailable != false)
                     withTimeout(timeout) {
                         // Read just the selected native directory. No merged-source
                         // discovery, page lookup, download, or reading progress write.
@@ -162,7 +172,7 @@ private class ComicAgenda(
                 check(detail.manga.sourceId == selected.sourceId && detail.manga.id == selected.id &&
                     detail.manga.todayVisible(sources, emptyList()) && valid())
                 val snapshot = mangaAgendaSnapshot(context, target.key, target.followed.owner, target.label,
-                    detail, ::valid)
+                    selected, target.followed.addedAt, detail, ::valid)
                 ComicStatus(target, snapshot)
             }
         } catch (failure: Exception) {
@@ -172,7 +182,18 @@ private class ComicAgenda(
             val pause = failure is DownloadRouteException || failure is TimeoutCancellationException ||
                 failure is SourceException && (failure.retryAfterSeconds > 0L ||
                     failure.httpStatus in setOf(209, 210, 401, 403, 429, 503))
-            row.copy(failed = true, pauseSource = pause)
+            val code = (failure as? SourceException)?.httpStatus
+            val wait = (failure as? SourceException)?.retryAfterSeconds?.coerceIn(0L, 86_400L) ?: 0L
+            val retry = if (wait > 0L) wallTimeMillis() + wait * 1_000L else 0L
+            val reason = when {
+                wait > 0L -> "来源要求间隔 ${wait} 秒"
+                code == 429 -> "来源限流"
+                code == 401 || code == 403 -> "请核对账号或访问权限"
+                failure is TimeoutCancellationException -> "检查超时"
+                failure is DownloadRouteException -> "请核对网络线路"
+                else -> null
+            }
+            row.copy(failed = true, pauseSource = pause, retryAt = retry, reason = reason)
         }
     }
 
@@ -190,13 +211,15 @@ private class ComicAgenda(
             repeat(minOf(providers.size, prefs.concurrency.coerceIn(1, CHECK_WORKERS))) {
                 launch {
                     while (pending.hasNext()) {
-                        var paused = false
+                        var paused: ComicStatus? = null
                         for (row in pending.next()) {
                             currentCoroutineContext().ensureActive()
                             // A rate limit or authorization error applies to the
                             // whole provider. Keep the unattempted rows retryable.
-                            val result = if (paused) row.copy(failed = true) else checkOne(row, timeout)
-                            paused = paused || result.pauseSource
+                            val blocked = paused
+                            val result = if (blocked == null) checkOne(row, timeout) else
+                                row.copy(failed = true, pauseSource = true, retryAt = blocked.retryAt, reason = blocked.reason)
+                            if (result.pauseSource) paused = result
                             records[row.target.key] = result
                             completed++
                             part = part.copy(

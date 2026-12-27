@@ -45,7 +45,7 @@ internal fun GalGame.agendaWork(disabled: Set<String>): GalOnlineGame? {
     val page = galProviderPage(ref.source, ref.page)?.trimEnd('/') ?: return null
     // Native work paths here are ASCII. In particular, an encoded path segment
     // must never fall through to a catalogue's free-text search.
-    if ('?' in page || '#' in page || '%' in page || primary == ref.source && onlinePage?.trimEnd('/') != page) return null
+    if ('?' in page || '#' in page || '%' in page) return null
     val code = page.substringAfterLast('/')
     val key = when (ref.source) {
         GalSource.VNDB -> "vndb:$code"
@@ -59,7 +59,9 @@ internal fun GalGame.agendaWork(disabled: Set<String>): GalOnlineGame? {
     val work = GalOnlineGame(key, ref.source, ref.source.title, page,
         vndbId = vndb ?: code.takeIf { ref.source == GalSource.VNDB },
         bangumiId = bangumi ?: code.toIntOrNull()?.takeIf { ref.source == GalSource.BANGUMI })
-    if (id.startsWith("${ref.source.name}:") && id != work.stageId) return null
+    // An explicitly replaced catalogue link can legitimately keep the original library id.
+    // For an inferred link, a conflicting native identity is still a hard stop.
+    if (catalogReference == null && id.startsWith("${ref.source.name}:") && id != work.stageId) return null
     return work.takeIf { it.hasAgendaIdentity() }
 }
 
@@ -97,7 +99,7 @@ private suspend fun GalOnlineGame.kungalRelease(context: PlatformContext): GalOn
     return readGalKungal(context, url, AnimeSourceStage.METADATA) { row ->
         check(row.optString("object") == "work" && row.optString("id") == id)
         val result = checkNotNull(kungalOnlineGame(row))
-        result.copy(released = result.released.takeIf { row.optString("release_date_precision") == "day" })
+        result.withReleasePrecision(row)
     }
 }
 
@@ -110,12 +112,46 @@ private suspend fun GalOnlineGame.nextMoeRelease(context: PlatformContext): GalO
         val row = http.json(url, AnimeSourceStage.METADATA, sameOriginRedirects = true)
         check(row.optString("id") == id)
         val result = checkNotNull(parseNextMoeWork(row))
-        result.copy(released = result.released.takeIf { row.optString("release_date_precision") == "day" })
+        result.withReleasePrecision(row)
     }
 }
 
-/** A missing or partial date is an undated work. A mismatched record is a failed check. */
-internal suspend fun GalOnlineGame.agendaRelease(context: PlatformContext): LocalDate? {
+private fun GalOnlineGame.withReleasePrecision(row: JSONObject): GalOnlineGame {
+    val digits = when (row.optString("release_date_precision")) {
+        "day" -> 10
+        "month" -> 7
+        "year" -> 4
+        else -> return copy(released = null)
+    }
+    return copy(released = released?.take(digits))
+}
+
+/** Keep the provider's actual precision. Never make the first of a month into an event. */
+internal class AgendaReleaseDate private constructor(val value: String, val day: LocalDate?) {
+    val label: String get() = when (value.length) {
+        4 -> "${value} 年"
+        7 -> "${value.take(4)} 年 ${value.takeLast(2).toInt()} 月"
+        else -> value
+    }
+
+    companion object {
+        fun parse(value: String): AgendaReleaseDate? {
+            val candidate = when (value.length) {
+                4 -> "$value-01-01"
+                7 -> "$value-01"
+                10 -> value
+                else -> return null
+            }
+            val date = runCatching { LocalDate.parse(candidate) }.getOrNull() ?: return null
+            if (date.year !in 1..9999 || date.toString() != candidate) return null
+            return AgendaReleaseDate(value, date.takeIf { value.length == 10 })
+        }
+    }
+}
+
+/** Only a successful, undated response retires a known date. Bad dates or another
+ * work's record must leave the previously verified result available for retry. */
+internal suspend fun GalOnlineGame.agendaRelease(context: PlatformContext): AgendaReleaseDate? {
     check(hasAgendaIdentity())
     val result = when (source) {
         GalSource.VNDB -> browseGalVndb(context, checkNotNull(vndbId)).single()
@@ -127,6 +163,6 @@ internal suspend fun GalOnlineGame.agendaRelease(context: PlatformContext): Loca
         else -> error("未关联发行资料")
     }
     check(result.stageId == stageId && result.hasAgendaIdentity() && !galCatalogIdentityConflict(result))
-    val date = result.released?.takeIf { it.length == 10 } ?: return null
-    return LocalDate.parse(date).takeIf { it.toString() == date && it.year in 1..9999 }
+    val date = result.released?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    return checkNotNull(AgendaReleaseDate.parse(date))
 }

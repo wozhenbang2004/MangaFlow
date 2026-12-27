@@ -14,20 +14,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-internal data class NovelFollowResult(
+internal class NovelFollowResult(
     val updated: Boolean = false,
     val problem: String? = null,
     val observed: NovelBook? = null,
-    val checkedAt: Long? = null,
+    val history: NovelFollowHistory? = null,
     val request: Any? = null,
 ) {
     val checking: Boolean get() = request != null
@@ -48,15 +45,14 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     )
     private val registered = (online + local).associateBy(NovelSource::id)
     val library = NovelLibraryStore.get(context)
-    private val followTransfers = Semaphore(2)
+    private val followChecks = NovelFollowChecks(this, scope)
     private val downloadQueue = NovelDownloadQueue(context, scope, library) { book, chapter, volume ->
         read(book, chapter, volume)
     }
     val downloads = downloadQueue.entries
     val downloadLoading = downloadQueue.loading
     val downloadNotice = downloadQueue.notice
-    private val mutableFollowing = MutableStateFlow<Map<NovelBookKey, NovelFollowResult>>(emptyMap())
-    val following = mutableFollowing.asStateFlow()
+    val following = followChecks.results
     private sealed interface ProgressAction
     private class Save(
         val point: NovelCheckpoint, val session: NovelReadingSession, val retry: NovelSaveIssue?,
@@ -264,93 +260,16 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     internal suspend fun runDownloadWorker(onChapter: suspend (NovelDownloadJob) -> Unit) =
         downloadQueue.runPending(onChapter)
 
-    fun refreshFollowing(force: Boolean = false, retry: Map<NovelBookKey, NovelFollowResult>? = null) {
-        val snapshot = library.state.value
-        val requests = snapshot.saved.mapNotNull { book ->
-            if (book.key !in snapshot.following || book.sourceId == local.id) return@mapNotNull null
-            val failed = retry?.get(book.key)
-            if (retry != null && (failed?.problem == null || failed.observed !== book)) return@mapNotNull null
-            book to Any()
-        }
-        val now = monotonicTimeMillis()
-        val policy = cachePolicy()
-        val successTtl = minOf(5 * 60_000L, policy.freshMillis(ContentCacheKind.DETAILS))
-        val failureTtl = minOf(30_000L, policy.freshMillis(ContentCacheKind.DETAILS, failure = true))
-        // Claim the batch in a single state publication instead of copying the
-        // entire shelf map for every queued title. Each request still finishes
-        // independently and a stale retry can never acquire a newer failure.
-        mutableFollowing.update { rows ->
-            buildMap {
-                for ((key, result) in rows) if (key in snapshot.following) put(key, result)
-                for ((book, owner) in requests) {
-                    val old = rows[book.key]?.takeIf { it.observed === book }
-                    if (old?.checking == true || retry != null && old !== retry[book.key]) continue
-                    val lifetime = if (old?.problem == null) successTtl else failureTtl
-                    val recent = old?.checkedAt?.let { now - it in 0L until lifetime } == true
-                    if (!force && retry == null && recent) continue
-                    put(book.key, NovelFollowResult(updated = old?.updated == true, observed = book, request = owner))
-                }
-            }
-        }
-        requests.forEach { (book, owner) ->
-            if (mutableFollowing.value[book.key]?.request !== owner) return@forEach
-            fun stillFollowing(): Boolean {
-                val current = library.state.value
-                return mutableFollowing.value[book.key]?.request === owner &&
-                    book.key in current.following && current.saved.any { it === book }
-            }
-            fun finish(result: NovelFollowResult?) {
-                mutableFollowing.update { rows ->
-                    val active = rows[book.key]
-                    when {
-                        active == null || active.request !== owner -> rows
-                        result == null -> rows - book.key
-                        else -> rows + (book.key to result.copy(updated = result.updated || active.updated))
-                    }
-                }
-            }
-            scope.launch {
-                try {
-                    val fresh = followTransfers.withPermit {
-                        if (!stillFollowing()) return@withPermit null
-                        val detail = detail(book)
-                        if (detail.book.latest.isNotBlank()) detail.book else {
-                            val tail = detail.volumes.lastOrNull()
-                            val latest = tail?.let { chapters(detail.book, it).lastOrNull()?.title }.orEmpty()
-                            detail.book.copy(latest = latest)
-                        }
-                    }
-                    if (fresh == null || !stillFollowing()) {
-                        finish(null)
-                        return@launch
-                    }
-                    val entry = fresh.copy(latest = fresh.latest.ifBlank { book.latest })
-                    val update = book.latest.isNotBlank() && book.latest != entry.latest
-                    if (library.refreshSavedBook(book, entry)) {
-                        // A no-op save retains the old object. Future checks compare against
-                        // the actual published shelf entry, not the temporary network model.
-                        val saved = library.state.value.saved.firstOrNull { it.key == book.key }
-                        finish(if (saved == entry && book.key in library.state.value.following &&
-                            library.state.value.restoreEpoch == snapshot.restoreEpoch) NovelFollowResult(updated = update,
-                            observed = saved, checkedAt = monotonicTimeMillis()) else null)
-                    } else finish(null)
-                } catch (cancelled: CancellationException) {
-                    finish(null)
-                    throw cancelled
-                } catch (failure: Exception) {
-                    finish(if (stillFollowing()) NovelFollowResult(problem = failure.novelMessage("检查更新失败"),
-                        observed = book, checkedAt = monotonicTimeMillis()) else null)
-                }
-            }
-        }
-    }
+    fun refreshFollowing(
+        shown: NovelLibraryState, retry: Map<NovelBookKey, NovelFollowResult>? = null,
+        permitted: Set<NovelBookKey>? = null,
+    ) = followChecks.refresh(shown, retry, permitted)
 
-    fun acknowledgeUpdate(observation: NovelFollowResult) {
-        val key = observation.observed?.key ?: return
-        mutableFollowing.update { current ->
-            val result = current[key] ?: return@update current
-            if (result !== observation || !result.updated) return@update current
-            current + (key to result.copy(updated = false))
+    suspend fun acknowledgeUpdate(observation: NovelFollowResult) {
+        val book = observation.observed ?: return
+        val history = observation.history ?: return
+        if (following.value[book.key] === observation && observation.updated) {
+            novelResult { library.acknowledgeFollow(book, history) }
         }
     }
 

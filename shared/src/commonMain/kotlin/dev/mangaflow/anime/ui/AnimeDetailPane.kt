@@ -109,6 +109,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.AnimeAgendaTarget
 import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.CompactMenuAction
@@ -171,6 +172,8 @@ internal fun AnimeDetailPane(
     registerEpisodeSearchExit: ((() -> Unit)?) -> Unit = {},
     registerInformationOpen: ((() -> Unit)?) -> Unit = {},
     contentTopPadding: Dp = 0.dp,
+    agendaTarget: AnimeAgendaTarget? = null,
+    onAgendaHandled: () -> Unit = {},
 ) {
     val subject = detail.subject
     val visit = controller.relatedSourceVisit
@@ -403,6 +406,7 @@ internal fun AnimeDetailPane(
     var appliedLocate by rememberSaveable(subject.id) { mutableIntStateOf(0) }
     var locateTargetId by rememberSaveable(subject.id) { mutableStateOf<String?>(null) }
     var locatePlayable by rememberSaveable(subject.id) { mutableStateOf(false) }
+    var locatingAgenda by remember(subject.id, visit) { mutableStateOf<AnimeAgendaTarget?>(null) }
     val catalogue = remember(detail.episodes, subject.id) {
         if (detail.episodes.all { it.subjectId == subject.id }) detail.episodes
         else detail.episodes.filter { it.subjectId == subject.id }
@@ -601,15 +605,20 @@ internal fun AnimeDetailPane(
             episodeSearch = true
             episodeInputRequest++
         }
-        fun locateEpisode(playable: Boolean) {
+        fun locateEpisode(playable: Boolean, schedule: AnimeAgendaTarget? = null) {
             if (!ownsWork()) return
             val alreadyInCatalogue = detailTab == 0
-            val target = if (playable) stockFirst else savedEpisode
+            val target = when {
+                schedule != null -> schedule.locate(detail) ?: return
+                playable -> stockFirst
+                else -> savedEpisode
+            }
             target?.let { episodeTab = if (native || it.kind == AnimeEpisodeKind.MAIN) 0 else 1 }
             closeEpisodeSearch()
             episodeFilter = 0
             locatePlayable = playable
-            locateTargetId = if (playable) target?.id else savedProgress?.episodeId
+            locatingAgenda = schedule
+            locateTargetId = if (playable || schedule != null) target?.id else savedProgress?.episodeId
             locateRevision++
             contentsRequested = true
             selectDetailTab(0)
@@ -622,6 +631,24 @@ internal fun AnimeDetailPane(
                     contentsRequested = false
                 }
             } else if (!collapsingHero) contentsRequested = false
+        }
+        if (agendaTarget != null) {
+            val moving = activeCatalogScroll.isScrollInProgress
+            LaunchedEffect(agendaTarget, interactive, detailTab, episodeTab, episodeSearch, episodeFilter, episodeReversed,
+                moving, visit, detail, state.detailLoading, state.detailInformationLoading, canonicalInfo?.id) {
+                if (!ownsWork()) return@LaunchedEffect
+                // A late metadata response cannot override a scroll, filter or another manual choice.
+                if (moving || !interactive || detailTab != 0 || episodeTab != 0 || episodeSearch || episodeFilter != 0 ||
+                    episodeReversed || locateRevision != 0) {
+                    onAgendaHandled()
+                    return@LaunchedEffect
+                }
+                if (canonicalInfo?.id == agendaTarget.referenceId && agendaTarget.locate(detail) != null) {
+                    locateEpisode(playable = false, schedule = agendaTarget)
+                } else if (state.detailLoading || state.detailInformationLoading) return@LaunchedEffect
+                else PlatformNotices.show("本机目录尚未匹配这集，已打开番剧详情。")
+                onAgendaHandled()
+            }
         }
         fun locateSavedEpisode() = locateEpisode(playable = false)
         val dockTravel = with(density) { 96.dp.toPx() }
@@ -1354,14 +1381,23 @@ internal fun AnimeDetailPane(
                                             val latest = controller.state.value
                                             val resume = latest.library.firstOrNull { it.subject.id == subject.id }?.resume
                                             val current = latest.detail?.takeIf { it.subject.id == subject.id }
-                                            val confirmed = if (locatePlayable) current?.let {
-                                                detailPlayTarget(controller, latest, it, resume)?.episode?.id
-                                            } else resume?.episodeId
+                                            val schedule = locatingAgenda
+                                            val confirmed = when {
+                                                schedule != null -> current?.let(schedule::locate)?.id
+                                                locatePlayable -> current?.let {
+                                                    detailPlayTarget(controller, latest, it, resume)?.episode?.id
+                                                }
+                                                else -> resume?.episodeId
+                                            }
                                             if (!ownsWork() || confirmed != id) {
                                                 appliedLocate = locateRevision
                                                 return@LaunchedEffect
                                             }
-                                            val saved = if (locatePlayable) stockFirst?.takeIf { it.id == id } else savedEpisode
+                                            val saved = when {
+                                                schedule != null -> schedule.locate(detail)
+                                                locatePlayable -> stockFirst?.takeIf { it.id == id }
+                                                else -> savedEpisode
+                                            }
                                             if (saved == null) {
                                                 if (!state.detailLoading) {
                                                     appliedLocate = locateRevision
@@ -1382,6 +1418,8 @@ internal fun AnimeDetailPane(
                                             if (locateMotion && visibleRows > 0 && abs(row - position.firstVisibleItemIndex) <= visibleRows)
                                                 position.animateScrollToItem(row)
                                             else position.scrollToItem(row)
+                                            if (schedule != null && ownsWork())
+                                                PlatformNotices.show("已定位排期 · ${animeEpisodeLabel(saved)}")
                                             if (locateMotion) {
                                                 locatedId = episodes[index].id
                                                 try {

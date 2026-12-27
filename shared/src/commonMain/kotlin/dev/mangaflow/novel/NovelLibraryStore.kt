@@ -123,11 +123,12 @@ internal data class NovelLibraryState(
     // Process-local only. An old reader or confirmation must retire even when the
     // restored records happen to be identical, including an empty chapter cursor.
     val restoreEpoch: Long = 0L,
+    val followHistory: Map<NovelBookKey, NovelFollowHistory> = emptyMap(),
 )
 
 internal data class NovelLibraryBackupCounts(val saved: Int, val history: Int, val bookmarks: Int)
 
-private fun NovelLibraryState.readingRecords() = copy(downloads = emptyList(), damaged = emptySet())
+private fun NovelLibraryState.readingRecords() = copy(downloads = emptyList(), damaged = emptySet(), followHistory = emptyMap())
 
 private fun NovelLibraryState.readingCounts(): NovelLibraryBackupCounts {
     // LAN can retain chapter history independently of the book's Continue position.
@@ -276,7 +277,13 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             guard.verify(ReadingBackupPart.NOVEL)
             // Preserve the live offline index, damaged generations and device LAN journal.
             // Publish the new epoch together with the library only after the atomic write.
-            persist(restored.copy(restoreEpoch = mutableState.value.restoreEpoch + 1L),
+            val current = mutableState.value
+            val retained = restored.saved.filter { it.key in restored.following }.associate { it.key to it.remoteUuid }
+            val unchanged = current.saved.mapNotNullTo(mutableSetOf()) { book ->
+                book.key.takeIf { retained[it] == book.remoteUuid }
+            }
+            persist(restored.copy(restoreEpoch = current.restoreEpoch + 1L,
+                followHistory = current.followHistory.filterKeys { it in unchanged }),
                 archives, discardMissingDays = true)
         }
     }
@@ -350,27 +357,44 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         )
     }
 
-    suspend fun setFollowing(book: NovelBook, following: Boolean, restoreEpoch: Long) = change(restoreEpoch) { before ->
+    suspend fun setFollowing(
+        book: NovelBook, following: Boolean, restoreEpoch: Long, baseline: NovelFollowHistory? = null,
+    ) = change(restoreEpoch) { before ->
         if (following) {
             require(book.sourceId != "local_novel") { "本地小说无需追更。" }
             before.copy(
                 saved = if (before.saved.any { it.key == book.key }) before.saved else listOf(book) + before.saved,
                 following = before.following + book.key,
+                followHistory = if (baseline != null && book.key !in before.following)
+                    before.followHistory + (book.key to baseline) else before.followHistory,
             )
         } else before.copy(following = before.following - book.key)
     }
 
-    suspend fun refreshSavedBook(expected: NovelBook, fresh: NovelBook): Boolean {
+    suspend fun refreshSavedBook(
+        expected: NovelBook, fresh: NovelBook, history: NovelFollowHistory, authorized: () -> Boolean,
+    ): Boolean {
         var accepted = false
         change { before ->
             // The network check may have waited for the writer behind an unfollow, restore
             // or a newer save. Only the exact shelf entry that launched it can be replaced.
             if (expected.key != fresh.key || expected.key !in before.following ||
-                before.saved.none { it === expected }) return@change before
+                before.saved.none { it === expected } || !authorized()) return@change before
             accepted = true
-            before.copy(saved = before.saved.map { if (it === expected) fresh else it })
+            // An acknowledgement can arrive while the same latest chapter is being checked.
+            val prior = before.followHistory[expected.key]
+            val next = if (prior != null && !prior.pending && prior.latest.sameChapter(history.latest))
+                history.copy(pending = false) else history
+            before.copy(saved = if (fresh == expected) before.saved else before.saved.map { if (it === expected) fresh else it },
+                followHistory = before.followHistory + (expected.key to next))
         }
         return accepted
+    }
+
+    suspend fun acknowledgeFollow(book: NovelBook, history: NovelFollowHistory) = change { before ->
+        if (before.followHistory[book.key] !== history || before.saved.none { it === book } ||
+            book.key !in before.following || !history.pending) before
+        else before.copy(followHistory = before.followHistory + (book.key to history.copy(pending = false)))
     }
 
     // A portable restore can complete while a reader still holds the prior
@@ -620,6 +644,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val damaged = if (archives === nextArchives) knownDamaged else knownDamaged.filterTo(mutableSetOf()) {
             nextArchives[it.downloadKey]?.entry === it
         }
+        val history = if (next.following === before.following) next.followHistory else
+            next.followHistory.filterKeys { it in next.following }
         val document = encodeReading(next).put("downloads", JSONArray(nextArchives.values.map { archive ->
             val item = archive.entry
             chapterRow(item.book, item.volumeId, item.chapter).put("at", item.savedAt)
@@ -629,12 +655,15 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                     if (item in damaged) put("damaged", true)
                 }
         })).put("lanReading", nextLanLedger)
+        if (history.isNotEmpty()) document.put("localFollow", JSONArray(history.map { (key, item) ->
+            JSONObject().put("source", key.sourceId).put("id", key.id).put("record", item.encoded)
+        }))
         writeAtomic(file, document)
         val downloads = if (archives === nextArchives && damaged == before.damaged) before.downloads
             else downloadEntries(nextArchives, damaged)
         archives = nextArchives
         lanLedger = nextLanLedger
-        mutableState.value = next.copy(downloads = downloads, damaged = damaged)
+        mutableState.value = next.copy(downloads = downloads, damaged = damaged, followHistory = history)
         if (discardMissingDays && before.progress.isNotEmpty()) {
             // Local statistics follow local history removals, never a failed
             // write or an imported date. They stay out of portable and LAN data.
@@ -765,7 +794,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         check(listed.size == stored.size && listed.map(Archive::generation).distinct().size == stored.size) {
             "离线章节归档重复。"
         }
-        return reading.copy(damaged = damaged) to stored
+        return reading.copy(damaged = damaged, followHistory = reading.readFollowHistory(document.optJSONArray("localFollow"))) to stored
     }
 
     private fun directory(archive: Archive) = StorageFile(offlineRoot, archive.generation)

@@ -222,19 +222,20 @@ internal fun TodayCover(entry: TodayEntry, modifier: Modifier) {
 }
 
 internal fun TodayEntry.open(
-    onManga: (Manga, ReadingProgress?) -> Unit,
-    onNovel: (String, Boolean, NovelCheckpoint?) -> Unit,
-    onAnime: (String, Boolean, AnimeWatchProgress?, String?) -> Unit,
+    onManga: (Manga, ReadingProgress?, MangaAgendaTarget?) -> Unit,
+    onNovel: (String, Boolean, NovelCheckpoint?, String?) -> Unit,
+    onAnime: (String, Boolean, AnimeWatchProgress?, String?, AgendaEvent?) -> Unit,
     onGame: (String, Long) -> Unit,
+    event: AgendaEvent?,
 ) {
     // Workspace handlers resolve the key against the current library at execution.
     if (!eligible) return
     when (kind) {
-        TodayKind.MANGA -> manga?.let { onManga(it, chapter.takeIf { resume }) }
+        TodayKind.MANGA -> manga?.let { onManga(it, chapter.takeIf { resume }, event?.comic) }
         TodayKind.ANIME -> anime?.let {
-            onAnime(it.subject.id, resume, it.resume.takeIf { resume }, animeContinuationId.takeIf { resume })
+            onAnime(it.subject.id, resume, it.resume.takeIf { resume }, animeContinuationId.takeIf { resume }, event)
         }
-        TodayKind.NOVEL -> novel?.let { onNovel(it.key.homeResumeKey(), resume, novelPosition.takeIf { resume }) }
+        TodayKind.NOVEL -> novel?.let { onNovel(it.key.homeResumeKey(), resume, novelPosition.takeIf { resume }, event?.key) }
         TodayKind.GAME -> game?.takeUnless { it.hidden }?.let { onGame(it.id, it.addedAt) }
     }
 }

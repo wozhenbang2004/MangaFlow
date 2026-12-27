@@ -54,9 +54,9 @@ internal fun TodayHub(
     history: List<ReadingProgress>,
     backdrop: HazeState?,
     onDismiss: () -> Unit,
-    onManga: (Manga, ReadingProgress?) -> Unit,
-    onNovel: (String, Boolean, NovelCheckpoint?) -> Unit,
-    onAnime: (String, Boolean, AnimeWatchProgress?, String?) -> Unit,
+    onManga: (Manga, ReadingProgress?, MangaAgendaTarget?) -> Unit,
+    onNovel: (String, Boolean, NovelCheckpoint?, String?) -> Unit,
+    onAnime: (String, Boolean, AnimeWatchProgress?, String?, AgendaEvent?) -> Unit,
     onGame: (String, Long) -> Unit,
     onOnline: (OnlineWork) -> Unit,
     onLocal: (kind: TodayKind, gameStorage: Boolean) -> Unit,
@@ -127,7 +127,7 @@ internal fun TodayHub(
     val shown = page
     val agenda = if (shown == TodayPage.NOW || shown == TodayPage.AGENDA)
         rememberTodayAgenda(model, entries, groups, fullCalendar = shown == TodayPage.AGENDA,
-            unavailable = catalog.unavailable) else null
+            unavailable = catalog.unavailable, loading = loading) else null
     val latestAgenda by rememberUpdatedState(agenda)
     val downloads = if (page == TodayPage.NOW) rememberTodayDownloads(model, groups, animeSources) else emptyMap()
     val latestDownloads by rememberUpdatedState(downloads)
@@ -148,7 +148,7 @@ internal fun TodayHub(
                     } else {
                         retainWorkResults()
                         // Destination stores compare the originally offered cursor before acting.
-                        (if (detail) entry.copy(resume = false) else target.entry).open(onManga, onNovel, onAnime, onGame)
+                        (if (detail) entry.copy(resume = false) else target.entry).open(onManga, onNovel, onAnime, onGame, event?.takeUnless { it.type == AgendaType.PLAN })
                     }
                 }
                 is TodaySelection.Remote -> {

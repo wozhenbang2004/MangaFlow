@@ -66,6 +66,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.onlineVisible
+import dev.mangaflow.ui.rememberGameAgendaInfo
 import dev.mangaflow.ui.todayVisible
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionButton
@@ -1781,6 +1782,9 @@ internal fun GalgameWorkspace(
             }
             val mode = galEntryMode(storedGame, library, installationChecks)
             val linked = remember(storedGame, enabledSources) { storedGame.linkedCatalogue(enabledSources) }
+            val release = rememberGameAgendaInfo(library, storedGame)?.takeIf {
+                storedGame.sourcesAvailable(enabledSources) && it.work.source in enabledSources
+            }
             fun acceptsLocal() = editor?.inputs === current.inputs && workspaceActive && !working &&
                 !current.inputs.record.changed && !current.inputs.record.saving &&
                 library.items?.contains(storedGame) == true && touchGalSessionChanges.value === accountRevision
@@ -1789,6 +1793,14 @@ internal fun GalgameWorkspace(
                     current.inputs.record, current.inputs.locationIssue,
                     onlineEnabled = storedGame.sourcesAvailable(enabledSources),
                     catalogSource = linked?.source,
+                    release = release,
+                    onRelease = {
+                        if (release != null && acceptsLocal() && sourceAllowed(release.work.source) &&
+                            storedGame.sourcesAvailable(enabledSources)) {
+                            editor = null
+                            openLocalEditions(release.work, storedGame, GalDetailTab.OVERVIEW)
+                        }
+                    },
                     onCatalog = {
                         if (linked != null && acceptsLocal()) {
                             editor = null

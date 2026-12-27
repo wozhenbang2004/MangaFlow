@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -17,6 +18,8 @@ import androidx.work.WorkerParameters
 import dev.mangaflow.APP_DISPLAY_NAME
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @androidx.compose.runtime.Composable
 internal actual fun rememberAgendaPermission(result: (Boolean) -> Unit): () -> Unit {
@@ -38,13 +41,43 @@ private fun permitted(context: Context, manager: NotificationManager): Boolean {
         manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
 }
 
+internal actual suspend fun agendaDelivery(context: Context, enabled: Boolean): AgendaDelivery =
+    withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        try {
+            val manager = app.getSystemService(NotificationManager::class.java)
+                ?: return@withContext AgendaDelivery.UNKNOWN
+            if (!permitted(app, manager)) return@withContext AgendaDelivery.MUTED
+            if (!enabled) return@withContext AgendaDelivery.AVAILABLE
+            val work = WorkManager.getInstance(app).getWorkInfosForUniqueWork(CHANNEL).get(8, TimeUnit.SECONDS)
+            if (manager.getNotificationChannel(CHANNEL) == null || work.none { !it.state.isFinished })
+                AgendaDelivery.MISSING else AgendaDelivery.AVAILABLE
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { AgendaDelivery.UNKNOWN }
+    }
+
+internal actual fun openAgendaNotifications(context: Context): Boolean {
+    val app = context.applicationContext
+    val channel = runCatching {
+        app.getSystemService(NotificationManager::class.java)?.takeIf { it.areNotificationsEnabled() }
+            ?.getNotificationChannel(CHANNEL)
+    }.getOrNull()
+    fun launch(intent: Intent) = runCatching {
+        app.startActivity(intent.putExtra(Settings.EXTRA_APP_PACKAGE, app.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.isSuccess
+    if (channel != null && launch(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, channel.id))) return true
+    return launch(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS))
+}
+
 internal actual suspend fun scheduleAgendaReminders(context: Context, enabled: Boolean): String? {
     val app = context.applicationContext
     val manager = app.getSystemService(NotificationManager::class.java)
     val work = WorkManager.getInstance(app)
     if (!enabled) {
         manager?.cancel(NOTICE_ID)
-        work.cancelUniqueWork(CHANNEL)
+        work.cancelUniqueWork(CHANNEL).result.get(20, TimeUnit.SECONDS)
         return null
     }
     if (manager == null) return "系统通知服务不可用。"
@@ -61,7 +94,8 @@ class AgendaReminderWorker(context: Context, params: WorkerParameters) : Corouti
         return try {
             showDueAgendaReminder(app) {
                 val manager = app.getSystemService(NotificationManager::class.java) ?: return@showDueAgendaReminder false
-                if (!permitted(app, manager)) return@showDueAgendaReminder false
+                if (!permitted(app, manager) || manager.getNotificationChannel(CHANNEL) == null)
+                    return@showDueAgendaReminder false
                 val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)
                     ?: return@showDueAgendaReminder false
                 launch.putExtra("open_agenda", true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)

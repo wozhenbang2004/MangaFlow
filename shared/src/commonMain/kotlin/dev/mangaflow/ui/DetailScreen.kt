@@ -267,6 +267,7 @@ fun DetailScreen(
     onRetryCloudProgress: (() -> Unit)? = null,
     preferredResumeChapter: Chapter? = null,
     preferredResumeRowKey: String? = null,
+    agendaTarget: MangaAgendaTarget? = null,
     onContinuePreferred: (() -> Unit)? = null,
     onOriginal: (MangaTag) -> Unit = {},
     adultProfile: Boolean = false,
@@ -322,7 +323,9 @@ fun DetailScreen(
     val copyProgress = cloudProgress?.takeIf { it.mangaId == current.id && it.owner != null }
     var section by rememberSaveable(manga.id) { mutableIntStateOf(0) }
     var handledFindRequest by rememberSaveable(manga.id) { mutableIntStateOf(0) }
-    var chapterLocateRevision by rememberSaveable(manga.id) { mutableIntStateOf(0) }
+    var chapterLocateRevision by rememberSaveable(manga.id, agendaTarget?.eventId) {
+        mutableIntStateOf(if (agendaTarget == null) 0 else 1)
+    }
     var chapterDownloadMode by rememberSaveable(manga.id) { mutableStateOf(false) }
     val sections = rememberSaveableStateHolder()
     val activeSection = if (commentsAvailable) section.coerceIn(0, 1) else 0
@@ -521,6 +524,7 @@ fun DetailScreen(
                             locateRevision = chapterLocateRevision,
                             liveLocateRevision = { chapterLocateRevision },
                             preferredChapterId = targetId,
+                            agendaTarget = agendaTarget,
                             preferredResumeRowKey = preferredResumeRowKey?.takeIf { preferredChapterId != null },
                             onLocate = { openMobileSearch(); chapterLocateRevision++ },
                             onLocateSources = onManageSources,

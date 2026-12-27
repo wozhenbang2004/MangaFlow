@@ -36,7 +36,9 @@ import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.CatalogueState
@@ -144,6 +146,12 @@ internal fun NovelShelf(
     }
     val updated = remember(checks) { checks.filterValues { it.updated }.keys }
     val failed = remember(checks) { checks.filterValues { it.problem != null && !it.checking } }
+    val remaining = remember(checks) { checks.values.count { it.checking } }
+    val lastChecked = remember(library.followHistory) {
+        val now = wallTimeMillis()
+        library.followHistory.values.maxOfOrNull { it.latest.at.takeIf { stamp -> stamp <= now } ?: 0L }
+            ?.takeIf { it > 0L }?.let { formatInstantMillis(it, "MM-dd HH:mm") }
+    }
     val sections = remember(filter, library.following, localId) {
         if (filter == ShelfSection.FAILED || library.following.any { it.sourceId != localId }) ShelfSection.entries
         else ShelfSection.entries.dropLast(1)
@@ -211,6 +219,25 @@ internal fun NovelShelf(
         NovelShelfControls(sections, filter, counts, order, list, active, backdrop, inset,
             onFilter = { filterName = it.name }, onOrder = { sort = it.name }, onLayout = { list = !list },
             retries = targets.size, onRetry = { onRetryFollowing(targets) })
+        val showFollow = filter == ShelfSection.FOLLOWED || filter == ShelfSection.UPDATED || filter == ShelfSection.FAILED
+        if (remaining > 0 || failed.isNotEmpty() || showFollow && library.following.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = inset), verticalAlignment = Alignment.CenterVertically) {
+                val message = when {
+                    remaining > 0 -> "正在核对末卷 · 剩余 $remaining 本"
+                    lastChecked == null -> "首次联网检查将记录末卷与末章"
+                    else -> "最近核对 $lastChecked"
+                }
+                Text(if (updated.isEmpty()) message else "$message · ${updated.size} 本待查看",
+                    Modifier.weight(1f).padding(vertical = 4.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (failed.isNotEmpty() && filter != ShelfSection.FAILED && remaining == 0) {
+                    MotionTextButton({ filterName = ShelfSection.FAILED.name }, enabled = active,
+                        contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text("失败 ${failed.size} 本", color = MaterialTheme.colorScheme.error, maxLines = 1)
+                    }
+                }
+            }
+        }
         val positionsByFilter = key(order) { List(ShelfSection.entries.size) { rememberLazyGridState() } }
         val grid = if (terms.isEmpty()) positionsByFilter[filter.ordinal]
             else key(filter, order, terms) { rememberLazyGridState() }
@@ -284,7 +311,9 @@ internal fun NovelShelf(
                             val note = when {
                                 check?.checking == true -> "检查更新中"
                                 check?.problem != null -> check.problem
-                                check?.updated == true -> book.latest.takeIf(String::isNotBlank)?.let { "有更新 · $it" } ?: "有更新"
+                                check?.updated == true -> check.history?.pendingNotice()?.let {
+                                    "有更新 · ${it.volume} · ${it.title}"
+                                } ?: "有更新"
                                 unavailable -> "本机副本缺失"
                                 verifying -> "正在核对本机副本"
                                 filter == ShelfSection.BOOKMARKS && marks > 0 -> "$marks 枚段落书签"

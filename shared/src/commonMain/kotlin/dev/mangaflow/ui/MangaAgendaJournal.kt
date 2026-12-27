@@ -2,6 +2,8 @@ package dev.mangaflow.ui
 
 import dev.mangaflow.data.ChapterSemantics
 import dev.mangaflow.data.DecimalNumber
+import dev.mangaflow.data.Chapter
+import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaDetail
 import dev.mangaflow.data.hexString
 import dev.mangaflow.data.toPortableDecimalOrNull
@@ -15,6 +17,8 @@ import dev.mangaflow.platform.storage.filesDir
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.storage.followChapter
 import dev.mangaflow.ui.platform.localDateAt
+import dev.mangaflow.ui.platform.localToday
+import dev.mangaflow.ui.platform.minusDays
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -36,6 +40,24 @@ private data class ChapterJournal(
 )
 
 internal data class MangaAgendaSnapshot(val checkedAt: Long, val events: List<AgendaEvent>)
+
+/** Navigation only. No provider chapter ID is persisted or promoted to a reading position. */
+data class MangaAgendaTarget internal constructor(
+    internal val selected: Manga, internal val addedAt: Long,
+    private val journal: String, internal val eventId: String,
+) {
+    internal suspend fun resolve(chapters: List<Chapter>): Chapter? {
+        var match: Chapter? = null
+        for (row in chapters) {
+            currentCoroutineContext().ensureActive()
+            val native = followChapter(selected, row) ?: continue
+            if (mangaAgendaId(journal, mangaAgendaId(native.id)) != eventId) continue
+            if (match != null) return null
+            match = row
+        }
+        return match
+    }
+}
 
 private data class ObservedDirectory(
     val leaders: Map<String, ChapterLeader>, val titles: Map<String, String>, val other: Set<String>,
@@ -77,28 +99,36 @@ private suspend fun inspect(detail: MangaDetail): ObservedDirectory {
 private fun ChapterJournal.advance(key: String, page: ObservedDirectory): ChapterJournal {
     val now = wallTimeMillis()
     val next = leaders.toMutableMap()
-    val additions = mutableListOf<String>()
+    val additions = linkedSetOf<String>()
     for ((lane, candidate) in page.leaders) {
         val previous = leaders[lane]
         if (previous == null || candidate.number >= previous.number) next[lane] = candidate
-        // Renumbering a known entry or replacing the complete directory does
-        // not establish a new chapter. Re-anchor without manufacturing an alert.
-        if (previous != null && candidate.number > previous.number && candidate.id !in known &&
-            page.numbers[previous.id] == (lane to previous.number.toPlainString())) additions += candidate.id
+    }
+    // Check every addition above the previous high-water mark, not just the newest
+    // one in a batch. The former leader must still belong to this numbering system.
+    for ((id, placement) in page.numbers) {
+        if (id in known) continue
+        val (lane, number) = placement
+        val previous = leaders[lane] ?: continue
+        if (page.numbers[previous.id] != (lane to previous.number.toPlainString())) continue
+        if (checkNotNull(number.toPortableDecimalOrNull()) > previous.number) additions += id
     }
     // Unnumbered extras need an identifiable, intact previous directory.
     // Report a catalogue addition only; their publication date is unknown.
     if (known.isNotEmpty() && page.titles.size > known.size && page.titles.keys.containsAll(known)) {
-        page.other.lastOrNull { it !in known }?.let { additions.add(it) }
+        page.other.filterTo(additions) { it !in known }
     }
+    val floor = localToday().minusDays(366)
+    val retained = notices.filter { localDateAt(it.at) >= floor }
+    val reported = retained.mapTo(hashSetOf()) { it.id }
     val changes = additions.mapNotNull { id ->
         val eventId = mangaAgendaId(key, id)
-        if (notices.any { it.id == eventId }) null else {
+        if (eventId in reported) null else {
             val label = page.titles.getValue(id).take(96).filterNot(Char::isISOControl)
             ChapterNotice(eventId, now, label.takeUnless { it.isBlank() || "://" in it } ?: "目录新增条目")
         }
     }
-    return ChapterJournal(now, next, known + page.titles.keys, notices + changes)
+    return ChapterJournal(now, next, known + page.titles.keys, retained + changes)
 }
 
 private fun StorageAtomicFile.readRecord(key: String): ChapterJournal {
@@ -152,6 +182,7 @@ private suspend fun StorageAtomicFile.saveRecord(key: String, record: ChapterJou
  * checkpoint before committing. Failed checks never replace prior notices. */
 internal suspend fun mangaAgendaSnapshot(
     context: PlatformContext, key: String, owner: String, source: String,
+    selected: Manga, addedAt: Long,
     detail: MangaDetail? = null, current: () -> Boolean = { true },
 ): MangaAgendaSnapshot {
     val directory = detail?.let { inspect(it) }
@@ -168,6 +199,6 @@ internal suspend fun mangaAgendaSnapshot(
     }
     return MangaAgendaSnapshot(record.checkedAt, record.notices.map {
         AgendaEvent("manga-update:" + it.id, owner, localDateAt(it.at), it.title, AgendaType.UPDATE,
-            note = "$source · 本机检查发现")
+            note = "$source · 本机检查发现", comic = MangaAgendaTarget(selected, addedAt, key, it.id))
     })
 }

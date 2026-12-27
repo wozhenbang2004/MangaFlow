@@ -115,7 +115,9 @@ internal fun TodayOverview(
         )
     }
     val lead = panel.lead
-    val due = agenda.events
+    val due = remember(agenda.events, agenda.plan.marks) {
+        agenda.events.filterNot { it in agenda.plan.marks }
+    }
     val preview = remember(due, wide) {
         due.asSequence().distinctBy { it.owner }.take(if (wide) 4 else 3).associateBy { it.owner }
     }

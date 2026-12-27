@@ -244,6 +244,7 @@ data class DetailState(
     val rankedSourcePreview: RankedSourcePreview? = null,
     // Only a current provider directory can trigger follow. The display list may also contain offline rows.
     val followDirectory: List<Chapter> = emptyList(),
+    val agendaTarget: dev.mangaflow.ui.MangaAgendaTarget? = null,
 )
 
 data class ChapterSourceOperation(val loading: Boolean = false, val error: String? = null,
@@ -1980,6 +1981,16 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         openManga(manga, continueChapterId, forceRefresh,
             _detail.value?.takeIf { it.manga.id == manga.id }?.rankedSourceWork)
 
+    internal fun openAgendaDirectory(work: Manga, target: dev.mangaflow.ui.MangaAgendaTarget) {
+        if (!library.isFavorite(work.id) || (library.favoriteAddedAt(work.id) ?: 0L) != target.addedAt ||
+            library.shelfStates.value[work.id] != dev.mangaflow.storage.ShelfState.FOLLOWING ||
+            !repository.sourceRequestAllowed(target.selected.sourceId, adult = false)) {
+            viewModelScope.launch { messages.send("追更记录或来源已变化，请重新打开日历。") }
+            return
+        }
+        openManga(work, null, true, null, target)
+    }
+
     /** A directory action must not start the first chapter of a local import. */
     fun openMangaDirectory(manga: Manga) {
         if (manga.sourceUrl != LOCAL_SOURCE_URL) {
@@ -2010,7 +2021,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         reviewsLoading = false,
     )
 
-    private fun openManga(manga: Manga, continueChapterId: String?, forceRefresh: Boolean, rankedFrom: SiteRankedWork?) {
+    private fun openManga(manga: Manga, continueChapterId: String?, forceRefresh: Boolean, rankedFrom: SiteRankedWork?,
+        agendaTarget: dev.mangaflow.ui.MangaAgendaTarget? = null) {
         rankedWorkRequest++
         rankedWorkJob?.cancel()
         cancelSourceResumeChoice()
@@ -2037,7 +2049,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
         // Navigation starts before a potentially large multi-source projection is built.
         _detail.value = DetailState(initialManga, detail = previous?.detail,
-            reviews = previous?.reviews.orEmpty(), loading = true, rankedSourceWork = rankedFrom)
+            reviews = previous?.reviews.orEmpty(), loading = true, rankedSourceWork = rankedFrom, agendaTarget = agendaTarget)
         detailJob = viewModelScope.launch {
             fun checkRankedIdentity(candidate: Manga) {
                 if (rankedFrom != null && !siteRankingsRepository.sameSourceResult(rankedFrom, manga, candidate))

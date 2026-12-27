@@ -36,6 +36,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.datetime.LocalDate
 
 /** Official Bangumi v0 contract: bangumi/api/open-api/v0.yaml, read 2026-11-16. */
 data class AnimeMetadataPage(val items: List<AnimeSubject>, val page: Int, val hasMore: Boolean,
@@ -50,6 +51,7 @@ data class AnimeMetadataDetailResult(
     val metadataEpisodes: List<AnimeEpisode>? = null,
 )
 internal class AnimeMetadataIdentityException(message: String) : IllegalStateException(message)
+internal data class AnimeScheduleDirectory(val episodes: List<AnimeEpisode>, val fresh: Boolean)
 
 class AnimeMetadataRepository(context: PlatformContext) {
     init { DownloadRoutingStore.get(context) }
@@ -183,6 +185,36 @@ class AnimeMetadataRepository(context: PlatformContext) {
         return douban.cachedDetail(subject)?.let { AnimeDetail(it, emptyList()) }
     }
 
+    /** Reading a calendar is a local operation, including when its only complete snapshot is stale. */
+    internal suspend fun cachedSchedule(subject: AnimeSubject): AnimeScheduleDirectory? {
+        val id = subject.canonicalBangumiId() ?: return null
+        val document = cache.read("detail:${subject.id}") ?: return null
+        val detail = AnimeDocumentCodec.detail(JSONObject(document.text))
+        check(detail.subject.canonicalBangumiId() == id)
+        return AnimeScheduleDirectory(detail.episodes, cache.isFresh(document, ContentCacheKind.DETAILS))
+    }
+
+    /** Only a user-requested batch supplies a route. Do not resolve titles, credentials or streams. */
+    internal suspend fun refreshSchedule(
+        subject: AnimeSubject, route: DownloadRouteSnapshot, current: () -> Boolean,
+    ): AnimeScheduleDirectory = withContext(Dispatchers.Default) {
+        val id = requireNotNull(subject.canonicalBangumiId())
+        check(current())
+        val result = readBangumiDetail(subject, id, route = route, current = current,
+            onEpisodesAvailable = { rows ->
+                // Missing dates are legitimate. A malformed published date must not erase
+                // a prior schedule or renew the freshness of its cached catalogue.
+                rows.forEach { row ->
+                    if (row.kind == AnimeEpisodeKind.MAIN) row.airDate?.let { date ->
+                        require(date.trim().length == 10 && LocalDate.parse(date.trim()).year > 0)
+                    }
+                }
+            })
+        check(current() && result.subject?.canonicalBangumiId() == id &&
+            result.episodeError == null && result.subjectError == null)
+        AnimeScheduleDirectory(checkNotNull(result.episodes), fresh = true)
+    }
+
     /** Source bootstrap persists its real local catalogue without inventing a metadata association. */
     suspend fun cacheCatalogDetail(detail: AnimeDetail) {
         require(detail.subject.canonicalDoubanId() != null) { "请选择有效的豆瓣作品。" }
@@ -251,13 +283,24 @@ class AnimeMetadataRepository(context: PlatformContext) {
                     return@withContext AnimeMetadataDetailResult(detail.subject, detail.episodes)
                 }
         }
+        readBangumiDetail(subject, id, onSubjectAvailable, onEpisodesAvailable)
+    }
+
+    private suspend fun readBangumiDetail(
+        subject: AnimeSubject, id: Int,
+        onSubjectAvailable: suspend (AnimeSubject, String?) -> Unit = { _, _ -> },
+        onEpisodesAvailable: suspend (List<AnimeEpisode>) -> Unit = {},
+        route: DownloadRouteSnapshot? = null, current: () -> Boolean = { true },
+    ): AnimeMetadataDetailResult {
+        val key = "detail:${subject.id}"
         val cacheGeneration = cache.generation
-        val http = AnimeHttp(BANGUMI_PROVIDER)
-        try {
+        val http = if (route != null) AnimeHttp(BANGUMI_PROVIDER, route) else AnimeHttp(BANGUMI_PROVIDER)
+        return try {
             // Both reads have exact subject ownership, but separate failure boundaries. A
             // metadata failure must not cancel/discard a successful episode catalogue (or vice versa).
             val (canonical, episodes) = coroutineScope {
                 val metadata = async { metadataRead {
+                    check(current())
                     val result = bangumiSubject(http.json(BANGUMI_API.newBuilder().addPathSegment("subjects")
                         .addPathSegment(id.toString()).build(), AnimeSourceStage.METADATA))
                         ?: throw AnimeMetadataIdentityException("该条目不是动画，请重新选择正确的番剧或季度。")
@@ -266,7 +309,7 @@ class AnimeMetadataRepository(context: PlatformContext) {
                     result
                 }.also { ready -> ready.getOrNull()?.let { onSubjectAvailable(it, null) } } }
                 val catalogue = async { metadataRead {
-                    bangumiEpisodes(http, id).map { episode ->
+                    bangumiEpisodes(http, id, current = current).map { episode ->
                         val number = episode.finiteNumber("sort")
                             ?: throw AnimeSourceException(BANGUMI_PROVIDER, AnimeSourceStage.METADATA, "番剧目录缺少剧集编号，暂时无法建立准确映射。")
                         val episodeId = episode.positiveInt("id")
@@ -285,7 +328,7 @@ class AnimeMetadataRepository(context: PlatformContext) {
                 ready.getOrNull()?.let { onEpisodesAvailable(it) }
                 metadata.await() to ready
             }
-            if (canonical.isSuccess && episodes.isSuccess) {
+            if (canonical.isSuccess && episodes.isSuccess && current()) {
                 val complete = AnimeDetail(canonical.getOrThrow(), episodes.getOrThrow())
                 cache.write(key, AnimeDocumentCodec.detail(complete).put("hasSubjectEpisodeNumbers", true)
                     .put("hasRatingCounts", true).toString(), cacheGeneration)
@@ -659,11 +702,14 @@ internal fun bangumiCover(images: JSONObject?, thumbnail: Boolean = false): Stri
     }.orEmpty()
 }
 
-internal suspend fun bangumiEpisodes(http: AnimeHttp, subjectId: Int, token: String? = null): List<JSONObject> {
+internal suspend fun bangumiEpisodes(
+    http: AnimeHttp, subjectId: Int, token: String? = null, current: () -> Boolean = { true },
+): List<JSONObject> {
     val output = mutableListOf<JSONObject>()
     val identities = mutableSetOf<Int>()
     var offset = 0
     while (true) {
+        check(current())
         val data = http.json(BANGUMI_API.newBuilder().addPathSegment("episodes")
             .addQueryParameter("subject_id", subjectId.toString()).addQueryParameter("limit", "200")
             .addQueryParameter("offset", offset.toString()).build(), AnimeSourceStage.METADATA, token = token)
