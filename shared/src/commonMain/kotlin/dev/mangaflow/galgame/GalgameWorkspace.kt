@@ -64,6 +64,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.ui.isCompactLandscapeViewport
+import dev.mangaflow.ui.todayVisible
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
@@ -531,14 +532,21 @@ internal fun GalgameWorkspace(
         onDispose { if (hasLocalBack) reportNestedBack(false) }
     }
     BackHandler(acceptsStageInput && !stageBack && previousViews.isNotEmpty(), onBack = ::previousView)
-    val acceptsHomeGame = acceptsStageInput && !working && library.loaded
     val consumeHomeGame by rememberUpdatedState(onHomeGameConsumed)
 
-    LaunchedEffect(library, homeGameId, acceptsHomeGame) {
+    LaunchedEffect(library, homeGameId, active, stageVisible, working, library.loaded,
+        touchGalLoaded, touchGalReadFailed, touchGalConfigured, hiddenSources) {
         val id = homeGameId ?: return@LaunchedEffect
-        if (!acceptsHomeGame) return@LaunchedEffect
+        if (!active || !library.loaded) return@LaunchedEffect
+        val game = library.items?.firstOrNull { it.id == id }
+        val needsAccount = game?.onlineSource == GalSource.TOUCHGAL || game?.catalogReference?.source == GalSource.TOUCHGAL
+        if (needsAccount && !touchGalLoaded && !touchGalReadFailed) return@LaunchedEffect
         // Home opens a library preview; starting the runner is still an explicit stage action.
-        if (library.items.orEmpty().any { it.id == id && !it.hidden }) {
+        if (!stageVisible || working) {
+            PlatformNotices.show("请先完成当前游戏操作，再重新选择作品。")
+        } else if (game == null || !game.todayVisible(hiddenSources, touchGalConfigured)) {
+            PlatformNotices.show("游戏或来源已变化，请重新选择作品。")
+        } else {
             previousViews = arrayListOf()
             viewName = GalView.STAGE.name
             query = ""

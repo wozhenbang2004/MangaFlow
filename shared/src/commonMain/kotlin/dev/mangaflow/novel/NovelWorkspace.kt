@@ -183,6 +183,7 @@ internal fun NovelWorkspace(
     destinationRequest: Int = 0,
     onDestinationChange: (NovelTab) -> Unit = {},
     onNestedContentChange: (Boolean) -> Unit = {},
+    resumeFromHome: Boolean = true,
 ) {
     val scope = rememberCoroutineScope()
     val saveable = rememberSaveableStateHolder()
@@ -672,29 +673,34 @@ internal fun NovelWorkspace(
     val homeResumeKeyNow by rememberUpdatedState(homeResumeBookKey)
     val consumeHomeResume by rememberUpdatedState(onHomeResumeConsumed)
     var handledHomeResume by remember(services) { mutableStateOf<String?>(null) }
-    LaunchedEffect(services, active, homeResumeBookKey) {
+    LaunchedEffect(services, active, homeResumeBookKey, resumeFromHome, destinationReady) {
         val requested = homeResumeBookKey
         if (requested == null) {
             handledHomeResume = null
             return@LaunchedEffect
         }
-        if (!active || requested == handledHomeResume) return@LaunchedEffect
+        if (!active || !destinationReady || requested == handledHomeResume) return@LaunchedEffect
         services.library.awaitLoaded()
         if (!activeNow || homeResumeKeyNow != requested) return@LaunchedEffect
         val snapshot = services.readingSnapshot()
-        val point = services.homeResumeCheckpoints(snapshot).firstOrNull { it.book.key.homeResumeKey() == requested }
+        val point = snapshot.progress.firstOrNull { it.book.key.homeResumeKey() == requested }
+        val saved = snapshot.saved.firstOrNull { it.key.homeResumeKey() == requested }
+        val book = saved ?: point?.book
         handledHomeResume = requested
-        if (point != null) {
+        if (snapshot.readUnavailable || book == null) {
+            problem = if (snapshot.readUnavailable) "暂时无法读取轻小说书架。" else "这部轻小说已从书架和历史移除。"
+        } else if (resumeFromHome && (point == null || services.readableCheckpoints(snapshot, listOf(point)).isEmpty())) {
+            problem = "这部轻小说的上次阅读位置已不可用。"
+        } else {
             personalSheet = null
             bookOriginSheet = null
             discussion = null
             trackingBook = null
             sourceSheetOwner = null
             problem = null
-            read(point.book, point.volumeId, point.chapter, point.blockIndex, origin = NovelReaderOrigin.HOME)
-        } else {
-            problem = if (snapshot.readUnavailable) "暂时无法读取轻小说的阅读记录。"
-                else "这部轻小说的上次阅读位置已不可用。"
+            if (resumeFromHome && point != null) {
+                read(point.book, point.volumeId, point.chapter, point.blockIndex, origin = NovelReaderOrigin.HOME)
+            } else openBook(book)
         }
         consumeHomeResume()
     }

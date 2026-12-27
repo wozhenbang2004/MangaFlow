@@ -108,6 +108,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Explore
@@ -199,6 +200,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.CancellationException
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.mangaflow.storage.WallpaperStore
+import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.DetailState
 import dev.mangaflow.MangaViewModel
 import dev.mangaflow.ReadingSession
@@ -409,12 +411,51 @@ private data class SidebarDestination(
     val experience: Boolean = false,
     val module: ContentModule? = null,
     val novel: NovelTab? = null,
+    val today: Boolean = false,
 ) {
-    val icon: ImageVector get() = module?.icon ?: novel?.navigationIcon ?: if (experience) Icons.Outlined.Tune
+    val icon: ImageVector get() = if (today) Icons.Outlined.CalendarMonth
+        else module?.icon ?: novel?.navigationIcon ?: if (experience) Icons.Outlined.Tune
         else anime?.icon ?: section.icon
-    fun title(profile: ContentProfile): String = module?.title ?: novel?.label ?: if (experience) "体验策略" else anime?.label
+    fun title(profile: ContentProfile): String = if (today) "我的今天"
+        else module?.title ?: novel?.label ?: if (experience) "体验策略" else anime?.label
         ?: if (profile == ContentProfile.ANIME && section == Section.SETTINGS) "应用设置"
         else section.navigationTitle(profile == ContentProfile.RESTRICTED)
+}
+
+private val todayShortcut = SidebarDestination(Section.SETTINGS, today = true)
+
+/** In-memory, single-use requests. Work IDs never become saved route or query history. */
+private sealed class TodayVisit(val module: ContentModule) {
+    class Comic(val book: Manga, val point: ReadingProgress?) : TodayVisit(ContentModule.MANGA)
+    class Novel(val key: String, val resume: Boolean) : TodayVisit(ContentModule.NOVEL)
+    class Anime(val id: String, val resume: Boolean) : TodayVisit(ContentModule.ANIME)
+    class Game(val id: String) : TodayVisit(ContentModule.GALGAME)
+}
+
+private fun TodayVisit.Comic.open(model: MangaViewModel) {
+    val sources = model.bodySources.entries.value
+    val downloads = model.downloads.queue.value.directory
+    fun matches(value: Manga) = value.sourceId == book.sourceId && value.id == book.id
+    val current = model.library.progressFor(book.id)?.takeIf { matches(it.manga) }
+    val work = model.library.favorites.value.firstOrNull(::matches) ?: current?.manga
+    if (!model.library.ready.value || model.library.restoreError.value != null ||
+        work == null || !work.todayVisible(sources, downloads)) {
+        PlatformNotices.show("作品或来源已变更，请重新查看书架。")
+        return
+    }
+    if (point == null) {
+        model.openManga(work)
+        return
+    }
+    if (current == null || current.chapterId.isBlank() || current != point) {
+        PlatformNotices.show("阅读位置已变化，请重新选择。")
+        return
+    }
+    if (!current.todayReadable(sources, downloads)) {
+        PlatformNotices.show("上次阅读的章节来源已不可用，请在作品详情里重新选择。")
+        return
+    }
+    model.continueReading(current)
 }
 
 private data class KayoLandscapeRoutes(
@@ -535,7 +576,7 @@ private fun AnimeWorkspaceDestination.sidebarEntry(): AnimeWorkspaceDestination?
 }
 
 private val SidebarDestination.isAppShortcut: Boolean
-    get() = module == null && anime == null && !experience && section == Section.SETTINGS
+    get() = module == null && anime == null && !experience && !today && section == Section.SETTINGS
 
 @Composable
 private fun UpdateDrawerLink(update: UpdateShortcut, sample: State<dev.mangaflow.update.UpdateState>,
@@ -586,7 +627,7 @@ private fun DrawerDestinationLink(
         else -> destination.title(profile)
     }
     val activate = { onSelect(destination) }
-    val action = if (command) {
+    val action = if (command || destination.today) {
         Modifier.clickable(interactionSource = interactions, indication = null, enabled = enabled,
             role = Role.Button, onClick = activate).then(if (selected) Modifier.semantics {
                 stateDescription = if (destination.module != null) "当前分区" else "当前页面"
@@ -781,7 +822,8 @@ private fun LandscapeToolsPanel(
 private class DrawerAction(val target: DrawerValue, val destination: Section? = null,
     val profile: ContentProfile? = null, val animeDestination: AnimeWorkspaceDestination? = null,
     val openExperience: Boolean = false, val startBranch: Boolean = false,
-    val novelDestination: NovelTab? = null) {
+    val novelDestination: NovelTab? = null, val openToday: Boolean = false,
+    val todayVisit: TodayVisit? = null) {
     var revealUpdates = false
     var revealGalStorage = false
     var rootCommitted by mutableStateOf(false)
@@ -1178,6 +1220,9 @@ private fun MangaFlowContent(
     val restrictedMetrics = remember(model) { MangaMetricState(model.metrics, { _ -> }, { _ -> }) }
     val displayedMetrics = if (restrictedMode) restrictedMetrics else metricState
     var drawerAction by remember { mutableStateOf<DrawerAction?>(null) }
+    var todayOpen by remember(contentProfile, section) { mutableStateOf(false) }
+    var todayVisit by remember { mutableStateOf<TodayVisit?>(null) }
+    var novelReturnPage by remember { mutableStateOf<RootPage?>(null) }
     fun openContentModule(module: ContentModule) {
         copyExploreOpen = false
         copyExploreReturnManga = null
@@ -1225,6 +1270,10 @@ private fun MangaFlowContent(
     }
     val restoringAnimeVideo = compactController?.restorePlaybackView?.collectAsStateWithLifecycle()?.value == true
     LaunchedEffect(compactController, restoringAnimeVideo, reading, detail, section) {
+        if (restoringAnimeVideo) {
+            todayOpen = false
+            todayVisit = null
+        }
         if (!restoringAnimeVideo || section == Section.ANIME && reading == null && detail == null) return@LaunchedEffect
         copyExploreOpen = false
         copyExploreReturnManga = null
@@ -1403,6 +1452,10 @@ private fun MangaFlowContent(
             return@LaunchedEffect
         }
         try {
+            if (action.destination != null || action.profile != null || action.target == DrawerValue.Open) {
+                todayOpen = false
+                todayVisit = null
+            }
             val destination = action.destination
             val destinationProfile = action.profile ?: contentProfile
             val destinationState = when (destinationProfile) {
@@ -1448,6 +1501,10 @@ private fun MangaFlowContent(
             }
             if (action.destination != null && rootAvailable()) {
                 openUpdateSettings = action.revealUpdates && destinationSection == Section.SETTINGS
+                // Hand off only after this exact route has won the interruptible transition.
+                todayVisit = action.todayVisit?.takeIf {
+                    it.module.profile == destinationProfile && destinationSection == destination
+                }
             }
             if (destinationSection != Section.NOVEL) requestedNovelName = null
             action.novelDestination?.let(::requestNovelTab)
@@ -1464,6 +1521,7 @@ private fun MangaFlowContent(
                 !drawer.isAnimationRunning && drawer.targetValue == DrawerValue.Closed) {
                 action.rootCommitted = true
                 if (action.openExperience) experienceOpen = true
+                if (action.openToday && rootAvailable() && !restrictedMode) todayOpen = true
                 return@LaunchedEffect
             }
             coroutineScope {
@@ -1483,6 +1541,7 @@ private fun MangaFlowContent(
                 }
             }
             if (drawerAction === action && action.openExperience) experienceOpen = true
+            if (drawerAction === action && action.openToday && rootAvailable() && !restrictedMode) todayOpen = true
         } finally {
             if (drawerAction === action && currentCoroutineContext().isActive) {
                 rootOpacity.snapTo(1f)
@@ -1520,6 +1579,8 @@ private fun MangaFlowContent(
     val currentVideoSection by rememberUpdatedState(section)
     LaunchedEffect(localVideoPath) {
         val path = localVideoPath ?: return@LaunchedEffect
+        todayOpen = false
+        todayVisit = null
         if (currentVideoSection != Section.ANIME) {
             changeSection(Section.ANIME)
             snapshotFlow { currentVideoSection }.first { it == Section.ANIME }
@@ -1594,7 +1655,7 @@ private fun MangaFlowContent(
         else DesktopNavigationRailWidth
     val owningModule = rootTrail.moduleAt(rootPage)
     val profileSections = remember(contentProfile, galgameNavigation, landscapeLauncher, restrictedMode) {
-        if (galgameNavigation) {
+        val sections = if (galgameNavigation) {
             buildList {
                 if (!landscapeLauncher) add(SidebarDestination(Section.DISCOVER))
                 add(SidebarDestination(Section.SETTINGS))
@@ -1607,6 +1668,7 @@ private fun MangaFlowContent(
                 .flatMap { if (it == Section.SETTINGS)
                     listOf(SidebarDestination(it, experience = true), SidebarDestination(it)) else listOf(SidebarDestination(it)) }
         }
+        if (restrictedMode) sections else listOf(todayShortcut) + sections
     }
     // Section tools keep their native profile and source. The five launch destinations own no work data.
     val moduleShortcuts = remember(landscapeLauncher) {
@@ -1638,10 +1700,10 @@ private fun MangaFlowContent(
         when {
             !desktop -> emptyList()
             galgameNavigation ->
-                listOf(SidebarDestination(Section.SETTINGS, experience = true), SidebarDestination(Section.SETTINGS))
+                listOf(todayShortcut, SidebarDestination(Section.SETTINGS, experience = true), SidebarDestination(Section.SETTINGS))
             owningModule == ContentModule.NOVEL ->
                 NovelTab.entries.map { SidebarDestination(Section.NOVEL, novel = it) } +
-                    listOf(SidebarDestination(Section.SETTINGS, experience = true), SidebarDestination(Section.SETTINGS))
+                    listOf(todayShortcut, SidebarDestination(Section.SETTINGS, experience = true), SidebarDestination(Section.SETTINGS))
             contentProfile == ContentProfile.ORDINARY -> localSections + SidebarDestination(Section.ACCOUNT)
             else -> localSections
         }
@@ -1849,6 +1911,7 @@ private fun MangaFlowContent(
     }
     val openWorkspaceSearch: () -> Unit = search@{
         if (section == Section.GALGAME && !galNavigation.canSearch) return@search
+        todayVisit = null
         rootTrail.cancelReplay()
         if (galMode) {
             if (section != Section.GALGAME) changeSection(Section.GALGAME)
@@ -2006,7 +2069,8 @@ private fun MangaFlowContent(
                 return@selectDrawer
             }
             rootTrail.cancelReplay()
-            if (destination.experience) drawerAction = DrawerAction(DrawerValue.Closed, openExperience = true)
+            if (destination.today && !restrictedMode) drawerAction = DrawerAction(DrawerValue.Closed, openToday = true)
+            else if (destination.experience) drawerAction = DrawerAction(DrawerValue.Closed, openExperience = true)
             else if (destination.anime != null) navigateAnime(destination.anime)
             else changeSection(destination.section)
         } else return@selectDrawer
@@ -2029,7 +2093,7 @@ private fun MangaFlowContent(
     ) {
     var settingsFindRequest by remember(section, frame.key) { mutableIntStateOf(0) }
     var downloadFindRequest by remember { mutableIntStateOf(0) }
-    val shellOverlayOpen = sourceManagement != null || sourceResumeChoice != null || authorWorks != null ||
+    val shellOverlayOpen = todayOpen || sourceManagement != null || sourceResumeChoice != null || authorWorks != null ||
         recentReadingOpen || tagSearchVisible || experienceOpen || profileSourcesOpen || sourceSettingsOpen ||
         sourceDetailsEntry != null || copySyncOpen || lanReadingSyncOpen || mangaTrackingOpen || adultProgressOpen
     var copyFindRequest by remember(frame.key) { mutableIntStateOf(0) }
@@ -2066,6 +2130,66 @@ private fun MangaFlowContent(
         drawerAction = DrawerAction(DrawerValue.Closed, page.section, page.profile, page.anime,
             novelDestination = page.novel)
     }
+    val todayAvailable = frame is Frame.Root && !restrictedMode && !animeImmersive && !animeFullscreen &&
+        !restoringAnimeVideo && libraryOpening == null
+    if (todayOpen && !todayAvailable) SideEffect { todayOpen = false }
+    if (todayOpen && todayAvailable) {
+        val visit: (TodayVisit) -> Unit = open@{ target ->
+            if (!todayOpen) return@open
+            todayOpen = false
+            if (drawerAction != null || restrictedMode || target.module !in zones ||
+                model.detail.value != null || model.reading.value != null) return@open
+            if (target is TodayVisit.Game && galLibrary.value.items.orEmpty().none { it.id == target.id && !it.hidden }) {
+                PlatformNotices.show("这款游戏已从列表移除。")
+                return@open
+            }
+            rootTrail.cancelReplay()
+            model.cancelLibraryReading()
+            selectedCover = null
+            focus.clearFocus(force = true)
+            keyboard?.hide()
+            if (section == Section.ANIME && target.module != ContentModule.ANIME) {
+                val anime = model.services.anime
+                if (!anime.minimizePlayback()) anime.closeDetail()
+            }
+            // A manga detail covers the original manga page. Cross-zone entries return to
+            // a real shelf, never the previously active private profile or a stale search.
+            val destination = if (target is TodayVisit.Comic) {
+                if (searchExpanded) {
+                    searchExpanded = false
+                    browseActions.suspendBrowseSearch()
+                }
+                if (rootPage.module == ContentModule.MANGA) section else Section.LIBRARY
+            } else target.module.section
+            novelReturnPage = rootPage.takeIf {
+                target is TodayVisit.Novel && target.resume && it.section != Section.NOVEL
+            }
+            drawerAction = DrawerAction(DrawerValue.Closed, destination, target.module.profile,
+                animeDestination = AnimeWorkspaceDestination.HOME.takeIf { target is TodayVisit.Anime },
+                todayVisit = target)
+        }
+        TodayHub(model, ordinaryFavorites, ordinaryHistory, drawerBackdrop,
+            onDismiss = { todayOpen = false },
+            onManga = { book, point -> visit(TodayVisit.Comic(book, point)) },
+            onNovel = { id, resume -> visit(TodayVisit.Novel(id, resume)) },
+            onAnime = { id, resume -> visit(TodayVisit.Anime(id, resume)) },
+            onGame = { id -> visit(TodayVisit.Game(id)) })
+    }
+    // The retiring page can remain composed during the transition. Only the new root can
+    // consume this instance, and a delayed callback cannot consume a subsequent request.
+    val pendingVisit = todayVisit
+    fun finishVisit() {
+        if (todayVisit === pendingVisit) todayVisit = null
+    }
+    if (pendingVisit != null) LaunchedEffect(pendingVisit, frame.key, rootHandoff, drawerAction, restoringAnimeVideo) {
+        if (rootHandoff || drawerAction != null || todayVisit !== pendingVisit) return@LaunchedEffect
+        if (restrictedMode || frame !is Frame.Root || pendingVisit.module != rootPage.module || restoringAnimeVideo) {
+            finishVisit()
+        } else if (pendingVisit is TodayVisit.Comic) {
+            finishVisit()
+            pendingVisit.open(model)
+        }
+    }
     val desktopBack: () -> Unit = {
         when {
             reading != null -> model.returnToMangaDetail()
@@ -2100,7 +2224,10 @@ private fun MangaFlowContent(
             return@navigate
         }
         rootTrail.cancelReplay()
-        if (destination.novel != null) {
+        if (destination.today) {
+            if (!restrictedMode && frame is Frame.Root && !shellOverlayOpen && !animeImmersive && !animeFullscreen)
+                drawerAction = DrawerAction(DrawerValue.Closed, openToday = true)
+        } else if (destination.novel != null) {
             if (desktopNovel && !floating && drawerAction == null) requestNovelTab(destination.novel)
             else drawerAction = DrawerAction(DrawerValue.Closed, Section.NOVEL, ContentProfile.ORDINARY,
                 novelDestination = destination.novel)
@@ -2136,7 +2263,7 @@ private fun MangaFlowContent(
         }
     }
     val openDesktopSettings: () -> Unit = {
-        val index = desktopSections.indexOfFirst { it.section == Section.SETTINGS && !it.experience }
+        val index = desktopSections.indexOfFirst { it.isAppShortcut }
         if (index >= 0) navigateDesktop(index, false) else changeSection(Section.SETTINGS)
     }
     val desktopNavigation: @Composable (State<Float>, Boolean) -> Unit = { labels, floating ->
@@ -2195,7 +2322,7 @@ private fun MangaFlowContent(
         backdrop = drawerBackdrop, workspaceBackdrop = desktopWorkspaceBackdrop,
         wallpaper = {
             if (desktopRoot && hasWallpaper) AppWallpaper(wallpaperStore, Modifier.fillMaxSize(),
-                active = !recentReadingOpen && !tagSearchVisible, underCatalogue = section.usesCatalogueVeil)
+                active = !todayOpen && !recentReadingOpen && !tagSearchVisible, underCatalogue = section.usesCatalogueVeil)
             else if (desktopRoot && desktopNovel)
                 Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface.copy(alpha = 1f)))
             else if (desktopRoot && !desktopGlass && section != Section.GALGAME && !(section == Section.ANIME && animeImmersive))
@@ -2228,6 +2355,12 @@ private fun MangaFlowContent(
                     event.isAltPressed && !event.isCtrlPressed && !event.isShiftPressed && !event.isMetaPressed)) {
                 zoneShortcutDown = event.type != KeyEventType.KeyUp
                 if (!zoneShortcutDown) zoneKeyboardRequest.value = true
+                true
+            } else if (desktopShortcutsActive && frame is Frame.Root && !restrictedMode && !desktopSearchOpen &&
+                !animeImmersive && !animeFullscreen && !animeOwnsBack && !novelOwnsBack &&
+                (section != Section.GALGAME || galNavigation.canSearch) &&
+                event.key == Key.K && event.isCtrlPressed && event.isShiftPressed && !event.isAltPressed && !event.isMetaPressed) {
+                if (event.type == KeyEventType.KeyUp) drawerAction = DrawerAction(DrawerValue.Closed, openToday = true)
                 true
             } else if (desktopShortcutsActive && !desktopSearchOpen &&
                 (frame is Frame.CopyExplore && copyLayerBack == null ||
@@ -2294,7 +2427,7 @@ private fun MangaFlowContent(
             }
         },
     ) {
-    val drawerAcceptsSwipes = frame is Frame.Root && !desktopNavigationVisible &&
+    val drawerAcceptsSwipes = frame is Frame.Root && !desktopNavigationVisible && !todayOpen &&
         section != Section.ANIME && section != Section.GALGAME &&
         (drawerVisible || platformKind != PlatformKind.ANDROID ||
             !(section == Section.DISCOVER && searchExpanded || novelOwnsBack))
@@ -2363,7 +2496,7 @@ private fun MangaFlowContent(
                         val (destinations, tools) = remember(profileSections, galgameNavigation) {
                             profileSections.filterNot {
                                 it.section == Section.NOVEL || galgameNavigation && it.section == Section.DISCOVER
-                            }.partition { it.section != Section.SETTINGS }
+                            }.partition { it.today || it.section != Section.SETTINGS }
                         }
                         val rows = remember(destinations, sidebarHeadings) {
                             sidebarNavigationRows(destinations.map { sidebarHeadings[it] })
@@ -2916,7 +3049,7 @@ private fun MangaFlowContent(
                         val searchScenes = remember(current.key) { mutableIntStateOf(0) }
                         CompositionLocalProvider(LocalCutoutRoutes provides edgePlacement, LocalLandscapeDock provides dock?.placement,
                             LocalSearchScenes provides searchScenes) {
-                        val rootWallpaperActive = current.key == frame.key && !recentReadingOpen && !tagSearchVisible
+                        val rootWallpaperActive = current.key == frame.key && !todayOpen && !recentReadingOpen && !tagSearchVisible
                         val chromeDensity = LocalDensity.current
                         val chromeTopInset = screenFitContentInsets().asPaddingValues().calculateTopPadding()
                         val discoveryBackground = browseActions.browseBackground(browse)
@@ -2939,10 +3072,12 @@ private fun MangaFlowContent(
                         val chromeReady by remember {
                             derivedStateOf { !searchExpanded && (searchForeground?.value ?: 0f) <= .02f }
                         }
-                        val rootActive = current.key == frame.key && !drawerVisible && !rootHandoff && !recentReadingOpen && authorWorks == null && !tagSearchVisible &&
+                        val rootActive = current.key == frame.key && !todayOpen && !drawerVisible && !rootHandoff && !recentReadingOpen && authorWorks == null && !tagSearchVisible &&
                             !lanReadingSyncOpen && !mangaTrackingOpen &&
                             !currentBack.gesturing && !currentBack.completed
                         val workspaceInputActive = rootActive && !shellOverlayOpen
+                        val visit = pendingVisit?.takeIf { current.key == frame.key && !restrictedMode &&
+                            current.section == it.module.section && drawerAction == null }
                         val closeSearch: () -> Unit = {
                             keyboard?.hide()
                             focus.clearFocus(force = true)
@@ -3134,6 +3269,14 @@ private fun MangaFlowContent(
                                         },
                                         onOpenCopyAccount = { changeSection(Section.ACCOUNT) },
                                         active = workspaceInputActive,
+                                        homeResumeBookKey = (visit as? TodayVisit.Novel)?.key,
+                                        resumeFromHome = (visit as? TodayVisit.Novel)?.resume == true,
+                                        onHomeResumeConsumed = { finishVisit() },
+                                        onExitHomeResume = {
+                                            val source = novelReturnPage
+                                            novelReturnPage = null
+                                            if (source != null && source == rootTrail.target(-1)) revisitRoot(-1)
+                                        },
                                         backRequest = novelBackRequest, searchRequest = novelSearchRequest, findRequest = novelFindRequest,
                                         navigationVisible = !desktopNavigationVisible,
                                         requestedDestination = pendingNovel,
@@ -3153,6 +3296,8 @@ private fun MangaFlowContent(
                                     )
                                     Section.GALGAME -> GalgameWorkspace(
                                         library = galLibrary.value,
+                                        homeGameId = (visit as? TodayVisit.Game)?.id,
+                                        onHomeGameConsumed = { finishVisit() },
                                         onNavigate = { drawerAction = DrawerAction(DrawerValue.Open) },
                                         navigation = galNavigation, searchRequest = galSearchRequest, active = workspaceInputActive,
                                         modifier = Modifier.fillMaxSize(),
@@ -3166,6 +3311,9 @@ private fun MangaFlowContent(
                                     )
                                     Section.ANIME -> AnimeWorkspace(
                                         controller = model.services.anime,
+                                        homeResumeId = (visit as? TodayVisit.Anime)?.id,
+                                        resumeFromHome = (visit as? TodayVisit.Anime)?.resume == true,
+                                        onHomeResumeConsumed = { finishVisit() },
                                         backdrop = searchBackdrop, navigation = navigation, active = workspaceInputActive,
                                         navigationVisible = !desktopNavigationVisible,
                                         searchRequest = animeSearchRequest, backRequest = animeBackRequest,

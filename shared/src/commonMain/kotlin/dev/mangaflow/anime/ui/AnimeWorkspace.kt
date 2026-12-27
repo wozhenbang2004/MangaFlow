@@ -209,6 +209,7 @@ internal fun AnimeWorkspace(
     onHomeResumeConsumed: () -> Unit = {},
     onFullscreenOrientationChange: (Boolean) -> Unit = {},
     onNestedContentChange: (Boolean) -> Unit = {},
+    resumeFromHome: Boolean = true,
 ) {
     // Keep a running document scan mounted across search -> detail -> playback.
     // The catalog composes no WebView until the index actually requests a read.
@@ -223,7 +224,7 @@ internal fun AnimeWorkspace(
         AnimeWorkspaceContent(controller, backdrop, navigation, navigationVisible, modifier, active,
             searchRequest, backRequest, browseRequest, onBrowseRequestConsumed, onPlaybackVisibility,
             requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange,
-            homeResumeId, onHomeResumeConsumed, onFullscreenOrientationChange, onNestedContentChange)
+            homeResumeId, onHomeResumeConsumed, onFullscreenOrientationChange, onNestedContentChange, resumeFromHome)
     }
 }
 
@@ -250,6 +251,7 @@ private fun AnimeWorkspaceContent(
     onHomeResumeConsumed: () -> Unit = {},
     onFullscreenOrientationChange: (Boolean) -> Unit = {},
     onNestedContentChange: (Boolean) -> Unit = {},
+    resumeFromHome: Boolean = true,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val desktopSectionNavigation = platformKind == PlatformKind.DESKTOP && !navigationVisible
@@ -1146,35 +1148,53 @@ private fun AnimeWorkspaceContent(
         openBrowseRoute(requestedDestination)
     }
 
-    // A Home tile is an explicit resume, not a second player or a detail link. Wait for the
-    // destination reset above: otherwise it can close the newly resumed work.
+    // Wait for the destination reset above to finish before opening the chosen work.
     val homeResumeReady = rootActive && !searchExpanded &&
         requestedDestination == AnimeWorkspaceDestination.HOME && displayedDestination == AnimeWorkspaceDestination.HOME &&
         navigationRequest != 0 && navigationRequest == consumedNavigationRequest &&
         searchRequest == consumedSearchRequest && backRequest == consumedBackRequest
     val homeContext = LocalMangaContext.current
     val consumeHomeResume by rememberUpdatedState(onHomeResumeConsumed)
-    LaunchedEffect(controller, homeContext, navigationRequest, homeResumeId, homeResumeReady) {
+    LaunchedEffect(controller, homeContext, navigationRequest, homeResumeId, homeResumeReady, resumeFromHome) {
         val subjectId = homeResumeId?.takeIf(String::isNotBlank) ?: return@LaunchedEffect
         if (!homeResumeReady || handledHomeResumeRequest == navigationRequest) return@LaunchedEffect
         handledHomeResumeRequest = navigationRequest
         consumeHomeResume()
+        // Recheck source visibility, file ownership and the latest live checkpoint after
+        // the sheet closes. The catalogue's card can already be obsolete at this point.
+        val target = AnimeLibraryStore.get(homeContext).loadedReadableSnapshot()?.let { library ->
+            todayAnimeEntry(subjectId, library, controller.builtInVideoSources,
+                controller.extensions.state.value, controller.downloads.playable.value)
+        }
+        val entry = target?.anime
+        if (target == null || entry == null || resumeFromHome && !target.resume) {
+            selectLibrary(history = resumeFromHome)
+            PlatformNotices.show(if (resumeFromHome) "上次观看记录暂不可用，已打开观看历史。" else "作品或片源已变化，请重新选择。")
+            return@LaunchedEffect
+        }
         val live = controller.state.value
         val phase = controller.playbackPhase.value
-        if (live.detail != null || live.detailLoading || live.detailError != null || live.resolving ||
-            live.playbackTarget != null || phase != AnimePlayerPhase.IDLE && phase != AnimePlayerPhase.RELEASED) return@LaunchedEffect
+        val compact = controller.playbackPresentation.value != AnimePlaybackPresentation.FULL
+        if (resumeFromHome && compact && live.detail?.subject?.id == subjectId &&
+            phase != AnimePlayerPhase.IDLE && phase != AnimePlayerPhase.RELEASED) {
+            controller.restoreFullPlayback()
+            return@LaunchedEffect
+        }
+        if (!compact && (live.detail != null || live.detailLoading || live.detailError != null || live.resolving ||
+            live.playbackTarget != null || phase != AnimePlayerPhase.IDLE && phase != AnimePlayerPhase.RELEASED)) {
+            PlatformNotices.show("当前播放状态已变化，请重新选择作品。")
+            return@LaunchedEffect
+        }
 
-        // Re-read the same loaded library used by the controller, not the Home card's old checkpoint.
-        val library = AnimeLibraryStore.get(homeContext).loadedReadableSnapshot()
-        val entry = library?.entries?.get(subjectId)
-        val progress = entry?.resume
-        if (library != null && entry != null && progress != null && entry.subject.id == subjectId &&
-            progress.belongsToWatchHistory(subjectId) && progress.updatedAt > (library.clearedHistoryAt[subjectId] ?: -1L) &&
-            progress.updatedAt > (library.dismissedResume[subjectId] ?: -1L)) {
-            resume(entry)
-        } else {
-            selectLibrary(history = true)
-            PlatformNotices.show("上次观看记录暂不可用，已打开观看历史。")
+        val progress = entry.resume
+        when {
+            !resumeFromHome -> open(entry.subject)
+            progress != null && (!progress.completed ||
+                controller.continuationTarget(subjectId, progress)?.followsCompleted == true) -> resume(entry)
+            else -> {
+                selectLibrary(history = true)
+                PlatformNotices.show("续播剧集已变化，请重新选择。")
+            }
         }
     }
 
