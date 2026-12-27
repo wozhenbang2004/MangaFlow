@@ -81,7 +81,7 @@ internal fun rememberNovelBrowseView(
     state: NovelBrowseState, filter: NovelBrowseFilter, libraryReady: Boolean, readUnavailable: Boolean,
 ): NovelBrowseView {
     val rows = state.groups
-    if (!filter.applied || rows.isEmpty()) return NovelBrowseView(state, rows.size, filter)
+    if (!filter.applied || rows.isEmpty()) return remember(state, filter) { NovelBrowseView(state, rows.size, filter) }
     val reading = LocalNovelBrowseReading.current.takeIf { filter.needsLibrary }
     val unavailable = filter.needsLibrary && (readUnavailable || reading == null)
     val waiting = filter.needsLibrary && !libraryReady
@@ -97,8 +97,10 @@ internal fun rememberNovelBrowseView(
         matches = withContext(Dispatchers.Default) { rows.filter { filter.accepts(it, reading) } }
     }
     // Filtering does not request extra pages, even if it shrinks a scrolling viewport to one row.
-    return NovelBrowseView(state.copy(groups = matches.orEmpty(), canLoadOnScroll = false), rows.size,
-        filter, checking = matches == null, recordsUnavailable = unavailable)
+    return remember(state, matches, filter, unavailable) {
+        NovelBrowseView(state.copy(groups = matches.orEmpty(), canLoadOnScroll = false), rows.size,
+            filter, checking = matches == null, recordsUnavailable = unavailable)
+    }
 }
 
 @Composable

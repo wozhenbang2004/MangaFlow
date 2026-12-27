@@ -27,17 +27,41 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.ArtworkMoreButton
 import dev.mangaflow.ui.DesktopContextMenuArea
+import dev.mangaflow.ui.ResumeSpotlight
 import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.copyMediaName
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.searchMatchText
+
+/** One real edition replaces the first row, keeping the same lazy key and focus target.
+ * Chapter length is unknown here. The location is a block index, never a percentage. */
+@Composable
+internal fun NovelResumeSpotlight(
+    book: NovelBook, point: NovelCheckpoint, source: String, active: Boolean,
+    onOpen: () -> Unit, onResume: (NovelCheckpoint) -> Unit, modifier: Modifier = Modifier, status: String? = null,
+) {
+    val time = remember(point.updatedAt) {
+        if (point.updatedAt > 0L) formatInstantMillis(point.updatedAt, "MM-dd HH:mm") else null
+    }
+    val origin = listOfNotNull("上次阅读", source.takeIf(String::isNotBlank), status, time).joinToString(" · ")
+    val location = listOfNotNull("章内位置 ${point.blockIndex + 1L}", point.chapter.title.takeIf(String::isNotBlank))
+        .joinToString("  ·  ")
+    key(point.location) {
+        NovelBookCommands(book, active, false, onOpen, point, null, onResume, null, null) { _, _ ->
+            ResumeSpotlight(book.title, origin, location, "继续阅读", { onResume(point) },
+                cover = { NovelCover(book, it) }, modifier = modifier, enabled = active,
+                secondaryLabel = "目录", onSecondary = onOpen)
+        }
+    }
+}
 
 /** Saving always targets the labelled representative, never an alternative with a reading position. */
 internal fun NovelBrowseReading.saveAction(book: NovelBook, source: String): ActionMenuEntry? {

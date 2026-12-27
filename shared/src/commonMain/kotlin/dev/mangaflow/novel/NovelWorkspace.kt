@@ -267,7 +267,9 @@ internal fun NovelWorkspace(
     }
     val filter = if (typedQuery.isNotEmpty()) searchSources else feedFilter
     val selectedSources = filter.value
-    val readingShelf = readingShelfRequested && tab == NovelTab.DISCOVER && typedQuery.isEmpty() && selectedSources.isEmpty()
+    // Source choices belong to the public catalogue. The personal reading list is opt-in
+    // and remains reachable even when the selected providers are offline.
+    val readingShelf = readingShelfRequested && tab == NovelTab.DISCOVER && typedQuery.isEmpty()
     val requestedSources = if (requestQuery.isNotEmpty()) searchSources.value else feedFilter.value
     val searchOptions = remember(services.online) {
         services.online.map { NovelSourceOption(it.id, it.label, it.canSearch) }
@@ -326,7 +328,7 @@ internal fun NovelWorkspace(
     val recentShelf = if (readingShelf && selection == null) remember(recent, resumableBooks) {
         // Each exact edition owns one tile. No title-based joining or substitute source.
         // Keep the home surface bounded. Older chapters and bookmarks remain in History.
-        NovelBrowseState(groups = resumableBooks.values.take(12).map { listOf(it.book) })
+        NovelBrowseState(groups = resumableBooks.values.take(NovelRecentLimit).map { listOf(it.book) })
     } else null
     val current = selection
     val currentKey = current?.book?.key
@@ -1182,7 +1184,7 @@ internal fun NovelWorkspace(
                         readUnavailable = library.readUnavailable,
                         localSource = services.local.id to services.local.label,
                         onReadingShelf = { enabled ->
-                            if (browseVisible && tab == NovelTab.DISCOVER && typedQuery.isEmpty() && selectedSources.isEmpty()) {
+                            if (browseVisible && tab == NovelTab.DISCOVER && typedQuery.isEmpty()) {
                                 readingShelfRequested = enabled
                             }
                         },
@@ -1242,6 +1244,12 @@ internal fun NovelWorkspace(
                 resumableBooks = resumableBooks,
                 transfersLoading = transfersLoading, transferNotice = transferNotice,
                 onOpenTools = { personalSheet = NovelPersonalSheet.TOOLS },
+                onDiscover = {
+                    if (activeNow && tabName == NovelTab.SHELF.name && selection == null && reading == null) {
+                        readingShelfRequested = false
+                        selectTab(NovelTab.DISCOVER)
+                    }
+                },
                 localSourceId = services.local.id, sourceLabel = services::label,
                 onImport = { chooseLocal() }, imports = imports,
                 onRepairLocal = { id -> chooseLocal(id) },

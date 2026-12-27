@@ -3290,6 +3290,7 @@ private fun MangaFlowContent(
                                         DiscoverScreen(
                                             state = if (desktop) displayedDiscovery else browse, repository = model.repository,
                                             history = if (restrictedMode) emptyList() else ordinaryHistory,
+                                            favorites = if (restrictedMode) emptyList() else ordinaryFavorites,
                                             onContinue = { record ->
                                                 if (workspaceInputActive && model.library.progressFor(record.manga.id) == record)
                                                     model.continueReading(record)

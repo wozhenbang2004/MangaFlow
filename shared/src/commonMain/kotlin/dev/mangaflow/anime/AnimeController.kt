@@ -1677,8 +1677,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             it.episode.subjectId == subjectId && it.episode.id == row.episodeId &&
             it.assetId == row.assetId && it.sourceId == row.sourceId }
 
-    internal fun historyDownloadGeneration(subjectId: String, row: AnimeWatchProgress): String? =
-        if (row.localDownloadId == null) null else historyOriginal(subjectId, row, downloads.state.value.entries)?.completedGeneration
+    internal fun historyDownloadGeneration(subjectId: String, row: AnimeWatchProgress,
+        rows: List<AnimeDownloadEntry>? = null): String? =
+        if (row.localDownloadId == null) null else historyOriginal(subjectId, row, rows ?: downloads.state.value.entries)?.completedGeneration
 
     internal data class OfflineContinuation(val previous: AnimeWatchProgress, val previousGeneration: String,
         val next: AnimeDownloadEntry)

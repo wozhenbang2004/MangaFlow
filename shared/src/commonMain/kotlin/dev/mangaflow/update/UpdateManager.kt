@@ -1,6 +1,7 @@
 package dev.mangaflow.update
 
 import dev.mangaflow.APP_DISPLAY_NAME
+import dev.mangaflow.net.retryAfterMillis
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.wallTimeMillis
@@ -44,16 +45,61 @@ internal const val UPDATE_FOREGROUND_INTERVAL = 30L * 60_000L
 internal fun updateCheckDue(lastCheck: Long): Boolean =
     lastCheck <= 0L || wallTimeMillis() - lastCheck !in 0L until UPDATE_FOREGROUND_INTERVAL
 
-internal class ForegroundUpdateCheck {
+internal class ForegroundUpdateCheck(savedRetryAt: Long, private val persist: (Long) -> Unit) {
     // Startup already performs recovery and a check. Suppress immediate retries after
     // network failures and repeated activity transitions, including clock changes.
     @Volatile private var lastAttempt = monotonicTimeMillis()
+    // Only the wall-clock deadline survives process death. Use elapsed time while running.
+    @Volatile private var retryAt = (savedRetryAt - wallTimeMillis()).takeIf { it in 1L..86_400_000L }
+        ?.let { monotonicTimeMillis() + it }
 
     fun attempted() { lastAttempt = monotonicTimeMillis() }
 
+    fun deferAutomatic(delayMillis: Long) {
+        val delay = delayMillis.coerceIn(0L, 86_400_000L)
+        val next = monotonicTimeMillis() + delay
+        if (next <= (retryAt ?: Long.MIN_VALUE)) return
+        retryAt = next
+        persist(wallTimeMillis() + delay)
+    }
+
+    fun automaticAllowed(): Boolean = retryAt?.let { monotonicTimeMillis() >= it } ?: true
+
+    fun succeeded() {
+        if (retryAt != null) {
+            retryAt = null
+            persist(0L)
+        }
+    }
+
     fun due(state: UpdateState): Boolean =
-        !state.busy && state.phase != UpdatePhase.READY && updateCheckDue(state.lastChecked) &&
+        !state.busy && state.phase != UpdatePhase.READY && automaticAllowed() && updateCheckDue(state.lastChecked) &&
             monotonicTimeMillis() - lastAttempt !in 0L until 5L * 60_000L
+}
+
+/** Only explicit server limits postpone automatic discovery. A plain 403 can be a route error.
+ * Never display a redirected asset URL, which can contain a temporary signature. */
+internal fun updateServiceError(
+    service: String, status: Int, retryAfter: String?, remaining: String?, reset: String?,
+    check: ForegroundUpdateCheck? = null,
+): String {
+    val now = wallTimeMillis()
+    val exhausted = remaining?.trim() == "0"
+    val resetDelay = if (!exhausted || status !in setOf(403, 429)) null else reset?.trim()?.toLongOrNull()
+        ?.takeIf { it in 1L..253_402_300_799L }?.let { (it * 1000L - now).coerceIn(0L, 86_400_000L) }
+    val wait = maxOf(retryAfterMillis(retryAfter, now) ?: 0L, resetDelay ?: 0L)
+    if (wait > 0L) check?.deferAutomatic(wait)
+    else if (status == 429 || status == 403 && exhausted) check?.deferAutomatic(5L * 60_000L)
+    val advice = when {
+        wait >= 60_000L -> "约 ${(wait + 59_999L) / 60_000L} 分钟后重试"
+        wait > 0L -> "${(wait + 999L) / 1000L} 秒后重试"
+        else -> "请稍后重试"
+    }
+    return when {
+        status == 429 || status == 403 && (exhausted || wait > 0L) -> "$service 请求过于频繁（$status），$advice"
+        status == 403 -> "$service 拒绝访问（403），请检查更新下载线路或稍后重试"
+        else -> "$service 暂不可用（HTTP $status），$advice"
+    }
 }
 
 internal enum class UpdateSchedule(val label: String) {

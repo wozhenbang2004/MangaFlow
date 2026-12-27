@@ -5,14 +5,18 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.ViewList
@@ -35,6 +39,8 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.AnchoredActionMenu
+import dev.mangaflow.ui.CatalogueState
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.CompactSearchResumeButton
 import dev.mangaflow.ui.CompactSearchWorkLayout
 import dev.mangaflow.ui.DesktopVerticalScrollbar
@@ -44,10 +50,13 @@ import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.paneChange
 import dev.mangaflow.ui.rememberReadingMatches
 import dev.mangaflow.ui.searchMatchText
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private enum class ShelfSection(val label: String) {
     ALL("全部"), READING("续读"), WAITING("待开始"), FOLLOWED("追更"), UPDATED("有更新"),
@@ -58,6 +67,29 @@ private enum class NovelShelfOrder(val label: String) {
     RECENT("最近阅读"), ADDED("最近加入"), TITLE("书名顺序"), UPDATED("有更新优先")
 }
 
+private class ShelfFacts(library: NovelLibraryState) {
+    val offline = library.downloads.groupingBy { it.book.key }.eachCount()
+    val bookmarked = library.bookmarks.groupingBy { it.book.key }.eachCount()
+    val read = buildSet {
+        library.progress.forEach { add(it.book.key) }
+        library.chapterProgress.forEach { add(it.book.key) }
+    }
+}
+
+/** Old libraries can have thousands of chapter records for just a handful of books.
+ * The default wall can show books and their latest positions before these counts are ready. */
+@Composable
+private fun rememberShelfFacts(library: NovelLibraryState): ShelfFacts? {
+    val facts = remember(library.progress, library.chapterProgress, library.downloads, library.bookmarks) {
+        val size = library.progress.size + library.chapterProgress.size + library.downloads.size + library.bookmarks.size
+        mutableStateOf(if (size <= 256) ShelfFacts(library) else null)
+    }
+    if (facts.value == null) LaunchedEffect(facts) {
+        facts.value = withContext(Dispatchers.Default) { ShelfFacts(library) }
+    }
+    return facts.value
+}
+
 @Composable
 internal fun NovelShelf(
     library: NovelLibraryState, positions: Map<NovelBookKey, NovelCheckpoint>,
@@ -66,15 +98,27 @@ internal fun NovelShelf(
     clear: () -> Unit, onImport: () -> Unit, canImport: Boolean, importRevision: Int?,
     onOpen: (NovelBook) -> Unit, onResume: (NovelCheckpoint) -> Unit,
     onRetryFollowing: (Map<NovelBookKey, NovelFollowResult>) -> Unit,
-    onRepairLocal: ((String) -> Unit)? = null,
+    onRepairLocal: ((String) -> Unit)?, onDiscover: () -> Unit,
 ) {
     var filterName by rememberSaveable { mutableStateOf(ShelfSection.ALL.name) }
     val filter = ShelfSection.valueOf(filterName)
     var sort by rememberSaveable { mutableStateOf(NovelShelfOrder.RECENT.name) }
     var list by rememberSaveable { mutableStateOf(false) }
-    var sorting by remember(active) { mutableStateOf(false) }
     val order = NovelShelfOrder.valueOf(sort)
-    val offline = remember(library.downloads) { library.downloads.groupingBy { it.book.key }.eachCount() }
+    if (library.saved.isEmpty()) {
+        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
+            CatalogueState("书架还没有轻小说", "从发现页把喜欢的版本加入书架，或从本机导入 EPUB、TXT。",
+                Modifier.widthIn(max = 560.dp).padding(horizontal = inset)) {
+                MotionButton(onDiscover, enabled = active) { Text("去发现") }
+                MotionTextButton(onImport, enabled = canImport) { Text("导入小说") }
+            }
+        }
+        return
+    }
+    val facts = rememberShelfFacts(library)
+    val offline = facts?.offline.orEmpty()
+    val read = facts?.read.orEmpty()
+    val bookmarked = facts?.bookmarked.orEmpty()
     val context = LocalMangaContext.current
     val localKeys = remember(library.saved, localId) {
         library.saved.asSequence().filter { it.sourceId == localId }.map { it.key }.toSet()
@@ -100,13 +144,6 @@ internal fun NovelShelf(
     }
     val updated = remember(checks) { checks.filterValues { it.updated }.keys }
     val failed = remember(checks) { checks.filterValues { it.problem != null && !it.checking } }
-    val read = remember(library.progress, library.chapterProgress) {
-        buildSet {
-            library.progress.forEach { add(it.book.key) }
-            library.chapterProgress.forEach { add(it.book.key) }
-        }
-    }
-    val bookmarked = remember(library.bookmarks) { library.bookmarks.groupingBy { it.book.key }.eachCount() }
     val sections = remember(filter, library.following, localId) {
         if (filter == ShelfSection.FAILED || library.following.any { it.sourceId != localId }) ShelfSection.entries
         else ShelfSection.entries.dropLast(1)
@@ -114,8 +151,8 @@ internal fun NovelShelf(
     fun includes(key: NovelBookKey, section: ShelfSection): Boolean {
         return when (section) {
             ShelfSection.ALL -> true
-            ShelfSection.READING -> key in positions && key !in missing
-            ShelfSection.WAITING -> key !in read && key !in missing
+            ShelfSection.READING -> key in positions && key !in missing && !(checkingLocal && key.sourceId == localId)
+            ShelfSection.WAITING -> key !in read && key !in missing && !(checkingLocal && key.sourceId == localId)
             ShelfSection.FOLLOWED -> key.sourceId != localId && key in library.following
             ShelfSection.UPDATED -> key in updated
             ShelfSection.BOOKMARKS -> key in bookmarked
@@ -124,7 +161,7 @@ internal fun NovelShelf(
             ShelfSection.FAILED -> key in failed
         }
     }
-    val counts = remember(matches, positions, read, bookmarked, library.following, offline, updated,
+    val counts = if (facts == null || checkingLocal) null else remember(matches, positions, read, bookmarked, library.following, offline, updated,
         failed.keys, localId, missing, checkingLocal, sections) {
         matches?.let { books ->
             val totals = IntArray(sections.size)
@@ -140,13 +177,25 @@ internal fun NovelShelf(
         read.takeIf { filter == ShelfSection.WAITING }, bookmarked.takeIf { filter == ShelfSection.BOOKMARKS },
         library.following.takeIf { filter == ShelfSection.FOLLOWED }, offline.takeIf { filter == ShelfSection.OFFLINE },
         missing.takeIf { filter == ShelfSection.READING || filter == ShelfSection.WAITING || filter == ShelfSection.OFFLINE },
-        localId, checkingLocal && filter == ShelfSection.OFFLINE, updated.takeIf { filter == ShelfSection.UPDATED || order == NovelShelfOrder.UPDATED },
+        localId, checkingLocal && (filter == ShelfSection.OFFLINE || filter == ShelfSection.READING || filter == ShelfSection.WAITING),
+        updated.takeIf { filter == ShelfSection.UPDATED || order == NovelShelfOrder.UPDATED },
         failed.keys.takeIf { filter == ShelfSection.FAILED }) {
         val books = if (filter == ShelfSection.ALL) matches.orEmpty() else matches.orEmpty().filter { includes(it.key, filter) }
         when (order) {
-            NovelShelfOrder.RECENT -> if (positions.isEmpty()) books else books
-                .map { it to (positions[it.key]?.updatedAt ?: Long.MIN_VALUE) }
-                .sortedByDescending { it.second }.map { it.first }
+            NovelShelfOrder.RECENT -> if (positions.isEmpty()) books else {
+                // Sort only the started titles. Preserve insertion order for the rest of a large shelf.
+                val recent = mutableListOf<Pair<NovelBook, Long>>()
+                val remaining = mutableListOf<NovelBook>()
+                for (book in books) {
+                    val point = positions[book.key]
+                    if (point != null) recent.add(book to point.updatedAt) else remaining.add(book)
+                }
+                recent.sortByDescending { it.second }
+                buildList(books.size) {
+                    recent.forEach { add(it.first) }
+                    addAll(remaining)
+                }
+            }
             NovelShelfOrder.ADDED -> books
             NovelShelfOrder.TITLE -> books.sortedWith { a, b -> a.title.compareTo(b.title, ignoreCase = true) }
             NovelShelfOrder.UPDATED -> if (updated.isEmpty()) books else {
@@ -155,44 +204,24 @@ internal fun NovelShelf(
             }
         }
     }
-    if (library.saved.isEmpty()) {
-        EmptyMessage("书架还没有轻小说", "从发现页收藏作品，也可以一次导入多本 EPUB 或 TXT。",
-            "导入小说".takeIf { canImport }, onImport)
-        return
-    }
     Column(Modifier.fillMaxSize()) {
-        NovelCollectionBar(sections.map { it.label }, sections.indexOf(filter), { filterName = sections[it].name }, inset, counts, active) {
-            if (filter == ShelfSection.FAILED) {
-                val targets = remember(visible, failed) {
-                    visible.mapNotNull { book -> failed[book.key]?.let { book.key to it } }.toMap()
-                }
-                MotionTextButton({ onRetryFollowing(targets) }, modifier = Modifier.heightIn(min = 44.dp),
-                    enabled = active && targets.isNotEmpty(), contentPadding = PaddingValues(horizontal = 6.dp)) {
-                    Text(if (targets.isEmpty()) "重试失败项" else "重试 ${targets.size} 部", maxLines = 1)
-                }
-            }
-            val label = if (list) "切换到封面墙" else "切换到图文列表"
-            MotionIconButton({ list = !list }, Modifier.size(44.dp), enabled = active, tooltip = label) {
-                Icon(if (list) Icons.Outlined.GridView else Icons.Outlined.ViewList, label, Modifier.size(20.dp))
-            }
-            Box {
-                val description = "书架排序，当前${order.label}"
-                MotionIconButton({ sorting = !sorting }, Modifier.size(44.dp), enabled = active, tooltip = description) {
-                    Icon(Icons.AutoMirrored.Outlined.Sort, description, Modifier.size(20.dp))
-                }
-                AnchoredActionMenu(sorting && active, NovelShelfOrder.entries.map { option ->
-                    ActionMenuEntry(option.label, selected = option == order) { sort = option.name }
-                }, onDismiss = { sorting = false }, backdrop = backdrop)
-            }
+        val targets = if (filter != ShelfSection.FAILED) emptyMap() else remember(visible, failed) {
+            visible.mapNotNull { book -> failed[book.key]?.let { book.key to it } }.toMap()
         }
+        NovelShelfControls(sections, filter, counts, order, list, active, backdrop, inset,
+            onFilter = { filterName = it.name }, onOrder = { sort = it.name }, onLayout = { list = !list },
+            retries = targets.size, onRetry = { onRetryFollowing(targets) })
         val positionsByFilter = key(order) { List(ShelfSection.entries.size) { rememberLazyGridState() } }
         val grid = if (terms.isEmpty()) positionsByFilter[filter.ordinal]
             else key(filter, order, terms) { rememberLazyGridState() }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             when {
                 matches == null -> QuietLoading("正在查找书架")
+                facts == null && (filter == ShelfSection.OFFLINE || filter == ShelfSection.BOOKMARKS ||
+                    filter == ShelfSection.WAITING) -> QuietLoading("正在整理书架记录")
                 visible.isEmpty() && matches.isEmpty() -> NovelNoMatches(clear)
-                visible.isEmpty() && filter == ShelfSection.OFFLINE && checkingLocal -> QuietLoading("正在核对本机副本")
+                visible.isEmpty() && checkingLocal && (filter == ShelfSection.OFFLINE || filter == ShelfSection.READING ||
+                    filter == ShelfSection.WAITING) -> QuietLoading("正在核对本机副本")
                 visible.isEmpty() -> EmptyMessage(when (filter) {
                     ShelfSection.READING -> "暂无可续读的作品"
                     ShelfSection.WAITING -> "书架里没有待开始的作品"
@@ -232,14 +261,22 @@ internal fun NovelShelf(
                         (if (room >= 640.dp) 146.dp else 90.dp) * scale, gap, inset)
                     val compact = room < 480.dp * scale
                     val wide = platformKind == PlatformKind.DESKTOP || room >= 640.dp
+                    val first = visible.first().key
+                    val spotlight = terms.isEmpty() && order == NovelShelfOrder.RECENT &&
+                        (filter == ShelfSection.ALL || filter == ShelfSection.READING) &&
+                        first in positions && first !in missing && first !in failed && first !in updated &&
+                        !(checkingLocal && first.sourceId == localId)
                     LazyVerticalGrid(GridCells.Fixed(columns), modifier = Modifier.fillMaxSize().paneChange(filter),
                         state = grid, contentPadding = PaddingValues(horizontal = inset, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(gap),
                         verticalArrangement = Arrangement.spacedBy(if (list) 4.dp else 16.dp)) {
-                        items(visible, key = { it.key.homeResumeKey() }, contentType = { list }) { book ->
+                        itemsIndexed(visible, key = { _, book -> book.key.homeResumeKey() },
+                            span = if (spotlight) ({ i, _ -> GridItemSpan(if (i == 0) maxLineSpan else 1) }) else null,
+                            contentType = { i, _ -> if (spotlight && i == 0) "resume" else if (list) "list" else "wall" }) { index, book ->
                             val key = book.key
                             val unavailable = key in missing
-                            val position = positions[key]?.takeUnless { unavailable }
+                            val verifying = checkingLocal && key.sourceId == localId
+                            val position = positions[key]?.takeUnless { unavailable || verifying }
                             val followed = key in library.following
                             val check = checks[key]
                             val count = offline[key] ?: 0
@@ -249,11 +286,17 @@ internal fun NovelShelf(
                                 check?.problem != null -> check.problem
                                 check?.updated == true -> book.latest.takeIf(String::isNotBlank)?.let { "有更新 · $it" } ?: "有更新"
                                 unavailable -> "本机副本缺失"
+                                verifying -> "正在核对本机副本"
                                 filter == ShelfSection.BOOKMARKS && marks > 0 -> "$marks 枚段落书签"
                                 book.sourceId == localId -> null
                                 count > 0 -> if (followed) "追更 · 已存 $count 章" else "已存 $count 章"
                                 followed -> "追更中"
                                 else -> null
+                            }
+                            if (spotlight && index == 0 && position != null) {
+                                NovelResumeSpotlight(book, position, sourceLabel(book.sourceId), active,
+                                    { onOpen(book) }, onResume, status = note)
+                                return@itemsIndexed
                             }
                             val byline = listOf(book.author, sourceLabel(book.sourceId)).distinct()
                                 .filter(String::isNotBlank).joinToString(" · ")
@@ -276,6 +319,74 @@ internal fun NovelShelf(
                     if (platformKind == PlatformKind.DESKTOP) DesktopVerticalScrollbar(grid,
                         Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NovelShelfControls(
+    sections: List<ShelfSection>, selected: ShelfSection, counts: List<Int>?, order: NovelShelfOrder, list: Boolean,
+    active: Boolean, backdrop: HazeState, inset: Dp, onFilter: (ShelfSection) -> Unit, onOrder: (NovelShelfOrder) -> Unit,
+    onLayout: () -> Unit, retries: Int, onRetry: () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = inset)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val full = maxWidth >= (sections.size * 112 + 186).dp * scale
+        val layoutButton = maxWidth >= (if (retries > 0) 408.dp else 364.dp) * scale
+        val orderLabel = maxWidth >= 680.dp * scale
+        val quick = when {
+            full -> sections
+            maxWidth >= 512.dp * scale -> listOf(ShelfSection.ALL, ShelfSection.READING, ShelfSection.WAITING,
+                ShelfSection.UPDATED)
+            else -> listOf(ShelfSection.ALL, ShelfSection.READING, ShelfSection.WAITING)
+        }
+        // Keep "全部" available even when a less common condition is selected from the menu.
+        val shown = if (selected in quick) quick else quick.dropLast(1) + selected
+        val totals = counts?.let { all -> shown.map { all[sections.indexOf(it)] } }
+        var filtering by remember(active, full) { mutableStateOf(false) }
+        var sorting by remember(active, layoutButton) { mutableStateOf(false) }
+        val layoutLabel = if (list) "切换到封面墙" else "切换到图文列表"
+        val layoutIcon = if (list) Icons.Outlined.GridView else Icons.Outlined.ViewList
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            CollectionTabs(shown.map { it.label }, shown.indexOf(selected), { onFilter(shown[it]) },
+                Modifier.weight(1f), counts = totals, unit = "本", enabled = active && !filtering && !sorting)
+            if (retries > 0) {
+                val retry = "重试 $retries 本检查失败的作品"
+                MotionIconButton(onRetry, Modifier.size(44.dp), enabled = active, tooltip = retry) {
+                    Icon(Icons.Outlined.Refresh, retry, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.error)
+                }
+            }
+            if (!full) Box {
+                val label = "书架筛选 · ${selected.label}"
+                MotionIconButton({ filtering = true }, Modifier.size(44.dp), enabled = active, tooltip = label) {
+                    Icon(Icons.Outlined.FilterList, label, Modifier.size(20.dp),
+                        tint = if (selected != ShelfSection.ALL) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                }
+                AnchoredActionMenu(filtering, if (filtering) sections.mapIndexed { index, section ->
+                    val title = counts?.let { "${section.label} · ${it[index]} 本" } ?: section.label
+                    ActionMenuEntry(title, selected = selected == section) { onFilter(section) }
+                } else emptyList(), onDismiss = { filtering = false }, backdrop = backdrop)
+            }
+            if (layoutButton) MotionIconButton(onLayout, Modifier.size(44.dp), enabled = active, tooltip = layoutLabel) {
+                Icon(layoutIcon, layoutLabel, Modifier.size(20.dp))
+            }
+            Box {
+                val description = if (layoutButton) "书架排序 · ${order.label}" else "排序和布局 · ${order.label}"
+                if (orderLabel) MotionTextButton({ sorting = true }, enabled = active,
+                    contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    Icon(Icons.AutoMirrored.Outlined.Sort, null, Modifier.size(18.dp))
+                    Text(order.label, Modifier.padding(start = 6.dp), maxLines = 1)
+                } else MotionIconButton({ sorting = true }, Modifier.size(44.dp), enabled = active,
+                    tooltip = description) {
+                    Icon(Icons.AutoMirrored.Outlined.Sort, description, Modifier.size(20.dp))
+                }
+                AnchoredActionMenu(sorting, if (sorting) buildList {
+                    for (option in NovelShelfOrder.entries) {
+                        add(ActionMenuEntry(option.label, selected = option == order) { onOrder(option) })
+                    }
+                    if (!layoutButton) add(ActionMenuEntry(layoutLabel, icon = layoutIcon, onClick = onLayout))
+                } else emptyList(), onDismiss = { sorting = false }, backdrop = backdrop)
             }
         }
     }

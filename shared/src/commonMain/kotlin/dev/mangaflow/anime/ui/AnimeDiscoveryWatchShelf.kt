@@ -6,22 +6,20 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.gestures.ScrollableDefaults
-import androidx.compose.foundation.gestures.snapping.SnapPosition
-import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -40,124 +38,196 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
+import dev.mangaflow.anime.AnimeController
+import dev.mangaflow.anime.AnimeEpisode
 import dev.mangaflow.anime.AnimeLibraryEntry
+import dev.mangaflow.anime.AnimeScreenState
+import dev.mangaflow.anime.downloads.AnimeDownloadEntry
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopMenuAction
+import dev.mangaflow.ui.DesktopVerticalScrollbar
+import dev.mangaflow.ui.DiscoveryHeading
+import dev.mangaflow.ui.ResumeSpotlight
+import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
+import dev.mangaflow.ui.platform.PlatformNotices
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
-@OptIn(ExperimentalFoundationApi::class)
+/** The recommendation grid and the private shelf share navigation, never their scroll or data source. */
 @Composable
-internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: LazyListState, active: Boolean,
-    onOpenHistory: () -> Unit, continuationLabel: (AnimeLibraryEntry) -> String,
-    onEpisodeHistory: (AnimeLibraryEntry) -> Unit, onResume: (AnimeLibraryEntry) -> Unit) {
-    if (entries.isEmpty()) return
-    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val motion = LocalMotionEnabled.current
-    val scope = rememberCoroutineScope()
-    val keys = remember(entries) { entries.map { it.subject.id } }
-    var pagingTarget by remember(scroll) { mutableStateOf<Int?>(null) }
-    var pagingJob by remember(scroll) { mutableStateOf<Job?>(null) }
-    var pageRevision by remember(scroll) { mutableIntStateOf(0) }
-    DisposableEffect(scroll, keys, active, motion) {
-        onDispose {
-            pageRevision++
-            pagingJob?.cancel()
-            pagingTarget = null
-        }
-    }
-    fun turn(direction: Int) {
-        if (!active) return
-        val layout = scroll.layoutInfo
-        val visible = layout.visibleItemsInfo.count {
-            it.offset >= layout.viewportStartOffset && it.offset + it.size <= layout.viewportEndOffset
-        }.coerceAtLeast(1)
-        val leading = pagingTarget ?: (scroll.firstVisibleItemIndex +
-            if (direction < 0 && scroll.firstVisibleItemScrollOffset > 0) 1 else 0)
-        val target = (leading + visible * direction).coerceIn(0, entries.lastIndex)
-        if (pagingTarget == target) return
-        val revision = ++pageRevision
-        pagingJob?.cancel()
-        pagingTarget = target
-        pagingJob = scope.launch {
-            try {
-                if (motion) scroll.animateScrollToItem(target) else scroll.scrollToItem(target)
-            } finally {
-                if (pageRevision == revision) pagingTarget = null
-            }
-        }
-    }
+internal fun AnimeHomeShelves(shelf: Int, active: Boolean, onSelect: (Int) -> Unit, onOpenFollowed: () -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val wide = maxWidth >= 600.dp * scale
-        val phone = !wide && platformKind != PlatformKind.DESKTOP
-        val gap = if (wide) 14.dp else 10.dp
-        val targetWidth = (if (wide) 200.dp else 264.dp) * scale
-        val across = ((maxWidth + gap) / (targetWidth + gap)).toInt().coerceAtLeast(1)
-        val cardWidth = when {
-            (phone || wide) && entries.size == 1 -> maxWidth
-            phone -> (maxWidth - 40.dp).coerceAtLeast(minOf(maxWidth, 236.dp * scale)).coerceAtMost(354.dp * scale)
-            entries.size == 1 -> minOf(maxWidth, (if (wide) 260.dp else 344.dp) * scale)
-            across > 1 -> (maxWidth - gap * (across - 1)) / across
-            else -> (maxWidth - 64.dp).coerceAtLeast(targetWidth).coerceAtMost(344.dp * scale).coerceAtMost(maxWidth)
-        }
-        val paged = platformKind == PlatformKind.DESKTOP && entries.size > across
-        val separateControls = paged && maxWidth < 244.dp * scale
-        val useHistoryIcon = maxWidth < 160.dp * scale || paged && maxWidth < 250.dp * scale
-        val pageControls: @Composable () -> Unit = {
-            MotionIconButton({ turn(-1) }, Modifier.size(40.dp), enabled = active && scroll.canScrollBackward,
-                tooltip = "较新的观看记录") {
-                Icon(Icons.AutoMirrored.Outlined.ArrowBack, "较新的观看记录", Modifier.size(18.dp))
-            }
-            MotionIconButton({ turn(1) }, Modifier.size(40.dp), enabled = active && scroll.canScrollForward,
-                tooltip = "较早的观看记录") {
-                Icon(Icons.AutoMirrored.Outlined.ArrowForward, "较早的观看记录", Modifier.size(18.dp))
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val iconOnly = maxWidth < 258.dp * scale
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            CollectionTabs(listOf("推荐", "继续观看"), shelf, onSelect, Modifier.weight(1f), enabled = active)
+            if (iconOnly) {
+                MotionIconButton(onOpenFollowed, Modifier.size(44.dp), enabled = active, tooltip = "我的追番") {
+                    Icon(Icons.Outlined.Bookmarks, "我的追番", Modifier.size(20.dp))
+                }
+            } else MotionTextButton(onOpenFollowed, enabled = active,
+                contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.heightIn(min = 44.dp)) {
+                Icon(Icons.Outlined.Bookmarks, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("我的追番", maxLines = 1, style = MaterialTheme.typography.labelLarge)
             }
         }
-        Column {
-            dev.mangaflow.ui.DiscoveryHeading("继续观看") {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (paged && !separateControls) pageControls()
-                    if (useHistoryIcon) {
-                        MotionIconButton(onOpenHistory, Modifier.size(44.dp), enabled = active, tooltip = "全部观看历史") {
-                            Icon(Icons.Outlined.History, "全部观看历史", Modifier.size(20.dp))
+    }
+}
+
+/** What the card actually offered. A replacement file or remapped successor requires a fresh choice. */
+internal data class AnimeDiscoveryResume(
+    val entry: AnimeLibraryEntry,
+    val next: AnimeEpisode? = null,
+    val generation: String? = null,
+    val offlineNext: AnimeController.OfflineContinuation? = null,
+) {
+    val action: String get() = next?.let { "下一集 · " + animeEpisodeLabel(it) } ?: "继续观看"
+
+    fun current(controller: AnimeController, epoch: Long): AnimeLibraryEntry? {
+        val live = controller.state.value
+        if (live.libraryRestoreEpoch != epoch || controller.libraryRestoreEpoch != epoch || live.libraryReadUnavailable) return null
+        val owner = live.library.firstOrNull { it.subject.id == entry.subject.id && it.resume == entry.resume } ?: return null
+        val originals = if (owner.resume?.localDownloadId == null) emptyList() else controller.downloads.state.value.entries
+        val now = live.discoveryResume(owner, controller, originals)
+        return owner.takeIf { now == copy(entry = owner) }
+    }
+}
+
+internal fun AnimeScreenState.discoveryResume(entry: AnimeLibraryEntry, controller: AnimeController,
+    originals: List<AnimeDownloadEntry>): AnimeDiscoveryResume? {
+    val row = entry.resume ?: return null
+    val id = entry.subject.id
+    if (libraryReadUnavailable || id.isBlank() || !row.belongsToWatchHistory(id) ||
+        row.updatedAt <= (dismissedResume[id] ?: -1L)) return null
+    if (row.completed) {
+        if (row.localDownloadId != null) {
+            val continuation = controller.offlineContinuation(id, row, originals) ?: return null
+            return AnimeDiscoveryResume(entry, continuation.next.episode, offlineNext = continuation)
+        }
+        val next = controller.continuationTarget(id, row)?.takeIf { it.followsCompleted } ?: return null
+        return AnimeDiscoveryResume(entry, next.episode)
+    }
+    if (row.positionMs <= 0L) return null
+    if (row.localDownloadId == null) return AnimeDiscoveryResume(entry)
+    val generation = controller.historyDownloadGeneration(id, row, originals) ?: return null
+    return AnimeDiscoveryResume(entry, generation = generation)
+}
+
+@Composable
+internal fun AnimeDiscoveryWatchShelf(
+    state: AnimeScreenState, controller: AnimeController, scroll: LazyGridState, backdrop: HazeState, active: Boolean,
+    top: Dp, bottom: Dp, navigation: @Composable (Boolean) -> Unit, onOpenHistory: () -> Unit,
+    onEpisodeHistory: (AnimeLibraryEntry) -> Unit, onResume: (AnimeLibraryEntry) -> Unit,
+) {
+    val offline = remember(state.library, state.libraryReadUnavailable, state.dismissedResume) {
+        !state.libraryReadUnavailable && state.library.any { entry ->
+            val row = entry.resume
+            row?.localDownloadId != null && row.belongsToWatchHistory(entry.subject.id) &&
+                row.updatedAt > (state.dismissedResume[entry.subject.id] ?: -1L)
+        }
+    }
+    // Progress bytes and source discovery events do not invalidate this local list.
+    val originals = if (offline) controller.downloads.playable.collectAsStateWithLifecycle().value else emptyList()
+    val bySubject = remember(originals) { originals.groupBy { it.subject.id } }
+    val entries = remember(controller, state.library, state.libraryReadUnavailable, state.libraryRestoreEpoch,
+        state.detail, state.dismissedResume, state.episodeProgress, bySubject) {
+        if (state.libraryReadUnavailable) emptyList() else state.library.mapNotNull { entry ->
+            state.discoveryResume(entry, controller, bySubject[entry.subject.id].orEmpty())
+        }.sortedByDescending { it.entry.resume?.updatedAt }
+    }
+    val latest = entries.firstOrNull()
+    val remaining = remember(entries) { entries.drop(1) }
+    fun choose(item: AnimeDiscoveryResume, action: (AnimeLibraryEntry) -> Unit) {
+        if (!active) return
+        val current = item.current(controller, state.libraryRestoreEpoch)
+        if (current != null) action(current) else PlatformNotices.show("观看记录或离线文件已变化，请重新选择。")
+    }
+    fun commands(item: AnimeDiscoveryResume) = if (platformKind == PlatformKind.DESKTOP) listOf(
+        DesktopMenuAction(item.action, icon = Icons.Filled.PlayArrow) { choose(item, onResume) },
+        DesktopMenuAction("逐集观看记录", icon = Icons.Outlined.History) { choose(item, onEpisodeHistory) },
+    ) else emptyList()
+    BoxWithConstraints(Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(active)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val inset = animeDiscoveryInset(maxWidth, state.discoveryColumns, animeDiscoveryColumns(maxWidth, state.discoveryColumns))
+        val width = (maxWidth - inset * 2).coerceAtLeast(1.dp)
+        val wide = width >= 600.dp * scale
+        val gap = if (wide) 14.dp else 8.dp
+        val columns = if (wide && remaining.size > 1) ((width + gap) / (224.dp * scale + gap)).toInt()
+            .coerceIn(2, 6) else 1
+        val cardWidth = (width - gap * (columns - 1)) / columns
+        LazyVerticalGrid(GridCells.Fixed(columns), state = scroll, modifier = Modifier.fillMaxSize(),
+            userScrollEnabled = active, contentPadding = PaddingValues(start = inset, end = inset, top = top + 4.dp, bottom = bottom),
+            verticalArrangement = Arrangement.spacedBy(gap), horizontalArrangement = Arrangement.spacedBy(gap)) {
+            item(key = "watch-shelves", span = { GridItemSpan(maxLineSpan) }) { navigation(active) }
+            if (latest == null) item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
+                val check = if (offline) {
+                    val downloads = controller.downloads.state
+                    val readiness = remember(downloads) {
+                        downloads.map { it.loading to (it.readIssue != null) }.distinctUntilChanged()
+                    }
+                    readiness.collectAsStateWithLifecycle(initialValue =
+                        downloads.value.loading to (downloads.value.readIssue != null)).value
+                } else null
+                when {
+                    state.libraryReadUnavailable -> AnimeMessage("观看记录暂时无法读取", "本地记录已保留。")
+                    check?.first == true -> AnimeQuietLabel("正在核对离线剧集")
+                    check?.second == true -> AnimeMessage("离线记录暂时无法读取", "观看历史仍可查看。",
+                        action = "全部观看历史", onAction = onOpenHistory)
+                    else -> AnimeMessage("暂无可续看的番剧", "看过的剧集和已隐藏的进度可在观看历史中查找。",
+                        action = "全部观看历史", onAction = onOpenHistory)
+                }
+            } else {
+                item(key = "latest:" + latest.entry.subject.id, span = { GridItemSpan(maxLineSpan) }) {
+                    val entry = latest.entry
+                    val progress = entry.resume ?: return@item
+                    val title = entry.subject.title.ifBlank { entry.subject.originalTitle.ifBlank { "未命名番剧" } }
+                    val whenSeen = remember(progress.updatedAt) { animeWatchRecordTime(progress.updatedAt) }
+                    val source = if (progress.localDownloadId != null) "离线" else animeSourceName(progress.sourceId, state)
+                    DesktopContextMenuArea(commands(latest), enabled = active) {
+                        ResumeSpotlight(title, listOf(whenSeen, source).filter(String::isNotBlank).joinToString(" · "),
+                            animeWatchLocation(entry, progress), latest.action, onResume = { choose(latest, onResume) },
+                            cover = { modifier -> AnimeCoverImage(rememberLibraryPosters(entry), title,
+                                modifier.clearAndSetSemantics { }, fade = true) },
+                            enabled = active, progress = animeWatchFraction(progress.takeUnless { it.completed }),
+                            secondaryLabel = "逐集记录", onSecondary = { choose(latest, onEpisodeHistory) })
+                    }
+                }
+                item(key = "history", span = { GridItemSpan(maxLineSpan) }) {
+                    DiscoveryHeading(if (remaining.isEmpty()) "观看历史" else "其他进度",
+                        detail = remaining.size.takeIf { it > 0 }?.let { "$it 部" }) {
+                        MotionTextButton(onOpenHistory, enabled = active, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("全部历史", style = MaterialTheme.typography.labelLarge)
                         }
-                    } else MotionTextButton(onOpenHistory, enabled = active, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text("全部历史", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+                items(remaining, key = { "resume:" + it.entry.subject.id }) { item ->
+                    val entry = item.entry
+                    DesktopContextMenuArea(commands(item), enabled = active) {
+                        AnimeDiscoveryResumeCard(entry, item.action, active, wide, solo = wide && columns == 1,
+                            reflow = cardWidth < 220.dp * scale, onEpisodeHistory = { choose(item, onEpisodeHistory) },
+                            onResume = { choose(item, onResume) })
                     }
                 }
             }
-            if (separateControls) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                pageControls()
-            }
-            LazyRow(state = scroll, modifier = Modifier.fillMaxWidth(), userScrollEnabled = active,
-                flingBehavior = if (phone && motion && entries.size > 1)
-                    rememberSnapFlingBehavior(scroll, SnapPosition.Start) else ScrollableDefaults.flingBehavior(),
-                horizontalArrangement = Arrangement.spacedBy(gap), contentPadding = PaddingValues(bottom = 3.dp)) {
-                items(entries, key = { it.subject.id }) { entry ->
-                    Box(Modifier.width(cardWidth)) {
-                        val action = continuationLabel(entry)
-                        val commands = if (active && platformKind == PlatformKind.DESKTOP) listOf(
-                            DesktopMenuAction(action, icon = Icons.Filled.PlayArrow) { onResume(entry) },
-                            DesktopMenuAction("逐集观看记录", icon = Icons.Outlined.History) { onEpisodeHistory(entry) },
-                        ) else emptyList()
-                        DesktopContextMenuArea(commands) {
-                            AnimeDiscoveryResumeCard(entry, action, active, wide, solo = wide && entries.size == 1,
-                                reflow = cardWidth < 220.dp * scale, onEpisodeHistory = { onEpisodeHistory(entry) },
-                                onResume = { onResume(entry) })
-                        }
-                    }
-                }
-            }
         }
+        if (platformKind == PlatformKind.DESKTOP) DesktopVerticalScrollbar(scroll,
+            Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
     }
 }
 

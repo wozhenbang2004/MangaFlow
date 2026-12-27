@@ -416,7 +416,11 @@ internal fun GalgameWorkspace(
     }
     val catalogueScope = remember(context, accountRevision) { Any() }
     val catalogueName = sourceName ?: "all"
-    val selectedDiscoverId = session.catalogueOrigins[catalogueName]
+    var homeFilter by remember(catalogueScope, catalogueName, view) { mutableStateOf(GalDiscoveryFilter.ALL) }
+    val discoveryFilter = if (searching) GalDiscoveryFilter.ALL else homeFilter
+    val catalogueKey = if (discoveryFilter == GalDiscoveryFilter.ALL) catalogueName
+        else "$catalogueName:${discoveryFilter.name}"
+    val selectedDiscoverId = session.catalogueOrigins[catalogueKey]
     // Confirmed searches stay in memory across source toggles, but never across accounts.
     var recents by session.recents
     fun recordQuery(text: String) {
@@ -467,6 +471,11 @@ internal fun GalgameWorkspace(
     LaunchedEffect(library) { library.load(); library.downloads.restore() }
     val items = library.items.orEmpty()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    // Recent titles are opt-in. Never put the open panel or its selection into saved state.
+    var recentPanel by remember(library, view, active, catalogueScope) { mutableStateOf(false) }
+    LaunchedEffect(lifecycle) {
+        if (!lifecycle.isAtLeast(Lifecycle.State.STARTED)) recentPanel = false
+    }
     var lastLaunchedId by rememberSaveable { mutableStateOf<String?>(null) }
     val recordsById = remember(items) { items.associateBy(GalGame::id) }
     val currentRecords by rememberUpdatedState(recordsById)
@@ -524,9 +533,10 @@ internal fun GalgameWorkspace(
         if (playingId == displayed && library.runningGame(displayed) == null) playingId = null
     }
     val storageOpen = rootNavigation.storageRequested
-    val canOpenDetail = gameSurface == null && !importing && batchReview == null && editor == null && launchIssue == null && windowsEntryChoice == null &&
+    val toolsClosed = gameSurface == null && !importing && batchReview == null && editor == null && launchIssue == null && windowsEntryChoice == null &&
         !sourcePickerOpen && discoveryTool == null && !runtimePanelOpen && !appPickerOpen && !libraryToolsOpen &&
         !downloadQueueOpen && website == null
+    val canOpenDetail = toolsClosed && !recentPanel
     val baseAvailable = canOpenDetail && selectedOnlineDetail == null
     val stageVisible = baseAvailable && !storageOpen
     LaunchedEffect(storageOpen, active, gameSurface != null) {
@@ -645,7 +655,7 @@ internal fun GalgameWorkspace(
     fun clearDisabledSource(option: GalSource) {
         val prefix = "${option.name}:"
         session.catalogueOrigins.toMap().forEach { (key, origin) ->
-            if (key == option.name || origin.startsWith(prefix)) session.catalogueOrigins.remove(key)
+            if (key == option.name || key.startsWith(prefix) || origin.startsWith(prefix)) session.catalogueOrigins.remove(key)
         }
         session.positions.forgetProvider(option)
         if (selectedSearchId?.startsWith(prefix) == true) selectedSearchId = null
@@ -1003,10 +1013,13 @@ internal fun GalgameWorkspace(
     val feeds = results.feeds
     val pending = results.pending
     val onlineById = remember(groups) { groups.associateBy(GalCatalogGroup::id) }
-    val lookup = remember(library, items) { library.DiscoveryLookup(items) }
+    val lookup = remember(library, items) { library.DiscoveryLookup(items, recordsById) }
     val currentLookup by rememberUpdatedState(lookup)
-    val catalogCards = if (discover) rememberGalCatalogCards(groups, lookup, catalogueScope, queryText) else null
-    val stageItems = catalogCards?.games ?: libraryDisplay
+    val catalogCards = if (discover)
+        rememberGalCatalogCards(groups, lookup, catalogueScope, queryText, hiddenSources, touchGalConfigured) else null
+    val stageItems = if (catalogCards == null) libraryDisplay else remember(catalogCards, discoveryFilter) {
+        catalogCards.select(discoveryFilter)
+    }
     val discoverySelection = if (queryText.isEmpty()) selectedDiscoverId else selectedSearchId
     val groupsByOrigin = remember(groups) {
         buildMap {
@@ -1015,13 +1028,16 @@ internal fun GalgameWorkspace(
             }
         }
     }
-    val activeSelection = if (discover) discoverySelection?.let(groupsByOrigin::get)?.id else selectedId
+    val activeSelection = if (discover) discoverySelection?.let(groupsByOrigin::get)?.id?.takeIf { id ->
+        discoveryFilter == GalDiscoveryFilter.ALL || catalogCards?.byId?.get(id)?.let(discoveryFilter::accepts) == true
+    } else selectedId
     val localStageById: Map<String, GalGame> = if (discover) emptyMap() else
         remember(stageItems) { stageItems.associateBy(GalGame::id) }
     val currentDisplay by rememberUpdatedState(localStageById)
     val currentOnline by rememberUpdatedState(onlineById)
-    val initial = remember(stageItems, discover, searching) {
-        if (discover && !searching) stageItems.firstOrNull { it.hasDiscoveryArt } ?: stageItems.firstOrNull()
+    val initial = remember(stageItems, discover, searching, discoveryFilter) {
+        if (discover && !searching && discoveryFilter == GalDiscoveryFilter.ALL)
+            stageItems.firstOrNull { it.hasDiscoveryArt } ?: stageItems.firstOrNull()
         else stageItems.firstOrNull()
     }
     val selected = activeSelection?.let { catalogCards?.byId?.get(it)?.game ?: localStageById[it] } ?: initial
@@ -1093,7 +1109,7 @@ internal fun GalgameWorkspace(
         enabledSources.any { it !in range.sources && it.queryHint(queryText) == null } &&
         pending.isEmpty() && feeds.size == sourceList.size
     val catalogue = GalCatalogControls(
-        range = range, catalogueName = catalogueName, searching = searching, position = searchPosition,
+        range = range, catalogueName = catalogueKey, searching = searching, position = searchPosition,
         failed = failedCount, waiting = pending.size, sourceCount = sourceList.size,
         selectedOrigin = discoverySelection.takeIf { activeSelection != null }, onChoose = ::chooseScope,
         onSearch = { visible ->
@@ -1192,10 +1208,10 @@ internal fun GalgameWorkspace(
             !openGalInspectedApk(context, app)) notify("已入库。系统暂时无法打开 APK 安装器。")
     }
 
-    // The overflow menu can return to a parked process from any tab. A stale click only
-    // targets its original live window, never a new launch or a replacement session.
+    // The public catalogue keeps window titles behind a deliberate “本机续玩” action.
+    // Library tabs can return to their original window, never a replacement process.
     val stageAvailable by rememberUpdatedState(acceptsStageInput)
-    val runningActions = library.activeSessions.mapNotNull { id ->
+    val runningActions = if (discover) emptyList() else library.activeSessions.mapNotNull { id ->
         val game = recordsById[id]?.takeUnless { it.hidden } ?: return@mapNotNull null
         val live = library.runningGame(id)?.takeIf { it.display != null } ?: return@mapNotNull null
         val identity = listOfNotNull(game.title, game.libraryBuildLabel()).joinToString(" · ")
@@ -1221,11 +1237,17 @@ internal fun GalgameWorkspace(
                 if (localSearch) searchSelection = id
                 else if (!discover && refined) session.refinedSelections[localKey] = libraryFilter to id
                 else if (!discover) librarySelections[localKey] = id
-                else if (queryText.isEmpty()) onlineById[id]?.main?.let { session.catalogueOrigins[catalogueName] = it.stageId }
+                else if (queryText.isEmpty()) onlineById[id]?.main?.let { session.catalogueOrigins[catalogueKey] = it.stageId }
                 else selectedSearchId = onlineById[id]?.main?.stageId
             },
             runningActions = runningActions,
             catalogCards = catalogCards,
+            discoveryFilter = discoveryFilter,
+            onDiscoveryFilter = { homeFilter = it },
+            onRecentGames = {
+                if (stageAvailable && !working && !searching && viewName == GalView.DISCOVER.name)
+                    recentPanel = true
+            },
             onVersions = { game -> openStageGame(game, launch = false, tab = GalDetailTab.EDITIONS) },
             // Check the APK only while this card actually has a visible action strip.
             installedAction = { installed ->
@@ -1256,7 +1278,7 @@ internal fun GalgameWorkspace(
                 val index = currentLookup
                 val visible = index.visibleEditions(origins)
                 val known = origins.mapNotNull(index::existingEntry).distinctBy(GalGame::id)
-                val eligible = known.filter { it in visible && !it.hidden }
+                val eligible = known.filter { it in visible && it.todayVisible(hiddenSources, touchGalConfigured) }
                 val existing = eligible.firstOrNull { it.favorite } ?: eligible.firstOrNull()
                 if (online != null && existing == null && (known.isNotEmpty() || visible.isNotEmpty())) {
                     notify("请先在游戏库中确认作品的版本和可见性。")
@@ -1445,6 +1467,38 @@ internal fun GalgameWorkspace(
         }
     }
 
+    val recentAvailable by rememberUpdatedState(recentPanel && active && toolsClosed && !storageOpen &&
+        selectedOnlineDetail == null && !searching && discover && lifecycle.isAtLeast(Lifecycle.State.STARTED))
+    if (recentAvailable) {
+        val owner = accountRevision
+        fun canChoose() = recentAvailable && recentPanel && !working && viewName == GalView.DISCOVER.name &&
+            touchGalSessionChanges.value === owner &&
+            (platformKind != PlatformKind.ANDROID || lifecycle == Lifecycle.State.RESUMED)
+        GalRecentPanel(library, installationChecks, hiddenSources, touchGalConfigured, enabled = canChoose(),
+            onDismiss = { recentPanel = false },
+            onLibrary = {
+                if (canChoose()) {
+                    recentPanel = false
+                    selectView(GalView.LIBRARY)
+                }
+            },
+            onChoose = choose@{ game, expected, launch ->
+                if (!canChoose() || !game.todayVisible(hiddenSources, touchGalConfigured) ||
+                    library.items?.firstOrNull { it.id == game.id } != game) return@choose
+                // A stale window action must never start a replacement process, even for the same edition.
+                if (launch && (library.runningGame(game.id) !== expected ||
+                        expected != null && expected.display == null ||
+                        expected == null && (!game.hasGalLaunchTarget() || game.id in library.activeSessions ||
+                            library.isStarting(game.id) || library.activeSaveGame == game.id))) return@choose
+                recentPanel = false
+                when {
+                    !launch -> editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null,
+                        page = GalEditorPage.OVERVIEW)
+                    expected != null -> playingId = game.id
+                    else -> play(game)
+                }
+            })
+    }
     val showSourcePicker = sourcePickerOpen && discoveryTool == null && !downloadQueueOpen && visit == null && website == null
     val sourcePickerState = rememberSaveableStateHolder()
     if (showSourcePicker) sourcePickerState.SaveableStateProvider("providers") {

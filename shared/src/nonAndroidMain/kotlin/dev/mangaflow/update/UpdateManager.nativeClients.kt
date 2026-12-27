@@ -7,6 +7,9 @@ import dev.mangaflow.net.readRelayBinding
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.NetworkClient
+import dev.mangaflow.net.NetworkResponse
+import dev.mangaflow.net.NetworkFailureKind
+import dev.mangaflow.net.networkFailureKind
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRouteSnapshot
@@ -41,7 +44,9 @@ actual class UpdateManager private constructor(private val context: PlatformCont
     actual val automatic: Boolean get() = prefs.getBoolean("automatic", true)
     private var job: Job? = null
     private var started = false
-    private val foregroundCheck = ForegroundUpdateCheck()
+    private val foregroundCheck = ForegroundUpdateCheck(prefs.getLong("check_retry_at", 0L)) { deadline ->
+        prefs.edit().putLong("check_retry_at", deadline).apply()
+    }
     private var incrementalPlan: NativeIncrementalPlan? = null
     // A checkpoint only retains the user's intent. Always fetch a fresh
     // release manifest before authorizing a staged incremental payload.
@@ -113,7 +118,10 @@ actual class UpdateManager private constructor(private val context: PlatformCont
     }
 
     actual fun check(manual: Boolean, onComplete: (() -> Unit)?) {
-        if ((!manual && !automatic) || job?.isCompleted == false) { onComplete?.invoke(); return }
+        if ((!manual && (!automatic || !foregroundCheck.automaticAllowed())) || job?.isCompleted == false) {
+            onComplete?.invoke()
+            return
+        }
         if (platformKind == PlatformKind.IOS) {
             val channel = platformUpdateChannel(context)
             val opened = manual && channel != null && openPlatformUrl(context, channel)
@@ -172,6 +180,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                     AppRelease(code, version, notes, checkedUrl(asset.optString("browser_download_url")),
                         digest, asset.optLong("size"), 0, commit)
                 }
+                foregroundCheck.succeeded()
                 val installed = versionOrder(platformVersion(context))
                 val pendingVersion = latestWithoutInstaller?.takeIf {
                     versionOrder(it.removePrefix("v")) > maxOf(installed, release.versionCode)
@@ -200,12 +209,14 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                             message = "安装包已核对，可继续安装", lastChecked = now)
                     }
                     else -> {
+                        var deltaUnavailable: String? = null
                         val delta = try {
                             planNativeIncrementalUpdate(context, release, releaseMetadata, route)
                         } catch (cancelled: CancellationException) { throw cancelled
                         } catch (failure: DownloadRouteException) { throw failure
                         } catch (failure: NativeTransferInterrupted) {
                             if (samePackage && (needsIncrementalPlan || previousDelta != null)) throw failure
+                            deltaUnavailable = failure.message ?: "暂时无法获取增量清单"
                             null
                         } catch (_: Exception) { null }
                         if (delta == null && samePackage && before.phase == UpdatePhase.READY && previousDelta != null) {
@@ -220,6 +231,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                                 downloaded = delta?.verifiedBytes ?: 0L, total = delta?.bytes ?: release.bytes,
                                 message = when {
                                     ready -> "增量文件已核对，可继续安装"
+                                    deltaUnavailable != null -> "$deltaUnavailable。可稍后重新检查或下载完整安装包"
                                     needsIncrementalPlan && samePackage && delta == null -> "此版本需下载完整安装包，点按下载继续"
                                     stopped == UpdateInterruption.PAUSED -> "更新下载已暂停，继续时将复用已核对的文件"
                                     stopped == UpdateInterruption.FAILED -> "上次下载未完成，点按重试"
@@ -270,9 +282,13 @@ actual class UpdateManager private constructor(private val context: PlatformCont
             .header("Accept", "application/vnd.github+json").header("User-Agent", "MangaFlow")
             .header("Cache-Control", "no-cache").build(),
             4L * 1024 * 1024)
-        require(response.isSuccessful) { "发布服务暂不可用（HTTP ${response.code}）" }
+        require(response.isSuccessful) { response.serviceError("GitHub 发布服务", foregroundCheck) }
         return response.text()
     }
+
+    private fun NetworkResponse.serviceError(service: String, check: ForegroundUpdateCheck? = null): String =
+        updateServiceError(service, code, header("Retry-After"), header("X-RateLimit-Remaining"),
+            header("X-RateLimit-Reset"), check)
 
     private fun windowsInstaller(release: JSONObject, suffixes: List<String>): JSONObject? {
         val tag = release.optString("tag_name")
@@ -367,11 +383,11 @@ actual class UpdateManager private constructor(private val context: PlatformCont
             val target = StorageFile(root, release.sha256 + suffix)
             val incoming = StorageFile(target.path + ".part")
             try {
-                val client = NetworkClient(callTimeoutMillis = 20L * 60 * 1_000, route = route)
+                val client = NetworkClient(callTimeoutMillis = 20L * 60 * 1_000, route = route, acceptCompression = false)
                 taskClient = client
                 activeClient = client
                 withContext(Dispatchers.IO) {
-                    kotlin.check(root.isDirectory || root.mkdirs()) { "无法创建更新目录" }
+                    if (!root.isDirectory && !root.mkdirs()) throw InstallerFailure("无法创建更新目录")
                     writeCheckpoint(release, route, "running")
                     retainedRoute = route
                     if (target.isFile && target.length() == release.bytes && sha256File(target.path) == release.sha256) {
@@ -380,19 +396,17 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                     }
                     // Without a trustworthy retained response validator, never append a partial installer.
                     // The user intent/route survives; incomplete bytes are explicitly restarted.
-                    val url = resolveAssetUrl(release.url, client)
                     incoming.outputStream().use { output ->
-                        val response = client.download(Request.Builder().url(url).build(), release.bytes,
-                            onChunk = { bytes, size -> output.write(bytes, 0, size) },
-                            onProgress = { received, _ -> _state.value = _state.value.copy(downloaded = received, total = release.bytes) })
-                        require(response.code == 200) { "安装包下载失败（HTTP ${response.code}）" }
+                        withTimeoutOrNull(20L * 60 * 1000) {
+                            downloadInstaller(release, client) { bytes, size -> output.write(bytes, 0, size) }
+                        } ?: throw InstallerFailure("下载安装包超时")
                     }
                     writeCheckpoint(release, route, "verifying")
                     _state.value = _state.value.copy(phase = UpdatePhase.VERIFYING, message = "正在核对安装包…")
-                    require(incoming.length() == release.bytes && sha256File(incoming.path) == release.sha256) {
-                        "安装包校验不一致，请重新下载"
+                    if (incoming.length() != release.bytes || sha256File(incoming.path) != release.sha256) {
+                        throw InstallerFailure("安装包校验不一致")
                     }
-                    kotlin.check(incoming.renameTo(target)) { "无法保存安装包" }
+                    if (!incoming.renameTo(target)) throw InstallerFailure("无法保存安装包")
                     writeCheckpoint(release, route, "completed")
                 }
                 _state.value = _state.value.copy(phase = UpdatePhase.READY, downloaded = release.bytes,
@@ -404,7 +418,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                     _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, interruption = UpdateInterruption.PAUSED,
                         message = "下载已暂停，继续时会重新下载未完成文件")
                     if (failure is CancellationException) throw failure
-                } else fail((failure.message ?: "下载失败") + "，重试将重新下载未完成文件")
+                } else fail(installerFailureMessage(failure) + "。重试将重新下载未完成的安装包")
             } finally {
                 if (activeClient === taskClient) activeClient = null
                 taskClient?.close()
@@ -512,18 +526,60 @@ actual class UpdateManager private constructor(private val context: PlatformCont
             interruption = UpdateInterruption.FAILED, message = message)
     }
 
-    private suspend fun resolveAssetUrl(initial: String, client: NetworkClient): String {
-        var url = checkedUrl(initial)
-        repeat(6) {
-            val response = client.execute(Request.Builder().url(url).method("HEAD", null).build(), MAX_INSTALLER_BYTES)
-            if (response.code !in setOf(301, 302, 303, 307, 308)) {
-                require(response.isSuccessful) { "安装包服务暂不可用（HTTP ${response.code}）" }
-                return url
-            }
-            val next = response.header("Location") ?: error("发布服务未提供下载地址")
-            url = checkedUrl(url.toHttpUrl().resolve(next)?.toString() ?: error("下载地址无效"))
+    private class InstallerFailure(val reason: String) : Exception(reason)
+
+    private fun installerFailureMessage(failure: Exception): String = when (failure) {
+        is InstallerFailure -> failure.reason
+        is DownloadRouteException -> failure.message ?: "更新下载线路不可用"
+        else -> when (networkFailureKind(failure)) {
+            NetworkFailureKind.NO_NETWORK -> "设备当前没有可用网络"
+            NetworkFailureKind.TLS -> "无法安全连接安装包服务"
+            NetworkFailureKind.DNS, NetworkFailureKind.CONNECTION -> "无法连接安装包服务，请检查更新下载线路"
+            NetworkFailureKind.REQUEST_TIMEOUT, NetworkFailureKind.TRANSFER_TIMEOUT,
+            NetworkFailureKind.CONNECT_TIMEOUT, NetworkFailureKind.RESPONSE_TIMEOUT -> "下载安装包超时"
+            null -> "无法下载安装包，请检查网络和剩余存储空间"
         }
-        error("发布服务重定向过多")
+    }
+
+    // A HEAD request can be rejected, or can resolve to an expiring URL bound to another method.
+    // Stream the GET itself and reject redirect and error bodies before writing any installer data.
+    private suspend fun downloadInstaller(
+        release: AppRelease, client: NetworkClient, write: (ByteArray, Int) -> Unit,
+    ) {
+        var url = checkedUrl(release.url)
+        var received = 0L
+        var reportedAt = monotonicTimeMillis()
+        repeat(6) {
+            val request = Request.Builder().url(url).header("User-Agent", "MangaFlow")
+                .header("Cache-Control", "no-cache").header("Accept-Encoding", "identity").build()
+            val response = client.downloadWithHeaders(request, release.bytes, onResponse = { headers ->
+                headers.code == 200 && headers.header("Content-Range") == null &&
+                    (headers.header("Content-Length")?.let { it.toLongOrNull() == release.bytes } ?: true) &&
+                    (headers.header("Content-Encoding")?.let { it.equals("identity", true) } ?: true)
+            }, onChunk = { buffer, count ->
+                write(buffer, count)
+                received += count
+                val now = monotonicTimeMillis()
+                if (received == release.bytes || now - reportedAt >= 120L) {
+                    reportedAt = now
+                    _state.value = _state.value.copy(downloaded = received, total = release.bytes)
+                }
+            })
+            if (response.code == 200) {
+                if (received != release.bytes) throw InstallerFailure("安装包长度或编码与发布信息不符，请重新检查更新")
+                return
+            }
+            if (response.code !in setOf(301, 302, 303, 307, 308)) {
+                throw InstallerFailure(response.serviceError("GitHub 安装包服务"))
+            }
+            val next = response.header("Location") ?: throw InstallerFailure("发布服务未提供下载地址")
+            url = try {
+                checkedUrl(requireNotNull(url.toHttpUrl().resolve(next)).toString())
+            } catch (_: IllegalArgumentException) {
+                throw InstallerFailure("发布服务返回的下载地址无效")
+            }
+        }
+        throw InstallerFailure("发布服务重定向过多")
     }
 
     actual companion object {

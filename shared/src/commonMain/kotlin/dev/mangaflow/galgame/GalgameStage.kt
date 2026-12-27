@@ -39,7 +39,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
-import dev.mangaflow.ui.DiscoveryHeading
 import dev.mangaflow.ui.discoveryFrame
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -62,6 +61,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.material.icons.outlined.ClearAll
+import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
@@ -332,6 +332,9 @@ internal fun GalgameStage(
     onPlay: (GalGame) -> Unit,
     onDetails: (GalGame) -> Unit,
     catalogCards: GalCatalogCards?,
+    discoveryFilter: GalDiscoveryFilter,
+    onDiscoveryFilter: (GalDiscoveryFilter) -> Unit,
+    onRecentGames: () -> Unit,
     onVersions: (GalGame) -> Unit,
     onToggleFavorite: (GalGame) -> Unit,
     onDownloads: () -> Unit,
@@ -425,7 +428,8 @@ internal fun GalgameStage(
     var listLayout by rememberSaveable { mutableStateOf(platformKind == PlatformKind.DESKTOP) }
     val showList = recent || listLayout && !discover
     var discoveryCatalogue by rememberSaveable { mutableStateOf(false) }
-    val galleryOpen = discover && discoveryCatalogue && !showSearch
+    val refinedDiscovery = discover && !showSearch && discoveryFilter != GalDiscoveryFilter.ALL
+    val galleryOpen = discover && !showSearch && (discoveryCatalogue || refinedDiscovery)
     val hasStageBack = active && (galleryOpen || showSearch)
     val reportStageBack by rememberUpdatedState(onStageBackChange)
     DisposableEffect(hasStageBack) {
@@ -470,7 +474,7 @@ internal fun GalgameStage(
     var focusedPrimary by rememberSaveable { mutableStateOf(false) }
     var focusedGameId by rememberSaveable { mutableStateOf<String?>(null) }
     var focusedView by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingGameId by remember(view, libraryFilter, recentScope) { mutableStateOf<String?>(null) }
+    var pendingGameId by remember(view, libraryFilter, recentScope, discoveryFilter) { mutableStateOf<String?>(null) }
     var draggingShelf by remember(view) { mutableStateOf(false) }
     val enabled = active && !busy
     val currentCards = rememberUpdatedState(catalogCards)
@@ -480,7 +484,7 @@ internal fun GalgameStage(
     }
     val currentFavorite = rememberUpdatedState(onToggleFavorite)
     val tileInput = remember(view, scenic, enabled, showList, showSearch, query.trim(), catalogue.range.name,
-        libraryFilter, recentScope) { GalTileInput(currentCards, currentVersions, currentFavorite) }
+        libraryFilter, recentScope, discoveryFilter) { GalTileInput(currentCards, currentVersions, currentFavorite) }
     var fieldFocused by remember(showSearch) { mutableStateOf(false) }
     val emptyFocus = remember { FocusRequester() }
     val emptyGroup = if (showSearch) Modifier.focusRequester(emptyFocus).focusGroup() else Modifier
@@ -495,7 +499,8 @@ internal fun GalgameStage(
     var targetAfterLayout by remember(view) { mutableStateOf<String?>(null) }
     var returnToToggle by remember(view) { mutableStateOf(false) }
     fun setDiscoveryCatalogue(show: Boolean) {
-        if (discoveryCatalogue == show || !discover) return
+        if (!discover || galleryOpen == show) return
+        if (!show && refinedDiscovery) onDiscoveryFilter(GalDiscoveryFilter.ALL)
         if (show && keyboardNavigation()) {
             current?.id?.let(onSelect)
         }
@@ -786,6 +791,7 @@ internal fun GalgameStage(
                 sourceToolsLabel = sourceToolsLabel, onSourceTools = openTools,
                 scopeRail = scopeRail,
                 runningActions = runningActions,
+                onRecentGames = onRecentGames,
                 galleryOpen = galleryOpen,
                 listLayout = listLayout,
                 onSwitchLayout = if (collection && !scenic && !showSearch && games.size > 1) ({
@@ -823,6 +829,17 @@ internal fun GalgameStage(
                             .padding(horizontal = side))
                 }
             }
+            @Composable
+            fun DiscoveryActions(frame: Modifier) {
+                GalDiscoveryHeading(catalogCards, discoveryFilter, games.size, enabled, onDiscoveryFilter,
+                    onRecentGames, onCalendar, onRankings, frame)
+            }
+            // On the default feed, actions scroll with the recommendations. Keep them reachable
+            // on an empty or offline catalogue and while applying a local filter.
+            if (discover && !showSearch && !discoveryFeature) {
+                DiscoveryActions(Modifier.fillMaxWidth().windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal))
+                    .padding(horizontal = side))
+            }
             // Recent activity has an independent scope outside the library filters.
             val recentSearchRail = recent && availableHeight >= 460.dp * typeScale.coerceAtMost(1.4f)
             if ((collection || recent) && !loadingLibrary && (!showSearch || recentSearchRail) &&
@@ -846,12 +863,16 @@ internal fun GalgameStage(
                 return@Column
             }
             if (current == null) {
-                val manageSources = discover && (catalogue.range.sources.isEmpty() ||
+                val noMatches = refinedDiscovery && catalogCards?.games?.isNotEmpty() == true
+                val manageSources = discover && !noMatches && (catalogue.range.sources.isEmpty() ||
                     catalogue.failed > 0 && onRetryEmpty == null)
                 val needsSearch = discover && !showSearch && !manageSources && catalogue.sourceCount == 0
-                GalStageEmpty(view, query, busy, loadingLibrary, emptyMessage, compactLandscape,
+                val message = if (noMatches) "已载入的作品中暂无「${discoveryFilter.title}」" else emptyMessage
+                GalStageEmpty(view, query, busy, loadingLibrary, message, compactLandscape,
                     if (manageSources) openTools else null, if (needsSearch) ::openSearch else null,
-                    onImport, { onQuery("") }, { onView(GalView.LIBRARY) }, onRetryEmpty, onClearFilters, clearFiltersLabel, onExpandSearch,
+                    onImport, { onQuery("") }, { onView(GalView.LIBRARY) }, if (noMatches) null else onRetryEmpty,
+                    if (noMatches) ({ onDiscoveryFilter(GalDiscoveryFilter.ALL) }) else onClearFilters,
+                    if (noMatches) "查看全部目录" else clearFiltersLabel, onExpandSearch,
                     Modifier.weight(1f).fillMaxWidth().sceneArrival(stageScene, 2)
                         .windowInsetsPadding(safeBottom).padding(horizontal = side).then(emptyGroup)
                         .dismissSearchKeyboardOnScroll(showSearch && active))
@@ -995,7 +1016,7 @@ internal fun GalgameStage(
                                 }
                             }
                         }
-                        GalDiscoveryHeading(remaining.size, enabled, onCalendar, onRankings)
+                        DiscoveryActions(Modifier.fillMaxWidth())
                     }
                 }
             } else if (!scenic) {
@@ -1169,6 +1190,8 @@ private fun GalCollectionRail(
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val wide = maxWidth >= 690.dp * scale
             val showSort = maxWidth >= 530.dp * scale
+            val showFilters = !recent && maxWidth >= 258.dp
+            var filtering by remember(view, enabled, showFilters) { mutableStateOf(false) }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (wide) Text("${view.title} · ${totals[selected]} 部", color = GalInk, fontWeight = FontWeight.SemiBold,
@@ -1177,8 +1200,27 @@ private fun GalCollectionRail(
                     if (enabled && selected != i) {
                         if (recent) onRecentScope(GalRecentScope.entries[i]) else onChange(filter.copy(status = states[i]))
                     }
-                }, Modifier.weight(1f), enabled = enabled && !sorting, counts = totals, accent = GalAccent, muted = GalMuted)
+                }, Modifier.weight(1f), enabled = enabled && !sorting && !filtering, counts = totals, accent = GalAccent, muted = GalMuted)
                 if (showSort) Text(sortLabel, color = GalMuted, style = MaterialTheme.typography.labelMedium)
+                if (showFilters) Box {
+                    val label = "筛选入口和游玩情况，当前${filter.link.title}，${filter.activity.title}"
+                    val appliedHere = filter.link != GalLibraryLink.ALL || filter.activity != GalLibraryActivity.ALL
+                    GalStageIcon(label, { filtering = true }, enabled, Modifier.size(44.dp), expanded = filtering) {
+                        Icon(Icons.Outlined.FilterList, label, Modifier.size(21.dp), tint = if (appliedHere) GalAccent else GalInk)
+                    }
+                    AnchoredActionMenu(filtering, if (filtering) buildList {
+                        for (link in GalLibraryLink.entries) {
+                            add(ActionMenuEntry("入口 · ${link.title}", selected = filter.link == link) {
+                                if (enabled) onChange(filter.withLink(link))
+                            })
+                        }
+                        for (activity in GalLibraryActivity.entries) {
+                            add(ActionMenuEntry("游玩 · ${activity.title}", selected = filter.activity == activity) {
+                                if (enabled) onChange(filter.withActivity(activity))
+                            })
+                        }
+                    } else emptyList(), onDismiss = { filtering = false }, backdrop = backdrop)
+                }
                 Box {
                     val label = if (recent) "筛选时间和排序，当前${filter.period.title}，$sortLabel" else "游戏排序，当前$sortLabel"
                     GalStageIcon(label, { sorting = true }, enabled, Modifier.size(44.dp), expanded = sorting) {
@@ -1222,6 +1264,8 @@ private fun GalCollectionRail(
                     Applied(filter.visibility.title) { onChange(filter.withVisibility(GalLibraryVisibility.VISIBLE)) }
                 if (filter.period != GalHistoryPeriod.ALL)
                     Applied(filter.period.title) { onChange(filter.copy(period = GalHistoryPeriod.ALL)) }
+                if (filter.link != GalLibraryLink.ALL)
+                    Applied(filter.link.title) { onChange(filter.copy(link = GalLibraryLink.ALL)) }
                 if (filter.activity != GalLibraryActivity.ALL)
                     Applied(filter.activity.title) { onChange(filter.copy(activity = GalLibraryActivity.ALL)) }
                 if (recent) filter.status?.let { Applied(it.title) { onChange(filter.copy(status = null)) } }
@@ -1234,35 +1278,67 @@ private fun GalCollectionRail(
 }
 
 @Composable
-private fun GalDiscoveryHeading(count: Int, enabled: Boolean, onCalendar: () -> Unit, onRankings: () -> Unit) {
+private fun GalDiscoveryHeading(
+    cards: GalCatalogCards?, filter: GalDiscoveryFilter, count: Int, enabled: Boolean,
+    onFilter: (GalDiscoveryFilter) -> Unit, onRecentGames: () -> Unit,
+    onCalendar: () -> Unit, onRankings: () -> Unit, modifier: Modifier,
+) {
     MaterialTheme(colorScheme = GalCatalogColors) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
+        BoxWithConstraints(modifier) {
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val roomy = maxWidth >= 470.dp * scale
-            val title = if (count > 0) "继续浏览" else "更多发现"
-            val detail = if (count > 0) "$count 部" else null
+            val roomy = maxWidth >= 545.dp * scale
+            val stacked = maxWidth < 132.dp + 138.dp * scale
+            val compact = !stacked && maxWidth < 344.dp * scale
+            @Composable
+            fun Filters() {
+                GalChoiceMenu("${filter.title} · $count", enabled) {
+                    for (item in GalDiscoveryFilter.entries) {
+                        val total = cards?.count(item) ?: 0
+                        add(ActionMenuEntry("${item.title} · $total 部", selected = filter == item,
+                            enabled = total > 0 || item == GalDiscoveryFilter.ALL) {
+                            if (enabled && item != filter) onFilter(item)
+                        })
+                    }
+                }
+            }
             @Composable
             fun Shortcuts() {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     @Composable
                     fun Shortcut(label: String, short: String, icon: androidx.compose.ui.graphics.vector.ImageVector,
                         click: () -> Unit) {
+                        if (compact || stacked) {
+                            GalStageIcon(label, click, enabled, Modifier.size(48.dp)) {
+                                Icon(icon, label, Modifier.size(21.dp), tint = GalInk)
+                            }
+                            return
+                        }
                         MotionTextButton(onClick = click, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)
                             .semantics { contentDescription = label }, contentPadding = PaddingValues(horizontal = 8.dp)) {
                             if (roomy) {
                                 Icon(icon, null, Modifier.size(17.dp))
                                 Spacer(Modifier.width(6.dp))
                             }
-                            Text(if (roomy) label else short, style = MaterialTheme.typography.labelLarge)
+                            Text(if (roomy) label else short, style = MaterialTheme.typography.labelLarge, maxLines = 1)
                         }
+                    }
+                    MotionTextButton(onClick = onRecentGames, enabled = enabled,
+                        modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = "本机续玩" },
+                        contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Icon(Icons.Outlined.SportsEsports, null, Modifier.size(19.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (roomy) "本机续玩" else "续玩", style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Shortcut("发行日历", "日历", Icons.Outlined.CalendarMonth, onCalendar)
                     Shortcut("NextMoe 榜单", "榜单", Icons.Outlined.Leaderboard, onRankings)
                 }
             }
-            if (maxWidth >= 274.dp * scale) DiscoveryHeading(title, detail = detail) { Shortcuts() }
-            else Column {
-                DiscoveryHeading(title, detail = detail)
+            if (stacked) Column {
+                Filters()
+                Shortcuts()
+            } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Filters() }
                 Shortcuts()
             }
         }
@@ -1341,6 +1417,7 @@ private fun GalStageHeader(
     onSourceTools: () -> Unit,
     scopeRail: Boolean,
     runningActions: List<GalWindowLink>,
+    onRecentGames: () -> Unit,
     galleryOpen: Boolean,
     listLayout: Boolean,
     onSwitchLayout: (() -> Unit)?,
@@ -1709,6 +1786,7 @@ private fun GalStageHeader(
                                     icon = Icons.Outlined.SportsEsports, onClick = window.resume))
                             }
                             if (view == GalView.DISCOVER) {
+                                add(ActionMenuEntry("本机续玩", enabled = !busy, icon = Icons.Outlined.SportsEsports, onClick = onRecentGames))
                                 add(ActionMenuEntry("发行日历", icon = Icons.Outlined.CalendarMonth, onClick = onCalendar))
                                 add(ActionMenuEntry("NextMoe 榜单", icon = Icons.Outlined.Leaderboard, onClick = onRankings))
                             }

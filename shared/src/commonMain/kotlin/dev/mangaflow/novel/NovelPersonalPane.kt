@@ -64,6 +64,7 @@ internal fun NovelPersonalPane(
     transfersLoading: Boolean,
     transferNotice: String?,
     onOpenTools: () -> Unit,
+    onDiscover: () -> Unit,
     localSourceId: String,
     sourceLabel: (String) -> String,
     onImport: () -> Unit,
@@ -160,7 +161,7 @@ internal fun NovelPersonalPane(
                 tab == NovelTab.SHELF -> NovelShelf(library, resumableBooks, following, localSourceId,
                     sourceLabel, terms, inset, backdrop, active, clear, onImport, canImport,
                     imports.revision.takeUnless { imports.running },
-                    onOpenBook, onResume, onRetryFollowing, onRepairLocal.takeIf { canImport })
+                    onOpenBook, onResume, onRetryFollowing, onRepairLocal.takeIf { canImport }, onDiscover)
                 tab == NovelTab.HISTORY -> NovelHistory(library, resumableBooks, sourceLabel, terms, inset,
                     clear, onOpenBook, onOpenBookmark, onOpenChapterHistory, onResume, onRemoveHistory,
                     onRemoveBookmark, historyBook, onHistoryBook, collectionQuery, active, backdrop)

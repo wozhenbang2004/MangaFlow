@@ -91,7 +91,6 @@ import dev.mangaflow.ui.MediaCoverRetry
 import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.DesktopContextMenuArea
-import dev.mangaflow.anime.AnimeLibraryEntry
 import dev.mangaflow.ui.rememberPagerItems
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
@@ -120,8 +119,7 @@ internal data class AnimeFeaturedEntry(
     val sourceId: String,
     val caption: String,
     val discoveryItem: AnimeDiscoveryItem,
-    val continuation: AnimeLibraryEntry? = null,
-    val continuationLabel: String = "",
+    val continuation: AnimeDiscoveryResume? = null,
 )
 
 private data class FeaturedPosterInfo(val cover: AnimeCover, val cacheKey: MemoryCache.Key?)
@@ -580,7 +578,7 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val short = frame.height < 184.dp * scale
     val provider = item.discoveryProvider?.let(::animeDiscoveryProviderLabel) ?: animeProviderName(entry.sourceId)
-    val continuation = entry.continuation?.takeIf { onResume != null }
+    val continuation = entry.continuation?.entry?.takeIf { onResume != null }
     val location = remember(continuation) { continuation?.let { animeWatchLocation(it) } }
     val partial = continuation?.resume?.takeIf { !it.completed && it.positionMs > 0L }
     val description = listOfNotNull(entry.title, entry.caption, provider, location)
@@ -645,7 +643,7 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
                         contentPadding = PaddingValues(horizontal = if (frame.compact) 10.dp else 16.dp, vertical = 6.dp)) {
                         Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(entry.continuationLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(entry.continuation?.action.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     if (!frame.compact) Text("详情与选集", style = MaterialTheme.typography.labelLarge,
                         color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)

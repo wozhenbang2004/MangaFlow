@@ -32,6 +32,7 @@ import dev.mangaflow.ui.MediaSearchDraft
 import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.todayVisible
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -223,22 +224,47 @@ internal data class GalCatalogCard(
     val providerCount: Int,
 )
 
-internal class GalCatalogCards(cards: List<GalCatalogCard>) {
+/** Filters apply to the loaded, merged catalogue. They never broaden the user's source scope. */
+internal enum class GalDiscoveryFilter(val title: String) {
+    ALL("全部目录"), MULTIPLE("多来源"), LOCAL("有本机版本"), FAVORITE("已收藏"), WEB("网页版");
+
+    fun accepts(card: GalCatalogCard): Boolean = when (this) {
+        ALL -> true
+        MULTIPLE -> card.providerCount > 1
+        LOCAL -> card.editions > 0
+        FAVORITE -> card.game.favorite
+        WEB -> card.game.browserPlayable
+    }
+}
+
+internal class GalCatalogCards(private val cards: List<GalCatalogCard>) {
     val games = cards.map(GalCatalogCard::game)
     val byId = cards.associateBy { it.game.id }
+
+    fun count(filter: GalDiscoveryFilter) = if (filter == GalDiscoveryFilter.ALL) games.size
+        else cards.count(filter::accepts)
+
+    fun select(filter: GalDiscoveryFilter): List<GalGame> = if (filter == GalDiscoveryFilter.ALL) games
+        else cards.mapNotNull { if (filter.accepts(it)) it.game else null }
 }
 
 private class GalCardCache {
     var previous = emptyMap<String, Pair<GalCatalogGroup, GalCatalogCard>>()
 }
 
-private fun GalCatalogGroup.card(lookup: GalGameLibrary.DiscoveryLookup): GalCatalogCard {
-    val records = if (origins.none(lookup::mayContain)) emptyList() else lookup.visibleEditions(origins)
+private fun GalCatalogGroup.card(
+    lookup: GalGameLibrary.DiscoveryLookup, hidden: Set<String>, authorized: Boolean,
+): GalCatalogCard {
+    val matches = if (origins.none(lookup::mayContain)) emptyList() else lookup.visibleEditions(origins)
+    // Cross-source IDs can also match a disabled provider's edition. Do not expose its jacket,
+    // favorite or local status, or turn an ambiguous version into an immediate launch.
+    val records = if (matches.isEmpty()) matches else matches.filter { it.todayVisible(hidden, authorized) }
     val installed = records.filter { it.isListedGalEdition(currentGalDownloadPlatform) }
     // Never promote a different provider's matching VNDB ID straight to a launch shortcut.
     // A second version, including one awaiting configuration, must always expose the picker.
     val shortcut = installed.singleOrNull()?.takeIf { local ->
-        local.hasGalLaunchTarget() && origins.any { it.source == local.onlineSource && it.pageUrl == local.onlinePage }
+        records.size == matches.size && local.hasGalLaunchTarget() &&
+            origins.any { it.source == local.onlineSource && it.pageUrl == local.onlinePage }
     }
     val images = galCoverImages(main, origins, records.singleOrNull())
     val favorite = records.any(GalGame::favorite) &&
@@ -253,12 +279,13 @@ private fun GalCatalogGroup.card(lookup: GalGameLibrary.DiscoveryLookup): GalCat
 @Composable
 internal fun rememberGalCatalogCards(
     groups: List<GalCatalogGroup>, lookup: GalGameLibrary.DiscoveryLookup, scope: Any, term: String,
+    hidden: Set<String>, authorized: Boolean,
 ): GalCatalogCards {
-    val cache = remember(scope, term, lookup) { GalCardCache() }
+    val cache = remember(scope, term, lookup, hidden, authorized) { GalCardCache() }
     val cards = remember(groups, cache) {
         groups.map { group ->
             val known = cache.previous[group.id]
-            if (known != null && known.first == group) known else group to group.card(lookup)
+            if (known != null && known.first == group) known else group to group.card(lookup, hidden, authorized)
         }
     }
     val indexed = remember(cards) { cards.associateBy { it.first.id } }

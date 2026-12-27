@@ -6,7 +6,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -53,7 +52,9 @@ internal class AnimeDiscoveryScrolls {
     var featuredKey: String? = null
     // A nested detail-to-tag visit may open another work before the first grid returns.
     val returnTargets = mutableMapOf<LazyGridState, AnimeDiscoveryReturn>()
-    val watchHistory = LazyListState()
+    // Explicit and visit-local. A detail round trip retains the shelf, a new visit starts on recommendations.
+    var watchingEpoch by mutableStateOf<Long?>(null)
+    val watchHistory = LazyGridState()
     fun grid(key: String, query: AnimeDiscoveryQuery? = null): LazyGridState {
         val identity = if (query == null) key else key to query
         val state = grids.remove(identity) ?: LazyGridState()

@@ -647,11 +647,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     fun onlineEntry(game: GalOnlineGame): GalGame? = items.orEmpty().findOnline(game)
 
     /** Index the current immutable snapshot once. Keep the same ambiguity rules as the save path. */
-    inner class DiscoveryLookup(rows: List<GalGame>) {
-        private val byId = rows.associateBy(GalGame::id)
-        private val byPage = rows.filter { it.onlinePage != null }.groupBy { it.onlinePage }
-        private val byVndb = rows.filter { it.vndbId != null }.groupBy { it.vndbId }
-        private val byBangumi = rows.filter { (it.bangumiId ?: 0) > 0 }.groupBy { it.bangumiId }
+    inner class DiscoveryLookup(rows: List<GalGame>, private val byId: Map<String, GalGame> = rows.associateBy(GalGame::id)) {
+        // A local-only visit does not need three extra catalogue indexes. Keep the same
+        // immutable snapshot for the initial lookup and every later edition comparison.
+        private val byPage by lazy { rows.filter { it.onlinePage != null }.groupBy { it.onlinePage } }
+        private val byVndb by lazy { rows.filter { it.vndbId != null }.groupBy { it.vndbId } }
+        private val byBangumi by lazy { rows.filter { (it.bangumiId ?: 0) > 0 }.groupBy { it.bangumiId } }
 
         fun mayContain(game: GalOnlineGame): Boolean = game.stageId in byId || game.pageUrl in byPage ||
             (game.vndbId != null && normalizedGalVndbId(game.vndbId) in byVndb) ||

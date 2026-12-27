@@ -72,6 +72,14 @@ internal enum class GalLibraryActivity(val title: String) {
     ALL("全部游玩情况"), PLAYED("已玩过"), UNSTARTED("本机待启动"), REQUEST_ONLY("仅发起启动"),
 }
 
+internal enum class GalLibraryLink(val title: String) {
+    ALL("全部入口"), LOCAL("有本机入口"), UNLINKED("无本机入口"),
+}
+
+/** This is a saved association, never an assertion that an app or directory is still present. */
+private val GalGame.hasLibraryLink: Boolean
+    get() = folderUri != null || androidPackageName != null || pspDocumentUri != null
+
 internal data class GalLibraryOrigin(val source: GalSource?) {
     val title get() = source?.title ?: "无在线来源"
 }
@@ -106,6 +114,7 @@ internal data class GalLibraryFilter(
     val engine: GalEngine? = null,
     val sort: GalLibrarySort = GalLibrarySort.DEFAULT,
     val activity: GalLibraryActivity = GalLibraryActivity.ALL,
+    val link: GalLibraryLink = GalLibraryLink.ALL,
     val origin: GalLibraryOrigin? = null,
     val period: GalHistoryPeriod = GalHistoryPeriod.ALL,
 ) {
@@ -116,10 +125,18 @@ internal data class GalLibraryFilter(
     }
 
     fun hasRefinements(view: GalView) = visibility != GalLibraryVisibility.VISIBLE || origin != null ||
-        tag != null || engine != null || activity != GalLibraryActivity.ALL || view == GalView.RECENT && status != null
+        tag != null || engine != null || activity != GalLibraryActivity.ALL || link != GalLibraryLink.ALL ||
+        view == GalView.RECENT && status != null
 
     fun withVisibility(value: GalLibraryVisibility) =
         if (value == visibility) this else copy(visibility = value, tag = null, engine = null, origin = null)
+
+    // “本机待启动” already requires a saved local entry. The latest explicit selection wins.
+    fun withLink(value: GalLibraryLink) = copy(link = value, activity =
+        if (value == GalLibraryLink.UNLINKED && activity == GalLibraryActivity.UNSTARTED) GalLibraryActivity.ALL else activity)
+
+    fun withActivity(value: GalLibraryActivity) = copy(activity = value, link =
+        if (value == GalLibraryActivity.UNSTARTED && link == GalLibraryLink.UNLINKED) GalLibraryLink.ALL else link)
 }
 
 private val galLibrarySearchSpace = Regex("\\s+")
@@ -138,13 +155,14 @@ private fun GalGame.matchesLibraryFilter(view: GalView, filter: GalLibraryFilter
         GalLibraryVisibility.ALL -> true
     }
     if (!inView || !visible) return false
+    if (filter.link == GalLibraryLink.LOCAL && !hasLibraryLink ||
+        filter.link == GalLibraryLink.UNLINKED && hasLibraryLink) return false
     val played = lastOpenedAt > 0 || playtimeMillis > 0
     val requested = activityAt(GalRecentScope.REQUESTS) > 0
     val matchesActivity = when (filter.activity) {
         GalLibraryActivity.ALL -> true
         GalLibraryActivity.PLAYED -> played
-        GalLibraryActivity.UNSTARTED -> !played && !requested &&
-            (folderUri != null || androidPackageName != null || pspDocumentUri != null)
+        GalLibraryActivity.UNSTARTED -> !played && !requested && hasLibraryLink
         GalLibraryActivity.REQUEST_ONLY -> requested && !played
     }
     return matchesActivity && (filter.status == null || playStatus == filter.status) &&
@@ -181,8 +199,7 @@ internal fun galLibraryResults(
         GalLibrarySort.DEFAULT -> when (view) {
             GalView.STAGE -> compareByDescending<GalGame> { it.lastOpenedAt }.thenByDescending { it.addedAt }
             GalView.RECENT -> compareByDescending<GalGame> { it.activityAt(recentOrder) }
-            else -> byName.thenByDescending { it.folderUri != null ||
-                it.androidPackageName != null || it.pspDocumentUri != null }
+            else -> byName.thenByDescending { it.hasLibraryLink }
         }
     }
     return matched.sortedWith(ordering.then(byName).thenBy { it.id })
@@ -304,8 +321,11 @@ private fun GalLibraryFilters(
                 onFilterChange(filter.copy(period = it))
             }
         } else {
+            GalLibraryMenu(filter.link, GalLibraryLink.entries, { it.title }, enabled) {
+                onFilterChange(filter.withLink(it))
+            }
             GalLibraryMenu(filter.activity, GalLibraryActivity.entries, { it.title }, enabled) {
-                onFilterChange(filter.copy(activity = it))
+                onFilterChange(filter.withActivity(it))
             }
         }
         if (origins.size > 1 || filter.origin != null) {
@@ -339,6 +359,7 @@ private fun GalLibraryFilters(
         filter.activity == GalLibraryActivity.UNSTARTED -> "已关联本机入口，尚无启动或时长记录。启动时会检查入口。"
         filter.activity == GalLibraryActivity.REQUEST_ONLY -> "已发起启动，尚无确认打开或游玩时长。"
         filter.activity == GalLibraryActivity.PLAYED -> "有确认打开记录或已记录游玩时长，含导入与手动补记。"
+        filter.link != GalLibraryLink.ALL -> "本机入口包括已关联的目录、Android 应用和 PSP 文件，启动时会重新检查。"
         else -> null
     }
     if (explanation != null) Text(explanation, style = MaterialTheme.typography.bodySmall,

@@ -122,7 +122,7 @@ internal class GalCoverState(val images: GalCoverImages, wide: Boolean) {
 @Composable
 internal fun GalCoverPicture(
     state: GalCoverState, title: String, modifier: Modifier = Modifier, credit: String = "",
-    miniature: Boolean = false, contentScale: ContentScale = MediaJacketScale,
+    miniature: Boolean = false, contentScale: ContentScale = MediaJacketScale, cacheOnly: Boolean = false,
 ) {
     val url = state.source
     if (url == null) {
@@ -131,9 +131,11 @@ internal fun GalCoverPicture(
     }
     val context = LocalMangaContext.current
     val revision = state.revision
-    key(state, url, revision) {
+    key(state, url, revision, cacheOnly) {
         val request = remember(context, url) {
-            state.request(ImageRequest.Builder(imagePlatformContext(context)), url)
+            val builder = ImageRequest.Builder(imagePlatformContext(context))
+            if (cacheOnly) builder.networkCachePolicy(CachePolicy.DISABLED)
+            state.request(builder, url)
         }
         if (state.decoded == null) MediaCoverLoading(modifier)
         AsyncImage(model = request, contentDescription = null, contentScale = contentScale,

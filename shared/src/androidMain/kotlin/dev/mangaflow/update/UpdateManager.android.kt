@@ -97,7 +97,9 @@ actual class UpdateManager private constructor(private val context: Context) {
     private val operation = AtomicBoolean(false)
     private val cancelled = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
-    private val foregroundCheck = ForegroundUpdateCheck()
+    private val foregroundCheck = ForegroundUpdateCheck(preferences.getLong("check_retry_at", 0L)) { deadline ->
+        preferences.edit().putLong("check_retry_at", deadline).apply()
+    }
     private val _state = MutableStateFlow(UpdateState(lastChecked = preferences.getLong("last_check", 0)))
     actual val state: StateFlow<UpdateState> = _state.asStateFlow()
     @Volatile private var connection: HttpURLConnection? = null
@@ -185,7 +187,7 @@ actual class UpdateManager private constructor(private val context: Context) {
     }
 
     private fun startCheck(manual: Boolean, onComplete: (() -> Unit)?): String? {
-        if (!manual && !automatic) {
+        if (!manual && (!automatic || !foregroundCheck.automaticAllowed())) {
             complete(onComplete)
             return null
         }
@@ -223,6 +225,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                 val bytes = readBytes(MANIFEST_URL, MAX_MANIFEST_BYTES, route)
                 owner.ensureActive()
                 val manifest = readVerifiedManifest(bytes)
+                foregroundCheck.succeeded()
                 val release = manifest.release
                 val current = installed()
                 val now = System.currentTimeMillis()
@@ -640,6 +643,10 @@ actual class UpdateManager private constructor(private val context: Context) {
                 }
                 offset
             } else 0L
+            // Keep the existing part and validator until we know this reply can replace them.
+            val advertised = active.getHeaderField("Content-Length")
+            if (advertised != null && advertised.trim().toLongOrNull() != size - start)
+                throw IOException("安装包大小与发布信息不一致")
             if (start == 0L && offset > 0L && !incoming.delete()) throw IOException("无法替换旧下载，请检查存储空间")
             val currentTag = active.getHeaderField("ETag")?.takeIf { it.startsWith('"') && it.endsWith('"') && !it.startsWith("W/") }
                 ?: tag?.takeIf { start > 0L }
@@ -652,8 +659,6 @@ actual class UpdateManager private constructor(private val context: Context) {
                     atomic.finishWrite(savedOutput)
                 } catch (failure: Exception) { atomic.failWrite(savedOutput); throw failure }
             } else validator.delete()
-            val advertised = active.getHeaderFieldLong("Content-Length", -1)
-            if (advertised >= 0 && advertised != size - start) throw IOException("安装包大小与发布信息不一致")
             active.inputStream.use { input ->
                 FileOutputStream(incoming, start > 0).use { output ->
                     val buffer = ByteArray(64 * 1024)
@@ -1381,7 +1386,8 @@ actual class UpdateManager private constructor(private val context: Context) {
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 setRequestProperty("User-Agent", "MangaFlow-Android")
-                if (initial == MANIFEST_URL) setRequestProperty("Cache-Control", "no-cache")
+                // Do not reuse a stale redirect to an expired, signed release asset.
+                setRequestProperty("Cache-Control", "no-cache")
                 setRequestProperty("Accept-Encoding", "identity")
                 if (offset > 0 && validator != null) {
                     setRequestProperty("Range", "bytes=$offset-")
@@ -1400,13 +1406,22 @@ actual class UpdateManager private constructor(private val context: Context) {
             } else {
                 if (status !in 200..299) {
                     val retryAfter = active.getHeaderField("Retry-After")
+                    val remaining = active.getHeaderField("X-RateLimit-Remaining")
+                    val reset = active.getHeaderField("X-RateLimit-Reset")
                     active.disconnect()
                     throw UpdateHttpError(status, retryAfter, when (status) {
                         404 -> if (initial == MANIFEST_URL) "还没有可下载的新版本" else "更新文件暂不可用（404），请重新检查版本"
-                        403 -> "更新服务拒绝访问（403），请稍后重试或检查下载线路"
-                        429 -> "更新请求过于频繁（429），请稍后重试"
-                        else -> "更新服务暂不可用（$status）"
+                        else -> updateServiceError("GitHub 更新服务", status, retryAfter, remaining, reset,
+                            foregroundCheck.takeIf { initial == MANIFEST_URL })
                     })
+                }
+                val partial = status == 206 && initial != MANIFEST_URL && offset > 0L && validator != null
+                val complete = status == 200 && active.getHeaderField("Content-Range") == null
+                if ((!partial && !complete) || active.getHeaderField("Content-Encoding")?.let {
+                        !it.equals("identity", ignoreCase = true)
+                    } == true) {
+                    active.disconnect()
+                    throw IOException("更新服务返回的文件范围或编码无效（HTTP $status）")
                 }
                 return active
             }

@@ -12,8 +12,8 @@ private fun signals(values: List<String>) = values.asSequence().map { it.trim().
 
 /** Discovery scores a bounded window. Shelf sorting is a separate, explicit local operation. */
 internal fun readingPicks(books: List<Manga>, history: Map<Pair<String, String>, ReadingProgress>,
-    shelf: Boolean = false): List<ReadingPick> {
-    if (books.isEmpty() || history.isEmpty()) return emptyList()
+    shelf: Boolean = false, favorites: List<Manga> = emptyList()): List<ReadingPick> {
+    if (books.isEmpty() || (history.isEmpty() && favorites.isEmpty())) return emptyList()
     val authors = mutableMapOf<String, Int>()
     val topics = mutableMapOf<String, Int>()
     history.values.asSequence().filter { it.updatedAt > 0 && it.chapterId.isNotBlank() }.take(24)
@@ -22,6 +22,14 @@ internal fun readingPicks(books: List<Manga>, history: Map<Pair<String, String>,
             for (author in signals(record.manga.authors)) authors[author] = (authors[author] ?: 0) + points
             for (topic in signals(record.manga.tags)) topics[topic] = (topics[topic] ?: 0) + points
         }
+    val readAuthors = authors.keys.toSet()
+    val readTopics = topics.keys.toSet()
+    // Count each work once. A bookmark is useful even before the first chapter is opened.
+    favorites.asSequence().filter { (it.sourceId to it.id) !in history }.distinctBy(Manga::id).take(24)
+        .forEach { book ->
+            for (author in signals(book.authors)) authors[author] = (authors[author] ?: 0) + 1
+            for (topic in signals(book.tags)) topics[topic] = (topics[topic] ?: 0) + 1
+        }
     if (authors.isEmpty() && topics.isEmpty()) return emptyList()
     val candidates = if (shelf) books.asSequence() else books.asSequence().take(48)
         .filter { it.coverUrl.isNotBlank() }.distinctBy(Manga::id)
@@ -29,7 +37,12 @@ internal fun readingPicks(books: List<Manga>, history: Map<Pair<String, String>,
             val author = signals(book.authors).filter { it in authors }.maxByOrNull { authors.getValue(it) }
             val tags = signals(book.tags).filter { it in topics }.sortedByDescending { topics.getValue(it) }.take(3).toList()
             if (author == null && tags.isEmpty()) return@mapNotNull null
-            val reason = if (author != null) "读过该作者的作品 · $author" else "看过同题材 · ${tags.first()}"
+            val reason = when {
+                author != null && author in readAuthors -> "读过该作者的作品 · $author"
+                author != null -> "书架中的作者 · $author"
+                tags.first() in readTopics -> "看过同题材 · ${tags.first()}"
+                else -> "书架中的题材 · ${tags.first()}"
+            }
             ReadingPick(book, reason, (author?.let { 10 + authors.getValue(it) } ?: 0) +
                 tags.sumOf { topics.getValue(it).coerceAtMost(6) })
         }.sortedByDescending { it.weight }.toList()

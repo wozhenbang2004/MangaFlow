@@ -36,6 +36,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyGridItemSpanScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -44,6 +45,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.outlined.BookmarkAdd
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
@@ -124,6 +130,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.BrowseTabs
 import dev.mangaflow.ui.CatalogueState
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.SearchProviderLine
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.CompactSearchResumeButton
@@ -201,6 +208,7 @@ private data class NovelBrowseScene(
 }
 
 internal val LocalNovelBrowseReading = compositionLocalOf<NovelBrowseReading?> { null }
+internal const val NovelRecentLimit = 12
 
 private val NovelHeaderInset = 8.dp
 private fun showNovelSourceName(usableWidth: Dp, scale: Float) = usableWidth >= 668.dp * scale
@@ -448,7 +456,7 @@ internal fun NovelBrowsePane(
     }
     val live = NovelBrowseScene(visit, term, selectedSources, readingShelf, view, chosenSearchBook)
     val scene = if (editing) remember(tab, navigationRequest) { live } else live
-    val hasShelves = tab == NovelTab.DISCOVER && !scene.searching && scene.sources.isEmpty()
+    val hasShelves = tab == NovelTab.DISCOVER && !scene.searching
     // Keep recent filtered visits independent of both search surfaces and of each other.
     val recentVisits = rememberSaveable { arrayListOf<String>() }
     LaunchedEffect(visit, active) {
@@ -598,15 +606,24 @@ internal fun NovelBrowsePane(
                     val limit = if (paired) MangaLayout.BrowseWidth else MangaLayout.DetailWidth
                     maxOf(MangaLayout.sidePadding(width), (width - limit) / 2)
                 } else novelGridInset(width, columns, scale)
-                Box(Modifier.fillMaxWidth().graphicsLayer {
+                Row(Modifier.fillMaxWidth().padding(horizontal = side).graphicsLayer {
                     alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f)
-                }.motionInputGate(browseActive)) {
-                    NovelCollectionBar(listOf("推荐", "继续阅读"), if (scene.readingShelf) 1 else 0,
-                        { onReadingShelf(it == 1) }, side, enabled = browseActive) {
-                        if (scene.readingShelf) MotionTextButton({ onTab(NovelTab.HISTORY) }, enabled = browseActive,
-                            contentPadding = PaddingValues(horizontal = 6.dp)) {
-                            Text("阅读历史", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                }.motionInputGate(browseActive), verticalAlignment = Alignment.CenterVertically) {
+                    val history = scene.readingShelf
+                    val recentCount = resumeFrom?.positions?.size?.coerceAtMost(NovelRecentLimit)?.takeIf { libraryReady && !readUnavailable }
+                    CollectionTabs(listOf("推荐", "继续阅读"), if (history) 1 else 0,
+                        { onReadingShelf(it == 1) }, Modifier.weight(1f), enabled = browseActive,
+                        counts = listOf(null, recentCount), unit = "本")
+                    val label = if (history) "阅读历史" else "我的书架"
+                    val symbol = if (history) Icons.Outlined.History else Icons.AutoMirrored.Outlined.MenuBook
+                    val open = { onTab(if (history) NovelTab.HISTORY else NovelTab.SHELF) }
+                    if (width - side * 2 < 264.dp * scale) MotionIconButton(open, Modifier.size(44.dp),
+                        enabled = browseActive, tooltip = label) {
+                        Icon(symbol, label, Modifier.size(19.dp))
+                    } else MotionTextButton(open, enabled = browseActive,
+                        contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Icon(symbol, null, Modifier.size(17.dp))
+                        Text(label, Modifier.padding(start = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -1010,6 +1027,9 @@ private fun NovelBrowseResults(
     val groups = state.groups
     val reading = LocalNovelBrowseReading.current
     val positions = reading?.positions.orEmpty()
+    // Replace the first personal row in place. Recommendations never inject an unrelated private title.
+    val leadSpan: (LazyGridItemSpanScope.(Int, List<NovelBook>) -> GridItemSpan)? =
+        if (readingShelf) ({ index, _ -> GridItemSpan(if (index == 0) maxLineSpan else 1) }) else null
     val initialLoad = groups.isEmpty() && (state.pending.isNotEmpty() || state.grouping)
     val pageFailures = state.errors.filter { (id, error) -> error.page > 0 && id !in state.pending }
     val showPageAction = !initialLoad && (state.hasMore || state.pending.isNotEmpty() || pageFailures.isNotEmpty())
@@ -1198,7 +1218,8 @@ private fun NovelBrowseResults(
                     NovelFeedHeading(heading, state, names, ranked && !view.filter.applied)
                 }
                 if (initialLoad) item(span = { GridItemSpan(maxLineSpan) }) { QuietLoading("正在查询小说来源") }
-                gridItemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }, contentType = { _, _ -> "novel-result" }) { index, group ->
+                gridItemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }, span = leadSpan,
+                    contentType = { index, _ -> if (readingShelf && index == 0) "novel-resume" else "novel-result" }) { index, group ->
                     val book = group.first()
                     val rowKey = novelResultKey(book)
                     fun retain() = returned.capture(list, rowKey, keyboardInput())
@@ -1227,6 +1248,11 @@ private fun NovelBrowseResults(
                         }
                         Modifier.focusRequester(target)
                     } else Modifier
+                    if (readingShelf && index == 0 && resume != null && resume.book.key == book.key) {
+                        NovelResumeSpotlight(book, resume, names[book.sourceId] ?: book.sourceId,
+                            panelActive, open, launch, targetModifier.sceneArrival(arrival, 2))
+                        return@gridItemsIndexed
+                    }
                     val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
                     val bounds = Modifier.fillMaxWidth().heightIn(min = 72.dp).then(targetModifier)
                             .then(if (selectedResult == rowKey) Modifier.semantics { stateDescription = "上次选择" } else Modifier)
@@ -1411,7 +1437,8 @@ private fun NovelBrowseResults(
                         desktopCatalogue = desktop)
                 }
             }
-            gridItemsIndexed(wall, key = { _, group -> novelResultKey(group.first()) }, contentType = { _, _ -> "novel-book" }) { index, group ->
+            gridItemsIndexed(wall, key = { _, group -> novelResultKey(group.first()) }, span = leadSpan,
+                contentType = { index, _ -> if (readingShelf && index == 0) "novel-resume" else "novel-book" }) { index, group ->
                 val book = group.first()
                 val rowKey = novelResultKey(book)
                 val targetModifier = if (desktop || returnFocus == rowKey) {
@@ -1424,6 +1451,12 @@ private fun NovelBrowseResults(
                 } else Modifier
                 fun retain() = returned.capture(grid, rowKey, keyboardInput())
                 val point = group.resumePoint(positions)
+                if (readingShelf && index == 0 && point != null && point.book.key == book.key) {
+                    NovelResumeSpotlight(book, point, names[book.sourceId] ?: book.sourceId,
+                        panelActive, { retain(); onOpen(group) }, { retain(); onResume(book, it) },
+                        Modifier.padding(bottom = afterCard).then(targetModifier).sceneArrival(arrival, 2))
+                    return@gridItemsIndexed
+                }
                 val alternate = point.versionLabel(group, names)
                 val stamp = if (latest) book.updated.trim().takeIf { it.isNotEmpty() && it != book.latest.trim() } else null
                 // Do not launch a different edition behind a clipped source name.
@@ -1673,6 +1706,27 @@ private fun NovelDiscoverArtwork(
                         }
                         if (point != null && !compact) MotionTextButton({ onOpen(selectedKey) }, enabled = active,
                             contentPadding = PaddingValues(horizontal = 6.dp)) { Text("详情", maxLines = 1) }
+                        // A grouped recommendation must not silently save its first edition.
+                        val shortcut = change ?: save
+                        if (shortcut != null) key(shortcut.label, shortcut.enabled) {
+                            val icon = when {
+                                change != null -> Icons.Outlined.Layers
+                                shortcut.enabled -> Icons.Outlined.BookmarkAdd
+                                else -> Icons.Filled.Bookmark
+                            }
+                            if (compact) MotionIconButton(shortcut.onClick, Modifier.size(44.dp),
+                                enabled = active && shortcut.enabled, tooltip = shortcut.label) {
+                                Icon(icon, shortcut.label, Modifier.size(20.dp))
+                            } else MotionTextButton(shortcut.onClick, enabled = active && shortcut.enabled,
+                                contentPadding = PaddingValues(horizontal = 6.dp)) {
+                                Icon(icon, null, Modifier.size(17.dp))
+                                Text(when {
+                                    change != null -> "选版本"
+                                    shortcut.enabled -> "加入书架"
+                                    else -> "已在书架"
+                                }, Modifier.padding(start = 5.dp), maxLines = 1)
+                            }
+                        }
                     }
                 }
                 if (!frame.sideIndex) NovelPreviewPager(groups, index, active, choose)

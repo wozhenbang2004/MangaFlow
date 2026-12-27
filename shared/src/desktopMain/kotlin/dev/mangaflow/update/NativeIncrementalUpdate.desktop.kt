@@ -17,7 +17,6 @@ import org.update4j.service.UpdateHandler
 import java.io.File
 import java.io.InputStream
 import java.io.IOException
-import java.io.FilterInputStream
 import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URI
@@ -63,7 +62,11 @@ internal actual suspend fun planNativeIncrementalUpdate(
     require(hashPattern.matches(digest)) { "增量清单缺少发布摘要" }
     val bytes = asset.optLong("size")
     require(bytes in 1..(2L * 1024 * 1024)) { "增量清单大小无效" }
-    val data = readOfficial(asset.optString("browser_download_url"), bytes, route)
+    val manifestUrl = asset.optString("browser_download_url")
+    require(manifestUrl == "${RELEASE_PREFIX}v${release.versionName}/${asset.optString("name")}") {
+        "增量清单地址与发布版本不符"
+    }
+    val data = readOfficial(manifestUrl, bytes, route)
     require(hash(data) == digest) { "增量清单校验失败" }
     val manifest = JSONObject(data.toString(Charsets.UTF_8))
     val protocol = manifest.optInt("protocol")
@@ -154,12 +157,28 @@ internal actual suspend fun downloadNativeIncrementalUpdate(
         val result = config.update(UpdateOptions.archive(archive.toPath()).updateHandler(object : UpdateHandler {
             override fun openDownloadStream(file: FileMetadata): InputStream {
                 cancellation.ensureActive()
-                val connection = officialConnection(file.uri.toString(), route)
+                val entry = byPath[file.path.toAbsolutePath().normalize()] ?: error("未知增量文件")
+                val connection = officialConnection(entry.url, route, entry.bytes)
                 val input = try { connection.inputStream }
                     catch (failure: Exception) { connection.disconnect(); throw failure }
-                return object : FilterInputStream(input) {
+                // A chunked response may omit Content-Length. Bound every read before
+                // update4j writes the bytes and keep its post-download SHA check as well.
+                return object : InputStream() {
+                    private var left = entry.bytes
+                    private val single = ByteArray(1)
+                    override fun read(): Int = if (read(single, 0, 1) == -1) -1 else single[0].toInt() and 255
+                    override fun read(buffer: ByteArray, off: Int, len: Int): Int {
+                        cancellation.ensureActive()
+                        java.util.Objects.checkFromIndexSize(off, len, buffer.size)
+                        if (len == 0) return 0
+                        val n = input.read(buffer, off, minOf(left + 1L, len.toLong()).toInt())
+                        if (n < 0 && left != 0L) throw IOException("增量文件未下载完整")
+                        if (n > left) throw IOException("增量文件超出发布大小")
+                        if (n > 0) left -= n
+                        return n
+                    }
                     override fun close() {
-                        try { super.close() } finally { connection.disconnect() }
+                        try { input.close() } finally { connection.disconnect() }
                     }
                 }
             }
@@ -307,7 +326,7 @@ private fun hash(path: Path): String = Files.newInputStream(path).use { input ->
 private fun hash(bytes: ByteArray): String = hex(MessageDigest.getInstance("SHA-256").digest(bytes))
 private fun hex(bytes: ByteArray): String = HexFormat.of().formatHex(bytes)
 private fun escapeXml(value: String): String = value.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
-private fun readOfficial(url: String, expectedBytes: Long, route: DownloadRouteSnapshot): ByteArray = officialConnection(url, route).let { connection ->
+private fun readOfficial(url: String, expectedBytes: Long, route: DownloadRouteSnapshot): ByteArray = officialConnection(url, route, expectedBytes).let { connection ->
     try {
         connection.inputStream.use { input ->
             val bytes = input.readNBytes((expectedBytes + 1).toInt())
@@ -316,7 +335,7 @@ private fun readOfficial(url: String, expectedBytes: Long, route: DownloadRouteS
         }
     } finally { connection.disconnect() }
 }
-private fun officialConnection(initial: String, route: DownloadRouteSnapshot): HttpURLConnection {
+private fun officialConnection(initial: String, route: DownloadRouteSnapshot, bytes: Long): HttpURLConnection {
     var url = URI(initial)
     repeat(6) {
         require(url.scheme == "https" && url.userInfo == null && url.port in setOf(-1, 443) && url.fragment == null &&
@@ -327,10 +346,18 @@ private fun officialConnection(initial: String, route: DownloadRouteSnapshot): H
         connection.connectTimeout = 20_000
         connection.readTimeout = 30_000
         connection.setRequestProperty("User-Agent", "MangaFlow")
+        connection.setRequestProperty("Accept-Encoding", "identity")
+        connection.useCaches = false
+        connection.setRequestProperty("Cache-Control", "no-cache")
         var handedOff = false
         try {
             when (val code = connection.responseCode) {
                 200 -> {
+                    val length = connection.getHeaderField("Content-Length")
+                    if (connection.getHeaderField("Content-Range") != null ||
+                        length != null && length.trim().toLongOrNull() != bytes ||
+                        connection.contentEncoding?.let { !it.equals("identity", true) } == true)
+                        throw NativeTransferInterrupted("增量文件响应与发布信息不符，请重新检查更新")
                     handedOff = true
                     return connection
                 }
@@ -339,7 +366,9 @@ private fun officialConnection(initial: String, route: DownloadRouteSnapshot): H
                     url = url.resolve(next)
                 }
                 404, 410 -> error("增量文件已不可用（HTTP $code）")
-                else -> throw NativeTransferInterrupted("增量服务暂不可用（HTTP $code），已核对的文件可复用")
+                else -> throw NativeTransferInterrupted(updateServiceError("GitHub 增量服务", code,
+                    connection.getHeaderField("Retry-After"), connection.getHeaderField("X-RateLimit-Remaining"),
+                    connection.getHeaderField("X-RateLimit-Reset")) + "。已核对的文件可复用")
             }
         } catch (failure: IOException) {
             throw NativeTransferInterrupted("增量连接中断，请检查网络后重试", failure)

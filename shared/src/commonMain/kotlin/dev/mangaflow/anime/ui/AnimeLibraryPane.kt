@@ -85,6 +85,10 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Instant
 
+private val followedFilters = listOf(null, AnimeWatchStatus.WATCHING, AnimeWatchStatus.WISH,
+    AnimeWatchStatus.COMPLETED, AnimeWatchStatus.ON_HOLD, AnimeWatchStatus.DROPPED)
+private val followedLabels = followedFilters.map { if (it == null) "不限" else animeStatusLabel(it) }
+
 @Stable
 internal class AnimeLibraryViewState internal constructor(
     filterState: MutableIntState,
@@ -99,6 +103,7 @@ internal class AnimeLibraryViewState internal constructor(
     historyFollowedState: MutableState<Boolean>,
     previewEpisodeState: MutableState<String?>,
     libraryTabState: MutableIntState,
+    followedFilterState: MutableState<String?>,
     val positions: SaveableStateHolder,
 ) {
     private var currentTab by filterState
@@ -117,6 +122,7 @@ internal class AnimeLibraryViewState internal constructor(
     var historyRange by historyRangeState
     var historyUnfinished by historyUnfinishedState
     var historyFollowed by historyFollowedState
+    var followedFilter by followedFilterState
     var previewEpisode by previewEpisodeState
     private var libraryQuery by searchState
     private var historyQuery by historyQueryState
@@ -146,10 +152,11 @@ internal fun rememberAnimeLibraryViewState(): AnimeLibraryViewState {
     val followed = rememberSaveable { mutableStateOf(false) }
     val episode = rememberSaveable { mutableStateOf<String?>(null) }
     val libraryTab = rememberSaveable { mutableIntStateOf(1) }
+    val followedFilter = rememberSaveable { mutableStateOf<String?>(null) }
     val positions = rememberSaveableStateHolder()
     return remember(positions) {
         AnimeLibraryViewState(filter, folder, order, preview, search, historyQuery, historyMode, range, unfinished,
-            followed, episode, libraryTab, positions)
+            followed, episode, libraryTab, followedFilter, positions)
     }
 }
 
@@ -187,6 +194,9 @@ internal fun AnimeLibrary(
     val orderLabels = listOf("最近观看", "作品名称", "年份")
     val filter = viewState.filter.coerceIn(filterLabels.indices)
     val showingHistory = filter == 2
+    val followedStatus = if (filter == 1) AnimeWatchStatus.entries.firstOrNull {
+        it.name == viewState.followedFilter
+    } else null
     val historyMode = viewState.historyMode.takeIf { showingHistory } ?: 0
     val perEpisode = historyMode != 0
     val rangeLabels = listOf("全部时间", "近 7 天", "近 30 天", "7 天以前")
@@ -280,8 +290,8 @@ internal fun AnimeLibrary(
             listOf(all, followed, history.bySubject.size)
         }
     }
-    val sortedEntries = if (showingHistory) {
-        if (state.libraryReadUnavailable) emptyList() else rememberHistoryScope(history, viewState.historyRange,
+    val sortedEntries = if (state.libraryReadUnavailable) emptyList() else if (showingHistory) {
+        rememberHistoryScope(history, viewState.historyRange,
             viewState.historyUnfinished, viewState.historyFollowed)
     } else remember(visibleLibrary, filter, folder, order) {
         val sorted = compareByDescending<AnimeLibraryEntry> { it.pinned }
@@ -297,8 +307,9 @@ internal fun AnimeLibrary(
             } }.sortedWith(byPreference).toList()
     }
     val terms = remember(term) { readingTerms(term) }
-    val matches = rememberReadingMatches(sortedEntries, terms, showingHistory, queue, state.sourceExtensions,
-        state.sourceResults, keepPrevious = false) { entry ->
+    val matches = rememberReadingMatches(sortedEntries, terms, showingHistory, queue.takeIf { showingHistory },
+        state.sourceExtensions.takeIf { showingHistory }, state.sourceResults.takeIf { showingHistory },
+        keepPrevious = false) { entry ->
         val subject = entry.subject
         buildString {
             appendLine(subject.title)
@@ -313,9 +324,17 @@ internal fun AnimeLibrary(
             }
         }
     }
-    val entries = remember(matches, showingHistory, historyMode) {
+    // Apply the status after text matching so switching a status never rebuilds the pinyin index.
+    val statusCounts = remember(filter, matches) {
+        if (filter != 1 || matches == null) null else {
+            val totals = matches.groupingBy { it.status }.eachCount()
+            followedFilters.map { if (it == null) matches.size else totals[it] ?: 0 }
+        }
+    }
+    val entries = remember(matches, showingHistory, historyMode, followedStatus) {
         val rows = matches.orEmpty()
         when {
+            followedStatus != null -> rows.filter { it.status == followedStatus }
             !showingHistory || historyMode == 1 -> rows
             historyMode == 2 -> rows.filter { it.resume?.localDownloadId != null }
             else -> rows.distinctBy { it.subject.id }
@@ -444,6 +463,13 @@ internal fun AnimeLibrary(
                     }
                 }
             }
+            if (filter == 1 && !state.libraryReadUnavailable &&
+                (followedStatus != null || (counts?.getOrNull(1) ?: 0) > 0)) {
+                CollectionTabs(followedLabels, followedFilters.indexOf(followedStatus),
+                    { index -> if (contentActive && viewState.filter == 1) viewState.followedFilter = followedFilters[index]?.name },
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp), enabled = contentActive, counts = statusCounts,
+                    descriptions = listOf("全部追番状态") + followedLabels.drop(1))
+            }
             if (showingHistory) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 CollectionTabs(listOf("按番剧", "逐集", "离线"), historyMode, { viewState.historyMode = it },
@@ -479,7 +505,7 @@ internal fun AnimeLibrary(
             }
             val positionKey = if (showingHistory)
                 "history:$historyMode:${viewState.historyRange}:${viewState.historyUnfinished}:${viewState.historyFollowed}"
-                else "$filter:${folder?.length ?: -1}:$folder:$order"
+                else "$filter:${folder?.length ?: -1}:$folder:$order:${followedStatus?.name.orEmpty()}"
             Box(Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop).background(listBackground)) {
                 positions.SaveableStateProvider(if (term.isEmpty()) positionKey else "find:$positionKey") {
                     val savedPosition = if (term.isEmpty() && filter != 1 && folder == null && order == 0 &&
@@ -526,7 +552,9 @@ internal fun AnimeLibrary(
                                 it.followed || it.resume != null
                             }))
                             val resetHistory = showingHistory && (historyFiltered || perEpisode)
+                            val resetStatus = followedStatus != null && !matches.isNullOrEmpty()
                             AnimeMessage(when {
+                                resetStatus -> "没有标为「${animeStatusLabel(followedStatus)}」的番剧"
                                 term.isNotEmpty() -> "没有匹配的番剧"
                                 historyFiltered -> "没有符合筛选条件的记录"
                                 historyMode == 2 -> "还没有离线观看记录"
@@ -535,6 +563,7 @@ internal fun AnimeLibrary(
                                 filter == 1 -> "还没有追番"
                                 else -> "片单还是空的"
                             }, when {
+                                resetStatus -> "切换追番状态即可查看其他作品。"
                                 showingHistory && term.isNotEmpty() -> "试试片名、集数、来源或离线版本。"
                                 term.isNotEmpty() -> "可以组合输入片名、拼音、文件夹或年份。"
                                 historyFiltered -> "试试更长的时间范围，或清除观看状态筛选。"
@@ -542,8 +571,15 @@ internal fun AnimeLibrary(
                                 folder != null -> null
                                 filter == 2 -> "看过的番剧和进度会出现在这里。"
                                 else -> "在番剧详情页点追番，把想看的作品收进来。"
-                            }, action = if (searching) "关闭查找" else if (resetHistory) "全部历史" else if (canClear) "查看片单" else "去发现", onAction = {
-                                if (searching) finishSearch() else if (resetHistory) {
+                            }, action = when {
+                                resetStatus -> "不限状态"
+                                searching -> "关闭查找"
+                                resetHistory -> "全部历史"
+                                canClear -> "查看片单"
+                                else -> "去发现"
+                            }, onAction = {
+                                if (resetStatus) viewState.followedFilter = null
+                                else if (searching) finishSearch() else if (resetHistory) {
                                     viewState.historyMode = 0
                                     viewState.resetHistoryFilters()
                                 } else if (canClear) {
@@ -554,7 +590,7 @@ internal fun AnimeLibrary(
                         }
                         if (works.isNotEmpty() && !showingHistory) item(key = "list-title") {
                             AnimeLibrarySection(when (filter) {
-                                1 -> "已追番"
+                                1 -> followedStatus?.let(::animeStatusLabel) ?: "已追番"
                                 else -> if (continuation == null) "我的番剧" else "其他番剧"
                             }, count = works.size.takeUnless { state.libraryReadUnavailable })
                         }

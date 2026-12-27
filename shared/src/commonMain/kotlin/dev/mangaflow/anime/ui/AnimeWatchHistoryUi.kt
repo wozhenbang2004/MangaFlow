@@ -101,7 +101,7 @@ internal fun animeHistoryPlayback(
         AnimeHistoryPlayback.REPLAY else AnimeHistoryPlayback.UNAVAILABLE
 }
 
-private fun animeWatchRecordTime(timestamp: Long): String {
+internal fun animeWatchRecordTime(timestamp: Long): String {
     if (timestamp <= 0L) return "早期记录"
     return formatInstantMillis(timestamp, if (localDateAt(timestamp).year == localToday().year) "MM-dd HH:mm" else "yyyy-MM-dd")
 }

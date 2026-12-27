@@ -284,6 +284,12 @@ private fun AnimeWorkspaceContent(
         else -> AnimeWorkspacePane.DISCOVERY
     }
     val discoveryScrolls = remember { AnimeDiscoveryScrolls() }
+    val watchingShelf = pane == AnimeWorkspacePane.DISCOVERY && page == AnimeWorkspacePage.HOME &&
+        discoveryScrolls.watchingEpoch == state.libraryRestoreEpoch
+    LaunchedEffect(active, pane, page, state.libraryRestoreEpoch) {
+        if (!active || pane != AnimeWorkspacePane.DISCOVERY || page != AnimeWorkspacePage.HOME ||
+            discoveryScrolls.watchingEpoch != state.libraryRestoreEpoch) discoveryScrolls.watchingEpoch = null
+    }
     val libraryScroll = rememberLazyListState()
     val historyScroll = rememberLazyListState()
     val libraryViewState = rememberAnimeLibraryViewState()
@@ -476,7 +482,7 @@ private fun AnimeWorkspaceContent(
     val searchMounted = searchExpanded || searchPresent
     val nestedRoute = route.depth > 0 || directoryDetailOpen
     val findingInLibrary = pane == AnimeWorkspacePane.LIBRARY && libraryViewState.searchQuery != null
-    val nestedBack = active && (nestedRoute || overlayVisible || searchMounted || findingInLibrary)
+    val nestedBack = active && (nestedRoute || overlayVisible || searchMounted || findingInLibrary || watchingShelf)
     // Dialogs and search own Back, but none of them replaces the root route.
     // Removing the navigation row during a dialog-to-search handoff moves the entire content area.
     val nestedContent = active && nestedRoute
@@ -521,7 +527,7 @@ private fun AnimeWorkspaceContent(
         if (playing) reportWindowPlayback?.invoke(true)
         onDispose { if (playing) reportWindowPlayback?.invoke(false) }
     }
-    val discoveryVisible = rootActive && !searchExpanded && pane == AnimeWorkspacePane.DISCOVERY
+    val discoveryVisible = rootActive && !searchExpanded && pane == AnimeWorkspacePane.DISCOVERY && !watchingShelf
     val tagResultsVisible = active && searchRouteActive && searchExpanded && tagSearch && !choosingTags &&
         !overlayVisible
     DisposableEffect(controller, discoveryVisible, tagResultsVisible) {
@@ -533,6 +539,7 @@ private fun AnimeWorkspaceContent(
     }
     LaunchedEffect(browseRequest) {
         if (browseRequest != 0) {
+            discoveryScrolls.watchingEpoch = null
             layoutFullscreen = false
             pendingAssociation = null
             browseCandidate = null
@@ -1019,6 +1026,7 @@ private fun AnimeWorkspaceContent(
     }
     fun selectDiscovery(destination: AnimeDiscoveryTab) {
         if (destination == AnimeDiscoveryTab.GENRES) { openTagSearch(); return }
+        discoveryScrolls.watchingEpoch = null
         val current = controller.state.value.discoveryTab
         if (destination.isBroadcastTab()) lastBroadcastTab = destination.name
         else if (current.isBroadcastTab()) lastBroadcastTab = current.name
@@ -1045,6 +1053,12 @@ private fun AnimeWorkspaceContent(
         directoryOpen = false
         tab = 1
         if (history) libraryViewState.filter = 2
+    }
+    fun openAllHistory() {
+        selectLibrary(history = true)
+        libraryViewState.searchQuery = null
+        libraryViewState.historyMode = 0
+        libraryViewState.resetHistoryFilters()
     }
     fun returnFromDirectory() {
         if (controller.sourceBrowse.state.value.selectedTitle != null) controller.sourceBrowse.closeTitle()
@@ -1079,6 +1093,7 @@ private fun AnimeWorkspaceContent(
             route.depth == 1 -> exitEpisodeSearch.value?.invoke() ?: returnFromDetail()
             directoryOpen -> returnFromDirectory()
             findingInLibrary -> libraryViewState.searchQuery = null
+            watchingShelf -> discoveryScrolls.watchingEpoch = null
             baseDestination != AnimeWorkspaceDestination.HOME -> selectDiscovery(AnimeDiscoveryTab.HOME)
         }
     }
@@ -1340,7 +1355,13 @@ private fun AnimeWorkspaceContent(
                                     AnimeWorkspacePane.DISCOVERY -> AnimeDiscovery(state, controller, backdrop, discoveryScrolls,
                                         onOpenItem = ::openDiscoveryItem,
                                         workActions = workActions, active = paneActive,
-                                        onResume = ::resume, onOpenHistory = { if (paneActive) selectLibrary(history = true) },
+                                        onOpenFollowed = {
+                                            if (paneActive) {
+                                                libraryViewState.filter = 1
+                                                selectLibrary()
+                                            }
+                                        },
+                                        onResume = ::resume, onOpenHistory = { if (paneActive) openAllHistory() },
                                         onEpisodeHistory = { if (paneActive) homeHistoryId = it.subject.id },
                                         onOpenSchedule = { if (paneActive) openToday() },
                                         onOpenRanking = { if (paneActive) openBrowseRoute(AnimeWorkspaceDestination.RANKING) },
@@ -1685,12 +1706,7 @@ private fun AnimeWorkspaceContent(
                         resume(current)
                     } else PlatformNotices.show("观看记录已变化，请重新选择。")
                 }
-                AnimeRecentChoice.FullHistory -> {
-                    selectLibrary(history = true)
-                    libraryViewState.searchQuery = null
-                    libraryViewState.historyMode = 0
-                    libraryViewState.resetHistoryFilters()
-                }
+                AnimeRecentChoice.FullHistory -> openAllHistory()
                 null -> Unit
             }
         })

@@ -398,6 +398,7 @@ fun DiscoverScreen(
     prepareNextPage: (suspend (BrowseState) -> Unit)? = null,
     onArtworkVisibility: (Boolean) -> Unit = {},
     history: List<ReadingProgress> = emptyList(),
+    favorites: List<Manga> = emptyList(),
     onContinue: ((ReadingProgress) -> Unit)? = null,
     onChapterHistory: ((ReadingProgress) -> Unit)? = null,
 ) {
@@ -459,6 +460,7 @@ fun DiscoverScreen(
             // the outgoing ranking's last offset constrain the scroll viewport.
             DiscoveryPane(pane, positions, repository,
                 featuredIds = featuredIds,
+                favorites = favorites,
                 history = history, onContinue = onContinue, onChapterHistory = onChapterHistory, isFavorite = isFavorite,
                 stageSelection = sceneSelections.chunked(2).firstOrNull { it.firstOrNull() == paneKey }?.getOrNull(1),
                 onSelectFeatured = { id ->
@@ -1325,6 +1327,7 @@ private fun DiscoveryPane(
     positions: LinkedHashMap<String, LazyGridState>,
     repository: MangaRepository,
     featuredIds: List<String>,
+    favorites: List<Manga>,
     history: List<ReadingProgress>, onContinue: ((ReadingProgress) -> Unit)?,
     onChapterHistory: ((ReadingProgress) -> Unit)?, isFavorite: (Manga) -> Boolean,
     stageSelection: String?,
@@ -1402,7 +1405,7 @@ private fun DiscoveryPane(
     // eligibility on registry changes, without rebuilding the index on unrelated catalogue updates.
     val unified = repository as? UnifiedMangaRepository
     val allowHistory = !adultProfile && !ranking && !state.sourceScope.startsWith("scoped:")
-    val eligible = if (allowHistory && unified != null && history.isNotEmpty()) {
+    val eligible = if (allowHistory && unified != null && (history.isNotEmpty() || favorites.isNotEmpty())) {
         val revision by unified.catalogRevision.collectAsStateWithLifecycle()
         remember(unified, revision) { unified.enabledSources(adult = false).filterNot(unified::isAdultSource).toSet() }
     } else emptySet()
@@ -1413,9 +1416,16 @@ private fun DiscoveryPane(
             else -> history.discoveryProgressIndex(eligible)
         }
     }
-    val picks = if (recommended && allowHistory && progressIndex.isNotEmpty()) remember(state.items, progressIndex, eligible, unified) {
-        val candidates = if (unified == null) state.items else state.items.take(48).filter { it.sourceId in eligible }
-        readingPicks(candidates, progressIndex)
+    val picks = if (recommended && allowHistory && (progressIndex.isNotEmpty() || favorites.isNotEmpty())) {
+        remember(state.items, progressIndex, eligible, unified, favorites) {
+            val candidates = state.items.take(48).filter { book ->
+                (unified == null || book.sourceId in eligible) && !isFavorite(book)
+            }
+            val saved = favorites.take(48).filter { book ->
+                unified == null || book.sourceId in eligible && unified.canAssociateWorkSource(book, book.sourceId)
+            }
+            readingPicks(candidates, progressIndex, favorites = saved)
+        }
     } else emptyList()
     // Only expose a work outside its original feed when its exact source and identity are
     // still valid. Never replace empty public recommendations with private titles automatically.
@@ -1423,9 +1433,9 @@ private fun DiscoveryPane(
         (platformKind == PlatformKind.ANDROID || platformKind == PlatformKind.DESKTOP)) remember(unified, progressIndex) {
         progressIndex.values.asSequence().filter { record ->
             val book = record.manga
-            record.updatedAt > 0L && book.coverUrl.isNotBlank() && book.title.isNotBlank() &&
+            record.updatedAt > 0L && book.title.isNotBlank() &&
                 unified.canAssociateWorkSource(book, book.sourceId)
-        }.map { it.manga }.distinctBy(Manga::id).take(4).toList()
+        }.map { it.manga }.distinctBy(Manga::id).take(12).toList()
     } else emptyList()
     var requestedShelf by rememberSaveable(paneKey, adultProfile) { mutableStateOf(DiscoveryShelf.TODAY) }
     val mixedSources = when {
@@ -1522,8 +1532,8 @@ private fun DiscoveryPane(
     val showFeatured = recommended && shelf != DiscoveryShelf.CATALOG && (!adultProfile || aggregateAdult) &&
         (featured.isNotEmpty() || state.loading)
     val showShelf = recommended && !adultProfile && (showFeatured || choices.size > 1)
-    val catalogue = remember(displayedBooks, featured, showFeatured) {
-        if (!showFeatured || featured.isEmpty()) displayedBooks
+    val catalogue = remember(displayedBooks, featured, showFeatured, resuming) {
+        if (resuming || !showFeatured || featured.isEmpty()) displayedBooks
         else {
             val promoted = featured.mapTo(hashSetOf()) { it.sourceId to it.id }
             displayedBooks.filterNot { (it.sourceId to it.id) in promoted }
@@ -1539,7 +1549,7 @@ private fun DiscoveryPane(
     }
     val inset = sidePadding + ((maxWidth - preferredWidth) / 2f).coerceAtLeast(0.dp)
     val supportsArtworkStage = platformKind == PlatformKind.ANDROID || desktop
-    val artworkStage = showFeatured && !adultProfile && supportsArtworkStage
+    val artworkStage = showFeatured && !resuming && !adultProfile && supportsArtworkStage
     LaunchedEffect(artworkStage, active, heroVisible) { onArtworkVisibility(artworkStage && active && heroVisible) }
     // Only the combined adult feed already has an editorial selection. Reuse it
     // in its current section and keep its frame while the first covers load.
@@ -1552,15 +1562,6 @@ private fun DiscoveryPane(
         DiscoveryShelf.READING -> readingId
     }
     val selectedFeature = featured.firstOrNull { it.id == selection } ?: featured.firstOrNull()
-    val resumeFeature: ((ReadingProgress) -> Unit)? = if (resuming && unified != null && onContinue != null) {
-        { record ->
-            val book = record.manga
-            if (active && !layoutPresent && progressIndex[book.sourceId to book.id] == record &&
-                !unified.isAdultSource(book.sourceId) && unified.canAssociateWorkSource(book, book.sourceId)) {
-                onContinue(record)
-            }
-        }
-    } else onContinue
     val selectFeature: (String) -> Unit = { id ->
         if (active && !layoutPresent && id != selectedFeature?.id && featured.any { it.id == id }) {
             when (shelf) {
@@ -1613,6 +1614,7 @@ private fun DiscoveryPane(
         val title = when {
             state.mode == DiscoveryMode.LATEST -> "最近更新"
             adultProfile -> if (mixedSources) "多站作品" else "作品"
+            resuming -> "为你发现"
             showFeatured && catalogue.isEmpty() -> "全部已展示"
             showFeatured -> "继续浏览"
             shelf == DiscoveryShelf.CATALOG && choices.size > 1 -> "全部作品"
@@ -1753,10 +1755,7 @@ private fun DiscoveryPane(
                         val note: @Composable () -> Unit = {
                             val caption = when {
                                 personal -> picks.firstOrNull { it.book.id == selectedFeature?.id }?.reason
-                                    ?: "根据本机阅读记录推荐"
-                                resuming && selectedProgress != null -> remember(selectedProgress.updatedAt) {
-                                    "上次阅读 · " + formatInstantMillis(selectedProgress.updatedAt, "M/d HH:mm")
-                                }
+                                    ?: "根据本机书架与阅读记录推荐"
                                 else -> ""
                             }
                             if (caption.isNotBlank()) Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
@@ -1767,18 +1766,6 @@ private fun DiscoveryPane(
                                     Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         style = MaterialTheme.typography.bodyMedium, maxLines = 2,
                                         overflow = TextOverflow.Ellipsis)
-                                }
-                                if (resuming && selectedProgress != null && onChapterHistory != null) {
-                                    key(selectedProgress) {
-                                        TextButton(enabled = allowChange, onClick = {
-                                            if (allowChange) onChapterHistory(selectedProgress)
-                                        }, modifier = Modifier.heightIn(min = 44.dp).semantics {
-                                            contentDescription = "${selectedProgress.manga.title}的章节记录"
-                                        }) {
-                                            Icon(Icons.Outlined.History, null, Modifier.size(17.dp))
-                                            Text("章节记录", Modifier.padding(start = 5.dp), maxLines = 1)
-                                        }
-                                    }
                                 }
                                 if (personal && pageCount > 1) TextButton(enabled = allowChange, onClick = {
                                     pickPage = (currentPickPage + 1) % pageCount
@@ -1795,12 +1782,15 @@ private fun DiscoveryPane(
                             note()
                         }
                     }
-                    if (showFeatured && androidManga && phoneStage) {
+                    if (resuming && selectedProgress != null && unified != null && onContinue != null) {
+                        MangaResumeStage(featured, selectedProgress, unified, active && !layoutPresent,
+                            selectFeature, onContinue, onChapterHistory, onOpen, onManage, desktopActions)
+                    } else if (showFeatured && androidManga && phoneStage) {
                         PhoneMangaHighlights(
                             featured, selectedFeature, repository, stageWindow, inset, 0.dp,
                             active = active && !layoutPresent, visible = heroVisible, history = progressIndex,
                             onSelect = selectFeature, onOpen = onOpen, onRatings = onRatings,
-                            onContinue = resumeFeature, onManage = onManage, scene = paneClock,
+                            onContinue = onContinue, onManage = onManage, scene = paneClock,
                         )
                     } else if (artworkStage) {
                         DiscoverReadingArtwork(
@@ -1808,7 +1798,7 @@ private fun DiscoveryPane(
                             active = active && !layoutPresent, visible = heroVisible,
                             onSelect = selectFeature,
                             onOpen = onOpen, onRatings = onRatings, desktopActions = desktopActions,
-                            progress = selectedProgress, onContinue = resumeFeature, onManage = onManage, scene = paneClock,
+                            progress = selectedProgress, onContinue = onContinue, onManage = onManage, scene = paneClock,
                         )
                     } else gallery()
                 }
