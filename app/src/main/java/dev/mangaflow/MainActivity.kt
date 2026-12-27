@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private val frameObserver = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
         experience?.recordFrame(metrics.getMetric(FrameMetrics.TOTAL_DURATION))
     }
+    private var openAgendaRequest by mutableIntStateOf(0)
     private var openUpdatesRequest by mutableIntStateOf(0)
     private var openDownloadsRequest by mutableIntStateOf(0)
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -89,7 +90,8 @@ class MainActivity : ComponentActivity() {
             ) {
                 MangaFlowHost(this@MainActivity, openUpdatesRequest, openDownloadsRequest,
                     ::requestNotificationPermission, animateLaunch = ordinaryLaunch,
-                    openingArt = { ImageBitmap.imageResource(R.drawable.kayo_opening) })
+                    openingArt = { ImageBitmap.imageResource(R.drawable.kayo_opening) },
+                    openAgendaRequest = openAgendaRequest)
             }
         }
     }
@@ -98,7 +100,7 @@ class MainActivity : ComponentActivity() {
         // Both download notifications use CLEAR_TOP. The anime one has no navigation extra.
         val returning = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY
         return action == Intent.ACTION_MAIN && hasCategory(Intent.CATEGORY_LAUNCHER) && data == null &&
-            (flags and returning) == 0 && !getBooleanExtra("open_updates", false) && !getBooleanExtra("open_downloads", false)
+            (flags and returning) == 0 && !getBooleanExtra("open_agenda", false) && !getBooleanExtra("open_updates", false) && !getBooleanExtra("open_downloads", false)
     }
 
     override fun onResume() {
@@ -168,6 +170,8 @@ class MainActivity : ComponentActivity() {
     private fun consumeNavigationIntent(intent: Intent) {
         if (intent.getBooleanExtra("open_updates", false)) openUpdatesRequest++
         else if (intent.getBooleanExtra("open_downloads", false)) openDownloadsRequest++
+        else if (intent.getBooleanExtra("open_agenda", false)) openAgendaRequest++
+        intent.removeExtra("open_agenda")
         intent.removeExtra("open_updates")
         intent.removeExtra("open_downloads")
     }

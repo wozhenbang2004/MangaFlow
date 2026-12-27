@@ -141,7 +141,12 @@ internal class QuarkWebAuth(private val context: PlatformContext) {
         }
     }
 
-    suspend fun signOut() = withContext(Dispatchers.IO) { gate.withLock { clear() } }
+    suspend fun signOut(expected: QuarkWebAccount? = signedIn.value) = withContext(Dispatchers.IO) {
+        gate.withLock {
+            check(expected != null && signedIn.value === expected) { "当前账号已变化，请重新确认。" }
+            clear()
+        }
+    }
 
     // Quark's public Web sign-in. Protocol cross-checked with xingzhe11011/quark-drive
     // and imeiming/quark-drive. The user confirms the ticket in Quark.

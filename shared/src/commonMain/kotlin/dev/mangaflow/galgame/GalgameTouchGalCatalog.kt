@@ -18,6 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
 
+private val touchGalSession = kotlinx.coroutines.flow.MutableStateFlow(Any())
+internal val touchGalSessionChanges: kotlinx.coroutines.flow.StateFlow<Any> get() = touchGalSession
+
 private const val TOUCHGAL_SOURCE = "galgame-touchgal"
 private const val TOUCHGAL_SECRET = "galgame_touchgal_api_token_v1"
 internal const val TOUCHGAL_DEVELOPER_PAGE = "https://developer.touchgal.com/"
@@ -35,11 +38,15 @@ internal suspend fun hasGalTouchGalToken(context: PlatformContext): Boolean = re
 
 internal suspend fun saveGalTouchGalToken(context: PlatformContext, token: String) {
     require(isGalTouchGalToken(token)) { "请输入有效格式的 TouchGal API Token。" }
-    withContext(Dispatchers.IO) { writeSecret(context, TOUCHGAL_SECRET, token) }
+    withContext(Dispatchers.IO) {
+        writeSecret(context, TOUCHGAL_SECRET, token)
+        touchGalSession.value = Any()
+    }
 }
 
 internal suspend fun clearGalTouchGalToken(context: PlatformContext) = withContext(Dispatchers.IO) {
     deleteSecret(context, TOUCHGAL_SECRET)
+    touchGalSession.value = Any()
 }
 
 private suspend fun readGalTouchGalToken(context: PlatformContext): String? = withContext(Dispatchers.IO) {

@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Icon
@@ -47,7 +48,7 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
     index: IndexState, accounts: List<CloudAccount>, navigation: CloudNavigation,
     clock: State<Float>?, quarkStatus: QuarkLoginStatus?, active: Boolean,
     quarkSignIn: (ShareHint, CloudShareWebsite) -> Unit, retryShares: () -> Unit, retryDrive: (String) -> Unit,
-    editAccount: (CloudAccount) -> Unit, play: (AnimeEpisode, MediaAsset) -> Unit) {
+    browseDrive: (CloudAccount) -> Unit, editAccount: (CloudAccount) -> Unit, play: (AnimeEpisode, MediaAsset) -> Unit) {
     val owners = remember(accounts) { accounts.associateBy { it.id } }
     val episodes = detail.episodesById
     val shares = remember(index.rows) { index.rows.mapNotNull { hint -> hint.website?.let { hint to it } } }
@@ -107,6 +108,18 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
     }
     AnimeScrollableList(Modifier.weight(1f, fill = false), state = navigation.resources,
         contentPadding = PaddingValues(bottom = 16.dp)) {
+        if (accounts.isNotEmpty()) item(key = "browse-drives") {
+            LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(accounts, key = { it.id }) { owner ->
+                    MotionTextButton({ browseDrive(owner) }, enabled = active) {
+                        Icon(Icons.Outlined.FolderOpen, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("浏览 " + owner.label.ifBlank { owner.kind.label }, Modifier.widthIn(max = 180.dp),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
         // Keep partial failures visible even when another provider already has results.
         index.error?.let { issue ->
             item(key = "lookup-error") { CloudSearchIssue(issue, retryShares, enabled = !index.busy) }
@@ -164,7 +177,10 @@ internal fun ColumnScope.CloudFileActions(detail: AnimeDetail, focus: AnimeEpiso
     AnimeScrollableList(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(bottom = 12.dp)) {
         item {
             Text(item.file.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            AnimeQuietLabel(owner.kind.label, Modifier.padding(top = 4.dp))
+            AnimeQuietLabel(listOfNotNull(owner.label.ifBlank { owner.kind.label },
+                item.file.size?.takeIf { it >= 0L }?.let(::animeBytes),
+                item.subtitles.size.takeIf { it > 0 }?.let { "$it 条匹配字幕" }).joinToString(" · "),
+                Modifier.padding(top = 4.dp))
             CloudEpisodeChooser(detail, selected, { selected = it })
             CloudVideoActions(episode != null,
                 play = {

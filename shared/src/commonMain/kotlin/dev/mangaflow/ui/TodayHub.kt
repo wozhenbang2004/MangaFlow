@@ -33,9 +33,9 @@ import dev.mangaflow.ui.motion.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private enum class TodayPage(val label: String) { NOW("今天"), WORKS("找作品"), STATS("足迹") }
+private enum class TodayPage(val label: String) { NOW("今天"), WORKS("找作品"), AGENDA("追更"), STATS("足迹") }
 
-private data class TodaySelection(val key: String, val resume: Boolean)
+private data class TodaySelection(val key: String, val resume: Boolean, val detailOnly: Boolean = false)
 
 @Composable
 internal fun TodayHub(
@@ -49,11 +49,12 @@ internal fun TodayHub(
     onAnime: (String, Boolean) -> Unit,
     onGame: (String) -> Unit,
     onOnline: (OnlineWork) -> Unit,
+    agendaTicket: Int,
 ) {
     var refresh by remember { mutableIntStateOf(0) }
     val catalog = rememberTodayCatalog(model, favorites, history, refresh)
     var pending by remember { mutableStateOf<TodaySelection?>(null) }
-    var page by remember { mutableStateOf(TodayPage.NOW) }
+    var page by remember { mutableStateOf(if (agendaTicket != 0) TodayPage.AGENDA else TodayPage.NOW) }
     var query by remember { mutableStateOf("") }
     var scope by remember { mutableIntStateOf(0) }
     val kinds = remember {
@@ -94,7 +95,7 @@ internal fun TodayHub(
             val target = pending
             pending = null
             val live = target?.let { id -> current.firstOrNull {
-                it.key == id.key && it.resume == id.resume && it.eligible
+                it.key == id.key && (id.detailOnly || it.resume == id.resume) && it.eligible
             } }
             val remote = selectedOnline?.let { selected ->
                 latestOnline?.groups?.firstOrNull { it.kind == selected.kind }?.rows
@@ -102,7 +103,8 @@ internal fun TodayHub(
             }
             selectedOnline = null
             when {
-                live != null -> live.open(onManga, onNovel, onAnime, onGame)
+                live != null -> (if (target?.detailOnly == true) live.copy(resume = false) else live)
+                    .open(onManga, onNovel, onAnime, onGame)
                 remote != null -> onOnline(remote)
                 else -> onDismiss()
             }
@@ -127,6 +129,9 @@ internal fun TodayHub(
                 keyboard?.hide()
                 dismiss()
             }
+        }
+        LaunchedEffect(agendaTicket) {
+            if (agendaTicket > 0) navigate(TodayPage.AGENDA)
         }
         val remoteOpen: (OnlineWork) -> Unit = { work ->
             if (pending == null && selectedOnline == null && accepting() && request == search &&
@@ -218,6 +223,16 @@ internal fun TodayHub(
                 when (page) {
                     TodayPage.NOW -> TodayOverview(entries, todayPosition, wide, loading, open,
                         onAll = { navigate(TodayPage.WORKS) })
+                    TodayPage.AGENDA -> key(agendaTicket) {
+                        AgendaPanel(model, entries, loading, wide) { entry, progress ->
+                            if (progress) open(entry)
+                            else if (entry.eligible && pending == null && selectedOnline == null && accepting()) {
+                                pending = TodaySelection(entry.key, false, detailOnly = true)
+                                keyboard?.hide()
+                                dismiss()
+                            }
+                        }
+                    }
                     TodayPage.STATS -> savedPages.SaveableStateProvider("footprint") {
                         TodayFootprint(model, entries, Modifier.fillMaxWidth(), open)
                     }

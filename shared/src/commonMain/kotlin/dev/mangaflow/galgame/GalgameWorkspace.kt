@@ -29,6 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.DisposableEffect
@@ -205,6 +206,7 @@ internal class GalWorkspaceSession(val library: GalGameLibrary) {
     val toolMemory = GalToolMemory()
     val catalogueOrigins = mutableStateMapOf<String, String>()
     val queueOpen = mutableStateOf(false)
+    var credentials = touchGalSessionChanges.value
     val recents = mutableStateOf<List<String>>(emptyList())
     var positions by mutableStateOf(GalSearchPositions())
 }
@@ -326,13 +328,14 @@ internal fun GalgameWorkspace(
     val sourceWrites = remember(sourcePrefs) { Mutex() }
     var sourceName by rememberSaveable { mutableStateOf(sourcePrefs.getString("source", GalSource.KUNGAL.name)) }
     var hiddenSources by remember(sourcePrefs) { mutableStateOf(sourcePrefs.getStringSet("hidden", emptySet()).orEmpty()) }
-    var touchGalConfigured by remember(context) { mutableStateOf(false) }
-    var touchGalLoaded by remember(context) { mutableStateOf(false) }
+    val accountRevision by touchGalSessionChanges.collectAsState()
+    var touchGalConfigured by remember(context, accountRevision) { mutableStateOf(false) }
+    var touchGalLoaded by remember(context, accountRevision) { mutableStateOf(false) }
     var touchGalReadFailed by remember(context) { mutableStateOf(false) }
     var touchGalReadAttempt by remember(context) { mutableStateOf(0) }
     // One read owner for the workspace and the authorization form. Opening the form is
     // observational. Only a successful, explicit credential write changes the session.
-    LaunchedEffect(context, touchGalReadAttempt) {
+    LaunchedEffect(context, touchGalReadAttempt, accountRevision) {
         touchGalReadFailed = false
         try {
             touchGalConfigured = hasGalTouchGalToken(context)
@@ -410,7 +413,6 @@ internal fun GalgameWorkspace(
         if (existing >= 0 && existing >= queueEntry) discardDetails(existing + 1)
         else detailHistory = detailHistory + GalDetailVisit(game, GalDetailTab.OVERVIEW, nextDetailSerial++)
     }
-    var accountRevision by remember { mutableStateOf(0) }
     val catalogueScope = remember(context, accountRevision) { Any() }
     val catalogueName = sourceName ?: "all"
     val selectedDiscoverId = session.catalogueOrigins[catalogueName]
@@ -419,6 +421,18 @@ internal fun GalgameWorkspace(
     fun recordQuery(text: String) {
         val term = text.take(160).trim()
         if (term.isNotEmpty()) recents = listOf(term) + recents.filterNot { it.equals(term, true) }.take(9)
+    }
+    LaunchedEffect(session, accountRevision) {
+        if (session.credentials !== accountRevision) {
+            session.credentials = accountRevision
+            recents = emptyList()
+            session.positions = GalSearchPositions()
+            session.catalogueOrigins.clear()
+            session.toolMemory.page = null
+            val boundary = detailHistory.indexOfFirst { it.game.source == GalSource.TOUCHGAL }
+            if (boundary >= 0) discardDetails(boundary)
+            discoverQuery = ""
+        }
     }
     val searchPositions = session.positions
     val searchPosition = remember(searchPositions, queryText, rangeName) { searchPositions.position(queryText, rangeName) }
@@ -1412,11 +1426,6 @@ internal fun GalgameWorkspace(
             GalSourceCenter(catalogue, results, queryText, touchGalConfigured, touchGalLoaded, touchGalReadFailed,
                 onReadRetry = { touchGalReadAttempt++ },
                 onCredentialsChanged = { configured ->
-                    accountRevision++
-                    recents = emptyList()
-                    session.positions = GalSearchPositions()
-                    session.catalogueOrigins.clear()
-                    session.toolMemory.page = null
                     touchGalConfigured = configured
                     if (!configured) clearDisabledSource(GalSource.TOUCHGAL)
                 },

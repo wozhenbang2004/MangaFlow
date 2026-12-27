@@ -485,6 +485,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val libraryEpoch: Long,
         val openedAt: Long,
         val watchTime: AnimeWatchTimeCursor,
+        val drive: DriveAttempt? = null,
+        val quarkFile: CloudFile? = null,
         var requestedWatchMillis: Long = 0L,
         val intent: PlaybackIntentTiming? = null,
         val sourceRevision: String? = null,
@@ -555,6 +557,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val savedResumeInput: SavedResumeInput? = null,
         val pendingRecoverySeek: RecoveryPoint? = null,
         val offlineSeries: AnimeOfflineSeries? = null,
+        val drive: DriveAttempt? = null,
+        val quarkFile: CloudFile? = null,
     )
     private data class StalledStartup(val owner: ActivePlayback, val timeline: Long,
         val resolveGeneration: Long, val originResponded: Boolean)
@@ -695,9 +699,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private val shareResults = MutableStateFlow<Pair<String, IndexState>?>(null)
     internal val indexResults = shareResults.asStateFlow()
     private val retryShareSearch = MutableSharedFlow<String>(extraBufferCapacity = 1)
-    private data class DriveAttempt(val episode: AnimeEpisode, val item: MediaAsset?, val copyFirst: Boolean,
-        val cache: Boolean, val transcode: Boolean, val allowAutomaticCopy: Boolean)
-    private var lastDriveAttempt: DriveAttempt? = null
+    // A failed or cancelled switch must never change the file renewed by the current player.
+    // Keep only the file selection and playback mode. A retry cannot replay a remote copy.
+    private data class DriveAttempt(val episode: AnimeEpisode, val item: MediaAsset?, val account: CloudAccount?,
+        val cache: Boolean, val transcode: Boolean, val restorePosition: Long? = null, val restorePlaying: Boolean? = null)
+    private var pendingDriveAttempt: DriveAttempt? = null
 
     private fun observeDrives(media: CloudMedia) {
         // The controller owns the projection only. Discovery retains bounded in-flight work across visits.
@@ -777,44 +783,59 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             explicitPlaybackSource(episode.subjectId) == null && screen.detail?.subject?.id == episode.subjectId &&
             automaticPlaybackLines(episode.id, screen).isNotEmpty()
 
-    internal fun playDrive(requested: AnimeEpisode, selected: MediaAsset? = null, copyFirst: Boolean = false,
-        retry: Boolean = false, checkpoint: AnimeWatchProgress? = null,
+    internal fun playDrive(requested: AnimeEpisode, selected: MediaAsset? = null, checkpoint: AnimeWatchProgress? = null,
         cache: Boolean = state.value.driveCacheRequested, transcode: Boolean = false, allowAutomaticCopy: Boolean = true) {
+        val request = DriveAttempt(requested, selected, selected?.let { cloud?.account(it.file.accountId) }, cache, transcode)
+        openDrive(request, checkpoint = checkpoint, allowAutomaticCopy = allowAutomaticCopy)
+    }
+
+    private fun openDrive(request: DriveAttempt, retry: Boolean = false,
+        checkpoint: AnimeWatchProgress? = null, allowAutomaticCopy: Boolean = false) {
         val media = cloud ?: return
+        val requested = request.episode
+        val selected = request.item
+        val expectedAccount = request.account
+        val cache = request.cache
+        val transcode = request.transcode
         val detail = state.value.detail?.takeIf { it.subject.id == requested.subjectId && !it.isLocalVideo } ?: return
         val episode = detail.episodes.singleOrNull { it.id == requested.id && it.subjectId == requested.subjectId } ?: return
-        if (selected != null && media.account(selected.file.accountId) == null) {
-            notice("请重新授权这个网盘")
+        if (selected != null && (expectedAccount == null || media.account(selected.file.accountId) != expectedAccount)) {
+            notice("网盘账号已变化，请重新选择本集文件")
             return
         }
-        if (selected != null && !retry) {
+        val restoring = request.restorePosition != null
+        if (selected != null && (!retry || restoring)) {
             restoreFullPlayback()
             changePlaybackSourcePreference(detail.subject, null)
         }
+        val switchingFrom = active?.takeIf { selected != null && !retry && it.detail.subject.id == episode.subjectId &&
+            it.episode.id == episode.id && it.libraryEpoch == library.state.value.restoreEpoch }
+        val rebufferOrigin = switchingFrom?.let { playerInstance?.state?.value?.takeIf { it.firstFrameRendered == true } }
         cancelPendingResume()
         cancelEpisodeSourceMeasurements()
         cancelPlaybackResolution()
-        if (!retry) resetPlaybackRecoveryWindow()
+        if (!retry || restoring) resetPlaybackRecoveryWindow()
         val generation = resolveGeneration
         val visit = detailGeneration
         val epoch = library.state.value.restoreEpoch
         val saved = checkpoint ?: library.progressFor(episode.subjectId, episode.id)
-        val label = selected?.let { media.account(it.file.accountId)?.label } ?: "网盘"
-        lastDriveAttempt = DriveAttempt(episode, selected, copyFirst, cache, transcode, allowAutomaticCopy)
+        val label = expectedAccount?.label ?: "网盘"
+        pendingDriveAttempt = request
         mutableState.update { it.copy(resolving = true, sourceError = null, playbackRecoveryStopReason = null,
-            playbackTarget = AnimePlaybackTarget(episode, sourceId = CLOUD_SOURCE, sourceName = label)) }
+            playbackTarget = AnimePlaybackTarget(episode, sourceId = CLOUD_SOURCE, sourceName = label,
+                recoveringPlayback = retry && !restoring && selected != null && active?.drive == request)) }
         fun current() = generation == resolveGeneration && currentDetail(visit, episode.subjectId) &&
             library.state.value.restoreEpoch == epoch && state.value.detail?.episodes?.any { it.id == episode.id } == true
         resolveJob = scope.launch {
             try {
                 library.awaitLoaded()
                 if (!current()) return@launch
-                val item = selected ?: driveSelection(episode) ?: run {
-                    val results = driveSearch.value?.takeIf { it.first == episode.subjectId }?.second
-                        ?: media.discovery.watch(detail)
+                val item = selected ?: (if (retry) null else driveSelection(episode)) ?: run {
+                    val results = driveSearch.value?.takeIf { !retry && it.first == episode.subjectId }?.second
+                        ?: media.discovery.watch(detail, refresh = retry).also { driveSearch.value = episode.subjectId to it }
                     // Automatic continuation may have no file on this device. Observe the exact
                     // episode's verified online lines while the drive scan is still running.
-                    val online = state.map { !retry && !copyFirst && readyOnlineFallback(episode, it) }
+                    val online = state.map { !retry && readyOnlineFallback(episode, it) }
                         .distinctUntilChanged()
                     val snapshot = withTimeoutOrNull(ANIME_DRIVE_LOOKUP_MS) {
                         combine(results, online, media.accounts.accounts) { files, ready, accounts ->
@@ -826,28 +847,34 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }
                 if (!current()) return@launch
                 if (item == null) {
-                    if (!retry && !copyFirst && readyOnlineFallback(episode)) {
+                    if (!retry && readyOnlineFallback(episode)) {
                         notice("网盘暂未找到本集，已切换到在线片源")
                         playEpisode(episode.id, resumeCheckpoint = saved?.takeUnless { it.completed }, onlineOnly = true)
                         return@launch
                     }
                     error("未找到已确认的网盘文件，请在来源中选择本集或重新授权")
                 }
-                lastDriveAttempt = DriveAttempt(episode, item, copyFirst, cache, transcode, allowAutomaticCopy)
                 val account = media.account(item.file.accountId) ?: throw DriveAuthRequired()
-                val chosen = if (!transcode && (copyFirst || allowAutomaticCopy && account.autoImport)) media.copies.save(item) else item
+                check(expectedAccount == null || account == expectedAccount) { "网盘账号已变化，请重新选择本集文件" }
+                pendingDriveAttempt = request.copy(item = item, account = account)
+                val copied = if (!transcode && allowAutomaticCopy && account.autoImport)
+                    media.copies.save(item, expectedAccount = account) else item
                 if (!current()) return@launch
+                val chosen = if (copied.file != item.file) copied.copy(confirmed = false) else copied
+                pendingDriveAttempt = request.copy(item = chosen, account = account)
+                check(media.account(account.id) == account) { "网盘账号已变化，请重新选择本集文件" }
                 val opened = media.resolve(detail, episode, chosen, transcode = transcode)
                 if (!current()) return@launch
-                if (!chosen.confirmed || chosen.episodeId != episode.id || chosen.file != item.file)
+                check(opened.account == account) { "网盘账号已变化，请重新选择本集文件" }
+                if (!chosen.confirmed || chosen.episodeId != episode.id)
                     media.discovery.confirm(detail, episode.id, chosen)
                 if (!current()) return@launch
-                lastDriveAttempt = DriveAttempt(episode, chosen, false, cache, transcode, allowAutomaticCopy)
+                val drive = DriveAttempt(episode, chosen.copy(episodeId = episode.id, confirmed = true), account, cache, transcode)
                 val previous = active?.takeIf { it.detail.subject.id == episode.subjectId }
                 val live = previous?.takeIf { it.episode.id == episode.id }?.let { old ->
                     playerInstance?.state?.value?.takeIf { belongsTo(old, it) && !it.ended }
                 }
-                val position = live?.positionMs?.takeIf { it >= 0L && (!retry || it > 0) }
+                val position = request.restorePosition ?: live?.positionMs?.takeIf { it >= 0L && (!retry || it > 0) }
                     ?: saved?.takeUnless { it.completed }?.positionMs ?: 0L
                 val previousPolicy = previous?.let { owner ->
                     enhancementCenter.settings.sessions.value["anime:${owner.asset.id}:${owner.playerGeneration}"]?.policy
@@ -855,12 +882,20 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 clearPreparation(prepared?.takeIf { it.asset.id == opened.asset.id && it.target.episodeId == episode.id })
                 startPlayback(PendingPlayback(detail, episode, opened.option, opened.asset, position, generation,
                     sourceRevision = account.id, useSourceStart = false, bypassMediaCache = transcode || !cache,
-                    playWhenReady = if (retry) true else live?.playWhenReady ?: true),
+                    playWhenReady = request.restorePlaying ?: if (retry) true else live?.playWhenReady ?: true,
+                    drive = drive), rememberPrevious = !restoring,
                     explicitEnhancementPolicy = previousPolicy)
+                if (!current()) return@launch
+                if (restoring) rollback = null
                 if (opened.missingSubtitles > 0) notice("部分外挂字幕无法读取，可继续观看")
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) {
-                if (current()) failPlaybackTarget(failure.driveMessage())
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (!current()) return@launch
+                val reason = failure.driveMessage()
+                if (switchingFrom != null && active === switchingFrom &&
+                    keepCurrentEpisodeAfterFailedSwitch(episode.subjectId, episode.id,
+                        rebufferOrigin = rebufferOrigin, driveFailure = reason)) return@launch
+                failPlaybackTarget(reason)
             }
         }
     }
@@ -895,20 +930,68 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val source = AnimeSourceTitle(CLOUD_SHARE_SOURCE, key, provider, "share:$key")
         val line = AnimeSourceEpisode(key, video.name, "share:$key", episode.number, episode.kind, edition = "原文件")
         val option = AnimeEpisodeOption(CLOUD_SHARE_SOURCE, provider, source, line, confirmed = true)
-        val position = library.progressFor(episode.subjectId, episode.id)?.takeUnless { it.completed }?.positionMs ?: 0L
+        val previous = active?.takeIf { it.detail.subject.id == episode.subjectId && it.episode.id == episode.id }
+        val live = previous?.let { owner -> playerInstance?.state?.value?.takeIf { belongsTo(owner, it) && !it.ended } }
+        val position = live?.takeIf { it.positionMs > 0L || it.phase == AnimePlayerPhase.READY }?.positionMs
+            ?: library.progressFor(episode.subjectId, episode.id)?.takeUnless { it.completed }?.positionMs ?: 0L
         startPlayback(PendingPlayback(detail, episode, option, asset, position, generation,
-            useSourceStart = false, bypassMediaCache = true))
+            playWhenReady = live?.takeIf { it.phase == AnimePlayerPhase.READY }?.playWhenReady ?: true,
+            useSourceStart = false, bypassMediaCache = true, quarkFile = video.file))
+    }
+
+    internal fun canRenewQuarkVideo(episode: AnimeEpisode): Boolean {
+        val owner = active ?: return false
+        return owner.quarkFile != null && owner.option.sourceId == CLOUD_SHARE_SOURCE &&
+            owner.episode.id == episode.id && owner.detail.subject.id == episode.subjectId &&
+            owner.libraryEpoch == library.state.value.restoreEpoch
+    }
+
+    // Only a completed Quark import has a durable file reference. Never replay a share import.
+    private fun renewQuarkVideo(owner: ActivePlayback) {
+        val media = cloud ?: return
+        val file = owner.quarkFile ?: return
+        val episode = owner.episode
+        val detail = state.value.detail?.takeIf { it.ownsResumeEpisode(episode.subjectId, episode.id) } ?: return
+        if (active !== owner || !canRenewQuarkVideo(episode) || state.value.selectedEpisodeId != episode.id) return
+        cancelPendingResume()
+        cancelEpisodeSourceMeasurements()
+        cancelPlaybackResolution()
+        val generation = resolveGeneration
+        val visit = detailGeneration
+        val route = media.route()
+        fun current() = generation == resolveGeneration && active === owner && currentDetail(visit, episode.subjectId) &&
+            owner.libraryEpoch == library.state.value.restoreEpoch && state.value.selectedEpisodeId == episode.id
+        mutableState.update { it.copy(resolving = true, sourceError = null, playbackRecoveryStopReason = null,
+            playbackTarget = AnimePlaybackTarget(episode, sourceId = CLOUD_SHARE_SOURCE,
+                sourceName = owner.option.sourceName, recoveringPlayback = true)) }
+        resolveJob = scope.launch {
+            try {
+                val ticket = media.quarkShares.open(file)
+                if (!current()) return@launch
+                check(ticket.file == file && media.quarkShares.auth.account.value?.id == file.accountId &&
+                    media.route() == route) { "夸克账号或网络路线已变化，请重新选择本集文件" }
+                val asset = owner.asset.copy(url = ticket.url, headers = ticket.headers, route = route)
+                val position = playerInstance?.state?.value?.takeIf { belongsTo(owner, it) }?.positionMs?.takeIf { it > 0L }
+                    ?: owner.lastReadyPositionMs.takeIf { it > 0L }
+                    ?: library.progressFor(episode.subjectId, episode.id)?.takeUnless { it.completed }?.positionMs ?: 0L
+                startPlayback(PendingPlayback(detail, episode, owner.option, asset, position, generation,
+                    useSourceStart = false, bypassMediaCache = true, quarkFile = file),
+                    rememberPrevious = false, explicitEnhancementPolicy = owner.viewingPolicy)
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (!current()) return@launch
+                failPlaybackTarget(if (failure is DriveAuthRequired || media.quarkShares.auth.account.value?.id != file.accountId)
+                    "请在网盘资源中登录原来的夸克账号，再重试本集。" else failure.driveMessage())
+            }
+        }
     }
 
     internal fun setDriveMode(cache: Boolean, transcode: Boolean) {
-        val owner = active ?: return
-        val file = owner.asset.driveFile ?: return
-        if (state.value.resolving || owner.asset.driveTranscoded == transcode &&
-            (transcode || state.value.driveCacheRequested == cache)) return
-        val selected = lastDriveAttempt?.item?.takeIf { it.file.key == file.key }
-            ?: MediaAsset(file, owner.episode.id, Confidence.HIGH, MediaQuality(), owner.asset.driveSubtitles, confirmed = true)
-        playDrive(owner.episode, selected, cache = cache, transcode = transcode,
-            allowAutomaticCopy = lastDriveAttempt?.allowAutomaticCopy != false)
+        val drive = active?.drive ?: return
+        if (state.value.resolving || state.value.playbackTarget != null ||
+            active?.libraryEpoch != library.state.value.restoreEpoch ||
+            drive.transcode == transcode && (transcode || drive.cache == cache)) return
+        openDrive(drive.copy(cache = cache, transcode = transcode))
     }
 
     internal fun downloadDrive(detail: AnimeDetail, entries: List<Pair<AnimeEpisode, MediaAsset>>) {
@@ -6572,6 +6655,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (keepSavedResume == null || savedResumeOpening !== keepSavedResume) releaseSavedResume()
         resolvingSourceId = null
         pending = null
+        pendingDriveAttempt = null
         recoveryResume = null
         playbackIntent = null
         mutableState.update { it.copy(resolving = false, autoMatching = false, pendingPlayback = null, playbackTarget = null) }
@@ -6848,7 +6932,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         currentEpisodeVideo(subjectId, episodeId)?.takeIf { it.localMedia == null }?.option?.sourceId == sourceId
 
     private fun keepCurrentEpisodeAfterFailedSwitch(subjectId: String, episodeId: String, sourceChoice: Boolean = false,
-        rebufferOrigin: AnimePlayerState? = null): Boolean {
+        rebufferOrigin: AnimePlayerState? = null, driveFailure: String? = null): Boolean {
         val ready = currentEpisodeVideo(subjectId, episodeId)
         // A manual switch may fail while the original is briefly rebuffering. Keep only that
         // already-rendered timeline; a new seek or an unopened/failed player is not a rollback.
@@ -6867,11 +6951,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }
         } ?: return false
         releaseOpeningAddresses()
+        pendingDriveAttempt = null
         mutableState.update { it.copy(resolving = false, autoMatching = false, playbackTarget = null,
             pendingPlayback = null, playbackRecoveryStopReason = null) }
         playing.standbyAddressScheduled = false
         if (ready != null) prepareDetailOpeningAddresses()
         notice(when {
+            driveFailure != null -> "已保留当前播放。$driveFailure"
             ready != null -> if (sourceChoice) "所选来源暂不可用，已继续当前播放。" else "所选线路暂不可用，已继续当前播放。"
             sourceChoice -> "所选来源暂不可用，已保留当前线路，仍在缓冲。"
             else -> "所选线路暂不可用，已保留当前线路，仍在缓冲。"
@@ -6887,18 +6973,28 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     it.completedGeneration == original.completedGeneration
             }
         }
-        return (choice.option.sourceId == CLOUD_SHARE_SOURCE && choice.asset.sourceId == CLOUD_SHARE_SOURCE &&
+        if (choice.option.sourceId == CLOUD_SOURCE || choice.asset.driveFile != null) {
+            val drive = choice.drive ?: return false
+            val file = choice.asset.driveFile ?: return false
+            return choice.option.sourceId == CLOUD_SOURCE && choice.asset.sourceId == CLOUD_SOURCE &&
+                choice.option.episode.id == file.key && choice.asset.sourceEpisodeId == file.key &&
+                drive.item?.file == file && drive.episode == choice.episode && drive.transcode == choice.asset.driveTranscoded &&
+                choice.asset.episodeId == choice.episode.id && choice.asset.subjectId == choice.detail.subject.id &&
+                choice.option.catalog.id == file.accountId && choice.sourceRevision == file.accountId &&
+                drive.account != null && drive.account == cloud?.account(file.accountId) &&
+                choice.asset.route == playbackHistoryRoute(CLOUD_SOURCE) &&
+                mutableState.value.detail?.ownsResumeEpisode(choice.detail.subject.id, choice.episode.id) == true
+        }
+        if (choice.option.sourceId == CLOUD_SHARE_SOURCE || choice.quarkFile != null) {
+            val file = choice.quarkFile
+            return choice.option.sourceId == CLOUD_SHARE_SOURCE && choice.asset.sourceId == CLOUD_SHARE_SOURCE &&
                 choice.option.episode.id == choice.asset.sourceEpisodeId && choice.asset.episodeId == choice.episode.id &&
+                (file == null || file.key == choice.asset.sourceEpisodeId && choice.asset.id == "share-${file.key}" &&
+                    cloud?.quarkShares?.auth?.account?.value?.id == file.accountId) &&
                 choice.asset.route == cloud?.route() &&
-                mutableState.value.detail?.ownsResumeEpisode(choice.detail.subject.id, choice.episode.id) == true) ||
-            (choice.asset.driveFile?.let { file ->
-                choice.option.sourceId == CLOUD_SOURCE && choice.asset.sourceId == CLOUD_SOURCE &&
-                    choice.option.episode.id == file.key && choice.asset.sourceEpisodeId == file.key &&
-                    choice.sourceRevision == file.accountId && cloud?.account(file.accountId) != null &&
-                    choice.asset.route == playbackHistoryRoute(CLOUD_SOURCE) &&
-                    mutableState.value.detail?.ownsResumeEpisode(choice.detail.subject.id, choice.episode.id) == true
-            } == true) ||
-            (!respectFixedSource || explicitPlaybackSource(choice.detail.subject.id)?.let { it == choice.option.sourceId } != false) &&
+                mutableState.value.detail?.ownsResumeEpisode(choice.detail.subject.id, choice.episode.id) == true
+        }
+        return (!respectFixedSource || explicitPlaybackSource(choice.detail.subject.id)?.let { it == choice.option.sourceId } != false) &&
             sources.provider(choice.option.sourceId) != null && sourceRevision(choice.option.sourceId) == choice.sourceRevision &&
             (!choice.bypassMediaCache || library.state.value.settings.automaticRecoveryAttempts > 0) &&
             (choice.preferredHeight == null || choice.preferredHeight == library.state.value.settings.preferredSourceHeight) &&
@@ -6970,6 +7066,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val nextEpoch = (playbackEpochs[choice.detail.subject.id] ?: 0L) + 1L
         playbackEpochs[choice.detail.subject.id] = nextEpoch
         pending = null
+        pendingDriveAttempt = null
         mutableResumeOffer.value = null
         val requestedPosition = continuingSnapshot?.positionMs ?: choice.positionMs
         val position = if (requestedPosition > 0 || !choice.useSourceStart) requestedPosition
@@ -6986,6 +7083,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             openedAt = monotonicTimeMillis(),
             watchTime = AnimeWatchTimeCursor(choice.detail.subject.id, libraryState.restoreEpoch,
                 libraryState.clearedHistoryAt[choice.detail.subject.id]),
+            drive = choice.drive, quarkFile = choice.quarkFile,
             intent = playbackIntent?.takeIf { it.subjectId == choice.detail.subject.id && it.episodeId == choice.episode.id }
                 ?: recovering?.takeUnless { it.playbackStarted }?.intent?.takeIf { it.fromBeginning },
             sourceRevision = choice.sourceRevision, localMedia = choice.localMedia, offlineSeries = choice.offlineSeries,
@@ -7052,6 +7150,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun restorePreviousPlayback() {
         val receipt = rollback ?: return
         val previous = receipt.playback
+        previous.drive?.let { drive ->
+            if (previous.libraryEpoch == library.state.value.restoreEpoch &&
+                mutableState.value.detail?.ownsResumeEpisode(previous.detail.subject.id, previous.episode.id) == true) {
+                openDrive(drive.copy(restorePosition = receipt.positionMs, restorePlaying = receipt.playWhenReady), retry = true)
+            } else notice("原播放记录已变化，请重新选择本集文件。")
+            return
+        }
         if (tryRestorePreviousPlayback(receipt, onStale = { reopenPreviousSource(receipt) })) return
         if (previous.detail.subject.id == mutableState.value.detail?.subject?.id) reopenPreviousSource(receipt)
     }
@@ -7068,6 +7173,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val choice = PendingPlayback(previous.detail, previous.episode, previous.option, previous.asset,
             receipt.positionMs, resolveGeneration, previous.sourceRevision, receipt.playWhenReady,
             resolutionId = previous.explicitResolutionId, localMedia = previous.localMedia, useSourceStart = false,
+            quarkFile = previous.quarkFile, bypassMediaCache = previous.option.sourceId == CLOUD_SHARE_SOURCE,
             automaticIntent = previous.automaticIntent, preservedTimeline = previous.preservedTimeline,
             offlineSeries = previous.offlineSeries)
         if (previous.detail.subject.id != mutableState.value.detail?.subject?.id ||
@@ -7075,7 +7181,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             !validCandidate(choice, respectFixedSource = false)) return false
         val fixedSource = explicitPlaybackSource(choice.detail.subject.id)
         if (choice.localMedia == null && fixedSource != null && fixedSource != choice.option.sourceId)
-            changePlaybackSourcePreference(choice.detail.subject, choice.option.sourceId)
+            changePlaybackSourcePreference(choice.detail.subject, choice.option.sourceId.takeUnless { it == CLOUD_SHARE_SOURCE })
         restoreFullPlayback()
         cancelPlaybackResolution()
         clearPreparation()
@@ -7173,14 +7279,17 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     fun retryPlayback() {
-        val target = state.value.playbackTarget
-        if (target?.sourceId == CLOUD_SOURCE || target == null && active?.asset?.driveFile != null) {
-            val episode = target?.episode ?: active?.episode ?: return
-            val selection = lastDriveAttempt?.takeIf { it.episode.id == episode.id && it.episode.subjectId == episode.subjectId }
-            playDrive(episode, selection?.item, copyFirst = selection?.copyFirst == true, retry = true,
-                cache = selection?.cache ?: state.value.driveCacheRequested,
-                transcode = selection?.transcode ?: (active?.asset?.driveTranscoded == true),
-                allowAutomaticCopy = selection?.allowAutomaticCopy != false)
+        val screen = state.value
+        if (screen.resolving || screen.pendingPlayback != null) return
+        val target = screen.playbackTarget
+        if (target?.sourceId == CLOUD_SOURCE) {
+            val request = pendingDriveAttempt?.takeIf { it.episode.id == target.episode.id &&
+                it.episode.subjectId == target.episode.subjectId } ?: return
+            openDrive(request, retry = true)
+            return
+        }
+        if (target?.sourceId == CLOUD_SHARE_SOURCE) {
+            if (canRenewQuarkVideo(target.episode)) active?.let(::renewQuarkVideo)
             return
         }
         mutableState.value.playbackTarget?.takeIf { it.error != null }?.let {
@@ -7200,6 +7309,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
         val current = active ?: return
         if (current.localMedia != null) player.retry()
+        else if (current.drive != null) {
+            if (current.libraryEpoch == library.state.value.restoreEpoch && screen.selectedEpisodeId == current.episode.id)
+                openDrive(current.drive, retry = true)
+        }
+        else if (current.quarkFile != null) renewQuarkVideo(current)
+        else if (current.option.sourceId == CLOUD_SHARE_SOURCE) notice("请在本集网盘资源中重新选择分享文件。")
         else if (mutableState.value.detail?.ownsResumeEpisode(current.detail.subject.id, current.episode.id) != true) {
             if (!startSavedResume(current.detail.subject.id, current.episode.id, retry = true))
                 notice("上次观看记录或线路已变化，位置仍保留。")
@@ -8234,11 +8349,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         // The saved count bounds retries of one media request in the player, not how many
         // independently verified same-episode candidates may be tried. Zero still opts out.
         if (settings.automaticRecoveryAttempts == 0) return
-        if (owner.asset.driveFile != null) {
+        if (screen.playbackTarget != null && (owner.drive != null || owner.option.sourceId == CLOUD_SHARE_SOURCE)) return
+        if (owner.option.sourceId == CLOUD_SHARE_SOURCE) {
+            if (stalled == null && owner.quarkFile != null && playbackStartupRefreshes.add(owner.asset.sourceEpisodeId))
+                renewQuarkVideo(owner)
+            return
+        }
+        if (owner.drive != null) {
             if (stalled == null && playbackStartupRefreshes.add(owner.asset.sourceEpisodeId)) {
-                val choice = lastDriveAttempt?.item?.takeIf { it.file.key == owner.asset.sourceEpisodeId }
-                playDrive(owner.episode, choice, retry = true, transcode = owner.asset.driveTranscoded,
-                    allowAutomaticCopy = lastDriveAttempt?.allowAutomaticCopy != false)
+                openDrive(owner.drive, retry = true)
             }
             return
         }
@@ -8942,6 +9061,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         downloads.setPlaybackBusy(playbackBusy())
         val file = owner.asset.driveFile
         val input = when {
+            owner.quarkFile != null -> owner.asset.copy(driveFile = owner.quarkFile)
             file == null -> owner.asset
             owner.asset.driveTranscoded -> {
                 val item = MediaAsset(file, owner.episode.id, Confidence.HIGH, MediaQuality(), owner.asset.driveSubtitles)

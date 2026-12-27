@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -42,6 +43,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.data.SourceException
+import dev.mangaflow.data.SourceFailureKind
+import dev.mangaflow.data.SourceStage
+import dev.mangaflow.data.sourceFailureSummary
 import dev.mangaflow.data.UnifiedMangaRepository
 import dev.mangaflow.data.sources.BodySourceInfo
 import dev.mangaflow.data.sources.PicacgRegistrationIssue
@@ -60,8 +64,44 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.platform.reviewedWebsite
 import dev.mangaflow.ui.platform.sourceWebsiteLoginSupported
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+
+// Resolve the failure that actually belongs to this operation. Background image
+// and catalogue reads may already have replaced the source's last health entry.
+internal fun sourceAuthorizationFailure(
+    id: String, failure: Exception, credentials: Boolean = false, registering: Boolean = false, leaving: Boolean = false,
+): String {
+    val error = failure as? SourceException
+    val status = error?.httpStatus
+    val delay = error?.retryAfterSeconds?.takeIf { it in 1L..86_400L }
+    val summary = sourceFailureSummary(SourceStage.ACCOUNT, failure)
+    val retry = if (delay == null) "请稍后重试。" else "建议在 $delay 秒后重试。"
+    return when {
+        failure is SourceAccountCleanupException -> summary.message
+        status == 209 || status == 210 -> "站点要求额外确认（$status），请查看原站提示。"
+        status == 503 -> "站点繁忙。$retry"
+        status == 429 || delay != null -> "站点暂时限制了请求频率。$retry"
+        id == "picacg" && (summary.message.startsWith("哔咔登录：") ||
+            summary.message.startsWith("哔咔注册：")) -> summary.message
+        leaving -> "退出结果暂时无法确认，请核对账号状态后再试。"
+        status == 403 -> "站点拒绝访问（HTTP 403），请核对账号权限和站点访问要求。"
+        summary.kind == SourceFailureKind.NETWORK -> "连接失败，请检查网络和来源线路后重试。"
+        registering -> "尚未确认注册结果，请先核对站点状态，避免重复提交。"
+        summary.kind == SourceFailureKind.LOGIN && credentials -> "凭据已失效或未通过验证，请重新登录后使用最新凭据。"
+        summary.kind == SourceFailureKind.LOGIN -> "站点未接受登录，请核对账号和密码。"
+        summary.kind == SourceFailureKind.UNSUPPORTED -> "当前来源暂不支持此验证方式，请检查来源版本。"
+        summary.kind == SourceFailureKind.PARSING -> "站点返回的数据无法识别，请检查来源版本或稍后再试。"
+        status != null && status in 400..599 -> "站点返回 HTTP $status，暂未确认登录。$retry"
+        credentials -> "未能验证凭据，请确认站点和账号，再使用最新凭据重试。"
+        else -> "未能确认登录，请核对账号和站点状态后重试。"
+    }
+}
 
 private enum class SourceAccountPanel { LOGIN, REGISTER }
 
@@ -111,6 +151,8 @@ internal fun SourceAccountControls(
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var values by remember { mutableStateOf<List<String>>(emptyList()) }
+    var invalidValues by remember { mutableStateOf(emptySet<Int>()) }
+    var needsLogin by remember { mutableStateOf(false) }
     var cookieMode by remember { mutableStateOf(!capabilities.passwordLogin) }
     var registerStage by remember { mutableIntStateOf(0) }
     var registerValues by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
@@ -130,7 +172,7 @@ internal fun SourceAccountControls(
         sourceWebsiteLoginSupported() && it.reviewedWebsite() != null
     }
     fun clearInput() {
-        password = ""; values = emptyList()
+        password = ""; values = emptyList(); invalidValues = emptySet()
         registerValues = emptyMap()
         registerConsent = false
         registerStage = 0
@@ -151,7 +193,7 @@ internal fun SourceAccountControls(
                 val refreshed = repository.sourceAccountState(source.id)
                 if (present && generation == expected) {
                     currentAccountChanged(refreshed)
-                    if (desktop) notice = PreferenceNotice(when {
+                    notice = PreferenceNotice(when {
                         refreshed.signedIn -> "操作已结束，当前账号已登录。"
                         refreshed.hasCredentials -> "操作已结束，本机仍有登录凭据。"
                         else -> "操作已结束，当前账号未登录。"
@@ -184,6 +226,49 @@ internal fun SourceAccountControls(
         }
     }
     LaunchedEffect(active) { if (!active) { cancel(); expanded = false } }
+    val accountSignal by remember(repository, source.id) {
+        repository.sourceHealth.map { health ->
+            health[source.id]?.takeIf {
+                !it.checking && (it.stage != SourceStage.ACCOUNT && it.failure == SourceFailureKind.LOGIN ||
+                    it.stage == SourceStage.ACCOUNT && it.failure == null && it.lastSuccessAt >= it.lastAttemptAt)
+            }
+        }.distinctUntilChanged()
+    }.collectAsState(initial = null)
+    LaunchedEffect(active, accountSignal) {
+        val signal = accountSignal ?: return@LaunchedEffect
+        if (!active || running || signal.stage == SourceStage.ACCOUNT && !needsLogin) return@LaunchedEffect
+        val expected = generation
+        val refreshed = try {
+            repository.sourceAccountState(source.id)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { null }
+        if (!present || expected != generation) return@LaunchedEffect
+        if (refreshed != null && refreshed != account) currentAccountChanged(refreshed)
+        if (signal.stage == SourceStage.ACCOUNT) {
+            // A sibling website sheet may have verified the same display name.
+            if (refreshed?.signedIn == true) {
+                needsLogin = false
+                expanded = false
+                clearInput()
+                notice = null
+            }
+            return@LaunchedEffect
+        }
+        needsLogin = true
+        if (!expanded && canLogin) {
+            panel = SourceAccountPanel.LOGIN
+            expanded = true
+        }
+        notice = PreferenceNotice("站点要求重新登录。验证完成后，请重试之前的操作。", PreferenceNoticeKind.INFO)
+    }
+    LaunchedEffect(account.signedIn, account.displayName) {
+        if (account.signedIn && !running) {
+            clearInput()
+            expanded = false
+            needsLogin = false
+        }
+    }
     fun selectPanel(next: SourceAccountPanel) {
         clearInput(); notice = null
         expanded = !expanded || panel != next
@@ -194,6 +279,7 @@ internal fun SourceAccountControls(
         cookieMode = credentials
         password = ""
         values = emptyList()
+        invalidValues = emptySet()
         notice = null
     }
     fun openWebsite(url: String) {
@@ -204,19 +290,22 @@ internal fun SourceAccountControls(
         if (running || !enabled || !present || !active) return
         activeAction = operation; running = true; currentBusy(true); notice = null
         val expected = ++generation
-        job = scope.launch {
+        val pending = scope.launch(start = CoroutineStart.LAZY) {
             var succeeded = false
             try {
                 action()
                 succeeded = true
                 val refreshed = repository.sourceAccountState(source.id)
                 if (present && generation == expected) {
-                    currentAccountChanged(refreshed); expanded = false
-                    if (desktop || operation == SourceAccountAction.REGISTER) notice = operation.receipt(refreshed)
+                    currentAccountChanged(refreshed)
+                    needsLogin = (operation == SourceAccountAction.LOGIN || operation == SourceAccountAction.VERIFY) &&
+                        !refreshed.signedIn
+                    expanded = needsLogin
+                    notice = operation.receipt(refreshed)
                 }
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) {
-                if (succeeded && (desktop || operation == SourceAccountAction.REGISTER)) {
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (succeeded) {
                     if (present && generation == expected) {
                         expanded = false
                         notice = if (operation == SourceAccountAction.REGISTER) operation.receipt(account)
@@ -228,18 +317,11 @@ internal fun SourceAccountControls(
                 val jmValidation = setOf("用户名需要2至80个字符。", "请填写有效邮箱地址。",
                     "两次密码不一致或密码过短。", "请选择站点支持的性别字段。",
                     "禁漫未接受注册请求，请核对资料和站点提示。", "禁漫注册响应无法确认，请勿连续重复提交。")
-                val failureMessage = when {
-                    failure is SourceAccountCleanupException -> failure.message.orEmpty()
-                    source.id == "picacg" && failure is SourceException &&
-                        (original.startsWith("哔咔注册：") || original.startsWith("哔咔登录：")) -> original
-                    source.id == "picacg" && panel == SourceAccountPanel.REGISTER ->
-                        (picacgRegistrationIssue(registerValues)
-                            ?: picacgRegistrationIssue(registerValues, securityQuestions = true))
-                            ?.message ?: repository.sourceHealth.value[source.id]?.message
-                            ?: "暂未收到注册结果，请稍后查看站点状态。"
-                    source.id == "jmcomic" && original in jmValidation -> original
-                    else -> repository.sourceHealth.value[source.id]?.message ?: "验证未完成，请稍后重试。"
-                }
+                val failureMessage = if (source.id == "jmcomic" && original in jmValidation) original
+                else sourceAuthorizationFailure(source.id, failure,
+                    credentials = operation == SourceAccountAction.VERIFY,
+                    registering = operation == SourceAccountAction.REGISTER,
+                    leaving = operation == SourceAccountAction.LOGOUT || operation == SourceAccountAction.CLEAR)
                 // An unsuccessful logout may still have cleared its local credential in finally.
                 try {
                     val refreshed = repository.sourceAccountState(source.id)
@@ -247,6 +329,10 @@ internal fun SourceAccountControls(
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) { /* Do not invent a new account state from a failed read. */ }
                 if (present && generation == expected) {
+                    if (failure is SourceAccountCleanupException) {
+                        needsLogin = false
+                        expanded = false
+                    }
                     val clearedFields = when {
                         operation != SourceAccountAction.REGISTER -> ""
                         source.id == "picacg" -> " 请重新填写密码和安全答案。"
@@ -271,9 +357,12 @@ internal fun SourceAccountControls(
                 }
             }
         }
+        job = pending
+        pending.start()
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (desktop) 10.dp else 6.dp)) {
         val stateText = when {
+            needsLogin -> "需重新登录"
             account.signedIn -> "已登录"
             account.hasCredentials -> "已保存凭据，需重新验证"
             capabilities.loginRequired -> "浏览和阅读需要登录"
@@ -283,17 +372,20 @@ internal fun SourceAccountControls(
             Column(verticalArrangement = Arrangement.spacedBy(if (desktop) 4.dp else 2.dp)) {
                 Text(if (desktop && account.signedIn) account.displayName.ifBlank { "账号" } else "账号",
                     style = if (desktop) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall)
-                val label = if (!desktop && account.signedIn) account.displayName.ifBlank { stateText } else stateText
+                val label = if (!desktop && account.signedIn && !needsLogin) account.displayName.ifBlank { stateText } else stateText
                 if (desktop) Text(label, style = MaterialTheme.typography.labelLarge,
-                    color = if (account.signedIn) mangaStatusColors().success else colors.onSurfaceVariant)
+                    color = if (account.signedIn && !needsLogin) mangaStatusColors().success else colors.onSurfaceVariant)
                 else Text(label, fontSize = 11.sp, color = colors.onSurfaceVariant)
             }
         }
         val actions: @Composable () -> Unit = {
             if (running) MotionTextButton(onClick = ::cancel, enabled = !cancelling) { Text(if (cancelling) "正在取消…" else "取消", fontSize = 12.sp) }
             else if (account.signedIn) {
-                if (onOpenShelf != null) MotionTextButton(onClick = onOpenShelf, enabled = enabled) {
+                if (onOpenShelf != null && !needsLogin) MotionTextButton(onClick = onOpenShelf, enabled = enabled) {
                     Text("站点收藏", fontSize = 12.sp)
+                }
+                if (canLogin) MotionTextButton(onClick = { selectPanel(SourceAccountPanel.LOGIN) }, enabled = enabled) {
+                    Text(if (expanded) "收起" else "重新登录", fontSize = 12.sp)
                 }
                 MotionTextButton(onClick = { operate(SourceAccountAction.LOGOUT) { repository.sourceLogout(source.id) } }, enabled = enabled) {
                     Text("退出", fontSize = 12.sp)
@@ -305,8 +397,8 @@ internal fun SourceAccountControls(
                 }
             }
         }
-        if (desktop) BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-            val stacked = maxWidth < 360.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        if (desktop || account.signedIn) BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+            val stacked = maxWidth < 460.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
             if (stacked) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 identity()
                 if (running || account.signedIn || expanded) FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) { actions() }
@@ -368,14 +460,13 @@ internal fun SourceAccountControls(
                 }
             }
         }
-        if (desktop) PreferenceOperationFeedback(
-            if (running) PreferenceNotice(if (cancelling) "正在取消并核对账号状态…" else activeAction.pending, PreferenceNoticeKind.WORKING)
-            else notice
-        ) else notice?.let { Text(it.message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, fontSize = 12.sp,
-            color = if (it.kind == PreferenceNoticeKind.ERROR) colors.error else colors.onSurfaceVariant) }
-        AccountFormReveal(expanded && !account.signedIn) {
+        val feedback = if (running) PreferenceNotice(
+            if (cancelling) "正在取消并核对账号状态…" else activeAction.pending, PreferenceNoticeKind.WORKING)
+        else notice
+        SelectionContainer { PreferenceOperationFeedback(feedback) }
+        AccountFormReveal(expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val registerMode = panel == SourceAccountPanel.REGISTER
+                val registerMode = !account.signedIn && panel == SourceAccountPanel.REGISTER
                 if (!registerMode && capabilities.passwordLogin && capabilities.cookieFields.isNotEmpty()) {
                     MotionTabs(if (cookieMode) 1 else 0, listOf("账号密码", capabilities.credentialLabel),
                         onSelect = { if (enabled && !running) selectLoginMethod(it == 1) },
@@ -450,6 +541,8 @@ internal fun SourceAccountControls(
                                     registerIssue = issue
                                 } else {
                                     val captured = SourceRegistrationRequest(registerValues.toMap(), registerConsent, registerConsent)
+                                    registerValues = registerValues.filterKeys { id -> fields.none { it.id == id && it.secret } }
+                                    registerConsent = false
                                     operate(SourceAccountAction.REGISTER) {
                                         repository.sourceRegister(source.id, captured)
                                     }
@@ -474,19 +567,26 @@ internal fun SourceAccountControls(
                             }
                         }
                     }
-                    Text("仅向此来源验证你的 ${capabilities.credentialLabel}；通过后保存在本机安全存储，退出时移除。",
+                    Text("每栏只填对应值。验证通过后保存在本机安全存储，退出时移除。",
                         fontSize = 11.sp, color = colors.onSurfaceVariant)
                     capabilities.cookieFields.forEachIndexed { index, name ->
                         SourceAccountField(name, values.getOrNull(index).orEmpty(), enabled && !running, true) { value ->
-                            if (value.length <= 8192 && value.none { it == '\r' || it == '\n' || it == ';' })
-                                values = capabilities.cookieFields.indices.map { if (it == index) value else values.getOrNull(it).orEmpty() }
+                            val invalid = value.length > 8192 || value.any { it.isISOControl() || it == ';' }
+                            invalidValues = if (invalid) invalidValues + index else invalidValues - index
+                            val accepted = if (invalid) "" else value
+                            values = capabilities.cookieFields.indices.map {
+                                if (it == index) accepted else values.getOrNull(it).orEmpty()
+                            }
                         }
+                        if (index in invalidValues) Text("请单独粘贴此项的值，去掉换行和分号，最多 8192 个字符。",
+                            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            style = MaterialTheme.typography.bodySmall, color = colors.error)
                     }
                     MotionButton(onClick = {
                         val submitted = capabilities.cookieFields.indices.map { values.getOrNull(it).orEmpty() }
                         clearInput()
                         operate(SourceAccountAction.VERIFY) { repository.sourceLoginCookies(source.id, submitted) }
-                    }, enabled = enabled && !running && values.any(String::isNotBlank)) {
+                    }, enabled = enabled && !running && invalidValues.isEmpty() && values.any(String::isNotBlank)) {
                         Text(if (running) "验证中…" else "验证并保存", fontSize = 12.sp)
                     }
                 } else if (capabilities.passwordLogin) {
@@ -501,7 +601,7 @@ internal fun SourceAccountControls(
                     }
                     SourceAccountField("账号", username, enabled && !running, false) { if (it.length <= 160) username = it }
                     SourceAccountField("密码", password, enabled && !running, true,
-                        onSubmit = if (platformKind == PlatformKind.DESKTOP) submit else null) { if (it.length <= 512) password = it }
+                        onSubmit = submit) { if (it.length <= 512) password = it }
                     Text("密码只用于本次提交，不保存密码。", fontSize = 11.sp, color = colors.onSurfaceVariant)
                     MotionButton(onClick = submit, enabled = canSubmit) {
                         Text(if (running) "登录中…" else "登录", fontSize = 12.sp)

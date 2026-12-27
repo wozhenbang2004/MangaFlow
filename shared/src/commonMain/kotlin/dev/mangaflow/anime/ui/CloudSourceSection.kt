@@ -2,7 +2,6 @@ package dev.mangaflow.anime.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -21,7 +20,6 @@ import dev.mangaflow.anime.*
 import dev.mangaflow.anime.cloud.*
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.ui.motion.*
-import kotlinx.coroutines.*
 
 /** Selection and scroll state belong to this visit, including return from provider sign-in. */
 internal class CloudNavigation {
@@ -77,12 +75,14 @@ internal class CloudNavigation {
     fun back(): Boolean {
         val settings = accountSettings
         if (settings != null) {
-            if (settings.pending) settings.scan?.cancel() else accountSettings = null
+            if (settings.pending) settings.scan?.cancel()
+            else if (settings.folder != null) settings.back()
+            else accountSettings = null
             return true
         }
         when {
             selected != null -> selected = null
-            folder != null -> folder = folder?.parent
+            folder != null -> folder = folder?.back()
             transfer != null -> transfer = null
             website != null -> {
                 if (quark !== signInFromResults && quark?.back() == true) return true
@@ -92,11 +92,6 @@ internal class CloudNavigation {
         }
         return true
     }
-}
-
-internal class DriveFolder(val account: CloudAccount, val path: String, val parent: DriveFolder? = null) {
-    val scroll = LazyListState()
-    var contents by mutableStateOf<List<CloudFile>?>(null)
 }
 
 @Composable
@@ -259,10 +254,14 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
         when {
             selected != null -> {
                 val owner = enabled.firstOrNull { it.id == selected.file.accountId }
-                if (owner == null) AnimeMessage("此文件暂时不可用", action = "返回资源", onAction = back)
+                if (owner == null || folder != null && owner != folder.account)
+                    AnimeMessage("此文件暂时不可用", action = "返回资源", onAction = back)
                 else CloudFileActions(detail, focus, selected, owner, controller, dismiss, back)
             }
-            folder != null -> DriveFolderPicker(media, detail, folder, navigation, ::showMatches)
+            folder != null -> DriveBrowser(media, folder, visible, canUse = {
+                canUseCurrentPicker() && navigation.folder === folder && navigation.selected == null
+            }, navigate = { navigation.folder = it }, detail = detail,
+                onVideo = { navigation.selected = it }, onMatched = ::showMatches)
             transfer != null -> ShareTransferPane(media, detail, focus, transfer, enabled, navigation, visible,
                 select = { navigation.selected = it }, showMatches = ::showMatches,
                 play = { episode, file ->
@@ -280,6 +279,10 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                     { navigation.transfer = source }
                 })
             else -> CloudResources(detail, focus, snapshot, index, enabled, navigation, resultsClock,
+                browseDrive = { owner ->
+                    if (canUseCurrentPicker() && navigation.atRoot && media.account(owner.id) == owner)
+                        navigation.folder = DriveFolder(owner, owner.root)
+                },
                 quarkStatus = quarkStatus, active = visible, quarkSignIn = { share, site ->
                     if (navigation.atRoot && canOpenQuarkSignIn()) navigation.open(share, site, signInOnly = true)
                 }, retryShares = { if (visible && navigation.atRoot) controller.retryShareIndex(detail.subject.id) },
@@ -294,83 +297,6 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                     dismiss()
                     controller.playDrive(episode, file, allowAutomaticCopy = false)
                 })
-        }
-    }
-}
-
-@Composable
-private fun ColumnScope.DriveFolderPicker(media: CloudMedia, detail: AnimeDetail, folder: DriveFolder,
-    navigation: CloudNavigation, showMatches: () -> Unit) {
-    val account = folder.account
-    key(folder) {
-        val scope = rememberCoroutineScope()
-        val path = folder.path
-        var retry by remember { mutableIntStateOf(0) }
-        var loading by remember { mutableStateOf(true) }
-        var matching by remember { mutableStateOf(false) }
-        var message by remember { mutableStateOf<String?>(null) }
-        LaunchedEffect(retry) {
-            loading = true
-            message = null
-            try {
-                folder.contents = withContext(Dispatchers.Default) {
-                    media.accounts.provider(account.id).list(path).files.filter { it.directory || it.isVideo || it.isSubtitle }
-                        .sortedWith(compareBy<CloudFile> { !it.directory }.thenBy { it.name.lowercase() })
-                }
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { message = failure.driveMessage() }
-            finally { loading = false }
-        }
-        fun submit(block: suspend () -> Unit) {
-            if (matching) return
-            matching = true
-            scope.launch {
-                try { block() }
-                catch (cancel: CancellationException) { throw cancel }
-                catch (failure: Exception) { message = failure.driveMessage() }
-                finally { matching = false }
-            }
-        }
-        val directory = folder.contents
-        val rows = remember(directory) { directory.orEmpty().filterNot { it.isSubtitle } }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            if (folder.parent != null) MotionTextButton({ navigation.folder = folder.parent }) { Text("上级") }
-            AnimeQuietLabel(path, Modifier.weight(1f))
-            if (loading || matching) Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-            } else MotionIconButton({ retry++ }, Modifier.size(44.dp), tooltip = "刷新目录") {
-                Icon(Icons.Outlined.Refresh, "刷新目录", Modifier.size(20.dp))
-            }
-        }
-        AnimeScrollableList(Modifier.weight(1f), state = folder.scroll, contentPadding = PaddingValues(bottom = 16.dp)) {
-            if (message != null) item(key = "error") {
-                Text(message.orEmpty() + if (directory != null) " · 保留上次目录" else "",
-                    Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error)
-            }
-            if (directory != null) {
-                if (rows.isEmpty()) item { AnimeQuietLabel("没有子目录或视频文件") }
-                else item(key = "match") {
-                    MotionOutlinedButton(onClick = { submit {
-                        media.discovery.addFolder(detail, account.id, path)
-                        showMatches()
-                    } }, enabled = !matching) { Text(if (matching) "正在匹配" else "将此目录与本作匹配") }
-                }
-                items(rows, key = { it.path }) { file ->
-                    AnimePaneChoice(file.name, false, {
-                        if (file.directory) navigation.folder = DriveFolder(account, file.path, folder)
-                        else submit {
-                            val candidate = withContext(Dispatchers.Default) {
-                                DriveMatching(detail).match(directory.filter { it.isSubtitle || it == file }, emptySet()) { true }
-                                    .firstOrNull()
-                            }
-                            if (candidate != null && navigation.folder === folder &&
-                                media.account(account.id) == account) navigation.selected = candidate
-                            else message = "文件不可用，请刷新目录"
-                        }
-                    }, icon = if (file.directory) Icons.Outlined.Folder else Icons.Outlined.PlayCircle, enabled = !matching)
-                }
-            }
         }
     }
 }

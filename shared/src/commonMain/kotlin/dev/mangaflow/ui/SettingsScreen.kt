@@ -72,6 +72,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CloudSync
+import androidx.compose.material.icons.outlined.ManageAccounts
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -235,6 +236,9 @@ fun SettingsScreen(
     desktopFindRequest: Int = 0,
     appearancePreview: Manga? = null,
     onOpenBodySources: (() -> Unit)? = null,
+    accountModel: dev.mangaflow.MangaViewModel? = null,
+    onOpenCopyAccount: (() -> Unit)? = null,
+    onOpenAnimeAccounts: (() -> Unit)? = null,
 ) {
     val libraryReady by libraryStore.ready.collectAsStateWithLifecycle()
     if (!libraryReady) {
@@ -310,6 +314,10 @@ fun SettingsScreen(
     val driveMedia = animeController?.cloud
     val driveConnections = if (driveMedia != null) driveMedia.accounts.accounts.collectAsStateWithLifecycle().value
         else emptyList()
+    var showConnections by remember { mutableStateOf(false) }
+    LaunchedEffect(active, accountModel) {
+        if (!active || accountModel == null) showConnections = false
+    }
     var showDrives by remember { mutableStateOf(false) }
     var webDavPresent by remember { mutableStateOf(false) }
     var webDavConnectionOnly by remember { mutableStateOf(false) }
@@ -657,6 +665,8 @@ fun SettingsScreen(
                         }
                     }
                     SettingsGroup("设备与数据")
+                    if (accountModel != null) SettingsLinkRow("账号中心", "站点授权、追踪与网盘", Icons.Outlined.ManageAccounts,
+                        inlineDetail = true, onClick = { showConnections = true })
                     lanReadingSyncEntry()
                     if (driveMedia != null) SettingsLinkRow("网盘连接",
                         driveConnectionSummary(driveConnections) + if (driveConnections.isEmpty()) " · 点击连接" else "",
@@ -915,6 +925,9 @@ fun SettingsScreen(
         if (hasGlassChoice) add(DesktopSettingsLink(1, "玻璃材质", "透光 清透 磨砂 毛玻璃") { openSetting("glass-material") })
         add(DesktopSettingsLink(1, "字体", "字形 排版 导入") { openSetting("fonts") })
         add(DesktopSettingsLink(1, "壁纸", "图片 桌面 轮换 背景", Icons.Outlined.Image) { openSetting("wallpaper") })
+        if (accountModel != null) add(DesktopSettingsLink(2, "账号中心",
+            "账号 登录 连接 站点 授权 续期 拷贝漫画 轻小说文库 Bangumi AniList TouchGal 夸克 扫码",
+            Icons.Outlined.ManageAccounts) { showConnections = true })
         add(DesktopSettingsLink(2, "备份与同步", "恢复 导出 WebDAV 进度", Icons.Outlined.CloudSync) { openSetting("backup") })
         add(DesktopSettingsLink(2, "存储管理", "空间 用量 占用 缓存 清理 离线 下载 模型 漫画 番剧 轻小说 游戏 存档 导入", Icons.Outlined.Storage) { showStorage = true })
         onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 邀请 配对 书签 进度 冲突 WiFi LAN", open = it)) }
@@ -1038,6 +1051,15 @@ fun SettingsScreen(
                 restoringId = handle.id
             } else backupNotice = BackupNotice("已有备份操作，请稍后再恢复。", PreferenceNoticeKind.ERROR)
         },
+    )
+    if (active && showConnections && accountModel != null) ConnectedAccounts(
+        model = accountModel, anime = animeController, webDav = webDavConfig,
+        active = screenActive, backupAvailable = backupBusy == null || backupBusy.startsWith("webdav-"),
+        onClose = { showConnections = false },
+        openCopy = onOpenCopyAccount, openTracker = onOpenMangaTracking, openAnime = onOpenAnimeAccounts,
+        openSources = openBodySources.takeIf { sourceRegistry != null },
+        openDrive = { showDrives = true },
+        openBackup = { webDavNotice = null; webDavConnectionOnly = false; showWebDav = true },
     )
     if (screenActive && showDrives && driveMedia != null)
         dev.mangaflow.anime.ui.CloudAccountDialog(driveMedia) { showDrives = false }

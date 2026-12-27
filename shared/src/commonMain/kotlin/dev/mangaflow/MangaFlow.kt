@@ -49,6 +49,7 @@ fun MangaFlowHost(
     openingArt: (@Composable () -> ImageBitmap?)? = null,
     onModelReady: (MangaViewModel) -> Unit = {},
     localVideoPath: String? = null,
+    openAgendaRequest: Int = 0,
 ) {
     CompositionLocalProvider(LocalMangaContext provides context) {
         val providedOwner = LocalViewModelStoreOwner.current
@@ -83,7 +84,7 @@ fun MangaFlowHost(
                     MangaAdaptiveLayout {
                         ScreenFitProvider {
                             AppLaunchReveal(play = animateLaunch, art = openingArt) {
-                                MangaFlowApp(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model, localVideoPath)
+                                MangaFlowApp(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model, localVideoPath, openAgendaRequest)
                             }
                         }
                     }

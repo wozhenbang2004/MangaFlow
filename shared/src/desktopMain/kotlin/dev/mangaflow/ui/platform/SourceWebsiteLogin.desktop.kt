@@ -209,7 +209,10 @@ private class DesktopSourceWebsiteSession(
 
     fun connect() = Platform.runLater {
         if (!acceptsPage()) return@runLater
-        val receipt = credentials() ?: return@runLater
+        val receipt = credentials() ?: run {
+            fail("官网登录状态已变化，未收到有效凭据。请重新登录后连接。")
+            return@runLater
+        }
         val cleared = cleanup()
         onUi {
             if (acceptsResult()) {

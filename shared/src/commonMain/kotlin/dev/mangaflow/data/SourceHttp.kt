@@ -103,7 +103,8 @@ internal class SourceHttp(
         if (!response.isSuccessful && !(readAccountErrors && response.code in ACCOUNT_ERROR_CODES)) {
             throw SourceException("$operation 暂时不可用（HTTP ${response.code}）。", publicUrl, httpStatus = response.code)
         }
-        if (response.bytes.isEmpty()) throw SourceException("$operation 返回了空响应。", publicUrl)
+        if (response.bytes.isEmpty()) throw SourceException("$operation 返回了空响应。", publicUrl,
+            httpStatus = response.code.takeIf { readAccountErrors && it == 401 })
         return SourceResponse(decodeText?.invoke(response.bytes) ?: response.text(), retry, response.code)
     }
     private fun HttpUrl.origin() = "$scheme://$host:$port"

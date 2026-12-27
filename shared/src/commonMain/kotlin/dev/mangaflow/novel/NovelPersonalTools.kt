@@ -103,7 +103,7 @@ internal fun NovelLibraryTools(
 @Composable
 internal fun NovelSourceAccountsSheet(
     accounts: NovelWebsiteAccounts,
-    onOpenWenkuShelf: () -> Unit,
+    onOpenWenkuShelf: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     val context = LocalMangaContext.current
@@ -153,7 +153,7 @@ internal fun NovelSourceAccountsSheet(
                             style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                         if (!systemRoute) Text("请切换到系统线路后再登录或查看源站书架。",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                        if (profile != null) {
+                        if (profile != null && onOpenWenkuShelf != null) {
                             MotionButton(onOpenWenkuShelf, Modifier.fillMaxWidth(), enabled = systemRoute && !disconnecting) {
                                 Text("查看源站书架")
                             }

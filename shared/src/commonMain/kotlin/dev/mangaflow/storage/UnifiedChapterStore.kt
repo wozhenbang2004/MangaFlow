@@ -106,6 +106,18 @@ class UnifiedChapterStore(context: Context) {
 
     fun linkedSources(workId: String): List<LinkedMangaSource> = settings(workId).links
 
+    /** Resolve many shelf choices with one read and no per-chapter anchor lookups. */
+    internal fun sourceChoices(workIds: Set<String>): Map<String, UnifiedWorkSettings> = synchronized(lock) {
+        if (workIds.isEmpty()) return@synchronized emptyMap()
+        val root = readRoot()
+        buildMap {
+            for (id in workIds) {
+                val saved = root.optJSONObject(id) ?: continue
+                put(id, readWorkSettings(saved, choicesOnly = true))
+            }
+        }
+    }
+
     /** Search only needs saved, aligned links for the exact works already found. */
     internal fun alignedSearchLinks(workIds: Set<String>): Map<String, List<Manga>> = synchronized(lock) {
         if (workIds.isEmpty()) return@synchronized emptyMap()
@@ -432,7 +444,9 @@ class UnifiedChapterStore(context: Context) {
             root.keys().forEach { key -> readSettings(root.getJSONObject(key)) }
         }
 
-        private fun readSettings(json: JSONObject): UnifiedWorkSettings {
+        private fun readSettings(json: JSONObject) = readWorkSettings(json, choicesOnly = false)
+
+        private fun readWorkSettings(json: JSONObject, choicesOnly: Boolean): UnifiedWorkSettings {
             fun stringMap(key: String): Map<String, String> = json.optJSONObject(key)?.let { map ->
                 map.keys().asSequence().associateWith { map.getString(it) }
             }.orEmpty()
@@ -447,6 +461,8 @@ class UnifiedChapterStore(context: Context) {
                         item.optLong("confirmedAt", 0L), item.optString("association", "manual"), item.optString("matchEvidence"))
                 }
             }.orEmpty()
+            if (choicesOnly) return UnifiedWorkSettings(links, strings("preferredSources"),
+                excludedSources = strings("excludedSources").toSet())
             return UnifiedWorkSettings(links, strings("preferredSources"), stringMap("chapterOverrides"),
                 stringMap("manualLinks"), strings("separated").toSet(), stringMap("logicalIds"), strings("excludedSources").toSet())
         }

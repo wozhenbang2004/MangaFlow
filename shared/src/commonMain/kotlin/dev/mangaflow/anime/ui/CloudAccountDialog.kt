@@ -60,16 +60,22 @@ internal class DriveSettingsNavigation {
     var scan by mutableStateOf<Job?>(null)
     var error by mutableStateOf<String?>(null)
     var note by mutableStateOf<String?>(null)
+    var folder by mutableStateOf<DriveFolder?>(null)
 
     fun show(next: DrivePage, account: CloudAccount? = null) {
         error = null
         note = null
         editing = account
+        folder = null
         page = next
     }
     fun back(): Boolean {
         if (pending) {
             scan?.cancel()
+            return true
+        }
+        if (folder != null) {
+            folder = folder?.back()
             return true
         }
         if (page == DrivePage.HOME) return false
@@ -131,7 +137,11 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
             }
             PreferenceHeading(when (page) {
                 DrivePage.HOME -> "网盘账号"
-                DrivePage.ACCOUNT -> if (editing == null) "添加网盘" else "账号与授权"
+                DrivePage.ACCOUNT -> when {
+                    navigation.folder != null -> "浏览网盘"
+                    editing == null -> "添加网盘"
+                    else -> "账号与授权"
+                }
                 DrivePage.INDEX -> "自定义网盘搜索"
                 DrivePage.PREFERENCES -> "片源偏好"
             }, Modifier.weight(1f))
@@ -161,7 +171,9 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
         val bodyMotion = Modifier.mediaSettingsPage(page, true)
         key(page, editing?.id) {
             val scroll = if (page == DrivePage.HOME) homeScroll else rememberScrollState()
-            Column(Modifier.fillMaxWidth().weight(1f, fill = false).then(bodyMotion).verticalScroll(scroll)
+            val browsing = navigation.folder != null
+            Column(Modifier.fillMaxWidth().weight(1f, fill = browsing).then(bodyMotion)
+                .then(if (browsing) Modifier else Modifier.verticalScroll(scroll))
                 .padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (page) {
                     DrivePage.HOME -> {
@@ -205,6 +217,7 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
                     }
                     DrivePage.ACCOUNT -> DriveForm(
                         media, editing, editing?.id == defaultId, enabled, ::perform,
+                        navigation = navigation,
                         cancelScan = { navigation.scan?.cancel() }, registerScan = { navigation.scan = it },
                         onSaved = onAccountSaved ?: { show(DrivePage.HOME); navigation.note = it },
                         canStartAccountAction = ::canStartAccountAction, canUseAccount = canUseAccount ?: { true },
@@ -231,12 +244,12 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
 }
 
 @Composable
-private fun DriveForm(
+private fun ColumnScope.DriveForm(
     media: CloudMedia, account: CloudAccount?, isDefault: Boolean, active: Boolean,
     perform: (suspend () -> Unit) -> Unit, cancelScan: () -> Unit, registerScan: (Job?) -> Unit,
     onSaved: (String) -> Unit,
     canStartAccountAction: () -> Boolean, canUseAccount: () -> Boolean,
-    embeddedScan: (() -> Job?)?,
+    embeddedScan: (() -> Job?)?, navigation: DriveSettingsNavigation,
 ) {
     val original = account ?: CloudAccount("", CloudKind.WEBDAV, "", "", "")
     var draft by remember { mutableStateOf(original) }
@@ -254,6 +267,39 @@ private fun DriveForm(
     val allowCopy = !native || draft.kind == CloudKind.PAN115
     val deviceCode = microsoft || draft.kind == CloudKind.ALIPAN || draft.kind == CloudKind.BAIDU
     val scan = draft.kind == CloudKind.PAN115 || deviceCode
+    val folder = navigation.folder
+    if (folder != null && account != null) {
+        fun current() = navigation.folder === folder && canStartAccountAction() &&
+            media.account(account.id) == account && folder.account == account
+        DriveBrowser(media, folder, active, ::current, navigate = { navigation.folder = it }) {
+            val path = folder.path
+            val rootAllowed = draft.importDir.isBlank() || draft.importDir.inDriveRoot(path)
+            val importAllowed = path.inDriveRoot(draft.root) && (draft.kind != CloudKind.PAN123 || path != "/")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                MotionTextButton({
+                    if (current() && rootAllowed) {
+                        draft = draft.copy(root = path)
+                        advanced = true
+                        navigation.note = "已填入搜索目录，验证并保存后生效"
+                        navigation.folder = null
+                    }
+                }, enabled = active && rootAllowed) { Text("用作搜索目录") }
+                if (allowCopy || remote) MotionTextButton({
+                    if (current() && importAllowed) {
+                        draft = draft.copy(importDir = path, autoImport = draft.autoImport && draft.importDir == path)
+                        advanced = true
+                        navigation.note = "已填入转存目录，验证并保存后生效"
+                        navigation.folder = null
+                    }
+                }, enabled = active && importAllowed) { Text("用作转存目录") }
+            }
+            if (!rootAllowed) AnimeQuietLabel("当前转存目录在此目录外，请先修改或清空转存目录。")
+            if ((allowCopy || remote) && !importAllowed) AnimeQuietLabel(
+                if (draft.kind == CloudKind.PAN123 && path == "/") "请选择非根目录。"
+                else "转存位置须在搜索目录内。")
+        }
+        return
+    }
     fun startScan() {
         if (scanning || !active) return
         val requested = draft
@@ -403,6 +449,16 @@ private fun DriveForm(
             })
         }.joinToString(" · ").ifBlank { "当前账号不可用" })
         if (account.enabled) {
+            if (CloudCapability.LIST in features) SettingsLinkRow(
+                "浏览网盘文件", "选择目录 · 筛选文件 · 查看大小",
+                Icons.Outlined.FolderOpen, compact = true, enabled = active && draft.enabled,
+            ) {
+                if (canStartAccountAction() && media.account(account.id) == account) {
+                    navigation.note = null
+                    navigation.error = null
+                    navigation.folder = DriveFolder(account, account.root)
+                }
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 MotionTextButton({
                     quota = null

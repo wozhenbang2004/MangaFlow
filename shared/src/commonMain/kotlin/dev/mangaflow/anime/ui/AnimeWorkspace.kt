@@ -1251,6 +1251,7 @@ private fun AnimeWorkspaceContent(
                         onRestorePlayback = controller::restorePreviousPlayback,
                         onPlayDownload = ::playDownload,
                         onSources = ::showSources,
+                        onCloudSources = ::showCloudSources,
                         onEpisode = ::requestPlayback, modifier = Modifier.fillMaxSize(),
                         onStorage = { storagePresent = true; storageVisible = true },
                         browseVisit = browseVisit, browseRequest = playbackBrowseRequest,

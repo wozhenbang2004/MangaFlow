@@ -25,6 +25,8 @@ import dev.mangaflow.platform.storage.deleteSecret
 import dev.mangaflow.platform.storage.readSecret
 import dev.mangaflow.platform.storage.writeSecret
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,10 +48,11 @@ class PicacgBodySource(private val context: PlatformContext) : BodySource, BodyS
     override val info = BodySourceInfo("picacg", "哔咔", "简中", HOME, "", adult = true)
     private val network = SourceHttp(sourceId = info.id)
     private val accountLock = Mutex()
-    @Volatile private var session: String = readSecret(context, SECRET_KEY).orEmpty()
-    override fun connectionProbeIdentity(): String = dev.mangaflow.platform.sha256(session.encodeToByteArray())
+    private class Session(val token: String, val cleanupPending: Boolean = false)
+    @Volatile private var session = Session(readSecret(context, SECRET_KEY).orEmpty())
+    override fun connectionProbeIdentity(): String = dev.mangaflow.platform.sha256(session.token.encodeToByteArray())
         .joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
-    private val _signedIn = MutableStateFlow(session.isNotBlank())
+    private val _signedIn = MutableStateFlow(session.token.isNotBlank())
     val signedIn = _signedIn.asStateFlow()
 
     override suspend fun login(username: String, password: String): Unit = accountLock.withLock {
@@ -59,8 +62,9 @@ class PicacgBodySource(private val context: PlatformContext) : BodySource, BodyS
         val token = call("auth/sign-in", "POST", payload, requireLogin = false)
             .optJSONObject("data")?.bodyText("token").orEmpty()
         require(token.length in 8..8192) { "登录接口没有返回有效会话。" }
+        currentCoroutineContext().ensureActive()
         writeSecret(context, SECRET_KEY, token)
-        session = token
+        session = Session(token)
         _signedIn.value = true
     }
 
@@ -86,7 +90,7 @@ class PicacgBodySource(private val context: PlatformContext) : BodySource, BodyS
 
     override suspend fun logout() = accountLock.withLock {
         deleteSecret(context, SECRET_KEY)
-        session = ""
+        session = Session("")
         _signedIn.value = false
     }
 
@@ -108,7 +112,27 @@ class PicacgBodySource(private val context: PlatformContext) : BodySource, BodyS
             SourceRegistrationField("answer3", "答案 3", secret = true),
         ), tagSearch = SourceSearchCoverage.CATEGORY_OR_KEYWORD, commentReplies = true)
 
-    override suspend fun accountState() = SourceAccountState(_signedIn.value)
+    override suspend fun accountState(): SourceAccountState {
+        val current = session
+        val active = current.token.isNotBlank()
+        return SourceAccountState(active, hasCredentials = active || current.cleanupPending)
+    }
+
+    // A late 401 belongs to the request's exact session, even when a second
+    // sign-in happened to receive the same token. Retire storage under the
+    // same lock as sign-in and sign-out.
+    private suspend fun expired(request: Session): Nothing {
+        accountLock.withLock {
+            if (session !== request) throw SourceException("哔咔账号已变化，请重新读取。", HOME)
+            val pending = try {
+                deleteSecret(context, SECRET_KEY)
+                false
+            } catch (_: Exception) { true }
+            session = Session("", cleanupPending = pending)
+            _signedIn.value = false
+        }
+        throw SourceException("哔咔会话过期，请重新登录。", HOME, httpStatus = 401)
+    }
 
     override suspend fun feeds(): List<SourceFeed> = withContext(Dispatchers.IO) {
         val categories = call("categories").getJSONObject("data").getJSONArray("categories")
@@ -364,10 +388,10 @@ class PicacgBodySource(private val context: PlatformContext) : BodySource, BodyS
         path: String, method: String = "GET", body: JSONObject? = null,
         requireLogin: Boolean = true,
     ): JSONObject {
-        if (requireLogin && session.isBlank()) throw SourceException("请先登录哔咔账号。")
+        val requestSession = session
+        if (requireLogin && requestSession.token.isBlank()) throw SourceException("请先登录哔咔账号。")
         val url = "$API/${path.trimStart('/')}".toHttpUrl()
         val relative = url.toString().removePrefix("$API/")
-        val requestSession = session
         val timestamp = (wallTimeMillis() / 1_000L).toString()
         val nonce = randomUuid().replace("-", "")
         val signable = (relative + timestamp + nonce + method + API_KEY).lowercase()
@@ -381,31 +405,32 @@ class PicacgBodySource(private val context: PlatformContext) : BodySource, BodyS
             .header("app-build-version", "45").header("image-quality", "original")
             .header("time", timestamp).header("nonce", nonce).header("signature", signature)
             .header("User-Agent", USER_AGENT)
-        if (requireLogin && requestSession.isNotBlank()) request.header("authorization", requestSession)
+        if (requireLogin) request.header("authorization", requestSession.token)
         if (method == "POST") request.header("Content-Type", "application/json; charset=UTF-8")
         val built = if (method == "POST") request.post((body ?: JSONObject()).toString()
             .toRequestBody("application/json; charset=UTF-8".toMediaType())).build() else request.get().build()
-        val response = network.request(built, "哔咔", HOME, readAccountErrors = true)
+        val response = try {
+            network.request(built, "哔咔", HOME, readAccountErrors = true)
+        } catch (failure: SourceException) {
+            if (requireLogin && failure.httpStatus == 401) expired(requestSession)
+            throw failure
+        }
+        if (requireLogin && session !== requestSession) throw SourceException("哔咔账号已变化，请重新读取。", HOME)
+        if (requireLogin && response.statusCode == 401) expired(requestSession)
         val result = try { JSONObject(response.text) } catch (failure: Exception) {
             val action = if (path == "auth/register") "注册" else if (path == "auth/sign-in") "登录" else "请求"
             throw SourceException("哔咔$action：服务端返回了无法识别的响应（HTTP ${response.statusCode}），无法确认操作是否成功。", HOME,
-                httpStatus = response.statusCode, cause = failure)
+                retryAfterSeconds = response.retryAfterSeconds, httpStatus = response.statusCode, cause = failure)
         }
         if (response.statusCode == 401 || result.optString("code") == "401") {
-            if (!requireLogin) throw SourceException(safeAccountFailure(path, 401, result), HOME, httpStatus = 401)
-            if (requireLogin && session == requestSession) {
-                session = ""
-                _signedIn.value = false
-                // Without this cleanup every restart resurrects an expired native session.
-                runCatching { deleteSecret(context, SECRET_KEY) }
-            }
-            throw SourceException("哔咔会话过期，请重新登录。", HOME, httpStatus = 401)
+            if (requireLogin) expired(requestSession)
+            throw SourceException(safeAccountFailure(path, 401, result), HOME, httpStatus = 401)
         }
         val code = result.optInt("code", response.statusCode)
         if (response.statusCode !in 200..299 || code !in 200..299 ||
             result.optString("error").trim().matches(Regex("[0-9]{3,6}")))
             throw SourceException(safeAccountFailure(path, response.statusCode, result), HOME,
-                httpStatus = response.statusCode)
+                retryAfterSeconds = response.retryAfterSeconds, httpStatus = response.statusCode)
         return result
     }
 

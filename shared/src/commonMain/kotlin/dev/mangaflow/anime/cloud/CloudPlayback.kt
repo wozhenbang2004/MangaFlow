@@ -44,12 +44,19 @@ internal class CloudMedia private constructor(private val context: PlatformConte
         download: Boolean = false, transcode: Boolean = false): CloudPlayback = withContext(Dispatchers.IO) {
         val account = account(item.file.accountId) ?: throw DriveAuthRequired()
         val driver = accounts.provider(account.id)
+        check(this@CloudMedia.account(account.id) == account) { "网盘账号已变化，请重新选择" }
         val route = route()
         val canTranscode = CloudCapability.TRANSCODE in driver.capabilities && driver is CloudTranscodeProvider
         val access = if (transcode) {
             check(!download && canTranscode) { "该账号不支持网盘转码，请选择原文件" }
             (driver as CloudTranscodeProvider).transcode(item.file)
         } else driver.open(item.file)
+        // DAV may fill in a missing length or ETag at open time. Known identities must still match.
+        check(access.file.accountId == account.id && access.file.path == item.file.path &&
+            (item.file.version.isEmpty() || access.file.version == item.file.version) &&
+            (item.file.size == null || access.file.size == null || access.file.size == item.file.size)) {
+            "文件已变化，请刷新网盘目录后重新选择"
+        }
         if (!download && !transcode && !access.seekable) error("网盘未支持随机读取，请选择完整下载后播放")
         val edition = if (transcode) "网盘转码 " + access.label else "原文件"
         val option = item.option(account, episode, edition.trim())
@@ -57,6 +64,7 @@ internal class CloudMedia private constructor(private val context: PlatformConte
             if (file.accountId != account.id || !file.isSubtitle) return@mapNotNull null
             try {
                 val ticket = driver.subtitle(file)
+                if (ticket.file.key != file.key) return@mapNotNull null
                 AnimeSubtitle(file.key, animeMediaUrl(ticket.url).toString(), file.name, mimeType = file.subtitleMime,
                     headers = ticket.headers)
             } catch (cancel: CancellationException) { throw cancel }
@@ -146,15 +154,23 @@ internal class CloudImports(private val context: PlatformContext, private val ac
     // still belong to the original season directory. Keep only its account-scoped digest.
     fun seriesFolder(file: CloudFile): String = journal.getString("folder." + file.key) ?: file.folderKey
 
-    suspend fun save(item: MediaAsset): MediaAsset = withContext(Dispatchers.IO) {
+    suspend fun save(item: MediaAsset, expectedAccount: CloudAccount? = null): MediaAsset = withContext(Dispatchers.IO) {
         lock.withLock {
             val file = item.file
             val account = accounts.accounts.value.singleOrNull { it.enabled && it.id == file.accountId }
                 ?: throw DriveAuthRequired()
+            fun checkDestination() {
+                check((expectedAccount == null || expectedAccount == account) &&
+                    accounts.accounts.value.singleOrNull { it.enabled && it.id == file.accountId } == account) {
+                    "网盘账号或转存目录已变化，请重新选择"
+                }
+            }
+            checkDestination()
             val dir = account.importDir.trimEnd('/')
             require(account.importDir.isNotBlank()) { "请先设置已存在的转存目录" }
             if (file.path.substringBeforeLast('/') == dir) return@withLock item
             val driver = accounts.provider(account.id)
+            checkDestination()
             val copy = driver as? CloudCopyProvider ?: error("此网盘不支持转存")
             val key = animeHash(file.key + "\u0000" + dir)
             val previous = journal.getString(key)
@@ -167,13 +183,18 @@ internal class CloudImports(private val context: PlatformContext, private val ac
                 }
                 existing
             } else {
+                currentCoroutineContext().ensureActive()
+                checkDestination()
                 val intent = JSONObject().put("account", account.id).put("directory", account.importDir)
                     .put("path", file.path).put("size", file.size).put("version", file.version)
                 check(journal.edit().putString("pending." + key, intent.toString()).commit()) {
                     "无法保存转存记录，请检查本机空间"
                 }
+                currentCoroutineContext().ensureActive()
+                checkDestination()
                 copy.copy(file, dir.ifEmpty { "/" })
             }
+            checkDestination()
             complete(key, file, target)
             item.copy(file = target)
         }

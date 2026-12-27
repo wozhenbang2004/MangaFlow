@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -58,6 +57,8 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import io.github.alexzhirkevich.qrose.rememberQrCodePainter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -65,7 +66,8 @@ import kotlinx.coroutines.withContext
 internal enum class QuarkSignIn { QR, WEB }
 
 internal class QuarkFolder(val id: String = "0", val name: String? = null, val parent: QuarkFolder? = null) {
-    val scroll = LazyListState()
+    val filters = DriveFilters(relevance = true)
+    var revision by mutableIntStateOf(0)
     var entries by mutableStateOf<List<QuarkShareEntry>>(emptyList())
     var page by mutableIntStateOf(0)
     var requestedPage by mutableIntStateOf(1)
@@ -90,6 +92,7 @@ internal class QuarkShareVisit(val link: QuarkLink) {
         when {
             login != null -> { login = null; pending = null }
             selected != null -> { selected = null; pending = null }
+            folder.filters.searching -> folder.filters.clearSearch()
             parent != null -> folder = parent
             else -> return false
         }
@@ -118,19 +121,36 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
     var actionError by remember(file) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(visible, folder, signIn, file, loadRequest, folder.requestedPage) {
+        val refreshing = folder.requestedPage == 0
         if (!visible || signIn != null || file != null || folder.loginRequired ||
-            folder.page >= folder.requestedPage) return@LaunchedEffect
+            !refreshing && folder.page >= folder.requestedPage) return@LaunchedEffect
         loading = true
         folder.error = null
-        val page = folder.page + 1
+        val page = if (refreshing) 1 else folder.page + 1
         try {
             val reply = shares.list(visit.link, folder.id, page)
-            folder.entries = (folder.entries + reply.entries).distinctBy { it.id }
+            val previous = folder.entries
+            val next = withContext(Dispatchers.Default) {
+                if (refreshing) reply.entries else (previous + reply.entries).distinctBy { it.id }
+            }
+            currentCoroutineContext().ensureActive()
+            if (!latestVisible || !latestVisitCheck() || visit.folder !== folder || visit.selected != null)
+                return@LaunchedEffect
+            folder.entries = next
             folder.page = page
             folder.more = reply.hasMore
-            if (page == 1 && !reply.hasMore) visit.selected = reply.entries.singleOrNull()?.takeIf { it.video }
+            if (refreshing) {
+                folder.revision++
+                folder.requestedPage = 1
+                folder.filters.scroll.requestScrollToItem(0)
+            } else if (page == 1 && !reply.hasMore) visit.selected = reply.entries.singleOrNull()?.takeIf { it.video }
         } catch (required: DriveAuthRequired) {
             folder.loginRequired = true
+            folder.entries = emptyList()
+            folder.page = 0
+            folder.requestedPage = 1
+            folder.more = false
+            folder.revision++
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (failure: Exception) {
@@ -179,7 +199,7 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
     val rows = folder.entries
     val episodes = detail.episodesById
     val matcher = remember(detail) { lazy { DriveMatching(detail) } }
-    var episodeByFile by remember(folder, detail) { mutableStateOf(emptyMap<String, String?>()) }
+    var episodeByFile by remember(folder, detail, folder.revision) { mutableStateOf(emptyMap<String, String?>()) }
     LaunchedEffect(visible, folder, detail, rows) {
         if (!visible || rows.isEmpty()) return@LaunchedEffect
         val known = episodeByFile
@@ -209,7 +229,7 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
                 return
             }
         }
-        QuarkSignInPane(shares, website, visit, signIn, visible, isCurrentVisit, hostAcceptsCallbacks) {
+        QuarkSignInPane(shares, website, { visit.login }, { visit.login = it }, signIn, visible, isCurrentVisit, hostAcceptsCallbacks) {
             folder.loginRequired = false
             visit.login = null
             onSignedIn()
@@ -255,13 +275,42 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
             current + rest
         }
     }
-    AnimeScrollableList(Modifier.weight(1f, fill = false), state = folder.scroll, contentPadding = PaddingValues(bottom = 12.dp)) {
-        folder.name?.let { name -> item { AnimeQuietLabel(name, Modifier.padding(vertical = 6.dp)) } }
-        items(ordered, key = { it.id }) { entry ->
+    fun canBrowse() = latestVisible && latestVisitCheck() && latestHostCheck() &&
+        visit.folder === folder && visit.selected == null && visit.pending == null && visit.login == null
+    val trail = generateSequence(folder) { it.parent }.toList().asReversed().map { parent ->
+        (parent.name?.let(::quarkFilenameText) ?: "分享目录") to { if (canBrowse()) visit.folder = parent }
+    }
+    val filtered = rememberDriveItems(ordered, folder.filters) {
+        DriveItem(it, quarkFilenameText(it.name), if (it.directory) DriveFileType.DIRECTORY else DriveFileType.VIDEO, it.size)
+    }
+    if (folder.page > 0) DriveBrowserTools(folder.filters, trail,
+        listOf(DriveFileType.ALL, DriveFileType.DIRECTORY, DriveFileType.VIDEO),
+        visible && !folder.loginRequired, loading, refresh = {
+            if (canBrowse() && !loading) {
+                if (folder.requestedPage == 0) loadRequest++ else folder.requestedPage = 0
+            }
+        })
+    if (rows.isNotEmpty() && filtered == null) {
+        AnimeQuietLabel("正在整理分享文件…")
+        return
+    }
+    AnimeScrollableList(Modifier.weight(1f, fill = false), state = folder.filters.scroll,
+        contentPadding = PaddingValues(bottom = 12.dp)) {
+        if (rows.isNotEmpty() && filtered != null) item {
+            val note = if (folder.more) " · 还有未加载的文件" else ""
+            AnimeQuietLabel("已加载 ${rows.size} 项 · 显示 ${filtered.size} 项$note",
+                Modifier.padding(vertical = 6.dp))
+        }
+        items(filtered.orEmpty(), key = { it.item.id }) { row ->
+            val entry = row.item
             val label = episodeByFile[entry.id]?.let(episodes::get)?.let(::animeEpisodeLabel)
-            AnimePaneChoice(quarkFilenameText(entry.name), false, {
-                if (entry.directory) visit.folder = QuarkFolder(entry.id, entry.name, folder) else visit.selected = entry
-            }, if (entry.directory) Icons.Outlined.FolderOpen else Icons.Outlined.PlayCircleOutline, detail = label)
+            AnimePaneChoice(row.name, false, {
+                if (canBrowse() && folder.entries === rows && !folder.loginRequired) {
+                    if (entry.directory) visit.folder = QuarkFolder(entry.id, entry.name, folder) else visit.selected = entry
+                }
+            }, if (entry.directory) Icons.Outlined.FolderOpen else Icons.Outlined.PlayCircleOutline, detail = label,
+                count = if (entry.directory) null else row.size?.let(::animeBytes),
+                enabled = visible && !folder.loginRequired && !(loading && folder.requestedPage == 0))
         }
         item {
             when {
@@ -273,13 +322,15 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
                     MotionTextButton({ loadRequest++ }) { Text("重试") }
                     MotionTextButton({ openPlatformUrl(context, website.url) }) { Text("打开夸克网盘") }
                 }
-                folder.more -> MotionTextButton({ folder.requestedPage = folder.page + 1 }) { Text("加载更多") }
+                folder.more -> MotionTextButton({
+                    if (canBrowse() && !loading) folder.requestedPage = folder.page + 1
+                }) { Text(if (folder.filters.query.isBlank()) "加载更多" else "加载下一页并继续筛选") }
                 folder.page > 0 && rows.isEmpty() -> AnimeQuietLabel("这个目录里没有视频", Modifier.padding(vertical = 12.dp))
             }
             if (account != null && folder.parent == null) MotionTextButton({
                 scope.launch {
                     try {
-                        shares.auth.signOut()
+                        shares.auth.signOut(account)
                         visit.folder = QuarkFolder()
                     } catch (cancel: CancellationException) {
                         throw cancel
@@ -303,8 +354,8 @@ private suspend fun awaitQuarkUi(ownsResult: () -> Boolean, acceptsCallbacks: ()
 }
 
 @Composable
-private fun ColumnScope.QuarkSignInPane(shares: QuarkWebShares, website: CloudShareWebsite,
-    visit: QuarkShareVisit, mode: QuarkSignIn, visible: Boolean, isCurrentVisit: () -> Boolean,
+internal fun ColumnScope.QuarkSignInPane(shares: QuarkWebShares, website: CloudShareWebsite,
+    currentMode: () -> QuarkSignIn?, switchMode: (QuarkSignIn) -> Unit, mode: QuarkSignIn, visible: Boolean, isCurrentVisit: () -> Boolean,
     hostAcceptsCallbacks: () -> Boolean, onSuccess: () -> Unit,
 ) {
     val context = LocalMangaContext.current
@@ -316,7 +367,7 @@ private fun ColumnScope.QuarkSignInPane(shares: QuarkWebShares, website: CloudSh
     val latestVisible by rememberUpdatedState(visible)
     val latestVisitCheck by rememberUpdatedState(isCurrentVisit)
     val latestHostCheck by rememberUpdatedState(hostAcceptsCallbacks)
-    fun ownsMode(expected: QuarkSignIn) = latestVisible && latestVisitCheck() && visit.login == expected
+    fun ownsMode(expected: QuarkSignIn) = latestVisible && latestVisitCheck() && currentMode() == expected
     fun canAct(expected: QuarkSignIn) = ownsMode(expected) && latestHostCheck()
 
     if (mode == QuarkSignIn.WEB) {
@@ -347,7 +398,7 @@ private fun ColumnScope.QuarkSignInPane(shares: QuarkWebShares, website: CloudSh
         }
         MotionTextButton({
             if (canAct(QuarkSignIn.WEB)) {
-                visit.login = QuarkSignIn.QR
+                switchMode(QuarkSignIn.QR)
                 browserLogin = null
             }
         }) { Text("改用扫码") }
@@ -412,7 +463,7 @@ private fun ColumnScope.QuarkSignInPane(shares: QuarkWebShares, website: CloudSh
                     }) { Text("在夸克中确认") }
                 } else AnimeQuietLabel(error ?: "正在获取登录二维码…")
                 if (error != null) MotionTextButton({ if (canAct(QuarkSignIn.QR)) attempt++ }) { Text("重新获取二维码") }
-                if (webLogin) MotionTextButton({ if (canAct(QuarkSignIn.QR)) visit.login = QuarkSignIn.WEB }) { Text("网页登录") }
+                if (webLogin) MotionTextButton({ if (canAct(QuarkSignIn.QR)) switchMode(QuarkSignIn.WEB) }) { Text("网页登录") }
             }
         }
     }

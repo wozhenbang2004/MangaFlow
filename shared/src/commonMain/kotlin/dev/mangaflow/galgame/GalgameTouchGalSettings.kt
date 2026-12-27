@@ -36,6 +36,7 @@ internal fun GalTouchGalSettings(
     val openWebsite = LocalGalWebsiteOpener.current
     val scope = rememberCoroutineScope()
     val notifyChanged by rememberUpdatedState(onChanged)
+    var removing by remember(context, configured) { mutableStateOf(false) }
     var editing by remember(context) { mutableStateOf(false) }
     var busy by remember(context) { mutableStateOf(false) }
     var input by remember(context) { mutableStateOf("") }
@@ -87,7 +88,10 @@ internal fun GalTouchGalSettings(
     }
     error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (editing) {
+        if (removing && configured) {
+            MotionTextButton(onClick = { removing = false }, enabled = !busy) { Text("取消") }
+            MotionTextButton(onClick = { applyToken(null) }, enabled = !busy) { Text("确认移除本机授权") }
+        } else if (editing) {
             val typed = input.trim()
             MotionButton(onClick = { applyToken(typed) }, enabled = !busy && isGalTouchGalToken(typed)) {
                 Text("保存 Token")
@@ -97,7 +101,7 @@ internal fun GalTouchGalSettings(
             MotionTextButton(onClick = { editing = true }, enabled = !busy) {
                 Text(if (configured) "更换 Token" else "填写 Token")
             }
-            if (configured) MotionTextButton(onClick = { applyToken(null) }, enabled = !busy) { Text("移除 Token") }
+            if (configured) MotionTextButton(onClick = { removing = true }, enabled = !busy) { Text("移除 Token") }
             if (!configured) MotionTextButton(onClick = {
                 if (!openWebsite(TOUCHGAL_DEVELOPER_PAGE, "TouchGal 开发者门户")) {
                     error = "无法打开 TouchGal 开发者门户。"

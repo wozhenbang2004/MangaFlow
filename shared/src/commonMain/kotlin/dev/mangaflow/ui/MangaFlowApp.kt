@@ -1016,7 +1016,7 @@ private fun TagSearchSheet(
 
 @Composable
 fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit,
-    model: MangaViewModel = rememberMangaViewModel(), localVideoPath: String? = null) {
+    model: MangaViewModel = rememberMangaViewModel(), localVideoPath: String? = null, openAgendaRequest: Int = 0) {
     // The window publishes every resize step. Keep the app's subscriptions and route owners
     // in a separate restart scope, with exact sizes read only where a surface needs them.
     val anime by model.services.initializedAnimeController.collectAsStateWithLifecycle()
@@ -1028,7 +1028,7 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
             CompositionLocalProvider(LocalDesktopSceneBackdrop provides
                 backdrop.takeIf { platformKind == PlatformKind.DESKTOP }) {
                 MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model,
-                    window, anime, localVideoPath, backdrop)
+                    window, anime, localVideoPath, backdrop, openAgendaRequest)
             }
         }
     }
@@ -1039,7 +1039,7 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
 private fun MangaFlowContent(
     openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit,
     model: MangaViewModel, window: State<MangaWindowSize>, compactController: AnimeController?,
-    localVideoPath: String?, drawerBackdrop: HazeState,
+    localVideoPath: String?, drawerBackdrop: HazeState, openAgendaRequest: Int,
 ) {
     val wallpaperContext = LocalContext.current.applicationContext
     val experience = remember(wallpaperContext) { ExperiencePolicyStore.get(wallpaperContext) }
@@ -2155,6 +2155,19 @@ private fun MangaFlowContent(
     }
     val todayAvailable = frame is Frame.Root && !restrictedMode && !animeImmersive && !animeFullscreen &&
         !restoringAnimeVideo && libraryOpening == null
+    var agendaTicket by remember { mutableIntStateOf(0) }
+    DesktopAgendaReminder(todayAvailable && !todayOpen && !drawerVisible && !rootHandoff)
+    LaunchedEffect(openAgendaRequest) {
+        if (openAgendaRequest <= 0) return@LaunchedEffect
+        if (!todayAvailable || drawerVisible || rootHandoff || drawerAction != null ||
+            recentReadingOpen || tagSearchVisible || desktopSearchOpen || !todayOpen && shellOverlayOpen) {
+            PlatformNotices.show("可从「我的今天」查看追更日历。")
+        } else {
+            agendaTicket = openAgendaRequest
+            todayOpen = true
+        }
+    }
+    if (!todayOpen && agendaTicket != 0) SideEffect { agendaTicket = 0 }
     if (todayOpen && !todayAvailable) SideEffect { todayOpen = false }
     if (todayOpen && todayAvailable) {
         val visit: (TodayVisit) -> Unit = open@{ target ->
@@ -2202,6 +2215,7 @@ private fun MangaFlowContent(
                 todayVisit = target)
         }
         TodayHub(model, ordinaryFavorites, ordinaryHistory, drawerBackdrop,
+            agendaTicket = agendaTicket,
             onDismiss = { todayOpen = false },
             onManga = { book, point -> visit(TodayVisit.Comic(book, point)) },
             onNovel = { id, resume -> visit(TodayVisit.Novel(id, resume)) },
@@ -3562,6 +3576,9 @@ private fun MangaFlowContent(
                                     )
                                     Section.SETTINGS -> SettingsScreen(model.updates, model.library, onRequestNotifications,
                                         desktopFindRequest = settingsFindRequest,
+                                        accountModel = model.takeUnless { restrictedMode },
+                                        onOpenCopyAccount = { changeSection(Section.ACCOUNT) },
+                                        onOpenAnimeAccounts = { navigateAnime(AnimeWorkspaceDestination.TRACKING) },
                                         appearancePreview = if (current.profile == profileKey && !animeMode && !galMode) {
                                             ordinaryHistory.firstOrNull { it.manga.coverUrl.isNotBlank() }?.manga
                                                 ?: ordinaryFavorites.firstOrNull { it.coverUrl.isNotBlank() }

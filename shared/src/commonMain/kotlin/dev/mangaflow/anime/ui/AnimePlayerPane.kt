@@ -96,6 +96,8 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.anime.*
+import dev.mangaflow.anime.cloud.CLOUD_SHARE_SOURCE
+import dev.mangaflow.anime.cloud.CLOUD_SOURCE
 import dev.mangaflow.anime.player.*
 import dev.mangaflow.anime.downloads.AnimeDownloadEntry
 import dev.mangaflow.anime.downloads.AnimeOfflineSeries
@@ -243,6 +245,7 @@ internal fun AnimePlayerPane(
     onRestorePlayback: () -> Unit,
     onPlayDownload: (AnimeDownloadSelection) -> Unit,
     onSources: (AnimeEpisode?) -> Unit,
+    onCloudSources: (AnimeEpisode) -> Unit,
     onEpisode: (AnimeEpisode) -> Unit,
     modifier: Modifier = Modifier,
     videoAttached: Boolean = true,
@@ -287,7 +290,7 @@ internal fun AnimePlayerPane(
     val resolutionError = target?.error
     val awaitingVideo = playback.firstFrameRendered == false && playback.hasVideoTracks != false
     val keepingCurrentVideo = (state.resolving || state.pendingPlayback != null) && target != null &&
-        (target.manualOption != null || target.requestedSourceId != null) &&
+        (target.manualOption != null || target.requestedSourceId != null || target.sourceId == CLOUD_SOURCE) &&
         target.episode.id == state.selectedEpisodeId && target.episode.id == playback.episodeId &&
         playback.phase == AnimePlayerPhase.READY &&
         !playback.isBuffering && !awaitingVideo
@@ -337,11 +340,16 @@ internal fun AnimePlayerPane(
         local?.containsKey(candidate.id) != true && controller.episodeAvailability(candidate.id, state) == AnimeEpisodeAvailability.UPCOMING
     val nextUpcoming = remember(next, state, local, playback.ended) { upcoming(next) }
     val previousUpcoming = remember(previous, state, local) { upcoming(previous) }
-    val playerFailure = if (detail?.isLocalVideo == true &&
-        (playback.phase == AnimePlayerPhase.ERROR || playback.error != null))
-        "请检查文件是否可读、设备是否支持该格式。重新选择原文件可接回进度。"
-    else playback.error ?: if (playback.phase == AnimePlayerPhase.ERROR)
-        "播放器未能准备视频，请重试或选择其他来源。" else null
+    val failureSource = if (target != null) target.sourceId else state.selectedPlaybackOption?.sourceId
+    val renewableShare = failureSource == CLOUD_SHARE_SOURCE && episode != null && controller.canRenewQuarkVideo(episode)
+    val playerFailure = when {
+        playback.phase != AnimePlayerPhase.ERROR && playback.error == null -> null
+        detail?.isLocalVideo == true -> "请检查文件是否可读、设备是否支持该格式。重新选择原文件可接回进度。"
+        renewableShare -> "可重新获取夸克原文件的播放地址，无需再次转存。"
+        failureSource == CLOUD_SHARE_SOURCE -> "分享视频无法播放。请重新打开分享，选择本集文件。"
+        failureSource == CLOUD_SOURCE -> "可重新获取当前文件的播放地址，或为本集选择其他网盘文件。"
+        else -> playback.error ?: "播放器未能准备视频，请重试或选择其他来源。"
+    }
     val playbackSource = currentOption?.sourceName ?: if (!showingCurrentPlayback) null else
         series?.original?.let { row -> listOf("离线", row.sourceName, row.edition)
             .filter { it.isNotBlank() }.distinct().joinToString(" · ") } ?: "本机视频"
@@ -616,6 +624,24 @@ internal fun AnimePlayerPane(
         return true
     }
     fun showSources() { interact(); onSources(episode) }
+    fun retryShown() {
+        val screen = controller.state.value
+        if (!active || obscured || controller.relatedSourceVisit != episodeOwner ||
+            !panelOrigin().matches(screen, player.state.value) || screen.resolving ||
+            screen.playbackTarget !== target || screen.selectedPlaybackOption != state.selectedPlaybackOption) return
+        onRetry()
+    }
+    fun showCloudFiles() {
+        val shown = episode ?: return
+        val screen = controller.state.value
+        if (!active || obscured || controller.relatedSourceVisit != episodeOwner ||
+            !panelOrigin().matches(screen, player.state.value) || screen.resolving) return
+        val current = screen.detail?.episodes?.singleOrNull {
+            it.id == shown.id && it.subjectId == shown.subjectId
+        } ?: return
+        interact()
+        onCloudSources(current)
+    }
     fun openSettings(start: AnimePlayerPanel) {
         settingsStart = start
         interact()
@@ -1175,7 +1201,8 @@ internal fun AnimePlayerPane(
                             canChooseSource = episode != null && !compactStage && detail?.isLocalVideo != true, canRetry = canRetry,
                             compact = videoHeight - statusTop - statusBottom < 196.dp,
                             next = next, nextUpcoming = nextUpcoming, nextLocal = next?.let { local?.containsKey(it.id) },
-                            onRetry = onRetry, onSources = ::showSources, onEpisode = { chooseAdjacent(it) },
+                            failureSource = failureSource, renewableShare = renewableShare, onCloudFiles = ::showCloudFiles,
+                            onRetry = ::retryShown, onSources = ::showSources, onEpisode = { chooseAdjacent(it) },
                             onKeepPlayback = onKeepPlayback,
                             canKeepPlayback = playback.phase == AnimePlayerPhase.READY && (state.resolving || resolutionError != null),
                             onRestorePlayback = onRestorePlayback, canRestorePlayback = state.canRestorePlayback,
@@ -1864,6 +1891,7 @@ private fun AnimeVideoStatus(
     playback: AnimePlaybackChrome, hasAudioAlternative: Boolean, canChooseSource: Boolean, canRetry: Boolean,
     compact: Boolean, next: AnimeEpisode?, nextUpcoming: Boolean, nextLocal: Boolean?,
     localVideo: Boolean, nextVideoName: String?,
+    failureSource: String?, renewableShare: Boolean, onCloudFiles: () -> Unit,
     onRetry: () -> Unit, onSources: () -> Unit, onEpisode: (AnimeEpisode) -> Unit,
     onKeepPlayback: () -> Unit, canKeepPlayback: Boolean, onRestorePlayback: () -> Unit, canRestorePlayback: Boolean,
 ) {
@@ -1915,8 +1943,19 @@ private fun AnimeVideoStatus(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (canRetry) {
-                    MotionButton(onClick = onRetry, shape = shape, modifier = Modifier.heightIn(min = 44.dp)) {
-                        Text("重试本集")
+                    val temporaryShare = failureSource == CLOUD_SHARE_SOURCE && !renewableShare
+                    MotionButton(onClick = if (temporaryShare) onCloudFiles else onRetry, shape = shape,
+                        modifier = Modifier.heightIn(min = 44.dp)) {
+                        Text(when (failureSource) {
+                            CLOUD_SHARE_SOURCE -> if (renewableShare) "重试夸克" else "重新选择分享"
+                            CLOUD_SOURCE -> "重试网盘"
+                            else -> "重试本集"
+                        })
+                    }
+                    if (failureSource == CLOUD_SOURCE || renewableShare) {
+                        MotionTextButton(onClick = onCloudFiles, modifier = Modifier.heightIn(min = 44.dp)) {
+                            Text(if (renewableShare) "网盘资源" else "更换网盘文件")
+                        }
                     }
                     if (canChooseSource || localVideo) MotionTextButton(onClick = onSources, modifier = Modifier.heightIn(min = 44.dp)) {
                         Text(if (localVideo) "重新选择文件" else "选择来源")
