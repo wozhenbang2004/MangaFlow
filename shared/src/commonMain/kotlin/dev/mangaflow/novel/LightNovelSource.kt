@@ -2,7 +2,7 @@ package dev.mangaflow.novel
 
 import com.fleeksoft.ksoup.Ksoup
 import dev.mangaflow.data.SourceException
-import dev.mangaflow.data.SourceHttp
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONException
 import dev.mangaflow.json.JSONObject
@@ -12,11 +12,11 @@ import dev.mangaflow.net.Request
 import dev.mangaflow.net.RequestBody.Companion.toRequestBody
 
 /** Source-site JSON reader endpoints verified in Shiori v1.4.4. */
-internal class LightNovelSource : NovelSource {
+internal class LightNovelSource(policy: ExperiencePolicyStore? = null) : NovelSource {
     override val id = "lightnovel"
     override val label = "轻之国度"
 
-    private val http = SourceHttp(sourceId = "novel-$id")
+    private val http = NovelHttp(novelRouteId(id), policy)
 
     override suspend fun search(query: String, page: Int): NovelPage {
         require(page in 0..MAX_PAGES) { "轻之国度分页超出范围。" }

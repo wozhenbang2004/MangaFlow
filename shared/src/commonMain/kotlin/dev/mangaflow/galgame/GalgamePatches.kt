@@ -15,8 +15,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
 import com.fleeksoft.ksoup.Ksoup
 import dev.mangaflow.anime.sources.AnimeHttp
-import dev.mangaflow.anime.sources.AnimeSourceException
 import dev.mangaflow.anime.sources.AnimeSourceStage
+import dev.mangaflow.anime.sources.AnimeVerificationRequired
 import dev.mangaflow.anime.sources.animePublicUrl
 import dev.mangaflow.anime.sources.objects
 import dev.mangaflow.json.JSONObject
@@ -26,6 +26,7 @@ import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.normalizeNfkc
+import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.CancellationException
@@ -83,6 +84,7 @@ private data class GalLinkedMoyu(val resources: List<GalPatchResource>, val work
 @Composable
 internal fun GalPatchControls(
     title: String,
+    enabledSources: List<GalSource>,
     vndbId: String? = null,
     aliases: List<String> = emptyList(),
     bangumiId: Int? = null,
@@ -90,6 +92,9 @@ internal fun GalPatchControls(
     kungalPage: String? = null,
 ) {
     val device = currentGalDownloadPlatform ?: return
+    val kungal = GalSource.KUNGAL in enabledSources
+    val fan = GalSource.TWO_D_FAN in enabledSources
+    if (!kungal && !fan) return
     val query = remember(title, vndbId, aliases, bangumiId, fanPage, kungalPage, device) {
         GalPatchQuery(
             (listOf(title) + aliases).map { it.trim().take(100) }.filter(String::isNotEmpty).distinct().take(3),
@@ -101,15 +106,18 @@ internal fun GalPatchControls(
         )
     }
     if (query.terms.isEmpty()) return
-    var expanded by remember(query) { mutableStateOf(false) }
+    var expanded by remember(query, kungal, fan) { mutableStateOf(false) }
     MotionTextButton(onClick = { expanded = !expanded }) {
-        Text(if (expanded) "收起补丁" else "查找汉化与补丁")
+        val destinations = listOfNotNull("鲲".takeIf { kungal }, "2DFan".takeIf { fan }).joinToString("、")
+        Text(if (expanded) "收起补丁" else "查找汉化与补丁 · $destinations")
     }
     if (expanded) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val workId = query.kungalWorkId
-        if (workId != null) key(workId, device) { GalKungalLinkedMoyu(workId, device) }
-        else key(GalPatchProvider.MOYU) { GalPatchProviderPane(GalPatchProvider.MOYU, query) }
-        key(GalPatchProvider.FAN) { GalPatchProviderPane(GalPatchProvider.FAN, query) }
+        if (kungal) {
+            if (workId != null) key(workId, device) { GalKungalLinkedMoyu(workId, device) }
+            else key(GalPatchProvider.MOYU) { GalPatchProviderPane(GalPatchProvider.MOYU, query) }
+        }
+        if (fan) key(GalPatchProvider.FAN) { GalPatchProviderPane(GalPatchProvider.FAN, query) }
     }
 }
 
@@ -119,7 +127,7 @@ private fun GalKungalLinkedMoyu(workId: String, device: GalDownloadPlatform) {
     var result by remember(context, workId, device) { mutableStateOf<Result<GalLinkedMoyu>?>(null) }
     var attempt by remember(context, workId, device) { mutableStateOf(0) }
     LaunchedEffect(context, workId, device, attempt) {
-        val loaded = runPatchLookup { readKungalLinkedPatches(context, workId, device) }
+        val loaded = runPatchLookup(context, GalSource.KUNGAL) { readKungalLinkedPatches(context, workId, device) }
         ensureActive()
         result = loaded
     }
@@ -246,15 +254,21 @@ private fun GalPatchResultRows(
 
 @Composable
 private fun GalPatchFailure(error: Throwable?, onRetry: () -> Unit) {
-    val status = (error as? AnimeSourceException)?.httpStatus
-    val message = when (status) {
-        401, 403 -> "此来源要求登录或验证，可在原站继续。"
-        404 -> "原站已移除此页面。"
-        429, 503 -> "原站暂时繁忙，请稍后重试。"
-        else -> "暂时无法读取，请稍后重试。"
+    val failure = error as? Exception
+    val offline = rememberGalOffline(LocalMangaContext.current)
+    val pause = remember(failure) { failure?.galRetryWindow() }
+    val waiting = pause.waiting()
+    val message = remember(failure) {
+        when {
+            failure is PatchOffline -> "尚未联网读取补丁。"
+            failure?.galStatus() == 404 -> "原站已移除此页面。"
+            failure != null -> galSourceFailure(failure)
+            else -> "暂时无法读取，请稍后重试。"
+        }
     }
     Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-    MotionTextButton(onClick = onRetry) { Text("重试") }
+    RecoveryHint(active = offline || failure is PatchOffline || failure?.galConnectionFailure() == true)
+    MotionTextButton(onClick = onRetry, enabled = !offline && !waiting) { Text("重试") }
 }
 
 @Composable
@@ -280,7 +294,7 @@ private suspend fun findPatchWorks(
     context: PlatformContext,
     provider: GalPatchProvider,
     query: GalPatchQuery,
-): Result<List<GalPatchWork>> = runPatchLookup {
+): Result<List<GalPatchWork>> = runPatchLookup(context, provider.catalogue) {
     when (provider) {
         GalPatchProvider.MOYU -> readMoyu(context) { http ->
             searchPatchTitles(query, query.vndbId != null || query.bangumiId != null) { findMoyuPatchWorks(http, it) }
@@ -343,7 +357,7 @@ private suspend fun readGalPatches(
     provider: GalPatchProvider,
     work: GalPatchWork,
     device: GalDownloadPlatform,
-): Result<List<GalPatchResource>> = runPatchLookup {
+): Result<List<GalPatchResource>> = runPatchLookup(context, provider.catalogue) {
     when (provider) {
         GalPatchProvider.MOYU -> readMoyu(context) { readMoyuPatches(it, work.id, device) }
         GalPatchProvider.FAN -> readFanPatches(context, work, device)
@@ -446,7 +460,7 @@ private suspend fun readFanPatches(context: PlatformContext, work: GalPatchWork,
         val document = Ksoup.parse(body, url.toString())
         if (document.selectFirst("#challenge-form, script[src*='challenge-platform']") != null ||
             document.title().contains("Just a moment", true)) {
-            throw AnimeSourceException(GalPatchProvider.FAN.route, AnimeSourceStage.METADATA, "2DFan 要求在原站验证。", 403)
+            throw AnimeVerificationRequired(GalPatchProvider.FAN.route, AnimeSourceStage.METADATA, "2DFan 要求在原站验证。")
         }
         document.select(".download-card").mapNotNull { card ->
             val anchor = card.selectFirst(".download-card-title a[href]") ?: return@mapNotNull null
@@ -476,8 +490,16 @@ private suspend fun <T> readMoyu(context: PlatformContext, read: suspend (AnimeH
     return value
 }
 
-private suspend fun <T> runPatchLookup(read: suspend () -> T): Result<T> = try {
-    val value = withTimeoutOrNull(15_000L) { read() } ?: error("补丁来源请求超时。")
+private class PatchOffline : IllegalStateException()
+
+// The independent Moyu site uses its own AnimeHttp origin. A linked Moyu list is served by Kungal.
+private val GalPatchProvider.catalogue get() = GalSource.TWO_D_FAN.takeIf { this == GalPatchProvider.FAN }
+
+private suspend fun <T> runPatchLookup(context: PlatformContext, source: GalSource?, read: suspend () -> T): Result<T> = try {
+    if (galOffline(context)) throw PatchOffline()
+    val value = withTimeoutOrNull(15_000L) {
+        if (source == null) read() else withGalReadLimit(source, read = read)
+    } ?: error("补丁来源请求超时。")
     Result.success(value)
 } catch (cancelled: CancellationException) {
     throw cancelled

@@ -226,12 +226,13 @@ internal fun GalKungalReleaseCalendar(onOpen: (GalOnlineGame) -> Unit, onDismiss
     var refresh by remember(request) { mutableIntStateOf(0) }
     val offline = rememberGalOffline(context)
     val foreground = galInForeground()
+    val pause = rememberGalSourceLimits(touchGalSessionChanges.value)[GalSource.KUNGAL]
     LaunchedEffect(context, request, refresh, offline, foreground) {
         if (!foreground || request in results) return@LaunchedEffect
         val result = if (offline || galOffline(context)) {
             GalCalendarResult.Failed("尚未读取本期发售日历。", true)
         } else try {
-            GalCalendarResult.Ready(loadGalCalendar(context, request))
+            GalCalendarResult.Ready(withGalReadLimit(GalSource.KUNGAL) { loadGalCalendar(context, request) })
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -307,7 +308,7 @@ internal fun GalKungalReleaseCalendar(onOpen: (GalOnlineGame) -> Unit, onDismiss
                             RecoveryHint(active = result.connectionIssue || offline)
                             MotionTextButton(onClick = {
                                 if (results[request] === result) { results.remove(request); refresh++ }
-                            }, enabled = foreground && !offline) { Text("重试本期日历") }
+                            }, enabled = foreground && !offline && pause == null) { Text("重试本期日历") }
                         }
                         is GalCalendarResult.Ready -> {
                             val data = result.data

@@ -46,7 +46,6 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
-import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.LocalMangaWindow
@@ -643,14 +642,6 @@ private fun OfflineCommands(
 ) {
     val trigger = remember { FocusRequester() }
     var captured by remember(enabled, terms) { mutableStateOf<List<NovelDownloadJob>?>(null) }
-    var restore by remember { mutableStateOf(false) }
-    var present by remember { mutableStateOf(false) }
-    LaunchedEffect(restore, present) {
-        if (restore && !present) {
-            if (enabled && captured == null) trigger.requestFocus()
-            restore = false
-        }
-    }
     Box {
         MotionTextButton(
             onClick = { captured = if (captured == null) jobs else null }, enabled = enabled,
@@ -666,7 +657,10 @@ private fun OfflineCommands(
         }
         val targets = captured
         var confirming by remember(targets) { mutableStateOf(false) }
-        val actions = remember(targets, change, confirming) {
+        val now = rememberNovelRetryCutoff(targets) { cutoff ->
+            targets?.asSequence()?.mapNotNull { it.retryAt }?.filter { it > cutoff }?.minOrNull()
+        }
+        val actions = remember(targets, change, confirming, now) {
             // Keep the exact targets even as other chapters finish behind the menu.
             buildList<ActionMenuEntry> {
                 if (targets == null) return@buildList
@@ -679,7 +673,8 @@ private fun OfflineCommands(
                 }
                 val running = targets.filter(NovelDownloadJob::isActive)
                 val paused = targets.filter { it.status == NovelDownloadStatus.PAUSED }
-                val failed = targets.filter { it.status == NovelDownloadStatus.FAILED && it.issue != NovelTransferIssue.CONFLICT }
+                val failed = targets.filter { it.retryable(now) }
+                val waiting = targets.count { (it.retryAt ?: 0L) > now }
                 if (running.isNotEmpty()) add(ActionMenuEntry("暂停 ${running.size} 章", icon = Icons.Outlined.Pause) {
                     change(NovelDownloadCommand.PAUSE, running)
                 })
@@ -689,13 +684,13 @@ private fun OfflineCommands(
                 if (failed.isNotEmpty()) add(ActionMenuEntry("重试失败的 ${failed.size} 章", icon = Icons.Outlined.Refresh) {
                     change(NovelDownloadCommand.RETRY, failed)
                 })
+                if (waiting > 0) add(ActionMenuEntry("$waiting 章仍在等待来源", enabled = false) {})
                 add(ActionMenuEntry("移除任务 · 保留已下载文件", icon = Icons.Outlined.Close,
                     destructive = true, keepOpen = true) { confirming = true })
             }
         }
-        AnchoredActionMenu(visible = targets != null && enabled, actions = actions, backdrop = backdrop,
-            onDismiss = { captured = null }, onPresenceChange = { present = it },
-            onKeyboardDismiss = { captured = null; restore = true })
+        NovelActionMenu(trigger, visible = targets != null, enabled = enabled, actions = actions, backdrop = backdrop,
+            onDismiss = { captured = null })
     }
 }
 
@@ -745,11 +740,17 @@ private fun OfflineTask(
     job: NovelDownloadJob, volume: String, compact: Boolean, highlight: String, onBook: () -> Unit, change: NovelDownloadAction,
 ) {
     val colors = MaterialTheme.colorScheme
+    val waiting = rememberNovelRetryTime(job.retryAt)
     val status = when (job.status) {
         NovelDownloadStatus.QUEUED -> job.waiting ?: "排队中"
         NovelDownloadStatus.DOWNLOADING -> job.stage?.collectAsState()?.value ?: "正在下载"
         NovelDownloadStatus.PAUSED -> "已暂停"
-        NovelDownloadStatus.FAILED -> job.error?.takeIf(String::isNotBlank) ?: "下载失败"
+        NovelDownloadStatus.FAILED -> when {
+            waiting == null -> job.error?.takeIf(String::isNotBlank) ?: "下载失败"
+            job.issue == NovelTransferIssue.HELD -> "同源暂停，本章未请求 · $waiting 后可重试"
+            job.issue == NovelTransferIssue.DENIED -> "请核对权限 · $waiting 后可重试"
+            else -> "来源受限 · $waiting 后可重试"
+        }
     }
     val failed = job.status == NovelDownloadStatus.FAILED
     val label = when {
@@ -787,8 +788,8 @@ private fun OfflineTask(
                 failed -> Icons.Outlined.Refresh
                 job.isActive -> Icons.Outlined.Pause
                 else -> Icons.Outlined.PlayArrow
-            }, label + "下载", "${label}下载 $subject", action = operate)
-            else MotionTextButton(operate, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(label) }
+            }, label + "下载", "${label}下载 $subject", enabled = waiting == null, action = operate)
+            else MotionTextButton(operate, enabled = waiting == null, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(label) }
         }
         val remove = if (failed) "移除失败记录" else "取消下载"
         OfflineAction(if (failed) Icons.Outlined.DeleteOutline else Icons.Outlined.Close, remove, "$remove $subject") {

@@ -71,6 +71,8 @@ data class AnimeSourceBrowseState(
     val relatedLoading: Boolean = false,
     val relatedError: String? = null,
     val recentSourceIds: List<String> = emptyList(),
+    val categoryNotice: String? = null,
+    val categoryRefreshFailed: Boolean = false,
 )
 
 data class AnimeSourceLatestState(
@@ -282,8 +284,10 @@ class AnimeSourceBrowseController(
             AnimeBrowseRetry.HOME -> if (!before.homeLoading && before.homeError != null &&
                 shown.homeError == before.homeError) loadHome(selection, force = true)
             AnimeBrowseRetry.CATEGORIES -> if (!before.categoriesLoading && before.categoryError != null &&
-                shown.categoryError == before.categoryError) loadCategories(selection)
-            AnimeBrowseRetry.PAGE -> if (!before.loading && !before.loadingMore && before.error != null &&
+                shown.categoryError == before.categoryError && shown.categoryRefreshFailed == before.categoryRefreshFailed)
+                loadCategories(selection, readPage = before.categoryRefreshFailed)
+            AnimeBrowseRetry.PAGE -> if (!before.loading && !before.loadingMore && !before.categoryRefreshFailed &&
+                !(before.categoriesLoading && before.categoryKey != null) && before.error != null &&
                 shown.error == before.error && before.page == shown.page) loadPage(1, force = true)
             AnimeBrowseRetry.MORE -> if (before.moreError != null && shown.moreError == before.moreError &&
                 before.page == shown.page) loadNextPage()
@@ -432,7 +436,8 @@ class AnimeSourceBrowseController(
         pageJob?.cancel()
         clearTitle()
         mutableState.value = mutableState.value.copy(items = emptyList(), page = 0, hasMore = false,
-            loading = false, loadingMore = false, error = null, moreError = null)
+            loading = false, loadingMore = false, error = null, moreError = null,
+            categoryNotice = null, categoryRefreshFailed = false)
     }
 
     private fun loadHome(selection: Selection, force: Boolean = false) {
@@ -466,7 +471,9 @@ class AnimeSourceBrowseController(
         val originalPage = pageGeneration
         val request = ++categoryGeneration
         categoryJob?.cancel()
-        mutableState.value = mutableState.value.copy(categoriesLoading = true, categoryError = null)
+        mutableState.value = query.copy(categoriesLoading = true, categoryError = null,
+            categoryNotice = null, categoryRefreshFailed = false,
+            error = query.error.takeUnless { readPage }, moreError = query.moreError.takeUnless { readPage })
         categoryJob = scope.launch(Dispatchers.Main.immediate) {
             try {
                 requireRoute(selection)
@@ -482,11 +489,11 @@ class AnimeSourceBrowseController(
                     val filtersChanged = filters != before.filters
                     if (filtersChanged) resetPage()
                     mutableState.value = mutableState.value.copy(categories = categories, filters = filters,
-                        categoriesLoading = false, categoryError = if (filtersChanged)
+                        categoriesLoading = false, categoryNotice = if (filtersChanged)
                             "来源筛选已变化，已移除失效选项并重新读取。" else null)
                     if (selected != null && category == null) {
                         changeCategory(null)
-                        mutableState.value = mutableState.value.copy(categoryError = "来源分类已变化，已移除失效分类及其筛选。")
+                        mutableState.value = mutableState.value.copy(categoryNotice = "来源分类已变化，已移除失效分类及其筛选。")
                     } else if (filtersChanged || originalPage == pageGeneration && selected != null && selected == query.categoryKey &&
                         before.filters == query.filters && (readPage || before.page == 0 && !before.loading &&
                             before.error == null)) loadPage(1, force = readPage)
@@ -497,14 +504,16 @@ class AnimeSourceBrowseController(
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 if (current(selection) && request == categoryGeneration)
-                    mutableState.value = mutableState.value.copy(categoriesLoading = false, categoryError = sourceError(failure))
+                    mutableState.value = mutableState.value.copy(categoriesLoading = false, categoryError = sourceError(failure),
+                        categoryRefreshFailed = readPage && originalPage == pageGeneration)
             }
         }
     }
 
     private fun loadNextPage() {
         val before = mutableState.value
-        if (!before.loading && !before.loadingMore && before.hasMore && before.page in 1 until Int.MAX_VALUE)
+        if (!before.loading && !before.loadingMore && before.error == null && !before.categoryRefreshFailed &&
+            !(before.categoriesLoading && before.categoryKey != null) && before.hasMore && before.page in 1 until Int.MAX_VALUE)
             loadPage(before.page + 1)
     }
 

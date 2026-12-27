@@ -59,6 +59,8 @@ internal data class OnlineAnswer(
     val rows: List<OnlineWork> = emptyList(),
     val problem: String? = null,
     val excluded: Set<String> = emptySet(),
+    val retryAt: Long? = null,
+    val accessDenied: Boolean = false,
 )
 
 internal class OnlineProvider(
@@ -128,17 +130,20 @@ internal suspend fun onlineProviders(
             val metadata = AnimeMetadataRepository(context)
             val generation = metadata.cacheGeneration
             val page = metadata.browse(query = query, page = 1, forceRefresh = retry)
-            check(generation == metadata.cacheGeneration && page.error.isNullOrBlank())
-            OnlineAnswer(page.items.verified {
+            check(generation == metadata.cacheGeneration)
+            if (page.accessDenied) OnlineAnswer(problem = "请确认来源访问权限后重新搜索", accessDenied = true)
+            else if (page.retryAt != null) OnlineAnswer(problem = "来源暂时限制查询", retryAt = page.retryAt)
+            else if (!page.error.isNullOrBlank()) OnlineAnswer(problem = "暂时无法读取番剧目录")
+            else OnlineAnswer(page.items.verified {
                 it.canonicalBangumiId() != null && (it.title.isNotBlank() || it.originalTitle.isNotBlank())
             }.map { OnlineWork.Show(it, "Bangumi") })
         },
         // This secondary directory may verify individual records. Query only on a direct tap.
         OnlineProvider(DOUBAN_PROVIDER, "豆瓣", DownloadCategory.ANIME, manual = true, timeoutMillis = 23_000L) { retry ->
-            val (subjects, problem) = searchPublicDouban(context, query, retry)
-            OnlineAnswer(subjects.verified {
+            val page = searchPublicDouban(context, query, retry)
+            OnlineAnswer(page.items.verified {
                 it.canonicalDoubanId() != null && (it.title.isNotBlank() || it.originalTitle.isNotBlank())
-            }.map { OnlineWork.Show(it, "豆瓣") }, problem)
+            }.map { OnlineWork.Show(it, "豆瓣") }, page.error, retryAt = page.retryAt, accessDenied = page.accessDenied)
         },
     )
     TodayKind.NOVEL -> if (platformKind == PlatformKind.IOS) emptyList() else {
@@ -166,12 +171,17 @@ internal suspend fun onlineProviders(
             }) { retry ->
                 check(source.name !in context.hiddenGameSources())
                 val page = browseGalSource(context, source, query, refresh = retry)
-                check(page.error == null && !page.needsAuthorization && page.hint == null) {
-                    page.error.orEmpty()
-                }
                 check(source.name !in context.hiddenGameSources())
-                OnlineAnswer(page.games.filter { it.source == source && it.onlineVisible(privateRows, hidden) }
-                    .map { OnlineWork.Game(it, source.title) })
+                when {
+                    page.accessDenied || page.needsAuthorization -> OnlineAnswer(
+                        problem = "请在游戏区确认来源访问权限后重新搜索", accessDenied = true, retryAt = page.retryAt)
+                    page.retryAt != null -> OnlineAnswer(problem = "来源要求稍后查询", retryAt = page.retryAt)
+                    page.deferred -> OnlineAnswer(problem = "查询已暂停，请在联网后重试")
+                    page.connectionIssue -> OnlineAnswer(problem = "连接失败，请检查来源线路")
+                    page.error != null || page.hint != null -> OnlineAnswer(problem = "暂时无法读取游戏目录")
+                    else -> OnlineAnswer(page.games.filter { it.source == source && it.onlineVisible(privateRows, hidden) }
+                        .map { OnlineWork.Game(it, source.title) })
+                }
             }
         }
     }

@@ -50,6 +50,7 @@ import dev.mangaflow.anime.sources.AnimeDiscussionController
 import dev.mangaflow.anime.sources.AnimeSourceBrowseController
 import dev.mangaflow.anime.sources.AnimeSourceException
 import dev.mangaflow.anime.sources.stopsAutomaticDiscovery
+import dev.mangaflow.anime.sources.requiresAccessCheck
 import dev.mangaflow.anime.sources.AnimeSourceRepository
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.AnimeTrackingRepository
@@ -1637,6 +1638,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     fun retryDiscovery(key: String) = discoveryLoads.retry(key)
+    internal fun retryDiscoveryOnReconnect(key: String, request: Long) = discoveryLoads.retryOnReconnect(key, request)
 
     fun loadMoreDiscovery(key: String) = discoveryLoads.more(key)
 
@@ -5031,6 +5033,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }
             val phase = mutableState.value.sourceAggregation[sourceId]?.phase
             if (sourceId == nativeOrigin && (!bound || mutableState.value.detailLoading)) continue
+            // A new alias or a refreshed episode list does not authorize another
+            // automatic read on a source that already refused this work.
+            if (!refresh && sourceId in blockedDiscovery && oldSignature != null &&
+                oldSignature.subjectId == signature.subjectId && oldSignature.revision == revision &&
+                oldSignature.route == route && phase?.checking == false) continue
             val retrySource = requested && retryFailed && phase == AnimeAssociationPhase.UNAVAILABLE &&
                 sourceId !in blockedDiscovery
             val sameWork = oldSignature?.copy(catalogueVersion = signature.catalogueVersion) == signature
@@ -6792,7 +6799,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         val cause = incident.cause
                         if (cause is DownloadRouteException || cause is LanercCapabilityException ||
                             cause is CancellationException) return false
-                        return if (cause is AnimeSourceException) cause.retryAfterSeconds == 0L &&
+                        return if (cause is AnimeSourceException) !cause.stopsAutomaticDiscovery &&
                             (cause.httpStatus == null || cause.httpStatus in 500..599) else cause is IllegalStateException
                     }
                     try {
@@ -8718,7 +8725,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     if (prepared == null && nextAddressNetworkAllowed(spare)) {
                         val sourceError = failure as? AnimeSourceException
                         val allowsSpare = failure !is DownloadRouteException
-                        val backoff = sourceError?.httpStatus == 429 || (sourceError?.retryAfterSeconds ?: 0L) > 0L
+                        // A different line on this provider still repeats the rejected request.
+                        val backoff = sourceError?.stopsAutomaticDiscovery == true
                         retryable = !addressReturned && allowsSpare && !backoff && failure !is DriveAuthRequired &&
                             failure !is LanercCapabilityException &&
                             sourceError?.httpStatus?.let { it == 408 || it in 500..599 } != false
@@ -8733,7 +8741,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             failure is DriveAuthRequired -> "下一集的网盘授权已失效，请在账号设置重新授权。"
                             failure is DownloadRouteException -> "下一集的网络路线暂不可用，请检查网络设置。"
                             failure is LanercCapabilityException -> "当前播放器不支持这条线路，可在选集中另选来源。"
-                            failure is AnimeSourceException && (failure.httpStatus == 429 || failure.retryAfterSeconds > 0L) ->
+                            failure is AnimeSourceException && failure.requiresAccessCheck ->
+                                "来源要求确认访问权限，已暂停该来源的预读。"
+                            failure is AnimeSourceException && failure.stopsAutomaticDiscovery ->
                                 "来源要求稍后再试，已暂停这条线路的预读。"
                             else -> "下一集地址暂未准备好，切集时会重新获取。"
                         }) }

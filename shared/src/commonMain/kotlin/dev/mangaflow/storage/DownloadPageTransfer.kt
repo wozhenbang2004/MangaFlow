@@ -295,7 +295,7 @@ private fun pageHeaders(headers: Map<String, String>): Map<String, String> {
     return normalized
 }
 private fun responseFailure(response: NetworkResponse): IOException = DownloadHttpException(
-    response.code, retryAfterMillis(response.header("Retry-After")),
+    response.code, retryAfterMillis(response.header("Retry-After"), serverDate = response.header("Date")),
 )
 
 internal class DownloadHttpException(

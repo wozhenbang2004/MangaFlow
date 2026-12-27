@@ -66,6 +66,7 @@ import dev.mangaflow.anime.*
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -269,6 +270,9 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                                 }
                             }
                         },
+                        onReconnect = { id ->
+                            if (ownsCurrentFeed() && !showFilters) controller.retryDiscoveryOnReconnect(key, id)
+                        },
                         onMore = { if (ownsPage()) controller.loadMoreDiscovery(key) },
                         onPreparePage = { if (ownsPage()) controller.prepareCachedDiscoveryPage(key) },
                         onClearTag = { feed?.let { configure(it.query.withTags(emptyList())) } },
@@ -439,6 +443,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
         onRefresh = ::refresh, onRetry = {
             if (ownsHome() && controller.state.value.discoveryFeeds[key] === feed) controller.retryDiscovery(key)
         },
+        onReconnect = { id -> if (ownsHome() && !showFilters) controller.retryDiscoveryOnReconnect(key, id) },
         onMore = { if (ownsHome() && controller.state.value.discoveryFeeds[key]?.page == feed?.page) controller.loadMoreDiscovery(key) },
         onPreparePage = {
             if (ownsHome() && controller.state.value.discoveryFeeds[key]?.page == feed?.page)
@@ -724,6 +729,7 @@ internal fun AnimeTagSearch(state: AnimeScreenState, controller: AnimeController
                 } },
                 onRefresh = { if (currentFeed() != null) controller.refreshDiscoveryTags() },
                 onRetry = { if (currentFeed() != null) controller.retryDiscovery(key) },
+                onReconnect = { id -> if (currentFeed() != null) controller.retryDiscoveryOnReconnect(key, id) },
                 onMore = { if (currentFeed()?.page == feed.page) controller.loadMoreDiscovery(key) },
                 onPreparePage = { if (currentFeed()?.page == feed.page) controller.prepareCachedDiscoveryPage(key) },
                 onClearTag = { apply(query.withTags(emptyList())) })
@@ -757,22 +763,35 @@ internal fun AnimeDiscoverySectionHeading(title: String, caption: String, refres
 
 @Composable
 internal fun AnimeDiscoveryInlineStatus(text: String, retry: (() -> Unit)? = null, retryLabel: String = "重试",
-    showIssue: Boolean = retry != null, detail: String? = null, networkRetry: Boolean = false) {
+    showIssue: Boolean = retry != null, detail: String? = null, networkRetry: Boolean = false,
+    failedFeed: AnimeDiscoveryFeed? = null, onReconnect: ((Long) -> Unit)? = null) {
     if (text.isBlank()) return
     var expanded by remember(text, detail) { mutableStateOf(false) }
     var overflow by remember(text) { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val stacked = retry != null && maxWidth < 104.dp + 158.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val deadline = failedFeed?.retryNotBeforeMillis
+        val stacked = retry != null && maxWidth < 104.dp + (if (deadline != null) 198.dp else 158.dp) * scale
         val action: @Composable () -> Unit = {
-            if (retry != null) MotionTextButton(onClick = retry, modifier = Modifier.heightIn(min = 44.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
-                contentPadding = PaddingValues(horizontal = 10.dp)) { Text(retryLabel) }
+            if (retry != null) {
+                val waiting = deadline?.let { animeRetryWait(it) }
+                MotionTextButton(onClick = retry, enabled = waiting == null,
+                    modifier = Modifier.heightIn(min = 44.dp).widthIn(min = if (deadline == null) 0.dp else 94.dp * scale),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface,
+                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                    contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text(waiting ?: retryLabel, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
+                }
+            }
         }
         Column(Modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (showIssue) Icon(Icons.Outlined.CloudOff, null, Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (showIssue) Icon(when (failedFeed?.failureStatus) {
+                    209, 210, 401, 403 -> Icons.Outlined.Lock
+                    429, 503 -> Icons.Outlined.Schedule
+                    else -> Icons.Outlined.CloudOff
+                }, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(text, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
@@ -787,10 +806,40 @@ internal fun AnimeDiscoveryInlineStatus(text: String, retry: (() -> Unit)? = nul
             CopyShelfReveal(expanded && !detail.isNullOrBlank()) {
                 AnimeQuietLabel(detail.orEmpty(), Modifier.padding(start = 24.dp, end = 8.dp, bottom = 8.dp))
             }
-            RecoveryHint(active = networkRetry && retry != null)
+            RecoveryHint(active = networkRetry && retry != null && failedFeed?.failureStatus == null && deadline == null,
+                request = failedFeed?.takeUnless { it.retryScheduled }?.reconnectRequest, onReconnect = onReconnect)
             if (stacked) action()
         }
     }
+}
+
+/** The wait is passive. Only the current feed owner can issue a retry. */
+@Composable
+private fun animeRetryWait(deadline: Long): String? {
+    val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
+    return key(deadline, started) {
+        val left by produceState(deadline - monotonicTimeMillis()) {
+            while (started && value > 0L) {
+                val unit = if (value > 60_000L) 60_000L else 1_000L
+                delay((value - 1L) % unit + 1L)
+                value = deadline - monotonicTimeMillis()
+            }
+        }
+        when {
+            left > 60_000L -> "${(left + 59_999L) / 60_000L} 分钟后"
+            left > 0L -> "${(left + 999L) / 1_000L} 秒后"
+            else -> null
+        }
+    }
+}
+
+private fun AnimeDiscoveryFeed.accessMessage(): String? = when (failureStatus) {
+    209, 210 -> "请先到原站完成验证"
+    401 -> "来源要求登录，请核对访问权限"
+    403 -> "来源拒绝访问，请检查原站要求或线路"
+    429 -> "来源限制请求频率"
+    503 -> "来源服务暂时繁忙"
+    else -> null
 }
 
 @Composable
@@ -847,7 +896,8 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
     homeNavigation: (@Composable (Dp) -> Unit)? = null,
     catalogueHeader: (@Composable (Dp) -> Unit)? = null,
     contentTopPadding: Dp = 0.dp, calendarDate: LocalDate? = null,
-    pickVisit: AnimePickVisit? = null, pickReasons: Map<String, String> = emptyMap()) {
+    pickVisit: AnimePickVisit? = null, pickReasons: Map<String, String> = emptyMap(),
+    onReconnect: ((Long) -> Unit)? = null) {
     val retainedScroll = pickVisit?.grid ?: remember(scrolls, key, feed?.query) { scrolls.grid(key, feed?.query) }
     // The query's completed page range is restored by AnimeDiscoveryLoads before this state is used.
     // A temporary empty/loading layout must not clamp that saved position to its single status row.
@@ -1065,7 +1115,13 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                 }
                 val provider = if (feed.query.combined) "" else animeDiscoveryProviderLabel(feed.query.provider) + " · "
                 val timestamp = feed.fetchedAt?.let { formatInstantMillis(it, "MM-dd HH:mm") }
+                val reason = feed.accessMessage()
                 val status = when {
+                    reason != null -> provider + reason + when {
+                        feed.retryScheduled -> " · 将自动重试"
+                        feed.items.isNotEmpty() -> " · 保留上次结果"
+                        else -> ""
+                    }
                     feed.retryScheduled -> "${provider}等待自动重试 · 第 ${feed.retryAttempt} 次"
                     feed.items.isNotEmpty() -> "${provider}暂未更新，保留上次结果"
                     else -> "$provider${listName}暂未载入"
@@ -1073,7 +1129,8 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                 val detail = listOfNotNull(feed.error,
                     timestamp?.let { "当前内容更新于 $it" }).joinToString("\n")
                 AnimeDiscoveryInlineStatus(status, onRetry.takeIf { active && !feed.loading },
-                    retryLabel = if (feed.retryScheduled) "立即重试" else "重试", detail = detail, networkRetry = true)
+                    retryLabel = if (feed.retryScheduled) "立即重试" else "重试", detail = detail, networkRetry = true,
+                    failedFeed = feed, onReconnect = onReconnect)
             }
             if (feed != null && hasScopedErrors && feed.moreError == null) item(
                 key = "partial", span = { GridItemSpan(maxLineSpan) }) {
@@ -1158,13 +1215,17 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
             }
             if (feed?.moreError != null && !hasScopedErrors) item(key = "more-error", span = { GridItemSpan(maxLineSpan) }) {
                 val provider = if (combined) "" else animeDiscoveryProviderLabel(feed.query.provider) + " · "
-                AnimeDiscoveryInlineStatus(if (feed.retryScheduled) "${provider}下一页将自动重试 · 第 ${feed.retryAttempt} 次"
+                val reason = feed.accessMessage()
+                AnimeDiscoveryInlineStatus(if (reason != null) "${provider}第 ${feed.page.toLong() + 1} 页 · $reason" +
+                    (if (feed.retryScheduled) " · 将自动重试" else "")
+                    else if (feed.retryScheduled) "${provider}下一页将自动重试 · 第 ${feed.retryAttempt} 次"
                     else if (combined) "下一页暂未载入" else "${provider}第 ${feed.page.toLong() + 1} 页暂未载入",
                     onRetry.takeIf { active && !feed.loadingMore },
                     retryLabel = if (feed.retryScheduled) "立即重试" else "重试本页", detail = feed.moreError,
-                    networkRetry = true)
+                    networkRetry = true, failedFeed = feed, onReconnect = onReconnect)
             }
-            if (feed != null && (feed.hasMore || feed.loadingMore) && (combined || feed.moreError == null)) item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
+            if (feed != null && (feed.hasMore || feed.loadingMore) &&
+                (combined || feed.moreError == null && feed.error == null)) item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
                 if (desktop || hasScopedErrors || feed.moreError != null || feed.items.isEmpty()) MotionTextButton(onClick = onMore,
                     enabled = active && !feed.loading && !feed.loadingMore,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
@@ -1297,13 +1358,19 @@ private fun AnimeAppliedFilters(filters: List<AnimeAppliedFilter>, enabled: Bool
 @Composable
 private fun AnimeDiscoveryPartialStatus(feed: AnimeDiscoveryFeed, onRetry: (() -> Unit)?) {
     val paging = feed.moreError != null
-    val phase = if (paging) "部分资料来源续页未完成" else "${feed.sourceErrors.size} 个资料来源暂未更新"
+    val source = feed.sourceErrors.keys.singleOrNull()
+    val reason = feed.accessMessage()
+    val phase = when {
+        source != null && reason != null -> "${animeDiscoveryProviderLabel(source)} · $reason"
+        paging -> "部分资料来源续页未完成"
+        else -> "${feed.sourceErrors.size} 个资料来源暂未更新"
+    }
     val status = if (feed.items.isEmpty()) phase else "$phase · 现有条目仍可浏览"
     val detail = feed.sourceErrors.entries.joinToString("\n") { (source, error) ->
         "${animeDiscoveryProviderLabel(source)} · $error"
     }
     AnimeDiscoveryInlineStatus(status, retry = onRetry, retryLabel = if (paging) "重试" else "重试资料",
-        showIssue = true, detail = detail, networkRetry = true)
+        showIssue = true, detail = detail, networkRetry = true, failedFeed = feed)
 }
 
 private fun animeDiscoverySeasonTitle(query: AnimeDiscoveryQuery): String =

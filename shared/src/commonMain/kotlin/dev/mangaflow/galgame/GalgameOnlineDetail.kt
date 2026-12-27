@@ -89,7 +89,9 @@ private val galReleaseListSources = setOf(GalSource.CNGAL, GalSource.KUNGAL, Gal
 private val galDetailSources = setOf(GalSource.KUNGAL, GalSource.VNDB, GalSource.YMGAL, GalSource.TWO_D_FAN,
     GalSource.NEXTMOE, GalSource.SHIONLIB, GalSource.TOUCHGAL, GalSource.GALZY, GalSource.BANGUMI, GalSource.CNGAL)
 
-internal data class GalReleasePage(val rows: List<GalOnlineRelease>, val fetchedAt: Long)
+internal data class GalReleasePage(
+    val rows: List<GalOnlineRelease>, val fetchedAt: Long, val page: String, val route: String, val owner: Any,
+)
 internal data class GalSourceIdentity(
     val stageId: String, val vndb: String?, val bangumi: Int?, val page: String,
     val keyword: String, val provider: GalSource?, val owner: Any,
@@ -180,6 +182,7 @@ internal fun GalOnlinePanel(
     val chosen = visitState.choice ?: initial
     val offline = rememberGalOffline(context)
     val foreground = galInForeground()
+    val detailWait = rememberGalSourceLimits(account)[chosen.source]
     val currentSources by rememberUpdatedState(enabledSources)
     val currentActive by rememberUpdatedState(active && foreground)
     if (chosen.source !in enabledSources) {
@@ -218,26 +221,43 @@ internal fun GalOnlinePanel(
                 (chosen.source.kind != GalSourceKind.METADATA || result.pageUrl == chosen.pageUrl && result.matchesCatalogPage()) &&
                 ownsWork()
         try {
+            // A missing work is not a timeout. Keep that distinction across nullable adapters.
+            var replied = false
             val detail = withTimeoutOrNull(24_000L) {
-                loadGalOnlineDetail(context, chosen, account) { partial ->
-                    owner.ensureActive()
-                    if (!refreshing && accepts(partial)) visitState.details = visitState.details + (chosen.stageId to partial)
-                }
+                withGalReadLimit(chosen.source, account) {
+                    loadGalOnlineDetail(context, chosen, account) { partial ->
+                        owner.ensureActive()
+                        if (!refreshing && accepts(partial)) visitState.details = visitState.details + (chosen.stageId to partial)
+                    }
+                }.also { replied = true }
             }
             owner.ensureActive()
+            if (!ownsWork()) return@LaunchedEffect
             if (detail != null && accepts(detail)) {
                 visitState.details = visitState.details + (chosen.stageId to detail)
                 visitState.completed = visitState.completed + chosen.stageId
             } else {
                 detailError = true
-                detailNetworkIssue = detail == null && galOffline(context)
+                detailNetworkIssue = !replied || galOffline(context)
+                detailProblem = when {
+                    !replied -> "读取作品资料超时，请稍后重试。"
+                    detail == null -> "来源未返回当前作品的资料，请在原站核对。"
+                    else -> "返回的作品编号或页面不匹配，已停止更新。"
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             owner.ensureActive()
             detailNetworkIssue = failure.galConnectionFailure()
-            if (ownsWork()) detailProblem = galSourceFailure(failure)
+            if (ownsWork()) {
+                detailProblem = galSourceFailure(failure)
+                if (failure.galAccessDenied()) {
+                    visitState.details = visitState.details - chosen.stageId
+                    visitState.completed = visitState.completed - chosen.stageId
+                    visitState.releases.keys.removeAll { it.substringAfter(':') == chosen.stageId }
+                }
+            }
             detailError = true
         } finally {
             detailLoading = false
@@ -475,7 +495,10 @@ internal fun GalOnlinePanel(
                         if (detailError && chosen.stageId in visitState.details) Text("更新失败，已保留上次读取的资料。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         RecoveryHint(active = offline || detailNetworkIssue)
-                        MotionTextButton(onClick = { detailAttempt++ }, enabled = !detailLoading && !offline && acceptsDetailInput) {
+                        if (detailWait != null && detailWait.label !in detailProblem.orEmpty())
+                            Text(detailWait.label, style = MaterialTheme.typography.bodySmall)
+                        MotionTextButton(onClick = { if (ownsWork() && !chosen.source.paused(account)) detailAttempt++ },
+                            enabled = !detailLoading && !offline && detailWait == null && acceptsDetailInput) {
                             Text(when {
                                 detailLoading -> "正在更新作品资料…"
                                 detailError -> "重新读取作品资料"
@@ -548,7 +571,7 @@ internal fun GalOnlinePanel(
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         key(game.stageId) {
                             GalVersionList(game, library, visitState, checks, recordsById, account,
-                                visible = acceptsDetailInput, offline = offline, catalogIssue = editionCatalog.connectionIssue,
+                                visible = canOpenWork, offline = offline, catalogIssue = editionCatalog.connectionIssue,
                                 ownsPage = { ownsWork() && currentActive && tabName == GalDetailTab.EDITIONS.name &&
                                     entity == null && !showProfile && recordSettled() },
                                 canBind = canWrite && canOpenWork && !needsChoice, canInstall = canSave && canOpenWork,
@@ -575,7 +598,7 @@ internal fun GalOnlinePanel(
                             Text("从其他来源查找版本")
                         }
                     }
-                    GalPatchControls(game.title, game.vndbId, game.aliases, game.bangumiId,
+                    GalPatchControls(game.title, enabledSources, game.vndbId, game.aliases, game.bangumiId,
                         game.pageUrl.takeIf { game.source == GalSource.TWO_D_FAN }, guide?.pageUrl)
                     if (game.source == GalSource.TOUCHGAL) GalTouchGalPatchVersions(game, account, acceptsDetailInput, offline) {
                         ownsWork() && currentActive
@@ -779,6 +802,7 @@ private fun GalSourceChoices(
     val keyword = visit.sourceKeyword?.takeIf { it in names } ?: names.firstOrNull().orEmpty()
     val scope = visit.sourceProvider
     val targets = remember(providers, scope) { providers.filter { scope == null || scope == it } }
+    val paused = rememberGalSourceLimits(account)
     val routes = rememberGalRoutes(context, targets)
     val identity = GalSourceIdentity(anchor.stageId, anchor.vndbId, anchor.bangumiId, anchor.pageUrl, keyword, scope, account)
     val latest by rememberUpdatedState(identity)
@@ -924,7 +948,7 @@ private fun GalSourceChoices(
         }
         if (targets.isEmpty()) Text("原来源已不可用或已列出，请重新选择。", style = MaterialTheme.typography.bodySmall)
         else if (!submitted) MotionButton(onClick = { request(targets) },
-            enabled = active && (!offline || targets.all { it == GalSource.AUTHOR })) { Text("开始查找") }
+            enabled = active && targets.any { it !in paused } && (!offline || targets.all { it == GalSource.AUTHOR })) { Text("开始查找") }
         else MotionTextButton(onClick = {
             pending.clear()
             visit.findingSources = !looking
@@ -937,10 +961,16 @@ private fun GalSourceChoices(
         }
     }
     RecoveryHint(active = offline || looking && results.values.any { it.connectionIssue })
+    for (site in targets) {
+        val wait = paused[site]
+        if (wait != null && (!looking || results[site]?.error == null))
+            Text("${site.title} · ${wait.label}", style = MaterialTheme.typography.bodySmall)
+    }
     if (!looking || targets.isEmpty()) return
     val interrupted = targets.filter { it !in pending && it !in results }
     val failed = results.filter { (provider, result) -> result.error != null && provider !in pending }
-    val retryable = interrupted + failed.filterValues { !it.needsAuthorization && !it.accessDenied }.keys
+    val retryable = (interrupted + failed.filterValues { !it.needsAuthorization && !it.accessDenied }.keys)
+        .filterNot { it in paused }
     val finished = results.keys.count { it !in pending }
     val summary = listOfNotNull(
         if (pending.isNotEmpty() || interrupted.isNotEmpty()) "已返回 $finished / ${targets.size}" else "已返回 $finished 个来源",
@@ -963,11 +993,12 @@ private fun GalSourceChoices(
                 provider in pending -> "核对中…"
                 result.needsAuthorization -> "请到来源设置更新授权"
                 result.accessDenied -> "访问受限"
+                provider in paused -> "等待重试"
                 result.confirmed.isNotEmpty() || result.candidates.isNotEmpty() -> "核对未完成 · 保留条目"
                 else -> "暂未完成"
             }
             SearchProviderLine(provider.title, status, problem,
-                onRetry = if (active && !offline && provider in retryable)
+                onRetry = if (active && !offline && provider !in paused && provider !in pending && !result.needsAuthorization)
                     ({ request(listOf(provider)) }) else null, actionLabel = "重试") {
                 Icon(Icons.Outlined.Language, null, Modifier.size(17.dp), tint = colors.error)
             }
@@ -982,7 +1013,7 @@ private fun GalSourceChoices(
     for (site in interrupted) key(site) {
         val started = site in visit.matchRoutes
         SearchProviderLine(site.title, if (started) "查找已中断" else "尚未查找", null,
-            onRetry = if (active && (!offline || site == GalSource.AUTHOR)) ({ request(listOf(site)) }) else null,
+            onRetry = if (active && site !in paused && (!offline || site == GalSource.AUTHOR)) ({ request(listOf(site)) }) else null,
             actionLabel = if (started) "重试" else "查找") {
             Icon(Icons.Outlined.Language, null, Modifier.size(17.dp))
         }
@@ -1055,24 +1086,30 @@ private fun GalVersionList(
     val downloads = library.downloads
     val scope = rememberCoroutineScope()
     val cacheKey = "${device.name}:${game.stageId}"
-    var releases by remember(visit, cacheKey) { mutableStateOf(visit.releases[cacheKey]?.rows) }
-    var releaseFailed by remember { mutableStateOf(false) }
-    var releaseProblem by remember { mutableStateOf<String?>(null) }
-    var releaseAttempt by remember { mutableStateOf(0) }
-    var releaseSettled by remember(visit, cacheKey, releaseAttempt, account) { mutableStateOf(false) }
-    var releaseNetworkIssue by remember { mutableStateOf(false) }
+    val wait = rememberGalSourceLimits(account)[game.source]
+    val route = rememberGalRoutes(context, listOf(game.source)).getValue(game.source)
+    val session = remember(visit, cacheKey, game.pageUrl, route, account) { Any() }
+    val cached = visit.releases[cacheKey]?.takeIf { it.page == game.pageUrl && it.route == route && it.owner === account }
+    var releases by remember(session) { mutableStateOf(cached?.rows) }
+    var releaseFailed by remember(session) { mutableStateOf(false) }
+    var releaseProblem by remember(session) { mutableStateOf<String?>(null) }
+    var releaseAttempt by remember(session) { mutableStateOf(0) }
+    var releaseSettled by remember(session, releaseAttempt) { mutableStateOf(false) }
+    var releaseNetworkIssue by remember(session) { mutableStateOf(false) }
+    fun currentRelease() = ownsPage() && account === touchGalSessionChanges.value && game.source.routeRevision() == route
     // Resolving a signed link is part of the tap, never queued for a later foreground session.
     // The download centre owns a transfer only after the selected row is still current.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val resolver = key(visible, offline, account, cacheKey, releaseAttempt) { rememberCoroutineScope() }
+    val resolver = key(visible, offline, session, releaseAttempt) { rememberCoroutineScope() }
     var resolving by remember(resolver) { mutableStateOf<String?>(null) }
     var resolved by remember(resolver) { mutableStateOf<Map<String, GalKungalResolved>>(emptyMap()) }
     var resolveFailed by remember(resolver) { mutableStateOf<String?>(null) }
+    var resolveProblem by remember(resolver) { mutableStateOf<String?>(null) }
     var resolveNetworkIssue by remember(resolver) { mutableStateOf(false) }
     val hasList = game.source in galReleaseListSources
-    LaunchedEffect(visit, cacheKey, releaseAttempt, account, visible, offline) {
+    LaunchedEffect(session, releaseAttempt, visible, offline) {
         if (!hasList || !visible || releaseSettled) return@LaunchedEffect
-        val page = visit.releases[cacheKey]
+        val page = cached
         if (releaseAttempt == 0 && page != null && monotonicTimeMillis() - page.fetchedAt in 0L..120_000L) {
             releaseSettled = true
             return@LaunchedEffect
@@ -1086,38 +1123,53 @@ private fun GalVersionList(
             return@LaunchedEffect
         }
         try {
+            var partial: String? = null
+            var partialNetwork = false
             val result = withTimeoutOrNull(14_000L) {
-                when (game.source) {
-                    GalSource.KUNGAL -> loadGalKungalReleases(context, game)
-                    GalSource.GALZY -> loadGalGalzyReleases(context, game)
-                    GalSource.SHIONLIB -> loadGalShionlibReleases(context, game)
-                    GalSource.TOUCHGAL -> loadGalTouchGalReleases(context, game, account)
-                    GalSource.CNGAL -> loadGalChineseReleases(context, game)
-                    else -> emptyList()
+                withGalReadLimit(game.source, account) {
+                    when (game.source) {
+                        GalSource.KUNGAL -> loadGalKungalReleases(context, game) { part, failure ->
+                            partial = "$part · ${galSourceFailure(failure)}"
+                            partialNetwork = failure.galConnectionFailure()
+                        }
+                        GalSource.GALZY -> loadGalGalzyReleases(context, game)
+                        GalSource.SHIONLIB -> loadGalShionlibReleases(context, game)
+                        GalSource.TOUCHGAL -> loadGalTouchGalReleases(context, game, account)
+                        GalSource.CNGAL -> loadGalChineseReleases(context, game)
+                        else -> emptyList()
+                    }
                 }
             }
             currentCoroutineContext().ensureActive()
-            if (account !== touchGalSessionChanges.value) return@LaunchedEffect
+            if (!currentRelease()) return@LaunchedEffect
             if (result == null) {
                 releaseFailed = true
                 releaseNetworkIssue = true
+                releaseProblem = "读取发行版本超时，请检查网络或来源线路。"
             } else {
                 val rows = result.mapNotNull(GalOnlineRelease::forGalDevice)
                 releases = rows
                 visit.releases.remove(cacheKey)
-                visit.releases[cacheKey] = GalReleasePage(rows, monotonicTimeMillis())
-                if (visit.releases.size > 6) visit.releases.remove(visit.releases.keys.first())
+                if (partial == null) {
+                    visit.releases[cacheKey] = GalReleasePage(rows, monotonicTimeMillis(), game.pageUrl, route, account)
+                    if (visit.releases.size > 6) visit.releases.remove(visit.releases.keys.first())
+                } else {
+                    releaseProblem = partial
+                    releaseNetworkIssue = partialNetwork
+                    releaseFailed = true
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
-            if (account !== touchGalSessionChanges.value) return@LaunchedEffect
+            if (!currentRelease()) return@LaunchedEffect
             releaseProblem = galSourceFailure(failure)
             releaseNetworkIssue = failure.galConnectionFailure()
-            if (failure is GalTouchGalAccessDenied) {
+            if (failure.galAccessDenied()) {
                 visit.releases.remove(cacheKey)
                 releases = null
+                resolved = emptyMap()
             }
             releaseFailed = true
         }
@@ -1131,7 +1183,7 @@ private fun GalVersionList(
     }
 
     @Composable
-    fun Actions(label: String, downloadKey: String, password: String?, start: () -> Unit) {
+    fun Actions(label: String, downloadKey: String, password: String?, needsLink: Boolean = false, start: () -> Unit) {
         val state = downloads.gameState(downloadKey)
         if (state != null && (state.work?.let { it.stageId == game.stageId && it.sameGalWork(game) } != true ||
             state.installedGameId?.let { id -> id !in recordsById && library.items?.any { it.id == id } == true } == true)) {
@@ -1145,7 +1197,8 @@ private fun GalVersionList(
         val registered = installed?.takeUnless { mode == GalEntryMode.MISSING }
         val configure = saved?.takeIf { it.folderUri != null && registered == null }
         GalFileActions(label, state, registered, mode, onStart = {
-            if (ownsPage() && downloads.gameState(downloadKey) === state && !galOffline(context) &&
+            if (currentRelease() && (!needsLink || releaseSettled && !game.source.paused(account)) &&
+                downloads.gameState(downloadKey) === state && !galOffline(context) &&
                 lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) start()
         }, onCancel = { downloads.cancel(downloadKey, state) }, onHold = {
             if (state != null) downloads.toggleWaiting(downloadKey, state)
@@ -1157,7 +1210,8 @@ private fun GalVersionList(
                 if (downloads.gameState(downloadKey) === state) onPrepare(downloadKey, entered ?: password, destination)
             }, onPlay = { if (downloads.gameState(downloadKey) === state) onPlay(it) },
             onConfigure = configure?.let { entry -> { if (downloads.gameState(downloadKey) === state) onEdit(entry) } },
-            resolving = resolving == downloadKey, canStart = visible && !offline && resolving == null && downloads.restored)
+            resolving = resolving == downloadKey, canStart = visible && !offline && resolving == null && downloads.restored &&
+                (!needsLink || releaseSettled && wait == null))
     }
 
     val direct = remember(game.directFiles) { game.directFiles.filter(GalDirectDownload::isUsable) }
@@ -1170,9 +1224,11 @@ private fun GalVersionList(
     GalMoreVersions(directLimit, direct.size, "直连资源")
     if (hasList && releases == null && !releaseFailed) Text("正在读取发行版本…")
     releaseProblem?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-    if (releaseFailed) MotionTextButton(onClick = { if (ownsPage()) releaseAttempt++ },
-        enabled = visible && !offline && resolving == null) {
-        Text(if (releases == null) "发行版本暂时无法读取 · 重试" else "更新失败，保留上次的版本 · 重试")
+    if (hasList && wait != null && wait.label !in releaseProblem.orEmpty() && wait.label !in resolveProblem.orEmpty())
+        Text(wait.label, style = MaterialTheme.typography.bodySmall)
+    if (releaseFailed) MotionTextButton(onClick = { if (currentRelease() && !game.source.paused(account)) releaseAttempt++ },
+        enabled = visible && !offline && resolving == null && wait == null) {
+        Text(if (releases.isNullOrEmpty()) "重试发行版本" else "已显示可用版本 · 重新核对")
     }
     if (hasList && !releaseFailed && releases?.isEmpty() == true && direct.isEmpty()) {
         Text("这个来源暂无已确认的 ${device.title} 资源。", style = MaterialTheme.typography.bodySmall)
@@ -1185,32 +1241,37 @@ private fun GalVersionList(
         val downloadKey = resourceId?.let { kungalKey(it, release.kungalKind) } ?: galzyFile?.let(::galzyKey)
         if (downloadKey == null) {
             MotionButton(onClick = {
-                if (ownsPage() && release in releases.orEmpty() && !openWebsite(release.url, release.label))
+                if (currentRelease() && release in releases.orEmpty() && !openWebsite(release.url, release.label))
                     PlatformNotices.show("无法打开发行入口。")
             }) { Text(release.label) }
         } else key(downloadKey) {
             val address = resolved[downloadKey]
-            if (resolveFailed == downloadKey) Text("未取得可用的下载地址，请重新选择此版本。",
+            if (resolveFailed == downloadKey) Text(resolveProblem ?: "未取得可用的下载地址，请重新选择此版本。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             if (address == null || address.download != null || downloads.gameState(downloadKey) != null) {
-                Actions(release.label, downloadKey, address?.archivePassword) {
+                Actions(release.label, downloadKey, address?.archivePassword, needsLink = true) {
                     if (resolving == null && release in releases.orEmpty()) {
                         val expected = downloads.gameState(downloadKey)
                         resolving = downloadKey
+                        resolved = resolved - downloadKey
                         resolveFailed = null
+                        resolveProblem = null
                         resolveNetworkIssue = false
                         resolver.launch {
                             try {
                                 val value = withTimeoutOrNull(16_000L) {
-                                    if (resourceId != null) resolveGalKungalDownload(context, game, resourceId, release.kungalKind)
-                                    else GalKungalResolved(download = galzyFile?.let { resolveGalGalzyDownload(context, it) })
+                                    withGalReadLimit(game.source, account) {
+                                        if (resourceId != null) resolveGalKungalDownload(context, game, resourceId, release.kungalKind)
+                                        else GalKungalResolved(download = galzyFile?.let { resolveGalGalzyDownload(context, it) })
+                                    }
                                 }
                                 currentCoroutineContext().ensureActive()
-                                if (!ownsPage() || resolving != downloadKey || release !in releases.orEmpty() ||
+                                if (!currentRelease() || resolving != downloadKey || release !in releases.orEmpty() ||
                                     downloads.gameState(downloadKey) !== expected || galOffline(context) ||
                                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
                                 if (value == null) {
                                     resolveFailed = downloadKey
+                                    resolveProblem = "取得下载地址超时，未开始下载。"
                                     resolveNetworkIssue = true
                                 } else {
                                     val directFile = value.download?.takeIf(GalDirectDownload::isUsable)
@@ -1225,8 +1286,9 @@ private fun GalVersionList(
                                 throw cancelled
                             } catch (failure: Exception) {
                                 currentCoroutineContext().ensureActive()
-                                if (ownsPage()) {
+                                if (currentRelease() && resolving == downloadKey && release in releases.orEmpty()) {
                                     resolveFailed = downloadKey
+                                    resolveProblem = galSourceFailure(failure)
                                     resolveNetworkIssue = failure.galConnectionFailure()
                                 }
                             } finally {
@@ -1256,13 +1318,14 @@ private fun GalTouchGalPatchVersions(
 ) {
     val context = LocalMangaContext.current
     val openWebsite = LocalGalWebsiteOpener.current
-    var showing by rememberSaveable(game.stageId) { mutableStateOf(false) }
-    var attempt by remember(game.stageId) { mutableStateOf(0) }
-    var patches by remember(game.stageId) { mutableStateOf<List<GalOnlineRelease>?>(null) }
-    var failed by remember(game.stageId, attempt) { mutableStateOf(false) }
-    var issue by remember(game.stageId, attempt) { mutableStateOf<String?>(null) }
-    var connectionIssue by remember(game.stageId, attempt) { mutableStateOf(false) }
-    LaunchedEffect(game.stageId, showing, attempt, visible, offline) {
+    val pause = rememberGalSourceLimits(account)[GalSource.TOUCHGAL]
+    var showing by remember(game.stageId, account) { mutableStateOf(false) }
+    var attempt by remember(game.stageId, account) { mutableStateOf(0) }
+    var patches by remember(game.stageId, account) { mutableStateOf<List<GalOnlineRelease>?>(null) }
+    var failed by remember(game.stageId, attempt, account) { mutableStateOf(false) }
+    var issue by remember(game.stageId, attempt, account) { mutableStateOf<String?>(null) }
+    var connectionIssue by remember(game.stageId, attempt, account) { mutableStateOf(false) }
+    LaunchedEffect(game.stageId, account, showing, attempt, visible, offline) {
         if (!visible || !showing || patches != null || failed) return@LaunchedEffect
         if (offline || galOffline(context)) {
             connectionIssue = true
@@ -1270,13 +1333,15 @@ private fun GalTouchGalPatchVersions(
             return@LaunchedEffect
         }
         try {
-            val result = withTimeoutOrNull(13_000L) { loadGalTouchGalPatchReleases(context, game, account) }
-                ?.mapNotNull(GalOnlineRelease::forGalDevice)
+            val result = withTimeoutOrNull(13_000L) {
+                withGalReadLimit(GalSource.TOUCHGAL, account) { loadGalTouchGalPatchReleases(context, game, account) }
+            }?.mapNotNull(GalOnlineRelease::forGalDevice)
             currentCoroutineContext().ensureActive()
             if (account !== touchGalSessionChanges.value) return@LaunchedEffect
             patches = result
             failed = patches == null
             connectionIssue = failed
+            if (failed) issue = "读取 TouchGal 补丁超时。"
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -1292,7 +1357,8 @@ private fun GalTouchGalPatchVersions(
     when {
         failed -> {
             RecoveryHint(active = connectionIssue || offline)
-            MotionTextButton(onClick = { attempt++ }, enabled = visible && !offline) { Text("TouchGal 补丁暂不可用 · 重试") }
+            MotionTextButton(onClick = { if (ownsPage() && !GalSource.TOUCHGAL.paused(account)) attempt++ },
+                enabled = visible && !offline && pause == null) { Text("重试 TouchGal 补丁") }
         }
         patches == null -> Text("正在读取 TouchGal 补丁…")
         patches.orEmpty().isEmpty() -> Text("TouchGal 暂无此作品的补丁记录。")
@@ -1430,8 +1496,10 @@ private fun GalFileActions(
         }
         GalDownloadPhase.FAILED, null -> {
             if (state != null) GalTransferFailure(state)
+            val waiting = state?.retryWindow.waiting()
             val action = when {
                 resolving -> "获取中"
+                waiting -> "等待重试"
                 state?.interrupted == true -> "重新下载"
                 state != null -> "重试"
                 else -> "下载"
@@ -1439,7 +1507,7 @@ private fun GalFileActions(
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                MotionTextButton(onClick = onStart, enabled = canStart && !resolving,
+                MotionTextButton(onClick = onStart, enabled = canStart && !waiting && !resolving,
                     modifier = Modifier.semantics { contentDescription = "$action · $label" },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text(action) }
             }

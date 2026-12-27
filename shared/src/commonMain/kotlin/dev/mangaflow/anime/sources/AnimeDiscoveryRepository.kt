@@ -229,7 +229,8 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
             val response = try { read() } catch (failure: AnimeSourceException) {
                 // Discovery POSTs are read-only API queries. Never replay writes, schema
                 // failures, access verification, or a server cooldown too long for this fetch.
-                if (networkFailureKind(failure) == NetworkFailureKind.NO_NETWORK) throw failure
+                if (forceRefresh || failure.stopsAutomaticDiscovery ||
+                    networkFailureKind(failure) == NetworkFailureKind.NO_NETWORK) throw failure
                 val wait = discoveryRetryDelay(failure, transientDelay = 450L)
                     ?.takeIf { it <= INLINE_RETRY_BUDGET_MILLIS } ?: throw failure
                 delay(wait)
@@ -551,9 +552,11 @@ class AnimeDiscoveryRepository(private val context: PlatformContext) {
 /** Backoff for the original read, never authorization, route setup, or invalid response data. */
 internal fun discoveryRetryDelay(failure: Exception, transientDelay: Long = 30_000L): Long? {
     val error = failure as? AnimeSourceException ?: return null
-    if (error.retryAfterSeconds > 0) return error.retryAfterSeconds.coerceAtMost(86_400L) * 1_000L
+    if (error.requiresAccessCheck || error.stage == AnimeSourceStage.AUTH || error.stage == AnimeSourceStage.TRACKING)
+        return null
+    error.retryWindowMillis()?.let { return it }
     when (error.httpStatus) {
-        408, 429, 500, 502, 503, 504 -> return transientDelay
+        408, 500, 502, 504 -> return transientDelay
         null -> Unit
         else -> return null
     }

@@ -4,7 +4,7 @@ import com.fleeksoft.ksoup.Ksoup
 import com.fleeksoft.ksoup.nodes.Document
 import com.fleeksoft.ksoup.nodes.Element
 import dev.mangaflow.data.SourceException
-import dev.mangaflow.data.SourceHttp
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
 import dev.mangaflow.net.Request
@@ -12,12 +12,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** ESJ Zone's public book and forum pages. Account and password gates remain with the source. */
-internal class EsjNovelSource : NovelSource {
+internal class EsjNovelSource(policy: ExperiencePolicyStore? = null) : NovelSource {
     override val id = "esjzone"
     override val label = "ESJ Zone"
     override val feeds = setOf(NovelFeed.DISCOVER)
     private val origin = "https://www.esjzone.one/".toHttpUrl()
-    private val http = SourceHttp(sourceId = "novel-$id")
+    private val http = NovelHttp(novelRouteId(id), policy)
     private val bookPath = Regex("^/detail/([0-9]{1,18})[.]html$")
     private val chapterPath = Regex("^/forum/([0-9]{1,18})/([0-9]{1,18})[.]html$")
     private val sourceId = Regex("^[0-9]{1,18}$")
@@ -114,7 +114,7 @@ internal class EsjNovelSource : NovelSource {
         }
         val document = Ksoup.parse(page, url.toString())
         if (document.selectFirst("#challenge-form") != null) {
-            throw NovelAccessException("ESJ Zone 要求在原站完成访问验证。")
+            throw NovelAccessException("ESJ Zone 要求在原站完成访问验证。", providerDenied = true)
         }
         return document
     }

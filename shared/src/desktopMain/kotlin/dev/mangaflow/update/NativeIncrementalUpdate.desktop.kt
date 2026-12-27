@@ -368,7 +368,8 @@ private fun officialConnection(initial: String, route: DownloadRouteSnapshot, by
                 404, 410 -> error("增量文件已不可用（HTTP $code）")
                 else -> throw NativeTransferInterrupted(updateServiceError("GitHub 增量服务", code,
                     connection.getHeaderField("Retry-After"), connection.getHeaderField("X-RateLimit-Remaining"),
-                    connection.getHeaderField("X-RateLimit-Reset")) + "。已核对的文件可复用")
+                    connection.getHeaderField("X-RateLimit-Reset"), serverDate = connection.getHeaderField("Date")) +
+                    "。已核对的文件可复用")
             }
         } catch (failure: IOException) {
             throw NativeTransferInterrupted("增量连接中断，请检查网络后重试", failure)

@@ -11,6 +11,7 @@ import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.net.checkedActive
 import dev.mangaflow.net.identity
 import dev.mangaflow.net.platformHttpClient
+import dev.mangaflow.net.retryAfterMillis
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.randomUuid
 import dev.mangaflow.platform.sha256
@@ -202,7 +203,8 @@ private class GalCloudDav(
         val size = Files.size(source)
         check(size in 1..GAL_CLOUD_ARCHIVE_BYTES) { "存档 ZIP 为空或超过同步上限。" }
         request(target(segments + name), HttpMethod.Put, GalCloudArchiveBody(source, size), immutable = true) { response ->
-            if (response.status.value in 300..499 || response.status.value == 507)
+            // A timeout may have come from a proxy while the origin completed the write.
+            if (response.status.value in 300..499 && response.status.value != 408 || response.status.value == 507)
                 owner.publication.value = GalCloudPublication.NONE
             requireStatus(response, setOf(200, 201, 204))
             published()
@@ -229,6 +231,9 @@ private class GalCloudDav(
         immutable: Boolean = false, consume: suspend (HttpResponse) -> T,
     ): T {
         checkConnection()
+        galCloudLimits[owner.revision]?.let { pause ->
+            throw GalCloudRequestFailure("WebDAV 已暂缓请求。", retryWindow = pause)
+        }
         if (immutable) owner.publication.value = GalCloudPublication.UNCERTAIN
         val result = try {
             client.prepareRequest(address.toString()) {
@@ -248,11 +253,16 @@ private class GalCloudDav(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: GalCloudRequestFailure) {
+            galCloudLimits.record(owner.revision, failure.retryWindow)
             throw failure
         } catch (failure: DownloadRouteException) {
             throw failure
-        } catch (_: Exception) {
-            throw GalCloudRequestFailure("WebDAV 存档传输失败，请检查网络、服务器响应和本机存储空间。")
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            val connection = failure.galConnectionFailure()
+            val reason = if (connection) failure.galNetworkHint() ?: "连接未完成，请检查网络和线路。"
+                else "存档传输失败，请检查服务器响应和本机存储空间。"
+            throw GalCloudRequestFailure("WebDAV $reason", connectionIssue = connection)
         }
         checkConnection()
         return result
@@ -263,16 +273,21 @@ private fun requireStatus(response: HttpResponse, accepted: Set<Int>) {
     val code = response.status.value
     if (code !in accepted) throw GalCloudRequestFailure(when (code) {
         301, 302, 303, 307, 308 -> "WebDAV 地址发生跳转，请在设置里填写最终 HTTPS 地址。"
-        401, 403 -> "WebDAV 账号、密码或存档目录权限不正确。"
+        401 -> "WebDAV 拒绝了当前凭据（HTTP 401），请在设置中核对账号和密码。"
+        403 -> "WebDAV 拒绝本次操作（HTTP 403），请核对存档目录和访问权限。"
         404 -> "WebDAV 目录或所选版本不存在，请检查路径或刷新列表。"
         407 -> "WebDAV 所用代理要求身份验证，请检查网络线路。"
         409 -> "WebDAV 拒绝建立存档目录，请检查远端路径。"
         412 -> "云端版本名已存在，原版本已保留。请重试上传。"
         413 -> "服务器拒绝接收此大小的存档。"
-        423, 429 -> "云端目录已锁定或请求过多，请稍后再试。"
+        408, 504 -> "WebDAV 响应超时（HTTP $code）。"
+        423 -> "云端目录已锁定（HTTP 423），请稍后再试。"
+        429 -> "WebDAV 限制了请求频率（HTTP 429）。"
+        503 -> "WebDAV 服务暂不可用（HTTP 503）。"
         507 -> "WebDAV 存档空间不足。"
         else -> "WebDAV 存档请求失败（HTTP $code）。"
-    }, accessDenied = code == 401 || code == 403)
+    }, accessDenied = code == 401 || code == 403,
+        retryWindow = GalRetryWindow.create(code, retryAfterMillis(response.headers["Retry-After"], serverDate = response.headers["Date"])))
 }
 
 private val galCloudListBody = object : OutgoingContent.ByteArrayContent() {

@@ -8,6 +8,7 @@ import dev.mangaflow.experience.ContentCachePreferences
 import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRoutingSettings
+import dev.mangaflow.net.NetworkFailureKind
 import dev.mangaflow.net.networkFailureKind
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -241,7 +242,7 @@ internal class NovelCatalogue(
             when {
                 source.id in unchanged && (failed != null || page != null) -> null
                 failed != null -> (source to failed.issue.page).takeIf {
-                    failed.issue.automatic && now - failed.failedAt >= retryAfter
+                    failed.issue.automatic && !failed.issue.network && now - failed.failedAt >= retryAfter
                 }
                 page == null -> source to 0
                 // A background first-page update must not collapse a paged visit on return.
@@ -253,13 +254,14 @@ internal class NovelCatalogue(
 
     suspend fun refresh() = supervisorScope {
         if (state.refreshing || state.groups.isEmpty() && requests.isNotEmpty()) return@supervisorScope
-        // Display the last valid rows while the fresh first pages are in flight.
-        // Invalidated requests can neither publish nor remove their replacements.
-        invalidateRequests()
+        // A slow source keeps its pending request. Refreshing all providers is not
+        // permission to repeat an authorization challenge or ignore a server pause.
+        val candidates = sources.filter { it.id !in requests && failures[it.id]?.issue?.automatic != false }
+        if (candidates.isEmpty()) return@supervisorScope
         // A previous response may have reached the page cache while its
         // projection was still in progress. Keep it even if every refresh fails.
         launch { projectRows() }
-        load(sources.map { it to 0 })
+        load(candidates.map { it to 0 })
     }
 
     suspend fun more(manual: Boolean) {
@@ -503,13 +505,17 @@ private fun sourceFailure(id: String, page: Int, failure: Exception, supplementa
     val response = failure as? SourceException
     val status = response?.httpStatus
     val restricted = failure is NovelAccessException || status == 401 || status == 403
-    val limited = status == 209 || status == 210 || status == 429 || (response?.retryAfterSeconds ?: 0L) > 0L
-    val login = id == "wenku8" && (status == 401 ||
-        failure is NovelAccessException && failure.signInRequired)
+    val limited = status == 209 || status == 210 || status == 429 || status == 503 ||
+        (response?.retryAfterSeconds ?: 0L) > 0L
+    val login = failure.needsNovelAccount(id) || id == "wenku8" && status == 401
     val message = when {
-        login -> "请检查文库账号连接，登录后会重新查询此来源。"
+        login -> failure.message?.takeIf { failure is NovelAccessException } ?: "请检查文库账号连接。"
+        status == 401 -> "来源要求登录，请在原站核对账号。"
+        status == 403 -> "来源拒绝访问，请在原站核对权限。"
+        limited -> failure.novelReadMessage("来源限制本次查询。")
         failure is NovelAccessException && failure.signInRequired -> "请前往原站登录后再试。"
         failure is NovelAccessException -> "请前往原站确认访问或验证要求。"
+        networkFailureKind(failure) == NetworkFailureKind.NO_NETWORK -> "设备当前离线，联网后可手动重试。"
         failure is CancellationException && failure !is kotlinx.coroutines.TimeoutCancellationException ->
             "来源查询中断，请重新尝试。"
         else -> searchFailureMessage(failure)
@@ -522,9 +528,7 @@ private fun sourceFailure(id: String, page: Int, failure: Exception, supplementa
     val detail = if (supplemental) "原词没有匹配，分词检索未完成。$message" else message
     return NovelSourceFailure(page, detail, automatic = !restricted && !limited, account = login, reason = reason,
         network = !restricted && !limited && failure.novelConnectionFailure(),
-        retryAt = response?.retryAfterSeconds?.takeIf { it > 0L }?.let {
-            monotonicTimeMillis() + it.coerceAtMost(86_400L) * 1_000L
-        })
+        retryAt = failure.novelRetryAt())
 }
 
 private data class NativeTitle(val name: String, val edition: Set<String>)

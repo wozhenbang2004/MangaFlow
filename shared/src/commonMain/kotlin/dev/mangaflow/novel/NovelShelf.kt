@@ -194,6 +194,9 @@ internal fun NovelShelf(
     }
     val updated = remember(checks) { checks.filterValues { it.updated }.keys }
     val failed = remember(checks) { checks.filterValues { it.problem != null && !it.checking } }
+    val retryCutoff = rememberNovelRetryCutoff(failed) { cutoff ->
+        failed.values.asSequence().mapNotNull { it.retryAt }.filter { it > cutoff }.minOrNull()
+    }
     val remaining = remember(checks) { checks.values.count { it.checking } }
     val lastChecked = remember(library.followHistory) {
         val now = wallTimeMillis()
@@ -311,8 +314,10 @@ internal fun NovelShelf(
     }
     val visible = selected.orEmpty()
     Column(Modifier.fillMaxSize()) {
-        val targets = if (filter != ShelfSection.FAILED) emptyMap() else remember(visible, failed) {
-            visible.mapNotNull { book -> failed[book.key]?.let { book.key to it } }.toMap()
+        val targets = if (filter != ShelfSection.FAILED) emptyMap() else remember(visible, failed, retryCutoff) {
+            visible.mapNotNull { book ->
+                failed[book.key]?.takeIf { it.retryAt == null || it.retryAt <= retryCutoff }?.let { book.key to it }
+            }.toMap()
         }
         NovelShelfControls(sections, filter, counts, order, list, active, backdrop, inset,
             onFilter = { filterName = it.name }, onOrder = { sort = it.name }, onLayout = { list = !list },
@@ -436,6 +441,8 @@ internal fun NovelShelf(
                             val action = when {
                                 unavailable && onRepairLocal != null ->
                                     ActionMenuEntry("重选原件", icon = Icons.Outlined.FileOpen) { onRepairLocal(book.id) }
+                                failure?.retryAt != null && failure.retryAt > retryCutoff ->
+                                    ActionMenuEntry("等待来源", enabled = false) {}
                                 failure != null -> ActionMenuEntry("重试追更", icon = Icons.Outlined.Refresh) {
                                     onRetryFollowing(mapOf(key to failure))
                                 }

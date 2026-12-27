@@ -36,7 +36,14 @@ internal class GalCloudTransfer(val revision: Long, val route: DownloadRouteSnap
 
 /** Only application-authored transport messages may pass through to the UI.
  * Filesystem, server and client failures can contain paths or credentials. */
-internal class GalCloudRequestFailure(message: String, val accessDenied: Boolean = false) : IllegalStateException(message)
+internal class GalCloudRequestFailure(
+    message: String, val accessDenied: Boolean = false, val connectionIssue: Boolean = false,
+    val retryWindow: GalRetryWindow? = null,
+) : IllegalStateException(message)
+
+// The WebDAV profile revision is shared by this profile's saves only. A previous
+// credential's failure must not turn into an error for the newly selected account.
+internal val galCloudLimits = GalReadLimits<Long>()
 
 internal fun galCloudFailure(error: Exception): String {
     if (error is GalPairingChanged) return "配对已在别处更改，请重新读取配对。"
@@ -71,7 +78,8 @@ internal fun defaultGalCloudPairing(game: GalGame): String {
 
 internal fun newGalCloudPairing(): String = secureRandomBytes(32).galCloudHex()
 
-internal fun galCloudGroup(code: String) = sha256(code.encodeToByteArray()).galCloudHex().take(8).uppercase()
+internal fun galCloudGroupKey(code: String) = sha256(code.encodeToByteArray()).galCloudHex()
+internal fun galCloudGroup(code: String) = galCloudGroupKey(code).take(8).uppercase()
 
 // Display only. Equality, duplicate detection and imports always use the full receipt.
 internal fun galCloudVersionLabel(key: String) = "#" + key.take(8).uppercase()

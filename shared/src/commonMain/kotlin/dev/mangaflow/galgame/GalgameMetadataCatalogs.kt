@@ -611,9 +611,10 @@ private suspend fun requestYmgalData(route: DownloadRouteSnapshot, url: HttpUrl)
 
     val code = response.optInt("code", -1)
     if (code == 429) {
-        ymgalCatalog.http.rememberPause(url, 60L)
-        error("月幕 Galgame 请求过于频繁，请稍后重试。")
+        val seconds = ymgalCatalog.http.rememberPause(url, 60L, 429)
+        throw SourceException("月幕 Galgame 请求过于频繁。", httpStatus = 429, retryAfterSeconds = seconds)
     }
+    if (code == 401 || code == 403) throw SourceException("月幕 Galgame 拒绝了本次访问。", httpStatus = code)
     check(response.optBoolean("success") && code == 0) { "月幕 Galgame 未能返回资料。" }
     return response.opt("data")
 }

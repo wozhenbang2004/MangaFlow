@@ -117,8 +117,11 @@ actual class UpdateManager private constructor(private val context: PlatformCont
         if (enabled) check(false)
     }
 
+    internal actual fun checkDelayMillis(forDownload: Boolean): Long =
+        if (platformKind == PlatformKind.IOS || (forDownload && !needsIncrementalPlan)) 0L else foregroundCheck.remainingMillis()
+
     actual fun check(manual: Boolean, onComplete: (() -> Unit)?) {
-        if ((!manual && (!automatic || !foregroundCheck.automaticAllowed())) || job?.isCompleted == false) {
+        if ((!manual && !automatic) || checkDelayMillis(false) > 0L || job?.isCompleted == false) {
             onComplete?.invoke()
             return
         }
@@ -168,7 +171,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                             .filter { !it.optBoolean("draft") && !it.optBoolean("prerelease") }
                             .mapNotNull { json -> windowsInstaller(json, suffixes)?.let { json to it } }
                             .maxByOrNull { (json, _) -> versionOrder(json.optString("tag_name").removePrefix("v")) }
-                            ?: error("近期版本暂未提供 Windows 安装包，请稍后再检查")
+                            ?: throw ReleaseCheckFailure("近期版本暂未提供 Windows 安装包，请稍后再检查")
                     }
                     val (json, asset) = selected
                     releaseMetadata = json.toString()
@@ -262,7 +265,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                     before.release != null -> UpdatePhase.AVAILABLE
                     else -> UpdatePhase.ERROR
                 },
-                    message = failure.message ?: "检查失败，请稍后重试")
+                    message = checkFailureMessage(failure))
             } finally {
                 if (activeClient === taskClient) activeClient = null
                 taskClient?.close()
@@ -282,13 +285,13 @@ actual class UpdateManager private constructor(private val context: PlatformCont
             .header("Accept", "application/vnd.github+json").header("User-Agent", "MangaFlow")
             .header("Cache-Control", "no-cache").build(),
             4L * 1024 * 1024)
-        require(response.isSuccessful) { response.serviceError("GitHub 发布服务", foregroundCheck) }
+        if (!response.isSuccessful) throw ReleaseCheckFailure(response.serviceError("GitHub 发布服务", foregroundCheck))
         return response.text()
     }
 
     private fun NetworkResponse.serviceError(service: String, check: ForegroundUpdateCheck? = null): String =
         updateServiceError(service, code, header("Retry-After"), header("X-RateLimit-Remaining"),
-            header("X-RateLimit-Reset"), check)
+            header("X-RateLimit-Reset"), check, header("Date"))
 
     private fun windowsInstaller(release: JSONObject, suffixes: List<String>): JSONObject? {
         val tag = release.optString("tag_name")
@@ -524,6 +527,22 @@ actual class UpdateManager private constructor(private val context: PlatformCont
     private fun fail(message: String) {
         _state.value = _state.value.copy(phase = if (_state.value.release == null) UpdatePhase.ERROR else UpdatePhase.AVAILABLE,
             interruption = UpdateInterruption.FAILED, message = message)
+    }
+
+    private class ReleaseCheckFailure(val reason: String) : Exception(reason)
+
+    // URLs in Ktor, JSON and filesystem exceptions can include signed asset links or user paths.
+    private fun checkFailureMessage(failure: Exception): String = when (failure) {
+        is ReleaseCheckFailure -> failure.reason
+        is DownloadRouteException, is NativeTransferInterrupted -> failure.message ?: "无法检查更新"
+        else -> when (networkFailureKind(failure)) {
+            NetworkFailureKind.NO_NETWORK -> "设备离线，联网后可重新检查"
+            NetworkFailureKind.TLS -> "无法安全连接更新服务"
+            NetworkFailureKind.DNS, NetworkFailureKind.CONNECTION -> "无法连接更新服务，请检查更新下载线路"
+            NetworkFailureKind.REQUEST_TIMEOUT, NetworkFailureKind.TRANSFER_TIMEOUT,
+            NetworkFailureKind.CONNECT_TIMEOUT, NetworkFailureKind.RESPONSE_TIMEOUT -> "检查更新超时，请稍后重试"
+            null -> "未能核对发布信息，请稍后重试或查看发布记录"
+        }
     }
 
     private class InstallerFailure(val reason: String) : Exception(reason)

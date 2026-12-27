@@ -57,11 +57,18 @@ internal fun networkTlsFailureDetail(failure: Throwable): String? {
     return detail
 }
 
+internal fun httpDateMillis(header: String?): Long? {
+    val value = header?.trim()?.takeIf { it.length in 1..128 } ?: return null
+    return runCatching { value.fromHttpToGmtDate().timestamp }.getOrNull()
+}
+
 /** Retry-After is either a nonnegative number of seconds or an HTTP date. */
-internal fun retryAfterMillis(header: String?, now: Long = wallTimeMillis()): Long? {
+internal fun retryAfterMillis(header: String?, now: Long = wallTimeMillis(), serverDate: String? = null): Long? {
     val value = header?.trim()?.takeIf { it.length in 1..128 } ?: return null
     if (value.all { it in '0'..'9' }) {
         return (value.toLongOrNull() ?: 86_400L).coerceAtMost(86_400L) * 1000L
     }
-    return runCatching { (value.fromHttpToGmtDate().timestamp - now).coerceIn(0L, 86_400_000L) }.getOrNull()
+    // Date and Retry-After describe the same server clock, even if the local wall clock is skewed.
+    val target = httpDateMillis(value) ?: return null
+    return (target - (httpDateMillis(serverDate) ?: now)).coerceIn(0L, 86_400_000L)
 }

@@ -288,15 +288,18 @@ class CopyCommunityRepository(
         val code = envelope.opt("code")?.toString()?.toIntOrNull()
             ?: throw SourceException("$operation 缺少来源状态。", publicUrl)
         if (code != 200) {
-            val message = envelope.text("message").take(240)
-            val retry = if (code == 429) response.retryAfterSeconds.takeIf { it > 0 } ?: 60L
-                else response.retryAfterSeconds
-            if (retry > 0) http.rememberPause(url, retry)
-            throw SourceException(
-                "$operation 来源返回提示（$code）" +
-                    if (message.isNotBlank()) "：$message" else "，请查看原站提示。",
-                publicUrl, retry,
-            )
+            val retry = if (code in setOf(209, 210, 403, 429, 503))
+                http.rememberPause(url, response.retryAfterSeconds, code) else 0L
+            val detail = when (code) {
+                209, 210, 429 -> "来源限制请求"
+                401 -> "请检查登录状态"
+                403 -> "来源拒绝访问"
+                503 -> "来源暂时繁忙"
+                else -> "请查看原站提示"
+            }
+            val wait = if (retry > 0) " ${retry} 秒后可重试。" else ""
+            throw SourceException("$operation $detail（$code）。$wait", publicUrl, retry,
+                httpStatus = code.takeIf { it in 100..599 })
         }
         return envelope.optJSONObject("results")
             ?: throw SourceException("$operation 返回了空数据或不完整的数据结构。", publicUrl)

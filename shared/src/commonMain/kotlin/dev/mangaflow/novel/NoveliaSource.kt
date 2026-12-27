@@ -1,7 +1,7 @@
 package dev.mangaflow.novel
 
 import dev.mangaflow.data.SourceException
-import dev.mangaflow.data.SourceHttp
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
@@ -11,12 +11,12 @@ import kotlinx.coroutines.withContext
 import kotlin.time.Instant
 
 /** Novelia's public ranking and web-novel routes. The live instance may require its own account. */
-internal class NoveliaSource : NovelSource {
+internal class NoveliaSource(policy: ExperiencePolicyStore? = null) : NovelSource {
     override val id = "novelia"
     override val label = "Novelia"
     override val feeds = setOf(NovelFeed.POPULAR)
     private val origin = "https://n.novelia.cc/".toHttpUrl()
-    private val http = SourceHttp(sourceId = "novel-$id")
+    private val http = NovelHttp(novelRouteId(id), policy)
     private val providers = setOf("syosetu", "kakuyomu", "novelup", "hameln", "alphapolis")
     private val remoteId = Regex("^[A-Za-z0-9_-]{1,100}$")
 

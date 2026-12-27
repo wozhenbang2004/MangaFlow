@@ -109,6 +109,7 @@ private suspend fun receiveGamePackage(
             require(url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
                 url.toString().length <= 16_384
             ) { "游戏下载仅支持无内嵌凭据的 HTTPS 地址。" }
+            checkGalPackageRequest(url.host, url.port)
             try {
                 JvmScriptNetwork.checkPublicHost(url)
             } catch (failure: IllegalArgumentException) {
@@ -130,7 +131,7 @@ private suspend fun receiveGamePackage(
                     url = response.header("Location")?.let(url::resolve)
                         ?: error("游戏下载返回了无效的跳转地址。")
                 } else {
-                    check(response.code == 200) { "游戏下载失败，服务器状态为 ${response.code}。" }
+                    checkGalPackageResponse(url.host, url.port, response.code, response.header("Retry-After"), response.header("Date"))
                     check(response.header("Content-Range") == null) { "下载来源返回了不完整的文件。" }
                     response.header("Content-Length")?.let {
                         check(it.toLongOrNull()?.let { size -> size in 1L..GAL_PACKAGE_LIMIT } == true) {

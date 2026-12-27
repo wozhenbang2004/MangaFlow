@@ -221,7 +221,7 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
     }
     if (target != null && hasCards && LocalWindowInfo.current.isWindowFocused) {
         val minimum = with(LocalDensity.current) { 48.dp.roundToPx() }
-        LaunchedEffect(target, scroll, state.items, home, state.categoryError, state.error, state.homeError) {
+        LaunchedEffect(target, scroll, state.items, home, state.categoryError, state.categoryNotice, state.error, state.homeError) {
             fun visible(): Boolean {
                 val layout = scroll.layoutInfo
                 val item = layout.visibleItemsInfo.firstOrNull { it.key == target.itemKey } ?: return false
@@ -231,7 +231,7 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
             withFrameNanos { }
             if (scrolls.returnTargets[retained] !== target) return@LaunchedEffect
             if (!scroll.isScrollInProgress && !visible()) {
-                var prefix = if (state.categoryError == null) 0 else 1
+                var prefix = if (state.categoryError == null && state.categoryNotice == null) 0 else 1
                 val index = if (paged) {
                     if (state.error != null) prefix++
                     state.items.indexOfFirst { target.itemKey == it.sourceId + ":" + it.id }
@@ -263,7 +263,9 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
     }
     val artwork = rememberDiscoveryArtwork(active, scroll)
     val desktop = platformKind == PlatformKind.DESKTOP
-    val paging = active && target == null && state.hasMore && !state.loading && !state.loadingMore && state.error == null &&
+    val checkingFilters = state.categoriesLoading && state.categoryKey != null
+    val canPage = state.hasMore && !state.categoryRefreshFailed && !checkingFilters && state.error == null
+    val paging = active && target == null && canPage && !state.loading && !state.loadingMore &&
         state.moreError == null && state.items.isNotEmpty()
     val pull = rememberBottomPullLoadState(key = scrollKey, enabled = paging && !desktop, loading = state.loadingMore,
         canScrollForward = { scroll.canScrollForward }, onLoadMore = onMore, actionLabel = "加载更多番剧")
@@ -281,7 +283,9 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
             horizontalArrangement = Arrangement.spacedBy(animeDiscoveryGap(columns)), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             if (state.categoryError != null) item(key = "category-error", span = { GridItemSpan(maxLineSpan) }) {
                 AnimeDiscoveryInlineStatus(state.categoryError, { onRetry(AnimeBrowseRetry.CATEGORIES) },
-                    retryLabel = "重试分类")
+                    retryLabel = if (state.categoryRefreshFailed) "重试刷新" else "重试分类", networkRetry = active)
+            } else if (state.categoryNotice != null) item(key = "category-notice", span = { GridItemSpan(maxLineSpan) }) {
+                AnimeDiscoveryInlineStatus(state.categoryNotice)
             }
             if (paged) {
                 if (state.error != null) item(key = "error", span = { GridItemSpan(maxLineSpan) }) {
@@ -289,7 +293,8 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
                         { onRetry(AnimeBrowseRetry.PAGE) }, detail = state.error, networkRetry = active)
                 }
                 if (state.items.isEmpty() && state.error == null && state.categoryError == null) item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
-                    if (state.loading) AnimeDiscoveryLoading("正在载入番剧")
+                    if (checkingFilters) AnimeDiscoveryLoading("正在核对分类和筛选")
+                    else if (state.loading) AnimeDiscoveryLoading("正在载入番剧")
                     else AnimeMessage("没有符合当前条件的番剧",
                         if (state.filters.isEmpty()) null else "可调整当前分类的筛选条件。",
                         action = "清空筛选".takeIf { state.filters.isNotEmpty() }, onAction = onReset)
@@ -299,14 +304,14 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
                     AnimeSourceDiscoveryCard(title, focusFor(key), list = columns == 1,
                         loadArtwork = artwork.shows(key), onOpen = { openCard(title, key) })
                 }
-                if (state.loading && state.items.isNotEmpty()) item(key = "refresh", span = { GridItemSpan(maxLineSpan) }) {
+                if ((state.loading || checkingFilters) && state.items.isNotEmpty()) item(key = "refresh", span = { GridItemSpan(maxLineSpan) }) {
                     AnimeQuietLabel("更新中")
                 }
-                if (state.moreError != null) item(key = "more-error", span = { GridItemSpan(maxLineSpan) }) {
+                if (canPage && state.moreError != null) item(key = "more-error", span = { GridItemSpan(maxLineSpan) }) {
                     AnimeDiscoveryInlineStatus("暂时无法取得更多番剧", { onRetry(AnimeBrowseRetry.MORE) },
                         retryLabel = "重试本页", detail = state.moreError, networkRetry = active)
                 }
-                if (state.hasMore && state.moreError == null) item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
+                if (canPage && state.moreError == null) item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
                     MotionTextButton(onClick = onMore, enabled = paging,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                         if (!desktop && pull.progress > 0f && !state.loadingMore) BottomPullLoadIndicator(pull, Modifier.size(32.dp))

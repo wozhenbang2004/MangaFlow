@@ -243,6 +243,19 @@ def stage() -> None:
     stage_incremental(root / "app" / "MangaFlow", destination, version)
 
 
+def release_summary(tag: str, sha: str, detail: str) -> None:
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return
+    url = f"https://github.com/{PUBLISH_REPOSITORY}"
+    android = int(os.environ["MANGA_ANDROID_RUN_ID"])
+    native = int(os.environ["GITHUB_RUN_ID"])
+    with open(summary, "a", encoding="utf-8") as file:
+        file.write(f"## Kayo {tag} · Windows · `{sha[:12]}`\n\n{detail}\n\n"
+                   f"[Android 发布记录]({url}/actions/runs/{android}) · "
+                   f"[本次 Windows 构建产物]({url}/actions/runs/{native}#artifacts)\n")
+
+
 def wait_for_release(tag: str, sha: str, number: int) -> int | None:
     """Follow the admitted Android run even after another ordinary push to main."""
     # One admitted build may still own the release slot. Each Android job can take 60 min.
@@ -262,6 +275,8 @@ def wait_for_release(tag: str, sha: str, number: int) -> int | None:
         if completed_reads >= 4:
             print(f"::warning::Android run {run_id} ended ({run['conclusion']}) without publishing {tag}. "
                   "Windows installers remain in workflow artifacts.")
+            release_summary(tag, sha, f"**未发布到 Release**。同一提交的 Android 流程已结束"
+                            f"（`{run['conclusion']}`），没有公开对应版本。Windows 安装包保留在本次构建产物中。")
             return None
         time.sleep(min(5 if completed_reads else 30, max(0, deadline - time.monotonic())))
     raise TimeoutError("Android release handoff timed out. Windows installers remain in workflow artifacts.")
@@ -428,6 +443,8 @@ def publish() -> None:
                 uploaded = upload_native_asset(release_id, path, files[path])
                 print(f"Published {uploaded['browser_download_url']}")
     print(f"Confirmed {len(files)} Windows release assets for {tag} at {sha}")
+    release_summary(tag, sha, f"**已发布并核验 {len(files)} 个 Windows 文件** · "
+                    f"[打开对应版本](https://github.com/{PUBLISH_REPOSITORY}/releases/tag/{tag})")
 
 
 

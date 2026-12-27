@@ -223,7 +223,8 @@ private suspend fun <T : Any> readTouchGal(
             else -> TouchGalState.RESPONSE
         }
         request.finish(context, state, ::currentRoute)
-        if (state == TouchGalState.REJECTED || state == TouchGalState.FORBIDDEN) throw GalTouchGalAccessDenied(state)
+        if (state == TouchGalState.REJECTED || state == TouchGalState.FORBIDDEN)
+            throw GalTouchGalAccessDenied(state, failure.galRetryWindow())
         throw failure
     }
     request.finish(context, TouchGalState.ACCEPTED, ::currentRoute)

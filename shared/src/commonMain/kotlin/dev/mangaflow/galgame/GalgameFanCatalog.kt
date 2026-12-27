@@ -1,14 +1,14 @@
 package dev.mangaflow.galgame
 
 import com.fleeksoft.ksoup.Ksoup
+import dev.mangaflow.anime.sources.AnimeSourceStage
+import dev.mangaflow.anime.sources.AnimeVerificationRequired
 import dev.mangaflow.anime.sources.animePublicUrl
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.net.NetworkClient
 import dev.mangaflow.net.Request
-import dev.mangaflow.net.retryAfterMillis
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
@@ -18,7 +18,7 @@ private val galFanSite = animePublicUrl("https://fan2d.top/")
 private val galFanPublicHosts = setOf(galFanSite.host, "2dfan.com", "2dfdf.de", "2dfmax.top", "acgfan.top")
 private val fanSubjectPath = Regex("/subjects/([1-9][0-9]{0,17})/?")
 private val fanCatalog = GalMetadataCatalogNetwork("galgame-2dfan", "2DFan", minGapMillis = 1_000L)
-private var fanRetryAt = 0L // Owned by fanCatalog's request mutex.
+private var fanPause: GalRetryWindow? = null // Owned by fanCatalog's request mutex.
 private val fanCompanyLabels = mapOf("品牌" to "品牌", "开发商" to "开发", "发行商" to "发行", "发行" to "发行", "发行品牌" to "发行")
 private val fanCreditLabels = mapOf("原画" to "原画", "声优" to "声优", "配音" to "声优", "剧本" to "剧本", "脚本" to "剧本",
     "剧本／脚本" to "剧本", "剧本/脚本" to "剧本", "音乐" to "音乐", "歌手" to "演唱")
@@ -54,9 +54,8 @@ internal suspend fun browseGal2DFan(context: PlatformContext, query: String): Li
     val (finalUrl, body) = readGalFanPage(context, search)
     return withContext(Dispatchers.Default) {
         val document = Ksoup.parse(body)
-        check(document.selectFirst("form#challenge-form, script[src*='challenge-platform']") == null) {
-            "2DFan 当前需要从原站完成验证。"
-        }
+        if (document.selectFirst("form#challenge-form, script[src*='challenge-platform']") != null)
+            throw AnimeVerificationRequired("galgame-2dfan", AnimeSourceStage.SEARCH, "2DFan 要求在原站验证。")
         document.select(".subject-card-title a[href]").asSequence().mapNotNull { element ->
             val title = element.text().trim().take(200).takeIf(String::isNotEmpty) ?: return@mapNotNull null
             val link = finalUrl.resolve(element.attr("href"))?.takeIf(::isGalFanUrl) ?: return@mapNotNull null
@@ -72,9 +71,8 @@ internal suspend fun loadGal2DFanDetail(context: PlatformContext, game: GalOnlin
     val (finalUrl, body) = readGalFanPage(context, animePublicUrl(page))
     return withContext(Dispatchers.Default) {
         val document = Ksoup.parse(body)
-        check(document.selectFirst("form#challenge-form, script[src*='challenge-platform']") == null) {
-            "2DFan 当前需要从原站完成验证。"
-        }
+        if (document.selectFirst("form#challenge-form, script[src*='challenge-platform']") != null)
+            throw AnimeVerificationRequired("galgame-2dfan", AnimeSourceStage.METADATA, "2DFan 要求在原站验证。")
         val story = document.selectFirst(".intro-content, .subject-description")
         val metadata = document.selectFirst(".subject-meta-list")
         check(story != null || metadata != null || document.selectFirst(".subject-cover") != null) {
@@ -191,7 +189,7 @@ private fun fanGame(id: String, host: String, title: String): GalOnlineGame = Ga
 
 internal suspend fun readGalFanPage(context: PlatformContext, page: HttpUrl): Pair<HttpUrl, String> = fanCatalog.read(context) { route ->
     require(isGalFanUrl(page)) { "2DFan 页面地址无效。" }
-    check(monotonicTimeMillis() >= fanRetryAt) { "2DFan 请求过于频繁，请稍后重试。" }
+    fanPause?.takeIf { it.active }?.let { throw GalHttpFailure(it.code, it) }
     val client = NetworkClient(route = route, connectTimeoutMillis = 7_000L, callTimeoutMillis = 10_000L)
     try {
         var url = page
@@ -200,6 +198,7 @@ internal suspend fun readGalFanPage(context: PlatformContext, page: HttpUrl): Pa
                 .header("User-Agent", "MangaFlow/1.0 (+https://github.com/wozhenbang2004/MangaFlow)").build()
             val response = client.execute(request, maximumBytes = 2L * 1024L * 1024L)
             when (response.code) {
+                209, 210 -> throw galHttpFailure(response.code, response.header("Retry-After"), response.header("Date"))
                 in 200..299 -> return@read url to response.text()
                 301, 302, 303, 307, 308 -> {
                     val destination = response.header("Location")?.let(url::resolve)?.takeIf(::isGalFanUrl)
@@ -210,12 +209,11 @@ internal suspend fun readGalFanPage(context: PlatformContext, page: HttpUrl): Pa
                     }
                     url = destination
                 }
-                429 -> {
-                    fanRetryAt = monotonicTimeMillis() + (retryAfterMillis(response.header("Retry-After")) ?: 60_000L)
-                    error("2DFan 请求过于频繁，请稍后重试。")
+                else -> {
+                    val failure = galHttpFailure(response.code, response.header("Retry-After"), response.header("Date"))
+                    fanPause = failure.window
+                    throw failure
                 }
-                401, 403 -> error("2DFan 当前需要从原站访问。")
-                else -> error("2DFan 暂时不可用（HTTP ${response.code}）。")
             }
         }
         error("2DFan 镜像跳转暂不可用。")

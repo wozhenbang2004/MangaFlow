@@ -17,7 +17,10 @@ internal enum class NovelTransferIssue(val label: String) {
     CONFLICT("同号章节的地址已变化，请移除任务后核对原件"),
     CHANGED("账号或线路已变化，请核对后重试"),
     LOGIN("请先在账号中心重新登录，再重试下载"),
+    WEBSITE_LOGIN("来源要求登录，请先在原站核对账号"),
     DENIED("来源限制访问，请先核对阅读权限"),
+    HELD("同一来源受限，本章未请求，核对后可手动重试"),
+    IMAGE_DENIED("插图服务器拒绝访问，未替换已下载的副本"),
     BUSY("来源繁忙或限制请求，请稍后重试"),
     NETWORK("连接中断，请检查网络后重试"),
     SOURCE("未取得正文，请在目录核对章节"),
@@ -62,9 +65,11 @@ internal class NovelChapterTransfer(
     fun issue(failure: Throwable): NovelTransferIssue = when {
         failure is NovelDownloadConflict -> NovelTransferIssue.CONFLICT
         failure is NovelTransferChanged || failure is DownloadRouteException -> NovelTransferIssue.CHANGED
-        failure is NovelAccessException ->
-            if (failure.signInRequired) NovelTransferIssue.LOGIN else NovelTransferIssue.DENIED
-        failure is SourceException && failure.httpStatus == 401 -> NovelTransferIssue.LOGIN
+        operation == NovelTransferIssue.IMAGE && failure is SourceException &&
+            (failure.httpStatus == 401 || failure.httpStatus == 403) -> NovelTransferIssue.IMAGE_DENIED
+        failure is NovelAccessException && failure.signInRequired || failure is SourceException && failure.httpStatus == 401 ->
+            if (sourceId == "wenku8") NovelTransferIssue.LOGIN else NovelTransferIssue.WEBSITE_LOGIN
+        failure is NovelAccessException -> NovelTransferIssue.DENIED
         failure is SourceException && failure.httpStatus == 403 -> NovelTransferIssue.DENIED
         failure is SourceException && (failure.httpStatus == 209 || failure.httpStatus == 210 ||
             failure.httpStatus == 429 || failure.httpStatus == 503 ||
@@ -72,6 +77,19 @@ internal class NovelChapterTransfer(
         failure.novelConnectionFailure() -> NovelTransferIssue.NETWORK
         failure is CancellationException -> NovelTransferIssue.INTERRUPTED
         else -> operation
+    }
+
+    /** Do not walk the entire provider after a sign-in wall. A locked chapter and
+     * a public illustration host say nothing about permissions on other chapters.
+     * HTTP 429/503 already defer the background lane through admission. */
+    fun holdReason(failure: Throwable): NovelTransferIssue? = when {
+        failure is NovelTransferChanged || failure is DownloadRouteException -> NovelTransferIssue.CHANGED
+        operation == NovelTransferIssue.IMAGE -> null
+        failure is NovelAccessException && failure.providerDenied -> NovelTransferIssue.HELD
+        failure is SourceException && failure.httpStatus != 429 && failure.httpStatus != 503 &&
+            (failure.httpStatus == 401 || failure.httpStatus == 403 || failure.httpStatus == 209 ||
+                failure.httpStatus == 210 || failure.retryAfterSeconds > 0L) -> NovelTransferIssue.HELD
+        else -> null
     }
 
     suspend fun body(read: suspend () -> NovelDocument): NovelDocument {
@@ -114,9 +132,9 @@ internal class NovelChapterTransfer(
             } catch (deferred: ExperienceAdmissionDeferred) {
                 throw deferred
             } catch (failure: Exception) {
-                // Respect the server window for subsequent chapters as well.
-                // A local cooldown exception carries no response status.
-                if (failure is SourceException && (failure.httpStatus == 429 || failure.httpStatus == 503)) {
+                // NovelHttp reports body requests. Illustrations use a public-only transport.
+                if (operation == NovelTransferIssue.IMAGE && failure is SourceException &&
+                    (failure.httpStatus == 429 || failure.httpStatus == 503)) {
                     experience.recordTransfer(novelRouteId(sourceId), failure.httpStatus, bytes = 0L, elapsed = 0L,
                         retryAfter = failure.retryAfterSeconds.takeIf { it > 0L }?.toString(), failed = true)
                 }

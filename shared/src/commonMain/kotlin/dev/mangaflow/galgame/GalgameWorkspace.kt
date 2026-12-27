@@ -1579,6 +1579,7 @@ internal fun GalgameWorkspace(
                 waitingLabel != null -> "${sourceList.size - pending.size}/${sourceList.size} · $waitingLabel"
                 pending.isNotEmpty() -> "已响应 ${sourceList.size - pending.size} / ${sourceList.size}" +
                     if (failedCount > 0) " · $failedCount 异常" else ""
+                results.paused.isNotEmpty() -> "${results.paused.size} 个来源等待重试"
                 retainedCount > 0 -> "$failedCount 异常 · 已保留结果"
                 failedCount > 0 -> "$failedCount 个来源异常"
                 unsupported > 0 && queryText.isNotEmpty() -> "${sourceList.size} 已查 · $unsupported 跳过"
@@ -1587,7 +1588,7 @@ internal fun GalgameWorkspace(
             onRefreshSources = when {
                 !discover || drafting || results.offline -> null
                 retryCount > 0 -> ({ retryDiscover(failuresOnly = true) })
-                pending.isEmpty() && failedCount == 0 && feeds.isNotEmpty() -> ({ retryDiscover() })
+                pending.isEmpty() && failedCount == 0 && feeds.keys.any(results::bulkEligible) -> ({ retryDiscover() })
                 else -> null
             },
             onExpandSearch = if (canExpandSearch) ({ chooseScope("all") }) else null,
@@ -2499,7 +2500,7 @@ private fun GalgameEditor(
                     aliases = normalizedGalAliases(draft.aliases + match.lookupNames()
                         .filterNot { it.equals(draft.title.trim(), ignoreCase = true) })))
             }
-            GalPatchControls(draft.title, draft.vndbId, draft.aliases, draft.bangumiId,
+            GalPatchControls(draft.title, enabledSources, draft.vndbId, draft.aliases, draft.bangumiId,
                 draft.game.catalogReference?.takeIf { it.source == GalSource.TWO_D_FAN }?.page
                     ?: draft.game.onlinePage.takeIf { draft.game.onlineSource == GalSource.TWO_D_FAN },
                 draft.game.onlinePage.takeIf { draft.game.onlineSource == GalSource.KUNGAL })

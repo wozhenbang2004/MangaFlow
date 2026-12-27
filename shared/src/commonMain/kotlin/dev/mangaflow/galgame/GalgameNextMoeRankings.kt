@@ -185,9 +185,10 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     var settled by remember(query) { mutableStateOf<GalRankRequest?>(null) }
     val offline = rememberGalOffline(context)
     val foreground = galInForeground()
+    val pause = rememberGalSourceLimits(touchGalSessionChanges.value)[GalSource.NEXTMOE]
 
     fun fetch(cursor: String?) {
-        if (loading) return
+        if (loading || !foreground || offline || GalSource.NEXTMOE.paused(touchGalSessionChanges.value)) return
         loading = true
         request = GalRankRequest(cursor, request.revision + 1)
     }
@@ -208,7 +209,7 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
                 return@LaunchedEffect
             }
             val cursor = fetching.cursor
-            val ready = loadGalNextMoeRankPage(context, query, cursor)
+            val ready = withGalReadLimit(GalSource.NEXTMOE) { loadGalNextMoeRankPage(context, query, cursor) }
             currentCoroutineContext().ensureActive()
             val previous = ranks.takeIf { cursor != null }
             val lastRank = previous?.rows?.lastOrNull()?.rank
@@ -336,12 +337,14 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
                     Text(problem, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     RecoveryHint(active = connectionIssue || offline)
                     MotionTextButton(onClick = { fetch(if (restart) null else request.cursor) },
-                        enabled = foreground && !loading && !offline) {
+                        enabled = foreground && !loading && !offline && pause == null) {
                         Text(if (restart) "更新榜单" else "重试")
                     }
                 }
                 if (!loading && failure == null) page?.nextCursor?.let { next ->
-                    MotionTextButton(onClick = { fetch(next) }, modifier = Modifier.fillMaxWidth()) { Text("加载更多") }
+                    pause?.let { Text(it.label, style = MaterialTheme.typography.bodySmall) }
+                    MotionTextButton(onClick = { fetch(next) }, modifier = Modifier.fillMaxWidth(),
+                        enabled = foreground && !offline && pause == null) { Text("加载更多") }
                 }
             }
         }

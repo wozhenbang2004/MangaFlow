@@ -201,7 +201,8 @@ internal suspend fun resolveGalGalzyDownload(context: PlatformContext, file: Gal
         }
     } catch (cancel: CancellationException) {
         throw cancel
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
+        if (failure.galStatus() != null || failure.galConnectionFailure()) throw failure
         // The caller can offer the work's canonical page if the same-origin
         // public button is unavailable to an external client.
         null
@@ -264,13 +265,8 @@ private suspend fun galzyJson(client: NetworkClient, url: HttpUrl, payload: JSON
     val request = Request.Builder().url(url).header("Accept", "application/json")
     if (payload != null) request.post(payload.toString().toRequestBody("application/json".toMediaType()))
     val response = client.execute(request.build(), maximumBytes = 2L * 1024 * 1024)
-    check(response.isSuccessful) {
-        when (response.code) {
-            403 -> "GalZY 当前要求通过原站访问。"
-            429 -> "GalZY 请求过于频繁，请稍后重试。"
-            else -> "GalZY 未能加载（HTTP ${response.code}）。"
-        }
-    }
+    if (!response.isSuccessful || response.code in 209..210)
+        throw galHttpFailure(response.code, response.header("Retry-After"), response.header("Date"))
     return withContext(Dispatchers.Default) { JSONObject(response.text()) }
 }
 

@@ -23,6 +23,7 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 
 private val kunWallCursor = Regex("cur_[A-Za-z0-9_-]{1,508}")
 private const val KUN_WALL_MASK = "███"
@@ -78,18 +79,27 @@ private fun GalKungalWallPanel(wall: GalKungalWall) {
     var next by remember(wall) { mutableStateOf<String?>(null) }
     var attempt by remember(wall) { mutableStateOf(0) }
     var loading by remember(wall) { mutableStateOf(true) }
-    var failed by remember(wall) { mutableStateOf(false) }
-    LaunchedEffect(context, wall, requested, attempt) {
+    var issue by remember(wall) { mutableStateOf<GalCommunityIssue?>(null) }
+    val foreground = galInForeground()
+    LaunchedEffect(context, wall, requested, attempt, foreground) {
+        if (!loading || !foreground) return@LaunchedEffect
+        if (galOffline(context)) {
+            issue = GalCommunityIssue("尚未联网读取本页讨论。", true)
+            loading = false
+            return@LaunchedEffect
+        }
         val cursor = requested
         try {
-            val result = loadKungalWall(context, wall, cursor)
+            val result = withGalReadLimit(GalSource.KUNGAL) { loadKungalWall(context, wall, cursor) }
+            ensureActive()
             posts = (posts + result.posts).distinctBy(GalKungalWallPost::id)
             if (cursor != null) visited = visited + cursor
             next = result.next?.takeUnless { it in visited }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            failed = true
+        } catch (failure: Exception) {
+            ensureActive()
+            issue = GalCommunityIssue(galSourceFailure(failure), failure.galConnectionFailure())
         }
         loading = false
     }
@@ -103,17 +113,18 @@ private fun GalKungalWallPanel(wall: GalKungalWall) {
             }
         }
         val nextPage = next
+        val problem = issue
         when {
             loading -> Text("正在读取讨论…", style = MaterialTheme.typography.bodySmall)
-            failed -> GalKungalCommunityRetry("暂时无法读取讨论。") {
-                failed = false
+            problem != null -> GalKungalCommunityRetry(problem) {
+                issue = null
                 loading = true
                 attempt++
             }
             nextPage != null -> MotionTextButton(onClick = { loading = true; requested = nextPage }) { Text("更多讨论") }
             posts.isEmpty() -> Text("暂无公开讨论。", style = MaterialTheme.typography.bodySmall)
         }
-        if (!loading && (failed || wall.kind == GalKungalWallKind.WORK)) {
+        if (!loading && (problem != null || wall.kind == GalKungalWallKind.WORK)) {
             GalKungalCommunityLink(wall.original(), "在鲲 Galgame 查看讨论")
         }
     }

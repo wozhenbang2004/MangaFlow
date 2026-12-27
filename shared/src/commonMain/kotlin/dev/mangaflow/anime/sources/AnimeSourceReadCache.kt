@@ -23,7 +23,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal val AnimeSourceException.stopsAutomaticDiscovery: Boolean
-    get() = retryAfterSeconds > 0 || httpStatus == 401 || httpStatus == 403 || httpStatus == 429
+    get() = requiresAccessCheck || stage == AnimeSourceStage.AUTH || retryAfterSeconds > 0 ||
+        httpStatus == 429 || httpStatus == 503
 
 /** Reuse raw source evidence only. Media resolution and parser authorization remain provider-owned. */
 internal class AnimeSourceReadCache(
@@ -33,7 +34,7 @@ internal class AnimeSourceReadCache(
     private val metadata = AnimeMetadataCache.get(context)
     private val library by lazy { AnimeLibraryStore.get(context) }
     private val laneLock = SynchronizedObject()
-    private class SourceLane(val mutex: Mutex = Mutex(), var retryAt: Long = 0L)
+    private class SourceLane(val mutex: Mutex = Mutex(), var pause: AnimeReadPause? = null, var revision: String? = null)
     private val sourceLanes = mutableMapOf<String, SourceLane>()
     val restoreEpoch get() = library.state.value.restoreEpoch
     private val diskCatalogues = AnimeSourceCatalogueCache(metadata)
@@ -60,25 +61,31 @@ internal class AnimeSourceReadCache(
 
     // Only actual network reads occupy the provider lane. Cache hits and callers
     // joining an identical read do not consume permits, and playback never enters it.
-    private suspend fun <T> fetch(owner: Owner, request: suspend () -> T): T {
+    private suspend fun <T> fetch(owner: Owner, stage: AnimeSourceStage, request: suspend () -> T): T {
         val lane = synchronized(laneLock) { sourceLanes.getOrPut(owner.sourceId) { SourceLane() } }
         return lane.mutex.withLock {
             checkCurrent(owner)
-            val remaining = lane.retryAt - monotonicTimeMillis()
-            if (remaining > 0L) throw AnimeSourceException(owner.sourceId, AnimeSourceStage.SEARCH,
-                "来源暂时繁忙，请稍后再试。", retryAfterSeconds = (remaining + 999) / 1000)
+            // The provider lane is revision-owned. The HTTP origin's own deadline
+            // still applies independently across route, library and cache changes.
+            lane.pause?.let { pause ->
+                val now = monotonicTimeMillis()
+                if (lane.revision == owner.revision && pause.until > now)
+                    throw pause.failure(owner.sourceId, stage, now)
+                lane.pause = null
+            }
             try {
                 request().also { checkCurrent(owner) }
             } catch (failure: AnimeSourceException) {
-                val wait = failure.retryAfterSeconds.takeIf { it > 0L } ?: 60L.takeIf { failure.httpStatus == 429 }
-                if (wait != null) lane.retryAt = monotonicTimeMillis() + wait.coerceAtMost(86_400L) * 1000
+                checkCurrent(owner)
+                lane.revision = owner.revision
+                lane.pause = failure.readPause()
                 throw failure
             }
         }
     }
 
     suspend fun latest(provider: AnimeProvider, page: Int): List<AnimeSourceTitle> = withContext(Dispatchers.Default) {
-        fetch(owner(provider)) { provider.latest(page) }
+        fetch(owner(provider), AnimeSourceStage.CATALOG) { provider.latest(page) }
     }
 
     suspend fun search(provider: AnimeProvider, query: String, page: Int,
@@ -88,7 +95,7 @@ internal class AnimeSourceReadCache(
             // An empty response can be transient. Share it with concurrent readers only.
             if (rows.isEmpty()) null else rows.sumOf(::titleBytes)
         }, onCached) {
-            fetch(key.owner) {
+            fetch(key.owner, AnimeSourceStage.SEARCH) {
                 withTimeoutOrNull(timeoutMillis) { provider.search(query, page) }
                     ?: throw ReadTimeout(timeoutMillis, "来源搜索超时，请重试。")
             }.also { rows ->
@@ -123,7 +130,7 @@ internal class AnimeSourceReadCache(
                         episode.group.length + episode.edition.length + (episode.playbackData?.length ?: 0))
                 }
         }) {
-            fetch(owner) {
+            fetch(owner, AnimeSourceStage.CATALOG) {
                 withTimeoutOrNull(15_000L) { provider.catalog(requested) }
                     ?: throw ReadTimeout(15_000L, "来源目录读取超时，请重试。")
             }.also { catalog ->

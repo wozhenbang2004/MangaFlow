@@ -245,6 +245,7 @@ internal fun NovelDetailPane(
     sourceLabel: (String) -> String = { it },
     onRetryVolume: (() -> Unit)? = null,
     retryLabel: String? = "重试",
+    retryAt: Long? = null,
     downloadErrors: Map<String, String> = emptyMap(),
     onDownloadVolume: ((List<NovelChapter>) -> Unit)? = null,
     remoteFavorite: Boolean? = null,
@@ -733,14 +734,17 @@ internal fun NovelDetailPane(
                     color = if (refreshError == null) DetailSecondary else MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall)
                 RecoveryHint(active && (networkFailure || offlineDirectory))
-                if (onRetryDirectory != null && retryLabel != null)
-                    MotionTextButton(onRetryDirectory, enabled = active) {
+                if (onRetryDirectory != null && retryLabel != null) {
+                    val waiting = rememberNovelRetryTime(retryAt)
+                    MotionTextButton(onRetryDirectory, enabled = active && waiting == null) {
                         Text(when {
+                            waiting != null -> "$waiting 后可重试"
                             archiveMode -> "查看完整目录"
-                            offlineDirectory -> "重试完整目录"
+                            offlineDirectory && retryLabel == "重试" -> "重试完整目录"
                             else -> retryLabel
                         })
                     }
+                }
             }
             if (onViewDownloads != null && chapterError == null)
                 MotionTextButton(onViewDownloads, enabled = active) { Text("本版已下载 · $archiveCount 章") }
@@ -962,6 +966,7 @@ internal fun NovelDetailPane(
                                                     chapterError, active && networkFailure,
                                                     retryLabel?.takeIf { retry != null }, { if (active) retry?.invoke() },
                                                     archiveCount, onViewDownloads?.takeIf { active },
+                                                    retryAt = retryAt,
                                                 )
                                             }
                                         }

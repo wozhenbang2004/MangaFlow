@@ -1,6 +1,6 @@
 package dev.mangaflow.data
 
-import dev.mangaflow.json.JSONObject
+import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRouteMode
@@ -11,13 +11,15 @@ import dev.mangaflow.net.NetworkTransferObservation
 import dev.mangaflow.net.Request
 import dev.mangaflow.net.retryAfterMillis
 import dev.mangaflow.platform.ConcurrentMap
-import dev.mangaflow.platform.wallTimeMillis
+import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.withPermit
 import kotlin.math.ceil
+
+internal data class SourceCooldown(val deadline: Long, val status: Int)
 
 internal data class SourceResponse(val text: String, val retryAfterSeconds: Long, val statusCode: Int = 200)
 
@@ -26,7 +28,7 @@ internal fun sourceClient(http1Only: Boolean = false): NetworkClient = NetworkCl
 
 internal class SourceHttp(
     client: NetworkClient? = null,
-    private val pauses: ConcurrentMap<String, Long> = sharedPauses,
+    private val pauses: ConcurrentMap<String, SourceCooldown> = sharedPauses,
     private val sourceId: String? = null,
     private val http1Only: Boolean = false,
 ) {
@@ -39,23 +41,56 @@ internal class SourceHttp(
     }
     companion object {
         const val MAX_TEXT_BYTES = 8L * 1024 * 1024
-        private val sharedPauses = ConcurrentMap<String, Long>()
+        private val sharedPauses = ConcurrentMap<String, SourceCooldown>()
         private val ACCOUNT_ERROR_CODES = setOf(209, 210, 400, 401, 403, 422, 429)
+
+        /** Keep API status and deadline in a single atomic entry, without paths or request credentials. */
+        private fun record(
+            map: ConcurrentMap<String, SourceCooldown>, url: HttpUrl, status: Int, seconds: Long,
+        ): Long {
+            val delay = seconds.takeIf { it > 0 } ?: when (status) {
+                209, 429 -> 60L
+                503 -> 30L
+                else -> return 0L
+            }
+            val now = monotonicTimeMillis()
+            val incoming = SourceCooldown(now + delay.coerceAtMost(86_400L) * 1000L, status)
+            val effective = map.merge(url.origin(), incoming) { current, next ->
+                if (current.deadline > next.deadline) current else next
+            }
+            return (effective.deadline - now + 999L) / 1000L
+        }
+
+        fun deferRequests(url: String, status: Int, seconds: Long) {
+            val target = url.toHttpUrlOrNull() ?: return
+            record(sharedPauses, target, status, seconds)
+        }
+
+        private fun HttpUrl.origin() = "$scheme://$host:$port"
     }
-    fun rememberPause(url: HttpUrl, seconds: Long) {
-        if (seconds <= 0) return
-        val until = wallTimeMillis() + seconds.coerceAtMost(86_400) * 1_000
-        pauses.merge(url.origin(), until) { current, incoming -> maxOf(current, incoming) }
-    }
+
+    fun rememberPause(url: HttpUrl, seconds: Long, status: Int = 429) = record(pauses, url, status, seconds)
+
     suspend fun request(request: Request, operation: String, publicUrl: String = "", readAccountErrors: Boolean = false,
         pinnedRoute: DownloadRouteSnapshot? = null, maximumBytes: Long = MAX_TEXT_BYTES,
         decodeText: ((ByteArray) -> String)? = null,
         onTransfer: ((NetworkTransferObservation) -> Unit)? = null,
     ): SourceResponse {
-        val remaining = pauses[request.url.origin()]?.minus(wallTimeMillis()) ?: 0
-        if (remaining > 0) {
-            val seconds = ceil(remaining / 1000.0).toLong()
-            throw SourceException("$operation 暂时受限，请在 ${seconds} 秒后重试。", publicUrl, seconds)
+        val origin = request.url.origin()
+        pauses[origin]?.let { pause ->
+            val remaining = pause.deadline - monotonicTimeMillis()
+            if (remaining > 0) {
+                val seconds = (remaining + 999L) / 1000L
+                val action = when (pause.status) {
+                    403 -> "来源拒绝访问"
+                    503 -> "来源暂时繁忙"
+                    408, 500, 502, 504 -> "来源暂时不可用"
+                    else -> "来源暂时限制请求"
+                }
+                throw SourceException("$operation $action（${pause.status}），${seconds} 秒后可重试。",
+                    publicUrl, seconds, httpStatus = pause.status)
+            }
+            pauses.remove(origin, pause)
         }
         val frozen = if (pinnedRoute == null) currentCoroutineContext()[ChapterDownloadTransport] else null
         val route = pinnedRoute ?: if (frozen == null) {
@@ -79,33 +114,26 @@ internal class SourceHttp(
             owned?.close()
         }
         if (response.isSuccessful) frozen?.onProbeResponse?.invoke()
-        val retry = retryAfterMillis(response.header("Retry-After"))?.let { ceil(it / 1000.0).toLong() }
-            ?: when (response.code) { 429 -> 60L; 503 -> 30L; else -> 0L }
-        when (response.code) {
-            503 -> {
-                rememberPause(request.url, retry)
-                throw SourceException("$operation 来源暂时繁忙，请稍后重试。", publicUrl, retry, httpStatus = 503)
-            }
-            209, 210, 429 -> {
-                rememberPause(request.url, retry)
-                if (!readAccountErrors) {
-                    val reason = runCatching {
-                        val text = response.bytes.take(4096).toByteArray().decodeToString()
-                        (JSONObject(text).opt("message") as? String)?.trim()?.take(240)
-                    }.getOrNull()?.takeIf { it.isNotBlank() }
-                    throw SourceException("$operation 来源返回提示（${response.code}）" +
-                        (reason?.let { "：$it" } ?: "，请稍后重试或查看原站提示。") +
-                        (if (retry > 0) " ${retry} 秒后可重试。" else ""), publicUrl, retry, httpStatus = response.code)
-                }
-            }
-            401, 403 -> if (!readAccountErrors) throw SourceException("$operation 被来源拒绝，请查看原站访问提示。", publicUrl, httpStatus = response.code)
+        val supplied = retryAfterMillis(response.header("Retry-After"), serverDate = response.header("Date"))
+            ?.let { ceil(it / 1000.0).toLong() } ?: 0L
+        val status = response.code
+        val retry = when (status) {
+            209, 210, 403, 408, 429, 500, 502, 503, 504 -> rememberPause(request.url, supplied, status)
+            else -> supplied
         }
-        if (!response.isSuccessful && !(readAccountErrors && response.code in ACCOUNT_ERROR_CODES)) {
-            throw SourceException("$operation 暂时不可用（HTTP ${response.code}）。", publicUrl, httpStatus = response.code)
+        val wait = if (retry > 0) " ${retry} 秒后可重试。" else ""
+        val accountPayload = readAccountErrors && status in ACCOUNT_ERROR_CODES && response.bytes.isNotEmpty()
+        if (!accountPayload) {
+            val detail = when (status) {
+                503 -> "来源暂时繁忙（503）。"
+                209, 210, 429 -> "来源暂时限制请求（$status），请查看原站提示。"
+                401 -> "来源需要登录（401），请检查账号状态。"
+                403 -> "来源拒绝访问（403），请查看原站访问提示。"
+                else -> if (!response.isSuccessful) "暂时不可用（HTTP $status）。" else null
+            }
+            if (detail != null) throw SourceException("$operation $detail$wait", publicUrl, retry, httpStatus = status)
         }
-        if (response.bytes.isEmpty()) throw SourceException("$operation 返回了空响应。", publicUrl,
-            httpStatus = response.code.takeIf { readAccountErrors && it == 401 })
+        if (response.bytes.isEmpty()) throw SourceException("$operation 返回了空响应。", publicUrl)
         return SourceResponse(decodeText?.invoke(response.bytes) ?: response.text(), retry, response.code)
     }
-    private fun HttpUrl.origin() = "$scheme://$host:$port"
 }

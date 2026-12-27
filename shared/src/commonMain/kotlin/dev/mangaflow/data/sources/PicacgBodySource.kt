@@ -422,15 +422,26 @@ class PicacgBodySource(private val context: PlatformContext) : BodySource, BodyS
             throw SourceException("哔咔$action：服务端返回了无法识别的响应（HTTP ${response.statusCode}），无法确认操作是否成功。", HOME,
                 retryAfterSeconds = response.retryAfterSeconds, httpStatus = response.statusCode, cause = failure)
         }
-        if (response.statusCode == 401 || result.optString("code") == "401") {
+        // A refusal or a rate limit is not proof that the signed session expired.
+        val http = response.statusCode
+        val code = result.optInt("code", http)
+        val status = if (http !in 200..299 || http == 209 || http == 210) http else code
+        if (status == 401) {
             if (requireLogin) expired(requestSession)
             throw SourceException(safeAccountFailure(path, 401, result), HOME, httpStatus = 401)
         }
-        val code = result.optInt("code", response.statusCode)
-        if (response.statusCode !in 200..299 || code !in 200..299 ||
-            result.optString("error").trim().matches(Regex("[0-9]{3,6}")))
-            throw SourceException(safeAccountFailure(path, response.statusCode, result), HOME,
-                retryAfterSeconds = response.retryAfterSeconds, httpStatus = response.statusCode)
+        val errorCode = result.optString("error").trim().takeIf { it.matches(Regex("[0-9]{3,6}")) }
+        if (status !in 200..299 || status == 209 || status == 210 || errorCode != null) {
+            val limit = when {
+                status in setOf(209, 210, 403, 429, 503) -> status
+                errorCode == "1023" -> 429
+                else -> null
+            }
+            val retry = limit?.let { network.rememberPause(built.url, response.retryAfterSeconds, it) } ?: 0L
+            val wait = if (retry > 0) " ${retry} 秒后可重试。" else ""
+            throw SourceException(safeAccountFailure(path, http, result) + wait, HOME,
+                retryAfterSeconds = retry, httpStatus = status.takeIf { it in 400..599 } ?: limit ?: http)
+        }
         return result
     }
 

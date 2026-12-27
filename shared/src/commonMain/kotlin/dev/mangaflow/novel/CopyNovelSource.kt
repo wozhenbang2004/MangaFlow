@@ -5,6 +5,7 @@ import dev.mangaflow.data.CopyAnonymousIdentity
 import dev.mangaflow.data.CopyMangaConfig
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.SourceHttp
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.experience.ContentCachePreferences
 import dev.mangaflow.json.JSONArray
@@ -32,6 +33,7 @@ internal class CopyNovelSource(
     private val identityProvider: (() -> CopyAnonymousIdentity)? = null,
     config: CopyMangaConfig = CopyMangaConfig(),
     private val cachePreferences: () -> ContentCachePreferences = { ContentCachePreferences() },
+    policy: ExperiencePolicyStore? = null,
 ) : NovelSource {
     override val id = "copy"
     override val label = "拷贝小说"
@@ -39,7 +41,7 @@ internal class CopyNovelSource(
 
     private val apiOrigin = config.apiOrigin.toHttpUrl()
     private val webOrigin = config.websiteOrigin.toHttpUrl()
-    private val http = SourceHttp(sourceId = id)
+    private val http = NovelHttp(novelRouteId(id), policy)
     private val volumeCacheLock = SynchronizedObject()
     private val volumeGates = mutableMapOf<VolumeKey, VolumeGate>()
     private val catalogs = LinkedHashMap<VolumeKey, CachedCatalog>()
@@ -196,10 +198,13 @@ internal class CopyNovelSource(
                 val freshMillis = cacheFreshMillis()
                 val cached = synchronized(volumeCacheLock) {
                     trimCaches(monotonicTimeMillis(), freshMillis)
-                    val candidate = catalogs.remove(key)
+                    val candidate = catalogs[key]
                     // A refresh may share a fetch that just finished while it waited, but cannot reuse
                     // a directory that was already cached when the refresh started.
-                    candidate?.takeIf { !reloadCatalog || it !== observed }?.also { catalogs[key] = it }
+                    candidate?.takeIf { !reloadCatalog || it !== observed }?.also {
+                        catalogs.remove(key)
+                        catalogs[key] = it
+                    }
                 }
                 val catalog = cached?.catalog ?: try {
                     loadCatalog(bookId, volumeId, identity, reloadCatalog).also { fetched ->
@@ -207,13 +212,19 @@ internal class CopyNovelSource(
                         val now = monotonicTimeMillis()
                         val currentFresh = cacheFreshMillis()
                         synchronized(volumeCacheLock) {
+                            catalogs.remove(key)
                             if (texts[key]?.catalog != fetched) texts.remove(key)
                             if (currentFresh > 0 && fetched.cacheable()) catalogs[key] = CachedCatalog(fetched, now)
                             trimCaches(now, currentFresh)
                         }
                     }
                 } catch (failed: Exception) {
-                    synchronized(volumeCacheLock) { catalogs.remove(key); texts.remove(key) }
+                    // Keep the original expiry across an interrupted refresh. A refusal,
+                    // changed locator or malformed reply invalidates the old access.
+                    val transient = failed is kotlinx.coroutines.CancellationException || failed.novelConnectionFailure() ||
+                        failed is SourceException && (failed.httpStatus == 429 || failed.httpStatus == 503 ||
+                            failed.httpStatus == null && failed.retryAfterSeconds > 0L)
+                    if (!transient) synchronized(volumeCacheLock) { catalogs.remove(key); texts.remove(key) }
                     throw failed
                 }
                 action(catalog, key).also { verifyAccess(key) }
@@ -371,13 +382,11 @@ internal class CopyNovelSource(
             "Referer" to "com.copymanga.app-3.1.1",
         )
         publicHeaders.forEach { (name, value) -> request.header(name, value) }
-        val body = http.request(request.build(), operation, webOrigin.toString()).text
-        val envelope = try { JSONObject(body) } catch (_: dev.mangaflow.json.JSONException) { malformed(operation) }
-        when (envelope.optInt("code", -1)) {
-            200 -> return envelope.optJSONObject("results") ?: malformed(operation)
-            401, 403 -> throw NovelAccessException("来源限制访问，请在原站查看账号或作品权限。")
-            else -> throw SourceException("$operation 暂时无法读取，请重试或查看原站。", webOrigin.toString())
-        }
+        val response = http.request(request.build(), operation, webOrigin.toString())
+        val envelope = try { JSONObject(response.text) } catch (_: dev.mangaflow.json.JSONException) { malformed(operation) }
+        val code = envelope.optInt("code", -1)
+        if (code != 200) http.rejectCopy(url, code, response)
+        return envelope.optJSONObject("results") ?: malformed(operation)
     }
 
     private fun segment(value: String): String {

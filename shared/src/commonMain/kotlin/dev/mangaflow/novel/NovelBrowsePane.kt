@@ -89,8 +89,6 @@ import dev.mangaflow.ui.FeaturedCoverColors
 import dev.mangaflow.ui.tryAttachedFocus
 import dev.mangaflow.ui.discoveryPaper
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
@@ -623,6 +621,9 @@ internal fun NovelBrowsePane(
         if (editing && !desktop) releaseInput()
         sourcesOpen = true
     }
+    val needsSourceAction = state.errors.isNotEmpty() && state.errors.values.none { it.automatic } &&
+        state.sourceCounts.keys.all { it in state.errors }
+    val refresh: () -> Unit = if (needsSourceAction) ::openSources else onRefresh
     fun editSearch() {
         if (active && !blocked) {
             focusInput = true
@@ -781,10 +782,12 @@ internal fun NovelBrowsePane(
                         },
                         onPresenceChange = {},
                     )
-                    if (!scene.readingShelf) MotionIconButton(onRefresh, Modifier.size(44.dp),
-                        enabled = browseActive && !state.refreshing && (state.groups.isNotEmpty() || state.pending.isEmpty()),
-                        tooltip = if (state.refreshing) "正在刷新" else "刷新") {
+                    if (!scene.readingShelf) MotionIconButton(refresh, Modifier.size(44.dp),
+                        enabled = browseActive && !state.refreshing && (state.sourceCounts.keys.any { it !in state.pending } ||
+                            state.pending.isEmpty()),
+                        tooltip = if (state.refreshing) "正在刷新" else if (needsSourceAction) "查看受限来源" else "刷新") {
                         if (state.refreshing && browseActive) MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 1.6.dp)
+                        else if (needsSourceAction) Icon(Icons.Outlined.ErrorOutline, "查看受限来源", Modifier.size(20.dp))
                         else Icon(Icons.Outlined.Refresh, "刷新轻小说", Modifier.size(20.dp))
                     }
                 },
@@ -855,7 +858,7 @@ internal fun NovelBrowsePane(
                     key(tab, scene.term, scene.sources, scene.view.filter) {
                         MotionRefreshBox(
                             enabled = !scene.readingShelf && browseActive && scene.state.pending.isEmpty() && scene.view.loaded > 0,
-                            refreshing = browseActive && scene.state.refreshing, onRefresh = onRefresh, indicatorTop = 4.dp,
+                            refreshing = browseActive && scene.state.refreshing, onRefresh = refresh, indicatorTop = 4.dp,
                             showRefreshingIndicator = false,
                             actionLabel = "刷新轻小说",
                         ) {
@@ -2480,12 +2483,7 @@ private fun NovelSourceSheet(
                 val chosen = id in selectedNow
                 val error = state.errors[id]?.takeIf { id !in state.pending }
                 val retryAt = error?.takeUnless { it.account }?.retryAt
-                var paused by remember(retryAt) { mutableStateOf(retryAt != null && retryAt > monotonicTimeMillis()) }
-                if (paused && retryAt != null) LaunchedEffect(retryAt) {
-                    // A single wake-up changes the available action, never issues a request.
-                    delay((retryAt - monotonicTimeMillis()).coerceAtLeast(0L))
-                    paused = false
-                }
+                val waiting = rememberNovelRetryTime(retryAt)
                 val count = state.sourceCounts[id]
                 val loadingPage = state.loadingPages[id] ?: 0
                 val retained = count?.takeIf { it > 0 }?.let { "保留 $it 本 · " }.orEmpty()
@@ -2497,8 +2495,8 @@ private fun NovelSourceSheet(
                     id in state.pending && loadingPage > 0 -> "${retained}正在读第 ${loadingPage + 1} 页$slow"
                     id in state.pending -> if (count == null) "查询中$slow" else "${retained}正在刷新$slow"
                     error != null -> retained + when {
-                        error.account -> "需要登录"
-                        paused -> "来源限流，请稍后重试"
+                        error.account -> "需核对账号"
+                        waiting != null -> "$waiting 后可重试"
                         error.page > 0 -> "第 ${error.page + 1} 页${error.reason}"
                         count != null -> "刷新${error.reason}"
                         else -> "查询${error.reason}"
@@ -2529,7 +2527,7 @@ private fun NovelSourceSheet(
                     }
                     val line = if (error == null) Modifier.then(toggle).padding(start = 13.dp) else Modifier
                     val retry: (() -> Unit)? = when {
-                        error == null || paused -> null
+                        error == null || waiting != null -> null
                         error.account -> ({ openAccount = true; dismiss() })
                         else -> ({ onRetry(id) })
                     }

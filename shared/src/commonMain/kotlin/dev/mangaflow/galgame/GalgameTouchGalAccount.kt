@@ -69,10 +69,13 @@ internal fun touchGalAccessCurrent(owner: Any): Boolean {
 
 internal class TouchGalAccount(
     internal val owner: Any, private val local: TouchGalState, private val state: TouchGalState,
-    private val at: Long?, internal val retry: () -> Unit,
+    private val at: Long?, private val pause: GalRetryWindow?, internal val retry: () -> Unit,
 ) {
     val status get() = state.status
-    val detail get() = if (at == null) state.detail else "${formatInstantMillis(at, "MM-dd HH:mm")} · ${state.detail}"
+    val detail get() = if (at == null) state.detail else buildString {
+        append(formatInstantMillis(at, "MM-dd HH:mm")).append(" · ").append(state.detail)
+        if (!rejected && pause != null) append(" ").append(pause.label)
+    }
     val needsAttention get() = state.needsAttention
     val configured get() = local == TouchGalState.STORED && !failed
     internal val saved get() = configured || local == TouchGalState.INVALID
@@ -110,7 +113,8 @@ internal fun rememberTouchGalAccount(): TouchGalAccount {
         it.owner === owner && (local == TouchGalState.STORED ||
             it.state == TouchGalState.UNCERTAIN && local == TouchGalState.MISSING)
     }
-    return TouchGalAccount(owner, local, last?.state ?: local, last?.at) { retry++ }
+    val pause = if (last != null) rememberGalSourceLimits(owner)[GalSource.TOUCHGAL] else null
+    return TouchGalAccount(owner, local, last?.state ?: local, last?.at, pause) { retry++ }
 }
 
 internal suspend fun hasGalTouchGalToken(context: PlatformContext): Boolean = withContext(Dispatchers.IO) {
@@ -140,7 +144,8 @@ internal suspend fun updateGalTouchGalToken(context: PlatformContext, owner: Any
         }
     }
 
-internal class GalTouchGalAccessDenied(val state: TouchGalState) : IllegalStateException(state.detail)
+internal class GalTouchGalAccessDenied(val state: TouchGalState, val window: GalRetryWindow? = null) :
+    IllegalStateException(state.detail)
 internal class TouchGalRequest(private val owner: Any, val token: String, private val order: Long) {
     suspend fun finish(context: PlatformContext, state: TouchGalState, routeCurrent: () -> Boolean) =
         withContext<Unit>(Dispatchers.IO) {

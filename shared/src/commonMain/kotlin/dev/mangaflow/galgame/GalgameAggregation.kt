@@ -112,7 +112,7 @@ internal suspend fun readRelatedGalSource(
             if (source in setOf(GalSource.NEXTMOE, GalSource.SHIONLIB) && vndb != null) {
                 val exact = try {
                     withTimeoutOrNull(10_000L) {
-                        withGalSourceRequest(source) {
+                        withGalSourceRequest(source, owner) {
                             if (!current()) return@withGalSourceRequest emptyList<GalOnlineGame>()
                             val work = if (source == GalSource.NEXTMOE) readGalNextMoeGame(context, vndb)
                                 else readGalShionlibGame(context, vndb)
@@ -128,8 +128,12 @@ internal suspend fun readRelatedGalSource(
                 } catch (failure: Exception) {
                     error = galSourceFailure(failure)
                     connectionIssue = failure.galConnectionFailure()
+                    accessDenied = failure.galAccessDenied()
                     null
                 }
+                // Only a completed negative lookup permits a second query by name.
+                // Do not submit a title after an access challenge, timeout or rate limit.
+                if (error != null) return@withTimeoutOrNull true
                 if (exact != null && exact.source == source && exact.validWorkPage() && game.sameGalWork(exact)) {
                     matches[exact.stageId] = exact
                     return@withTimeoutOrNull true
@@ -157,7 +161,7 @@ internal suspend fun readRelatedGalSource(
                 for (candidate in matches.values.take(3)) {
                     if (game.sameGalWork(candidate)) continue
                     val detail = withTimeoutOrNull(8_000L) {
-                        withGalSourceRequest(source) { if (current()) loadGalKungalDetail(context, candidate) else null }
+                        withGalSourceRequest(source, owner) { if (current()) loadGalKungalDetail(context, candidate) else null }
                     }
                     if (detail == null || detail.stageId != candidate.stageId || detail.pageUrl != candidate.pageUrl ||
                         !detail.validWorkPage() || detail.galCatalogIdentityConflict(candidate)) {
@@ -178,6 +182,7 @@ internal suspend fun readRelatedGalSource(
     } catch (failure: Exception) {
         error = galSourceFailure(failure)
         connectionIssue = failure.galConnectionFailure()
+        accessDenied = failure.galAccessDenied()
     }
     val (confirmed, candidates) = matches.values.filterNot(game::galCatalogIdentityConflict).partition(game::sameGalWork)
     val hint = reason.takeIf { confirmed.isEmpty() && error == null }

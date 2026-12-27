@@ -1,18 +1,21 @@
 package dev.mangaflow.novel
 
 import com.fleeksoft.ksoup.nodes.Document
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
 
 /** Wenku8's public web pages. Restricted works retain their original access state. */
-internal class WenkuNovelSource(websiteAccounts: NovelWebsiteAccounts? = null) : NovelSource {
+internal class WenkuNovelSource(
+    private val websiteAccounts: NovelWebsiteAccounts? = null, policy: ExperiencePolicyStore? = null,
+) : NovelSource {
     override val id = "wenku8"
     override val label = "轻小说文库"
     override val feeds = NovelFeed.entries.toSet()
 
     private val home = "https://www.wenku8.net/".toHttpUrl()
     private val web = PublicNovelWeb(id, label, home, setOf(home.host), decode = ::decodeWenkuWebsiteText,
-        authFor = { url -> websiteAccounts?.wenkuRequestAuth(url) })
+        authFor = { url, owner -> websiteAccounts?.wenkuRequestAuth(url, owner) }, policy = policy)
     private val bookPath = Regex("^/book/([1-9][0-9]{0,8})\\.htm$")
 
     override suspend fun search(query: String, page: Int): NovelPage {
@@ -78,7 +81,8 @@ internal class WenkuNovelSource(websiteAccounts: NovelWebsiteAccounts? = null) :
 
     override suspend fun detail(bookId: String): NovelDetail {
         val url = bookUrl(bookId)
-        val doc = web.document(url, "详情")
+        val owner = websiteAccounts?.owner()
+        val doc = web.document(url, "详情", owner = owner)
         val metadata = doc.selectFirst("#content") ?: error("$label 没有返回可识别的作品详情。")
         val title = metadata.selectFirst("table span b, h1")?.text().orEmpty().trim()
         check(title.isNotEmpty()) { "$label 没有返回作品名称。" }
@@ -93,7 +97,7 @@ internal class WenkuNovelSource(websiteAccounts: NovelWebsiteAccounts? = null) :
                 it.isHttps && it.host == home.host && it.encodedPath == catalogPath(bookId)
             }
         } ?: home.resolve(catalogPath(bookId))!!
-        val volumes = parseCatalog(bookId, catalog)
+        val volumes = parseCatalog(bookId, catalog, owner)
         return NovelDetail(
             NovelBook(id, bookId, title, author = metadata.metadataValue("小说作者", "小說作者"),
                 cover = cover, summary = summary, url = url.toString(),
@@ -103,8 +107,9 @@ internal class WenkuNovelSource(websiteAccounts: NovelWebsiteAccounts? = null) :
         )
     }
 
-    private suspend fun parseCatalog(bookId: String, url: HttpUrl): List<NovelVolume> {
-        val doc = web.document(url, "卷章目录")
+    private suspend fun parseCatalog(bookId: String, url: HttpUrl, owner: WenkuOwner?): List<NovelVolume> {
+        // Revalidate both the destination and the original login before the second request.
+        val doc = web.document(url, "卷章目录", owner = owner)
         val table = doc.selectFirst("table.css") ?: error("$label 没有返回可识别的卷章目录。")
         val volumes = mutableListOf<NovelVolume>()
         var title = "目录"

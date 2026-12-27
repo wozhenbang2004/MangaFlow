@@ -7,10 +7,12 @@ import dev.mangaflow.anime.sources.AnimeSourceException
 import dev.mangaflow.anime.sources.AnimeSourceReadCache
 import dev.mangaflow.anime.sources.AnimeSourceRepository
 import dev.mangaflow.anime.sources.AnimeSourceStage
+import dev.mangaflow.anime.sources.AnimeVerificationRequired
 import dev.mangaflow.anime.sources.BANGUMI_PROVIDER
 import dev.mangaflow.anime.sources.DOUBAN_PROVIDER
 import dev.mangaflow.anime.sources.DoubanAnimeRepository
 import dev.mangaflow.anime.sources.ExpiredAnimeSearchPage
+import dev.mangaflow.anime.sources.requiresAccessCheck
 import dev.mangaflow.anime.sources.stopsAutomaticDiscovery
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.bodySourceSearchTerms
@@ -354,7 +356,8 @@ internal class AnimeUnifiedSearch(
                     // Keep the old partial page visible until its replacement has actually succeeded.
                     val retained = (shown + live.index.displayedItems).distinctBy(AnimeSubject::id)
                     live.index.copy(loading = false, failedPage = page, previewItems = retained,
-                        error = "第 ${page} 页的部分作品尚未核实，已保留可用结果。请稍后重试。")
+                        error = "第 ${page} 页的部分作品尚未核实，已保留可用结果。" +
+                            (result.accessNotice ?: "请稍后重试。"))
                 } else {
                     if (aliases != null) firstPageIndexSubject = aliases.first
                     AnimeSearchIndex(items = shown, searchTerms = aliases?.second ?: previous.searchTerms,
@@ -576,8 +579,12 @@ internal fun animeSearchFailure(failure: Exception): String {
     val response = (failure as? AnimeSourceException)?.takeIf { it.httpStatus != null || it.retryAfterSeconds > 0 }
         ?: (failure.cause as? AnimeSourceException) ?: (failure as? AnimeSourceException)
         ?: return searchFailureMessage(failure)
-    if (response.stage == AnimeSourceStage.AUTH || response.httpStatus == 401)
+    if (response is AnimeVerificationRequired) return "请先在原站完成验证或登录。"
+    if (response.httpStatus == 401 || response.stage == AnimeSourceStage.AUTH &&
+        response.httpStatus == null && response.retryAfterSeconds <= 0L)
         return "来源要求登录或授权已失效，请先在原站确认访问权限。"
+    if (response.httpStatus != 429 && !response.requiresAccessCheck && response.retryAfterSeconds in 1L..86_400L)
+        return "来源暂时不可用，建议间隔 ${response.retryAfterSeconds} 秒再试。"
     return searchFailureMessage(SourceException(response.message.orEmpty(),
         retryAfterSeconds = response.retryAfterSeconds, httpStatus = response.httpStatus))
 }
@@ -602,9 +609,8 @@ internal suspend fun searchAnimeVariants(terms: List<String>, target: AnimeSubje
         } catch (cancel: CancellationException) { throw cancel }
         catch (error: Exception) {
             val refused = when (error) {
-                is AnimeSourceException -> error.stopsAutomaticDiscovery || error.stage == AnimeSourceStage.AUTH ||
-                    error.httpStatus == 209 || error.httpStatus == 210
-                is SourceException -> error.httpStatus in setOf(209, 210, 401, 403, 429) || error.retryAfterSeconds > 0
+                is AnimeSourceException -> error.stopsAutomaticDiscovery
+                is SourceException -> error.httpStatus in setOf(209, 210, 401, 403, 429, 503) || error.retryAfterSeconds > 0
                 else -> false
             }
             if (refused) throw error

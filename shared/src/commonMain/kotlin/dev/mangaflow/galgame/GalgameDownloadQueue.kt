@@ -423,11 +423,12 @@ private fun GalQueueItem(
             }
             if (retry != null && owner != null) {
                 val offline = rememberGalOffline(LocalMangaContext.current)
+                val waiting = state.retryWindow.waiting()
                 MotionButton(onClick = {
                     if (downloads.gameState(id) === state) onRetry(owner, retry)
-                }, enabled = libraryReady && !offline, modifier = Modifier.semantics {
+                }, enabled = libraryReady && !offline && !waiting, modifier = Modifier.semantics {
                     contentDescription = "从头重新下载 · $title · ${retry.label}"
-                }) { Text(if (offline) "联网后重试" else "重新下载") }
+                }) { Text(if (offline) "联网后重试" else if (waiting) "等待重试" else "重新下载") }
             }
             if (owner != null) MotionTextButton(onClick = { if (downloads.gameState(id) === state) onViewWork(owner) }) {
                 Text(if (state.phase == GalDownloadPhase.FAILED) "重新选择版本" else "查看作品版本")
@@ -457,7 +458,8 @@ internal fun galTransferAmount(bytes: Long): String = when {
 @Composable
 internal fun GalTransferFailure(state: GalDownloadState) {
     state.message?.let {
-        Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        val wait = state.retryWindow?.takeIf { window -> window.active }?.label
+        Text(if (wait != null && wait !in it) "$it $wait" else it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
     }
     if (state.interrupted) {

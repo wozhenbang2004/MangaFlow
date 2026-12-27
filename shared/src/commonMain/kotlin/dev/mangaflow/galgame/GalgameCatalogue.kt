@@ -113,7 +113,8 @@ internal class GalCatalogueMemory {
                 // A refresh does not invalidate the prior public page. Its original success
                 // time still bounds retention, regardless of later failures or interruptions.
                 source != GalSource.TOUCHGAL && source != GalSource.AUTHOR && !page.needsAuthorization && !page.accessDenied &&
-                    (page.deferred && page.games.isEmpty() || accepted != null && now - accepted in 0L until GAL_BROWSE_FRESH_MS) &&
+                    ((page.deferred || page.retryAt != null) && page.games.isEmpty() ||
+                        accepted != null && now - accepted in 0L until GAL_BROWSE_FRESH_MS) &&
                     page.games.all {
                         it.synopsis.length <= 2048 && it.directFiles.isEmpty() && it.profile == emptyProfile && it.info.screenshots.isEmpty() &&
                             '?' !in it.pageUrl && '?' !in it.cover.orEmpty() && '?' !in it.artwork.orEmpty()
@@ -161,9 +162,12 @@ internal class GalCatalogResults(
     val offline: Boolean,
     val retry: (GalSource?, Boolean) -> Unit,
     val forget: (String?) -> Unit,
+    val paused: Map<GalSource, GalRetryWindow> = emptyMap(),
 ) {
     val failed = feeds.filter { (provider, result) -> result.error != null && provider !in pending }
-    val retryCount = failed.values.count { !it.needsAuthorization }
+    fun bulkEligible(provider: GalSource) = provider !in pending && provider !in paused &&
+        feeds[provider]?.let { !it.needsAuthorization && !it.accessDenied } == true
+    val retryCount = failed.keys.count(::bulkEligible)
     val retainedCount = failed.values.count { it.games.isNotEmpty() }
     val deferredCount = failed.values.count { it.deferred }
     val connectionIssue = offline || failed.values.any { it.connectionIssue }
@@ -198,6 +202,9 @@ internal fun rememberGalCatalogue(
             offline = false, retry = { _, _ -> }, forget = {})
     }
     val offline = rememberGalOffline(context)
+    val waits = rememberGalSourceLimits(catalogueScope.owner).filterKeys {
+        it in sourceList && !it.localCatalogue(queryText)
+    }
     // Requests are per provider, independent of the other visible filters. Switching between all,
     // a category and a single site keeps completed results and in-flight work for intersecting sites.
     val batch = browseHistory[queryText]?.retain(revisions) ?: GalBrowseBatch()
@@ -228,7 +235,9 @@ internal fun rememberGalCatalogue(
             val last = browseHistory[queryText]?.retain(revisions) ?: GalBrowseBatch()
             val prior = last.results[provider]
             // Do not send a title entered offline simply because connectivity changed.
-            if (prior?.deferred == true && provider !in last.pending) return@LaunchedEffect
+            if ((prior?.deferred == true || prior?.retryAt != null || prior?.accessDenied == true || prior?.needsAuthorization == true ||
+                    prior?.error != null && provider.paused(catalogueScope.owner)) && provider !in last.pending)
+                return@LaunchedEffect
             val completed = last.completedAt[provider]
             val ttl = if (last.results[provider]?.error == null) GAL_BROWSE_FRESH_MS else GAL_RETRY_GRACE_MS
             if (completed != null && provider !in last.pending &&
@@ -322,7 +331,8 @@ internal fun rememberGalCatalogue(
             val result = latest.results[it]
             // A retry returning an identical page is still a new completion.
             result != null && latest.completedAt[it] == batch.completedAt[it] && latest.routes[it] == revisions[it] &&
-                !result.needsAuthorization && it !in latest.pending &&
+                !result.needsAuthorization && (!result.accessDenied || option == it) && it !in latest.pending &&
+                (it.localCatalogue(queryText) || !it.paused(catalogueScope.owner)) &&
                 (option == null || it == option) && (!failuresOnly || result.error != null)
         }
         if (wanted.isEmpty() || drafting) return
@@ -335,7 +345,7 @@ internal fun rememberGalCatalogue(
         browseHistory = browseHistory.filterKeys { it.isEmpty() || term != null && !it.equals(term, true) }
     }
     return GalCatalogResults(sourceList, groups, feeds, pending, slow, suggestions, offline,
-        ::retryDiscover, ::forget)
+        ::retryDiscover, ::forget, waits)
 }
 
 internal data class GalCatalogCard(

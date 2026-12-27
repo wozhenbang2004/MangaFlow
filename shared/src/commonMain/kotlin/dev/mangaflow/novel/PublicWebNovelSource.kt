@@ -4,7 +4,7 @@ import com.fleeksoft.ksoup.Ksoup
 import com.fleeksoft.ksoup.nodes.Document
 import com.fleeksoft.ksoup.nodes.Element
 import dev.mangaflow.data.SourceException
-import dev.mangaflow.data.SourceHttp
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
@@ -13,13 +13,13 @@ import io.ktor.http.decodeURLQueryComponent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-internal class LinovelSource : NovelSource {
+internal class LinovelSource(policy: ExperiencePolicyStore? = null) : NovelSource {
     override val id = "linovel"
     override val label = "轻之文库"
     override val feeds = NovelFeed.entries.toSet()
 
     private val home = "https://www.linovel.net/".toHttpUrl()
-    private val web = PublicNovelWeb(id, label, home, setOf(home.host))
+    private val web = PublicNovelWeb(id, label, home, setOf(home.host), policy = policy)
     private val bookPath = Regex("^/book/([1-9][0-9]{0,8})\\.html$")
 
     override suspend fun search(query: String, page: Int): NovelPage {
@@ -117,7 +117,7 @@ internal class LinovelSource : NovelSource {
     }
 }
 
-internal class SfNovelSource : NovelSource {
+internal class SfNovelSource(policy: ExperiencePolicyStore? = null) : NovelSource {
     override val id = "sfacg"
     override val label = "SF 轻小说"
     override val feeds = NovelFeed.entries.toSet()
@@ -125,7 +125,7 @@ internal class SfNovelSource : NovelSource {
     private val home = "https://m.sfacg.com/".toHttpUrl()
     private val publicHome = "https://book.sfacg.com/".toHttpUrl()
     private val searchHome = "https://s.sfacg.com/".toHttpUrl()
-    private val web = PublicNovelWeb(id, label, home, setOf(home.host, publicHome.host, searchHome.host))
+    private val web = PublicNovelWeb(id, label, home, setOf(home.host, publicHome.host, searchHome.host), policy = policy)
     private val mobileBookPath = Regex("^/b/([1-9][0-9]{0,8})/?$")
     private val desktopBookPath = Regex("^/novel/([1-9][0-9]{0,8})/?$", RegexOption.IGNORE_CASE)
     private val chapterPath = Regex("^/c/([1-9][0-9]{0,9})/?$")
@@ -256,16 +256,17 @@ internal class PublicNovelWeb(
     private val origin: HttpUrl,
     private val allowedHosts: Set<String>,
     private val decode: ((ByteArray) -> String)? = null,
-    private val authFor: ((HttpUrl) -> NovelWebsiteRequestAuth?)? = null,
+    private val authFor: ((HttpUrl, WenkuOwner?) -> NovelWebsiteRequestAuth?)? = null,
+    policy: ExperiencePolicyStore? = null,
 ) {
-    private val http = SourceHttp(sourceId = "novel-$sourceId")
+    private val http = NovelHttp(novelRouteId(sourceId), policy)
 
     suspend fun text(
         url: HttpUrl,
         operation: String,
         referer: String = origin.toString(),
         accept: String = "text/html,application/xhtml+xml",
-    ): String = fetch(url, operation, referer, authFor?.invoke(url), accept)
+    ): String = fetch(url, operation, referer, authFor?.invoke(url, null), accept)
 
     private suspend fun fetch(
         url: HttpUrl, operation: String, referer: String, auth: NovelWebsiteRequestAuth?,
@@ -290,9 +291,7 @@ internal class PublicNovelWeb(
                 auth?.rejected?.invoke()
                 throw NovelAccessException("$label 要求在原站登录。", signInRequired = true)
             }
-            if (error.httpStatus == 403) {
-                throw NovelAccessException("$label 暂时拒绝访问，请查看原站提示。")
-            }
+            // Retain 403 and Retry-After as response data. Only 401 rejects a login.
             throw error
         }
     }
@@ -301,13 +300,16 @@ internal class PublicNovelWeb(
         if (!current()) throw NovelAccessException("$label 账号或线路已变化，请重新读取。")
     }
 
-    suspend fun document(url: HttpUrl, operation: String, referer: String = origin.toString()): Document {
-        val auth = authFor?.invoke(url)
+    suspend fun document(
+        url: HttpUrl, operation: String, referer: String = origin.toString(),
+        owner: WenkuOwner? = null,
+    ): Document {
+        val auth = authFor?.invoke(url, owner)
         val source = fetch(url, operation, referer, auth)
         return withContext(Dispatchers.Default) {
             val doc = Ksoup.parse(source, url.toString())
             auth?.requireCurrent()
-            if (doc.novelChallenge()) throw NovelAccessException("$label 要求在原站完成访问验证。")
+            if (doc.novelChallenge()) throw NovelAccessException("$label 要求在原站完成访问验证。", providerDenied = true)
             val loginPage = if (authFor == null) doc.novelLoginPage() else doc.wenkuLoginPage()
             if (loginPage) {
                 auth?.rejected?.invoke()

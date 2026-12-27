@@ -1,6 +1,7 @@
 package dev.mangaflow.update
 
 import dev.mangaflow.APP_DISPLAY_NAME
+import dev.mangaflow.net.httpDateMillis
 import dev.mangaflow.net.retryAfterMillis
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
@@ -55,7 +56,7 @@ internal class ForegroundUpdateCheck(savedRetryAt: Long, private val persist: (L
 
     fun attempted() { lastAttempt = monotonicTimeMillis() }
 
-    fun deferAutomatic(delayMillis: Long) {
+    fun deferChecks(delayMillis: Long) {
         val delay = delayMillis.coerceIn(0L, 86_400_000L)
         val next = monotonicTimeMillis() + delay
         if (next <= (retryAt ?: Long.MIN_VALUE)) return
@@ -63,7 +64,7 @@ internal class ForegroundUpdateCheck(savedRetryAt: Long, private val persist: (L
         persist(wallTimeMillis() + delay)
     }
 
-    fun automaticAllowed(): Boolean = retryAt?.let { monotonicTimeMillis() >= it } ?: true
+    fun remainingMillis(): Long = retryAt?.let { (it - monotonicTimeMillis()).coerceAtLeast(0L) } ?: 0L
 
     fun succeeded() {
         if (retryAt != null) {
@@ -73,24 +74,29 @@ internal class ForegroundUpdateCheck(savedRetryAt: Long, private val persist: (L
     }
 
     fun due(state: UpdateState): Boolean =
-        !state.busy && state.phase != UpdatePhase.READY && automaticAllowed() && updateCheckDue(state.lastChecked) &&
+        !state.busy && state.phase != UpdatePhase.READY && remainingMillis() == 0L && updateCheckDue(state.lastChecked) &&
             monotonicTimeMillis() - lastAttempt !in 0L until 5L * 60_000L
 }
 
-/** Only explicit server limits postpone automatic discovery. A plain 403 can be a route error.
+/** Only explicit server limits postpone discovery. A plain 403 can be a route error.
  * Never display a redirected asset URL, which can contain a temporary signature. */
 internal fun updateServiceError(
     service: String, status: Int, retryAfter: String?, remaining: String?, reset: String?,
-    check: ForegroundUpdateCheck? = null,
+    check: ForegroundUpdateCheck? = null, serverDate: String? = null,
 ): String {
-    val now = wallTimeMillis()
+    val now = httpDateMillis(serverDate) ?: wallTimeMillis()
     val exhausted = remaining?.trim() == "0"
     val resetDelay = if (!exhausted || status !in setOf(403, 429)) null else reset?.trim()?.toLongOrNull()
         ?.takeIf { it in 1L..253_402_300_799L }?.let { (it * 1000L - now).coerceIn(0L, 86_400_000L) }
-    val wait = maxOf(retryAfterMillis(retryAfter, now) ?: 0L, resetDelay ?: 0L)
-    if (wait > 0L) check?.deferAutomatic(wait)
-    else if (status == 429 || status == 403 && exhausted) check?.deferAutomatic(5L * 60_000L)
+    val indicated = maxOf(retryAfterMillis(retryAfter, now) ?: 0L, resetDelay ?: 0L)
+    val wait = when {
+        indicated > 0L -> indicated
+        status == 429 || status == 403 && exhausted -> 5L * 60_000L
+        else -> 0L
+    }
+    if (wait > 0L) check?.deferChecks(wait)
     val advice = when {
+        check != null && wait > 0L -> "本次未能取得新版本信息"
         wait >= 60_000L -> "约 ${(wait + 59_999L) / 60_000L} 分钟后重试"
         wait > 0L -> "${(wait + 999L) / 1000L} 秒后重试"
         else -> "请稍后重试"
@@ -121,6 +127,7 @@ expect class UpdateManager {
     fun onForeground()
     fun setAutomatic(enabled: Boolean)
     fun check(manual: Boolean = true, onComplete: (() -> Unit)? = null)
+    internal fun checkDelayMillis(forDownload: Boolean = false): Long
     fun download()
     fun cancelDownload()
     fun install(context: PlatformContext)

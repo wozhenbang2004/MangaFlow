@@ -56,6 +56,9 @@ import dev.mangaflow.data.MangaReview
 import dev.mangaflow.data.ReviewPage
 import dev.mangaflow.data.ReviewSource
 import dev.mangaflow.data.ReviewStatus
+import dev.mangaflow.experience.ExperiencePolicyStore
+import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.AccountReviewList
@@ -82,7 +85,8 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepository, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val community = remember { NovelCopyCommunity() }
+    val context = LocalMangaContext.current
+    val community = remember(context) { NovelCopyCommunity(policy = ExperiencePolicyStore.get(context)) }
     val lifetime = remember(book.key, book.remoteUuid, account) { PanelLifetime() }
     val pages = remember(lifetime) { PanelPages<NovelComment>(NovelComment::id) }
     val profile by account.profile.collectAsStateWithLifecycle()
@@ -190,7 +194,9 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
         val short = LocalMangaWindow.current.height < 490.dp * LocalDensity.current.fontScale
         Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).imePadding()
             .padding(horizontal = if (desktop) 22.dp else 16.dp)) {
-            NovelPanelHeading("小说评论", book.title, pages.busy, { load(refresh = true) }) { stop(); dismiss() }
+            val waiting = rememberNovelRetryTime(pages.retryAt)
+            NovelPanelHeading("小说评论", waiting?.let { "$it 后可重试" } ?: book.title, pages.busy,
+                if (waiting == null) ({ load(refresh = true) }) else null) { stop(); dismiss() }
             val editor: @Composable () -> Unit = {
                 val rejected = access == CopySessionAccess.REJECTED
                 CopyDiscussionComposer(profile, composer, draft, posting, rejected,
@@ -226,7 +232,7 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
                             modifier = Modifier.padding(start = if (desktop) 44.dp else 36.dp)) { Text("回复") }
                     Spacer(Modifier.height(4.dp))
                 }
-                pagination(pages, "正在读取小说评论…", "暂无评论") { load() }
+                pagination(pages, "正在读取小说评论…", "暂无评论", waiting) { load() }
             }
             if (!short || composer == null) {
                 Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height * .48f)
@@ -290,8 +296,10 @@ internal fun NovelCopyCloudSheet(
     }, desktopWidth = 736.dp) { dismiss ->
         val desktop = platformKind == PlatformKind.DESKTOP
         Column(Modifier.fillMaxWidth().fillMaxHeight(.83f).imePadding().padding(horizontal = if (desktop) 22.dp else 16.dp)) {
-            NovelPanelHeading("拷贝云书架", profile?.takeIf { owner != null }?.displayName().orEmpty(), pages.busy,
-                if (owner != null) ({ load(refresh = true) }) else null, dismiss)
+            val waiting = rememberNovelRetryTime(pages.retryAt)
+            NovelPanelHeading("拷贝云书架", waiting?.let { "$it 后可重试" } ?:
+                profile?.takeIf { owner != null }?.displayName().orEmpty(), pages.busy,
+                if (owner != null && waiting == null) ({ load(refresh = true) }) else null, dismiss)
             if (owner == null) {
                 CopyPanelHint(when {
                     access == CopySessionAccess.REJECTED -> access.detail
@@ -324,7 +332,7 @@ internal fun NovelCopyCloudSheet(
                             }
                         }
                     }
-                    pagination(pages, "正在读取${tab.label}…", "暂无${tab.label}") { load() }
+                    pagination(pages, "正在读取${tab.label}…", "暂无${tab.label}", waiting) { load() }
                 }
             }
         }
@@ -402,14 +410,18 @@ internal fun NovelCloudBookRow(book: NovelBook, caption: String, highlight: Stri
     }
 }
 
-private fun LazyListScope.pagination(pages: PanelPages<*>, loading: String, empty: String, onLoad: () -> Unit) {
+private fun LazyListScope.pagination(
+    pages: PanelPages<*>, loading: String, empty: String, waiting: String?, onLoad: () -> Unit,
+) {
     val failure = pages.error
     when {
         pages.busy -> item("loading") { QuietLoading(loading) }
         failure != null -> item("error") {
             Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
                 Text(failure, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                MotionTextButton(onClick = onLoad) { Text("重试") }
+                MotionTextButton(onClick = onLoad, enabled = waiting == null) {
+                    Text(if (waiting != null) "$waiting 后可重试" else "重试")
+                }
             }
         }
         pages.loaded && pages.items.isEmpty() -> item("empty") { CopyPanelHint(empty) }
@@ -459,6 +471,8 @@ private class PanelPages<T>(private val identity: (T) -> Any) {
         private set
     var error by mutableStateOf<String?>(null)
         private set
+    var retryAt by mutableStateOf<Long?>(null)
+        private set
     private var next: Int? = 0
     private var failed: Int? = null
     private var generation = 0
@@ -466,16 +480,17 @@ private class PanelPages<T>(private val identity: (T) -> Any) {
     val hasMore: Boolean get() = next != null
 
     fun load(scope: CoroutineScope, refresh: Boolean, current: () -> Boolean, fallback: String, fetch: suspend (Int) -> CloudPage<T>) {
-        if (!current() || busy && !refresh) return
+        if (!current() || busy && !refresh || retryAt?.let { it > monotonicTimeMillis() } == true) return
         val page = if (refresh) 0 else failed ?: next ?: return
         val ticket = ++generation
         request?.cancel()
         busy = true
         error = null
+        retryAt = null
         failed = null
         request = scope.launch {
             try {
-                val result = fetch(page)
+                val result = novelReadResult { fetch(page) }.getOrThrow()
                 currentCoroutineContext().ensureActive()
                 if (ticket == generation && current()) {
                     items = (if (page == 0) result.items else items + result.items).distinctBy(identity)
@@ -486,7 +501,8 @@ private class PanelPages<T>(private val identity: (T) -> Any) {
                 throw cancel
             } catch (failure: Exception) {
                 if (ticket == generation && current()) {
-                    error = failure.novelMessage(fallback)
+                    error = failure.novelReadMessage(fallback)
+                    retryAt = failure.novelRetryAt()
                     failed = page
                 }
             } finally {

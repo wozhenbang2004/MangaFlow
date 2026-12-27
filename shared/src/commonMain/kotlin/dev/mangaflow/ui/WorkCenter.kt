@@ -16,6 +16,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import dev.mangaflow.platform.monotonicTimeMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -338,6 +339,29 @@ private fun RelationPosters(model: MangaViewModel, group: RelatedWorks) {
     }
 }
 
+// Sleep until the next eligibility change. Do not tick every row every second or
+// launch requests on wake. A source with useful results remains selectable during a pause.
+@Composable
+private fun pausedDirectories(sources: List<OnlineSourceStatus>): Set<String> {
+    val deadlines = remember(sources) {
+        sources.mapNotNull { item ->
+            item.retryAt?.takeIf { item.problem != null }?.let { item.id to it }
+        }.toMap()
+    }
+    if (deadlines.isEmpty()) return emptySet()
+    var paused by remember(deadlines) { mutableStateOf(deadlines.filterValues { it > monotonicTimeMillis() }.keys) }
+    LaunchedEffect(deadlines) {
+        while (true) {
+            val now = monotonicTimeMillis()
+            val pending = deadlines.filterValues { it > now }
+            paused = pending.keys
+            val next = pending.values.minOrNull() ?: break
+            kotlinx.coroutines.delay(next - now)
+        }
+    }
+    return paused
+}
+
 @Composable
 private fun OnlineHeading(
     group: OnlineGroup, source: OnlineSourceStatus?, onRefresh: () -> Unit,
@@ -345,8 +369,16 @@ private fun OnlineHeading(
 ) {
     val colors = MaterialTheme.colorScheme
     val failed = group.sources.count { it.problem != null }
-    val retrySource = source?.takeIf { it.problem != null && !it.loading }
-    val retry = !group.offline && (failed > 0 || group.error != null && group.sources.isEmpty() && !group.loading)
+    val paused = pausedDirectories(group.sources)
+    val candidates = group.sources.filter { item ->
+        (source == null || source.id == item.id) && item.problem != null && !item.loading && !item.accessDenied
+    }
+    val ready = candidates.count { it.id !in paused }
+    val next = candidates.filter { it.id in paused }.mapNotNull { it.retryAt }.minOrNull()
+    val nextAccessCheck = group.sources.asSequence().filter { item ->
+        item.id in paused && item.accessDenied && (source == null || source.id == item.id)
+    }.mapNotNull { it.retryAt }.minOrNull()
+    val retry = !group.offline && (ready > 0 || group.error != null && group.sources.isEmpty() && !group.loading)
     val status = when {
         source != null -> "${source.name} · ${source.status}"
         group.loading && group.rows.isEmpty() -> "查询中"
@@ -363,17 +395,19 @@ private fun OnlineHeading(
                 liveRegion = LiveRegionMode.Polite
             }, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (rememberDelayedBusy(group.loading)) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-            if (retry) MotionTextButton(onClick = { onRequest(retrySource?.id) }, modifier = Modifier.heightIn(min = 44.dp)) {
+            if (retry) MotionTextButton(onClick = { onRequest(source?.id) }, modifier = Modifier.heightIn(min = 44.dp)) {
                 Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
                 Text(when {
-                    retrySource != null -> "重试此来源"
-                    failed > 1 -> "重试 $failed 个来源"
+                    source != null -> "重试此来源"
+                    failed > 1 -> "重试 $ready 个来源"
                     else -> "重试"
                 })
-            }
+            } else if (!group.offline && next != null) RetryWaitLabel(next, "重试", Modifier.widthIn(max = 150.dp))
+            else if (!group.offline && nextAccessCheck != null)
+                RetryWaitLabel(nextAccessCheck, "重新搜索", Modifier.widthIn(max = 150.dp))
         }
         if (group.sources.size > 1 || group.sources.any { !it.requested })
-            DirectoryOptions(group, source, onSource, onRequest)
+            DirectoryOptions(group, source, paused, onSource, onRequest)
         if (group.sourcesChanged && group.sources.isNotEmpty()) {
             MotionTextButton(onClick = onRefresh, enabled = !group.loading, modifier = Modifier.heightIn(min = 44.dp)) {
                 Text("线路或来源已变更，刷新来源列表", style = MaterialTheme.typography.labelMedium)
@@ -403,16 +437,19 @@ private fun OnlineHeading(
 
 @Composable
 private fun DirectoryOptions(
-    group: OnlineGroup, source: OnlineSourceStatus?, onSource: (String?) -> Unit, onRequest: (String?) -> Unit,
+    group: OnlineGroup, source: OnlineSourceStatus?, paused: Set<String>,
+    onSource: (String?) -> Unit, onRequest: (String?) -> Unit,
 ) {
     val labels = listOf("全部来源") + group.sources.map { it.name }
     val selected = group.sources.indexOfFirst { it.id == source?.id } + 1
     val available = listOf(true) + group.sources.map {
-        !it.keys.isNullOrEmpty() || !group.offline && !it.loading && (!it.requested || it.problem != null)
+        !it.keys.isNullOrEmpty() || !group.offline && !it.loading && !it.accessDenied && it.id !in paused &&
+            (!it.requested || it.problem != null)
     }
     val details = listOf("${group.rows.size} 项") + group.sources.map { item ->
         when {
-            !item.keys.isNullOrEmpty() || item.loading -> item.status
+            !item.keys.isNullOrEmpty() || item.loading || item.accessDenied -> item.status
+            item.id in paused -> "等待重试"
             group.offline && !item.requested -> "设备离线"
             !item.requested -> "点按搜索"
             item.problem != null && !group.offline -> "点按重试"

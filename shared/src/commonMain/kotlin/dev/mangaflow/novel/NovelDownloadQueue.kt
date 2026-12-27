@@ -7,6 +7,7 @@ import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.StorageAtomicFile
 import dev.mangaflow.platform.storage.StorageFile
@@ -51,11 +52,14 @@ internal data class NovelDownloadJob(
     // Ephemeral. Never write route, account or request details to the queue.
     val version: NovelSourceVersion? = null,
     val waiting: String? = null,
+    val retryAt: Long? = null,
 ) {
     val key = NovelChapterKey(book.key, volumeId, chapter.id)
     val error get() = issue?.label
     val stage = if (status == NovelDownloadStatus.DOWNLOADING) MutableStateFlow("正在检查本机副本") else null
     val isActive get() = status == NovelDownloadStatus.QUEUED || status == NovelDownloadStatus.DOWNLOADING
+    fun retryable(now: Long) = status == NovelDownloadStatus.FAILED && issue != NovelTransferIssue.CONFLICT &&
+        (retryAt == null || now >= retryAt)
 }
 
 internal expect suspend fun scheduleNovelDownloadExecution(context: PlatformContext, recover: Boolean)
@@ -163,9 +167,9 @@ internal class NovelDownloadQueue(
     fun enqueue(
         book: NovelBook, volumeId: String, chapters: List<NovelChapter>,
         volumeIndex: Int = -1, directory: NovelVolume? = null,
-    ) = action {
+    ) = action(setOf(book.sourceId)) { versions ->
         if (book.sourceId == "local_novel") return@action
-        val sourceVersion = version(book.sourceId)
+        val sourceVersion = versions.getValue(book.sourceId)
         val directoryRows = directory?.takeIf { it.id == volumeId }?.chapters?.directoryChapters()
         val rows = directoryRows?.associateBy(NovelChapter::id)
         var conflicts = 0
@@ -219,8 +223,7 @@ internal class NovelDownloadQueue(
 
     // A replacement is published by installDownload only after its text and images
     // have been saved. Never remove the last copy just to retry an interrupted repair.
-    fun repair(targets: List<NovelDownload>) = action {
-        val versions = mutableMapOf<String, NovelSourceVersion>()
+    fun repair(targets: List<NovelDownload>) = action(targets.mapTo(mutableSetOf()) { it.book.sourceId }) { versions ->
         val changed = writer.withLock {
             val damaged = library.state.value.damaged
             val before = mutableEntries.value
@@ -230,7 +233,7 @@ internal class NovelDownloadQueue(
                     entry.chapter.ambiguous || !entry.chapter.storableAddress()) continue
                 val source = entry.book.sourceId
                 val item = NovelDownloadJob(queuedBook(entry.book), entry.volumeId, entry.chapter, order = entry.order,
-                    version = versions.getOrPut(source) { version(source) })
+                    version = versions.getValue(source))
                 if (item.key !in after) after[item.key] = item
             }
             if (after.size == before.size) return@withLock false
@@ -259,8 +262,10 @@ internal class NovelDownloadQueue(
     }
 
     /** A filtered batch is one durable write and at most one worker request. */
-    fun change(command: NovelDownloadCommand, targets: List<NovelDownloadJob>) = action {
-        val versions = mutableMapOf<String, NovelSourceVersion>()
+    fun change(command: NovelDownloadCommand, targets: List<NovelDownloadJob>) = action(
+        if (command == NovelDownloadCommand.RESUME || command == NovelDownloadCommand.RETRY)
+            targets.mapTo(mutableSetOf()) { it.book.sourceId } else emptySet(),
+    ) { versions ->
         val changed = writer.withLock {
             val previous = mutableEntries.value
             val next = previous.toMutableMap()
@@ -274,10 +279,11 @@ internal class NovelDownloadQueue(
                     NovelDownloadCommand.RESUME, NovelDownloadCommand.RETRY -> {
                         val expected = if (command == NovelDownloadCommand.RETRY) NovelDownloadStatus.FAILED
                             else NovelDownloadStatus.PAUSED
-                        if (current.status == expected && shown.status == expected && current.issue != NovelTransferIssue.CONFLICT) {
+                        if (current.status == expected && shown.status == expected &&
+                            (command == NovelDownloadCommand.RESUME || current.retryable(monotonicTimeMillis()))) {
                             val source = current.book.sourceId
                             next[shown.key] = current.copy(status = NovelDownloadStatus.QUEUED, issue = null, intent = Any(),
-                                waiting = null, version = versions.getOrPut(source) { version(source) })
+                                waiting = null, version = versions.getValue(source), retryAt = null)
                         }
                     }
                     NovelDownloadCommand.REMOVE -> {
@@ -325,6 +331,7 @@ internal class NovelDownloadQueue(
         experience: ExperiencePolicyStore, onChapter: suspend (NovelDownloadJob) -> Unit,
     ): Boolean = supervisorScope {
         var published = false
+        var previous = emptyMap<NovelChapterKey, NovelDownloadJob>()
         val started = writer.withLock {
             // A throttled provider must not block another provider's queued book.
             val delays = mutableMapOf<String, Long>()
@@ -361,6 +368,7 @@ internal class NovelDownloadQueue(
                 }
             }
             active = item.key to transfer
+            previous = mutableEntries.value
             mutableEntries.value += item.key to running
             Triple(running, transfer, request)
         } ?: return@supervisorScope false
@@ -390,9 +398,22 @@ internal class NovelDownloadQueue(
                             waiting = failure.wait.reason.novelWaitLabel())
                         throw failure
                     }
-                    val next = if (failure == null) mutableEntries.value - item.key
-                    else mutableEntries.value + (item.key to item.copy(status = NovelDownloadStatus.FAILED,
-                        issue = request.issue(failure)))
+                    val next = mutableEntries.value.toMutableMap()
+                    if (failure == null) next.remove(item.key)
+                    else {
+                        val retryAt = failure.novelRetryAt()
+                        next[item.key] = item.copy(status = NovelDownloadStatus.FAILED,
+                            issue = request.issue(failure), retryAt = retryAt)
+                        val hold = request.holdReason(failure)
+                        // Only the exact still-queued siblings of this operation may be held.
+                        // A new retry, a pause and a different source version each take priority.
+                        if (hold != null) for ((key, job) in previous) {
+                            if (job.book.sourceId == item.book.sourceId && job.version == item.version &&
+                                job.status == NovelDownloadStatus.QUEUED && next[key] === job)
+                                next[key] = job.copy(status = NovelDownloadStatus.FAILED, issue = hold,
+                                    waiting = null, retryAt = retryAt)
+                        }
+                    }
                     persist(next)
                 }
             }
@@ -415,8 +436,17 @@ internal class NovelDownloadQueue(
         true
     }
 
-    private fun action(operation: suspend () -> Unit) {
-        actions.trySend { if (readable.value) operation() }
+    private fun action(sources: Set<String>, operation: suspend (Map<String, NovelSourceVersion>) -> Unit) {
+        // Snapshot when the user acts, not after a slow repair or file write ahead
+        // of this action. Pausing and removing must remain possible after logout.
+        val captured = sources.associateWith(version)
+        actions.trySend {
+            if (readable.value) {
+                if (captured.any { (id, expected) -> version(id) != expected })
+                    mutableNotice.value = "账号或线路已变化，未启动新下载，请核对后重试。"
+                else operation(captured)
+            }
+        }
     }
 
     private fun requestExecution(recover: Boolean = false) {

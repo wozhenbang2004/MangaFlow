@@ -119,6 +119,7 @@ internal data class GalDownloadState(
     val requestedDigest: String? = null,
     val installedBinding: String? = null,
     val held: Boolean = false,
+    val retryWindow: GalRetryWindow? = null,
 ) {
     val received: Long get() = progress.received
     val total: Long? get() = progress.total
@@ -145,22 +146,41 @@ internal data class GalDownloadState(
     }
 }
 
+// Apply the server's wait to every step of a package transfer, including a CDN
+// redirect. Keep only the origin in process and never persist it in a receipt.
+private val galPackageLimits = GalReadLimits<String>()
+
+internal fun checkGalPackageRequest(host: String, port: Int) {
+    galPackageLimits.check("$host:$port")
+}
+
+internal fun checkGalPackageResponse(host: String, port: Int, status: Int, retryAfter: String?, serverDate: String?) {
+    if (status == 200) return
+    val failure = galHttpFailure(status, retryAfter, serverDate)
+    val wait = galPackageLimits.record("$host:$port", failure.window)
+    throw GalHttpFailure(status, wait)
+}
+
 // Ktor and platform exceptions can include a signed address, local path or session data.
 // Classify known failures without rendering or keeping raw transport messages.
 private fun transferIssue(failure: Exception, offline: Boolean): Pair<String, Boolean> {
     val text = failure.message.orEmpty()
-    val status = Regex("(?:HTTP |服务器状态为 )([1-5][0-9]{2})").find(text)?.groupValues?.get(1)
+    val status = failure.galStatus()
     return when {
         "SHA-256" in text -> "游戏包校验失败，请核对发布来源与版本后重新下载。" to false
         "剩余空间" in text || "ENOSPC" in text -> "下载目录剩余空间不足，请清理后重试。" to false
         "64 GiB" in text || "下载上限" in text -> "游戏包长度无效或超过 64 GiB 下载上限。" to false
         "网页" in text -> "返回了网页，请从原发布页重新选择游戏包直链。" to false
         "加密连接" in text -> "无法验证下载服务器的加密连接，请核对来源。" to false
-        status == "401" || status == "403" -> "下载被拒（HTTP $status），请返回来源核对权限或更新地址。" to false
+        status == 401 -> "下载需要授权（HTTP 401），请返回原站核对登录状态。" to false
+        status == 403 -> "下载被拒（HTTP 403），请在原站核对权限或更新下载链接。" to false
+        status == 429 || status == 503 || status == 407 || status == 408 || status == 504 ->
+            galSourceFailure(failure) to false
         status != null -> "来源未提供完整文件（HTTP $status），请稍后重试。" to false
         "不完整" in text || "未接收到完整" in text -> "未收到完整游戏包，请重新下载。" to true
-        offline || failure.galConnectionFailure() || failure is CancellationException ->
-            "下载连接中断，请检查网络后重新下载。" to true
+        failure is CancellationException -> "下载超时，请检查连接后重新下载。" to true
+        offline || failure.galConnectionFailure() ->
+            (failure.galNetworkHint() ?: "下载连接中断，请检查网络后重新下载。") to true
         else -> "下载未完成，请检查来源、设备平台和存储空间后重试。" to false
     }
 }
@@ -288,13 +308,15 @@ internal class GalDownloadCenter(context: PlatformContext) {
     ) {
         val key = item.key
         if (!item.isUsable() || key in jobs || key in opening || !allowed()) return
+        if (states[key]?.retryWindow?.active == true) return
         fun recordFailure(failure: Exception) {
             val current = states[key]
             if (current?.file != null || current?.phase == GalDownloadPhase.READY) return
             val (message, network) = transferIssue(failure, galOffline(application))
             val sample = current?.takeIf { it.phase == GalDownloadPhase.TRANSFERRING }?.progress
             set(key, GalDownloadState(GalDownloadPhase.FAILED, message = message, label = item.label,
-                work = work, platform = item.platform, progress = sample ?: GalTransferProgress(), connectionIssue = network))
+                work = work, platform = item.platform, progress = sample ?: GalTransferProgress(), connectionIssue = network,
+                retryWindow = failure.galRetryWindow()))
         }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var recorded = false

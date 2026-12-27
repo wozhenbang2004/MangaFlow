@@ -3,6 +3,9 @@ package dev.mangaflow.novel
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRoutingStore
+import dev.mangaflow.net.NetworkFailureKind
+import dev.mangaflow.net.networkFailureKind
+import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -33,6 +36,7 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
         val book: NovelBook, val subscription: NovelBookKey, val version: NovelSourceVersion,
         val epoch: Long, val baseline: NovelNotice?,
     )
+    private class Pause(val problem: String, val retryAt: Long?)
 
     init {
         scope.launch(Dispatchers.Default) {
@@ -55,9 +59,11 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
                             val prior = old[book.key]
                             if (prior != null && prior.observed === book &&
                                 (prior.checking || prior.history === history)) put(book.key, prior)
-                            else if (history != null) put(book.key, NovelFollowResult(
-                                updated = history.pending, observed = book, history = history,
-                                problem = prior?.takeIf { it.observed === book && it.history?.latest === history.latest }?.problem))
+                            else if (history != null) {
+                                val retained = prior?.takeIf { it.observed === book && it.history?.latest === history.latest }
+                                put(book.key, NovelFollowResult(updated = history.pending, observed = book,
+                                    history = history, problem = retained?.problem, retryAt = retained?.retryAt))
+                            }
                         }
                     }
                 }
@@ -66,7 +72,7 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
     }
 
     private fun version(id: String) = NovelSourceVersion(DownloadRoutingStore.sourceRevision(novelRouteId(id)),
-        if (id == "wenku8") services.websiteAccounts.wenkuRevision.value else 0L)
+        if (id == "wenku8") services.websiteAccounts.wenku8State.value.generation else 0L)
 
     fun refresh(
         shown: NovelLibraryState, retry: Map<NovelBookKey, NovelFollowResult>?, permitted: Set<NovelBookKey>?,
@@ -89,10 +95,12 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
         }
         rows.update { old ->
             val claimed = old.toMutableMap()
+            val now = monotonicTimeMillis()
             for (ticket in tickets) {
                 val book = ticket.book
                 val held = old[book.key]?.takeIf { it.observed === book }
-                if (held?.checking == true || retry != null && retry[book.key] !== held) continue
+                if (held?.checking == true || held?.retryAt?.let { it > now } == true ||
+                    retry != null && retry[book.key] !== held) continue
                 val history = shown.followHistory[book.key]
                 claimed[book.key] = NovelFollowResult(updated = history?.pending == true, observed = book,
                     history = history, request = ticket)
@@ -105,11 +113,13 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
         tickets.filter { active[it.book.key]?.request === it }.groupBy { it.book.sourceId }.forEach { (id, batch) ->
             scope.launch(Dispatchers.IO) {
                 providers.getValue(id).withLock {
-                    var paused = false
-                    for (ticket in batch) {
+                    for ((index, ticket) in batch.withIndex()) {
                         currentCoroutineContext().ensureActive()
-                        if (paused) finish(ticket, "该书源已暂停，请稍后重试")
-                        else paused = checkOne(ticket)
+                        val pause = checkOne(ticket) ?: continue
+                        // One publication for the remaining rows, all with the exact same
+                        // explanation. A large offline shelf must not emit one map per book.
+                        if (index < batch.lastIndex) stopBatch(batch.subList(index + 1, batch.size), pause)
+                        break
                     }
                 }
             }
@@ -123,7 +133,7 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
             current.saved.any { it === ticket.book } && rows.value[ticket.book.key]?.request === ticket
     }
 
-    private fun finish(ticket: Ticket, problem: String?) {
+    private fun finish(ticket: Ticket, problem: String?, retryAt: Long? = null) {
         val key = ticket.book.key
         rows.update { current ->
             if (current[key]?.request !== ticket) return@update current
@@ -135,11 +145,34 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
             val failure = problem?.takeIf { observed === ticket.book && history?.latest === ticket.baseline &&
                 shelf.following.any { it === ticket.subscription } }
             current + (key to NovelFollowResult(updated = history?.pending == true, problem = failure,
-                observed = observed, history = history))
+                observed = observed, history = history, retryAt = retryAt.takeIf { failure != null }))
         }
     }
 
-    private suspend fun checkOne(ticket: Ticket): Boolean {
+    private fun stopBatch(tickets: List<Ticket>, pause: Pause) {
+        rows.update { current ->
+            val shelf = library.state.value
+            val saved = shelf.saved.associateBy { it.key }
+            val subscriptions = shelf.following.associateBy { it }
+            val next = current.toMutableMap()
+            for (ticket in tickets) {
+                val key = ticket.book.key
+                if (current[key]?.request !== ticket) continue
+                val observed = saved[key]
+                if (shelf.restoreEpoch != ticket.epoch || subscriptions[key] !== ticket.subscription || observed == null) {
+                    next.remove(key)
+                    continue
+                }
+                val history = shelf.followHistory[key]
+                val same = observed === ticket.book && history?.latest === ticket.baseline
+                next[key] = NovelFollowResult(updated = history?.pending == true, observed = observed,
+                    history = history, problem = pause.problem.takeIf { same }, retryAt = pause.retryAt.takeIf { same })
+            }
+            next
+        }
+    }
+
+    private suspend fun checkOne(ticket: Ticket): Pause? {
         val expected = ticket.book
         fun current() = owns(ticket) && version(expected.sourceId) == ticket.version
         try {
@@ -159,24 +192,38 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
             }
             val accepted = library.refreshSavedBook(expected, fresh, history, ::current)
             finish(ticket, if (accepted) null else "书架或来源已变化")
-            return false
+            return null
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
+            val status = (failure as? SourceException)?.httpStatus
             val limited = failure is SourceException && (failure.retryAfterSeconds > 0L ||
-                (failure.httpStatus ?: 0) in setOf(209, 210, 401, 403, 429, 503))
+                status == 209 || status == 210 || status == 429 || status == 503)
             val changed = version(expected.sourceId) != ticket.version
-            val problem = when {
+            val network = networkFailureKind(failure)
+            val retryAt = failure.novelRetryAt().takeUnless { changed }
+            val reason = when {
+                expected.sourceId == "wenku8" && services.websiteAccounts.wenku8State.value.status == WenkuStatus.EXPIRED ->
+                    "文库登录已失效，请重新登录"
                 changed -> "来源或登录状态已变化"
                 failure is NovelMatchRefusal -> failure.reason
-                limited -> "来源限制访问，请稍后重试"
-                failure is NovelAccessException -> "请检查来源访问权限"
+                status == 401 || failure is NovelAccessException && failure.signInRequired -> "请在原站核对登录"
+                status == 403 -> "来源拒绝访问，请核对权限"
+                status == 209 || status == 210 -> "请查看原站验证要求"
+                limited -> if (retryAt == null) "来源繁忙或限流，请稍后重试" else "来源暂时受限"
+                failure is NovelAccessException -> failure.novelMessage("请检查来源访问权限")
                 failure is TimeoutCancellationException -> "书源响应超时"
                 failure is DownloadRouteException -> "请检查书源线路"
+                network == NetworkFailureKind.NO_NETWORK -> "设备离线，联网后可重试"
+                network != null -> "书源连接中断，请检查网络"
                 else -> "无法核对完整目录"
             }
-            finish(ticket, problem)
-            return changed || limited || failure is TimeoutCancellationException || failure is DownloadRouteException ||
-                failure is NovelAccessException && failure.signInRequired
+            val problem = if (retryAt == null) reason else "$reason · ${novelRetryTime(retryAt)} 后可重试"
+            finish(ticket, problem, retryAt)
+            return Pause(problem, retryAt).takeIf {
+                changed || limited || network != null || failure is TimeoutCancellationException ||
+                    failure is DownloadRouteException || failure is NovelAccessException && failure.providerDenied ||
+                    status == 401 || status == 403 || status == 408 || status != null && status in 500..599
+            }
         }
     }
 }

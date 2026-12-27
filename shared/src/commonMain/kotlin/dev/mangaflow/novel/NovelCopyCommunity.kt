@@ -2,7 +2,7 @@ package dev.mangaflow.novel
 
 import dev.mangaflow.data.CopyMangaConfig
 import dev.mangaflow.data.SourceException
-import dev.mangaflow.data.SourceHttp
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.json.JSONException
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
@@ -28,10 +28,10 @@ private val copyNovelCommentId = Regex("[A-Za-z0-9_-]{1,160}")
 /** A reply control uses the very same identifier rule as the public comment endpoint. */
 internal fun isCopyNovelCommentId(id: String): Boolean = copyNovelCommentId.matches(id)
 
-internal class NovelCopyCommunity(config: CopyMangaConfig = CopyMangaConfig()) {
+internal class NovelCopyCommunity(config: CopyMangaConfig = CopyMangaConfig(), policy: ExperiencePolicyStore? = null) {
     private val api = config.apiOrigin.toHttpUrl()
     private val website = config.websiteOrigin.trimEnd('/')
-    private val http = SourceHttp(sourceId = "copy")
+    private val http = NovelHttp("copy", policy)
 
     /** Public list and threaded replies documented by Kira 480ddf3; no account headers. */
     suspend fun comments(book: NovelBook, page: Int = 0, replyTo: String? = null): NovelCommentPage {
@@ -58,8 +58,8 @@ internal class NovelCopyCommunity(config: CopyMangaConfig = CopyMangaConfig()) {
             .build()
         val response = http.request(request, "拷贝小说评论", book.url, maximumBytes = 512L * 1024)
         val envelope = try { JSONObject(response.text) } catch (_: JSONException) { malformed() }
-        if (envelope.optInt("code", -1) != 200)
-            throw SourceException("拷贝暂未返回小说评论，请稍后重试。", book.url)
+        val code = envelope.optInt("code", -1)
+        if (code != 200) http.rejectCopy(url, code, response)
         val data = envelope.optJSONObject("results") ?: malformed()
         val rows = data.optJSONArray("list") ?: malformed()
         val total = data.optInt("total", -1)

@@ -236,7 +236,7 @@ internal object DoubanAnimeParser {
         if (document.selectFirst("form[action*=sec.douban.com], iframe[src*=sec.douban.com], input[name=captcha-solution]") != null ||
             listOf("安全验证", "异常请求", "访问异常", "登录豆瓣").any { title.contains(it) } ||
             body.contains("检测到有异常请求") || body.contains("有异常请求从你的 IP 发出")) {
-            fail(stage, "豆瓣要求原站验证或登录，暂时无法读取；请稍后重试或在原站完成验证。")
+            throw AnimeVerificationRequired(DOUBAN_PROVIDER, stage, "豆瓣要求原站验证或登录，请先在原站确认访问权限。")
         }
         return document
     }

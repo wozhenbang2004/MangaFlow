@@ -30,19 +30,22 @@ internal class NovelFollowResult(
     val observed: NovelBook? = null,
     val history: NovelFollowHistory? = null,
     val request: Any? = null,
+    val retryAt: Long? = null,
 ) {
     val checking: Boolean get() = request != null
 }
 
 internal class NovelServices(context: PlatformContext, private val scope: CoroutineScope, val copyAccount: CopyAccountRepository) {
     private val cachePolicy = { contentCachePreferences(context) }
+    private val networkPolicy = ExperiencePolicyStore.get(context)
     private val copy = CopyNovelSource(
         identityProvider = { CopyAnonymousIdentityStore.load(context) },
         cachePreferences = { cachePolicy() },
+        policy = networkPolicy,
     )
     val websiteAccounts = NovelWebsiteAccounts.get(context)
     val catalogueReturn by lazy {
-        NovelCatalogueReturn(scope, ExperiencePolicyStore.get(context), DownloadRoutingStore.get(context).state,
+        NovelCatalogueReturn(scope, networkPolicy, DownloadRoutingStore.get(context).state,
             websiteAccounts.wenkuRevision)
     }
     // Public Copy results use the anonymous contract. Only Wenku attaches a
@@ -53,8 +56,9 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     val importWorker by lazy { NovelImportWorker(this, scope) }
     val online: List<NovelSource> = listOf(
         copy,
-        LightNovelSource(), WenkuNovelSource(websiteAccounts), LinovelSource(), SfNovelSource(),
-        EsjNovelSource(), BiliNovelSource(), NoveliaSource(),
+        LightNovelSource(networkPolicy), WenkuNovelSource(websiteAccounts, networkPolicy),
+        LinovelSource(networkPolicy), SfNovelSource(networkPolicy), EsjNovelSource(networkPolicy),
+        BiliNovelSource(networkPolicy), NoveliaSource(networkPolicy),
     )
     private val registered = (online + local).associateBy(NovelSource::id)
     val library = NovelLibraryStore.get(context)

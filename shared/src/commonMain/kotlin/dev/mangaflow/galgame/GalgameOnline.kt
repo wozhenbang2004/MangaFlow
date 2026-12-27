@@ -107,6 +107,8 @@ internal data class GalSourceResults(
     val accessDenied: Boolean = false,
     val connectionIssue: Boolean = false,
     val deferred: Boolean = false,
+    /** Monotonic milliseconds. A missing deadline never implies a suggested retry delay. */
+    val retryAt: Long? = null,
 )
 
 internal fun GalSource.localCatalogue(term: String) = this == GalSource.AUTHOR || this == GalSource.GALZY && term.isEmpty()
@@ -131,21 +133,36 @@ internal fun GalSource.queryHint(term: String): String? {
 
 internal fun galSourceFailure(failure: Exception): String {
     val message = failure.message.orEmpty()
+    val status = failure.galStatus()
+    val network = failure.galNetworkHint()
+    val pause = failure.galRetryWindow()
     // Adapters can include signed URLs, input or protocol details in an exception.
     // Display only fixed guidance or the shared sanitized network classification.
     val normalized = if (failure is AnimeSourceException) {
         SourceException(message, retryAfterSeconds = failure.retryAfterSeconds, httpStatus = failure.httpStatus)
     } else failure
-    return when {
+    val reason = when {
         failure is GalTouchGalAccessDenied -> failure.state.detail
+        status == 209 || status == 210 || status == null && failure.galAccessDenied() ->
+            "来源要求额外验证，请在原站查看访问要求。"
+        status == 401 -> "来源要求登录或更新授权（HTTP 401）。"
+        status == 403 -> "来源拒绝本次访问（HTTP 403），请到原站核对权限或验证要求。"
+        status == 407 -> "代理要求验证（HTTP 407），请检查网络线路。"
+        status == 429 -> "来源限制了请求频率（HTTP 429）。"
+        status == 503 -> "来源暂时不可用（HTTP 503）。"
+        status == 408 || status == 504 -> "等待来源响应超时（HTTP $status）。"
+        pause != null && status == null -> "来源要求暂缓请求。"
+        failure is GalHttpFailure && status != null -> "来源暂时无法读取（HTTP $status）。"
         normalized is SourceException && (normalized.httpStatus != null || normalized.retryAfterSeconds > 0L) ->
             searchFailureMessage(normalized)
+        network != null -> network
         "过于频繁" in message -> "请求过于频繁，请稍后重试。"
         "线路已变更" in message -> "线路已变更，请重新读取。"
         "超时" in message -> "请求超时，请检查线路后重试。"
         "目录" in message && ("可读取" in message || "可识别" in message) -> "目录格式有变化，可打开原站查看。"
         else -> searchFailureMessage(normalized)
     }
+    return if (pause == null) reason else "$reason ${pause.label}"
 }
 
 private val galNumericId = Regex("[1-9][0-9]{0,17}")
@@ -190,8 +207,14 @@ internal fun galProviderPage(source: GalSource, url: String): String? {
 // A site waiting for its own timeout must never hold up an unrelated provider.
 private val galSourceRequests = GalSource.entries.associateWith { Mutex() }
 
-internal suspend fun <T> withGalSourceRequest(source: GalSource, read: suspend () -> T): T =
-    withContext(Dispatchers.IO) { galSourceRequests.getValue(source).withLock { read() } }
+internal suspend fun <T> withGalSourceRequest(
+    source: GalSource, owner: Any = touchGalSessionChanges.value, local: Boolean = false, read: suspend () -> T,
+): T = withContext(Dispatchers.IO) {
+    if (!local) source.checkReadLimit(owner)
+    galSourceRequests.getValue(source).withLock {
+        if (local) read() else withGalReadLimit(source, owner, read)
+    }
+}
 
 internal suspend fun browseGalSources(
     context: PlatformContext,
@@ -218,7 +241,7 @@ internal suspend fun browseGalSource(
     return try {
         // Include time queued behind a request from another pane, not just network time.
         withTimeoutOrNull(18_000L) {
-            withGalSourceRequest(source) {
+            withGalSourceRequest(source, owner, source.localCatalogue(term)) {
                 // The request may have waited behind another lookup while the account changed.
                 if (owner !== touchGalSessionChanges.value) GalSourceResults(emptyList(), "账户已变更，请重新搜索。")
                 else if (route != source.routeRevision()) GalSourceResults(emptyList(), "线路已变更，请重新搜索。")
@@ -231,7 +254,8 @@ internal suspend fun browseGalSource(
         val denied = failure as? GalTouchGalAccessDenied
         GalSourceResults(emptyList(), galSourceFailure(failure),
             needsAuthorization = denied != null && denied.state != TouchGalState.FORBIDDEN,
-            accessDenied = denied != null, connectionIssue = failure.galConnectionFailure())
+            accessDenied = failure.galAccessDenied(), connectionIssue = failure.galConnectionFailure(),
+            retryAt = source.retryAt(owner))
     }
 }
 

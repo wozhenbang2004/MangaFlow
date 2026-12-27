@@ -3,6 +3,7 @@ package dev.mangaflow.novel
 import com.fleeksoft.ksoup.nodes.Document
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.net.DownloadRouteException
+import dev.mangaflow.net.networkFailureKind
 
 internal enum class WenkuStatus(val label: String, val description: String, val attention: Boolean = false) {
     EMPTY("未连接", "可通过轻小说文库官网登录，其他站点仅提供官网入口。"),
@@ -42,7 +43,7 @@ internal enum class WenkuIssue(val message: String) {
     SAVE("系统安全存储操作未完成，请检查本机权限与可用空间。"),
 }
 
-internal class WenkuFailure(val issue: WenkuIssue) : Exception(issue.message)
+internal class WenkuFailure(val issue: WenkuIssue, val retryAt: Long? = null) : Exception(issue.message)
 
 internal fun Throwable.wenkuIssue(): WenkuIssue = when (this) {
     is WenkuFailure -> issue
@@ -54,7 +55,7 @@ internal fun Throwable.wenkuIssue(): WenkuIssue = when (this) {
         null -> if (retryAfterSeconds > 0) WenkuIssue.BUSY else WenkuIssue.NETWORK
         else -> WenkuIssue.UNKNOWN
     }
-    else -> WenkuIssue.UNKNOWN
+    else -> if (networkFailureKind(this) != null) WenkuIssue.NETWORK else WenkuIssue.UNKNOWN
 }
 
 internal fun Document.novelChallenge(): Boolean {

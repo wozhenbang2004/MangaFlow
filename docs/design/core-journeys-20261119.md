@@ -13,6 +13,8 @@
 | WORK-05 · 作品中心 | 跨区关联在原位展开。同一版本的联网详情与本机进度并排，窄窗把续读、续播和本机版移到文字下方。多组关联通过标题菜单切换，收起回到同次搜索。 | 核对同名不同版、来源返回顺序颠倒、断网重试和来源撤下。键盘打开详情再返回时，仅原卡仍可见且用户未操作才恢复焦点。 |
 | NAV-06 · K 入口 | Android 点按打开抽屉，长按只展开专区菜单。Windows 外置 K 的标题预览当前指向，选中项和命中区域固定。打开后用方向键、首页键和末尾键定位，按 Esc 退出。 | 区分预览与选择。松手过早、离开目标、切换窗口不应触发跳转。悬停预览不应吞掉原输入框的 Esc。 |
 | HOME-07 · 短窗 | 先扣掉实际导航、筛选和安全区，再决定封面、操作行和可见作品数量。文字不随指示层缩放。窄屏把低频操作合并到有文字说明的菜单，保留当前筛选与主操作。 | 四区分别核对少量结果、来源晚到、横屏分屏与增大字体，检查第一排作品和下一步操作是否可读可点。 |
+| WORK-08 · 局部恢复 | 全局搜索保留有用结果。单个来源受限时，其他来源仍可选择和重试。倒计时只更新文字，到时由读者决定是否再查。访问被拒绝时停止批量重试，回到原站或专区确认。 | 观察一项已返回、一项受限、一项需授权时的按钮与数量。返回同一搜索不应再次发送关键词。 |
+| UPDATE-09 · 发布状态 | 软件更新把限流、拒绝访问、未发布和 Windows 安装包尚在上传分开。检查等待不应锁住已有安装包和暂停操作。发布记录可直达对应系统的构建进度。 | 核对小窗、大字、安装包已就绪和重启后仍需等待的状态。原签名渠道管理 iOS 更新。 |
 
 依据为[审美库第 58 版](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/)的 [tabsweep](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/?case=tabsweep)、[窄屏适配](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/guides/small-width.json)和[源码清单](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/sources.json)中的 `tabs-jelly-approved.html`、`tabs-jelly-drag.html`、`use-liquid.ts`。果冻预览的历史认可仅覆盖原示例。这里沿用已采用的 Ovio 81a1bcb 与项目的 Motion、Haze 实现。当前证据为源代码对照，Android 和 Windows 真机观感与操作待用户验收。
 

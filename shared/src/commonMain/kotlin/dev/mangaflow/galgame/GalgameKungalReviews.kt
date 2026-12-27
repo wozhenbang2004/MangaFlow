@@ -35,10 +35,12 @@ import dev.mangaflow.data.reviewPlainText
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.motion.MotionOutlinedButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 
 internal val galKungalCommunitySite = animePublicUrl("https://www.kungal.com/")
 private val kunReviewDate = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -89,16 +91,27 @@ internal fun GalKungalReviews(game: GalOnlineGame) {
     var rows by remember(workId, order, noSpoilers) { mutableStateOf(emptyList<GalKungalReview>()) }
     var more by remember(workId, order, noSpoilers) { mutableStateOf(false) }
     var loading by remember(workId, order, noSpoilers) { mutableStateOf(true) }
-    var failed by remember(workId, order, noSpoilers) { mutableStateOf(false) }
-    LaunchedEffect(context, workId, order, noSpoilers, page, attempt) {
+    var issue by remember(workId, order, noSpoilers) { mutableStateOf<GalCommunityIssue?>(null) }
+    val foreground = galInForeground()
+    LaunchedEffect(context, workId, order, noSpoilers, page, attempt, foreground) {
+        if (!loading || !foreground) return@LaunchedEffect
+        if (galOffline(context)) {
+            issue = GalCommunityIssue("尚未联网读取本页评价。", true)
+            loading = false
+            return@LaunchedEffect
+        }
         try {
-            val result = loadGalKungalReviews(context, workId, order, noSpoilers, page)
+            val result = withGalReadLimit(GalSource.KUNGAL) {
+                loadGalKungalReviews(context, workId, order, noSpoilers, page)
+            }
+            ensureActive()
             rows = (rows + result.items).distinctBy(GalKungalReview::id)
             more = result.hasMore
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            failed = true
+        } catch (failure: Exception) {
+            ensureActive()
+            issue = GalCommunityIssue(galSourceFailure(failure), failure.galConnectionFailure())
         }
         loading = false
     }
@@ -120,10 +133,11 @@ internal fun GalKungalReviews(game: GalOnlineGame) {
                 Spacer(Modifier.height(4.dp))
             }
         }
+        val problem = issue
         when {
             loading -> Text("正在读取评价…", style = MaterialTheme.typography.bodySmall)
-            failed -> GalKungalCommunityRetry("暂时无法读取评价。") {
-                failed = false
+            problem != null -> GalKungalCommunityRetry(problem) {
+                issue = null
                 loading = true
                 attempt++
             }
@@ -190,10 +204,16 @@ internal fun GalKungalCommunityLink(url: String, label: String, title: String = 
     }) { Text(label) }
 }
 
+internal data class GalCommunityIssue(val message: String, val connection: Boolean)
+
 @Composable
-internal fun GalKungalCommunityRetry(message: String, onRetry: () -> Unit) {
-    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-    MotionTextButton(onClick = onRetry) { Text("重试") }
+internal fun GalKungalCommunityRetry(problem: GalCommunityIssue, onRetry: () -> Unit) {
+    val offline = rememberGalOffline(LocalMangaContext.current)
+    val pause = rememberGalSourceLimits(touchGalSessionChanges.value)[GalSource.KUNGAL]
+    Text(problem.message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    if (pause != null && pause.label !in problem.message) Text(pause.label, style = MaterialTheme.typography.bodySmall)
+    RecoveryHint(active = offline || problem.connection)
+    MotionTextButton(onClick = onRetry, enabled = !offline && pause == null) { Text("重试") }
 }
 
 // The list preserves the site's raw score and exact total; a page can be sparse after moderation filters.

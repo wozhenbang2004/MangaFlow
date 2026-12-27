@@ -87,7 +87,7 @@ internal fun GalSourceCenter(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             GalChoiceMenu("更多浏览工具", overflowGlyph = 18.dp) {
-                if (!drafting && feeds.values.any { !it.needsAuthorization }) add(ActionMenuEntry("刷新当前范围",
+                if (!drafting && feeds.keys.any(results::bulkEligible)) add(ActionMenuEntry("刷新可用来源",
                     enabled = pending.isEmpty() && !results.offline, icon = Icons.Outlined.Refresh) { retryDiscover() })
                 add(ActionMenuEntry("鲲站筛选", icon = Icons.Outlined.Tune) { onTool(GalDiscoveryTool.KUNGAL_BROWSER) })
                 add(ActionMenuEntry("发行日历", icon = Icons.Outlined.CalendarMonth) { onTool(GalDiscoveryTool.CALENDAR) })
@@ -99,6 +99,7 @@ internal fun GalSourceCenter(
                 range.title,
                 "已读取 ${sourceList.size - pending.size - failedCount} / ${sourceList.size}".takeIf { sourceList.isNotEmpty() },
                 "${results.slow.size} 个响应较慢".takeIf { results.slow.isNotEmpty() },
+                "${results.paused.size} 个暂缓请求".takeIf { results.paused.isNotEmpty() },
                 "${results.deferredCount} 个待读取".takeIf { results.deferredCount > 0 },
                 "${failedCount - results.deferredCount} 个异常".takeIf { failedCount > results.deferredCount },
                 "$retainedCount 个保留上次结果".takeIf { retainedCount > 0 },
@@ -149,12 +150,14 @@ internal fun GalSourceCenter(
                 val status = when {
                     provider in pending -> "重试中…"
                     authorize -> account.status
+                    provider in results.paused -> "等待重试"
+                    result.accessDenied -> "访问受限"
                     result.games.isNotEmpty() -> "保留 ${result.games.size} 部"
                     result.deferred -> "待读取"
                     else -> "读取失败"
                 }
                 SearchProviderLine(provider.title, status, result.error,
-                    onRetry = if (provider in pending || results.offline && !authorize) null else ({
+                    onRetry = if (provider in pending || !authorize && (results.offline || provider in results.paused)) null else ({
                         if (authorize) touchGalSettings = !touchGalSettings else retryDiscover(provider)
                     }), actionLabel = if (authorize) (if (touchGalSettings) "收起" else "授权") else "重试") {
                     Icon(if (authorize) Icons.Outlined.Lock else Icons.Outlined.Language, null,
@@ -185,6 +188,7 @@ internal fun GalSourceCenter(
                     !enabled -> "已停用"
                     option in results.slow -> if (result?.games.isNullOrEmpty()) "响应较慢，仍在读取" else "刷新较慢 · 保留上次结果"
                     option in pending -> if (result?.games.isNullOrEmpty()) "读取中" else "正在刷新 · 保留上次结果"
+                    option in results.paused && result?.error == null -> results.paused[option]?.label
                     result?.deferred == true && result.games.isEmpty() -> "待读取"
                     result?.deferred == true -> "保留 ${result.games.size} 部 · 待更新"
                     result?.error != null -> if (result.games.isEmpty()) result.error
@@ -211,14 +215,14 @@ internal fun GalSourceCenter(
                         MotionIconButton(onClick = { touchGalSettings = !touchGalSettings }, tooltip = action) {
                             Icon(Icons.Outlined.Lock, action, Modifier.size(18.dp))
                         }
-                    } else if (option in failed && enabled && !results.offline) {
+                    } else if (option in failed && enabled && !results.offline && option !in results.paused) {
                         MotionIconButton(onClick = { retryDiscover(option) }, tooltip = "重试${option.title}") {
                             Icon(Icons.Outlined.Refresh, "重试${option.title}", Modifier.size(18.dp),
                                 tint = MaterialTheme.colorScheme.error)
                         }
                     }
                     GalChoiceMenu("${option.title} 操作", overflowGlyph = 18.dp) {
-                        if (result != null && result.error == null && option !in pending && option != GalSource.AUTHOR &&
+                        if (result != null && result.error == null && !results.offline && results.bulkEligible(option) && option != GalSource.AUTHOR &&
                             !(option == GalSource.GALZY && queryText.isEmpty())) {
                             add(ActionMenuEntry("仅刷新此来源", icon = Icons.Outlined.Refresh) { retryDiscover(option) })
                         }

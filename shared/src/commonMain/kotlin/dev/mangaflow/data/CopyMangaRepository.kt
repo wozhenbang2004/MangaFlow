@@ -779,12 +779,20 @@ class CopyMangaRepository(
             throw SourceException("$label 响应格式已变化，请查看原站提示。", webOrigin.toString(), cause = error)
         }
         val code = json.optInt("code", -1)
-        if (code in setOf(209, 210, 429)) {
-            api.rememberPause(url, response.retryAfterSeconds)
-            throw SourceException("$label 暂时被来源限制（$code），请稍后重试或查看原站。", webOrigin.toString(), response.retryAfterSeconds)
+        if (code != 200) {
+            val retry = if (code in setOf(209, 210, 403, 429, 503))
+                api.rememberPause(url, response.retryAfterSeconds, code) else 0L
+            val detail = when (code) {
+                209, 210, 429 -> "暂时被来源限制"
+                401 -> "需要登录，请检查账号状态"
+                403 -> "被来源拒绝，请查看原站提示"
+                503 -> "来源暂时繁忙"
+                else -> "暂时不可用"
+            }
+            val wait = if (retry > 0) " ${retry} 秒后可重试。" else ""
+            throw SourceException("$label $detail（业务码 $code）。$wait", webOrigin.toString(), retry,
+                httpStatus = code.takeIf { it in 100..599 })
         }
-        if (code == 401 || code == 403) throw SourceException("$label 被来源拒绝，请查看原站提示。", webOrigin.toString())
-        if (code != 200) throw SourceException("$label 暂时不可用（业务码 $code）。", webOrigin.toString())
         return json.opt("results")?.takeUnless { it == JSONObject.NULL }
             ?: throw SourceException("$label 未返回数据，请稍后重试或查看原站。", webOrigin.toString())
     }

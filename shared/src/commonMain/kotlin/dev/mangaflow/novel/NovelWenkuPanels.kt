@@ -148,6 +148,8 @@ internal fun NovelWenkuShelfSheet(
     var retry by remember(owner) { mutableIntStateOf(0) }
     var busy by remember(owner) { mutableStateOf(true) }
     var failure by remember(owner) { mutableStateOf<WenkuIssue?>(null) }
+    var retryAt by remember(owner) { mutableStateOf<Long?>(null) }
+    val waiting = rememberNovelRetryTime(retryAt)
     var books by remember(owner) { mutableStateOf(emptyList<NovelBook>()) }
     var fetched by remember(owner) { mutableStateOf(0L) }
     var query by remember(owner) { mutableStateOf("") }
@@ -161,7 +163,8 @@ internal fun NovelWenkuShelfSheet(
         }
         busy = true
         failure = null
-        val response = novelResult { accounts.wenku8Shelf(owner) }
+        retryAt = null
+        val response = novelReadResult { accounts.wenku8Shelf(owner) }
         if (!accounts.current(owner)) {
             retired = true
             return@LaunchedEffect
@@ -169,7 +172,10 @@ internal fun NovelWenkuShelfSheet(
         response.onSuccess {
             books = it
             fetched = wallTimeMillis()
-        }.onFailure { failure = it.wenkuIssue() }
+        }.onFailure {
+            failure = it.wenkuIssue()
+            retryAt = (it as? WenkuFailure)?.retryAt
+        }
         busy = false
     }
     val term = query.trim()
@@ -181,20 +187,22 @@ internal fun NovelWenkuShelfSheet(
     MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 680.dp) { dismiss ->
         val accepts = LocalMotionSheetAcceptsCallbacks.current
         fun owns() = accepts() && valid && owner != null && accounts.current(owner)
-        val refresh: () -> Unit = { if (!busy && owns()) { busy = true; retry++ } }
+        val refresh: () -> Unit = { if (!busy && waiting == null && owns()) { busy = true; retry++ } }
         val summary = when {
             !valid -> ""
+            waiting != null -> "$waiting 后可重试"
             fetched == 0L -> state.profile?.displayName.orEmpty()
             else -> "${books.size} 本 · 上次读取 " + formatInstantMillis(fetched, "MM-dd HH:mm")
         }
         Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight).imePadding()
             .padding(horizontal = 18.dp, vertical = 10.dp)) {
-            NovelPanelHeading("轻小说文库书架", summary, busy, if (valid) refresh else null, dismiss)
+            NovelPanelHeading("轻小说文库书架", summary, busy, if (valid && waiting == null) refresh else null, dismiss)
             when {
                 !valid -> EmptyMessage(if (state.status == WenkuStatus.EXPIRED) "需要重新登录" else "账号或线路已变化",
                     "请返回来源账号重新打开书架。本机阅读记录未更改。", "返回来源账号", dismiss)
                 fetched == 0L && busy -> QuietLoading("正在读取文库书架")
-                failure != null && books.isEmpty() -> EmptyMessage("未能读取文库书架", failure!!.message, "重试", refresh)
+                failure != null && books.isEmpty() -> EmptyMessage("未能读取文库书架", failure!!.message,
+                    "重试".takeIf { waiting == null }, refresh)
                 books.isEmpty() -> EmptyMessage("源站书架为空", "可在文库官网添加收藏。")
                 else -> {
                     failure?.let { issue ->
@@ -259,7 +267,7 @@ internal fun NovelSourceAccountsSheet(
             onCredentials = { credentials ->
                 if (browser === attempt && pending == null && accounts.current(attempt.owner)) {
                     pending = scope.launch {
-                        val reviewed = novelResult { accounts.reviewWenku8(credentials, attempt.owner) }
+                        val reviewed = novelReadResult { accounts.reviewWenku8(credentials, attempt.owner) }
                         if (browser !== attempt) return@launch
                         pending = null
                         reviewed.onSuccess { attempt.review = it }.onFailure { attempt.error = it.wenkuIssue().message }

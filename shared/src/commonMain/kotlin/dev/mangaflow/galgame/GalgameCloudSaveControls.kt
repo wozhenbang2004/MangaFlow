@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +68,9 @@ internal fun GalCloudSaveControls(
     reviewLocal: (GalSaveBackup) -> Unit,
 ) {
     var expanded by remember(game.id, game.addedAt) { mutableStateOf(false) }
+    // Do not let collapsing the controls clear a pending receipt. Retain neither the pairing
+    // secret nor a server address. A new credential revision cannot see an old account's hint.
+    val pendingUploads = remember(game.id, game.addedAt) { mutableStateMapOf<Pair<Long, String>, Unit>() }
     if (!expanded) {
         MotionTextButton(onClick = { expanded = true }) { Text("WebDAV 云存档") }
         return
@@ -101,7 +105,7 @@ internal fun GalCloudSaveControls(
     val initialSession = remember { session }
     composeKey(session) {
         GalCloudSession(game, library, enabled, allowUpload, refreshLocal, backups, canImport, showLocalBackup,
-            reviewLocal, destination, revision, route, connectionChanged = session !== initialSession,
+            reviewLocal, destination, revision, route, pendingUploads, connectionChanged = session !== initialSession,
             onCollapse = { expanded = false },
             onWriteCancelled = { inventoryScope.launch { latestRefresh() } }, current = {
                 val live = webdav.config.value
@@ -119,6 +123,7 @@ private fun GalCloudSession(
     refreshLocal: suspend () -> Unit, backups: List<GalSaveBackup>, canImport: Boolean,
     showLocalBackup: (String) -> Boolean, reviewLocal: (GalSaveBackup) -> Unit,
     destination: WebDavBackupConfig, revision: Long, route: DownloadRouteSnapshot?,
+    pendingUploads: MutableMap<Pair<Long, String>, Unit>,
     connectionChanged: Boolean, onCollapse: () -> Unit, onWriteCancelled: () -> Unit, current: () -> Boolean,
 ) {
     val context = LocalMangaContext.current
@@ -139,6 +144,8 @@ private fun GalCloudSession(
     var networkIssue by remember { mutableStateOf(false) }
     var listing by remember(pairing) { mutableStateOf<GalCloudSaveListing?>(null) }
     var stale by remember(pairing) { mutableStateOf(false) }
+    val receiptKey = remember(revision, pairing) { revision to galCloudGroupKey(pairing) }
+    val unconfirmedUpload = receiptKey in pendingUploads
     val latestRefresh by rememberUpdatedState(refreshLocal)
     val latestLocate by rememberUpdatedState(showLocalBackup)
     val offline = rememberGalOffline(context)
@@ -158,8 +165,10 @@ private fun GalCloudSession(
     }
 
     val routed = route != null
+    val wait = galCloudLimits.current()[revision]
+    val canTransfer = routed && !offline && wait == null
     val canAct = codes != null && enabled && busy == null
-    val canUpload = canAct && allowUpload && routed && game.saveFolderUri != null
+    val canUpload = canAct && allowUpload && canTransfer && !unconfirmedUpload && game.saveFolderUri != null
     var reviewUpload by remember(game, pairing, canUpload, listing, stale) { mutableStateOf(false) }
     fun requireOwner() {
         check(current()) { "WebDAV 连接已更改，请重新读取。" }
@@ -189,6 +198,8 @@ private fun GalCloudSession(
 
     fun runCloud(label: String, action: GalCloudAction = GalCloudAction.PAIR, operation: suspend () -> String) {
         if (!scope.isActive || !canAct || busy != null || codes == null || (codes?.current ?: defaultCode) != pairing) return
+        if (action != GalCloudAction.PAIR && (!current() || galOffline(context) || galCloudLimits[revision] != null)) return
+        if (action == GalCloudAction.UPLOAD && receiptKey in pendingUploads) return
         val transfer = if (action == GalCloudAction.PAIR) null else GalCloudTransfer(revision, route ?: return)
         val writing = action == GalCloudAction.UPLOAD || action == GalCloudAction.IMPORT
         fun receipt(): String? = when (transfer?.publication?.value) {
@@ -220,7 +231,7 @@ private fun GalCloudSession(
             } catch (error: Exception) {
                 failed = transfer?.publication?.value != GalCloudPublication.ACCEPTED
                 if (action != GalCloudAction.PAIR) stale = true
-                networkIssue = error is GalCloudRequestFailure && !error.accessDenied
+                networkIssue = error is GalCloudRequestFailure && error.connectionIssue
                 if (error is GalCloudRequestFailure && error.accessDenied) {
                     listing = null
                     input = ""
@@ -230,9 +241,14 @@ private fun GalCloudSession(
                     listing = null
                     input = ""
                 }
-                status = receipt() ?: galCloudFailure(error)
+                val outcome = receipt()
+                status = when (transfer?.publication?.value) {
+                    GalCloudPublication.UNCERTAIN -> listOfNotNull(galCloudFailure(error), outcome).joinToString(" ")
+                    else -> outcome ?: galCloudFailure(error)
+                }
                 if (writing) latestRefresh()
             } finally {
+                if (transfer?.publication?.value == GalCloudPublication.UNCERTAIN) pendingUploads[receiptKey] = Unit
                 busy = null
                 job = null
             }
@@ -261,10 +277,11 @@ private fun GalCloudSession(
                 checkPairing()
                 listing = result
                 stale = false
+                pendingUploads.remove(receiptKey)
                 if (result.versions.isEmpty()) "未找到可读版本，请核对 WebDAV 目录和配对组。" else ""
             }
-        }, enabled = canAct && routed) {
-            Text(if (listing == null && !stale) "读取云端版本" else "刷新云端版本")
+        }, enabled = canAct && canTransfer) {
+            Text(if (unconfirmedUpload) "核对上传结果" else if (listing == null && !stale) "读取云端版本" else "刷新云端版本")
         }
         MotionTextButton(onClick = { reviewUpload = true }, enabled = canUpload) { Text("上传当前存档") }
         MotionTextButton(onClick = {
@@ -391,10 +408,15 @@ private fun GalCloudSession(
     if (status.isNotEmpty()) Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         style = MaterialTheme.typography.bodySmall)
+    if (unconfirmedUpload && status.isEmpty() && busy == null)
+        Text("上传结果未确认，请先刷新云端列表，避免重复上传。", style = MaterialTheme.typography.bodySmall)
+    if (wait != null) Text("WebDAV · ${wait.label}", style = MaterialTheme.typography.bodySmall)
+    else if (offline) Text("当前离线，可核对本机副本，联网后请手动刷新。", style = MaterialTheme.typography.bodySmall)
     RecoveryHint(active = offline || networkIssue)
 
     listing?.takeIf { it.versions.isNotEmpty() }?.let { snapshot ->
-        GalCloudVersions(game, snapshot, backups, stale, browsing = busy == null, enabled = canAct && canImport, review = { imported ->
+        GalCloudVersions(game, snapshot, backups, stale, browsing = busy == null, enabled = canAct && canImport,
+            canTransfer = canTransfer, review = { imported ->
             if (current() && listing === snapshot && busy == null) reviewLocal(imported)
         }, locate = { imported ->
             if (current() && listing === snapshot && busy == null && !latestLocate(imported.id)) {
@@ -430,7 +452,7 @@ private fun GalCloudSession(
 @Composable
 private fun GalCloudVersions(
     game: GalGame, snapshot: GalCloudSaveListing, backups: List<GalSaveBackup>, stale: Boolean,
-    browsing: Boolean, enabled: Boolean, review: (GalSaveBackup) -> Unit, locate: (GalSaveBackup) -> Unit,
+    browsing: Boolean, enabled: Boolean, canTransfer: Boolean, review: (GalSaveBackup) -> Unit, locate: (GalSaveBackup) -> Unit,
     download: (GalCloudSaveVersion, GalSaveBackup?) -> Unit,
 ) {
     // A receipt identifies this exact collection + immutable remote object. A matching
@@ -449,7 +471,7 @@ private fun GalCloudVersions(
     var page by remember(snapshot, onlyMissing) { mutableStateOf(0) }
     val index = page.coerceIn(0, pages - 1)
     val visible = filtered.subList(index * 8, minOf(size, (index + 1) * 8))
-    var copyRequest by remember(snapshot, index, onlyMissing, enabled, stale, backups) {
+    var copyRequest by remember(snapshot, index, onlyMissing, enabled, stale, backups, canTransfer) {
         mutableStateOf<GalSaveBackup?>(null)
     }
     val total = if (versions.size == 50) "最近 50 份" else "${versions.size} 份"
@@ -469,7 +491,7 @@ private fun GalCloudVersions(
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text("$label · 上传于 $time$amount", style = MaterialTheme.typography.titleSmall)
             if (imported == null) {
-                MotionTextButton(onClick = { download(version, null) }, enabled = enabled && !stale,
+                MotionTextButton(onClick = { download(version, null) }, enabled = enabled && !stale && canTransfer,
                     modifier = Modifier.semantics { contentDescription = "导入到本机 · $label · $time$amount" }) { Text("导入到本机") }
             } else {
                 val saved = remember(imported.createdAt) { formatInstantMillis(imported.createdAt, "yyyy-MM-dd HH:mm:ss") }
@@ -491,7 +513,7 @@ private fun GalCloudVersions(
                     MotionTextButton(onClick = { copyRequest = null; review(imported) }, enabled = enabled) { Text("核对本机副本") }
                     MotionTextButton(onClick = { copyRequest = null; locate(imported) }, enabled = enabled) { Text("定位备份") }
                     MotionTextButton(onClick = { copyRequest = imported.takeUnless { it == copyRequest } },
-                        enabled = enabled && !stale) {
+                        enabled = enabled && !stale && canTransfer) {
                         Text(if (copyRequest == imported) "取消另存" else "重新下载")
                     }
                 }
@@ -502,7 +524,7 @@ private fun GalCloudVersions(
                             copyRequest = null
                             download(version, imported)
                         }
-                    }, enabled = enabled && !stale) { Text("确认另存") }
+                    }, enabled = enabled && !stale && canTransfer) { Text("确认另存") }
                 }
             }
         }

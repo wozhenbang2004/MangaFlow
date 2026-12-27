@@ -619,7 +619,7 @@ private class TrackingHttp(
             throw TrackingException(TrackingFailure.NETWORK, "连接未完成，进度已保留在本机，请稍后重试。", cause = failure)
         }
         if (response.code == 429 || response.code == 503) {
-            val until = wallTimeMillis() + (retryAfterMillis(response.header("Retry-After")) ?: 60_000L).coerceIn(1_000L, 86_400_000L)
+            val until = wallTimeMillis() + (retryAfterMillis(response.header("Retry-After"), serverDate = response.header("Date")) ?: 60_000L).coerceIn(1_000L, 86_400_000L)
             synchronized(paceLock) { pausedUntil[provider] = maxOf(pausedUntil[provider] ?: 0L, until) }
             throw TrackingException(TrackingFailure.NETWORK, "服务暂时限流或繁忙，稍后会继续核对。", retryAt = until)
         }

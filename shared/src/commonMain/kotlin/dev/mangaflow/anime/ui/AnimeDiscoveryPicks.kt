@@ -205,6 +205,7 @@ internal fun AnimeDiscoveryPicks(
         onScores = { shownItem -> if (live(shownItem.key) != null) onScores(shownItem) },
         workActions = actions.forCurrent { live(it.id)?.subject },
         onRefresh = {}, onRetry = { if (current()) controller.retryDiscovery(key) },
+        onReconnect = { id -> if (current()) controller.retryDiscoveryOnReconnect(key, id) },
         onMore = {}, onPreparePage = {}, onClearTag = {},
         pickVisit = visit, pickReasons = reasons, featured = featured, contentTopPadding = top,
         homeNavigation = {

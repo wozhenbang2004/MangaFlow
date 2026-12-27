@@ -74,7 +74,13 @@ internal sealed interface NovelBlock {
     data class Image(val url: String, val referer: String = "") : NovelBlock
 }
 
-internal class NovelAccessException(message: String, val signInRequired: Boolean = false) : Exception(message)
+internal class NovelAccessException(
+    message: String, val signInRequired: Boolean = false, val providerDenied: Boolean = signInRequired,
+    val accountAction: Boolean = signInRequired,
+) : Exception(message)
+
+internal fun Throwable?.needsNovelAccount(sourceId: String) =
+    sourceId == "wenku8" && this is NovelAccessException && accountAction
 
 internal interface NovelSource {
     val id: String

@@ -195,6 +195,7 @@ internal fun GalMetadataPicker(
     val scope = source
     val targets = remember(scope, providers) { if (scope == null) providers else listOf(scope) }
     val routes = rememberGalRoutes(context, targets)
+    val pauses = rememberGalSourceLimits(owner)
     val revision = input.revision
     val keyword = input.term.trim()
     val batch = remember(input, revision, input.composing, targets, routes) { GalMetadataBatch() }
@@ -227,8 +228,14 @@ internal fun GalMetadataPicker(
             }
         }
     }
-    val canSearch = active && !offline && keyword.isNotBlank() && !input.composing && batch.requests.isEmpty()
+    val canSearch = active && !offline && keyword.isNotBlank() && !input.composing && batch.requests.isEmpty() &&
+        targets.any { it !in pauses }
     GalLookupField(input, active, canSearch, "搜索作品资料") { submit() }
+    for (site in targets) {
+        val pause = pauses[site]
+        if (pause != null && batch.replies[site]?.result?.error == null)
+            Text("${site.title} · ${pause.label}", style = MaterialTheme.typography.bodySmall)
+    }
     RecoveryHint(active = offline || batch.replies.values.any { it.result.connectionIssue })
     if (input.composing || batch.requests.isEmpty() && batch.replies.isEmpty()) return
     for (provider in targets) {
@@ -268,6 +275,7 @@ internal fun GalMetadataPicker(
             val row = batch.replies[site]?.result
             when {
                 site in batch.requests -> "…" to "搜索中"
+                site in pauses -> "…" to "暂缓请求"
                 row?.error != null -> "!" to "失败"
                 row?.hint != null -> "—" to "跳过"
                 else -> (row?.games?.size ?: 0).let { "$it" to "$it 个条目" }
@@ -280,7 +288,7 @@ internal fun GalMetadataPicker(
     }
     val failures = targets.filter { site ->
         val row = batch.replies[site]?.result
-        site !in batch.requests && row?.error != null && !row.needsAuthorization && !row.accessDenied
+        site !in batch.requests && site !in pauses && row?.error != null && !row.needsAuthorization && !row.accessDenied
     }
     if (pending && loading || targets.size > 1) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
@@ -299,8 +307,14 @@ internal fun GalMetadataPicker(
     val refreshing = provider in batch.requests
     if (current.error != null && !refreshing) {
         SearchProviderLine(provider.title,
-            if (current.games.isEmpty()) "读取失败" else "保留上次结果 · 重试后可关联", current.error,
-            onRetry = if (active && !offline && provider in failures) ({ submit(listOf(provider)) }) else null) {
+            when {
+                current.accessDenied -> "访问受限"
+                provider in pauses -> "等待重试"
+                current.games.isEmpty() -> "读取失败"
+                else -> "保留上次结果 · 重试后可关联"
+            }, current.error,
+            onRetry = if (active && !offline && provider !in pauses && !current.needsAuthorization)
+                ({ submit(listOf(provider)) }) else null) {
             Icon(Icons.Outlined.Search, null, Modifier.size(17.dp), tint = colors.error)
         }
     }

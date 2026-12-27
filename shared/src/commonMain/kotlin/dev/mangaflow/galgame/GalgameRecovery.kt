@@ -17,12 +17,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
-import dev.mangaflow.anime.sources.AnimeSourceException
-import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.SourceFailureKind
 import dev.mangaflow.data.SourceStage
 import dev.mangaflow.data.sourceFailureSummary
 import dev.mangaflow.experience.ExperiencePolicyStore
+import dev.mangaflow.net.NetworkFailureKind
+import dev.mangaflow.net.networkFailureKind
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -48,9 +48,17 @@ internal fun galInForeground(): Boolean {
 }
 
 internal fun Exception.galConnectionFailure(): Boolean {
-    if (this is GalTouchGalAccessDenied || this is AnimeSourceException && this.httpStatus != null ||
-        this is SourceException && this.httpStatus != null) return false
+    if (galAccessDenied() || galStatus() != null || galRetryWindow() != null) return false
+    if (networkFailureKind(this) != null) return true
     return sourceFailureSummary(SourceStage.SEARCH, this).kind == SourceFailureKind.NETWORK
+}
+
+// Shared transport timeouts can also refer to image transfers. A game request must
+// never promise a resumable byte range or expose the address from the cause.
+internal fun Exception.galNetworkHint(): String? = when (val kind = networkFailureKind(this)) {
+    NetworkFailureKind.REQUEST_TIMEOUT, NetworkFailureKind.TRANSFER_TIMEOUT -> "网络传输超时，请检查连接后重试。"
+    null -> null
+    else -> "${kind.message}。"
 }
 
 @Composable

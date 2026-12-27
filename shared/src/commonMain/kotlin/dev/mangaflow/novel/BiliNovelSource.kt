@@ -3,7 +3,7 @@ package dev.mangaflow.novel
 import com.fleeksoft.ksoup.Ksoup
 import com.fleeksoft.ksoup.nodes.Document
 import dev.mangaflow.data.SourceException
-import dev.mangaflow.data.SourceHttp
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
 import dev.mangaflow.net.Request
@@ -11,13 +11,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** Public lists, catalogue, and readable pages of 哔哩轻小说. Search keeps the site's browser verification. */
-internal class BiliNovelSource : NovelSource {
+internal class BiliNovelSource(policy: ExperiencePolicyStore? = null) : NovelSource {
     override val id = "bilinovel"
     override val label = "哔哩轻小说"
     override val feeds = setOf(NovelFeed.LATEST, NovelFeed.POPULAR)
     override val canSearch = false
     private val origin = "https://www.bilinovel.net/".toHttpUrl()
-    private val http = SourceHttp(sourceId = "novel-$id")
+    private val http = NovelHttp(novelRouteId(id), policy)
     private val bookPath = Regex("^/novel/([0-9]{1,18})[.]html$")
     private val chapterPath = Regex("^/novel/([0-9]{1,18})/([0-9]{1,18})(?:_([0-9]{1,3}))?[.]html$")
     private val sourceId = Regex("^[0-9]{1,18}$")
@@ -171,7 +171,7 @@ internal class BiliNovelSource : NovelSource {
         val text = http.request(request, operation, url.toString()).text
         val document = Ksoup.parse(text, url.toString())
         if (document.selectFirst("#challenge-form") != null) {
-            throw NovelAccessException("哔哩轻小说要求在原站完成访问验证。")
+            throw NovelAccessException("哔哩轻小说要求在原站完成访问验证。", providerDenied = true)
         }
         return document
     }

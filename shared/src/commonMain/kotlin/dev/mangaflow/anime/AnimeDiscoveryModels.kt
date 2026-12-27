@@ -114,6 +114,11 @@ data class AnimeDiscoveryFeed(
     val retryScheduled: Boolean = false,
     /** Current scheduled/running automatic attempt (1–3), otherwise zero. */
     val retryAttempt: Int = 0,
+    /** In-process monotonic deadline for a server-directed delay, not the local retry budget. */
+    val retryNotBeforeMillis: Long? = null,
+    val failureStatus: Int? = null,
+    /** Only a single failed, read-only transport operation may offer opt-in reconnect. */
+    val reconnectRequest: Long? = null,
 )
 
 fun animeDiscoveryFeedKey(tab: AnimeDiscoveryTab): String = "browse:" + tab.name

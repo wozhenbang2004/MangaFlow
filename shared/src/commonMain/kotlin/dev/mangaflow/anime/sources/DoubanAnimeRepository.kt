@@ -22,6 +22,7 @@ import dev.mangaflow.net.NetworkFailureKind
 import dev.mangaflow.net.NetworkTransferException
 import dev.mangaflow.net.identity
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -72,7 +73,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
         onPreview: (suspend (AnimeMetadataPage) -> Unit)?,
         onVerified: (suspend (position: Int, subject: AnimeSubject) -> Unit)?): AnimeMetadataPage =
         withContext(Dispatchers.Default) {
-            val startedAt = wallTimeMillis()
+            val startedAt = monotonicTimeMillis()
             val keyword = validateSearch(query, page)
             val requestedRoute = route()
             val generation = cache.generation
@@ -95,8 +96,10 @@ class DoubanAnimeRepository(context: PlatformContext) {
             val permits = Semaphore(2)
             val resultMutex = Mutex()
             val completed = MutableList<Result<AnimeSubject?>?>(document.candidates.size) { null }
+            var stopped: AnimeSourceException? = null
+            var retryAt: Long? = null
             // Return verified rows even if another detail stalls; unknown genres never become non-animation.
-            withTimeoutOrNull((18_000L - (wallTimeMillis() - startedAt)).coerceAtLeast(1L)) {
+            withTimeoutOrNull((18_000L - (monotonicTimeMillis() - startedAt)).coerceAtLeast(1L)) {
                 coroutineScope {
                     document.candidates.mapIndexed { index, candidate -> async {
                         val result = permits.withPermit {
@@ -104,11 +107,25 @@ class DoubanAnimeRepository(context: PlatformContext) {
                                 // Retrying an incomplete page must progress past already verified subjects.
                                 // Explicit subject refresh remains available through detail(forceRefresh = true).
                                 val detail = readSubject(candidate.canonicalDoubanId()!!.toString(), requestedRoute,
-                                    generation, forceRefresh = false)
+                                    generation, forceRefresh = false) {
+                                    // A denied response stops the queued HTTP fan-out. Fresh verified
+                                    // local documents and already-running reads can still contribute.
+                                    resultMutex.withLock { stopped }?.let { throw it }
+                                }
                                 Result.success(if (detail.animation) detail.subject.retainObservedMetadata(candidate) else null)
                             } catch (cancel: CancellationException) { throw cancel }
                             catch (failure: DownloadRouteException) { throw failure }
-                            catch (failure: Exception) { Result.failure(failure) }
+                            catch (failure: Exception) {
+                                if (failure is AnimeSourceException && failure.stopsAutomaticDiscovery) {
+                                    resultMutex.withLock {
+                                        // The other in-flight candidate may establish a stricter access
+                                        // boundary or a later deadline. Preserve both independently.
+                                        if (stopped == null || failure.requiresAccessCheck) stopped = failure
+                                        failure.readPause()?.let { retryAt = maxOf(retryAt ?: it.until, it.until) }
+                                    }
+                                }
+                                Result.failure(failure)
+                            }
                         }
                         resultMutex.withLock { completed[index] = result }
                         val subject = result.getOrNull()
@@ -124,13 +141,25 @@ class DoubanAnimeRepository(context: PlatformContext) {
                 AnimeSourceStage.METADATA, "确认动画资料超时，请重试本页。")) }
             val items = details.mapNotNull { it.getOrNull() }.distinctBy { it.id }
             val failures = details.mapNotNull { it.exceptionOrNull() }
-            val errors = listOfNotNull(document.error, failures.firstOrNull()?.let {
-                "${failures.size} 部作品的动画类型或资料读取失败：${it.message ?: "请稍后重试。"}"
+            val restriction = resultMutex.withLock { stopped }
+            if (items.isEmpty() && restriction != null) throw restriction
+            val notice = restriction?.let { dev.mangaflow.anime.animeSearchFailure(it) }
+            val errors = listOfNotNull(document.error, notice ?: failures.firstOrNull()?.let {
+                "${failures.size} 部作品的动画类型尚未核实，请稍后重试。"
             })
             if (items.isEmpty() && errors.isNotEmpty()) throw AnimeSourceException(DOUBAN_PROVIDER,
                 AnimeSourceStage.SEARCH, errors.joinToString("\n"), cause = failures.firstOrNull())
             val value = AnimeMetadataPage(items, page, document.nextUrl != null,
-                error = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"))
+                error = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"), accessNotice = notice,
+                retryAt = retryAt?.takeIf { it > monotonicTimeMillis() },
+                accessDenied = restriction?.requiresAccessCheck == true)
+            if (value.error != null) {
+                // A partial verification cannot replace a completed page or its cursor.
+                val previous = readSearch(key, page, freshOnly = false)?.takeIf { it.requestUrl == requestUrl.toString() }
+                checkScope(requestedRoute, generation)
+                if (previous != null && (previous.value.error == null || previous.value.items.size >= items.size))
+                    return@withContext value
+            }
             val encoded = JSONObject().put("page", page).put("url", requestUrl.toString())
                 .put("next", document.nextUrl).put("error", value.error?.let { "部分资料未核实。" })
                 .put("items", JSONArray(items.map(AnimeDocumentCodec::subject))).toString()
@@ -228,7 +257,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
     }
 
     private suspend fun readSubject(id: String, requestedRoute: DownloadRouteSnapshot, generation: Long,
-        forceRefresh: Boolean, needSynopsis: Boolean = false): DoubanSubjectDocument {
+        forceRefresh: Boolean, needSynopsis: Boolean = false, beforeFetch: (suspend () -> Unit)? = null): DoubanSubjectDocument {
         checkScope(requestedRoute, generation)
         if (!forceRefresh) cachedSubject(id, requestedRoute, freshOnly = true)?.takeIf {
             !needSynopsis || !it.animation || it.subject.description.isNotBlank()
@@ -236,6 +265,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
             checkScope(requestedRoute, generation)
             return it
         }
+        beforeFetch?.invoke()
         val response = read(animePublicUrl("https://movie.douban.com/subject/$id/"), AnimeSourceStage.METADATA,
             requestedRoute, referer = "https://movie.douban.com/")
         checkScope(requestedRoute, generation)

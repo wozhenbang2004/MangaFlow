@@ -24,7 +24,9 @@ import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
+import dev.mangaflow.net.NetworkFailureKind
 import dev.mangaflow.net.identity
+import dev.mangaflow.net.networkFailureKind
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.normalizeNfkc
 import kotlinx.coroutines.CancellationException
@@ -521,6 +523,8 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
         } ?: throw AnimeSourceException(provider.routingId, AnimeSourceStage.METADATA, "等待 ${provider.label} 评论超时。")
         try {
             return try { attempt() } catch (failure: AnimeSourceException) {
+                if (failure.stopsAutomaticDiscovery || networkFailureKind(failure) == NetworkFailureKind.NO_NETWORK)
+                    throw failure
                 val wait = discoveryRetryDelay(failure, transientDelay = 450L)?.takeIf { it <= 4_000L } ?: throw failure
                 delay(wait)
                 attempt()

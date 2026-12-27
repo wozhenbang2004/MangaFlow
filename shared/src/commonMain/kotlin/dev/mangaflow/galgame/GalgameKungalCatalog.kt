@@ -126,7 +126,9 @@ internal suspend fun loadGalKungalDetail(context: PlatformContext, game: GalOnli
     }
 }
 
-internal suspend fun loadGalKungalReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> = coroutineScope {
+internal suspend fun loadGalKungalReleases(
+    context: PlatformContext, game: GalOnlineGame, partial: (String, Exception) -> Unit,
+): List<GalOnlineRelease> = coroutineScope {
     val device = currentGalDownloadPlatform ?: return@coroutineScope emptyList()
     val workId = kungalResourceWorkId(game)
     val hostedRequest = async { readKungalReleaseList { loadKungalHostedReleases(context, workId, device) } }
@@ -135,7 +137,12 @@ internal suspend fun loadGalKungalReleases(context: PlatformContext, game: GalOn
     val forum = forumRequest.await()
     val versions = hosted.getOrDefault(emptyList()) + forum.getOrDefault(emptyList())
     if (versions.isEmpty()) {
-        (hosted.exceptionOrNull() ?: forum.exceptionOrNull())?.let { throw it }
+        val failures = listOfNotNull(hosted.exceptionOrNull(), forum.exceptionOrNull()).filterIsInstance<Exception>()
+        (failures.firstOrNull { it.galAccessDenied() } ?: failures.firstOrNull { it.galRetryWindow() != null }
+            ?: failures.firstOrNull())?.let { throw it }
+    } else {
+        (hosted.exceptionOrNull() as? Exception)?.let { partial("托管资源", it) }
+        (forum.exceptionOrNull() as? Exception)?.let { partial("论坛资源", it) }
     }
     versions
 }
@@ -148,7 +155,7 @@ private fun kungalResourceWorkId(game: GalOnlineGame): Long {
 
 private suspend fun readKungalReleaseList(block: suspend () -> List<GalOnlineRelease>): Result<List<GalOnlineRelease>> =
     try {
-        Result.success(block())
+        Result.success(withGalReadLimit(GalSource.KUNGAL, read = block))
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {

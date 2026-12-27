@@ -18,11 +18,10 @@ import dev.mangaflow.net.networkFailureKind
 import dev.mangaflow.net.retryAfterMillis
 import dev.mangaflow.platform.ConcurrentMap
 import dev.mangaflow.platform.sha256
-import dev.mangaflow.platform.wallTimeMillis
+import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlin.math.ceil
 
 enum class AnimeSourceStage { SEARCH, CATALOG, RESOLVE, METADATA, TRACKING, AUTH }
 
@@ -33,7 +32,42 @@ open class AnimeSourceException(
     val httpStatus: Int? = null,
     val retryAfterSeconds: Long = 0,
     cause: Throwable? = null,
-) : IllegalStateException(message, cause)
+) : IllegalStateException(message, cause) {
+    // A partial page may still be collecting in-flight rows after this response.
+    internal val receivedAt = monotonicTimeMillis()
+}
+
+/** A confirmed challenge page can carry a normal HTTP 200. Do not invent a status for it. */
+internal class AnimeVerificationRequired(sourceId: String, stage: AnimeSourceStage, message: String) :
+    AnimeSourceException(sourceId, stage, message)
+
+internal val AnimeSourceException.requiresAccessCheck: Boolean
+    get() = this is AnimeVerificationRequired || httpStatus == 209 || httpStatus == 210 || httpStatus == 401 || httpStatus == 403
+
+/** An HTTP date is relative to wall time once, when parsed. A subsequent clock
+ * correction must neither lift an origin restriction nor strand a catalogue. */
+internal class AnimeReadPause(val status: Int?, val until: Long) {
+    fun failure(source: String, stage: AnimeSourceStage, now: Long): AnimeSourceException {
+        val seconds = ((until - now + 999L) / 1_000L).coerceIn(1L, 86_400L)
+        val reason = if (status == 429) "来源限制了请求频率" else "来源服务暂时繁忙"
+        val code = status?.let { "（HTTP $it）" }.orEmpty()
+        return AnimeSourceException(source, stage, "$reason$code，建议间隔 $seconds 秒再试。", status, seconds)
+    }
+}
+
+internal fun AnimeSourceException.retryWindowMillis(): Long? {
+    if (requiresAccessCheck) return null
+    val seconds = retryAfterSeconds.takeIf { it > 0L } ?: when (httpStatus) {
+        429 -> 60L
+        503 -> 30L
+        else -> return null
+    }
+    return seconds.coerceAtMost(86_400L) * 1_000L
+}
+
+internal fun AnimeSourceException.readPause(): AnimeReadPause? =
+    retryWindowMillis()?.let { AnimeReadPause(httpStatus, receivedAt + it) }
+        ?.takeIf { it.until > monotonicTimeMillis() }
 
 internal data class AnimeHttpResponse(val url: HttpUrl, val code: Int, val text: String, val bytes: ByteArray = byteArrayOf())
 
@@ -85,9 +119,11 @@ internal class AnimeHttp(
         var remainingRedirects = 5
         while (true) {
             val pauseKey = "${current.scheme}://${current.host}:${current.port}"
-            val remaining = (pauses[pauseKey] ?: 0L) - wallTimeMillis()
-            if (remaining > 0) throw AnimeSourceException(sourceId, stage,
-                "来源请求过于频繁，请稍后重试。", retryAfterSeconds = ceil(remaining / 1000.0).toLong())
+            pauses[pauseKey]?.let { pause ->
+                val now = monotonicTimeMillis()
+                if (pause.until > now) throw pause.failure(sourceId, stage, now)
+                pauses.remove(pauseKey, pause)
+            }
             val request = Request.Builder().url(current)
                 .header("User-Agent", if (sourceId == "anime-bangumi") API_USER_AGENT else USER_AGENT)
                 .header("Accept", "application/json, text/html;q=0.9, */*;q=0.8")
@@ -122,24 +158,37 @@ internal class AnimeHttp(
                     throw AnimeSourceException(sourceId, stage, "受限接口跳转到了其他站点，已停止请求。", response.code)
                 continue
             }
-            if (response.code == 429 || response.code == 503) {
-                val retry = (retryAfterMillis(response.header("Retry-After")) ?: 60_000L).coerceIn(1_000L, 86_400_000L)
-                val now = wallTimeMillis()
-                val until = pauses.merge(pauseKey, now + retry) { currentUntil, incoming -> maxOf(currentUntil, incoming) }
-                throw AnimeSourceException(sourceId, stage,
-                    if (response.code == 429) "来源请求过于频繁，请稍后重试。" else "来源暂时繁忙，请稍后重试。",
-                    response.code, ceil((until - now) / 1000.0).toLong())
+            val retry = when (response.code) {
+                429, 503 -> retryAfterMillis(response.header("Retry-After"), serverDate = response.header("Date")) ?: 60_000L
+                408, 500, 502, 504 -> retryAfterMillis(response.header("Retry-After"), serverDate = response.header("Date"))
+                else -> null
+            }
+            if (retry != null) {
+                val now = monotonicTimeMillis()
+                val incoming = AnimeReadPause(response.code, now + retry.coerceIn(1_000L, 86_400_000L))
+                val pause = pauses.merge(pauseKey, incoming) { currentPause, next ->
+                    if (currentPause.until >= next.until) currentPause else next
+                }
+                // Concurrent responses can extend the same origin's deadline. The
+                // in-flight caller still needs the status of its own request.
+                throw AnimeReadPause(response.code, pause.until).failure(sourceId, stage, now)
             }
             if (response.code == 404 && allowNotFound)
                 return AnimeHttpResponse(current, response.code, response.text(), response.bytes)
             if (!response.isSuccessful || response.code in setOf(209, 210)) {
                 val message = when (response.code) {
+                    209, 210 -> "来源要求额外确认，请查看原站访问提示。"
                     401 -> if (token != null) "账号授权已失效，请重新连接账号。" else "来源要求登录后访问。"
                     403 -> "来源拒绝了请求，可能需要原站验证或当前线路不可用。"
                     404 -> "来源链接不存在，请刷新剧集或手动更正链接。"
                     else -> "来源请求失败（HTTP ${response.code}）。"
                 }
-                throw AnimeSourceException(sourceId, stage, message, response.code)
+                // A 403 may include a server hint. Keep its permission semantics:
+                // pass the hint to the caller without scheduling a retry or applying
+                // an origin-wide cooldown to an unrelated identity.
+                val authWait = if (response.code == 403) retryAfterMillis(response.header("Retry-After"),
+                    serverDate = response.header("Date"))?.let { (it + 999L) / 1_000L } else null
+                throw AnimeSourceException(sourceId, stage, message, response.code, authWait ?: 0L)
             }
             return AnimeHttpResponse(current, response.code, response.text(), response.bytes)
         }
@@ -169,7 +218,7 @@ internal class AnimeHttp(
     companion object {
         const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
         const val API_USER_AGENT = "MangaFlow/1.0 (https://github.com/wozhenbang2004/MangaFlow)"
-        private val pauses = ConcurrentMap<String, Long>()
+        private val pauses = ConcurrentMap<String, AnimeReadPause>()
         private val RESERVED_HEADERS = setOf(
             "host", "content-length", "transfer-encoding", "connection", "proxy-connection",
             "keep-alive", "upgrade", "te", "trailer", "proxy-authorization", "proxy-authenticate",

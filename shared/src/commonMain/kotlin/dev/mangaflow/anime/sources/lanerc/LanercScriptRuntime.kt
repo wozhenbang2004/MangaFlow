@@ -2,9 +2,12 @@ package dev.mangaflow.anime.sources.lanerc
 
 import com.dokar.quickjs.QuickJs
 import com.dokar.quickjs.binding.FunctionBinding
+import dev.mangaflow.anime.sources.AnimeReadPause
 import dev.mangaflow.anime.sources.AnimeSourceException
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.animeHash
+import dev.mangaflow.anime.sources.readPause
+import dev.mangaflow.anime.sources.stopsAutomaticDiscovery
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.plugins.JavascriptHttpSession
 import dev.mangaflow.data.plugins.PublicPlaybackParserGrant
@@ -15,8 +18,10 @@ import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
+import dev.mangaflow.net.retryAfterMillis
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.platformKind
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -50,6 +55,7 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
     private val lock = SynchronizedObject()
     private val sourceLocks = mutableMapOf<String, Mutex>()
     private val discoveryLocks = mutableMapOf<String, Mutex>()
+    private val discoveryPauses = mutableMapOf<String, Pair<String, AnimeReadPause>>()
     private val running = mutableMapOf<String, () -> Unit>()
     private val playbackParsers = LanercPlaybackParsers()
     private val slots = Semaphore(if (platformKind == PlatformKind.DESKTOP) 10 else 4)
@@ -155,6 +161,15 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
                 val sdEvidence = SdSearchResponseEvidence.forCall(bundle.id, bundle.digest, method, args.optString(0))
                 var hostFailure: Exception? = null
                 var responseStatus: Int? = null
+                val discovery = method in DISCOVERY_METHODS
+                var refusal: AnimeSourceException? = null
+                fun rememberRefusal(failure: AnimeSourceException?) {
+                    if (!discovery || refusal != null || failure == null || !failure.stopsAutomaticDiscovery) return
+                    refusal = failure
+                    failure.readPause()?.let { pause ->
+                        synchronized(lock) { discoveryPauses[bundle.id] = bundle.revision to pause }
+                    }
+                }
                 var changed = false
                 fun checkCurrent() {
                     operationContext.ensureActive()
@@ -183,18 +198,42 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
                         try {
                             checkCurrent()
                             check(networkAllowed) { "来源验证不能访问网络。" }
+                            // Categories may be entirely local. Apply the limit only at the
+                            // HTTP boundary, including scripts that catch and retry in JS.
+                            if (discovery) {
+                                refusal?.let { throw it }
+                                val now = monotonicTimeMillis()
+                                val pause = synchronized(lock) { discoveryPauses[bundle.id] }
+                                if (pause != null && pause.first == bundle.revision && pause.second.until > now) {
+                                    val denied = pause.second.failure(bundle.id, sourceStage(method), now)
+                                    refusal = denied
+                                    throw denied
+                                }
+                            }
                             val request = argument(values)
                             sdEvidence?.beforeRequest(request)
                             lanercBlocking(operationContext) {
                                 http(request, network, preferences, cleartextEndpoints, ::checkCurrent,
                                     sdEvidence, escapePlaybackQueryPipes, parserGrants).also {
-                                    responseStatus = lanercResponseFailure(responseStatus, JSONObject(it).optInt("statusCode"))
+                                    val reply = JSONObject(it)
+                                    val status = reply.optInt("statusCode")
+                                    responseStatus = lanercResponseFailure(responseStatus, status)
+                                    if (discovery && (status == 209 || status == 210 || status == 401 || status == 403 ||
+                                            status == 408 || status == 429 || status in 500..599)) {
+                                        val headers = reply.optJSONObject("headers") ?: JSONObject()
+                                        fun header(name: String) = headers.keys().asSequence()
+                                            .firstOrNull { key -> key.equals(name, true) }?.let(headers::optString)
+                                        val wait = retryAfterMillis(header("Retry-After"), serverDate = header("Date"))
+                                        rememberRefusal(serviceFailure(bundle.id, method, status, null,
+                                            retrySeconds = wait?.let { ms -> (ms + 999L) / 1_000L } ?: 0L))
+                                    }
                                 }
                             }
                         } catch (failure: Exception) {
                             hostFailure = failure
-                            (failure as? SourceException)?.httpStatus?.let {
-                                responseStatus = lanercResponseFailure(responseStatus, it)
+                            if (failure is SourceException) {
+                                failure.httpStatus?.let { responseStatus = lanercResponseFailure(responseStatus, it) }
+                                rememberRefusal(serviceFailure(bundle.id, method, failure.httpStatus, failure))
                             }
                             throw IllegalStateException("来源网络请求未完成。")
                         }
@@ -253,7 +292,8 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
                     val result = envelope.opt("result")
                     if (method == "__validate" && result != true)
                         throw LanercCapabilityException("脚本缺少此类来源必需的方法，未启用该包。")
-                    if (emptyResult(method, result) && (hostFailure != null || responseStatus != null)) {
+                    if (emptyResult(method, result) && (refusal != null || hostFailure != null || responseStatus != null)) {
+                        refusal?.let { throw it }
                         val failure = hostFailure
                         serviceFailure(bundle.id, method, responseStatus, failure)?.let { throw it }
                         if (failure is LanercCapabilityException || failure is DownloadRouteException) throw failure
@@ -273,6 +313,7 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
                     operationContext.ensureActive()
                     if (changed) throw LanercCapabilityException("来源或网络路由已改变，请刷新后重试。")
                     if (failure is AnimeSourceException) throw failure
+                    refusal?.let { throw it }
                     serviceFailure(bundle.id, method, responseStatus, hostFailure)?.let { throw it }
                     if (failure is LanercCapabilityException) throw failure
                     if (hostFailure is LanercCapabilityException) throw hostFailure as LanercCapabilityException
@@ -395,22 +436,28 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
         else -> false
     }
 
-    private fun serviceFailure(sourceId: String, method: String, status: Int?, cause: Exception?): AnimeSourceException? {
-        val code = status ?: return null
-        val message = when (code) {
-            401, 403 -> "来源拒绝了这次请求（HTTP $code），请检查当前线路或来源访问条件。"
-            429 -> "来源暂时限制了请求（HTTP 429），请稍后再试。"
-            in 500..599 -> "来源服务暂时不可用（HTTP $code），请稍后再试。"
+    private fun sourceStage(method: String) = when (method) {
+        "play" -> AnimeSourceStage.RESOLVE
+        "search", "searchFiltered" -> AnimeSourceStage.SEARCH
+        "danmu" -> AnimeSourceStage.METADATA
+        else -> AnimeSourceStage.CATALOG
+    }
+
+    private fun serviceFailure(sourceId: String, method: String, status: Int?, cause: Exception?,
+        retrySeconds: Long = 0L): AnimeSourceException? {
+        val wait = (cause as? SourceException)?.takeIf { it.httpStatus == status }?.retryAfterSeconds ?: retrySeconds
+        val message = when {
+            method in DISCOVERY_METHODS && (status == 209 || status == 210) -> "来源需要额外确认，请先查看原站提示。"
+            status == 401 -> "来源要求身份验证（HTTP 401），请检查来源访问条件。"
+            status == 403 -> "来源拒绝访问（HTTP 403），请检查线路或来源权限。"
+            status == 429 -> "来源暂时限制了请求（HTTP 429），请稍后再试。"
+            status != null && status in 500..599 -> "来源服务暂时不可用（HTTP $status），请稍后再试。"
+            method in DISCOVERY_METHODS && wait > 0L && (status == null || status == 408) -> "来源暂时不可用，请稍后再试。"
             else -> return null
         }
-        val stage = when (method) {
-            "play" -> AnimeSourceStage.RESOLVE
-            "search", "searchFiltered" -> AnimeSourceStage.SEARCH
-            "danmu" -> AnimeSourceStage.METADATA
-            else -> AnimeSourceStage.CATALOG
-        }
-        return AnimeSourceException(sourceId, stage, message, code,
-            (cause as? SourceException)?.takeIf { it.httpStatus == code }?.retryAfterSeconds ?: 0)
+        val failure = AnimeSourceException(sourceId, sourceStage(method), message, status, wait)
+        if (method !in DISCOVERY_METHODS) return failure
+        return failure.readPause()?.failure(sourceId, failure.stage, monotonicTimeMillis()) ?: failure
     }
 
     private companion object {

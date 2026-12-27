@@ -757,10 +757,15 @@ fun SettingsScreen(
                             val phase = update.phase
                             val release = update.release
                             val updateVisible = screenActive && (selected == null || selected == 3)
+                            val checkAfter = rememberCheckWait(updateManager, update, updateVisible)
+                            val actionNeedsCheck = phase == UpdatePhase.IDLE || phase == UpdatePhase.ERROR ||
+                                phase == UpdatePhase.CURRENT || phase == UpdatePhase.AVAILABLE && updateManager.checkDelayMillis(true) > 0L
+                            val canAct = updateVisible && (checkAfter == null || !actionNeedsCheck)
                             val updateHeader: @Composable () -> Unit = {
                                 val checkedInteraction = remember { MutableInteractionSource() }
                                 BoxWithConstraints(Modifier.fillMaxWidth()) {
-                                    val stacked = android && maxWidth < 308.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                                    val stacked = (android || desktop) &&
+                                        maxWidth < (if (desktop) 354.dp else 308.dp) * LocalDensity.current.fontScale.coerceAtLeast(1f)
                                     Column(Modifier.fillMaxWidth()) {
                                         Row(searchTarget("updates").fillMaxWidth().heightIn(min = 48.dp)
                                             .padding(horizontal = if (desktop) 10.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -780,11 +785,11 @@ fun SettingsScreen(
                                                             showPlatformMessage(context, "上次检查 $timestamp")
                                                         }.motionPress(checkedInteraction, pressedScale = .985f)))
                                             }
-                                            if (!stacked) SettingsUpdateAction(updateManager, update, desktop, updateVisible)
+                                            if (!stacked) SettingsUpdateAction(updateManager, update, desktop, canAct)
                                         }
                                         if (stacked) {
                                             Row(Modifier.fillMaxWidth().padding(start = updateTextInset, top = 4.dp)) {
-                                                SettingsUpdateAction(updateManager, update, desktop, updateVisible)
+                                                SettingsUpdateAction(updateManager, update, desktop, canAct)
                                             }
                                         }
                                     }
@@ -800,10 +805,11 @@ fun SettingsScreen(
                             if (singleNotesFold) Column(Modifier.fillMaxWidth().animateContentSize(updateSizeMotion),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)) { updateHeader() }
                             else updateHeader()
+                            if (checkAfter != null) RetryWaitLabel(checkAfter, "重新检查", Modifier.padding(start = updateTextInset))
                             if (release != null) {
                                 if ((android || desktop) && (phase == UpdatePhase.AVAILABLE || phase == UpdatePhase.READY)) {
                                     SettingsLinkRow("重新检查版本", "查找比 v${release.versionName} 更新的版本", Icons.Outlined.Refresh,
-                                        compact = true, enabled = updateVisible) {
+                                        compact = true, enabled = updateVisible && checkAfter == null) {
                                         val current = updateManager.state.value
                                         if (current.phase == phase && current.release == release) {
                                             updateManager.check()
@@ -885,7 +891,7 @@ fun SettingsScreen(
                                 SettingsLinkRow("系统通知设置", "手动开启", Icons.Outlined.NotificationsNone,
                                     external = true, inlineDetail = true, compact = true, onClick = ::openReminders)
                             }
-                            if (android) {
+                            if (android || windowsPlatform) {
                                 val project = "https://github.com/${UpdateManager.REPOSITORY}"
                                 val detail = when {
                                     update.phase == UpdatePhase.ERROR -> "检查异常"
@@ -896,12 +902,18 @@ fun SettingsScreen(
                                 }
                                 SettingsDisclosure("发布记录与排查", detail, Icons.Outlined.Info, releaseHelp,
                                     { releaseHelp = !releaseHelp }, compact = true, headerModifier = searchTarget("release-help")) {
-                                    Text("手机从公开的签名安装包检查更新。排队、构建失败或被跳过的版本不会出现在这里。",
+                                    Text(if (android) "手机从公开的签名安装包检查更新。排队、构建失败或被跳过的版本不会出现在这里。"
+                                        else "Windows 安装包会在安卓版本发布后单独上传。若最新版还没有安装包，应用会查找近期可用版本。",
                                         style = MaterialTheme.typography.bodySmall, color = secondary)
                                     SettingsLinkRow("最新公开版", "查看版本与下载", Icons.Outlined.SystemUpdate,
                                         external = true, compact = true) {
                                         if (!openUrl(context, "$project/releases/latest"))
                                             showPlatformMessage(context, "暂时无法打开最新公开版")
+                                    }
+                                    if (windowsPlatform) SettingsLinkRow("Windows 构建进度", "查看安装包与发布状态", Icons.Outlined.Schedule,
+                                        external = true, compact = true) {
+                                        if (!openUrl(context, "$project/actions/workflows/multiplatform-build.yml"))
+                                            showPlatformMessage(context, "暂时无法打开构建记录")
                                     }
                                     SettingsLinkRow("安卓构建进度", "查看打包与发布状态", Icons.Outlined.Schedule,
                                         external = true, compact = true) {
@@ -960,7 +972,7 @@ fun SettingsScreen(
         add(DesktopSettingsLink(3, "网络与下载", "线路 代理 网络 下载") { showNetworkDownloads = true })
         add(DesktopSettingsLink(3, "软件更新", "版本 安装 检查 下载 升级 发布 重新检查") { openSetting("updates") })
         add(DesktopSettingsLink(3, "自动检查与更新提醒", "通知 提醒 开关 后台检查 任务 限制 权限") { openSetting("update-options") })
-        if (android) add(DesktopSettingsLink(3, "发布记录与排查", "更新历史 版本 构建 进度 没有更新 最新版 失败 Releases APK") {
+        if (android || windowsPlatform) add(DesktopSettingsLink(3, "发布记录与排查", "更新历史 版本 构建 进度 没有更新 最新版 失败 限流 403 429 Releases Windows APK") {
             releaseHelp = true
             openSetting("release-help")
         })
@@ -1900,6 +1912,25 @@ internal fun SettingsLinkRow(title: String, detail: String, icon: ImageVector, e
     if (inlineDetail && detail.isNotBlank()) BoxWithConstraints(Modifier.fillMaxWidth()) {
         row(maxWidth >= (if (desktop) 396.dp else 260.dp) * LocalDensity.current.fontScale.coerceAtLeast(1f))
     } else row(false)
+}
+
+// Only change the surrounding layout at the two edges of the wait. The live label owns
+// its own minute/second ticks, so it never restarts the action transition or live region.
+@Composable
+private fun rememberCheckWait(manager: UpdateManager, update: UpdateState, visible: Boolean): Long? {
+    val show = visible && !update.busy
+    var deadline by remember(manager, show, update.phase, update.message) {
+        mutableStateOf(if (show) manager.checkDelayMillis().takeIf { it > 0L }?.let { monotonicTimeMillis() + it } else null)
+    }
+    if (deadline != null) LaunchedEffect(manager, update.phase, update.message) {
+        while (true) {
+            val left = manager.checkDelayMillis()
+            if (left <= 0L) break
+            kotlinx.coroutines.delay(left)
+        }
+        deadline = null
+    }
+    return deadline
 }
 
 @Composable

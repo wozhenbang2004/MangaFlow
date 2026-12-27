@@ -64,6 +64,7 @@ internal actual suspend fun downloadGalPackage(
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val address = target.toString()
+                checkGalPackageRequest(target.host, target.port)
                 val privateHeaders = if (redirects == 0) item.webSession?.headersFor(address) else null
                 val next = client.prepareGet(address) {
                     headers.append("Accept-Encoding", "identity")
@@ -77,7 +78,7 @@ internal actual suspend fun downloadGalPackage(
                             val resolved = target.resolve(location) ?: error("下载重定向地址无效。")
                             return@execute publicPluginUrl(resolved.toString())
                         }
-                        check(status == 200) { "下载来源未返回完整文件（HTTP $status）。" }
+                        checkGalPackageResponse(target.host, target.port, status, response.headers["Retry-After"], response.headers["Date"])
                         check(response.headers["Content-Range"] == null) { "下载来源返回了不完整的文件。" }
                         val encoding = response.headers["Content-Encoding"]
                         check(encoding.isNullOrBlank() || encoding.equals("identity", true)) {

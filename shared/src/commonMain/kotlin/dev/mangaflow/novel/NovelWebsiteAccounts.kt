@@ -2,7 +2,7 @@ package dev.mangaflow.novel
 
 import com.fleeksoft.ksoup.Ksoup
 import com.fleeksoft.ksoup.nodes.Document
-import dev.mangaflow.data.SourceHttp
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.DownloadRouteMode
 import dev.mangaflow.net.DownloadRouteSnapshot
@@ -47,7 +47,7 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
     private class Saved(val session: WenkuSession?, val state: WenkuAccountState)
 
     private val root = WENKU_ORIGIN.toHttpUrl()
-    private val http = SourceHttp(sourceId = WENKU_ROUTE_ID)
+    private val http = NovelHttp(WENKU_ROUTE_ID, ExperiencePolicyStore.get(context))
     private val mutation = Mutex()
     private val active = atomic<WenkuSession?>(null)
     private val mutableState = MutableStateFlow(restoreWenku().let { saved ->
@@ -61,21 +61,32 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
     private val mutableSessionRevision = MutableStateFlow(0L)
     val wenkuRevision = mutableSessionRevision.asStateFlow()
 
-    internal fun wenkuRequestAuth(url: HttpUrl): NovelWebsiteRequestAuth? {
+    internal fun wenkuRequestAuth(url: HttpUrl, requested: WenkuOwner? = null): NovelWebsiteRequestAuth? {
         if (!url.isHttps || url.host != root.host || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty() ||
             !(url.encodedPath.startsWith("/modules/article/") || url.encodedPath.startsWith("/novel/") ||
                 url.encodedPath.startsWith("/book/"))) return null
-        val session = active.value ?: return null
+        // A rejected, unreadable or concurrently replaced login is not an instruction
+        // to replay this request without the cookie. Only an explicit guest may do so.
+        val expected = requested ?: owner()
+        val state = mutableState.value
+        if (state.status == WenkuStatus.EXPIRED)
+            throw NovelAccessException("文库登录已失效，请重新登录或断开账号后重试。", signInRequired = true)
+        if (state.status == WenkuStatus.STORAGE)
+            throw NovelAccessException("文库登录记录暂不可读，请检查本机记录。", providerDenied = true, accountAction = true)
+        if (!current(expected)) throw NovelAccessException("文库账号或线路已变化，请重新读取。")
+        if (state.status == WenkuStatus.EMPTY) return null
+        val session = active.value ?: throw NovelAccessException("文库账号已变化，请重新读取。")
         val confirmed = session.confirmations.value
-        val owner = owner()
-        val route = systemWenkuRoute() ?: return null
-        if (!owns(owner, session)) return null
-        return NovelWebsiteRequestAuth(session.cookie(), route, { owns(owner, session) }) {
-            recordFailure(owner, session, confirmed, WenkuIssue.LOGIN)
+        val route = systemWenkuRoute()
+            ?: throw NovelAccessException("文库登录仅使用系统线路，请切换线路或断开账号后重试。",
+                providerDenied = true, accountAction = true)
+        if (!owns(expected, session)) throw NovelAccessException("文库账号或线路已变化，请重新读取。")
+        return NovelWebsiteRequestAuth(session.cookie(), route, { owns(expected, session) }) {
+            recordFailure(expected, session, confirmed, WenkuIssue.LOGIN)
         }
     }
 
-    private fun owner() = WenkuOwner(mutableState.value.generation, DownloadRoutingStore.sourceRevision(WENKU_ROUTE_ID))
+    internal fun owner() = WenkuOwner(mutableState.value.generation, DownloadRoutingStore.sourceRevision(WENKU_ROUTE_ID))
 
     fun current(owner: WenkuOwner) = owner.generation == mutableState.value.generation &&
         owner.route == DownloadRoutingStore.sourceRevision(WENKU_ROUTE_ID)
@@ -178,13 +189,13 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
         val session = active.value ?: throw WenkuFailure(WenkuIssue.LOGIN)
         val confirmed = session.confirmations.value
         if (!owns(owner, session)) throw WenkuFailure(WenkuIssue.CHANGED)
-        val outcome = novelResult { parse(accountPage(path, operation, session, route), session.profile) }
+        val outcome = novelReadResult { parse(accountPage(path, operation, session, route), session.profile) }
         currentCoroutineContext().ensureActive()
         if (!owns(owner, session)) throw WenkuFailure(WenkuIssue.CHANGED)
         val result = outcome.getOrElse { error ->
             val issue = error.wenkuIssue()
             recordFailure(owner, session, confirmed, issue)
-            throw WenkuFailure(issue)
+            throw WenkuFailure(issue, error.novelRetryAt())
         }
         mutation.withLock {
             if (!owns(owner, session)) throw WenkuFailure(WenkuIssue.CHANGED)

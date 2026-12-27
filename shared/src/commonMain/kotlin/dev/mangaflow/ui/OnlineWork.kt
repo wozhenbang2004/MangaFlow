@@ -52,12 +52,14 @@ internal class OnlineQuery(
 )
 internal data class OnlineSourceStatus(
     val id: String, val name: String, val requested: Boolean, val keys: Set<String>?, val problem: String?,
-    val route: DownloadRouteSnapshot?, val loading: Boolean,
+    val route: DownloadRouteSnapshot?, val loading: Boolean, val retryAt: Long? = null,
+    val accessDenied: Boolean = false,
 ) {
     val status get() = when {
         !requested -> "未搜索"
         loading && !keys.isNullOrEmpty() -> "更新中"
         loading -> "查询中"
+        accessDenied -> "需确认访问"
         problem != null && !keys.isNullOrEmpty() -> "${keys.size} 项 · 部分失败"
         problem != null -> "失败"
         keys == null -> "等待重试"

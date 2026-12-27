@@ -223,6 +223,9 @@ internal class NativeJinpaiProvider(override val revision: String) : AnimeProvid
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 checkRoute(http, stage)
+                // Mirrors serve the same operation. A denial or a cooldown is not a
+                // connection failure and must not fan out across the remaining hosts.
+                if (failure is AnimeSourceException && failure.stopsAutomaticDiscovery) throw failure
                 lastFailure = failure
             }
         }

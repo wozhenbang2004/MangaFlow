@@ -35,7 +35,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import dev.mangaflow.anime.sources.AnimeSourceException
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.animePublicUrl
 import dev.mangaflow.anime.sources.objects
@@ -239,6 +238,7 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     var connectionIssue by remember(context, device, filters, page, retry) { mutableStateOf(false) }
     val offline = rememberGalOffline(context)
     val foreground = galInForeground()
+    val pause = rememberGalSourceLimits(touchGalSessionChanges.value)[GalSource.KUNGAL]
 
     LaunchedEffect(context, device, filters, page, retry, offline, foreground) {
         if (!foreground || result != null || failure != null) return@LaunchedEffect
@@ -249,7 +249,7 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
         }
         val requested = page
         try {
-            val loaded = readKungalBrowsePage(context, device, filters, requested)
+            val loaded = withGalReadLimit(GalSource.KUNGAL) { readKungalBrowsePage(context, device, filters, requested) }
             currentCoroutineContext().ensureActive()
             if (pages.size >= 4) pages.remove(pages.keys.first())
             pages[requested] = loaded
@@ -259,11 +259,7 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
             connectionIssue = error.galConnectionFailure()
-            failure = when ((error as? AnimeSourceException)?.httpStatus) {
-                429 -> "鲲站请求过于频繁，请稍后重试。"
-                503 -> "鲲站暂时繁忙，请稍后重试。"
-                else -> "暂时无法读取鲲站作品。"
-            }
+            failure = galSourceFailure(error)
         }
     }
 
@@ -302,7 +298,7 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
                     failure != null -> item {
                         Text(failure.orEmpty(), color = MaterialTheme.colorScheme.error)
                         RecoveryHint(active = connectionIssue || offline)
-                        MotionTextButton(onClick = { retry++ }, enabled = foreground && !offline) { Text("重试这一页") }
+                        MotionTextButton(onClick = { retry++ }, enabled = foreground && !offline && pause == null) { Text("重试这一页") }
                     }
                     shown == null -> item { GalLoadingLine("正在读取鲲站第 $page 页…") }
                     else -> {

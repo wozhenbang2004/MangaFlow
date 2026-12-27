@@ -21,6 +21,11 @@ import dev.mangaflow.anime.animeWorkTitlesConflict
 import dev.mangaflow.anime.conflictingAnimeIds
 import dev.mangaflow.anime.ui.AnimePoster
 import dev.mangaflow.data.searchFailureMessage
+import dev.mangaflow.data.SourceException
+import dev.mangaflow.anime.sources.AnimeSourceException
+import dev.mangaflow.anime.sources.readPause
+import dev.mangaflow.anime.sources.requiresAccessCheck
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.galgame.GalOnlineThumb
 import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.DownloadRoutingStore
@@ -101,7 +106,7 @@ private fun OnlineAnswer.ranked(query: String, limit: Int): OnlineAnswer {
         .map { relevance(it) to it }.sortedBy { it.first }.take(limit).map { it.second }.toList()
     if (rejected.isEmpty()) return copy(rows = ranked)
     val message = "已隐藏 ${rejected.size} 个版本不明确的条目"
-    return OnlineAnswer(ranked, listOfNotNull(problem, message).joinToString(" · "), rejected)
+    return copy(rows = ranked, problem = listOfNotNull(problem, message).joinToString(" · "), excluded = rejected)
 }
 
 private suspend fun OnlineProvider.request(query: String, limit: Int, retry: Boolean): OnlineAnswer {
@@ -124,7 +129,34 @@ private suspend fun OnlineProvider.request(query: String, limit: Int, retry: Boo
         OnlineAnswer(problem = "查询中断")
     } catch (failure: Exception) {
         currentCoroutineContext().ensureActive()
-        OnlineAnswer(problem = searchFailureMessage(failure))
+        val status = when (failure) {
+            is SourceException -> failure.httpStatus
+            is AnimeSourceException -> failure.httpStatus
+            else -> null
+        }
+        val deadline = when (failure) {
+            is SourceException -> failure.retryAfterSeconds.takeIf { it > 0L }
+                ?.let { monotonicTimeMillis() + it.coerceAtMost(86_400L) * 1000L }
+            is AnimeSourceException -> failure.readPause()?.until ?: failure.retryAfterSeconds
+                .takeIf { it > 0L && failure.requiresAccessCheck }
+                ?.let { failure.receivedAt + it.coerceAtMost(86_400L) * 1000L }
+            else -> null
+        }
+        val denied = status in setOf(209, 210, 401, 403, 407) ||
+            failure is AnimeSourceException && failure.requiresAccessCheck
+        val detail = when (status) {
+            401 -> "请检查登录状态后重新搜索"
+            407 -> "请检查代理授权后重新搜索"
+            209, 210, 403 -> "请到原站确认访问要求后重新搜索"
+            429 -> "来源限制请求频率"
+            503 -> "来源暂时繁忙"
+            else -> when {
+                denied -> "请到原站确认访问要求后重新搜索"
+                deadline != null -> "来源要求稍后再试"
+                else -> searchFailureMessage(failure)
+            }
+        }
+        OnlineAnswer(problem = detail, retryAt = deadline, accessDenied = denied)
     }
 }
 
@@ -182,7 +214,8 @@ private class OnlineSection(val kind: TodayKind) {
                 requested += status.id
                 answers[status.id] = if (status.route != provider.route) OnlineAnswer(problem = "线路已变化，请重新搜索")
                 else OnlineAnswer(previous.rows.filter { it.key in status.keys.orEmpty() },
-                    if (status.loading) interrupted.problem else status.problem)
+                    if (status.loading) interrupted.problem else status.problem, retryAt = status.retryAt,
+                    accessDenied = status.accessDenied)
             }
         }
         fun publish(offline: Boolean = false) {
@@ -191,7 +224,8 @@ private class OnlineSection(val kind: TodayKind) {
                 val answer = answers[source.id]
                 OnlineSourceStatus(source.id, source.label, source.id in requested,
                     answer?.rows?.mapTo(mutableSetOf()) { it.key },
-                    answer?.problem?.takeUnless { source.id in running }, source.route, source.id in running)
+                    answer?.problem?.takeUnless { source.id in running }, source.route, source.id in running,
+                    answer?.retryAt, answer?.accessDenied == true)
             }
             val problems = states.mapNotNull { state -> state.problem?.let { state.name + " · " + it } }
             group = OnlineGroup(kind, rows, loading = running.isNotEmpty(),
@@ -242,7 +276,8 @@ private class OnlineSection(val kind: TodayKind) {
                     if (source.id in running || source.id in revoked) return
                     val retry = !requested.add(source.id)
                     val saved = answers[source.id]
-                    if (retry && saved?.problem == null) return
+                    if ((retry && saved?.problem == null) || saved?.accessDenied == true) return
+                    if (saved?.retryAt?.let { it > monotonicTimeMillis() } == true) return
                     running += source.id
                     tasks[source.id] = launch {
                         val refresh = retry || attempt > 0
@@ -252,7 +287,7 @@ private class OnlineSection(val kind: TodayKind) {
                         if (source.id in revoked) return@launch
                         tasks.remove(source.id)
                         running.remove(source.id)
-                        answers[source.id] = if (answer.problem != null && saved != null && saved.rows.isNotEmpty())
+                        answers[source.id] = if (!answer.accessDenied && answer.problem != null && saved != null && saved.rows.isNotEmpty())
                             answer.copy(rows = (answer.rows + saved.rows.filterNot { it.key in answer.excluded })
                                 .distinctBy { it.key }.take(SOURCE_LIMIT))
                         else answer

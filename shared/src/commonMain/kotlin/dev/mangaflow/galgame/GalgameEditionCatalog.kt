@@ -36,12 +36,15 @@ internal data class GalEditionCatalog(
     val editions: List<GalWorkEdition>,
     val remote: Boolean,
     val pending: Boolean,
-    val failed: Boolean,
+    val problem: String?,
+    val pause: GalRetryWindow?,
     val connectionIssue: Boolean,
     val offline: Boolean,
     val loadMore: (() -> Unit)?,
     val retry: () -> Unit,
-)
+) {
+    val failed get() = problem != null
+}
 
 @Composable
 internal fun rememberGalEditionCatalog(
@@ -55,26 +58,29 @@ internal fun rememberGalEditionCatalog(
     var attempt by remember(workKey) { mutableStateOf(0) }
     var completed by remember(workKey) { mutableStateOf(-1) }
     val pending = remote && completed != attempt
-    var failed by remember(workKey) { mutableStateOf(false) }
+    var problem by remember(workKey) { mutableStateOf<String?>(null) }
+    val pause = if (remote) rememberGalSourceLimits(touchGalSessionChanges.value)[GalSource.NEXTMOE] else null
     var connectionIssue by remember(workKey) { mutableStateOf(false) }
     var nextCursor by remember(workKey) { mutableStateOf<String?>(null) }
     var seenCursors by remember(workKey) { mutableStateOf<Set<String>>(emptySet()) }
 
     fun load() {
-        if (!remote || !visible || offline || completed != attempt) return
+        if (!remote || !visible || offline || completed != attempt || GalSource.NEXTMOE.paused(touchGalSessionChanges.value)) return
         attempt++
     }
     LaunchedEffect(workKey, visible, remote, attempt, offline) {
         if (!visible || !pending) return@LaunchedEffect
         val cursor = nextCursor.takeIf { initialized }
-        failed = false
+        problem = null
         connectionIssue = offline || galOffline(context)
-        if (connectionIssue) failed = true
+        if (connectionIssue) problem = "尚未联网读取发行目录。"
         else try {
-            val page = withTimeoutOrNull(14_000L) { loadGalCatalogEditions(context, game, cursor) }
+            val page = withTimeoutOrNull(14_000L) {
+                withGalReadLimit(GalSource.NEXTMOE) { loadGalCatalogEditions(context, game, cursor) }
+            }
             currentCoroutineContext().ensureActive()
             if (page == null) {
-                failed = true
+                problem = "读取发行目录超时，请稍后重试。"
                 connectionIssue = true
             } else {
                 val compatible = page.editions.mapNotNull(GalWorkEdition::forGalDevice)
@@ -87,16 +93,22 @@ internal fun rememberGalEditionCatalog(
             throw cancelled
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
-            failed = true
+            problem = galSourceFailure(failure)
+            if (failure.galAccessDenied()) {
+                initialized = false
+                entries = emptyList()
+                nextCursor = null
+                seenCursors = emptySet()
+            }
             connectionIssue = failure.galConnectionFailure()
         }
         completed = attempt
     }
     return GalEditionCatalog(
         editions = if (remote) entries else game.profile.editions.mapNotNull(GalWorkEdition::forGalDevice),
-        remote = remote, pending = pending, failed = remote && failed && !pending,
+        remote = remote, pending = pending, problem = problem.takeIf { remote && !pending }, pause = pause,
         connectionIssue = remote && connectionIssue, offline = offline,
-        loadMore = if (remote && nextCursor != null && !failed && !pending && !offline) ::load else null,
+        loadMore = if (remote && nextCursor != null && problem == null && !pending) ::load else null,
         retry = ::load,
     )
 }
@@ -124,13 +136,17 @@ internal fun GalPublisherEditions(game: GalOnlineGame, catalog: GalEditionCatalo
         Text("已加载的记录里暂无 ${device.title} 发行版。", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (catalog.pending) Text("正在读取发行版本…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-    if (catalog.failed) {
+    catalog.problem?.let { problem ->
+        Text(problem, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         RecoveryHint(active = showRecovery && (catalog.connectionIssue || catalog.offline))
-        MotionTextButton(onClick = catalog.retry, enabled = !catalog.offline) {
-            Text(if (catalog.editions.isEmpty()) "发行目录暂时无法读取 · 重试" else "重试下一页发行记录")
+        MotionTextButton(onClick = catalog.retry, enabled = !catalog.offline && catalog.pause == null) {
+            Text(if (catalog.editions.isEmpty()) "重试发行目录" else "重试下一页发行记录")
         }
     }
-    catalog.loadMore?.let { onClick -> MotionTextButton(onClick = onClick) { Text("加载更多发行版本") } }
+    catalog.loadMore?.let { onClick ->
+        catalog.pause?.let { Text(it.label, style = MaterialTheme.typography.bodySmall) }
+        MotionTextButton(onClick = onClick, enabled = !catalog.offline && catalog.pause == null) { Text("加载更多发行版本") }
+    }
     Spacer(Modifier.height(6.dp))
 }
 

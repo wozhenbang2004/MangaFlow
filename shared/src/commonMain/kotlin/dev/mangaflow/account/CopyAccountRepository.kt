@@ -13,6 +13,7 @@ import dev.mangaflow.data.CopyAnonymousIdentityStore
 import dev.mangaflow.data.CopyMangaConfig
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.SourceException
+import dev.mangaflow.data.SourceCooldown
 import dev.mangaflow.data.SourceHttp
 import dev.mangaflow.data.SourceResponse
 import dev.mangaflow.data.sourceClient
@@ -83,7 +84,7 @@ class CopyAccountRepository(context: Context) {
     // owner requests instead of negotiating OkHttp's default HTTP/2 path.
     private val accountClient = sourceClient(http1Only = true)
     // Owner profile/member requests never inherit public-reader cooldowns.
-    private val accountPauses = ConcurrentHashMap<String, Long>()
+    private val accountPauses = ConcurrentHashMap<String, SourceCooldown>()
     private val accountHttp = SourceHttp(accountClient, accountPauses, sourceId = COPY_SOURCE_ID, http1Only = true)
     private val appContext = context.applicationContext
     private val restorationControl by lazy { preferences(appContext, "mangaflow_account_restoration") }
@@ -917,26 +918,32 @@ class CopyAccountRepository(context: Context) {
         if (response.text.length > maxChars) throw SourceException("$operation 返回的数据过大。")
         val root = try { JSONObject(response.text) } catch (_: Exception) {
             throw SourceException("$operation 返回的数据无法识别（HTTP ${response.statusCode}），请稍后重试。",
-                httpStatus = response.statusCode)
+                retryAfterSeconds = response.retryAfterSeconds, httpStatus = response.statusCode)
         }
         val code = if (response.statusCode in setOf(209, 210) || response.statusCode >= 400) response.statusCode
             else root.integer("code") ?: throw SourceException("$operation 缺少有效状态。")
         val message = accountSourceMessage(root, secrets)
         when (code) {
-            401, 403 -> throw SourceException("$operation 未通过（$code）" +
-                (if (message.isNotBlank()) "：$message" else if (code == 403) "，当前访问受限，请稍后重试。"
-                    else "，请重新登录。"), httpStatus = code)
+            401, 403 -> {
+                val retry = if (code == 403) http.rememberPause(url, response.retryAfterSeconds, code) else 0L
+                val detail = if (message.isNotBlank()) "：$message" else if (code == 403) "，当前访问受限。"
+                    else "，请重新登录。"
+                val wait = if (retry > 0) " ${retry} 秒后可重试。" else ""
+                throw SourceException("$operation 未通过（$code）$detail$wait", retryAfterSeconds = retry, httpStatus = code)
+            }
+            503 -> {
+                val retry = http.rememberPause(url, response.retryAfterSeconds, code)
+                throw SourceException("$operation 来源暂时繁忙，${retry} 秒后可重试。", retryAfterSeconds = retry, httpStatus = code)
+            }
             209, 429 -> {
-                val retry = response.retryAfterSeconds
-                http.rememberPause(url, retry)
+                val retry = http.rememberPause(url, response.retryAfterSeconds, code)
                 throw SourceException("$operation 暂时被来源限制（$code）" +
                     (if (message.isNotBlank()) "：$message" else "，请稍后重试。") +
                     (if (retry > 0) "（$retry 秒后可重试）" else ""),
                     retryAfterSeconds = retry, httpStatus = code)
             }
             210 -> {
-                val retry = response.retryAfterSeconds
-                http.rememberPause(url, retry)
+                val retry = http.rememberPause(url, response.retryAfterSeconds, code)
                 val detail = if (message.isNotBlank()) "：$message" else "，来源未提供具体原因，请稍后重试。"
                 val retryHint = if (retry > 0) "（$retry 秒后可重试）" else ""
                 throw SourceException("$operation 未成功（210）$detail$retryHint", retryAfterSeconds = retry, httpStatus = code)

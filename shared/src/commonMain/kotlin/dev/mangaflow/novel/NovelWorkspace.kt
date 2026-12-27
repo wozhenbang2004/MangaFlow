@@ -134,7 +134,8 @@ private class NovelChapterTurn(
     var landing: NovelTurnLanding? = null
 }
 private class NovelTurnFailure(
-    val retry: NovelChapterTurn, val error: String, val network: Boolean,
+    val retry: NovelChapterTurn, val error: String, val network: Boolean, val retryAt: Long?,
+    val checkAccount: Boolean,
 )
 private class NovelTurnLanding(val next: NovelReadingTarget, val fetched: NovelTurnDirectory?)
 private class NovelTurnDirectory(
@@ -258,7 +259,7 @@ private fun rememberNovelSourceFilter(): MutableState<Set<String>> =
 
 private enum class NovelPersonalSheet(val parent: NovelPersonalSheet? = null) {
     TOOLS, SOURCES(TOOLS), COPY_CLOUD(TOOLS), WENKU_SHELF(SOURCES), STATISTICS(TOOLS),
-    BROWSE_ACCOUNT, BROWSE_WENKU(BROWSE_ACCOUNT),
+    BROWSE_ACCOUNT, BROWSE_WENKU(BROWSE_ACCOUNT), WORK_ACCOUNT,
 }
 
 private class NovelImportChoice(val expectedId: String?, val drive: Boolean)
@@ -604,8 +605,16 @@ internal fun NovelWorkspace(
     var turnFailure by remember(readingTarget, visit) { mutableStateOf<NovelTurnFailure?>(null) }
     var turnDirectory by remember(visit, chapterRetry) { mutableStateOf<NovelTurnDirectory?>(null) }
     var detailResult by remember(visit) {
-        mutableStateOf<Result<NovelDetail>?>(directoryMemory?.detail?.let { Result.success(it) })
+        val changed = currentKey?.sourceId == "wenku8" &&
+            current?.versions?.get("wenku8")?.session?.let { it != wenkuRevision } == true
+        // A login made from a failed book or reader must not issue a new request
+        // for this title on the new owner's behalf until the user chooses retry.
+        mutableStateOf<Result<NovelDetail>?>(when {
+            changed -> Result.failure(NovelAccessException("文库账号已变化，请确认后重新读取目录。"))
+            else -> directoryMemory?.detail?.let { Result.success(it) }
+        })
     }
+    val detailRetryAt = remember(detailResult?.exceptionOrNull()) { detailResult?.exceptionOrNull().novelRetryAt() }
     // The public catalogue does not read download progress. For an open
     // book, changes to the job queue need only revisit this edition's files.
     val storedFiles = remember(library.downloads, currentKey) {
@@ -665,6 +674,7 @@ internal fun NovelWorkspace(
     var chapterResult by remember(volumeVisit) {
         mutableStateOf<Result<List<NovelChapter>>?>(volumeMemory?.let { Result.success(it.chapters) })
     }
+    val volumeRetryAt = remember(chapterResult?.exceptionOrNull()) { chapterResult?.exceptionOrNull().novelRetryAt() }
     val onlineChapters = chapterResult?.getOrNull() ?: retainedChapters
     val offlineVolume = if (usingOffline || onlineChapters.isNullOrEmpty())
         offlineVolumes.firstOrNull { it.id == volumeId } else null
@@ -699,6 +709,7 @@ internal fun NovelWorkspace(
     var documentResult by remember(readingTarget, readerRetry) {
         mutableStateOf<Result<NovelOpenedChapter>?>(readingTarget?.opened?.let { Result.success(it) })
     }
+    val bodyRetryAt = remember(documentResult?.exceptionOrNull()) { documentResult?.exceptionOrNull().novelRetryAt() }
     val requestedVisit = remember(readingTarget, readerRetry) { visit }
     fun accountGeneration(sourceId: String?) = when (sourceId) {
         "wenku8" -> services.websiteAccounts.wenku8State.value.generation
@@ -783,11 +794,13 @@ internal fun NovelWorkspace(
         (archiveOnly || currentKey == null || currentKey.sourceId !in versions ||
             versions[currentKey.sourceId] == versionFor(currentKey.sourceId))
     fun retryDetail() {
+        if (detailResult == null && currentKey?.sourceId != services.local.id) return
         directoryMemory?.loadedAt = null
         detailResult = null
         detailRetry++
     }
     fun retryVolume() {
+        if (chapterResult == null) return
         lastChapters = null
         chapterResult = null
         chapterRetry++
@@ -800,7 +813,12 @@ internal fun NovelWorkspace(
         if (!fetchActive || archiveOnly || detailResult?.isFailure == true || detailResult?.getOrNull()?.volumes?.isEmpty() == true ||
             services.canReuseDirectory(memory.loadedAt)) return@LaunchedEffect
         detailResult = null
-        val result = novelReadResult { services.detail(work) }
+        val result = novelReadResult {
+            val fresh = services.detail(work)
+            if (work.sourceId != services.local.id && fresh.volumes.isEmpty() && !memory.detail?.volumes.isNullOrEmpty())
+                error("来源本次没有返回分卷。")
+            fresh
+        }
         ensureActive()
         if (!ownsBookVisit()) return@LaunchedEffect
         val next = result.getOrNull()
@@ -811,18 +829,26 @@ internal fun NovelWorkspace(
         }
         detailResult = result
     }
-    LaunchedEffect(fetchActive, volumeVisit, archiveOnly, chapterRetry) {
+    LaunchedEffect(fetchActive, volumeVisit, archiveOnly, chapterRetry, detailResult?.isSuccess) {
         val work = detail?.book ?: return@LaunchedEffect
         val requested = volume ?: return@LaunchedEffect
         if (fetchActive && !archiveOnly && !usingOffline) {
             val handed = turnDirectory?.takeIf { it.volumeId == requested.id }
+            // Returning after both TTLs expired must not launch a second request
+            // from the old detail while that detail is being checked or refused.
+            if (handed == null && detailResult?.isSuccess != true) return@LaunchedEffect
             turnDirectory = null
             if (handed == null && (chapterResult?.isFailure == true || chapterResult?.getOrNull()?.isEmpty() == true ||
                     services.canReuseDirectory(lastChapters)))
                 return@LaunchedEffect
             chapterResult = null
             val result = if (handed != null) Result.success(handed.chapters)
-                else novelReadResult { services.chapters(work, requested) }
+                else novelReadResult {
+                    val fresh = services.chapters(work, requested)
+                    if (work.sourceId != services.local.id && fresh.isEmpty() && !retainedChapters.isNullOrEmpty())
+                        error("来源本次没有返回本卷章节。")
+                    fresh
+                }
             ensureActive()
             if (!ownsBookVisit()) return@LaunchedEffect
             val receivedAt = handed?.receivedAt ?: monotonicTimeMillis()
@@ -1404,15 +1430,18 @@ internal fun NovelWorkspace(
         }.onFailure {
             pendingTurn = null
             val network = it.novelConnectionFailure()
-            if (!directory.offline && target.book.sourceId != services.local.id && (network || it is NovelReadInterrupted)) {
+            val retryAt = it.novelRetryAt()
+            val checkAccount = it.needsNovelAccount(target.book.sourceId)
+            if (!directory.offline && target.book.sourceId != services.local.id &&
+                (network || checkAccount || retryAt != null || it is NovelReadInterrupted)) {
                 // Retrying the read is not permission to restart narration.
                 val retry = NovelChapterTurn(directory, turn.direction, false, expectedPoint,
                     turn.known || expectedChapter != null, fetched, expectedChapter)
-                turnFailure = NovelTurnFailure(retry, it.novelMessage("相邻章节加载失败"), network)
+                turnFailure = NovelTurnFailure(retry, it.novelReadMessage("相邻章节加载失败"), network, retryAt, checkAccount)
             } else {
                 problem = if (target.book.sourceId == services.local.id)
                     "相邻章节暂时无法打开。已保留当前页面，可在作品目录选择原件恢复。"
-                else it.novelMessage("相邻章节加载失败")
+                else it.novelReadMessage("相邻章节加载失败")
             }
         }
     }
@@ -1447,6 +1476,8 @@ internal fun NovelWorkspace(
                 problem = "同号章节的地址已变化。请先在下载页核对原件，不会覆盖已有文件。"
             job == null -> queueChapters(book, fromVolume, listOf(chapter))
             job.volumeId != fromVolume -> Unit
+            job.retryAt != null && job.retryAt > monotonicTimeMillis() ->
+                problem = "来源仍在限制请求，请于 ${novelRetryTime(job.retryAt)} 后重试。"
             job.status == NovelDownloadStatus.PAUSED -> services.changeDownloads(NovelDownloadCommand.RESUME, listOf(job))
             job.status == NovelDownloadStatus.FAILED -> services.changeDownloads(NovelDownloadCommand.RETRY, listOf(job))
             else -> Unit
@@ -1466,6 +1497,7 @@ internal fun NovelWorkspace(
                 } else null
                 val localFailure = !offlineReader && target.book.sourceId == services.local.id && documentResult?.isFailure == true
                 val failure = documentResult?.exceptionOrNull()
+                val checkAccount = requestedVisit === visit && failure.needsNovelAccount(target.book.sourceId)
                 val network = remember(target, failure) {
                     target.book.sourceId != services.local.id && !offlineReader && failure.novelConnectionFailure()
                 }
@@ -1476,8 +1508,11 @@ internal fun NovelWorkspace(
                     pageActive && resumed && readerWindow.isWindowFocused && requestedVisit === visit &&
                     requestedAccount == accountGeneration(target.book.sourceId)
                 val returnLabel = if (target.origin == NovelReaderOrigin.OFFLINE) "返回下载" else "返回目录"
-                key(target, failure, requestedVisit) { NovelWorkStatus(target.chapter.title, if (localFailure) repairMessage(target.book)
-                    else failure?.novelMessage("正文加载失败"),
+                key(target, failure, requestedVisit) { NovelWorkStatus(target.chapter.title, when {
+                    localFailure -> repairMessage(target.book)
+                    failure != null && requestedVisit !== visit && !offlineReader -> "账号或线路已变化，请确认后重新读取。"
+                    else -> failure?.novelReadMessage("正文加载失败")
+                }, retryAt = bodyRetryAt.takeIf { requestedVisit === visit },
                     network = network, offlineCount = archiveFiles.size,
                     request = if (canWait) retryNumber.toLong() else null,
                     onReconnect = { ticket ->
@@ -1499,6 +1534,7 @@ internal fun NovelWorkspace(
                         if (ownsBookVisit() && reading === target && readerRetry == retryNumber &&
                             documentResult?.exceptionOrNull() === failure && failure != null) {
                             if (localFailure) repairLocal(target.book)
+                            else if (checkAccount) personalSheet = NovelPersonalSheet.WORK_ACCOUNT
                             else if (!offlineReader) readerRetry++
                             else {
                                 if (damaged != null && damaged.downloadKey !in services.downloads.value &&
@@ -1509,6 +1545,7 @@ internal fun NovelWorkspace(
                         }
                     }, actionLabel = when {
                         localFailure -> repairLabel(target.book)
+                        checkAccount -> "核对文库账号"
                         damaged != null -> "补下本章并$returnLabel"
                         offlineReader -> returnLabel
                         else -> "重试"
@@ -1575,10 +1612,11 @@ internal fun NovelWorkspace(
                     loadingChapterDirection = turn?.direction ?: 0,
                     offlineDirectory = readingDirectory?.offline == true,
                     onDownload = {
-                        if (ownsChapter() && services.downloads.value[downloadKey] === chapterJob)
+                        if (ownsChapter() && requestedVisit === currentVisit &&
+                            services.downloads.value[downloadKey] === chapterJob)
                             requestDownload(target.book, target.volumeId, target.chapter)
                     },
-                    canDownload = !offlineReader && target.book.sourceId != services.local.id &&
+                    canDownload = !offlineReader && requestedVisit === visit && target.book.sourceId != services.local.id &&
                         !archived && !target.chapter.ambiguous && !target.chapter.locked &&
                         (chapterJob == null || chapterJob.volumeId == target.volumeId && !chapterJob.isActive),
                     bookmarkedPositions = chapterMarks.keys,
@@ -1610,17 +1648,23 @@ internal fun NovelWorkspace(
                             NovelReadingRecovery(
                                 title = "未能打开$nextLabel",
                                 error = if (same) failed.error else "目录已变化，请重新选择。当前页已保留。",
-                                network = same && failed.network, actionLabel = if (same) "重试$nextLabel" else null,
+                                network = same && failed.network, actionLabel = when {
+                                    !same -> null
+                                    failed.checkAccount -> "核对文库账号"
+                                    else -> "重试$nextLabel"
+                                },
                                 onRetry = {
                                     if (turnFailure === failed && reading === target && canNavigate && ownsBookVisit() &&
                                         readerWindow.isWindowFocused && currentDirectory === retry.directory) {
                                         turnFailure = null
-                                        pendingTurn = retry
+                                        if (failed.checkAccount) personalSheet = NovelPersonalSheet.WORK_ACCOUNT
+                                        else pendingTurn = retry
                                     }
                                 },
                                 offlineCount = archiveFiles.size,
                                 onOffline = { if (turnFailure === failed) viewDownloads() },
                                 onStay = stay,
+                                retryAt = failed.retryAt,
                             )
                         }
                     }
@@ -1716,13 +1760,19 @@ internal fun NovelWorkspace(
                     if (shelfIndex != null) shelfIndex.owners[detail.book.key]?.takeIf { it.sameReadingEdition(detail.book) }
                     else library.saved.firstOrNull { it.sameReadingEdition(detail.book) }
                 }
-                val detailError = detailResult?.exceptionOrNull()?.takeUnless { archiveMode }?.novelMessage("作品加载失败")
-                val volumeError = chapterResult?.exceptionOrNull()?.takeUnless { archiveMode }?.novelMessage("目录加载失败")
+                val detailError = detailResult?.exceptionOrNull()?.takeUnless { archiveMode }?.novelReadMessage("作品加载失败")
+                val volumeError = chapterResult?.exceptionOrNull()?.takeUnless { archiveMode }?.novelReadMessage("目录加载失败")
                 val pendingDetail = !archiveMode && (detailResult == null || (!libraryReady && volume == null))
-                val pendingRows = !usingOffline && volume != null && chapterResult == null
+                val pendingRows = !usingOffline && volume != null && chapterResult == null && detailError == null
                 val local = detail.book.sourceId == services.local.id
                 val failure = (detailError ?: volumeError)?.let { if (local) repairMessage(detail.book) else it }
-                val retryLabel = if (local) repairLabel(detail.book) else "重试"
+                val checkAccount = !archiveMode && (detailResult?.exceptionOrNull() ?: chapterResult?.exceptionOrNull())
+                    .needsNovelAccount(detail.book.sourceId)
+                val retryLabel = when {
+                    local -> repairLabel(detail.book)
+                    checkAccount -> "核对文库账号"
+                    else -> "重试"
+                }
                 fun restoreDirectory() {
                     if (!ownsDirectory()) return
                     archiveMode = false
@@ -1744,6 +1794,7 @@ internal fun NovelWorkspace(
                         if (ownsDirectory()) viewDownloads()
                     }) else null,
                     retryLabel = retryLabel,
+                    retryAt = if (archiveMode || local) null else if (detailError != null) detailRetryAt else volumeRetryAt,
                     records = records, offlineCounts = offlineCounts, onOpenBookmark = { chapter, mark ->
                         if (volumeId != null && ownsChapter(chapter)) {
                             val latest = services.library.state.value
@@ -1762,6 +1813,7 @@ internal fun NovelWorkspace(
                     offlineDirectory = offlineDirectory, offlineVolumesOnly = usingOffline,
                     onRetryDirectory = when {
                         archiveMode -> ::restoreDirectory
+                        checkAccount -> ({ if (ownsDirectory()) personalSheet = NovelPersonalSheet.WORK_ACCOUNT })
                         local && failure != null -> ({ if (ownsDirectory()) repairLocal(detail.book) })
                         detailError != null || usingOffline && detailResult != null -> ({ if (ownsDirectory()) retryDetail() })
                         volumeError != null || !usingOffline && offlineDirectory && chapterResult != null ->
@@ -1888,6 +1940,7 @@ internal fun NovelWorkspace(
                     onRetryVolume = {
                         if (ownsDirectory()) {
                             if (archiveMode) restoreDirectory()
+                            else if (checkAccount) personalSheet = NovelPersonalSheet.WORK_ACCOUNT
                             else if (local) repairLocal(detail.book)
                             else if (detailError != null || detail.volumes.isEmpty()) retryDetail() else retryVolume()
                         }
@@ -2234,6 +2287,8 @@ internal fun NovelWorkspace(
     }
 
     when (personalSheet) {
+        NovelPersonalSheet.WORK_ACCOUNT -> NovelSourceAccountsSheet(services.websiteAccounts,
+            onOpenWenkuShelf = null, onDismiss = ::goBack)
         NovelPersonalSheet.BROWSE_ACCOUNT -> NovelSourceAccountsSheet(services.websiteAccounts,
             onOpenWenkuShelf = { owner ->
                 if (activeNow && personalSheet == NovelPersonalSheet.BROWSE_ACCOUNT && services.websiteAccounts.current(owner)) {
@@ -2394,6 +2449,7 @@ private fun NovelWorkStatus(
     onOffline: (() -> Unit)? = null,
     request: Long? = null,
     onReconnect: ((Long) -> Unit)? = null,
+    retryAt: Long? = null,
 ) {
     Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitContentInsets()).padding(16.dp)) {
         PageTitleHeader(title, backdrop, navigation = {
@@ -2410,7 +2466,7 @@ private fun NovelWorkStatus(
                     if (onOffline != null && offlineCount > 0)
                         MotionTextButton(onOffline) { Text("查看本版已下载的 $offlineCount 章") }
                 } else NovelReadingRecovery("轻小说暂时无法打开", error, network, actionLabel, onRetry,
-                    offlineCount, onOffline, request = request, onReconnect = onReconnect)
+                    offlineCount, onOffline, request = request, onReconnect = onReconnect, retryAt = retryAt)
             }
         }
     }

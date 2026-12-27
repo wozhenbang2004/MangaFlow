@@ -171,6 +171,9 @@ actual class UpdateManager private constructor(private val context: Context) {
         if (enabled) check(manual = false)
     }
 
+    internal actual fun checkDelayMillis(forDownload: Boolean): Long =
+        if (forDownload) 0L else foregroundCheck.remainingMillis()
+
     actual fun check(manual: Boolean, onComplete: (() -> Unit)?) {
         startCheck(manual, onComplete)
     }
@@ -187,7 +190,7 @@ actual class UpdateManager private constructor(private val context: Context) {
     }
 
     private fun startCheck(manual: Boolean, onComplete: (() -> Unit)?): String? {
-        if (!manual && (!automatic || !foregroundCheck.automaticAllowed())) {
+        if ((!manual && !automatic) || foregroundCheck.remainingMillis() > 0L) {
             complete(onComplete)
             return null
         }
@@ -243,7 +246,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                     _state.value = UpdateState(UpdatePhase.CURRENT,
                         message = installationMessage(versionCode(current), "$status · $published"), lastChecked = now)
                 } else {
-                    if (release.minSdk > Build.VERSION.SDK_INT) throw IOException("新版本需要 Android API ${release.minSdk} 或更新系统")
+                    if (release.minSdk > Build.VERSION.SDK_INT) throw UpdateFileFailure("新版本需要 Android API ${release.minSdk} 或更新系统")
                     val ready = readyFile(release)
                     val pending = existingInstall?.takeIf { it.versionCode == release.versionCode }
                     val cached = pending == null && ready.isFile && runCatching { validateApk(ready, release) }.isSuccess
@@ -342,7 +345,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                 clearUpdateReminder(downloading = release)
                 accepted
             } catch (failure: Exception) {
-                _state.value = before.copy(interruption = UpdateInterruption.FAILED, message = failure.message ?: "后台下载未能排队，请重试")
+                _state.value = before.copy(interruption = UpdateInterruption.FAILED, message = updateFailureMessage(failure, "后台下载未能排队，请重试"))
                 return@launch
             } finally {
                 operation.set(false)
@@ -454,7 +457,7 @@ actual class UpdateManager private constructor(private val context: Context) {
             }
             _state.value = UpdateState(UpdatePhase.DOWNLOADING, release, total = release.bytes,
                 message = "正在后台下载安装包…", lastChecked = _state.value.lastChecked)
-            if (!root.isDirectory && !root.mkdirs()) throw IOException("无法创建更新目录")
+            if (!root.isDirectory && !root.mkdirs()) throw UpdateFileFailure("无法创建更新目录")
             val target = readyFile(release)
             if (target.isFile && runCatching { validateApk(target, release) }.isSuccess) {
                 _state.value = _state.value.copy(phase = UpdatePhase.READY, downloaded = release.bytes, total = release.bytes, message = "新版本已下载，可继续安装")
@@ -471,8 +474,8 @@ actual class UpdateManager private constructor(private val context: Context) {
             if (incoming.length() > release.bytes) incoming.delete()
             if (incoming.length() == release.bytes) {
                 if (runCatching { validateApk(incoming, release) }.isSuccess) {
-                    if (target.exists() && !target.delete()) throw IOException("无法替换旧安装包")
-                    if (!incoming.renameTo(target)) throw IOException("无法保存安装包")
+                    if (target.exists() && !target.delete()) throw UpdateFileFailure("无法替换旧安装包")
+                    if (!incoming.renameTo(target)) throw UpdateFileFailure("无法保存安装包")
                     _state.value = _state.value.copy(phase = UpdatePhase.READY, downloaded = release.bytes, total = release.bytes, message = "新版本已下载，可继续安装")
                     return@withContext ApplicationTransferResult.COMPLETED
                 }
@@ -487,7 +490,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                 partial = patch
                 try {
                     val remaining = delta.bytes - patch.length().coerceIn(0, delta.bytes)
-                    if (root.usableSpace < release.bytes + remaining + 16L * 1024 * 1024) throw IOException("存储空间不足")
+                    if (root.usableSpace < release.bytes + remaining + 16L * 1024 * 1024) throw UpdateFileFailure("存储空间不足")
                     _state.value = _state.value.copy(total = delta.bytes, downloaded = delta.bytes - remaining,
                         message = "正在后台下载增量更新…")
                     downloadUpdateAsset(delta.url, delta.sha256, delta.bytes, patch, patchValidator, route)
@@ -503,8 +506,8 @@ actual class UpdateManager private constructor(private val context: Context) {
                     }
                     validateApk(reconstructed, release)
                     requireNotCancelled()
-                    if (target.exists() && !target.delete()) throw IOException("无法替换旧安装包")
-                    if (!reconstructed.renameTo(target)) throw IOException("无法保存安装包")
+                    if (target.exists() && !target.delete()) throw UpdateFileFailure("无法替换旧安装包")
+                    if (!reconstructed.renameTo(target)) throw UpdateFileFailure("无法保存安装包")
                     patch.delete()
                     patchValidator.delete()
                     _state.value = _state.value.copy(phase = UpdatePhase.READY, downloaded = delta.bytes,
@@ -538,8 +541,8 @@ actual class UpdateManager private constructor(private val context: Context) {
             _state.value = _state.value.copy(phase = UpdatePhase.VERIFYING, message = "正在核对安装包…")
             try { validateApk(incoming, release) } catch (invalid: Exception) { incoming.delete(); throw invalid }
             requireNotCancelled()
-            if (target.exists() && !target.delete()) throw IOException("无法替换旧安装包")
-            if (!incoming.renameTo(target)) throw IOException("无法保存安装包")
+            if (target.exists() && !target.delete()) throw UpdateFileFailure("无法替换旧安装包")
+            if (!incoming.renameTo(target)) throw UpdateFileFailure("无法保存安装包")
             validator.delete()
             _state.value = _state.value.copy(phase = UpdatePhase.READY, downloaded = release.bytes, total = release.bytes, message = "已准备好，安装后保留书架和阅读进度")
             ApplicationTransferResult.COMPLETED
@@ -615,14 +618,14 @@ actual class UpdateManager private constructor(private val context: Context) {
             saved.optString("url") == url
         if (incoming.length() > 0L && !resumeMatches) { incoming.delete(); validator.delete() }
         val offset = incoming.length()
-        if (root.usableSpace < size - offset + 16L * 1024 * 1024) throw IOException("存储空间不足，请清理后重试")
+        if (root.usableSpace < size - offset + 16L * 1024 * 1024) throw UpdateFileFailure("存储空间不足，请清理后重试")
         requireNotCancelled()
         val active = try { open(url, offset, route, tag) }
         catch (failure: UpdateHttpError) {
             if (offset > 0L && failure.status == 416) {
                 // Make at most one clean request if a server no longer accepts
                 // the saved range. No partial data can be appended to a new body.
-                if (!incoming.delete()) throw IOException("无法清理旧下载，请检查存储空间")
+                if (!incoming.delete()) throw UpdateFileFailure("无法清理旧下载，请检查存储空间")
                 validator.delete()
                 return downloadUpdateAsset(url, sha256, size, incoming, validator, route)
             }
@@ -633,21 +636,21 @@ actual class UpdateManager private constructor(private val context: Context) {
         try {
             val start = if (active.responseCode == 206) {
                 val range = Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(active.getHeaderField("Content-Range").orEmpty())
-                    ?: run { validator.delete(); throw IOException("更新服务返回了无效的续传信息") }
+                    ?: run { validator.delete(); throw UpdateFileFailure("更新服务返回了无效的续传信息") }
                 val end = range.groupValues[2].toLongOrNull()
                 if (range.groupValues[1].toLongOrNull() != offset || end == null || end != size - 1 ||
                     range.groupValues[3].toLongOrNull() != size || offset > 0L &&
                     active.getHeaderField("ETag")?.let { it != tag } == true) {
                     validator.delete()
-                    throw IOException("更新服务返回了不匹配的续传信息")
+                    throw UpdateFileFailure("更新服务返回了不匹配的续传信息")
                 }
                 offset
             } else 0L
             // Keep the existing part and validator until we know this reply can replace them.
             val advertised = active.getHeaderField("Content-Length")
             if (advertised != null && advertised.trim().toLongOrNull() != size - start)
-                throw IOException("安装包大小与发布信息不一致")
-            if (start == 0L && offset > 0L && !incoming.delete()) throw IOException("无法替换旧下载，请检查存储空间")
+                throw UpdateFileFailure("安装包大小与发布信息不一致")
+            if (start == 0L && offset > 0L && !incoming.delete()) throw UpdateFileFailure("无法替换旧下载，请检查存储空间")
             val currentTag = active.getHeaderField("ETag")?.takeIf { it.startsWith('"') && it.endsWith('"') && !it.startsWith("W/") }
                 ?: tag?.takeIf { start > 0L }
             if (currentTag != null) {
@@ -670,7 +673,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                         val count = input.read(buffer)
                         if (count < 0) break
                         received += count
-                        if (received > size) throw IOException("下载内容超出声明大小")
+                        if (received > size) throw UpdateFileFailure("下载内容超出声明大小")
                         output.write(buffer, 0, count)
                         val now = System.currentTimeMillis()
                         if (now - lastEmission >= 200 || received == size) {
@@ -756,7 +759,7 @@ actual class UpdateManager private constructor(private val context: Context) {
             } catch (failure: Exception) {
                 _state.update { state ->
                     if (state.phase == UpdatePhase.READY && state.release == expected)
-                        state.copy(message = failure.message ?: "无法打开安装程序，请重试") else state
+                        state.copy(message = updateFailureMessage(failure, "无法打开安装程序，请重试")) else state
                 }
             } finally {
                 operation.set(false)
@@ -1216,7 +1219,7 @@ actual class UpdateManager private constructor(private val context: Context) {
         }
         val bytes = metadata.readFully()
         val release = verifyManifest(bytes)
-        require(release.sha256 == expected.sha256 && release.versionCode == expected.versionCode &&
+        requireUpdate(release.sha256 == expected.sha256 && release.versionCode == expected.versionCode &&
             release.minSdk <= Build.VERSION.SDK_INT) {
             "更新任务已变化，请重新检查更新后再安装"
         }
@@ -1227,7 +1230,7 @@ actual class UpdateManager private constructor(private val context: Context) {
 
     private fun ApplicationTransferIntent.verifiedManifest(): VerifiedManifest {
         val manifest = readVerifiedManifest(Base64.decode(payload.getString("envelope"), Base64.DEFAULT))
-        require(matches(manifest.release) && manifest.release.minSdk <= Build.VERSION.SDK_INT) {
+        requireUpdate(matches(manifest.release) && manifest.release.minSdk <= Build.VERSION.SDK_INT) {
             "下载记录与更新版本不匹配"
         }
         return manifest
@@ -1248,12 +1251,12 @@ actual class UpdateManager private constructor(private val context: Context) {
     }
 
     private fun readVerifiedManifest(envelope: ByteArray): VerifiedManifest {
-        require(envelope.size in 1..MAX_MANIFEST_BYTES) { "更新信息大小无效" }
+        requireUpdate(envelope.size in 1..MAX_MANIFEST_BYTES) { "更新信息大小无效" }
         val wrapper = JSONObject(envelope.toString(Charsets.UTF_8))
-        require(wrapper.getString("algorithm") == "SHA256withRSA") { "更新签名格式不支持" }
+        requireUpdate(wrapper.getString("algorithm") == "SHA256withRSA") { "更新签名格式不支持" }
         val payload = Base64.decode(wrapper.getString("payload"), Base64.DEFAULT)
         val signature = Base64.decode(wrapper.getString("signature"), Base64.DEFAULT)
-        require(payload.size <= 48 * 1024 && signature.size in 256..1024) { "更新签名大小无效" }
+        requireUpdate(payload.size <= 48 * 1024 && signature.size in 256..1024) { "更新签名大小无效" }
         val authenticated = signatures(installed()).any { certificateBytes ->
             val key = CertificateFactory.getInstance("X.509").generateCertificate(ByteArrayInputStream(certificateBytes)).publicKey
             key is RSAPublicKey && key.modulus.bitLength() >= 2048 && Signature.getInstance("SHA256withRSA").run {
@@ -1262,9 +1265,9 @@ actual class UpdateManager private constructor(private val context: Context) {
                 verify(signature)
             }
         }
-        if (!authenticated) throw SecurityException("更新签名不匹配，已停止更新")
+        if (!authenticated) throw UpdateSignatureMismatch()
         val data = JSONObject(payload.toString(Charsets.UTF_8))
-        require(data.getInt("schema") == 1 && data.getString("packageName") == context.packageName) { "更新应用身份不匹配" }
+        requireUpdate(data.getInt("schema") == 1 && data.getString("packageName") == context.packageName) { "更新应用身份不匹配" }
         val apk = data.getJSONObject("apk")
         val code = data.getLong("versionCode")
         val name = data.getString("versionName")
@@ -1273,11 +1276,11 @@ actual class UpdateManager private constructor(private val context: Context) {
         val hash = apk.getString("sha256")
         val url = apk.getString("url")
         val minSdk = data.getInt("minSdk")
-        require(code in 1..2_100_000_000L && name.length in 1..80 && notes.length <= 6000) { "更新版本信息无效" }
-        require(bytes in 1..MAX_APK_BYTES && hash.matches(Regex("[a-f0-9]{64}"))) { "更新安装包信息无效" }
-        require(minSdk in 26..100) { "更新系统要求无效" }
+        requireUpdate(code in 1..2_100_000_000L && name.length in 1..80 && notes.length <= 6000) { "更新版本信息无效" }
+        requireUpdate(bytes in 1..MAX_APK_BYTES && hash.matches(Regex("[a-f0-9]{64}"))) { "更新安装包信息无效" }
+        requireUpdate(minSdk in 26..100) { "更新系统要求无效" }
         val parsed = Uri.parse(url)
-        require(parsed.scheme == "https" && parsed.host == "github.com" && parsed.userInfo == null && parsed.fragment == null && parsed.query == null && parsed.path?.startsWith("/$REPOSITORY/releases/download/") == true && parsed.path?.endsWith(".apk") == true) { "更新下载地址无效" }
+        requireUpdate(parsed.scheme == "https" && parsed.host == "github.com" && parsed.userInfo == null && parsed.fragment == null && parsed.query == null && parsed.path?.startsWith("/$REPOSITORY/releases/download/") == true && parsed.path?.endsWith(".apk") == true) { "更新下载地址无效" }
         val release = AppRelease(code, name, notes, url, hash, bytes, minSdk, data.optString("sourceCommit"))
         val entries = data.optJSONArray("apkDeltas")
         val deltas = if (entries == null || entries.length() !in 1..8 || bytes > MAX_DELTA_APK_BYTES ||
@@ -1313,19 +1316,19 @@ actual class UpdateManager private constructor(private val context: Context) {
             throw UnusableApkBytes("安装包摘要不匹配，请重新下载")
         val candidate = context.packageManager.getPackageArchiveInfo(file.absolutePath, signatureFlags()) ?: run {
             if (!file.isFile) throw UnusableApkBytes("已下载的安装包不再可用，请重新下载")
-            throw IOException("无法读取安装包")
+            throw UpdateFileFailure("无法读取安装包")
         }
         val current = installed()
-        require(candidate.packageName == context.packageName && versionCode(candidate) == release.versionCode && candidate.versionName == release.versionName) { "安装包版本或应用身份不匹配" }
+        requireUpdate(candidate.packageName == context.packageName && versionCode(candidate) == release.versionCode && candidate.versionName == release.versionName) { "安装包版本或应用身份不匹配" }
         val candidateVersion = versionCode(candidate)
         val installedVersion = versionCode(current)
-        require(candidateVersion > installedVersion) {
+        requireUpdate(candidateVersion > installedVersion) {
             if (candidateVersion == installedVersion) "此更新版本已安装"
             else "安装包版本低于当前版本，已阻止降级；请重新检查更新"
         }
         val before = signatures(current).map { it.toList() }.toSet()
         val after = signatures(candidate).map { it.toList() }.toSet()
-        require(before.isNotEmpty() && before == after) { "安装包签名与当前应用不一致" }
+        requireUpdate(before.isNotEmpty() && before == after) { "安装包签名与当前应用不一致" }
     }
 
     @Suppress("DEPRECATION")
@@ -1367,7 +1370,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                 while (true) {
                     val count = input.read(buffer)
                     if (count < 0) break
-                    if (output.size() + count > limit) throw IOException("更新信息过大")
+                    if (output.size() + count > limit) throw UpdateFileFailure("更新信息过大")
                     output.write(buffer, 0, count)
                 }
                 output.toByteArray()
@@ -1380,7 +1383,7 @@ actual class UpdateManager private constructor(private val context: Context) {
     private fun open(initial: String, offset: Long = 0, route: DownloadRouteSnapshot, validator: String? = null): HttpURLConnection {
         var url = URL(initial)
         repeat(6) {
-            require(url.protocol == "https" && url.userInfo == null && url.port in setOf(-1, 443) && url.host in ALLOWED_HOSTS) { "更新服务重定向地址无效" }
+            requireUpdate(url.protocol == "https" && url.userInfo == null && url.port in setOf(-1, 443) && url.host in ALLOWED_HOSTS) { "更新服务重定向地址无效" }
             val active = route.openDownloadConnection(url).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
@@ -1401,18 +1404,19 @@ actual class UpdateManager private constructor(private val context: Context) {
             if (status in setOf(301, 302, 303, 307, 308)) {
                 val location = active.getHeaderField("Location")
                 active.disconnect()
-                if (location.isNullOrBlank()) throw IOException("更新服务返回了无效跳转")
+                if (location.isNullOrBlank()) throw UpdateFileFailure("更新服务返回了无效跳转")
                 url = URL(url, location)
             } else {
                 if (status !in 200..299) {
                     val retryAfter = active.getHeaderField("Retry-After")
                     val remaining = active.getHeaderField("X-RateLimit-Remaining")
                     val reset = active.getHeaderField("X-RateLimit-Reset")
+                    val serverDate = active.getHeaderField("Date")
                     active.disconnect()
                     throw UpdateHttpError(status, retryAfter, when (status) {
                         404 -> if (initial == MANIFEST_URL) "还没有可下载的新版本" else "更新文件暂不可用（404），请重新检查版本"
                         else -> updateServiceError("GitHub 更新服务", status, retryAfter, remaining, reset,
-                            foregroundCheck.takeIf { initial == MANIFEST_URL })
+                            foregroundCheck.takeIf { initial == MANIFEST_URL }, serverDate)
                     })
                 }
                 val partial = status == 206 && initial != MANIFEST_URL && offset > 0L && validator != null
@@ -1421,12 +1425,21 @@ actual class UpdateManager private constructor(private val context: Context) {
                         !it.equals("identity", ignoreCase = true)
                     } == true) {
                     active.disconnect()
-                    throw IOException("更新服务返回的文件范围或编码无效（HTTP $status）")
+                    throw UpdateFileFailure("更新服务返回的文件范围或编码无效（HTTP $status）")
                 }
                 return active
             }
         }
-        throw IOException("更新服务跳转次数过多")
+        throw UpdateFileFailure("更新服务跳转次数过多")
+    }
+
+    // Only app-authored messages are safe in the UI or persisted transfer receipts.
+    // Platform I/O and parsers can include signed redirects and payload fragments.
+    private class UpdateFileFailure(message: String) : IOException(message)
+    private class UpdateSignatureMismatch : SecurityException("更新签名不匹配，已停止更新")
+    private class InvalidUpdate(message: String) : IllegalArgumentException(message)
+    private inline fun requireUpdate(valid: Boolean, reason: () -> String) {
+        if (!valid) throw InvalidUpdate(reason())
     }
 
     private class UpdateHttpError(val status: Int, val retryAfter: String?, message: String) : IOException(message)
@@ -1451,7 +1464,11 @@ actual class UpdateManager private constructor(private val context: Context) {
             causes.any { it is SocketTimeoutException } -> "连接更新服务超时，请稍后重试"
             causes.any { it is ConnectException || it is NoRouteToHostException } -> "更新服务暂时连接不上，请切换网络后重试"
             causes.any { it is SSLException } -> "更新服务安全连接失败，请稍后重试"
-            else -> failure.message ?: fallback
+            failure is UpdateHttpError || failure is UpdateFileFailure || failure is InvalidUpdate ||
+                failure is DownloadRouteException || failure is UnusableApkBytes || failure is UpdateSignatureMismatch -> failure.message ?: fallback
+            failure is SecurityException -> "未能确认更新安全性，已停止更新"
+            failure is org.json.JSONException -> "无法识别更新信息，请稍后重试"
+            else -> fallback
         }
     }
 

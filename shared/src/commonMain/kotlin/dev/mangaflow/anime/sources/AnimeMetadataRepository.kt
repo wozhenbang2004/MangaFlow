@@ -40,7 +40,12 @@ import kotlinx.datetime.LocalDate
 
 /** Official Bangumi v0 contract: bangumi/api/open-api/v0.yaml, read 2026-11-16. */
 data class AnimeMetadataPage(val items: List<AnimeSubject>, val page: Int, val hasMore: Boolean,
-    val error: String? = null, val fromCache: Boolean = false)
+    val error: String? = null, val fromCache: Boolean = false,
+    /** Fixed public copy for a partial live response. Never persisted with search results. */
+    val accessNotice: String? = null,
+    /** Monotonic deadline for an explicitly paused live read. Never part of the disk cache. */
+    val retryAt: Long? = null,
+    val accessDenied: Boolean = false)
 data class AnimeMetadataDetailResult(
     val subject: AnimeSubject?,
     val episodes: List<AnimeEpisode>?,

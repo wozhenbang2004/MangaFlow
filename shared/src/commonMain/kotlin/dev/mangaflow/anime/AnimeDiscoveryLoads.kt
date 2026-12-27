@@ -2,7 +2,10 @@ package dev.mangaflow.anime
 
 import dev.mangaflow.anime.sources.AnimeCachedDiscoveryPage
 import dev.mangaflow.anime.sources.AnimeDiscoveryRepository
+import dev.mangaflow.anime.sources.AnimeSourceException
 import dev.mangaflow.anime.sources.discoveryRetryDelay
+import dev.mangaflow.anime.sources.readPause
+import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.CancellationException
@@ -67,6 +70,7 @@ internal class AnimeDiscoveryLoads(
     private val retained = linkedMapOf<RetainedKey, Slot>()
     private var visibleFeeds = emptyMap<String, VisibleFeed>()
     private var visitSequence = 0L
+    private var failureSequence = 0L
 
     /** Losing connectivity retires only scheduled reads. Existing cards, page cursors and
      * a user-initiated request that could still yield a cached page remain valid. */
@@ -158,8 +162,25 @@ internal class AnimeDiscoveryLoads(
     fun refresh(key: String) {
         val slot = slot(key) ?: return
         slot.sources.forEach { source ->
+            if (source.job?.isActive == true && source.route == routeFor(source.query)) return@forEach
             load(key, slot, source, append = false, force = true, preserveRange = source.feed.items.isNotEmpty())
         }
+    }
+
+    /** A foreground reconnect is consent for one particular failed read. Do not
+     * create a new slot, switch routes or reuse the button for a replacement query. */
+    fun retryOnReconnect(key: String, request: Long) {
+        if (offline()) return
+        val slot = slots[key] ?: return
+        val source = slot.sources.singleOrNull() ?: return
+        if (visibleFeeds[key]?.query != slot.query || currentFeed(key)?.reconnectRequest != request ||
+            source.feed.reconnectRequest != request || source.job?.isActive == true ||
+            slot.cacheEpoch != repository.cacheEpoch || source.route == null || source.route != routeFor(source.query) ||
+            source.feed.retryScheduled || source.feed.query.calendar &&
+                source.feed.fetchedAt?.let { !repository.isCurrentWeek(it) } == true) return
+        if (source.feed.error == null && source.feed.moreError == null) return
+        load(key, slot, source, append = source.feed.moreError != null, force = true,
+            preserveRange = source.revalidatePages > 1, reconnect = true)
     }
 
     fun retry(key: String) {
@@ -173,10 +194,9 @@ internal class AnimeDiscoveryLoads(
 
     fun more(key: String) {
         val slot = loadedSlot(key) ?: return
-        val eligible = slot.sources.filter { it.feed.hasMore && it.job?.isActive != true && it.feed.error == null }
-        val ready = if (slot.sources.size == 1) eligible else eligible.filter { it.feed.moreError == null }
-        ready.forEach { source ->
-            load(key, slot, source, append = true, force = source.feed.moreError != null)
+        slot.sources.filter { it.feed.hasMore && it.job?.isActive != true && it.feed.error == null &&
+            it.feed.moreError == null }.forEach { source ->
+            load(key, slot, source, append = true, force = false)
         }
     }
 
@@ -226,12 +246,16 @@ internal class AnimeDiscoveryLoads(
     private fun routeFor(query: AnimeDiscoveryQuery) = runCatching { repository.route(query) }.getOrNull()
 
     private fun load(key: String, slot: Slot, source: SourceLoad, append: Boolean, force: Boolean,
-        preserveRange: Boolean = false, recoveryRequest: RetryRequest? = null) {
+        preserveRange: Boolean = false, recoveryRequest: RetryRequest? = null, reconnect: Boolean = false) {
         val query = source.query
         val routeResult = runCatching { repository.route(query) }
         val route = routeResult.getOrNull()
         val routeChanged = source.requested && source.route != route
         val previousWeek = query.calendar && source.feed.fetchedAt?.let { !repository.isCurrentWeek(it) } == true
+        // Manual refresh can replace a local backoff, never a server deadline. In
+        // particular it must not reset the attempt counter or flash an empty feed.
+        if (!routeChanged && !previousWeek && recoveryRequest == null &&
+            source.feed.retryNotBeforeMillis?.let { it > monotonicTimeMillis() } == true) return
         val paging = append && !routeChanged && !previousWeek
         val before = if (routeChanged || previousWeek) AnimeDiscoveryFeed(query) else source.feed
         val page = if (paging) before.page.toLong() + 1 else 1L
@@ -262,7 +286,8 @@ internal class AnimeDiscoveryLoads(
         source.job?.cancel()
         source.feed = before.copy(loading = !paging, loadingMore = paging,
             error = if (paging) before.error else null, moreError = null,
-            retryScheduled = false, retryAttempt = if (reopening) 1 else source.recoveryAttempts)
+            retryScheduled = false, retryAttempt = if (reopening) 1 else source.recoveryAttempts,
+            retryNotBeforeMillis = null, failureStatus = null, reconnectRequest = null)
         publish(key, slot)
         fun ownsRequest() = slots[key] === slot && slot.cacheEpoch == repository.cacheEpoch && currentFeed(key)?.query == slot.query &&
             source.generation == request && routeFor(query) == route
@@ -340,12 +365,21 @@ internal class AnimeDiscoveryLoads(
                     currentCoroutineContext().ensureActive()
                 }
                 if (!ownsRequest()) return@launch
-                val message = if (failure is CancellationException) "来源中断了读取，请重试。"
-                    else failure.message ?: "这一栏暂未取得，可单独重试。"
-                rememberRecovery(key, source, RetryRequest(page, paging, lastPage, message), failure)
+                val message = when (failure) {
+                    is CancellationException -> "来源中断了读取，请重试。"
+                    is AnimeSourceException, is DownloadRouteException -> failure.message
+                    else -> null
+                } ?: "这一栏暂未取得，可单独重试。"
+                val response = failure as? AnimeSourceException
+                val pause = response?.readPause()
+                val reconnectRequest = if (slot.sources.size == 1 && page == lastPage && response != null && response.httpStatus == null &&
+                    pause == null && discoveryRetryDelay(response) != null) ++failureSequence else null
+                // The user armed one reconnect read, not a fresh automatic attempt budget.
+                if (!reconnect) rememberRecovery(key, source, RetryRequest(page, paging, lastPage, message), failure)
                 update { it.copy(loading = false, loadingMore = false,
                     error = if (paging) it.error else message, moreError = message.takeIf { paging },
-                    retryScheduled = false, retryAttempt = 0) }
+                    retryScheduled = false, retryAttempt = 0, retryNotBeforeMillis = pause?.until,
+                    failureStatus = response?.httpStatus, reconnectRequest = reconnectRequest) }
             } finally {
                 prepared?.cancel()
                 if (source.generation == request) {
@@ -442,6 +476,7 @@ internal class AnimeDiscoveryLoads(
             (source.feed.error ?: source.feed.moreError)?.let { source.query.provider to it }
         }.toMap()
         val scheduled = slot.sources.filter { it.feed.retryScheduled }
+        val failed = slot.sources.map { it.feed }.filter { it.error != null || it.moreError != null }
         publishFeed(key, previous.copy(
             items = items, page = maxOf(primary.page, peer.page),
             hasMore = slot.sources.any { it.feed.hasMore && it.feed.error == null && it.feed.moreError == null },
@@ -452,6 +487,11 @@ internal class AnimeDiscoveryLoads(
             sourceErrors = sourceErrors,
             retryScheduled = scheduled.isNotEmpty(),
             retryAttempt = (scheduled.ifEmpty { slot.sources }).maxOf { it.feed.retryAttempt },
+            // The other provider may still be available for an independent retry.
+            retryNotBeforeMillis = failed.takeIf { feeds -> feeds.all { it.retryNotBeforeMillis != null } }
+                ?.mapNotNull { it.retryNotBeforeMillis }?.minOrNull(),
+            failureStatus = failed.map { it.failureStatus }.distinct().singleOrNull(),
+            reconnectRequest = null,
         ))
     }
 
