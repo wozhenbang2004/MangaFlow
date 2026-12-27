@@ -66,8 +66,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.MotionDialog
-import dev.mangaflow.ui.motion.MotionTabTreatment
-import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.useLandscapeDestinationTabs
@@ -282,9 +281,8 @@ internal fun GalKungalReleaseCalendar(onOpen: (GalOnlineGame) -> Unit, onDismiss
                     GalgameIconRail(view.ordinal, labels, views.map(GalCalendarView::icon), { view = views[it] },
                         modifier = modifier)
                 } else {
-                    MotionTabs(view.ordinal, labels, { view = views[it] }, modifier = modifier, compact = !inlineTabs,
-                        treatment = MotionTabTreatment.Underline, indicator = MaterialTheme.colorScheme.primary,
-                        controlHeight = if (inlineTabs) 44.dp else 42.dp)
+                    CollectionTabs(labels, view.ordinal, { view = views[it] }, modifier = modifier,
+                        accent = MaterialTheme.colorScheme.primary)
                 }
             }
             @Composable

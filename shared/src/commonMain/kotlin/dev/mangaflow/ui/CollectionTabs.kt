@@ -16,6 +16,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.TabMeasurements
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 
 /** One stable selection rail for collection filters. The action slot lives outside the viewport. */
 @Composable
@@ -38,18 +40,27 @@ internal fun CollectionTabs(
             counts?.getOrNull(i)?.let { "$name，$it $unit" } ?: name
         }
     }
-    // Reserve a consistent width for counts across updates and changes of selection.
-    val slot = maxOf(54.dp, (labels.maxOf { it.length } * 14 + 18).dp) * scale
-    val numbered = slot + 38.dp * scale
+    val density = LocalDensity.current
+    val pixels = rememberTabLabelPixels(labels, 14.sp, FontWeight.SemiBold, FontWeight.Medium)
+    val cells = remember(pixels, density) {
+        with(density) { pixels.map { maxOf(44.dp, it.toDp() + 12.dp) } }
+    }
+    val minimum = cells.fold(0.dp) { sum, width -> sum + width }
+    // Count changes never displace a label. Drop the entire count column before
+    // considering overflow, keeping its accessible name in both layouts.
+    val number = 38.dp * scale
     BoxWithConstraints(modifier) {
-        val room = minOf(maxWidth, numbered * labels.size)
-        val withCounts = counts != null && room >= numbered * labels.size
-        val width = if (withCounts) room else minOf(room, (slot + 16.dp * scale) * labels.size)
-        SectionTabViewport(selected, labels.size, slot * labels.size, Modifier.width(width), enabled) { rail ->
+        val withCounts = counts != null && maxWidth >= minimum + number * labels.size
+        val extra = if (withCounts) number else 0.dp
+        val natural = minimum + extra * labels.size
+        val width = minOf(maxWidth, natural + 18.dp * scale * labels.size)
+        val gap = extra + (width - natural).coerceAtLeast(0.dp) / labels.size
+        val fit = remember(cells, gap, pixels) { TabMeasurements(pixels, cells.map { it + gap }) }
+        SectionTabViewport(selected, labels.size, natural, Modifier.width(width), enabled, cells = fit.cells) { rail ->
             MotionTabs(selected, labels, onSelect, Modifier.width(rail),
                 controlHeight = 44.dp, treatment = MotionTabTreatment.Underline, fontSize = 14.sp,
-                foreground = accent, indicator = accent, muted = muted,
-                tooltips = captions, enabled = enabled, selectedFontWeight = FontWeight.SemiBold,
+                foreground = accent, indicator = accent, muted = muted, selectionVisible = selected in labels.indices,
+                tooltips = captions, enabled = enabled, selectedFontWeight = FontWeight.SemiBold, measurements = fit,
                 itemContent = { index, chosen, ink ->
                     Row(Modifier.clearAndSetSemantics { contentDescription = captions[index] },
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {

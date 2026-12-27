@@ -71,8 +71,7 @@ import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.LocalMotionKeyboardFocus
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionTabTreatment
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.copyText
@@ -669,7 +668,7 @@ private fun GalWorkReviewSection(game: GalOnlineGame, forum: GalOnlineGame?) {
     val labels = listOf("评分与时长", "玩家评价", "讨论")
     if (useLandscapeDestinationTabs()) GalgameIconRail(tab, labels,
         listOf(Icons.Outlined.Schedule, Icons.Outlined.StarOutline, Icons.Outlined.Forum), { tab = it })
-    else MotionTabs(tab, labels, { tab = it }, compact = true, treatment = MotionTabTreatment.Underline)
+    else CollectionTabs(labels, tab, { tab = it }, Modifier.fillMaxWidth())
     when (tab) {
         1 -> GalKungalReviews(forum)
         2 -> GalKungalDiscussion(forum)

@@ -859,6 +859,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         .put("id", book.id).put("title", book.title).put("author", book.author)
         .put("cover", backupUrl(book.cover, portable)).put("summary", book.summary).put("url", backupUrl(book.url, portable))
         .put("latest", book.latest).put("updated", book.updated).put("remoteUuid", book.remoteUuid)
+        .apply { if (!portable && book.topics.isNotEmpty()) put("topics", JSONArray(book.topics)) }
 
     private fun decodeBook(row: JSONObject, portable: Boolean = false): NovelBook {
         val source = row.readingText("source", portable)
@@ -870,7 +871,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
         return NovelBook(source, id, row.readingTitle(portable), metadata("author"),
             backupUrl(metadata("cover"), portable), metadata("summary"), backupUrl(metadata("url"), portable),
-            metadata("latest"), metadata("updated"), metadata("remoteUuid"))
+            metadata("latest"), metadata("updated"), metadata("remoteUuid"),
+            if (portable || source == "local_novel") emptyList() else row.novelTopics("topics"))
     }
 
     private fun backupUrl(value: String, portable: Boolean): String {

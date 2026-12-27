@@ -46,7 +46,6 @@ import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -90,11 +89,9 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.rememberAsyncImagePainter
@@ -122,39 +119,13 @@ import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.screenFitSceneInsets
 import dev.mangaflow.ui.searchKeyboardVisible
 import dev.mangaflow.ui.useLandscapeDestinationTabs
+import dev.mangaflow.ui.SectionTabViewport
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import kotlin.math.roundToInt
 
 private val DetailSceneNight = Color(0xFF171B25)
 private val DetailSceneInk = Color(0xFFF8F7F4)
 internal val LocalGalCompactDetail = staticCompositionLocalOf { false }
-internal val GalCompactTabGap = 22.dp
-private val GalCompactTabEdge = 10.dp
-
-/** Match the controlled-height, compact underlined MotionTabs used by both Galgame rails. */
-@Composable
-internal fun measureGalCompactTabs(
-    labels: List<String>,
-    fontSize: TextUnit,
-    selectedWeight: FontWeight = FontWeight.Medium,
-): List<Dp> {
-    val measure = rememberTextMeasurer()
-    val density = LocalDensity.current
-    val style = LocalTextStyle.current.copy(fontSize = fontSize, fontWeight = FontWeight.Medium)
-    return remember(measure, labels, density, style, selectedWeight) {
-        val selectedStyle = style.copy(fontWeight = selectedWeight)
-        labels.map { label ->
-            val normal = measure.measure(label, style, maxLines = 1).size.width
-            val pixels = if (selectedStyle == style) normal else maxOf(normal,
-                measure.measure(label, selectedStyle, maxLines = 1).size.width)
-            // Each cell adds 3dp of outer and 2dp of text padding to both sides.
-            with(density) { pixels.toDp() } + 10.dp
-        }
-    }
-}
-
-internal fun galCompactTabsWidth(widths: List<Dp>): Dp =
-    widths.fold(0.dp) { total, width -> total + width } +
-        GalCompactTabGap * widths.lastIndex.coerceAtLeast(0) + GalCompactTabEdge * 2 + 4.dp
 
 internal enum class GalDetailTab(val title: String, val icon: ImageVector) {
     OVERVIEW("概览", Icons.Outlined.Info), EDITIONS("版本", Icons.Outlined.Layers),
@@ -211,7 +182,7 @@ internal fun GalWorkDetailLayout(
     val placeSecondary = remember { movableContentOf<Boolean, Boolean> { menu, visible -> currentSecondary(menu, visible) } }
     val currentTabs by rememberUpdatedState<@Composable (Boolean, Boolean) -> Unit> { landscape, interactive ->
         val enabled = active && interactive && !profileVisible
-        GalDetailTabs(tab, { if (enabled) onSelectTab(it) }, loading, landscape, enabled)
+        GalDetailTabs(tab, { if (enabled) onSelectTab(it) }, landscape, enabled)
     }
     val placeTabs = remember { movableContentOf<Boolean, Boolean> { landscape, interactive -> currentTabs(landscape, interactive) } }
     val tabArrival = galPaneArrival(tab, tab.ordinal, 9.dp, active)
@@ -222,6 +193,8 @@ internal fun GalWorkDetailLayout(
                 top = if (compact) 9.dp else 16.dp, bottom = if (compact) 14.dp else 24.dp,
             ), verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 12.dp)) {
                 CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) { body() }
+                if (loading) Text("正在补全作品资料…", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -685,7 +658,6 @@ private fun GalDetailBack(onBack: () -> Unit, compact: Boolean, label: String = 
 private fun GalDetailTabs(
     tab: GalDetailTab,
     onSelectTab: (GalDetailTab) -> Unit,
-    loading: Boolean,
     landscape: Boolean,
     active: Boolean,
 ) {
@@ -694,44 +666,25 @@ private fun GalDetailTabs(
     val selected = tabs.indexOf(tab)
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val ink = LocalContentColor.current
-    Column(Modifier.fillMaxWidth()) {
-        if (landscape || useLandscapeDestinationTabs()) {
+    val compact = LocalGalCompactDetail.current
+    val tabSize = if (compact) 11.sp else 12.sp
+    val pixels = rememberTabLabelPixels(labels, tabSize, FontWeight.Bold, FontWeight.Medium)
+    val width = maxOf(36.dp, with(LocalDensity.current) { pixels.max().toDp() } + 8.dp) * tabs.size
+    val preferIcons = landscape || useLandscapeDestinationTabs()
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // A side pane often fits all eight text labels but not eight icon + text cells.
+        if (preferIcons && maxWidth >= maxOf(width, 48.dp * tabs.size)) {
             GalgameIconRail(selected, labels, remember { tabs.map(GalDetailTab::icon) }, { onSelectTab(tabs[it]) },
                 enabled = active, foreground = ink, muted = ink.copy(alpha = .70f))
         } else {
-            val compact = LocalGalCompactDetail.current
-            val tabSize = if (compact) 11.sp else 12.sp
-            val naturalWidth = maxOf(if (compact) 40.dp else 44.dp,
-                measureGalCompactTabs(labels, tabSize, FontWeight.Bold).max()) * tabs.size
-            val scroll = rememberScrollState()
-            val density = LocalDensity.current
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val viewport = maxWidth
-                val railWidth = maxOf(viewport, naturalWidth)
-                val cell = railWidth / tabs.size
-                LaunchedEffect(selected, viewport, cell, scroll.maxValue) {
-                    val target = with(density) {
-                        val left = (cell * selected).roundToPx()
-                        val right = (cell * (selected + 1)).roundToPx()
-                        scroll.value.coerceIn((right - viewport.roundToPx()).coerceIn(0, left), left)
-                            .coerceIn(0, scroll.maxValue)
-                    }
-                    if (target != scroll.value) scroll.scrollTo(target)
-                }
-                Box(Modifier.fillMaxWidth().horizontalScroll(scroll)) {
-                    MotionTabs(selected, labels, { onSelectTab(tabs[it]) }, enabled = active,
-                        modifier = Modifier.width(railWidth).focusGroup(), foreground = ink,
-                        muted = ink.copy(alpha = if (highContrast) .94f else .70f),
-                        treatment = MotionTabTreatment.Underline, indicator = ink,
-                        selectedFontWeight = FontWeight.Bold, fontSize = tabSize,
-                        controlHeight = maxOf(if (compact) 44.dp else 48.dp, 24.dp * density.fontScale))
-                }
+            SectionTabViewport(selected, tabs.size, width, Modifier.fillMaxWidth(), enabled = active) { rail ->
+                MotionTabs(selected, labels, { onSelectTab(tabs[it]) }, enabled = active,
+                    modifier = Modifier.width(rail), foreground = ink,
+                    muted = ink.copy(alpha = if (highContrast) .94f else .70f),
+                    treatment = MotionTabTreatment.Underline, indicator = ink,
+                    selectedFontWeight = FontWeight.Bold, fontSize = tabSize,
+                    controlHeight = if (compact) 44.dp else 48.dp)
             }
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(if (landscape) Color.Transparent
-            else ink.copy(alpha = if (highContrast) .25f else .09f))) {
-            if (loading) GalBusyLine(Modifier.fillMaxSize(),
-                color = ink, trackColor = Color.Transparent)
         }
     }
 }

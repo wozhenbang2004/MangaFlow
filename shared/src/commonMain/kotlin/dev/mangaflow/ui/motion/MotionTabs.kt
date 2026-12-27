@@ -183,6 +183,28 @@ private fun AnimatedTabLabel(target: Color, motion: Boolean, content: @Composabl
     content(ink)
 }
 
+/** Both font weights are measured up front so a selection cannot move adjacent targets. */
+@Composable
+internal fun rememberTabLabelPixels(
+    labels: List<String>, fontSize: TextUnit, selected: FontWeight, normal: FontWeight,
+): List<Float> {
+    val measure = rememberTextMeasurer()
+    val style = LocalTextStyle.current.copy(fontSize = fontSize)
+    val widths by remember(labels, measure, style, selected, normal) {
+        derivedStateOf {
+            val bold = style.copy(fontWeight = selected)
+            val regular = style.copy(fontWeight = normal)
+            labels.map { label ->
+                maxOf(measure.measure(label, bold, maxLines = 1).size.width,
+                    measure.measure(label, regular, maxLines = 1).size.width).toFloat()
+            }
+        }
+    }
+    return widths
+}
+
+internal data class TabMeasurements(val pixels: List<Float>, val cells: List<Dp>)
+
 /** Ovio Minimal Liquid Tabs, 81a1bcb: two independent edges, with stationary labels/hit regions. */
 @Composable
 internal fun MotionTabs(
@@ -212,6 +234,7 @@ internal fun MotionTabs(
     enabled: Boolean = true,
     hoverLens: Boolean = false,
     singleAndroidTouchFeedback: Boolean = false,
+    measurements: TabMeasurements? = null,
     leadingIcon: (@Composable (index: Int, interaction: MutableInteractionSource, color: Color) -> Unit)? = null,
     itemContent: (@Composable (index: Int, selected: Boolean, color: Color) -> Unit)? = null,
 ) {
@@ -230,7 +253,8 @@ internal fun MotionTabs(
     LaunchedEffect(index, selectionVisible, enabled, motion) {
         val moved = index != lastIndex[0]
         lastIndex[0] = index
-        if (moved && selectionVisible && motion && enabled && platformKind != PlatformKind.DESKTOP) {
+        if (moved && selectionVisible && motion && enabled && platformKind != PlatformKind.DESKTOP &&
+            treatment != MotionTabTreatment.Underline && !inGlassGroup) {
             arrival.snapTo(0f)
             arrival.animateTo(1f, tween(MangaMotion.SelectionSettle,
                 easing = androidx.compose.animation.core.LinearEasing))
@@ -269,24 +293,19 @@ internal fun MotionTabs(
     val selectionInteractions = remember(labels.size) { List(labels.size) { MutableInteractionSource() } }
     val groupPresses = if (movingGroupFill) selectionInteractions.map { it.collectIsPressedAsState() } else emptyList()
     val tabWidths = remember(labels.size) { mutableStateMapOf<Int, Int>() }
-    val textMeasurer = rememberTextMeasurer()
-    val textStyle = LocalTextStyle.current.copy(fontSize = fontSize)
     val density = LocalDensity.current
     val wrapLabels = controlHeight != null && treatment != MotionTabTreatment.Underline &&
         itemContent == null && density.fontScale > 1.3f
     val height = maxOf(controlHeight ?: if (compact) 38.dp else 48.dp,
         with(density) { fontSize.toDp() * (if (wrapLabels) 2.6f else 1.3f) + 16.dp })
-    // Keep font resolution observable while reusing metrics through spring/color frames.
-    val labelWidths by remember(labels, textMeasurer, textStyle, selectedFontWeight, unselectedFontWeight) {
-        derivedStateOf {
-            labels.map { label ->
-                maxOf(
-                    textMeasurer.measure(label, textStyle.copy(fontWeight = selectedFontWeight), maxLines = 1).size.width,
-                    textMeasurer.measure(label, textStyle.copy(fontWeight = unselectedFontWeight), maxLines = 1).size.width,
-                ).toFloat()
-            }
-        }
+    // Only plain text tabs use unequal slots. Glass scrubbing, icon groups and full
+    // capsules have their own geometry and must keep their existing hit regions.
+    val fitted = measurements?.takeIf {
+        pageTabs && !compact && !inGlassGroup && !fullWidthIndicator && !hoverLens &&
+            scrubPosition == null && leadingIcon == null && it.cells.size == labels.size &&
+            it.pixels.size == labels.size && it.cells.all { width -> width > 0.dp }
     }
+    val labelWidths = fitted?.pixels ?: rememberTabLabelPixels(labels, fontSize, selectedFontWeight, unselectedFontWeight)
     val frame = modifier.fillMaxWidth().height(height)
         .clip(if (compact) RectangleShape else RoundedCornerShape(14.dp)).background(track)
     val selectionInk = if (movingGroup) Modifier else {
@@ -318,13 +337,17 @@ internal fun MotionTabs(
         }
         Modifier.drawWithCache {
             val slot = size.width / labels.size
+            val total = fitted?.cells?.sumOf { it.value.toDouble() }?.toFloat() ?: 0f
+            val slots = FloatArray(labels.size) { i ->
+                if (fitted == null || total <= 0f) slot else size.width * fitted.cells[i].value / total
+            }
             if (compact && tabWidths.size != labels.size) return@drawWithCache onDrawBehind { }
             var x = if (compact) 10.dp.toPx() else 0f
             val centers = FloatArray(labels.size) { i ->
                 if (compact) {
                     val width = tabWidths.getValue(i).toFloat()
                     (x + width / 2f).also { x += width + 22.dp.toPx() }
-                } else slot * (i + .5f)
+                } else (x + slots[i] / 2f).also { x += slots[i] }
             }
             fun interpolate(position: Float, values: FloatArray): Float {
                 val value = position.coerceIn(0f, labels.lastIndex.toFloat())
@@ -334,7 +357,7 @@ internal fun MotionTabs(
             }
             val widths = FloatArray(labels.size) { i ->
                 (labelWidths[i] + (if (treatment == MotionTabTreatment.Underline) 4.dp else 24.dp).toPx()).coerceAtMost(
-                    if (compact) labelWidths[i] + 24.dp.toPx() else (slot - 6.dp.toPx()).coerceAtLeast(1f),
+                    if (compact) labelWidths[i] + 24.dp.toPx() else (slots[i] - 6.dp.toPx()).coerceAtLeast(1f),
                 )
             }
             val inset = 4.dp.toPx().coerceAtMost(slot / 2f)
@@ -409,7 +432,7 @@ internal fun MotionTabs(
                     labelWidths[i].toDp()
                 } else 0.dp
                 val tab = if (compact) Modifier.onSizeChanged { tabWidths[i] = it.width }
-                    else Modifier.weight(1f)
+                    else Modifier.weight(fitted?.cells?.get(i)?.value ?: 1f)
                 // Focus can travel without activating a network request, changing a model
                 // or navigating away. Enter/Space keep the original selectable owner.
                 val focus = if (focusTargets == null) Modifier else Modifier.focusRequester(focusTargets[i])
@@ -464,11 +487,11 @@ internal fun MotionTabs(
                     }
                 }.then(if (compact) Modifier.widthIn(min = labelWidth + 6.dp).padding(horizontal = 3.dp) else Modifier),
                     contentAlignment = Alignment.Center) {
-                    val response = if (desktop || !motion || !isSelected) Modifier else Modifier.graphicsLayer {
+                    val response = if (pageTabs || inGlassGroup || desktop || !motion || !isSelected) Modifier else Modifier.graphicsLayer {
                         val t = arrival.value
                         val rise = if (t < .32f) t / .32f else (1f - t) / .68f
                         val lift = rise * rise * (3f - 2f * rise)
-                        translationY = if (pageTabs) 0f else -1.dp.toPx() * lift
+                        translationY = -1.dp.toPx() * lift
                         scaleX = 1f + .025f * lift
                         scaleY = scaleX
                     }

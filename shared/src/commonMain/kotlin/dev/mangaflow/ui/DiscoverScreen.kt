@@ -1417,15 +1417,21 @@ private fun DiscoveryPane(
             else -> history.discoveryProgressIndex(eligible)
         }
     }
-    val picks = if (recommended && allowHistory && (progressIndex.isNotEmpty() || favorites.isNotEmpty())) {
+    val picks = if (recommended && allowHistory && (progressIndex.isNotEmpty() || favorites.isNotEmpty()) &&
+        rememberPersonalPicksEnabled(TodayKind.MANGA)) {
         remember(state.items, progressIndex, eligible, unified, favorites) {
-            val candidates = state.items.take(48).filter { book ->
-                (unified == null || book.sourceId in eligible) && !isFavorite(book)
+            val candidates = state.items.take(96).filter { book ->
+                (unified == null || book.sourceId in eligible && unified.canAssociateWorkSource(book, book.sourceId)) &&
+                    !isFavorite(book)
             }
             val saved = favorites.take(48).filter { book ->
                 unified == null || book.sourceId in eligible && unified.canAssociateWorkSource(book, book.sourceId)
             }
-            readingPicks(candidates, progressIndex, favorites = saved)
+            val recent = progressIndex.values.asSequence().take(64).filter { record ->
+                unified == null || unified.canAssociateWorkSource(record.manga, record.manga.sourceId)
+            }.associateBy { it.manga.sourceId to it.manga.id }
+            readingPicks(candidates.filterNot { (it.sourceId to it.id) in progressIndex },
+                recent, favorites = saved).take(24)
         }
     } else emptyList()
     // Only expose a work outside its original feed when its exact source and identity are
@@ -1555,7 +1561,11 @@ private fun DiscoveryPane(
     // Only the combined adult feed already has an editorial selection. Reuse it
     // in its current section and keep its frame while the first covers load.
     val embeddedArtworkStage = supportsArtworkStage && adultProfile && aggregateAdult && showFeatured
-    val stageWindow = MangaWindowSize(maxWidth, (maxHeight - topPadding - if (choices.size > 1) 44.dp else 0.dp).coerceAtLeast(1.dp), fontScale)
+    val stackedReason = personal && choices.size > 1 && maxWidth - inset * 2 < 768.dp * fontScale
+    val shelfHeight = if (choices.size > 1) maxOf(44.dp, 18.dp * fontScale + 16.dp) else 0.dp
+    val reasonHeight = if (stackedReason) maxOf(44.dp, 40.dp * fontScale) else 0.dp
+    val stageWindow = MangaWindowSize(maxWidth,
+        (maxHeight - topPadding - shelfHeight - reasonHeight).coerceAtLeast(1.dp), fontScale)
     val selection = when (shelf) {
         DiscoveryShelf.CATALOG -> null
         DiscoveryShelf.TODAY -> stageSelection
@@ -1769,6 +1779,7 @@ private fun DiscoveryPane(
                                         overflow = TextOverflow.Ellipsis)
                                 }
                                 if (personal && pageCount > 1) TextButton(enabled = allowChange, onClick = {
+                                    pickedId = null
                                     pickPage = (currentPickPage + 1) % pageCount
                                 }) { Text(mangaNumberText("换一批  ${currentPickPage + 1}/$pageCount")) }
                             }

@@ -154,7 +154,8 @@ internal class LightNovelSource : NovelSource {
         val summary = (data.opt("summary_short") as? String)?.takeIf(String::isNotBlank)?.let {
             Ksoup.parse(it, ORIGIN).body().text()
         }.orEmpty()
-        return NovelBook(id, book, title, author, sourceImage(data.optString("cover_url")).orEmpty(), summary, "${ORIGIN}book/$book")
+        return NovelBook(id, book, title, author, sourceImage(data.optString("cover_url")).orEmpty(), summary,
+            "${ORIGIN}book/$book", topics = data.novelTopics("primary_tag", "tags"))
     }
 
     private fun sourceImage(raw: String): String? {

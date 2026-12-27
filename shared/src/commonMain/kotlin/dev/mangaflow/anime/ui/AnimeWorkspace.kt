@@ -304,11 +304,15 @@ private fun AnimeWorkspaceContent(
         else -> AnimeWorkspacePane.DISCOVERY
     }
     val discoveryScrolls = remember { AnimeDiscoveryScrolls() }
+    // The preference belongs to this visit. Re-reading it during a detail return would
+    // first mount the public grid before restoring the selected recommendations.
+    val picksEnabled = rememberPersonalPicksEnabled(TodayKind.ANIME)
     val watchingShelf = pane == AnimeWorkspacePane.DISCOVERY && page == AnimeWorkspacePage.HOME &&
         discoveryScrolls.watchingEpoch == state.libraryRestoreEpoch
-    LaunchedEffect(active, pane, page, state.libraryRestoreEpoch) {
+    LaunchedEffect(active, pane, page, state.libraryRestoreEpoch, picksEnabled) {
         if (!active || pane != AnimeWorkspacePane.DISCOVERY || page != AnimeWorkspacePage.HOME ||
-            discoveryScrolls.watchingEpoch != state.libraryRestoreEpoch) discoveryScrolls.watchingEpoch = null
+            discoveryScrolls.watchingEpoch != state.libraryRestoreEpoch ||
+            !picksEnabled && discoveryScrolls.picks != null) discoveryScrolls.watchingEpoch = null
     }
     val libraryScroll = rememberLazyListState()
     val historyScroll = rememberLazyListState()
@@ -1473,6 +1477,7 @@ private fun AnimeWorkspaceContent(
                                 val paneActive = rootActive && shownPane == pane
                                 when (shownPane) {
                                     AnimeWorkspacePane.DISCOVERY -> AnimeDiscovery(state, controller, backdrop, discoveryScrolls,
+                                        personalized = picksEnabled,
                                         onOpenItem = ::openDiscoveryItem,
                                         workActions = workActions, active = paneActive,
                                         onOpenFollowed = {
@@ -1993,7 +1998,7 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
         val ink = rememberBrowseTabInk(animePrimaryLabels).let {
             if (quietDiscoveryInk) it.copy(compactGuardInset = DpSize(1.25.dp, 4.dp)) else it
         }
-        val minimum = maxOf(48.dp, ink.ink.maxOf { it.width } + 12.dp) * animePrimaryLabels.size + ink.inset * 2
+        val minimum = maxOf(44.dp, ink.ink.maxOf { it.width } + 8.dp) * animePrimaryLabels.size + ink.inset * 2
         BoxWithConstraints(headerModifier.fillMaxWidth().semantics { paneTitle = title }) {
             val room = maxWidth - actionsWidth - 56.dp
             val rail = room.coerceIn(minimum, maxOf(minimum, 240.dp))

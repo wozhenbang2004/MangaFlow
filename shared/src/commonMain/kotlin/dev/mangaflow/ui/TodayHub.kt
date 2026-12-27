@@ -251,6 +251,9 @@ internal fun TodayHub(
             val compactActions = maxWidth < (if (short) 405.dp else 328.dp) * scale
             val gutter = if (wide) 28.dp else 16.dp
             val colors = MaterialTheme.colorScheme
+            val shortTitles = maxWidth < 350.dp * scale
+            val pageNames = remember { TodayPage.entries.map { it.label } }
+            val navigation = if (shortTitles) listOf("今天", "作品", "追更", "足迹") else pageNames
             Column(Modifier.fillMaxSize()) {
                 Row(Modifier.fillMaxWidth().padding(start = gutter, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -258,9 +261,9 @@ internal fun TodayHub(
                         Text("我的今天", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.width(24.dp))
                     }
-                    CollectionTabs(TodayPage.entries.map { it.label }, page.ordinal,
-                        { navigate(TodayPage.entries[it]) }, Modifier.weight(1f), enabled = active)
-                    Box(Modifier.width(if (wide) 84.dp else 24.dp), contentAlignment = Alignment.Center) {
+                    CollectionTabs(navigation, page.ordinal,
+                        { navigate(TodayPage.entries[it]) }, Modifier.weight(1f), enabled = active, descriptions = pageNames)
+                    Box(Modifier.width(if (wide) 84.dp else if (shortTitles) 16.dp else 24.dp), contentAlignment = Alignment.Center) {
                         if (rememberDelayedBusy(loading)) {
                             MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
                         } else if (wide && !loading) {

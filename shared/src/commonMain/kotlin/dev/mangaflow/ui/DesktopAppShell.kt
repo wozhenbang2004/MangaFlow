@@ -43,7 +43,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -780,53 +779,45 @@ internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (
     }
 }
 
-/** Equal hit areas stay in place as pages change. A narrow pane reveals the selected cell. */
+/** Hit areas stay in place as pages change. A narrow pane reveals the selected cell. */
 @Composable
 internal fun SectionTabViewport(selected: Int, tabCount: Int, minimum: Dp, modifier: Modifier, enabled: Boolean = true,
-    centerSelection: Boolean = false, content: @Composable (Dp) -> Unit) {
+    centerSelection: Boolean = false, cells: List<Dp>? = null, content: @Composable (Dp) -> Unit) {
     if (tabCount <= 0) return
     val motion = LocalMotionEnabled.current
     BoxWithConstraints(modifier) {
         val viewport = if (constraints.hasBoundedWidth) maxWidth else minimum
         val rail = maxOf(minimum, viewport)
-        val overflow = rail > viewport
         val density = LocalDensity.current
         val slot = rail / tabCount
         val index = selected.coerceIn(0, tabCount - 1)
-        // Remounted tabs must show the destination in their first frame. Restoring an
-        // older page's raw scroll offset before correcting it visibly jumps on resize.
-        val scroll = if (centerSelection) remember(index, viewport, rail, density, tabCount) {
-            val start = (slot * (index + .5f) - viewport / 2).coerceIn(0.dp, rail - viewport)
-            ScrollState(with(density) { start.roundToPx() })
-        } else rememberScrollState()
-        if (!centerSelection && enabled && overflow) LaunchedEffect(index, viewport, rail, density, tabCount, motion, scroll.maxValue) {
-            val leading = with(density) { (slot * index).roundToPx() }
-            val trailing = with(density) { (slot * (index + 1) - viewport).roundToPx() }
-            val target = scroll.value.coerceIn(trailing.coerceAtMost(leading), leading).coerceIn(0, scroll.maxValue)
-            if (target != scroll.value) {
-                if (motion) scroll.animateScrollTo(target) else scroll.scrollTo(target)
+        val distance = with(density) { rail.roundToPx() - viewport.roundToPx() }
+        // The selected label owns the only mark on a tab bar. Keep a plain, stationary
+        // layout whenever all hit cells fit, including fractional desktop scaling.
+        val scrollable = if (distance <= 0) Modifier else {
+            val widths = cells?.takeIf { it.size == tabCount }
+            val start = widths?.take(index)?.fold(0.dp) { sum, width -> sum + width } ?: (slot * index)
+            val end = start + (widths?.get(index) ?: slot)
+            val leading = with(density) { start.roundToPx() }
+            val trailing = with(density) { end.roundToPx() - viewport.roundToPx() }
+            // Place a restored/resize selection in view on its very first frame. Keep one
+            // scroll owner between taps so drag, keyboard and accessibility focus agree.
+            val scroll = remember(viewport, rail, density, tabCount, centerSelection, widths) {
+                val initial = if (centerSelection || trailing > leading) (leading + trailing) / 2 else trailing
+                ScrollState(initial.coerceIn(0, distance))
             }
-        }
-        val scrollable = if (overflow) Modifier.fillMaxWidth().horizontalScroll(scroll, enabled = enabled) else Modifier
-        val hint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha =
-            if (LocalPlatformAccessibilityPreferences.current.increaseContrast) .85f else .40f)
-        val track = if (!overflow) Modifier else Modifier.drawWithContent {
-            drawContent()
-            // The viewport owns this mark. Its travel follows real scroll, including RTL.
-            val distance = scroll.maxValue
-            if (distance > 0 && distance != Int.MAX_VALUE && size.width > 0f) {
-                val width = (size.width * size.width / (size.width + distance))
-                    .coerceIn(minOf(18.dp.toPx(), size.width), size.width)
-                val travel = size.width - width
-                val x = travel * (scroll.value.toFloat() / distance).coerceIn(0f, 1f)
-                val h = 1.5.dp.toPx()
-                drawRoundRect(hint, Offset(if (layoutDirection == LayoutDirection.Rtl) travel - x else x, size.height - h),
-                    Size(width, h), cornerRadius = CornerRadius(h / 2f))
+            LaunchedEffect(scroll, index, enabled, motion) {
+                if (!enabled) return@LaunchedEffect
+                val desired = if (centerSelection || trailing > leading) (leading + trailing) / 2
+                    else scroll.value.coerceIn(trailing, leading)
+                val target = desired.coerceIn(0, distance)
+                if (target != scroll.value) {
+                    if (motion) scroll.animateScrollTo(target) else scroll.scrollTo(target)
+                }
             }
+            Modifier.fillMaxWidth().horizontalScroll(scroll, enabled = enabled)
         }
-        Box(track.then(scrollable).focusGroup()) {
-            content(rail)
-        }
+        Box(scrollable.focusGroup()) { content(if (distance > 0) rail else viewport) }
     }
 }
 

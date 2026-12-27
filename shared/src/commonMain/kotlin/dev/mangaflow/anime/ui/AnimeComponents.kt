@@ -8,8 +8,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +41,7 @@ import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import coil3.Image
 import coil3.request.ImageRequest
@@ -69,6 +68,8 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopFloatingSurface
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
+import dev.mangaflow.ui.SectionTabViewport
+import dev.mangaflow.ui.rememberBrowseTabInk
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.MotionTabs
@@ -295,6 +296,19 @@ internal fun AnimePanelSurface(
         role = GlassSurfaceRole.PANEL, softCard = true, preferSource = true) { body() }
 }
 
+/** Equal targets use the widest *rendered* label in either weight. In particular, a
+ * numeric episode range is substantially narrower than the same number of ideographs. */
+@Composable
+internal fun animeTabWidth(labels: List<String>, size: TextUnit = 13.sp, padding: Dp = 10.dp): Dp {
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val sample = remember(labels) {
+        if (labels.size <= 20) labels else labels.take(8) + labels.takeLast(8) + labels.maxBy { it.length }
+    }
+    val cells = rememberBrowseTabInk(sample, size)
+    val ink = cells.ink.maxOfOrNull { it.width } ?: 0.dp
+    return maxOf(44.dp, ink.coerceAtMost(112.dp * scale) + padding) * labels.size
+}
+
 /** Ovio's stationary hit cells, kept readable when a source supplies many long category names. */
 @Composable
 internal fun AnimeChoiceStrip(
@@ -305,32 +319,13 @@ internal fun AnimeChoiceStrip(
     active: Boolean = true,
 ) {
     if (labels.isEmpty()) return
-    val density = LocalDensity.current
-    val scroll = rememberScrollState()
-    val motion = LocalMotionEnabled.current
     val index = selected.coerceIn(labels.indices)
-    BoxWithConstraints(modifier.fillMaxWidth().motionInputGate(active)) {
-        val viewport = maxWidth
-        val minimum = with(density) { 13.sp.toDp() * (labels.maxOf { it.length }.coerceIn(2, 8)) + 28.dp }
-            .coerceAtLeast(56.dp)
-        val width = maxOf(viewport, minimum * labels.size)
-        LaunchedEffect(index, labels, width, viewport, density, scroll.maxValue) {
-            val cell = with(density) { width.toPx() / labels.size }
-            val visible = with(density) { viewport.toPx() }
-            val start = index * cell
-            val end = start + cell
-            val target = when {
-                start < scroll.value -> start.toInt()
-                end > scroll.value + visible -> (end - visible).toInt()
-                else -> scroll.value
-            }.coerceIn(0, scroll.maxValue)
-            if (motion) scroll.animateScrollTo(target) else scroll.scrollTo(target)
-        }
-        Box(Modifier.horizontalScroll(scroll, enabled = active)) {
-            MotionTabs(index, labels, onSelect = onSelect, modifier = Modifier.width(width),
-                controlHeight = 44.dp, treatment = MotionTabTreatment.Soft,
-                fullWidthIndicator = true, selectionVisible = selected in labels.indices, tooltips = labels)
-        }
+    SectionTabViewport(index, labels.size, animeTabWidth(labels),
+        modifier.fillMaxWidth().motionInputGate(active), enabled = active) { width ->
+        MotionTabs(index, labels, onSelect = onSelect, modifier = Modifier.width(width),
+            controlHeight = 44.dp, treatment = MotionTabTreatment.Soft, enabled = active,
+            fullWidthIndicator = true, selectionVisible = selected in labels.indices, tooltips = labels,
+            selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Medium)
     }
 }
 

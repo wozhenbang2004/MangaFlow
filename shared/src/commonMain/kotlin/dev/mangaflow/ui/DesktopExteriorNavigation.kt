@@ -335,7 +335,10 @@ internal fun DesktopExteriorNavigation(
                 // A check can finish while the pointer is crossing the strip. Freeze all hit
                 // regions for this opening and expose a newly arrived offer on the next one.
                 val updateSlot = remember(targets) { update != null }
-                val minWidth = (38.dp + (if (updateSlot) 56.dp else 64.dp) * scale) * zones.size
+                val names = dev.mangaflow.ui.motion.rememberTabLabelPixels(zones.map { it.title }, 13.sp,
+                    FontWeight.Bold, FontWeight.Medium)
+                val titleWidth = with(LocalDensity.current) { (names.maxOrNull() ?: 0f).toDp() }
+                val minWidth = maxOf(48.dp, titleWidth + 38.dp) * zones.size
                 SectionTabViewport(index, zones.size, minWidth,
                     Modifier.weight(1f).padding(horizontal = 5.dp), interactive, centerSelection = true) { width ->
                     Row(Modifier.width(width), verticalAlignment = Alignment.CenterVertically) {
@@ -405,9 +408,9 @@ private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Bo
                 cornerRadius = CornerRadius(10.dp.toPx()))
             drawRoundRect(fill, alpha = emphasis.value, cornerRadius = CornerRadius(10.dp.toPx()))
             drawContent()
-            if (chosen) {
+            if (chosen && contrast) {
                 val line = minOf(size.width * .32f, 22.dp.toPx())
-                val h = if (contrast) 3.dp.toPx() else 2.dp.toPx()
+                val h = 3.dp.toPx()
                 drawRoundRect(accent, Offset((size.width - line) / 2f, size.height - h), Size(line, h),
                     cornerRadius = CornerRadius(h / 2f))
             }

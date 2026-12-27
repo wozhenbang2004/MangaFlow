@@ -5,7 +5,6 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -17,6 +16,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.ResumeSpotlight
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.todayVisible
 import kotlinx.coroutines.Dispatchers
@@ -44,13 +44,41 @@ private fun recentGames(
     return selected
 }
 
+internal enum class GalShelfPage(val title: String) { RECENT("继续游戏"), PICKS("为你选") }
+
 @Composable
 internal fun GalRecentPanel(
     library: GalGameLibrary, checks: GalAppChecks, hidden: Set<String>, authorized: Boolean,
-    enabled: Boolean, onDismiss: () -> Unit, onLibrary: () -> Unit,
+    enabled: Boolean, page: GalShelfPage, personalPicks: Boolean, catalog: List<GalCatalogGroup>,
+    onPage: (GalShelfPage) -> Unit, onDismiss: () -> Unit, onLibrary: (() -> Unit)?,
+    onCatalog: (GalCatalogGroup) -> Unit,
     onChoose: (GalGame, GalRunningSession?, Boolean) -> Unit,
 ) {
-    val items = library.items
+    GalPanel(if (personalPicks) "本机游戏" else "本机续玩", onDismiss, maximumWidth = 680.dp,
+        footerInHeader = true, footer = if (onLibrary == null) null else ({
+            MotionTextButton(onClick = onLibrary, enabled = enabled) { Text("打开游戏库") }
+        })) {
+        if (personalPicks) CollectionTabs(GalShelfPage.entries.map { it.title }, page.ordinal,
+            { onPage(GalShelfPage.entries[it]) }, Modifier.fillMaxWidth(), enabled = enabled)
+        val items = library.items
+        when {
+            library.unreadable -> Text("暂时无法读取游戏库，已有记录已保留。")
+            items == null -> Text("正在读取本机记录…")
+            page == GalShelfPage.RECENT ->
+                GalRecentRows(items, library, checks, hidden, authorized, enabled, onChoose)
+            personalPicks -> GalPickDeck(items, library.activeSessions.toSet(), hidden, authorized, catalog, enabled) { pick ->
+                if (pick.group != null) onCatalog(pick.group) else onChoose(pick.game, null, false)
+            }
+            else -> Unit
+        }
+    }
+}
+
+@Composable
+private fun GalRecentRows(
+    items: List<GalGame>, library: GalGameLibrary, checks: GalAppChecks, hidden: Set<String>, authorized: Boolean,
+    enabled: Boolean, onChoose: (GalGame, GalRunningSession?, Boolean) -> Unit,
+) {
     val windows = buildMap {
         for (id in library.activeSessions) {
             val session = library.runningGame(id) ?: continue
@@ -60,18 +88,15 @@ internal fun GalRecentPanel(
     // Immediately drop stale rows when visibility or the library changes, including during an IO restore.
     var rows by remember(items, windows, hidden, authorized) { mutableStateOf<List<GalGame>?>(null) }
     LaunchedEffect(items, windows, hidden, authorized) {
-        if (items != null) rows = withContext(Dispatchers.Default) { recentGames(items, windows, hidden, authorized) }
+        rows = withContext(Dispatchers.Default) { recentGames(items, windows, hidden, authorized) }
     }
     val games = rows.orEmpty()
-    var choice by remember { mutableStateOf<String?>(null) }
-    val selected = games.firstOrNull { it.id == choice } ?: games.firstOrNull()
+    var choice by remember { mutableStateOf<GalVersionSelection?>(null) }
+    val selected = games.firstOrNull { choice?.matches(it) == true } ?: games.firstOrNull()
     val ink = MaterialTheme.colorScheme
-    GalPanel("本机续玩", onDismiss, maximumWidth = 680.dp, footerInHeader = true, footer = {
-        MotionTextButton(onClick = onLibrary, enabled = enabled) { Text("打开游戏库") }
-    }) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (selected == null) {
             Text(when {
-                library.unreadable -> "暂时无法读取游戏库，已有记录已保留。"
                 rows == null -> "正在读取本机记录…"
                 else -> "暂无可继续的本机游戏。仅发出启动请求的记录可在「最近」中查看。"
             }, style = MaterialTheme.typography.bodyMedium)
@@ -119,11 +144,11 @@ internal fun GalRecentPanel(
             if (games.size > 1) {
                 Text("切换作品或版本", Modifier.semantics { heading() }, color = ink.onSurfaceVariant,
                     style = MaterialTheme.typography.labelLarge)
-                for (game in games) if (game.id != selected.id) key(game.id) {
-                    MotionTextButton(onClick = { choice = game.id }, enabled = enabled,
+                for (game in games) if (game.id != selected.id) key(game.id, game.addedAt) {
+                    MotionTextButton(onClick = { choice = GalVersionSelection(game) }, enabled = enabled,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
-                        Icon(Icons.Outlined.SportsEsports, null, Modifier.size(20.dp))
+                        GalShelfJacket(game, Modifier.size(width = 40.dp, height = 52.dp))
                         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                             Text(game.title, style = MaterialTheme.typography.titleSmall, color = ink.onSurface,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)

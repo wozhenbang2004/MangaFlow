@@ -15,6 +15,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -46,14 +49,48 @@ import kotlin.math.roundToInt
 
 internal class AnimeDiscoveryReturn(val itemKey: String, val keyboard: Boolean, val offset: Int = 0)
 
+/** A lazy grid may precompose a whole row beyond the viewport. Only displayed work
+ * keys should start artwork or score work, including on a suspended activity. */
+@Composable
+internal fun rememberDiscoveryArtwork(active: Boolean, grid: LazyGridState): State<Set<Any>> {
+    val foreground = active && LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
+    return remember(grid, foreground) {
+        derivedStateOf(structuralEqualityPolicy<Set<Any>>()) {
+            if (!foreground) emptySet() else grid.layoutInfo.visibleItemsInfo.mapTo(mutableSetOf<Any>()) { it.key }
+        }
+    }
+}
+
 /** Root-retained positions belong to the visible feed, never to an unrelated search request. */
 internal class AnimeDiscoveryScrolls {
     private val grids = linkedMapOf<Any, LazyGridState>()
     var featuredKey: String? = null
     // A nested detail-to-tag visit may open another work before the first grid returns.
     val returnTargets = mutableMapOf<LazyGridState, AnimeDiscoveryReturn>()
-    // Explicit and visit-local. A detail round trip retains the shelf, a new visit starts on recommendations.
-    var watchingEpoch by mutableStateOf<Long?>(null)
+    // Both private shelves share the workspace's back/leave guard. No pick, topic or batch
+    // is saved across visits. A detail round trip within this visit retains the selection.
+    private var privateEpoch by mutableStateOf<Long?>(null)
+    var picks by mutableStateOf<AnimePickVisit?>(null)
+        private set
+    var watchSubset by mutableStateOf(AnimeWatchSubset.ALL)
+    var watchingEpoch: Long?
+        get() = privateEpoch
+        set(value) {
+            picks?.let { returnTargets.remove(it.grid) }
+            picks = null
+            watchSubset = AnimeWatchSubset.ALL
+            privateEpoch = value
+        }
+    fun selectShelf(shelf: AnimeHomeShelf, epoch: Long) {
+        watchingEpoch = epoch.takeUnless { shelf == AnimeHomeShelf.PUBLIC }
+        if (shelf == AnimeHomeShelf.PICKS) picks = AnimePickVisit()
+        if (shelf == AnimeHomeShelf.WATCH) watchHistory.requestScrollToItem(0)
+    }
+    fun shelf(epoch: Long): AnimeHomeShelf = when {
+        privateEpoch != epoch -> AnimeHomeShelf.PUBLIC
+        picks != null -> AnimeHomeShelf.PICKS
+        else -> AnimeHomeShelf.WATCH
+    }
     val watchHistory = LazyGridState()
     fun grid(key: String, query: AnimeDiscoveryQuery? = null): LazyGridState {
         val identity = if (query == null) key else key to query
@@ -201,11 +238,12 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
     onScores: ((AnimeDiscoveryItem) -> Unit)? = null,
     workActions: AnimeWorkActions? = null,
     active: Boolean = true, progress: AnimeWatchProgress? = null, fitsSecondFact: Boolean = true,
+    pickReason: String? = null, loadArtwork: Boolean = true,
     onOpen: () -> Unit) {
     val provider = item.discoveryProvider ?: query.provider
     val seeds = remember(item, provider) { animeDiscoverySourceScores(item, provider) }
     val scores = observedAnimeRatingSnapshot(item.subject, seeds,
-        enabled = list && onScores != null).scores
+        enabled = active && loadArtwork && list && onScores != null && pickReason == null).scores
     val primaryScore = scores.firstOrNull { it.provider == provider } ?: scores.firstOrNull()
     val schedule = if (ranking && query.order == AnimeDiscoveryOrder.SCORE)
         primaryScore?.takeIf { it.provider == query.provider }?.ratingCount?.takeIf { it > 0 }
@@ -214,7 +252,7 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
     val length = "电影".takeIf { item.format == AnimeDiscoveryFormat.MOVIE }
         ?: item.episodeCount?.takeIf { it > 0 }?.let { "${it} 集" }
     val rank = item.rank?.takeIf { it > 0 && (list || showPoster) && query.order == AnimeDiscoveryOrder.RANK }
-    val caption = when {
+    val caption = pickReason ?: when {
         query.calendar -> schedule ?: length.orEmpty()
         !ranking && query.season != null && schedule != null -> schedule
         rank != null -> listOfNotNull(item.year?.toString(), length).joinToString(" · ")
@@ -233,14 +271,14 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
         }
     } else null
     val posters = remember(item, provider) { item.posterChoices(provider) }
-    val compactFacts = !ranking && !list && platformKind != PlatformKind.DESKTOP && primaryScore != null &&
+    val compactFacts = pickReason == null && !ranking && !list && platformKind != PlatformKind.DESKTOP && primaryScore != null &&
         schedule == null && !query.calendar && query.season == null
     val gridCaption = when {
         !compactFacts -> caption
         fitsSecondFact -> item.year?.takeIf { it > 0 }?.toString() ?: length.orEmpty()
         else -> ""
     }
-    AnimeCompactCoverCard(item.key, item.title, posters, gridCaption, active = active,
+    AnimeCompactCoverCard(item.key, item.title, if (loadArtwork) posters else emptyList(), gridCaption, active = active,
         compactFacts = compactFacts, progress = progress,
         ratings = primaryScore?.let { score -> {
             if (list) AnimeRatingBadges(item.key, scores, Modifier.fillMaxWidth(), onExpand = showScores)
@@ -250,7 +288,7 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
         description = listOfNotNull(rank?.let { "评分榜第 ${it} 名" }, item.title, caption.takeIf(String::isNotBlank)).joinToString("，"),
         rank = rank,
         modifier = modifier, list = list, showPoster = showPoster,
-        captionLines = if (schedule != null && (query.calendar || query.season != null)) 2 else 1,
+        captionLines = if (pickReason != null || schedule != null && (query.calendar || query.season != null)) 2 else 1,
         onManage = workActions?.let { actions -> item.subject?.let { subject -> { actions.showSheet(subject) } } },
         desktopActions = item.subject?.let { workActions?.desktopMenu(it, onOpen) }.orEmpty(), onOpen = onOpen)
 }

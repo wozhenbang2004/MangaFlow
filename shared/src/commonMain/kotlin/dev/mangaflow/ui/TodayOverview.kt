@@ -6,10 +6,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Close
 import dev.mangaflow.data.hexString
-import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.sha256
-import dev.mangaflow.platform.storage.preferences
-import dev.mangaflow.ui.platform.localToday
+import kotlinx.coroutines.launch
 import dev.mangaflow.ui.motion.MotionIconButton
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -51,15 +49,13 @@ private data class Overview(
     val muteKeys: Map<String, String>,
 )
 
-private suspend fun overview(entries: List<TodayEntry>, skipped: Set<String>): Overview {
+private suspend fun overview(entries: List<TodayEntry>, choices: PersonalPicks?): Overview {
     val available = entries.filter { it.eligible && it.recommendable }
     val ongoing = available.filter { it.lastAt > 0 && (it.resume || it.kind == TodayKind.GAME) }
-    val ranked = todayPicks(entries)
+    val ranked = if (choices == null) emptyList() else todayPicks(entries, choices)
     val keys = ranked.associate { it.entry.key to sha256(it.entry.key.encodeToByteArray()).hexString() }
-    val suggestions = ranked.filterNot { keys[it.entry.key].orEmpty() in skipped }
-    val lead = ongoing.firstOrNull() ?: suggestions.firstOrNull()?.entry ?: available.firstOrNull {
-        it.lastAt > 0L && it.key !in keys
-    }
+    val suggestions = ranked.filterNot { keys[it.entry.key].orEmpty() in choices?.skipped.orEmpty() }
+    val lead = ongoing.firstOrNull()
     // The catalogue is newest first. A long manga session must not push yesterday's
     // episode or the last game out of reach. Only use independently resumable entries.
     val continuations = ongoing.distinctBy { it.kind }.sortedBy { it.kind.ordinal }
@@ -81,24 +77,17 @@ internal fun TodayOverview(
     agenda: TodayAgenda, onAgenda: () -> Unit, openEvent: (AgendaEvent) -> Unit,
     downloads: Map<TodayKind, Int>, onDownloads: (TodayKind) -> Unit,
 ) {
-    val context = LocalMangaContext.current
     val day = agenda.today.toString()
-    val prefs = remember(context) { preferences(context, "today_recommendations") }
-    var skipped by remember(prefs, day) {
-        mutableStateOf(if (prefs.getString("date", null) == day) prefs.getStringSet("skip").orEmpty().toSet()
-            else emptySet())
-    }
-    fun skip(ids: Set<String>) {
-        if (day != localToday().toString()) return
-        skipped = ids
-        // Keep one day of opaque identifiers on this device. Never change the library or its progress.
-        prefs.edit().putString("date", day).putStringSet("skip", ids).apply()
-    }
+    val controls = rememberPickPreferences(day)
+    val choices = controls.value
+    val skipped = choices?.skipped.orEmpty()
+    val actions = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    SearchLayerBackHandler(expanded) { expanded = false }
+    var lastSkip by remember(day) { mutableStateOf<String?>(null) }
     val state = remember(day) { mutableStateOf<Overview?>(null) }
-    var revision by remember(state) { mutableIntStateOf(0) }
-    LaunchedEffect(state, entries, revision) {
-        val initial = skipped
-        state.value = withContext(Dispatchers.Default) { overview(entries, initial) }
+    LaunchedEffect(state, entries, choices) {
+        state.value = withContext(Dispatchers.Default) { overview(entries, choices) }
     }
     val calculated = state.value ?: return
     // A slower section joining should not blank the already rendered home page.
@@ -122,18 +111,21 @@ internal fun TodayOverview(
         due.asSequence().distinctBy { it.owner }.take(if (wide) 4 else 3).associateBy { it.owner }
     }
     val updates = panel.updates.filterNot { it.key in preview }
-    val pool = remember(panel, skipped, preview) {
-        panel.suggestions.filterNot { it.entry.key in preview || panel.muteKeys[it.entry.key].orEmpty() in skipped }
+    val recent = panel.recent.filterNot { it.key in preview }
+    val lastOpened = remember(entries, lead, preview, updates, recent) {
+        if (lead != null) emptyList() else entries.asSequence().filter {
+            it.eligible && it.lastAt > 0L && it.key !in preview && it !in updates && it !in recent
+        }.take(6).toList()
     }
-    val canRestore = panel.muteKeys.any { (key, id) -> id in skipped && key in liveRows }
-    val restore: () -> Unit = {
-        skip(emptySet())
-        revision++
+    val pool = remember(panel, choices, preview, lastOpened) {
+        panel.suggestions.filter { choices?.enabled(it.entry.kind) == true && it.entry.key !in preview && it.entry !in lastOpened &&
+            panel.muteKeys[it.entry.key].orEmpty() !in skipped }
     }
     val batch = if (wide) 6 else 4
-    var offset by remember(panel) { mutableIntStateOf(0) }
-    val shown = if (pool.size <= batch) pool else List(batch) { pool[(offset + it) % pool.size] }
-    val lastOpened = remember(entries) { entries.asSequence().filter { it.lastAt > 0L }.take(6).toList() }
+    var page by remember(day, choices?.focus, choices?.disabled) { mutableIntStateOf(0) }
+    val pages = ((pool.size + batch - 1) / batch).coerceAtLeast(1)
+    val currentPage = page.coerceIn(0, pages - 1)
+    val shown = pool.drop(currentPage * batch).take(batch)
     TodayGrid(wide, position) {
         if (lead != null) item("lead", span = { GridItemSpan(maxLineSpan) }) {
             ContinueShelf(lead, panel.continuations, wide, open, findTitle)
@@ -160,26 +152,13 @@ internal fun TodayOverview(
                 TodayDownloadLink(kind, downloads.getValue(kind)) { onDownloads(kind) }
             }
         }
-        if (lead == null) {
-            item("relay", span = { GridItemSpan(maxLineSpan) }) { relay() }
-            if (canRestore) item("restore", span = { GridItemSpan(maxLineSpan) }) {
-                MotionTextButton(onClick = restore) { Text("恢复今天略过的推荐") }
-            }
-            if (lastOpened.isNotEmpty()) {
-                section("最近打开", onAll)
-                items(lastOpened, key = { it.key }) { TodayLine(it, null, open, findTitle) }
-            } else if (entries.isNotEmpty()) item("library", span = { GridItemSpan(maxLineSpan) }) {
-                MotionTextButton(onClick = onAll, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                    Text("查看全部收藏与历史")
-                }
-            } else if (!loading) item("empty", span = { GridItemSpan(maxLineSpan) }) {
-                TodayEmpty("还没有收藏或进度", "收藏一部作品，或从任一专区开始阅读、观看或游玩。")
-            }
-            return@TodayGrid
+        if (lead == null && lastOpened.isNotEmpty()) {
+            section("最近打开", onAll)
+            items(lastOpened, key = { "opened:" + it.key }) { TodayLine(it, null, open, findTitle) }
         }
-        if (panel.recent.isNotEmpty()) {
+        if (recent.isNotEmpty()) {
             section("更多最近打开", onAll)
-            items(panel.recent, key = { "recent:" + it.key }, contentType = { "work" }) {
+            items(recent, key = { "recent:" + it.key }, contentType = { "work" }) {
                 TodayLine(it, null, open, findTitle)
             }
         }
@@ -190,20 +169,37 @@ internal fun TodayOverview(
                 TodayLine(it, null, open, findTitle)
             }
         }
+        item("preference", span = { GridItemSpan(maxLineSpan) }) {
+            TodayPickControls(controls, agenda.parts.keys.toList(), wide, expanded) { expanded = !expanded }
+        }
         if (shown.isNotEmpty()) {
-            if (pool.size <= batch) section("为你推荐")
-            else section("为你推荐", { offset = (offset + batch) % pool.size }, "换一批")
-            items(shown, key = { "suggest:" + it.entry.key }, contentType = { "work" }) {
-                val id = panel.muteKeys[it.entry.key]
-                TodayLine(it.entry, it.reason, open, findTitle, skip = if (id == null) null else ({
-                    skip((skipped + id).toList().takeLast(128).toSet())
+            if (pages == 1) section("为你推荐")
+            else section("为你推荐", { page = (currentPage + 1) % pages }, "换一批  ${currentPage + 1}/$pages")
+            items(shown, key = { "suggest:" + it.entry.key }, contentType = { "work" }) { pick ->
+                val id = panel.muteKeys[pick.entry.key]
+                TodayLine(pick.entry, pick.reason, open, findTitle, skip = if (id == null) null else ({
+                    actions.launch {
+                        controls.change { it.copy(skipped = (it.skipped + id).toList().takeLast(128).toSet()) }
+                        if (id in controls.value?.skipped.orEmpty()) lastSkip = id
+                    }
                 }))
             }
         }
-        if (canRestore) item("restore", span = { GridItemSpan(maxLineSpan) }) {
-            MotionTextButton(onClick = restore, modifier = Modifier.fillMaxWidth()) { Text("恢复今天略过的推荐") }
+        if (skipped.isNotEmpty()) item("restore", span = { GridItemSpan(maxLineSpan) }) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                val latest = lastSkip?.takeIf { it in skipped }
+                if (latest != null) MotionTextButton(onClick = {
+                    actions.launch { controls.change { it.copy(skipped = it.skipped - latest) } }
+                }, enabled = !controls.saving) { Text("撤销略过") }
+                MotionTextButton(onClick = {
+                    actions.launch { controls.change { it.copy(skipped = emptySet()) } }
+                }, enabled = !controls.saving) { Text("恢复今天略过的推荐") }
+            }
         }
-        if (panel.recent.isEmpty()) item("all", span = { GridItemSpan(maxLineSpan) }) {
+        if (entries.isEmpty() && !loading) item("empty", span = { GridItemSpan(maxLineSpan) }) {
+            TodayEmpty("还没有收藏或进度", "收藏一部作品，或从任一专区开始阅读、观看或游玩。")
+        }
+        if (panel.recent.isEmpty() && lastOpened.isEmpty() && entries.isNotEmpty()) item("all", span = { GridItemSpan(maxLineSpan) }) {
             MotionTextButton(onClick = onAll, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Text("查看全部收藏与历史")
             }

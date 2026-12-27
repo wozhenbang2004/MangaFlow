@@ -24,6 +24,7 @@ internal data class NovelBook(
     val latest: String = "",
     val updated: String = "",
     val remoteUuid: String = "",
+    val topics: List<String> = emptyList(),
 ) {
     val key: NovelBookKey get() = NovelBookKey(sourceId, id)
 }

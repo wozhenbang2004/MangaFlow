@@ -56,7 +56,7 @@ private data class RankedPick(
  * collection or persist a second copy of someone's interests. A title match here only
  * suppresses repetitive artwork; it does not confer identity or a continuation target.
  */
-internal suspend fun todayPicks(entries: List<TodayEntry>): List<TodayPick> = withContext(Dispatchers.Default) {
+internal suspend fun todayPicks(entries: List<TodayEntry>, preferences: PersonalPicks): List<TodayPick> = withContext(Dispatchers.Default) {
     if (entries.isEmpty()) return@withContext emptyList()
     val now = wallTimeMillis()
     val today = localToday()
@@ -69,12 +69,13 @@ internal suspend fun todayPicks(entries: List<TodayEntry>): List<TodayPick> = wi
     val rows = mutableListOf<InterestRow>()
     for ((index, entry) in entries.withIndex()) {
         if (index % 64 == 0) currentCoroutineContext().ensureActive()
-        if (entry.title.isBlank() || entry.game?.hidden == true) continue
+        if (entry.title.isBlank() || entry.game?.hidden == true || !entry.eligible || !entry.recommendable ||
+            !preferences.enabled(entry.kind)) continue
         val key = entry.title.lowercase().filterNot(Char::isWhitespace)
         if (entry.lastAt >= quietSince) quiet += key
         if (entry.anime?.status == AnimeWatchStatus.DROPPED || entry.game?.playStatus == GalPlayStatus.DROPPED) continue
         val gameRating = entry.game?.personalScore ?: 0
-        if (gameRating in 1..3) continue
+        if (gameRating in 1..5) continue
         val interest = when {
             gameRating >= 8 -> 7
             entry.lastAt in recentSince..now -> 5
@@ -89,8 +90,7 @@ internal suspend fun todayPicks(entries: List<TodayEntry>): List<TodayPick> = wi
             for (label in creators) authors.getOrPut(label) { Interest() }.observe(key, interest)
             for (label in labels) tags.getOrPut(label) { Interest() }.observe(key, interest)
         }
-        if (entry.eligible && entry.recommendable &&
-            (entry.saved || entry.resume || entry.game != null || entry.anime?.status == AnimeWatchStatus.WISH)) {
+        if (entry.saved || entry.resume || entry.game != null || entry.anime?.status == AnimeWatchStatus.WISH) {
             rows += InterestRow(entry, key, creators, labels)
         }
     }
@@ -101,15 +101,32 @@ internal suspend fun todayPicks(entries: List<TodayEntry>): List<TodayPick> = wi
         if (index % 64 == 0) currentCoroutineContext().ensureActive()
         if (row.titleKey in quiet) continue
         val entry = row.entry
-        val authorAffinity = row.authors.maxOfOrNull { authors[it]?.otherTitles(row.titleKey) ?: 0 } ?: 0
+        val author = row.authors.maxByOrNull { authors[it]?.otherTitles(row.titleKey) ?: 0 }
+        val authorAffinity = author?.let { authors[it]?.otherTitles(row.titleKey) } ?: 0
         val tag = row.tags.maxByOrNull { tags[it]?.otherTitles(row.titleKey) ?: 0 }
         val tagAffinity = tag?.let { tags[it]?.otherTitles(row.titleKey) } ?: 0
         val wished = entry.anime?.status == AnimeWatchStatus.WISH || entry.game?.playStatus == GalPlayStatus.WANT_TO_PLAY
+        val affinity = authorAffinity.coerceIn(0, 10) * 2 + tagAffinity.coerceIn(0, 12)
+        val returning = entry.resume || entry.kind == TodayKind.GAME && entry.lastAt in 1L..now
+        val emphasis = when (preferences.focus) {
+            PickFocus.BALANCED -> 0
+            PickFocus.UNOPENED -> if (entry.lastAt <= 0L) 54 else 0
+            PickFocus.RETURN -> if (returning) 54 else 0
+            PickFocus.INTEREST -> if (affinity > 0) 22 + affinity else 0
+        }
+        val familiar = when {
+            author != null && authorAffinity > 0 -> "同一作者 · $author"
+            tag != null && tagAffinity > 0 -> "共同标签 · $tag"
+            else -> null
+        }
         val reason = when {
+            preferences.focus == PickFocus.INTEREST && familiar != null -> familiar
+            preferences.focus == PickFocus.UNOPENED && entry.lastAt <= 0L -> "本机暂无打开记录"
+            preferences.focus == PickFocus.RETURN && returning -> if (entry.kind == TodayKind.GAME)
+                "回到玩过的游戏" else "上次进度已保留"
             entry.updated -> "已有新内容"
             wished -> if (entry.kind == TodayKind.GAME) "标记过想玩" else "标记过想看"
-            authorAffinity > 0 -> "读过或收藏过同作者作品"
-            tag != null && tagAffinity > 0 -> if (entry.kind == TodayKind.GAME) "游戏标签相近" else "同题材 · $tag"
+            familiar != null -> familiar
             entry.resume -> "接着上次的进度"
             entry.kind == TodayKind.GAME -> if (entry.saved) "来自游戏收藏" else "来自游戏库"
             entry.saved -> when (entry.kind) {
@@ -121,7 +138,7 @@ internal suspend fun todayPicks(entries: List<TodayEntry>): List<TodayPick> = wi
         }
         val score = (if (entry.updated) 14 else 0) + (if (wished) 10 else 0) +
             (if (entry.lastAt <= 0) 6 else 0) + (if (entry.saved) 3 else 0) +
-            authorAffinity.coerceIn(0, 10) * 2 + tagAffinity.coerceIn(0, 12)
+            affinity + emphasis
         ranked += RankedPick(TodayPick(entry, reason), row.titleKey, score, rotation.nextInt())
     }
     val ordered = ranked.sortedWith(compareByDescending<RankedPick> { it.score }.thenBy { it.rotation })

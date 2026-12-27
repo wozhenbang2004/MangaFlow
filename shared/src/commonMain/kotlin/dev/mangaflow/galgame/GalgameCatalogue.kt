@@ -24,8 +24,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
@@ -35,6 +38,7 @@ import dev.mangaflow.ui.MediaSearchDraft
 import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import dev.mangaflow.ui.todayVisible
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -412,6 +416,12 @@ internal class GalCatalogControls(
 )
 
 @Composable
+internal fun galCollectionTabsWidth(names: List<String>): Dp {
+    val pixels = rememberTabLabelPixels(names, 14.sp, FontWeight.SemiBold, FontWeight.Medium)
+    return with(LocalDensity.current) { pixels.fold(0.dp) { sum, px -> sum + maxOf(44.dp, px.toDp() + 12.dp) } }
+}
+
+@Composable
 internal fun GalCatalogueRail(
     controls: GalCatalogControls, count: Int, status: String?, onStatus: () -> Unit,
     onRefresh: (() -> Unit)?, enabled: Boolean, modifier: Modifier,
@@ -421,6 +431,21 @@ internal fun GalCatalogueRail(
     val range = controls.range
     val choices = range.choices
     val labels = remember(range) { choices.map { it.second } }
+    val compactLabels = remember(range) {
+        choices.map { (key, name) -> when (key) {
+            GalSourceKind.RESOURCE.name -> "资源"
+            GalSourceKind.RELEASE.name -> "发行"
+            GalSourceKind.METADATA.name -> "资料"
+            GalSource.KUNGAL.name -> "鲲站"
+            GalSource.NEXTMOE.name -> "未萌"
+            GalSource.SHIONLIB.name -> "书音"
+            GalSource.SAKUGAL.name -> "樱之歌"
+            GalSource.YMGAL.name -> "月幕"
+            else -> name
+        } }
+    }
+    val full = galCollectionTabsWidth(labels)
+    val minimum = galCollectionTabsWidth(compactLabels)
     val selected = choices.indexOfFirst { it.first == range.name }.coerceAtLeast(0)
     val problem = controls.failed > 0 || range.sources.isEmpty()
     val ink = if (problem) colors.error else colors.onSurfaceVariant
@@ -435,12 +460,17 @@ internal fun GalCatalogueRail(
         else -> "$total 源"
     }
     BoxWithConstraints(modifier) {
-        val roomy = maxWidth >= 660.dp * scale
-        val compactStatus = maxWidth >= 300.dp * scale
-        val showRefresh = maxWidth >= 360.dp * scale
+        // Keep names readable before spending the remaining room on status text.
+        // Refresh and source management are also available inside the source panel.
+        val showRefresh = maxWidth >= minimum + 92.dp
+        val available = maxWidth - if (showRefresh) 44.dp else 0.dp
+        val roomy = available >= full + 218.dp * scale
+        val compactStatus = available >= minimum + 88.dp * scale
+        val tabRoom = available - if (roomy) 218.dp * scale else if (compactStatus) 88.dp * scale else 48.dp
+        val visibleLabels = if (tabRoom >= full) labels else compactLabels
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            CollectionTabs(labels, selected, { index -> controls.onChoose(choices[index].first) },
-                modifier = Modifier.weight(1f), enabled = enabled)
+            CollectionTabs(visibleLabels, selected, { index -> controls.onChoose(choices[index].first) },
+                modifier = Modifier.weight(1f), enabled = enabled, descriptions = labels)
             // A stable end slot keeps source progress, retries and late results from shifting the tabs.
             if (compactStatus) {
                 MotionTextButton(onClick = onStatus, enabled = enabled,

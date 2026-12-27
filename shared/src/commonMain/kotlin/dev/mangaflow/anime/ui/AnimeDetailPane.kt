@@ -117,6 +117,7 @@ import dev.mangaflow.ui.CommunityPanel
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DesktopSearchFocus
 import dev.mangaflow.ui.DesktopSectionTabs
+import dev.mangaflow.ui.SectionTabViewport
 import dev.mangaflow.ui.desktopTabContentWidth
 import dev.mangaflow.ui.rememberSearchReceipt
 import dev.mangaflow.ui.requestSearchFocus
@@ -878,8 +879,13 @@ internal fun AnimeDetailPane(
                             Modifier.widthIn(max = 340.dp * fontScale).fillMaxWidth().then(arrivals), minimumWidth = minimum)
                         else LiquidGlassSurface(backdrop, Modifier.widthIn(max = 320.dp * fontScale.coerceAtMost(1.4f)).fillMaxWidth(),
                             cornerRadius = 24.dp, role = GlassSurfaceRole.NAVIGATION, elevation = 1.dp) {
-                            MotionTabs(detailTab, detailTabs, ::selectDetailTab, modifier = arrivals, controlHeight = 48.dp,
-                                fontSize = 13.sp, fullWidthIndicator = true)
+                            SectionTabViewport(detailTab, detailTabs.size, animeTabWidth(detailTabs, padding = 18.dp),
+                                Modifier.fillMaxWidth(), enabled = interactive) { railWidth ->
+                                MotionTabs(detailTab, detailTabs, ::selectDetailTab,
+                                    modifier = Modifier.width(railWidth).then(arrivals), controlHeight = 48.dp,
+                                    fontSize = 13.sp, fullWidthIndicator = true, enabled = interactive,
+                                    selectedFontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                     if (landscapeStage && showDock) playDock(Modifier.padding(start = 8.dp).width(206.dp * fontScale)

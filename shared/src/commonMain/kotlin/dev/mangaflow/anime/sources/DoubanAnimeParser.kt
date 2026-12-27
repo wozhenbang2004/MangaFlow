@@ -8,6 +8,7 @@ import dev.mangaflow.anime.AnimeDiscoveryPage
 import dev.mangaflow.anime.AnimeDiscoveryProvider
 import dev.mangaflow.anime.AnimeSourceScore
 import dev.mangaflow.anime.AnimeSubject
+import dev.mangaflow.anime.animeDoubanGenreLabels
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
@@ -27,6 +28,26 @@ internal data class DoubanSubjectDocument(val subject: AnimeSubject, val animati
  * No page scripts, verification challenges, account cookies or private API credentials are used.
  */
 internal object DoubanAnimeParser {
+    private val catalogueGenres = animeDoubanGenreLabels.toSet() + setOf(
+        "动画", "剧情", "喜剧", "爱情", "动作", "惊悚", "恐怖", "犯罪", "家庭", "儿童", "音乐",
+        "歌舞", "传记", "历史", "战争", "武侠", "古装", "灾难", "短片", "同性", "西部",
+    )
+    private val genreDivider = Regex("[、,，\\s]+")
+
+    // Catalogue cards often supply genres only in the public, slash-separated subtitle.
+    // Do not turn cast names, unknown fields or the user's current filter into work tags.
+    private fun browseGenres(row: JSONObject, subtitle: String): List<String> {
+        val explicit = row.optJSONArray("genres")
+        if (explicit != null) {
+            val names = (0 until minOf(explicit.length(), 16)).map { explicit.optString(it).trim() }
+                .filter { it in catalogueGenres }.distinct()
+            if (names.isNotEmpty()) return names
+        }
+        return subtitle.split('/').take(4).map { section -> section.trim().split(genreDivider) }
+            .firstOrNull { names -> "动画" in names && names.all { it in catalogueGenres } }
+            ?.distinct().orEmpty()
+    }
+
     fun search(html: String, url: HttpUrl, query: String): DoubanSearchDocument {
         val document = publicDocument(html, url, AnimeSourceStage.SEARCH)
         val results = document.selectFirst("div.result-list")
@@ -181,9 +202,13 @@ internal object DoubanAnimeParser {
                 "tv" -> AnimeDiscoveryFormat.SERIES
                 else -> null
             }
+            val subtitle = row.optString("card_subtitle").take(256)
+            val year = row.optString("year").toIntOrNull()?.takeIf { it in 1..9999 }
+                ?: subtitle.substringBefore('/').trim().takeIf { it.length == 4 }
+                    ?.toIntOrNull()?.takeIf { it in 1900..2999 }
             val subject = AnimeSubject(id = "douban:$id", title = title,
                 coverUrl = sourceCover("https://movie.douban.com/", cover),
-                year = row.optString("year").toIntOrNull()?.takeIf { it in 1..9999 },
+                year = year, tags = browseGenres(row, subtitle),
                 rating = score, ratingCount = votes, format = format, externalIds = mapOf("douban" to id))
             AnimeDiscoveryItem(key = subject.id, title = subject.title, coverUrl = subject.coverUrl,
                 year = subject.year, rating = score, subject = subject, format = format,

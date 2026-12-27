@@ -37,6 +37,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -44,6 +45,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.painter.Painter
@@ -120,6 +122,7 @@ internal data class AnimeFeaturedEntry(
     val caption: String,
     val discoveryItem: AnimeDiscoveryItem,
     val continuation: AnimeDiscoveryResume? = null,
+    val reason: String? = null,
 )
 
 private data class FeaturedPosterInfo(val cover: AnimeCover, val cacheKey: MemoryCache.Key?)
@@ -155,7 +158,9 @@ internal fun AnimeFeaturedCarousel(
         val footerHeight = if (slotCount > 1 && !side) 44.dp else 0.dp
         val galleryHeight = frame.height + footerHeight
         val cardWidth = if (side) maxWidth - frame.indexWidth - frame.gap else maxWidth
-        val jacketWidth = minOf(frame.jacketHeight * (2f / 3f), cardWidth * .36f).coerceAtLeast(1.dp)
+        val veryNarrow = cardWidth < 278.dp * density.fontScale.coerceAtLeast(1f)
+        val jacketWidth = minOf(frame.jacketHeight * (2f / 3f),
+            cardWidth * if (veryNarrow) .28f else .36f).coerceAtLeast(1.dp)
         val jacketHeight = minOf(frame.jacketHeight, jacketWidth * 1.5f)
         val shape = RoundedCornerShape(if (frame.compact) 17.dp else 22.dp)
         // Loading and loaded layouts share the exact same frame and paging allowance.
@@ -189,21 +194,24 @@ internal fun AnimeFeaturedCarousel(
         )
         val latestOnSelected by rememberUpdatedState(onSelected)
         fun settledKey() = state.layoutInfo.visiblePagesInfo.firstOrNull { it.index == state.settledPage }?.key as? String
-        LaunchedEffect(state, active, restore) {
-            if (!active || restore != null) return@LaunchedEffect
+        LaunchedEffect(state, active, visible, restore) {
+            if (!active || !visible || restore != null) return@LaunchedEffect
             snapshotFlow { if (state.isScrollInProgress) null else settledKey() }.collect { key -> key?.let(latestOnSelected) }
         }
         val scope = rememberCoroutineScope()
         val feedback = rememberFeelFeedback()
         val pageKeys = remember(entries) { entries.map { it.key } }
+        val personalized = entries.first().reason != null
+        var rotationRequested by rememberSaveable { mutableStateOf(true) }
         var requestedKey by remember(state) { mutableStateOf<String?>(null) }
         var selectionJob by remember(state) { mutableStateOf<Job?>(null) }
         var commandGeneration by remember(state) { mutableIntStateOf(0) }
         fun navigationIndex(): Int = requestedKey?.let(pageKeys::indexOf)?.takeIf { it >= 0 } ?: state.currentPage
         fun selectPage(index: Int): Boolean {
             val target = pageKeys.getOrNull(index) ?: return false
-            if (!active || requestedKey == target || requestedKey == null && !state.isScrollInProgress && settledKey() == target) return false
+            if (!active || !visible || requestedKey == target || requestedKey == null && !state.isScrollInProgress && settledKey() == target) return false
             val generation = ++commandGeneration
+            rotationRequested = false
             selectionJob?.cancel()
             requestedKey = target
             feedback.perform(FeelEvent.Selection)
@@ -220,8 +228,8 @@ internal fun AnimeFeaturedCarousel(
             }
             return true
         }
-        LaunchedEffect(state, pageKeys, active) {
-            if (!active) return@LaunchedEffect
+        LaunchedEffect(state, pageKeys, active, visible) {
+            if (!active || !visible) return@LaunchedEffect
             var drag: DragInteraction.Start? = null
             var origin: String? = null
             var generation = commandGeneration
@@ -229,6 +237,7 @@ internal fun AnimeFeaturedCarousel(
                 state.interactionSource.interactions.collectLatest { event ->
                     when (event) {
                         is DragInteraction.Start -> {
+                            rotationRequested = false
                             selectionJob?.cancel()
                             requestedKey = null
                             drag = event
@@ -286,11 +295,12 @@ internal fun AnimeFeaturedCarousel(
         var hasFocus by remember { mutableStateOf(false) }
         val keyboardFocus = hasFocus && (if (desktop) desktopKeyboard?.value == true else inputMode.inputMode == InputMode.Keyboard)
         val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
-        val allowRotation = desktop && motion && entries.size > 1 && !LocalTouchExplorationEnabled.current
-        var rotationRequested by rememberSaveable { mutableStateOf(true) }
+        val allowRotation = !personalized && desktop && motion && entries.size > 1 && !LocalTouchExplorationEnabled.current
         LaunchedEffect(keyboardFocus) { if (keyboardFocus) rotationRequested = false }
-        val autoAdvance = allowRotation && rotationRequested && active && visible && resumed && restore == null &&
-            LocalWindowInfo.current.isWindowFocused && !hovered && !dragged && !keyboardFocus
+        val windowFocused = LocalWindowInfo.current.isWindowFocused
+        val artworkActive = active && visible && resumed && windowFocused
+        val autoAdvance = allowRotation && rotationRequested && artworkActive && restore == null &&
+            !hovered && !dragged && !keyboardFocus
         val settledPage = state.settledPage.coerceIn(entries.indices)
         LaunchedEffect(autoAdvance, state, pageKeys, artworkKeys, settledPage, requestedKey) {
             if (!autoAdvance || requestedKey != null) return@LaunchedEffect
@@ -317,7 +327,6 @@ internal fun AnimeFeaturedCarousel(
         val returnFocus = remember(restore) { FocusRequester() }
         val returnIndex = if (restore == null) -1 else entries.indexOfFirst { it.discoveryItem.key == restore.itemKey }
         val latestRestored by rememberUpdatedState(onRestored)
-        val windowFocused = LocalWindowInfo.current.isWindowFocused
         LaunchedEffect(restore, active, visible, windowFocused, pageKeys) {
             if (!active || !visible || !windowFocused || restore == null || returnIndex < 0) return@LaunchedEffect
             if (!state.isScrollInProgress && state.currentPage != returnIndex) state.scrollToPage(returnIndex)
@@ -343,18 +352,20 @@ internal fun AnimeFeaturedCarousel(
             .then(if (desktop) Modifier.hoverable(carouselInteraction, enabled = active)
                 .onFocusChanged { hasFocus = it.hasFocus } else Modifier)
             .onPreviewKeyEvent { event ->
-                if (!active || entries.size <= 1 || event.type != KeyEventType.KeyDown ||
+                if (!active || !visible || entries.size <= 1 || event.type != KeyEventType.KeyDown ||
                     event.isAltPressed || event.isCtrlPressed || event.isMetaPressed) false
                 // In the title index, arrows move focus and Enter selects without opening.
                 else if (stripHasFocus) false
                 else when (event.key) {
                     Key.DirectionLeft -> selectPage(navigationIndex() + if (rtl) 1 else -1)
                     Key.DirectionRight -> selectPage(navigationIndex() + if (rtl) -1 else 1)
+                    Key.MoveHome -> selectPage(0)
+                    Key.MoveEnd -> selectPage(entries.lastIndex)
                     else -> false
                 }
             }.focusGroup()) {
             HorizontalPager(state = state, beyondViewportPageCount = if (
-                active && visible && resumed && windowFocused && currentCoverReady) 1 else 0,
+                artworkActive && !personalized && currentCoverReady) 1 else 0,
                 flingBehavior = fling, userScrollEnabled = active, key = pages.pageKey,
                 modifier = Modifier.width(cardWidth).height(frame.height).clip(shape)
                     .semantics { stateDescription = "番剧 " + (settledPage + 1) + " / " + entries.size }) { index ->
@@ -368,7 +379,7 @@ internal fun AnimeFeaturedCarousel(
                 DesktopContextMenuArea(subject?.let { actions.desktopMenu(it, open) }.orEmpty(),
                     onMenuOpened = { rotationRequested = false }) {
                     AnimeFeaturedCard(item, frame, jacketWidth, jacketHeight, imageWidthPx, imageHeightPx,
-                        readyCovers[artworkKey], arrival, enabled,
+                        readyCovers[artworkKey], arrival, enabled, artworkActive, veryNarrow,
                         modifier = Modifier.fillMaxSize().clip(shape).then(
                             if (index == returnIndex && restore?.keyboard == true) Modifier.focusRequester(returnFocus) else Modifier),
                         onReady = {
@@ -472,7 +483,7 @@ private fun AnimeFeaturedIndex(entries: List<AnimeFeaturedEntry>, selected: Int,
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth().height(44.dp).padding(start = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text("热门推荐", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+            Text(if (entries.first().reason != null) "为你选" else "热门推荐", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             rotationButton()
         }
@@ -515,6 +526,7 @@ private fun AnimeFeaturedIndex(entries: List<AnimeFeaturedEntry>, selected: Int,
 @Composable
 private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, jacketWidth: Dp, jacketHeight: Dp,
     imageWidthPx: Int, imageHeightPx: Int, previousPoster: FeaturedPosterInfo?, arrival: State<Float>?, enabled: Boolean,
+    artworkActive: Boolean, veryNarrow: Boolean,
     modifier: Modifier, onReady: (FeaturedPosterInfo) -> Unit, onError: () -> Unit, onTint: (Color) -> Unit,
     onOpenScores: (AnimeFeaturedEntry) -> Unit, onOpen: () -> Unit, onManage: (() -> Unit)?, onResume: (() -> Unit)?) {
     val context = LocalMangaContext.current
@@ -543,9 +555,9 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
                 .placeholderMemoryCacheKey(cached?.cacheKey).crossfade(false).build()
         }
     }
-    val token = remember(session, request) { Any() }
+    val token = remember(session, request, artworkActive) { Any() }
     val currentToken by rememberUpdatedState(token)
-    val painter = if (cover == null || request == null) null else key(session, cover, revision) {
+    val painter = if (!artworkActive || cover == null || request == null) null else key(session, cover, revision) {
         fun failed() {
             // Resizing can start a second decode. A failure there never replaces
             // the already delivered version of the same jacket.
@@ -564,7 +576,7 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
                 }
             })
     }
-    LaunchedEffect(session, cover) { if (cover == null) latestOnError() }
+    LaunchedEffect(session, cover, artworkActive) { if (artworkActive && cover == null) latestOnError() }
     val artwork = deliveredPainter ?: painter
     val colors = MaterialTheme.colorScheme
     val artworkAlpha = key(session, cover) {
@@ -572,7 +584,7 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
             if (fadeFirstDelivery && motion && !solidCaption) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
             label = "featured-art-arrival")
     }
-    val hue = rememberAnimePosterTint(cover?.url.orEmpty(), cover?.sourceId, decoded)
+    val hue = rememberAnimePosterTint(cover?.url.orEmpty(), cover?.sourceId, decoded.takeIf { artworkActive })
     val reportTint by rememberUpdatedState(onTint)
     LaunchedEffect(entry.key, cover, hue) { hue?.let(reportTint) }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -581,7 +593,9 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
     val continuation = entry.continuation?.entry?.takeIf { onResume != null }
     val location = remember(continuation) { continuation?.let { animeWatchLocation(it) } }
     val partial = continuation?.resume?.takeIf { !it.completed && it.positionMs > 0L }
-    val description = listOfNotNull(entry.title, entry.caption, provider, location)
+    val genres = item.subject?.tags.orEmpty().filterNot { it == "动画" }.take(2).joinToString(" · ")
+    val eyebrow = entry.reason ?: if (short || veryNarrow) null else genres.ifBlank { provider.takeUnless { frame.compact }.orEmpty() }
+    val description = listOfNotNull(entry.title, entry.caption, provider, eyebrow?.takeUnless { it == provider }, location)
         .filter(String::isNotBlank).joinToString("，")
     val detail = location
         ?: listOfNotNull(
@@ -589,73 +603,92 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
             item.popularity?.takeIf { it > 0L }?.let { "人气 ${animeCompactCount(it)}" },
         ).joinToString(" · ").takeIf(String::isNotEmpty)
         ?: item.subject?.description?.trim()?.takeIf(String::isNotEmpty)
-    Row(modifier.discoveryPaper(hue).combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
+    Box(modifier.discoveryPaper(hue).combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
         enabled = enabled, onClickLabel = "查看详情", onClick = onOpen,
         onLongClickLabel = "番剧操作".takeIf { onManage != null }, onLongClick = onManage)
         .semantics(mergeDescendants = true) { contentDescription = description }
-        .motionPress(interaction, enabled = enabled, pressedScale = .994f)
-        .padding(horizontal = frame.gap),
-        horizontalArrangement = Arrangement.spacedBy(frame.gap),
-        verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(jacketWidth, jacketHeight).sceneArrival(arrival, 0, 8.dp)
-            .clip(RoundedCornerShape(if (frame.compact) 9.dp else 13.dp)), contentAlignment = Alignment.Center) {
-            if (artwork == null) {
-                MediaCoverFallback(entry.title, MediaCoverSection.ANIME, credit = provider)
-                if (entry.posters.isNotEmpty()) MediaCoverRetry(Modifier.align(Alignment.BottomEnd), entry.title,
-                    enabled = enabled, onRetry = session::retry)
-            } else {
-                if (deliveredPainter == null) MediaCoverLoading()
-                Image(artwork, null, Modifier.matchParentSize().graphicsLayer { alpha = artworkAlpha.value },
-                    contentScale = ContentScale.Fit)
-            }
-        }
-        Column(Modifier.weight(1f).sceneArrival(arrival, 1),
-            verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else if (frame.compact) 6.dp else 9.dp)) {
-            if (!frame.compact && !short) Text(provider, style = MaterialTheme.typography.labelMedium,
-                color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(entry.title, Modifier.clearAndSetSemantics { }, color = colors.onSurface,
-                style = animeWorkTitleStyle(large = true).copy(fontSize = frame.titleSize, lineHeight = frame.titleSize * 1.2f),
-                maxLines = if (short) 1 else 2, overflow = TextOverflow.Ellipsis)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (primaryScore != null) Box(Modifier.clip(RoundedCornerShape(10.dp))
-                    .clickable(enabled = enabled, role = Role.Button, onClickLabel = "查看全部来源评分") {
-                        onOpenScores(entry.copy(discoveryItem = item.copy(sourceScores = scores)))
-                    }.sizeIn(minWidth = 44.dp, minHeight = 40.dp), contentAlignment = Alignment.CenterStart) {
-                    AnimeDiscoveryPrimaryScore(primaryScore, foreground = colors.onSurface, onScores = null)
-                }
-                val caption = when {
-                    partial != null && frame.height < 285.dp * scale -> "看至 ${animeTime(partial.positionMs)}"
-                    primaryScore == null && (frame.compact || short) ->
-                        listOf(provider, entry.caption).filter(String::isNotBlank).joinToString(" · ")
-                    else -> entry.caption
-                }
-                if (caption.isNotEmpty()) Text(caption, Modifier.weight(1f, fill = false).clearAndSetSemantics { },
-                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            if (!detail.isNullOrEmpty() && frame.height >= 285.dp * scale)
-                Text(detail, Modifier.widthIn(max = 510.dp), style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant, maxLines = if (frame.height >= 320.dp * scale) 2 else 1,
-                    overflow = TextOverflow.Ellipsis)
-            if (onResume != null) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    MotionButton(onClick = onResume, enabled = enabled,
-                        contentPadding = PaddingValues(horizontal = if (frame.compact) 10.dp else 16.dp, vertical = 6.dp)) {
-                        Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(entry.continuation?.action.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        .motionPress(interaction, enabled = enabled, pressedScale = .994f)) {
+        // Reuse the delivered poster, including its exact source and decode size. The edge
+        // crop has no request of its own and never replaces the uncropped portrait.
+        val edge = deliveredPainter
+        if (!frame.compact && !solidCaption && edge != null) {
+            val paper = colors.surfaceContainerLow
+            Image(edge, null, Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(.38f)
+                .graphicsLayer { alpha = .17f * artworkAlpha.value }
+                .drawWithCache {
+                    val fade = if (layoutDirection == LayoutDirection.Rtl) listOf(Color.Transparent, paper)
+                        else listOf(paper, Color.Transparent)
+                    val brush = Brush.horizontalGradient(fade)
+                    onDrawWithContent {
+                        drawContent()
+                        drawRect(brush)
                     }
-                    if (!frame.compact) Text("详情与选集", style = MaterialTheme.typography.labelLarge,
-                        color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }, alignment = Alignment.TopCenter, contentScale = ContentScale.Crop)
+        }
+        Row(Modifier.fillMaxSize().padding(horizontal = if (veryNarrow) 8.dp else frame.gap),
+            horizontalArrangement = Arrangement.spacedBy(frame.gap),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(jacketWidth, jacketHeight).sceneArrival(arrival, 0, 8.dp)
+                .clip(RoundedCornerShape(if (frame.compact) 9.dp else 13.dp)), contentAlignment = Alignment.Center) {
+                if (artwork == null) {
+                    MediaCoverFallback(entry.title, MediaCoverSection.ANIME, credit = provider)
+                    if (artworkActive && cover == null && entry.posters.isNotEmpty()) MediaCoverRetry(Modifier.align(Alignment.BottomEnd), entry.title,
+                        enabled = enabled, onRetry = session::retry)
+                } else {
+                    if (deliveredPainter == null) MediaCoverLoading()
+                    Image(artwork, null, Modifier.matchParentSize().graphicsLayer { alpha = artworkAlpha.value },
+                        contentScale = ContentScale.Fit)
                 }
-            } else {
-                // The entire work is one details target; this caption should not add a duplicate focus stop.
-                Row(Modifier.clearAndSetSemantics { }.background(colors.primary, RoundedCornerShape(50))
-                    .heightIn(min = 40.dp).padding(horizontal = if (frame.compact) 10.dp else 16.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text("查看详情", style = MaterialTheme.typography.labelLarge, color = colors.onPrimary,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(16.dp), tint = colors.onPrimary)
+            }
+            Column(Modifier.weight(1f).sceneArrival(arrival, 1),
+                verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else if (frame.compact) 6.dp else 9.dp)) {
+                if (!eyebrow.isNullOrBlank()) Text(eyebrow, style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold, color = colors.primary,
+                    maxLines = if (veryNarrow && !short) 2 else 1, overflow = TextOverflow.Ellipsis)
+                Text(entry.title, Modifier.clearAndSetSemantics { }, color = colors.onSurface,
+                    style = animeWorkTitleStyle(large = true).copy(fontSize = frame.titleSize, lineHeight = frame.titleSize * 1.2f),
+                    maxLines = if (short || veryNarrow && !eyebrow.isNullOrBlank()) 1 else 2, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (primaryScore != null) Box(Modifier.clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = enabled, role = Role.Button, onClickLabel = "查看全部来源评分") {
+                            onOpenScores(entry.copy(discoveryItem = item.copy(sourceScores = scores)))
+                        }.sizeIn(minWidth = 44.dp, minHeight = 40.dp), contentAlignment = Alignment.CenterStart) {
+                        AnimeDiscoveryPrimaryScore(primaryScore, foreground = colors.onSurface, onScores = null)
+                    }
+                    val caption = when {
+                        partial != null && frame.height < 285.dp * scale -> "看至 ${animeTime(partial.positionMs)}"
+                        primaryScore == null && (frame.compact || short) ->
+                            listOf(provider, entry.caption).filter(String::isNotBlank).joinToString(" · ")
+                        else -> entry.caption
+                    }
+                    if (caption.isNotEmpty()) Text(caption, Modifier.weight(1f, fill = false).clearAndSetSemantics { },
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (!detail.isNullOrEmpty() && frame.height >= 285.dp * scale)
+                    Text(detail, Modifier.widthIn(max = 510.dp), style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant, maxLines = if (frame.height >= 320.dp * scale) 2 else 1,
+                        overflow = TextOverflow.Ellipsis)
+                if (onResume != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        MotionButton(onClick = onResume, enabled = enabled,
+                            contentPadding = PaddingValues(horizontal = if (frame.compact) 10.dp else 16.dp, vertical = 6.dp)) {
+                            Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(entry.continuation?.action.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (!frame.compact) Text("详情与选集", style = MaterialTheme.typography.labelLarge,
+                            color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                } else {
+                    // The entire work is one details target; this caption should not add a duplicate focus stop.
+                    Row(Modifier.clearAndSetSemantics { }.background(colors.primary, RoundedCornerShape(50))
+                        .heightIn(min = 40.dp).padding(horizontal = if (frame.compact) 10.dp else 16.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(if (veryNarrow) "详情" else "查看详情", style = MaterialTheme.typography.labelLarge, color = colors.onPrimary,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(16.dp), tint = colors.onPrimary)
+                    }
                 }
             }
         }

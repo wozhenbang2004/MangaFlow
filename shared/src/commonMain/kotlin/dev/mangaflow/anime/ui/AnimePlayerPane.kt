@@ -1917,13 +1917,15 @@ private fun AnimeWatchingPane(
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val showSourceName = onClose == null && maxWidth >= 404.dp * fontScale
             val sourceWidth = if (episode == null) 0.dp else if (showSourceName) 132.dp else 52.dp
-            val tabSpace = maxWidth - sourceWidth - (if (onClose == null) 0.dp else 48.dp)
-            val shortLabels = tabSpace < 254.dp * fontScale
-            val tabs = if (shortLabels) listOf("选集", "评论", "简介") else listOf("选集", "本集评论", "简介")
+            val tabSpace = maxWidth - sourceWidth - (if (onClose == null) 0.dp else 52.dp)
+            val fullLabels = listOf("选集", "本集评论", "简介")
+            val fullMinimum = animeTabWidth(fullLabels, 15.sp)
+            val shortLabels = tabSpace < fullMinimum
+            val tabs = if (shortLabels) listOf("选集", "评论", "简介") else fullLabels
+            val minimum = if (shortLabels) animeTabWidth(tabs) else fullMinimum
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Box(Modifier.weight(1f)) {
-                    val minimum = maxOf(48.dp, (if (shortLabels) 26.dp else 60.dp) * fontScale + 12.dp) * tabs.size
                     SectionTabViewport(tab, tabs.size, minimum,
                         Modifier.widthIn(max = minOf(tabSpace.coerceAtLeast(1.dp), 282.dp * fontScale)).fillMaxWidth(),
                         enabled = active, centerSelection = true) { width ->
@@ -2921,15 +2923,14 @@ private fun AnimePlayerEpisodes(
         }
         val filters: @Composable () -> Unit = {
             val inset = if (scrollFilters) 0.dp else panelPadding
-            if (hasGroups) MotionTabs(selectedGroup, listOf("正片", "特别篇等"),
+            if (hasGroups) AnimeChoiceStrip(listOf("正片", "特别篇等"), selectedGroup,
                 onSelect = {
                     if (active && selectedGroup != it) {
                         group = it
                         rangeChoice = -1
                         catalogueScroll.requestScrollToItem(0)
                     }
-                }, modifier = Modifier.padding(horizontal = inset).widthIn(max = 280.dp).fillMaxWidth(),
-                controlHeight = 44.dp, enabled = active, treatment = MotionTabTreatment.Soft)
+                }, modifier = Modifier.padding(horizontal = inset).widthIn(max = 280.dp), active = active)
             if (hasWatchFilter) AnimeChoiceStrip(filterLabels, watchFilter, onSelect = { index ->
                 if (active && watchFilter != index) {
                     watchFilter = index

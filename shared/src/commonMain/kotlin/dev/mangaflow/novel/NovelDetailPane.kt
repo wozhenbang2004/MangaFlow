@@ -1168,21 +1168,27 @@ private fun NovelDetailVolumes(
         }
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        LazyRow(Modifier.weight(1f), state = rail, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            itemsIndexed(volumes, key = { _, volume -> volume.id }) { index, volume ->
-                val chosen = volume.id == activeId
-                val interaction = remember { MutableInteractionSource() }
-                Row(Modifier.widthIn(max = 180.dp).heightIn(min = 46.dp)
-                    .selectable(chosen, interactionSource = interaction, indication = null, enabled = active,
-                        role = Role.Tab, onClick = { onSelect(volume.id) })
-                    .motionPress(interaction, enabled = active).padding(vertical = 5.dp)
-                    .background(if (chosen) colors.primary.copy(alpha = .13f) else Color.Transparent, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (volume.id == resumeId) Icon(Icons.Filled.Bookmark, "上次阅读的分卷", Modifier.size(14.dp), tint = colors.primary)
-                    Text(volume.title.ifBlank { "第 ${index + 1} 卷" }, color = if (chosen) colors.primary else DetailSecondary,
-                        style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val share = (maxWidth - 4.dp * (volumes.size - 1)) / volumes.size.coerceAtLeast(1)
+            val fit = share >= 76.dp * scale
+            val limit = if (fit) minOf(180.dp * scale, share) else 180.dp * scale
+            LazyRow(Modifier.fillMaxWidth(), state = rail, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                itemsIndexed(volumes, key = { _, volume -> volume.id }) { index, volume ->
+                    val chosen = volume.id == activeId
+                    val interaction = remember { MutableInteractionSource() }
+                    Row(Modifier.widthIn(min = 44.dp, max = limit).heightIn(min = 46.dp)
+                        .selectable(chosen, interactionSource = interaction, indication = null, enabled = active,
+                            role = Role.Tab, onClick = { onSelect(volume.id) })
+                        .motionPress(interaction, enabled = active).padding(vertical = 5.dp)
+                        .background(if (chosen) colors.primary.copy(alpha = .13f) else Color.Transparent, RoundedCornerShape(12.dp))
+                        .padding(horizontal = if (fit && share < 112.dp * scale) 7.dp else 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (volume.id == resumeId) Icon(Icons.Filled.Bookmark, "上次阅读的分卷", Modifier.size(14.dp), tint = colors.primary)
+                        Text(volume.title.ifBlank { "第 ${index + 1} 卷" }, color = if (chosen) colors.primary else DetailSecondary,
+                            style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
+                    }
                 }
             }
         }

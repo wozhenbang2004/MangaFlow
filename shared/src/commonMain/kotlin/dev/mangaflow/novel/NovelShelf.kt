@@ -361,13 +361,17 @@ private fun NovelShelfControls(
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = inset)) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val full = maxWidth >= (sections.size * 112 + 186).dp * scale
+        val full = maxWidth >= (sections.size * 56 + 180).dp * scale + (if (retries > 0) 44.dp else 0.dp)
         val layoutButton = maxWidth >= (if (retries > 0) 408.dp else 364.dp) * scale
         val orderLabel = maxWidth >= 680.dp * scale
+        val spare = maxWidth - 88.dp - (if (layoutButton) 44.dp else 0.dp) - (if (retries > 0) 44.dp else 0.dp)
         val quick = when {
             full -> sections
-            maxWidth >= 512.dp * scale -> listOf(ShelfSection.ALL, ShelfSection.READING, ShelfSection.WAITING,
+            spare >= 370.dp * scale -> listOf(ShelfSection.ALL, ShelfSection.READING, ShelfSection.WAITING,
+                ShelfSection.FOLLOWED, ShelfSection.UPDATED)
+            spare >= 296.dp * scale -> listOf(ShelfSection.ALL, ShelfSection.READING, ShelfSection.WAITING,
                 ShelfSection.UPDATED)
+            spare < 180.dp * scale -> listOf(ShelfSection.ALL, ShelfSection.READING)
             else -> listOf(ShelfSection.ALL, ShelfSection.READING, ShelfSection.WAITING)
         }
         // Keep "全部" available even when a less common condition is selected from the menu.
@@ -378,8 +382,11 @@ private fun NovelShelfControls(
         val layoutLabel = if (list) "切换到封面墙" else "切换到图文列表"
         val layoutIcon = if (list) Icons.Outlined.GridView else Icons.Outlined.ViewList
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            CollectionTabs(shown.map { it.label }, shown.indexOf(selected), { onFilter(shown[it]) },
-                Modifier.weight(1f), counts = totals, unit = "本", enabled = active && !filtering && !sorting)
+            val labels = shown.map { it.label }
+            val compact = !full && spare < 74.dp * scale * shown.size
+            CollectionTabs(labels.map { if (compact && it == ShelfSection.FAILED.label) "失败" else it },
+                shown.indexOf(selected), { onFilter(shown[it]) }, Modifier.weight(1f), counts = totals,
+                unit = "本", descriptions = labels, enabled = active && !filtering && !sorting)
             if (retries > 0) {
                 val retry = "重试 $retries 本检查失败的作品"
                 MotionIconButton(onRetry, Modifier.size(44.dp), enabled = active, tooltip = retry) {

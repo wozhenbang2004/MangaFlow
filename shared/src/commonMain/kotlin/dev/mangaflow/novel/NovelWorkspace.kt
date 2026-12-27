@@ -57,6 +57,8 @@ import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.MangaSnackbarHost
 import dev.mangaflow.ui.PageTitleHeader
 import dev.mangaflow.ui.onlineNovelSources
+import dev.mangaflow.ui.TodayKind
+import dev.mangaflow.ui.rememberPersonalPicksEnabled
 import dev.mangaflow.ui.platform.showPlatformMessage
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -382,6 +384,10 @@ internal fun NovelWorkspace(
     // Source choices belong to the public catalogue. The personal reading list is opt-in
     // and remains reachable even when the selected providers are offline.
     val readingShelf = readingShelfRequested && tab == NovelTab.DISCOVER && typedQuery.isEmpty()
+    // Keep consent stable over a detail visit. A return must not briefly
+    // restore keyboard focus to a public row while the poster is being ranked.
+    val picksEnabled = active && tab == NovelTab.DISCOVER && typedQuery.isEmpty() && !readingShelf &&
+        rememberPersonalPicksEnabled(TodayKind.NOVEL)
     val requestedSources = if (requestQuery.isNotEmpty()) searchSources.value else feedFilter.value
     val searchOptions = remember(services.online) {
         services.online.map { NovelSourceOption(it.id, it.label, it.canSearch) }
@@ -1504,8 +1510,9 @@ internal fun NovelWorkspace(
                 }
                 val savedEditions = remember(library.saved) { library.saved.mapTo(mutableSetOf()) { it.key } }
                 val canAdd = libraryReady && !library.readUnavailable && !readingShelf
-                val quickRead = remember(catalogue, selectedVersions, readingShelf, resumableBooks, savedEditions, canAdd, browseContext, restoreEpoch) {
-                    NovelBrowseReading(resumableBooks, savedEditions, add = if (canAdd) ({ offered ->
+                val pickShelf = if (canAdd && tab == NovelTab.DISCOVER && typedQuery.isEmpty()) library.saved else emptyList()
+                val quickRead = remember(catalogue, selectedVersions, readingShelf, resumableBooks, savedEditions, pickShelf, canAdd, browseContext, restoreEpoch) {
+                    NovelBrowseReading(resumableBooks, savedEditions, savedBooks = pickShelf, add = if (canAdd) ({ offered ->
                         if (activeNow && selection == null && reading == null && ownsCatalogue()) {
                             val edition = catalogue.groupFor(offered.key)?.firstOrNull()
                             if (edition != null && edition.key == offered.key && edition.sourceId != services.local.id) {
@@ -1523,6 +1530,7 @@ internal fun NovelWorkspace(
                 CompositionLocalProvider(LocalNovelBrowseReading provides quickRead) {
                     NovelBrowsePane(
                         searchHistory = searchHistory,
+                        picksEnabled = picksEnabled,
                         searchPositions = searchPositions,
                         readingShelf = readingShelf, libraryReady = libraryReady,
                         readUnavailable = library.readUnavailable,

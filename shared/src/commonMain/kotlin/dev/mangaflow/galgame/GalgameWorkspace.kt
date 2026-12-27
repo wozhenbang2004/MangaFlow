@@ -67,6 +67,8 @@ import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.onlineVisible
 import dev.mangaflow.ui.rememberGameAgendaInfo
+import dev.mangaflow.ui.rememberPersonalPicksEnabled
+import dev.mangaflow.ui.TodayKind
 import dev.mangaflow.ui.todayVisible
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionButton
@@ -509,10 +511,12 @@ internal fun GalgameWorkspace(
     LaunchedEffect(library) { library.load(); library.downloads.restore() }
     val items = library.items.orEmpty()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    // Recent titles are opt-in. Never put the open panel or its selection into saved state.
-    var recentPanel by remember(library, view, active, catalogueScope) { mutableStateOf(false) }
-    LaunchedEffect(lifecycle) {
-        if (!lifecycle.isAtLeast(Lifecycle.State.STARTED)) recentPanel = false
+    // Both personal shelves are opt-in. Leaving this view/account discards their selection.
+    val personalPicks by rememberUpdatedState(rememberPersonalPicksEnabled(TodayKind.GAME))
+    var shelf by remember(library, view, active, catalogueScope, range) { mutableStateOf<GalShelfPage?>(null) }
+    LaunchedEffect(lifecycle, personalPicks, shelf, input.open) {
+        if (!lifecycle.isAtLeast(Lifecycle.State.STARTED) || input.open || !personalPicks && shelf == GalShelfPage.PICKS)
+            shelf = null
     }
     var lastLaunchedId by rememberSaveable { mutableStateOf<String?>(null) }
     val recordsById = remember(items) { items.associateBy(GalGame::id) }
@@ -574,7 +578,7 @@ internal fun GalgameWorkspace(
     val toolsClosed = gameSurface == null && !importing && batchReview == null && editor == null && launchIssue == null && windowsEntryChoice == null &&
         !sourcePickerOpen && discoveryTool == null && !runtimePanelOpen && !appPickerOpen && !libraryToolsOpen &&
         !downloadQueueOpen && website == null && appReview == null
-    val canOpenDetail = toolsClosed && !recentPanel
+    val canOpenDetail = toolsClosed && shelf == null
     val baseAvailable = canOpenDetail && selectedOnlineDetail == null
     val stageVisible = baseAvailable && !storageOpen
     LaunchedEffect(storageOpen, active, gameSurface != null) {
@@ -1308,12 +1312,13 @@ internal fun GalgameWorkspace(
     // The public catalogue keeps window titles behind a deliberate “本机续玩” action.
     // Library tabs can return to their original window, never a replacement process.
     val runningActions = if (discover) emptyList() else library.activeSessions.mapNotNull { id ->
-        val game = recordsById[id]?.takeUnless { it.hidden } ?: return@mapNotNull null
+        val game = recordsById[id]?.takeIf { it.todayVisible(hiddenSources, touchGalConfigured) } ?: return@mapNotNull null
         val live = library.runningGame(id)?.takeIf { it.display != null } ?: return@mapNotNull null
         val identity = listOfNotNull(game.title, game.libraryBuildLabel()).joinToString(" · ")
         GalWindowLink(live, identity, enabled = !working) {
             if (stageAvailable && !working) {
-                if (library.runningGame(id) === live && currentRecords[id]?.hidden == false) playingId = id
+                if (library.runningGame(id) === live && currentRecords[id] == game && touchGalSessionChanges.value === accountRevision &&
+                    game.todayVisible(hiddenSources, touchGalConfigured)) playingId = id
                 else notify("原游戏窗口已关闭。")
             }
         }
@@ -1340,10 +1345,10 @@ internal fun GalgameWorkspace(
             catalogCards = catalogCards,
             discoveryFilter = discoveryFilter,
             onDiscoveryFilter = { homeFilter = it },
-            onRecentGames = {
-                if (stageAvailable && !working && !searching && viewName == GalView.DISCOVER.name)
-                    recentPanel = true
-            },
+            onRecentGames = { if (ownsRows() && !input.open && input.term.isEmpty()) shelf = GalShelfPage.RECENT },
+            onPicks = if (personalPicks) ({
+                if (personalPicks && ownsRows() && !input.open && input.term.isEmpty()) shelf = GalShelfPage.PICKS
+            }) else null,
             onVersions = { game -> openStageGame(game, launch = false, tab = GalDetailTab.EDITIONS) },
             // Check the APK only while this card actually has a visible action strip.
             installedAction = { installed ->
@@ -1594,30 +1599,47 @@ internal fun GalgameWorkspace(
         }
     }
 
-    val recentAvailable by rememberUpdatedState(recentPanel && active && toolsClosed && !storageOpen &&
-        selectedOnlineDetail == null && !searching && discover && lifecycle.isAtLeast(Lifecycle.State.STARTED))
-    if (recentAvailable) {
+    val page = shelf
+    val recentAvailable = page != null && (page != GalShelfPage.PICKS || personalPicks) &&
+        active && toolsClosed && !storageOpen && selectedOnlineDetail == null && !input.open && input.term.isEmpty() &&
+        lifecycle.isAtLeast(Lifecycle.State.STARTED)
+    // A panel reopened on the same tab has a different owner, even if its data is identical.
+    val panelOwner = remember(recentAvailable, page, library, view, range, accountRevision) { Any() }
+    val currentPanel by rememberUpdatedState(panelOwner)
+    if (recentAvailable && page != null) {
         val owner = accountRevision
-        fun canChoose() = recentAvailable && recentPanel && !working && viewName == GalView.DISCOVER.name &&
+        fun canChoose() = currentPanel === panelOwner && shelf == page && !working && viewName == view.name &&
             touchGalSessionChanges.value === owner &&
             (platformKind != PlatformKind.ANDROID || lifecycle == Lifecycle.State.RESUMED)
+        val offered = if (discover && !searching && discoveryFilter == GalDiscoveryFilter.ALL) groups else emptyList()
         GalRecentPanel(library, installationChecks, hiddenSources, touchGalConfigured, enabled = canChoose(),
-            onDismiss = { recentPanel = false },
-            onLibrary = {
+            page = page, personalPicks = personalPicks, catalog = offered,
+            onPage = { if (canChoose() && personalPicks) shelf = it },
+            onDismiss = { if (currentPanel === panelOwner) shelf = null },
+            onLibrary = if (view == GalView.LIBRARY) null else ({
                 if (canChoose()) {
-                    recentPanel = false
+                    shelf = null
                     selectView(GalView.LIBRARY)
+                }
+            }),
+            onCatalog = { group ->
+                if (canChoose() && page == GalShelfPage.PICKS && library.items === items &&
+                    currentOnline[group.id] == group && group in offered && group.origins.all {
+                        sourceAllowed(it.source) && it.source in sourceList && !currentLookup.mayContain(it)
+                    }) {
+                    shelf = null
+                    openDetail(group.main)
                 }
             },
             onChoose = choose@{ game, expected, launch ->
-                if (!canChoose() || !game.todayVisible(hiddenSources, touchGalConfigured) ||
+                if (!canChoose() || library.items !== items || !game.todayVisible(hiddenSources, touchGalConfigured) ||
                     library.items?.firstOrNull { it.id == game.id } != game) return@choose
                 // A stale window action must never start a replacement process, even for the same edition.
-                if (launch && (library.runningGame(game.id) !== expected ||
+                if (launch && (page != GalShelfPage.RECENT || library.runningGame(game.id) !== expected ||
                         expected != null && expected.display == null ||
                         expected == null && (!game.hasGalLaunchTarget() || game.id in library.activeSessions ||
                             library.isStarting(game.id) || library.activeSaveGame == game.id))) return@choose
-                recentPanel = false
+                shelf = null
                 when {
                     !launch -> editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null,
                         page = GalEditorPage.OVERVIEW)

@@ -1036,8 +1036,10 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
         MangaAdaptiveLayout {
             val window = rememberUpdatedState(LocalMangaWindow.current)
             val backdrop = rememberHazeState()
-            CompositionLocalProvider(LocalDesktopSceneBackdrop provides
-                backdrop.takeIf { platformKind == PlatformKind.DESKTOP }) {
+            CompositionLocalProvider(
+                LocalPickExclusions provides rememberPickExclusions(),
+                LocalDesktopSceneBackdrop provides backdrop.takeIf { platformKind == PlatformKind.DESKTOP },
+            ) {
                 MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model,
                     window, anime, localVideoPath, backdrop, openAgendaRequest)
             }

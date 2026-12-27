@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
@@ -45,6 +46,8 @@ import dev.mangaflow.ui.motion.desktopGlyphMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.TabMeasurements
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 
 @Composable
 internal fun DesktopLocalNavigation(
@@ -65,11 +68,16 @@ internal fun DesktopLocalNavigation(
     val pages = destinations.indices.filter { !destinations[it].utility }
     val titles = pages.map { destinations[it].title }
     val current = pages.indexOf(selectedIndex)
-    val minimum = desktopTabContentWidth(titles)
     val colors = MaterialTheme.colorScheme
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val captionVisible = LocalDesktopWindowControlsPresent.current
     val density = LocalDensity.current
+    val pixels = rememberTabLabelPixels(titles, 14.sp, FontWeight.SemiBold, FontWeight.Normal)
+    val cells = remember(density, pixels) {
+        with(density) { pixels.map { maxOf(44.dp, it.toDp() + 14.dp) } }
+    }
+    val fittedMinimum = cells.fold(0.dp) { sum, cell -> sum + cell }
+    val minimum = (cells.maxOrNull() ?: 0.dp).plus(8.dp) * cells.size
     val scale = density.fontScale.coerceAtLeast(1f)
     val line = with(density) { 20.sp.toDp() }
     val rowHeight = maxOf(52.dp, line + 24.dp)
@@ -79,30 +87,33 @@ internal fun DesktopLocalNavigation(
         val end = if (captionVisible) maxOf(inset, 122.dp) else inset
         val available = (maxWidth - inset - end).coerceAtLeast(0.dp)
         val widePicker = exteriorTriggerWidth(scale).dp - 12.dp
-        val compact = available < widePicker + 288.dp * scale
+        val compact = available < widePicker + maxOf(288.dp * scale, fittedMinimum + 84.dp)
         val picker = if (zones.isEmpty()) 0.dp else (if (compact) 48.dp else widePicker) + 12.dp
         // Reserve a real drag target even when the page tabs overflow the title bar.
         val handle = (available - picker - 40.dp).coerceIn(0.dp, 32.dp)
         val room = (available - picker - handle).coerceAtLeast(0.dp)
         val history = room >= minimum + 196.dp
         val historyWidth = if (history) 84.dp else 0.dp
-        val hasSearch = room >= 142.dp
+        val hasSearch = room >= maxOf(142.dp, fittedMinimum + 76.dp) || room < fittedMinimum + 40.dp && room >= 142.dp
         val labelledSearch = room >= historyWidth + minimum + 232.dp * scale
         val searchWidth = when {
             labelledSearch -> 162.dp * scale
             hasSearch -> 36.dp
             else -> 0.dp
         }
-        // Avoid squeezing equal-width destinations to make room for utilities. When even
-        // one full cell no longer fits, the same destinations live in the anchored menu.
+        // Keep every destination intact. Move secondary actions into the menu first.
         val today = tools.firstOrNull { destinations[it].today }
             ?.takeIf { room >= minimum + historyWidth + searchWidth + 100.dp }
         val widthForTabs = (room - historyWidth - searchWidth - 40.dp -
             (if (today != null) 44.dp else 0.dp)).coerceAtLeast(0.dp)
-        val showTabs = titles.isNotEmpty() && widthForTabs >= minimum / titles.size
+        val showTabs = titles.isNotEmpty() && widthForTabs >= fittedMinimum
         val showIcons = widthForTabs >= minimum + 24.dp * titles.size + 24.dp
-        val fullWidth = minimum + (if (showIcons) 24.dp * titles.size else 0.dp)
-        val inMenu = (if (showTabs && widthForTabs >= minimum) tools else pages + tools).filterNot { it == today }
+        val fullWidth = minOf(widthForTabs, minimum + (if (showIcons) 24.dp * titles.size else 0.dp))
+        val fit = if (showTabs && !showIcons) {
+            val gap = (fullWidth - fittedMinimum) / cells.size
+            remember(pixels, cells, gap) { TabMeasurements(pixels, cells.map { it + gap }) }
+        } else null
+        val inMenu = (if (showTabs) tools else pages + tools).filterNot { it == today }
         val actions = buildList {
             if (!hasSearch) add(DesktopMenuAction(searchLabel, icon = Icons.Outlined.Search, onClick = onSearch))
             if (!history) {
@@ -134,15 +145,14 @@ internal fun DesktopLocalNavigation(
                 }
                 Spacer(Modifier.width(12.dp))
             }
-            if (showTabs) SectionTabViewport(current, titles.size, fullWidth,
-                Modifier.width(minOf(widthForTabs, fullWidth)), enabled = enabled) { width ->
-                MotionTabs(current.coerceAtLeast(0), titles, { onNavigate(pages[it]) }, Modifier.width(width),
+            if (showTabs) {
+                MotionTabs(current.coerceAtLeast(0), titles, { onNavigate(pages[it]) }, Modifier.width(fullWidth),
                     foreground = if (contrast) colors.onSurface else colors.primary,
                     muted = if (contrast) colors.onSurface else colors.onSurfaceVariant,
                     indicator = if (contrast) colors.onSurface else colors.primary,
                     selectionVisible = current >= 0, controlHeight = rowHeight - 10.dp, fontSize = 14.sp,
                     fullWidthIndicator = false, treatment = MotionTabTreatment.Underline, enabled = enabled, hoverLens = false,
-                    selectedFontWeight = FontWeight.SemiBold,
+                    selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal, measurements = fit,
                     leadingIcon = if (!showIcons) null else { position, interaction, tint ->
                         DesktopNavigationIcon(destinations[pages[position]].icon, interaction, enabled, tint)
                     },
@@ -151,6 +161,10 @@ internal fun DesktopLocalNavigation(
                             color = tint, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     })
+            } else if (widthForTabs >= 44.dp && selectedIndex in destinations.indices) {
+                Text(destinations[selectedIndex].title, Modifier.widthIn(max = widthForTabs), maxLines = 1,
+                    style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                    overflow = TextOverflow.Ellipsis, color = colors.onSurface)
             }
             DesktopWindowDragArea(Modifier.weight(1f).height(rowHeight))
             if (today != null) {
@@ -183,7 +197,7 @@ internal fun DesktopLocalNavigation(
                 }
             }
             if (room >= 40.dp) Spacer(Modifier.width(8.dp))
-            DesktopMoreButton(actions, label = "专区工具与账号")
+            DesktopMoreButton(actions, label = if (showTabs) "专区工具与账号" else "专区导航、工具与账号")
         }
     }
 }

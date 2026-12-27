@@ -16,6 +16,7 @@ import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -319,22 +320,30 @@ internal fun NovelOfflinePane(
         }
     }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val shortLabels = LocalMangaWindow.current.width - inset * 2 < 340.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val shortLabels = LocalMangaWindow.current.width - inset * 2 < 400.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val names = if (shortLabels) remember {
+        OfflineFilter.entries.map { item ->
+            when (item) {
+                OfflineFilter.PENDING -> "未完"
+                OfflineFilter.SAVED -> "已存"
+                else -> item.label
+            }
+        }
+    } else labels
     Column(Modifier.fillMaxSize()) {
-        NovelCollectionBar(labels, index, { index = it }, inset,
+        NovelCollectionBar(names, index, { index = it }, inset, descriptions = labels,
             counts = if (pending || loading) emptyList() else counts, enabled = active, unit = "章") {
             if (visibleSaved.isNotEmpty() || inspection != null) {
-                MotionTextButton(
-                    onClick = { inspection = if (inspection == null) visibleSaved else null },
-                    enabled = active && !pending && !loading, contentPadding = PaddingValues(horizontal = 8.dp),
-                    modifier = Modifier.semantics {
-                        contentDescription = if (inspection == null) "检查当前结果中 ${visibleSaved.size} 章的正文和插图" else "停止检查"
-                    },
-                ) { Text(when {
-                    inspection != null -> if (shortLabels) "停止" else "停止检查"
-                    shortLabels -> "检查"
-                    else -> "检查文件"
-                }) }
+                val description = if (inspection == null) "检查当前结果中 ${visibleSaved.size} 章的正文和插图" else "停止检查"
+                val inspect = { inspection = if (inspection == null) visibleSaved else null }
+                val canInspect = active && !pending && !loading
+                if (shortLabels) MotionIconButton(inspect, Modifier.size(44.dp), enabled = canInspect, tooltip = description) {
+                    Icon(if (inspection == null) Icons.Outlined.CheckCircle else Icons.Outlined.Close, description,
+                        Modifier.size(20.dp))
+                } else MotionTextButton(inspect, enabled = canInspect, contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.semantics { contentDescription = description }) {
+                    Text(if (inspection != null) "停止检查" else "检查文件")
+                }
             }
         }
         val status = inventory.error ?: report

@@ -182,11 +182,12 @@ internal fun NovelPersonalPane(
 internal fun NovelCollectionBar(
     labels: List<String>, selected: Int, onSelect: (Int) -> Unit, inset: Dp,
     counts: List<Int>? = null, enabled: Boolean = true, unit: String = "本",
+    descriptions: List<String> = labels,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     Row(Modifier.fillMaxWidth().padding(horizontal = inset), verticalAlignment = Alignment.CenterVertically) {
         CollectionTabs(labels, selected, onSelect, Modifier.weight(1f),
-            counts = counts, enabled = enabled, unit = unit)
+            counts = counts, enabled = enabled, unit = unit, descriptions = descriptions)
         actions()
     }
 }
