@@ -218,6 +218,7 @@ internal fun TodayHub(
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val wide = maxWidth >= 720.dp * scale
             val short = maxHeight < 335.dp * scale
+            val compactActions = maxWidth < (if (short) 405.dp else 328.dp) * scale
             val gutter = if (wide) 28.dp else 16.dp
             val colors = MaterialTheme.colorScheme
             Column(Modifier.fillMaxSize()) {
@@ -295,7 +296,6 @@ internal fun TodayHub(
                     TodayPage.WORKS -> {
                         val tabs = remember(kinds) { listOf("全部") + kinds.map { it.label } }
                         val kind = kinds.getOrNull(scope - 1)
-                        val compactActions = maxWidth < (if (short) 405.dp else 328.dp) * scale
                         val selectScope: (Int) -> Unit = { next ->
                             if (active && accepting() && scope != next) {
                                 if (search?.kinds?.size == 1) request = null
