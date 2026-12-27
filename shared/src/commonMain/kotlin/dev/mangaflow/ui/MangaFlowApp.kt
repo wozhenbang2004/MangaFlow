@@ -3886,8 +3886,8 @@ private fun MangaFlowContent(
                                         }
                                     }) {
                                     BrowseTabs(discoveryModes.indexOf(displayedDiscovery.mode).coerceAtLeast(0),
-                                        discoveryLabels, searchBackdrop, rail, rootActive && chromeReady,
-                                        Modifier.fillMaxWidth().padding(horizontal = 4.dp)
+                                        discoveryLabels, searchBackdrop, rail = rail, enabled = rootActive && chromeReady,
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)
                                             .graphicsLayer { alpha = 1f - .24f * (rankingEmphasis?.value ?: 0f) }
                                             .onGloballyPositioned { coordinates ->
                                                 // BrowseTabs uses equal, stationary hit cells; measure the actual middle cell.

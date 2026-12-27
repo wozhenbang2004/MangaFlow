@@ -76,8 +76,8 @@ internal fun rememberBrowseRail(width: Dp, ink: HeaderInkCells, tools: Dp): Brow
 }
 
 @Composable
-internal fun BrowseTabs(selected: Int, labels: List<String>, backdrop: HazeState,
-    rail: BrowseRail, enabled: Boolean, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
+internal fun BrowseTabs(selected: Int, labels: List<String>, backdrop: HazeState, modifier: Modifier = Modifier,
+    rail: BrowseRail = BrowseRail(), enabled: Boolean = true, onSelect: (Int) -> Unit) {
     if (rail.menu) {
         ChoiceMenu(labels, selected, onSelect, enabled, modifier, height = rail.height,
             accent = MaterialTheme.colorScheme.onSurface)
