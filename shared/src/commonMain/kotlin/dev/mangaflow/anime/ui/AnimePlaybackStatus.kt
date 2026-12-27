@@ -1,6 +1,5 @@
 package dev.mangaflow.anime.ui
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -240,13 +239,12 @@ internal fun AnimePlaybackStatus(
     if (readouts.isEmpty()) return
     var details by rememberSaveable(playback?.episodeId) { mutableStateOf(false) }
     var focused by remember { mutableStateOf(false) }
-    val summaryScroll = rememberScrollState()
     val detailScroll = rememberScrollState()
     val canExpand = maximumHeight >= 76.dp
     val expanded = details && canExpand && !quiet
     val desktop = platformKind == PlatformKind.DESKTOP
     val holdControls by rememberUpdatedState(onHoldControls)
-    val scrolling = summaryScroll.isScrollInProgress || detailScroll.isScrollInProgress
+    val scrolling = detailScroll.isScrollInProgress
     val holdForReadings = interactive && (scrolling || !desktop && (expanded || focused))
     DisposableEffect(holdForReadings) {
         holdControls(holdForReadings)
@@ -259,13 +257,13 @@ internal fun AnimePlaybackStatus(
             Row(rowWidth.heightIn(min = if (quiet) 26.dp else 44.dp).padding(start = 9.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 AnimeGlassIcon(Icons.Outlined.QueryStats, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (expanded && desktop) AnimeGlassLabel("播放读数 · ${readouts.size} 项", Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelMedium)
+                if (expanded) AnimeGlassLabel("播放读数 · ${readouts.size} 项", Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 else AnimeGlassLabel(readouts.joinToString("  ·  ") { it.value },
-                    Modifier.weight(1f, fill = !quiet).horizontalScroll(summaryScroll, enabled = interactive)
+                    Modifier.weight(1f, fill = !quiet)
                         .padding(end = 8.dp, top = 3.dp, bottom = 3.dp)
                         .semantics { contentDescription = readouts.joinToString("；") { it.description } },
-                    maxLines = 1, color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurface,
                     style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"))
                 if (!quiet && canExpand) MotionIconButton(onClick = { details = !details; onInteraction() },
                     modifier = Modifier.size(44.dp), enabled = interactive,

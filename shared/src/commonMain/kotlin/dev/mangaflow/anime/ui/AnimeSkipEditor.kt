@@ -8,6 +8,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -26,9 +27,24 @@ private class SkipDraft(times: AnimeEpisodeSkips) {
     var ending by mutableStateOf(times.endingSeconds.toString())
 
     fun times(): AnimeEpisodeSkips? {
-        val start = opening.trim().toIntOrNull()?.takeIf { it >= 0 } ?: return null
-        val end = ending.trim().toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        val start = durationSeconds(opening) ?: return null
+        val end = durationSeconds(ending) ?: return null
         return AnimeEpisodeSkips(start, end)
+    }
+
+    // The saved unit stays whole seconds. Only the leading component can exceed 59.
+    private fun durationSeconds(text: String): Int? {
+        val pieces = text.trim().split(':', '：', limit = 4)
+        if (pieces.size > 3) return null
+        var seconds = 0L
+        for ((index, piece) in pieces.withIndex()) {
+            if (piece.isEmpty() || piece.any { !it.isDigit() }) return null
+            val part = piece.toIntOrNull() ?: return null
+            if (index > 0 && (part > 59 || piece.length > 2)) return null
+            seconds = seconds * 60L + part
+            if (seconds > Int.MAX_VALUE) return null
+        }
+        return seconds.toInt()
     }
 }
 
@@ -51,6 +67,7 @@ private fun SkipPreview(times: AnimeEpisodeSkips?, duration: Long) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AnimeSkipEditor(controller: AnimeController, screen: AnimeScreenState, current: AnimePlayerState?,
     custom: AnimeEpisodeSkips?, visible: Boolean) {
@@ -128,27 +145,32 @@ internal fun AnimeSkipEditor(controller: AnimeController, screen: AnimeScreenSta
             else -> "适用于所有跟随全局设置的视频。"
         }
         AnimeSectionTitle(if (forWork) subject?.title.orEmpty() else "全局默认", hint)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            AnimeTextField(draft.opening, { draft.opening = it; message = null }, "片头秒数",
-                modifier = Modifier.weight(1f), enabled = enabled)
-            AnimeTextField(draft.ending, { draft.ending = it; message = null }, "片尾秒数",
-                modifier = Modifier.weight(1f), enabled = enabled)
+        AnimeQuietLabel("填时长，例如 90 秒可输入 90 或 1:30。片尾从结尾倒算。")
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val paired = maxWidth >= 230.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val fields: @Composable (Modifier) -> Unit = { width ->
+                AnimeTextField(draft.opening, { draft.opening = it; message = null }, "片头时长", width, enabled = enabled)
+                AnimeTextField(draft.ending, { draft.ending = it; message = null }, "片尾时长", width, enabled = enabled)
+            }
+            if (paired) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                fields(Modifier.weight(1f))
+            } else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { fields(Modifier.fillMaxWidth()) }
         }
         if (live != null) {
             SkipPreview(times, live.durationMs)
             AnimeQuietLabel("当前 ${animeTime(live.positionMs)} / ${animeTime(live.durationMs)} · 可暂停后取点")
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MotionTextButton({ capture(true) }, Modifier.weight(1f).heightIn(min = 44.dp), enabled = enabled) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MotionTextButton({ capture(true) }, Modifier.heightIn(min = 44.dp), enabled = enabled) {
                     Text("片头到这里")
                 }
-                MotionTextButton({ capture(false) }, Modifier.weight(1f).heightIn(min = 44.dp), enabled = enabled) {
+                MotionTextButton({ capture(false) }, Modifier.heightIn(min = 44.dp), enabled = enabled) {
                     Text("片尾从这里")
                 }
             }
         }
         val warning = when {
             screen.libraryReadUnavailable -> "本机资料暂不可读，恢复后可以保存。"
-            times == null -> "请输入非负整数，填 0 可关闭对应跳过。"
+            times == null -> "请用秒数、分:秒或时:分:秒，冒号后的每段须在 0 到 59 之间。"
             live != null && !times.fits(live.durationMs) -> "跳过时间覆盖整集，本集将完整播放。"
             else -> null
         }

@@ -235,11 +235,13 @@ private fun chapterAction(
         },
         when {
             point == null -> null
+            !point.book.sameDownloadEdition(target.book) -> "正文版本已变化"
             point.chapter.locator != chapter?.locator -> "正文地址已变化"
             else -> "续读 " + point.paragraphPosition()
         },
     ).joinToString(" · ")
-    val canListen = continuous && chapter?.ambiguous != true && (chapter?.locked != true || record?.downloaded == true)
+    val canListen = continuous && chapter?.ambiguous != true && (chapter?.locked != true || record?.downloaded == true) &&
+        (point == null || point.book.sameDownloadEdition(target.book) && point.chapter.locator == chapter?.locator)
     return NovelAdjacentChapter(heading, detail, canListen) { listen ->
         launch(NovelChapterTurn(directory, direction, listen, point, record != null))
     }
@@ -582,11 +584,11 @@ internal fun NovelWorkspace(
     }
     // Only a real action owns chosenVolume. An incomplete offline catalogue may supply
     // a provisional default, but must not override the saved volume when the site arrives.
-    val volume = remember(detail?.volumes, chosenVolume, readingTarget, libraryReady, currentKey) {
+    val volume = remember(detail?.volumes, detail?.book?.remoteUuid, chosenVolume, readingTarget, libraryReady, currentKey) {
         val volumes = detail?.volumes.orEmpty()
         val requested = readingTarget?.volumeId ?: chosenVolume
         volumes.firstOrNull { it.id == requested } ?: if (!libraryReady || readingTarget != null) null else {
-            val saved = services.currentProgress().firstOrNull { it.book.key == currentKey }?.volumeId
+            val saved = services.currentProgress().firstOrNull { detail?.book?.sameDownloadEdition(it.book) == true }?.volumeId
             volumes.firstOrNull { it.id == saved } ?: volumes.firstOrNull()
         }
     }
@@ -628,6 +630,8 @@ internal fun NovelWorkspace(
         if (target.archive != null && archiveFiles[target.archive.location] !== target.archive) return@remember null
         val localIndex = offlineVolumes.indexOfFirst { it.id == target.volumeId }
         val rows = offlineVolumes.getOrNull(localIndex)?.chapters ?: return@remember null
+        if (archiveFiles[NovelReadingLocation(target.book.key, target.volumeId, target.chapter.id)]
+                ?.book?.sameDownloadEdition(target.book) != true) return@remember null
         val index = rows.indexOfFirst { it.id == target.chapter.id && it.locator == target.chapter.locator }
         if (index < 0) null else NovelReadingDirectory(offlineVolumes, localIndex, rows, index, offline = true,
             archive = archiveFiles)
@@ -1294,7 +1298,7 @@ internal fun NovelWorkspace(
             }
             val location = NovelReadingLocation(target.book.key, nextVolume, chapter.id)
             val archive = directory.archive[location]?.takeIf {
-                it.chapter == chapter && it.downloadKey !in services.downloads.value
+                it.book.sameDownloadEdition(target.book) && it.chapter == chapter && it.downloadKey !in services.downloads.value
             }
             check(!directory.offline || archive != null) { "离线版本已变化，请在目录中重新选择。" }
             val baseline = services.currentBaseline(location)
@@ -1596,7 +1600,7 @@ internal fun NovelWorkspace(
                         }
                     }
                 }
-                val records = rememberNovelDetailRecords(detail.book.key, library, recent, services)
+                val records = rememberNovelDetailRecords(detail.book, library, recent, services)
                 val offlineCounts = remember(offlineVolumes) { offlineVolumes.associate { it.id to it.chapters.size } }
                 val intent = chosenVolume
                 fun ownsDirectory() = ownsBookVisit() && reading == null &&
@@ -2010,16 +2014,22 @@ internal fun NovelWorkspace(
 
     if (current != null && sourceSheetOwner == current.book.key) {
         val snapshot = library
-        val notes by produceState<Map<NovelBookKey, String>>(emptyMap(), availableEditions,
-            snapshot.saved, snapshot.downloads, snapshot.bookmarks) {
-            value = withContext(Dispatchers.Default) {
-                val relevant = availableEditions.mapTo(mutableSetOf(), NovelBook::key)
-                val shelf = snapshot.saved.filter { it.key in relevant }.mapTo(mutableSetOf(), NovelBook::key)
-                val files = snapshot.downloads.asSequence().filter { it.book.key in relevant }.groupingBy { it.book.key }.eachCount()
-                val marks = snapshot.bookmarks.asSequence().filter { it.book.key in relevant }.groupingBy { it.book.key }.eachCount()
-                availableEditions.associate { item ->
-                    item.key to listOfNotNull("已在书架".takeIf { item.key in shelf },
-                        files[item.key]?.let { "已存 $it 章" }, marks[item.key]?.let { "$it 个书签" }).joinToString(" · ")
+        val shownBooks = remember(availableEditions, detail?.book) {
+            availableEditions.associate { item ->
+                item.key to (detail?.book?.takeIf { it.key == item.key && it.remoteUuid.isNotBlank() } ?: item)
+            }
+        }
+        val notes by key(shownBooks) {
+            produceState<Map<NovelBookKey, String>>(emptyMap(), snapshot.saved, snapshot.downloads, snapshot.bookmarks) {
+                value = withContext(Dispatchers.Default) {
+                    fun visible(book: NovelBook) = shownBooks[book.key]?.sameDownloadEdition(book) == true
+                    val shelf = snapshot.saved.filter { visible(it) }.mapTo(mutableSetOf(), NovelBook::key)
+                    val files = snapshot.downloads.asSequence().filter { visible(it.book) }.groupingBy { it.book.key }.eachCount()
+                    val marks = snapshot.bookmarks.asSequence().filter { visible(it.book) }.groupingBy { it.book.key }.eachCount()
+                    shownBooks.keys.associateWith { book ->
+                        listOfNotNull("已在书架".takeIf { book in shelf },
+                            files[book]?.let { "已存 $it 章" }, marks[book]?.let { "$it 个书签" }).joinToString(" · ")
+                    }
                 }
             }
         }
@@ -2045,7 +2055,9 @@ internal fun NovelWorkspace(
         }
         // The open chapter can be a bookmark or a short visit with no saved position.
         // Compare its real directory row without inventing a checkpoint or moving either cursor.
-        val savedOrigin = if (readingTarget == null) resumableBooks[current.book.key] else null
+        val savedOrigin = if (readingTarget == null) resumableBooks[current.book.key]?.takeIf {
+            shownBooks[current.book.key]?.acceptsEditionPosition(it) == true
+        } else null
         val origin = if (readingTarget != null) NovelEditionOrigin(
             readingTarget.book, readingTarget.volumeId, readingTarget.chapter)
         else savedOrigin?.let { NovelEditionOrigin(it.book, it.volumeId, it.chapter) }

@@ -9,9 +9,13 @@ internal enum class GalExitBackup { NONE, SAVED, FAILED }
 internal data class GalPlaySettlement(
     val binding: String, val openedAt: Long, val duration: Long?, val backup: GalExitBackup,
     val interrupted: Boolean = false,
+    val processExitCode: Int? = null,
 ) {
+    val nonZeroExit: Int? get() = processExitCode?.takeIf { it != 0 }
+
     fun encode(): JSONObject = JSONObject().put("binding", binding).put("opened", openedAt)
         .put("duration", duration).put("backup", backup.name)
+        .put("processExitCode", processExitCode)
         .apply { if (interrupted) put("interrupted", true) }
 
     val failure: String? get() = when {
@@ -29,7 +33,21 @@ internal fun JSONObject.readGalSettlement(): GalPlaySettlement? {
     if (duration == null && outcome != GalExitBackup.FAILED) return null
     val binding = row.optString("binding").takeIf { it.length == 64 } ?: return null
     return GalPlaySettlement(binding, opened, duration, outcome,
-        interrupted = outcome == GalExitBackup.NONE && row.optBoolean("interrupted"))
+        interrupted = outcome == GalExitBackup.NONE && row.optBoolean("interrupted"),
+        processExitCode = row.optString("processExitCode").toIntOrNull()?.takeIf { duration != null })
+}
+
+/** A non-zero process result is diagnostic evidence. Custom launchers can return their
+ * own codes, so do not label the session a crash or infer whether the game saved. */
+internal fun Int.galExitLabel(): String =
+    if (this < 0) "0x" + toUInt().toString(16).uppercase() else toString()
+
+internal fun Int.galExitAdvice(): String = when (toUInt()) {
+    0xc000007bu -> "程序或依赖文件格式不兼容，请核对游戏与运行库的位数。"
+    0xc0000135u -> "系统找不到所需的运行库，请检查游戏附带的依赖和安装说明。"
+    0xc0000142u -> "依赖组件初始化失败，请检查游戏配置和运行环境。"
+    0xc0000005u -> "进程发生内存访问异常，请核对游戏版本、补丁和启动方式。"
+    else -> "请核对这次游玩是否正常结束，以及启动文件是否为游戏主程序。"
 }
 
 internal fun galEvidenceHash(vararg fields: String) =

@@ -64,6 +64,7 @@ data class AnimeStartupCacheResult(
     val bytes: Long,
     val bufferedDurationMs: Long? = null,
     val detail: String? = null,
+    val retryable: Boolean = true,
 )
 
 data class AnimePreparedVideoRequest(
@@ -392,7 +393,14 @@ data class AnimePlayerState(
     internal val userSeekTimeline: Long? = null,
     /** Requested positions paint immediately. Checkpoints wait for the native command. */
     internal val awaitingSeek: Boolean = false,
+    /** Only a controller-issued jump to this episode's end may carry next-episode startup
+     * over one seek. A user seek, replay, renderer reopen or session change clears it. */
+    internal val endingSkipFromTimeline: Long? = null,
 ) {
+    internal fun ownsNextStartup(timeline: Long): Boolean = timelineGeneration == timeline ||
+        endingSkipFromTimeline == timeline && timelineGeneration == timeline + 1L && userSeekTimeline == null &&
+            (ended || phase == AnimePlayerPhase.READY && playWhenReady && !playbackSuppressed)
+
     /** Cumulative elapsed visible video playback in this session; null without native observations. */
     val visibleWatchMillis: Long? get() = visibleWatch?.millis
     val ended: Boolean get() = phase == AnimePlayerPhase.ENDED
@@ -407,6 +415,9 @@ interface AnimePlayer {
     suspend fun cacheStartup(asset: AnimePlaybackAsset, byteLimit: Long, validUntil: Long): Long = 0L
     suspend fun prepareStartupCache(request: AnimeStartupCacheRequest): AnimeStartupCacheResult =
         AnimeStartupCacheResult(cacheStartup(request.asset, request.maximumBytes, request.validUntil))
+    /** Player-thread observations. A native renderer may retire a parked decoder on pause. */
+    val startupFrameSupported: Boolean get() = false
+    fun retainsStartupFrame(asset: AnimePlaybackAsset): Boolean = false
     /** True requires a retained native backend with a decoded frame for the exact start position. */
     suspend fun prepareStartup(asset: AnimePlaybackAsset, positionMs: Long, byteLimit: Long, validUntil: Long): Boolean =
         false
@@ -420,6 +431,7 @@ interface AnimePlayer {
     fun play()
     fun pause()
     fun seekTo(positionMs: Long, userInitiated: Boolean = true)
+    fun skipEnding(expected: AnimePlayerState)
     fun setSpeed(speed: Float)
     fun configure(options: AnimePlayerOptions)
     fun setVideoScale(scale: AnimeVideoScale)
@@ -622,12 +634,19 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
             explicit = userInitiated && (current.phase == AnimePlayerPhase.READY || current.ended))
     }
 
+    final override fun skipEnding(expected: AnimePlayerState) = command {
+        val live = state.value
+        if (request == null || live !== expected || live.durationMs <= 0L || !live.isPlaying ||
+            live.awaitingSeek || live.playbackSuppressed) return@command
+        submitSeek(live.durationMs, playWhenReady = true, explicit = false, endingSkip = true)
+    }
+
     protected open val waitingForNativeSeek: Boolean get() = false
 
-    private fun submitSeek(target: Long, playWhenReady: Boolean, explicit: Boolean) {
+    private fun submitSeek(target: Long, playWhenReady: Boolean, explicit: Boolean, endingSkip: Boolean = false) {
         val generation = nativeGeneration
         val timeline = state.value.timelineGeneration + 1
-        beginPlaybackSeek(target, playWhenReady, awaitingSeek = true)
+        beginPlaybackSeek(target, playWhenReady, awaitingSeek = true, endingSkip = endingSkip)
         seekNative(target)
         publish(generation) {
             if (it.timelineGeneration != timeline || it.phase == AnimePlayerPhase.ERROR) it
@@ -641,13 +660,14 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
 
     /** Application and native media controls start the same timeline before consuming its frames. */
     protected fun beginPlaybackSeek(positionMs: Long, playWhenReady: Boolean = state.value.playWhenReady,
-        confirmedUserSeek: Boolean = false, awaitingSeek: Boolean = false) {
+        confirmedUserSeek: Boolean = false, awaitingSeek: Boolean = false, endingSkip: Boolean = false) {
         val current = state.value
         mutableState.value = current.copy(
             positionMs = positionMs, playWhenReady = playWhenReady,
             timelineGeneration = current.timelineGeneration + 1,
             lastUserSeekPositionMs = if (confirmedUserSeek) positionMs else current.lastUserSeekPositionMs,
             userSeekTimeline = (current.timelineGeneration + 1).takeIf { confirmedUserSeek },
+            endingSkipFromTimeline = current.timelineGeneration.takeIf { endingSkip && !confirmedUserSeek },
             awaitingSeek = awaitingSeek,
             bufferedMs = -1L, bufferMetrics = null, nativeVideoStatistics = null,
             sourceFps = null, decoderOutputFrames = null, droppedFrames = null,

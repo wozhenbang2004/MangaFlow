@@ -42,6 +42,14 @@ class GalNativeProvider : ContentProvider() {
             check(prefs(c).edit().putString("next-" + core.slug, row.toString()).commit())
             token
         }
+        // Only withdraw an undelivered offer. A newer offer or an already claimed game's
+        // capability (including its save acknowledgement) must survive an older callback.
+        internal fun withdraw(c: Context, core: GalNativeCore, token: String) = synchronized(mutation) {
+            val key = "next-" + core.slug
+            val store = prefs(c)
+            val next = store.getString(key, null) ?: return@synchronized
+            if (JSONObject(next).optString("token") == token) store.edit().remove(key).apply()
+        }
         internal suspend fun readEdition(app: Context, core: GalNativeCore, folder: String,
             output: DataOutputStream? = null): String {
             val source = androidGalGameFiles(app, folder)
@@ -193,7 +201,7 @@ class GalNativeProvider : ContentProvider() {
                 ParcelFileDescriptor.AutoCloseInputStream(fd).use { input ->
                     temp.outputStream().use { out -> copyBounded(input, out, 768L shl 20); out.fd.sync() }
                 }
-                requireSaveArchive(temp)
+                requireNativeSaveArchive(temp)
                 synchronized(mutation) {
                     check(row(core, token).getString("edition") == edition)
                     Os.rename(temp.path, target.path)
@@ -223,31 +231,36 @@ class GalNativeProvider : ContentProvider() {
         }
         return ok
     }
-    private fun copyBounded(input: InputStream, out: java.io.OutputStream?, limit: Long): Long {
-        val buffer = ByteArray(64 * 1024)
-        var bytes = 0L
+}
+
+private fun copyBounded(input: InputStream, out: java.io.OutputStream?, limit: Long, checkActive: () -> Unit = {}): Long {
+    val buffer = ByteArray(64 * 1024)
+    var bytes = 0L
+    while (true) {
+        checkActive()
+        val n = input.read(buffer)
+        if (n < 0) return bytes
+        bytes += n
+        require(bytes <= limit) { "核心存档超出容量。" }
+        out?.write(buffer, 0, n)
+    }
+}
+
+internal fun requireNativeSaveArchive(file: File, checkActive: () -> Unit = {}): Int {
+    var remain = 768L shl 20
+    var count = 0
+    // ZipFile checks the central directory as well, including a valid empty snapshot.
+    val expected = java.util.zip.ZipFile(file).use { it.size().also { count -> require(count <= 20000) } }
+    ZipInputStream(file.inputStream().buffered()).use { zip ->
         while (true) {
-            val n = input.read(buffer)
-            if (n < 0) return bytes
-            bytes += n
-            require(bytes <= limit) { "核心存档超出容量。" }
-            out?.write(buffer, 0, n)
+            val e = zip.nextEntry ?: break
+            require(++count <= 20000 && !e.isDirectory && e.name.length <= 4096 &&
+                e.name.substringBefore('/') in setOf("engine", "savedata") && '/' in e.name &&
+                e.name.split('/').all { it.isNotEmpty() && it != "." && it != ".." &&
+                    it.none { c -> c == '\\' || c == ':' || c.isISOControl() } })
+            remain -= copyBounded(zip, null, remain, checkActive)
         }
     }
-    private fun requireSaveArchive(file: File) {
-        var remain = 768L shl 20
-        var count = 0
-        // ZipFile checks the central directory as well, including a valid empty snapshot.
-        java.util.zip.ZipFile(file).use { require(it.size() <= 20000) }
-        ZipInputStream(file.inputStream().buffered()).use { zip ->
-            while (true) {
-                val e = zip.nextEntry ?: break
-                require(++count <= 20000 && !e.isDirectory && e.name.length <= 4096 &&
-                    e.name.substringBefore('/') in setOf("engine", "savedata") && '/' in e.name &&
-                    e.name.split('/').all { it.isNotEmpty() && it != "." && it != ".." &&
-                        it.none { c -> c == '\\' || c == ':' || c.isISOControl() } })
-                remain -= copyBounded(zip, null, remain)
-            }
-        }
-    }
+    require(count == expected)
+    return count
 }

@@ -82,8 +82,16 @@ internal class NovelTextRuler(private val document: NovelDocument) {
 
     fun block(stop: Int): Int {
         val number = stop.coerceIn(0, last)
-        val index = starts?.binarySearch(number) ?: return number
-        return if (index >= 0) index else -index - 2
+        val values = starts ?: return number
+        // Find the last start at or before the stop. The final entry is an exclusive
+        // sentinel. Kotlin/Native lacks the JVM IntArray.binarySearch overload.
+        var low = 0
+        var high = values.lastIndex
+        while (high - low > 1) {
+            val middle = low + (high - low) / 2
+            if (values[middle] <= number) low = middle else high = middle
+        }
+        return low
     }
 
     fun offset(stop: Int): Int {

@@ -3764,6 +3764,24 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         _nextChapterPreparation.value = null
     }
 
+    /** Explicit action on the failed attempt. A policy change, source switch or a newer
+     * directory result must not let an obsolete button cancel preparation in flight. */
+    fun retryNextChapterManifest(expected: ReaderNextChapterPreparation) {
+        val current = _nextChapterPreparation.value ?: return
+        val intent = chapterPrefetchIntent ?: return
+        if (current !== expected || current.attemptId != chapterPrefetchRequest ||
+            !current.canRetryManifest || current.manifestActive || current.manifestQueued ||
+            current.requestedPages > 0 || current.sessionEpoch != readingRequestId ||
+            intent != chapterPrefetchKey || intent.currentId != current.currentChapterId ||
+            intent.targetId != current.chapterId || intent.targetOwner != current.sourceMangaId ||
+            visibleReading?.first?.id != current.workId || visibleReading?.second?.id != current.currentChapterId) return
+        val policy = ExperiencePolicyStore.get(application).state.value
+        if (!policy.foreground || !policy.crossChapter || policy.nextChapterPrefetchBytes <= 0L ||
+            policy.runtime.nextChapterPages <= 0) return
+        cancelNextChapterPrefetch(clearIntent = false)
+        resumeNextChapterIntent(intent)
+    }
+
     /** Only a visible chapter can request its immediate reader-sequence successor. */
     fun prefetchNextChapter(manga: Manga, chapter: Chapter, layout: ReaderOpeningLayout) {
         if (manga.sourceUrl == LOCAL_SOURCE_URL) return
@@ -3851,7 +3869,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             return true
         }
         val initial = ReaderNextChapterPreparation(epoch, manga.id, currentChapter, chapter.id,
-            chapter.title, source, owner, ReaderNextChapterPreparationPhase.QUEUED)
+            chapter.title, source, owner, ReaderNextChapterPreparationPhase.QUEUED, attemptId = request)
         _nextChapterPreparation.value = initial.copy(manifestQueued = true)
         chapterPrefetchJob = viewModelScope.launch {
             try {
@@ -3897,21 +3915,30 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                             if (!currentSession()) throw CancellationException("下一话准备已更新")
                             _nextChapterPreparation.value = initial.copy(
                                 phase = ReaderNextChapterPreparationPhase.DEFERRED,
-                                reason = "下一话目录准备等待超时")
+                                canRetryManifest = true, reason = "等待下一话目录超时")
                             return@collectLatest
                         } catch (cancel: CancellationException) {
                             currentCoroutineContext().ensureActive()
                             if (!currentSession()) throw cancel
                             _nextChapterPreparation.value = initial.copy(
                                 phase = ReaderNextChapterPreparationPhase.DEFERRED,
-                                reason = "下一话目录请求已中断，打开时重新读取")
+                                canRetryManifest = true, reason = "下一话目录请求已中断")
                             return@collectLatest
-                        } catch (_: Exception) {
+                        } catch (failure: Exception) {
                             currentCoroutineContext().ensureActive()
                             if (!currentSession()) throw CancellationException("下一话准备已更新")
+                            val response = failure as? SourceException
+                            val status = response?.httpStatus
+                            val limited = (response?.retryAfterSeconds ?: 0L) > 0L || status == 429
                             _nextChapterPreparation.value = initial.copy(
                                 phase = ReaderNextChapterPreparationPhase.FAILED,
-                                reason = "下一话目录准备失败，翻章时可重试")
+                                canRetryManifest = !limited && (status == null || status == 408 || status in 500..599),
+                                reason = when {
+                                    limited -> "来源暂时限制请求，请稍后再打开下一话"
+                                    status == 401 || status == 403 -> "来源拒绝读取下一话目录，请检查账号或线路"
+                                    status != null -> "下一话目录准备失败（HTTP $status）"
+                                    else -> "未能读取下一话目录"
+                                })
                             return@collectLatest
                         } finally {
                             _nextChapterPreparation.update { value -> if (!currentSession()) value else
@@ -4178,7 +4205,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     }
             } catch (_: TimeoutCancellationException) {
                 if (currentSession()) _nextChapterPreparation.value = initial.copy(
-                    phase = ReaderNextChapterPreparationPhase.DEFERRED, reason = "下一话目录准备等待超时")
+                    phase = ReaderNextChapterPreparationPhase.DEFERRED, reason = "等待下一话目录超时",
+                    canRetryManifest = _nextChapterPreparation.value?.requestedPages == 0)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {

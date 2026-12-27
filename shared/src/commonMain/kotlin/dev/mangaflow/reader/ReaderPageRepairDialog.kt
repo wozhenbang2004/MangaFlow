@@ -5,7 +5,10 @@ package dev.mangaflow.reader
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -30,10 +33,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -65,7 +75,9 @@ import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabContent
-import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.FittedChoiceTabs
+import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionCheckOption
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import me.saket.telephoto.zoomable.ZoomableContentLocation
@@ -96,10 +108,10 @@ internal fun ReaderPageRepairDialog(
     }
     var side by remember(controller, content?.primaryIndex) { mutableStateOf(RepairImageSide.REFERENCE) }
     val comparisonScroll = rememberScrollState()
-    val sourceScroll = rememberScrollState()
+    val panelScroll = rememberScrollState()
     LaunchedEffect(controller, content?.primaryIndex) {
         comparisonScroll.scrollTo(0)
-        sourceScroll.scrollTo(0)
+        panelScroll.scrollTo(0)
     }
     val dismiss = { if (inspecting) inspecting = false else controller.dismiss() }
     MotionDialog(visible = selection != null, onDismissRequest = dismiss,
@@ -109,11 +121,52 @@ internal fun ReaderPageRepairDialog(
             val window = LocalMangaWindow.current
             val desktop = platformKind == PlatformKind.DESKTOP
             val focus = LocalFocusManager.current
-            val interactive = selection != null && content.phase != ReaderRepairPhase.SAVING
-            var targetText by remember(content.variant.storageId, content.targetIndex) {
+            val undoing = state.undoing == content.primaryIndex
+            val interactive = selection != null && !undoing && content.phase != ReaderRepairPhase.SAVING
+            var targetText by remember(content.primaryIndex, content.variant.storageId, content.targetIndex) {
                 mutableStateOf((content.targetIndex + 1).toString())
             }
-            val targetMatchesPreview = targetText.toIntOrNull() == content.targetIndex + 1
+            val target = remember(targetText, content.pages.size) { readerJumpIndex(targetText, content.pages.size) }
+            val targetMatchesPreview = target == content.targetIndex
+            val next = state.nextFailure
+            var continueAfter by remember(controller, content.primaryIndex, next) { mutableStateOf(false) }
+            val reviewNext = next?.takeIf { continueAfter }
+            val keyboardFocus = remember { FocusRequester() }
+            val revealBackup = remember { BringIntoViewRequester() }
+            var requestBackup by remember { mutableIntStateOf(0) }
+            var previewSeen by remember(controller, content.primaryIndex, content.variant.storageId,
+                content.targetIndex, content.preview) { mutableStateOf(false) }
+            val showBackup: (Int) -> Unit = { index ->
+                if (interactive && index in content.pages.indices) {
+                    focus.clearFocus(force = true)
+                    targetText = (index + 1).toString()
+                    if (index != content.targetIndex) controller.moveTo(index)
+                    side = RepairImageSide.BACKUP
+                    requestBackup++
+                }
+            }
+            LaunchedEffect(controller, content.primaryIndex, desktop) {
+                if (desktop) {
+                    withFrameNanos { }
+                    keyboardFocus.requestFocus()
+                }
+            }
+            LaunchedEffect(requestBackup) {
+                if (requestBackup > 0) {
+                    withFrameNanos { }
+                    revealBackup.bringIntoView()
+                }
+            }
+            // A ready bitmap can still be off screen or behind the reference tab.
+            // Never turn the first tap on an unseen alternative into a write.
+            val previewModifier = Modifier.bringIntoViewRequester(revealBackup).onGloballyPositioned { bounds ->
+                if (!previewSeen && content.phase == ReaderRepairPhase.READY && content.preview != null &&
+                    bounds.isAttached && bounds.size.height > 0 && bounds.size.width > 0) {
+                    val clipped = bounds.boundsInWindow()
+                    if (clipped.height >= bounds.size.height * .45f && clipped.width >= bounds.size.width * .5f)
+                        previewSeen = true
+                }
+            }
             val referenceState = key(referenceIndex, state.primaryReferences[referenceIndex],
                 primaryPages.getOrNull(referenceIndex), primaryHeaders, primarySource) { rememberReaderImageState() }
             val backupZoom = key(content.variant.storageId, content.targetIndex, content.environment, content.preview?.page) {
@@ -128,12 +181,25 @@ internal fun ReaderPageRepairDialog(
                 .height(window.panelHeight.coerceAtMost(860.dp)), backdrop) {
                 BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
                 val wideDesktop = desktop && maxWidth >= 660.dp * window.fontScale
-                Column(Modifier.fillMaxSize()) {
-                    if (content.phase == ReaderRepairPhase.SAVING)
-                        Text("正在保存第 ${content.primaryIndex + 1} 页的对齐", Modifier.padding(vertical = 12.dp),
+                val short = maxHeight < 456.dp * window.fontScale
+                val compactHeight = maxHeight.coerceAtLeast(280.dp)
+                val shortcutKeys = if (!desktop) Modifier else Modifier.onPreviewKeyEvent { event ->
+                    if (!interactive || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed ||
+                        event.isShiftPressed || event.key != Key.PageUp && event.key != Key.PageDown) false
+                    else {
+                        if (event.type == KeyEventType.KeyDown)
+                            showBackup(content.targetIndex + if (event.key == Key.PageUp) -1 else 1)
+                        true
+                    }
+                }.focusRequester(keyboardFocus).focusable()
+                Column(Modifier.fillMaxSize().then(shortcutKeys).then(if (short) Modifier.verticalScroll(panelScroll) else Modifier)) {
+                    if (undoing || content.phase == ReaderRepairPhase.SAVING)
+                        Text(if (undoing) "正在恢复原第 ${content.primaryIndex + 1} 页"
+                            else "正在保存第 ${content.primaryIndex + 1} 页的对齐", Modifier.padding(vertical = 12.dp),
                             style = MaterialTheme.typography.titleMedium)
                     else ReaderPanelHeading("对齐 · 原页 ${content.primaryIndex + 1}", "关闭单页对齐", controller::dismiss)
-                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    val comparison = if (short) Modifier.height(compactHeight) else Modifier.weight(1f)
+                    BoxWithConstraints(comparison.fillMaxWidth()) {
                         val wide = maxWidth >= 660.dp * window.fontScale
                         val imageHeight = (maxHeight - (if (wideDesktop) 150.dp else if (wide) 174.dp else 202.dp) * window.fontScale)
                             .coerceIn(180.dp, 520.dp)
@@ -151,7 +217,8 @@ internal fun ReaderPageRepairDialog(
                                     Box(Modifier.weight(1f).fillMaxWidth()) {
                                         RepairComparisonImage(side, referenceIndex, content, state.primaryReferences,
                                             primaryPages, primaryHeaders, primarySource, referenceState, backupZoom, true, interactive,
-                                            Modifier.fillMaxSize(), onInspect = null)
+                                            Modifier.fillMaxSize().then(if (side == RepairImageSide.BACKUP) previewModifier else Modifier),
+                                            onInspect = null)
                                     }
                                     Text(if (side == RepairImageSide.REFERENCE) "本机参考 · 缩放 / 拖动查看"
                                         else "备用预览 · 缩放 / 拖动查看", style = MaterialTheme.typography.labelSmall,
@@ -160,28 +227,10 @@ internal fun ReaderPageRepairDialog(
                             } else {
                                 Column(Modifier.fillMaxSize().verticalScroll(comparisonScroll),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (desktop) RepairSourcePicker(content, alternatives, interactive) { variant ->
+                                    RepairSourcePicker(content, alternatives, interactive) { variant ->
+                                        focus.clearFocus(force = true)
+                                        side = RepairImageSide.BACKUP
                                         controller.select(content.primaryIndex, variant)
-                                    } else Row(Modifier.fillMaxWidth().horizontalScroll(sourceScroll),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                        alternatives.forEach { variant ->
-                                            val chosen = content.variant.storageId == variant.storageId
-                                            MotionTextButton(onClick = {
-                                                controller.select(content.primaryIndex, variant)
-                                            }, enabled = interactive, modifier = Modifier.semantics {
-                                                contentDescription = "${variant.sourceName} · ${variant.edition} · ${variant.scanlator} · ${variant.title}"
-                                                selected = chosen
-                                            }) {
-                                                ChapterSourceLogo(variant.sourceId, variant.sourceName, Modifier.size(19.dp))
-                                                if (chosen) Icon(Icons.Outlined.Check, "当前对齐来源：${variant.sourceName}",
-                                                    Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
-                                            }
-                                        }
-                                        Text(listOf(content.variant.sourceName, content.variant.edition, content.variant.scanlator)
-                                            .filter { it.isNotBlank() }.joinToString(" · "),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     if (wide) {
                                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -190,14 +239,15 @@ internal fun ReaderPageRepairDialog(
                                                     RepairImageHeading(imageSide, referenceIndex, content, primarySource)
                                                     RepairComparisonImage(imageSide, referenceIndex, content,
                                                         state.primaryReferences, primaryPages, primaryHeaders, primarySource, referenceState, backupZoom,
-                                                        false, interactive, Modifier.fillMaxWidth().height(imageHeight),
+                                                        false, interactive, Modifier.fillMaxWidth().height(imageHeight)
+                                                            .then(if (imageSide == RepairImageSide.BACKUP) previewModifier else Modifier),
                                                         onInspect = { inspect(imageSide) })
                                                     if (wideDesktop) {
                                                         if (imageSide == RepairImageSide.REFERENCE)
                                                             RepairReferenceStrip(content.primaryIndex, referenceIndex, state.primaryReferences,
                                                                 primaryPages, primaryHeaders, primarySource, interactive,
                                                                 onSelect = { referenceIndex = it; side = RepairImageSide.REFERENCE })
-                                                        else RepairTargetNavigation(content, targetText, { targetText = it }, interactive, controller)
+                                                        else RepairTargetNavigation(content, targetText, { targetText = it }, target, interactive, showBackup)
                                                     }
                                                 }
                                             }
@@ -207,7 +257,9 @@ internal fun ReaderPageRepairDialog(
                                             { side = it }, Modifier.fillMaxWidth())
                                         RepairComparisonImage(side, referenceIndex, content, state.primaryReferences,
                                             primaryPages, primaryHeaders, primarySource, referenceState, backupZoom, false, interactive,
-                                            Modifier.fillMaxWidth().height(imageHeight), onInspect = { inspect(side) })
+                                            Modifier.fillMaxWidth().height(imageHeight)
+                                                .then(if (side == RepairImageSide.BACKUP) previewModifier else Modifier),
+                                            onInspect = { inspect(side) })
                                     }
                                     if (!wideDesktop) RepairReferenceStrip(content.primaryIndex, referenceIndex, state.primaryReferences,
                                         primaryPages, primaryHeaders, primarySource, interactive,
@@ -216,20 +268,32 @@ internal fun ReaderPageRepairDialog(
                             }
                         }
                     }
-                    if (!inspecting && !wideDesktop) RepairTargetNavigation(content, targetText, { targetText = it }, interactive, controller)
+                    if (!inspecting && !wideDesktop) RepairTargetNavigation(content, targetText, { targetText = it }, target, interactive, showBackup)
+                    if (next != null && !inspecting) {
+                        MotionCheckOption("补好后查看另一处缺页 · 第 ${next + 1} 页", continueAfter, interactive) {
+                            continueAfter = it
+                        }
+                    }
                     (content.reason ?: state.reason)?.let {
                         Text(it, Modifier.fillMaxWidth().heightIn(max = 64.dp).verticalScroll(rememberScrollState()),
                             color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
                     }
                     val summary: @Composable () -> Unit = {
+                    state.lastConfirmed?.let {
+                        Text("已补第 ${it + 1} 页", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+                    }
                     Text("${primarySource} · ${content.primaryIndex + 1} ← ${content.variant.sourceName} · ${content.targetIndex + 1}",
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.labelMedium,
                         modifier = Modifier.padding(top = 4.dp).semantics {
                             contentDescription = "仅替换原来源 $primarySource 第 ${content.primaryIndex + 1} 页，" +
                                 "使用 ${content.variant.sourceName} 第 ${content.targetIndex + 1} 页"
                         })
                     Text(when {
+                        content.pages.isEmpty() -> if (content.phase == ReaderRepairPhase.DIRECTORY) "正在读取备用版本…" else "可重试或更换版本。"
+                        target == null -> "备用页范围为 1–${content.pages.size}，也可输入百分比。"
                         !targetMatchesPreview -> "先打开输入的备用页，再确认画面。"
+                        !previewSeen -> "查看备用页后可确认替换。"
                         referenceIndex != content.primaryIndex ->
                             "当前参考第 ${referenceIndex + 1} 页。确认后只替换原第 ${content.primaryIndex + 1} 页。"
                         content.estimateFromNearby -> "根据前后已对齐的页码推算，请核对画面。"
@@ -239,8 +303,8 @@ internal fun ReaderPageRepairDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     val actions: @Composable () -> Unit = {
-                    Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically) {
+                    FlowRow(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                        itemVerticalAlignment = Alignment.CenterVertically) {
                         if (state.replacements.containsKey(content.primaryIndex)) MotionIconButton(
                             { controller.undo(content.primaryIndex) }, enabled = interactive, tooltip = "撤回这一页的替换") {
                             Icon(Icons.Outlined.Undo, "撤回这一页的替换", Modifier.size(19.dp))
@@ -251,13 +315,32 @@ internal fun ReaderPageRepairDialog(
                                 Spacer(Modifier.width(5.dp)); Text("重试")
                             }
                         // Changing the comparison cancels a held pointer or keyboard confirm.
-                        key(content.primaryIndex, referenceIndex, content.variant.storageId, content.targetIndex, content.preview) {
-                            MotionTextButton({ controller.confirm(content) },
-                                enabled = selection != null && content.phase == ReaderRepairPhase.READY && targetMatchesPreview) {
-                                if (content.phase == ReaderRepairPhase.SAVING) MotionBusyIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
-                                else Icon(Icons.Outlined.Check, null, Modifier.size(17.dp))
+                        val ready = interactive && content.phase == ReaderRepairPhase.READY
+                        val saving = undoing || content.phase == ReaderRepairPhase.SAVING
+                        val needsPreview = !previewSeen || !targetMatchesPreview
+                        key(content.primaryIndex, referenceIndex, content.variant.storageId, content.targetIndex,
+                            content.preview, target, needsPreview, reviewNext) {
+                            MotionButton({
+                                if (needsPreview) target?.let(showBackup)
+                                else controller.confirm(content, reviewNext)
+                            }, Modifier.heightIn(min = 44.dp),
+                                enabled = if (needsPreview) interactive && target != null &&
+                                    (ready || !targetMatchesPreview) else ready,
+                                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 8.dp)) {
+                                when {
+                                    saving -> MotionBusyIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+                                    needsPreview -> Icon(Icons.Outlined.ArrowForward, null, Modifier.size(17.dp))
+                                    else -> Icon(Icons.Outlined.Check, null, Modifier.size(17.dp))
+                                }
                                 Spacer(Modifier.width(5.dp))
-                                Text(if (desktop) "确认替换此页" else "补这一页")
+                                Text(when {
+                                    undoing -> "正在恢复"
+                                    saving -> "正在保存"
+                                    needsPreview -> "查看备用页"
+                                    reviewNext != null -> "补好并查看第 ${reviewNext + 1} 页"
+                                    desktop -> "确认替换此页"
+                                    else -> "补这一页"
+                                })
                             }
                         }
                     }
@@ -292,7 +375,7 @@ private fun RepairSourcePicker(content: ReaderRepairSelection, alternatives: Lis
             Spacer(Modifier.width(8.dp))
             Text(summary, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = colors.onSurface)
             if (alternatives.size > 1) {
-                Text(if (expanded) "收起" else "更换备用版本", style = MaterialTheme.typography.labelMedium)
+                Text(if (expanded) "收起" else "换版本", style = MaterialTheme.typography.labelMedium)
                 Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(17.dp).graphicsLayer {
                     rotationZ = if (expanded) 180f else 0f
                 })
@@ -329,10 +412,9 @@ private fun RepairSourcePicker(content: ReaderRepairSelection, alternatives: Lis
 @Composable
 private fun RepairSideTabs(side: RepairImageSide, referenceIndex: Int, primaryIndex: Int, targetIndex: Int,
     onSelect: (RepairImageSide) -> Unit, modifier: Modifier) {
-    MotionTabs(selected = side.ordinal,
+    FittedChoiceTabs(selected = side.ordinal,
         labels = listOf("${if (referenceIndex == primaryIndex) "原页" else "邻页"} ${referenceIndex + 1}", "备用 ${targetIndex + 1}"),
-        onSelect = { onSelect(RepairImageSide.entries[it]) }, modifier = modifier, compact = true,
-        controlHeight = 44.dp, fullWidthIndicator = true)
+        choose = { onSelect(RepairImageSide.entries[it]) }, modifier = modifier, enabled = true)
 }
 
 @Composable
@@ -436,17 +518,20 @@ private fun RepairMissingReference() {
 private fun RepairReferenceStrip(primaryIndex: Int, selectedIndex: Int, references: Map<Int, Page>, pages: List<Page>,
     headers: Map<String, String>, source: String, enabled: Boolean, onSelect: (Int) -> Unit) {
     val context = LocalMangaContext.current
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.Top) {
         listOf(primaryIndex - 1, primaryIndex, primaryIndex + 1).filter { it in pages.indices }.forEach { index ->
             val page = references[index] ?: pages[index]
-            key(page, headers, source) {
+            key(index, page, headers, source) {
                 val interaction = remember { MutableInteractionSource() }
                 var unavailable by remember { mutableStateOf(false) }
                 val request = remember(page, headers, source) {
                     readerPageRequest(context, page, headers, source).readerCacheOnly().size(160, 256).build()
                 }
-                Column(Modifier.width(68.dp).clip(RoundedCornerShape(7.dp))
+                val shape = RoundedCornerShape(9.dp)
+                val outline = if (index == selectedIndex) Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, shape)
+                    else Modifier
+                Column(Modifier.weight(1f).clip(shape).then(outline)
                     .clickable(enabled = enabled, interactionSource = interaction, indication = null, role = Role.Button,
                         onClickLabel = "查看本机参考", onClick = { onSelect(index) }).motionPress(interaction, enabled)
                     .semantics { selected = index == selectedIndex }, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -459,10 +544,8 @@ private fun RepairReferenceStrip(primaryIndex: Int, selectedIndex: Int, referenc
                     }
                     Row(Modifier.heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        if (index == selectedIndex) Icon(Icons.Outlined.Check, "当前参考页", Modifier.size(12.dp),
-                            tint = MaterialTheme.colorScheme.primary)
                         Text("${index + 1}${if (index == primaryIndex) " · 原页" else ""}",
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center,
                             color = if (index == selectedIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
@@ -473,38 +556,59 @@ private fun RepairReferenceStrip(primaryIndex: Int, selectedIndex: Int, referenc
 
 @Composable
 private fun RepairTargetNavigation(content: ReaderRepairSelection, targetText: String, onTargetText: (String) -> Unit,
-    enabled: Boolean, controller: ReaderPageRepairController) {
-    val target = targetText.toIntOrNull()?.takeIf { it > 0 && it <= content.pages.size }?.minus(1)
+    target: Int?, enabled: Boolean, onShow: (Int) -> Unit) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val colors = MaterialTheme.colorScheme
-    val input = if (desktop) Modifier.width(58.dp).clip(RoundedCornerShape(9.dp))
-        .background(colors.onSurface.copy(alpha = .055f)).onPreviewKeyEvent { event ->
-            if (!enabled || (event.key != Key.Enter && event.key != Key.NumPadEnter)) false
-            else {
-                if (event.type == KeyEventType.KeyUp) target?.let(controller::moveTo)
-                true
+    val count = content.pages.size
+    val canEdit = enabled && count > 0
+    var held by remember(content.primaryIndex, content.variant.storageId, count) { mutableStateOf<ReaderJumpPress?>(null) }
+    val enter = if (!desktop) Modifier else Modifier.onFocusChanged { if (!it.isFocused) held = null }
+        .onPreviewKeyEvent { event ->
+            if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
+            if (!canEdit || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) {
+                held = null
+                return@onPreviewKeyEvent false
             }
-        } else Modifier.width(72.dp)
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (desktop) 4.dp else 0.dp, Alignment.CenterHorizontally)) {
-        MotionIconButton({ controller.moveTo(content.targetIndex - 1) }, enabled = enabled && content.targetIndex > 0,
-            tooltip = "前一张备用页") { Icon(Icons.Outlined.ArrowBack, "前一张备用页", Modifier.size(18.dp)) }
-        BasicTextField(targetText, onTargetText, enabled = enabled, singleLine = true,
-            modifier = input.heightIn(min = 44.dp).padding(vertical = 12.dp, horizontal = 8.dp)
-                .semantics { contentDescription = "备用页码，共 ${content.pages.size} 页" },
-            textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
-            keyboardActions = KeyboardActions(onGo = { if (enabled) target?.let(controller::moveTo) }))
-        Text("/ ${content.pages.size.takeIf { it > 0 } ?: "—"}", style = MaterialTheme.typography.labelSmall)
-        if (desktop) MotionTextButton({ target?.let(controller::moveTo) },
-            enabled = enabled && target != null && target != content.targetIndex,
-            contentPadding = PaddingValues(horizontal = 7.dp)) { Text("跳转") }
-        else MotionIconButton({ target?.let(controller::moveTo) }, enabled = enabled && target != null,
-            tooltip = "打开输入的备用页") { Icon(Icons.Outlined.Refresh, "打开输入的备用页", Modifier.size(17.dp)) }
-        MotionIconButton({ if (content.targetIndex < Int.MAX_VALUE) controller.moveTo(content.targetIndex + 1) },
-            enabled = enabled && content.targetIndex < content.pages.lastIndex, tooltip = "后一张备用页") {
-            Icon(Icons.Outlined.ArrowForward, "后一张备用页", Modifier.size(18.dp))
+            val press = held
+            if (event.type == KeyEventType.KeyDown && press == null) held = ReaderJumpPress(event.key, targetText, target)
+            if (event.type == KeyEventType.KeyUp) {
+                held = null
+                if (press != null && press.key == event.key && press.text == targetText && target != null &&
+                    press.destination == target) onShow(target)
+            }
+            true
+        }
+    BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val showTotal = maxWidth >= 228.dp * LocalDensity.current.fontScale
+        val previous = if (desktop) "前一张备用页 · PgUp" else "前一张备用页"
+        val following = if (desktop) "后一张备用页 · PgDn" else "后一张备用页"
+        Row(Modifier.widthIn(max = 336.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        MotionIconButton({ onShow(content.targetIndex - 1) }, modifier = Modifier.size(44.dp),
+            enabled = canEdit && content.targetIndex > 0, tooltip = previous) {
+            Icon(Icons.Outlined.ArrowBack, previous, Modifier.size(19.dp))
+        }
+        val invalid = count > 0 && target == null
+        Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
+            .background((if (invalid) colors.error else colors.onSurface).copy(alpha = .06f)),
+            verticalAlignment = Alignment.CenterVertically) {
+            BasicTextField(if (count == 0) "" else targetText,
+                { onTargetText(it.trim().take(ReaderPageInputLimit + 1)) }, enabled = canEdit, singleLine = true,
+                modifier = Modifier.weight(1f).then(enter).heightIn(min = 44.dp)
+                    .padding(vertical = 12.dp, horizontal = 6.dp)
+                    .semantics { contentDescription = "备用页码，共 ${count} 页" },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    textAlign = TextAlign.Center, color = if (invalid) colors.error else colors.onSurface),
+                cursorBrush = SolidColor(colors.primary),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { if (canEdit) target?.let(onShow) }))
+            if (showTotal) Text("/ ${count.takeIf { it > 0 } ?: "—"}", Modifier.padding(end = 10.dp),
+                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+        }
+        MotionIconButton({ onShow(content.targetIndex + 1) }, modifier = Modifier.size(44.dp),
+            enabled = canEdit && content.targetIndex < content.pages.lastIndex, tooltip = following) {
+            Icon(Icons.Outlined.ArrowForward, following, Modifier.size(19.dp))
+        }
         }
     }
 }

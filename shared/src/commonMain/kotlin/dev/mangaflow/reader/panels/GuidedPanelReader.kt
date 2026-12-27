@@ -13,8 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -560,8 +559,9 @@ internal fun GuidedPanelReader(
             }
             LiquidGlassSurface(backdrop, role = GlassSurfaceRole.READING_DOCK, preferSource = true, cornerRadius = 26.dp,
                 trackPointer = active && !loading) {
-                Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(Modifier.padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.Center, itemVerticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                     MotionIconButton(enabled = active && imageReady && !loading && (pageIndex > 0 || selected > 0),
                         onClick = { move(false) }, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一格", Modifier.size(20.dp))
@@ -572,13 +572,12 @@ internal fun GuidedPanelReader(
                                 else if (loading) "第 ${pageIndex + 1} 页，识别分镜"
                                 else "第 ${pageIndex + 1} 页，第 ${selected + 1} 格，共 ${boxes.size} 格" },
                         textAlign = TextAlign.Center)
-                    if (loading && imageReady) detectionClock?.let {
-                        ReaderWaitCaption(it, true, foreground.copy(alpha = .6f))
-                    }
                     MotionIconButton(enabled = active && imageReady && !loading && (!atEnd || onNext != null),
                         onClick = { move(true) }, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一格", Modifier.size(20.dp))
                     }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                     MotionIconButton(enabled = active && imageReady, onClick = { overview = !overview },
                         modifier = Modifier.size(48.dp)) {
                         Icon(if (overview) Icons.Outlined.GridView else Icons.Outlined.CropFree,
@@ -596,6 +595,10 @@ internal fun GuidedPanelReader(
                         modifier = Modifier.size(48.dp)) {
                         Icon(if (loading) Icons.Outlined.Close else Icons.Rounded.Refresh,
                             if (loading) "停止识别并保留整页" else "重新识别这页", Modifier.size(18.dp))
+                    }
+                    }
+                    if (loading && imageReady) detectionClock?.let {
+                        ReaderWaitCaption(it, true, foreground.copy(alpha = .6f))
                     }
                 }
             }

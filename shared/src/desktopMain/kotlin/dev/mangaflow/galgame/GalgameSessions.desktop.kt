@@ -22,7 +22,7 @@ internal fun desktopGalRunningSession(viewport: GameViewport): GalRunningSession
         val terminal = stoppedAt.get()
         if (terminal >= 0L) terminal else now
     }
-    return GalRunningSession(elapsed, completion) { title, release ->
+    return GalRunningSession(elapsed, completion, exitCode = { runCatching { process.exitValue() }.getOrNull() }) { title, release ->
         WindowsGameStage(viewport, title, elapsed, release)
     }
 }

@@ -62,7 +62,9 @@ internal actual suspend fun galManagedFiles(context: PlatformContext, visibleGam
 internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory =
     withContext(Dispatchers.IO) { androidGalSnapshots(context, gameId).list() }
 
-internal actual suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup =
+internal actual suspend fun createGalSaveBackup(
+    context: PlatformContext, game: GalGame, processExitCode: Int?,
+): GalSaveBackup =
     withContext(Dispatchers.IO) {
         val folder = androidGalSaveFolder(context, game)
         androidGalSnapshots(context, game.id).create(preRestore = false, edition = game.saveEdition(),

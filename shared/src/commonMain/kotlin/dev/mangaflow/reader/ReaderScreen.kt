@@ -75,7 +75,6 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -312,7 +311,7 @@ import dev.mangaflow.ui.motion.desktopGlyphMotion
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.CompactDownloadIcon
 import dev.mangaflow.ui.CompactDownloadState
-import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.FittedChoiceTabs
 import dev.mangaflow.ui.motion.MotionTabContent
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import kotlin.math.roundToInt
@@ -388,6 +387,7 @@ fun ReaderScreen(
     onConfirmedCloudChapter: (Manga, Chapter, String) -> Unit = { _, _, _ -> },
     onReadingProgress: (Manga, Chapter, Int, Int) -> Unit = { _, _, _, _ -> },
     onNearChapterEnd: (Manga, Chapter, ReaderOpeningLayout) -> Unit = { _, _, _ -> },
+    onRetryNextManifest: ((dev.mangaflow.data.ReaderNextChapterPreparation) -> Unit)? = null,
     chaptersLoading: Boolean = false,
     chaptersError: String? = null,
     onRetryChapters: () -> Unit = {},
@@ -1633,21 +1633,17 @@ fun ReaderScreen(
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     val destinations = if (pages.isNotEmpty() || showPageNavigator) ReaderInspector.entries
                         else listOf(ReaderInspector.CHAPTERS, ReaderInspector.SETTINGS)
-                    MotionTabs(destinations.indexOf(inspector).coerceAtLeast(0), destinations.map { it.label }, onSelect = { index ->
+                    FittedChoiceTabs(destinations.map { it.label }, destinations.indexOf(inspector).coerceAtLeast(0), choose = { index ->
                         val target = destinations[index]
                         if (target != inspector) when (target) {
                             ReaderInspector.CHAPTERS -> toggleReaderChapters()
                             ReaderInspector.PAGES -> openPageNavigator()
                             ReaderInspector.SETTINGS -> toggleReaderSettings()
                         }
-                    }, modifier = Modifier.weight(1f), controlHeight = 40.dp * readerFontScale,
-                        treatment = MotionTabTreatment.Soft,
-                        foreground = colors.onSurface, muted = colors.onSurfaceVariant,
-                        track = colors.onSurface.copy(alpha = .035f), indicator = colors.surface,
-                        fullWidthIndicator = true, selectedFontWeight = FontWeight.SemiBold,
-                        tooltips = destinations.map { it.description })
+                    }, enabled = inspectorOpen, modifier = Modifier.weight(1f), height = 44.dp * readerFontScale,
+                        treatment = MotionTabTreatment.Soft, captions = destinations.map { it.description })
                     ReaderIcon(Icons.Rounded.Close, "关闭" + inspector.label, interactive = inspectorOpen,
-                        buttonSize = 40.dp, onClick = closeInspector)
+                        buttonSize = 44.dp, onClick = closeInspector)
                 }
                 MotionTabContent(selected = inspector, modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentKey = { it }, order = { it.ordinal }, soft = true) { target ->
@@ -2558,6 +2554,9 @@ fun ReaderScreen(
             standbyAvailability = standbyAvailability.takeIf { chapterRead == null && it.workId == manga.id && it.chapterId == chapter.id }
                 ?: dev.mangaflow.data.ReaderSourceStandbyAvailability(),
             nextChapterPreparation = upcomingPreparation,
+            onRetryNextManifest = onRetryNextManifest.takeIf {
+                prefetchTarget != null && nextChapterPages > 0 && chapterId == chapter.id
+            },
             onInspectingChange = { readerStatusInspecting = it },
             onOpenSources = if (alternativeSources.isEmpty()) null else ({
                 sourceTriggerAnchor = null
@@ -6096,30 +6095,35 @@ private fun ReaderPageNavigatorDialog(
                 }
                 if (desktop) jumpControl()
                 if (embedded) pageInformation()
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    MotionTabs(selected = if (numbersOnly) 1 else 0,
-                        labels = listOf("缩略图", "页码"), enabled = visible,
-                        tooltips = listOf("显示书页预览", "只看页码，暂停缩略图加载"),
-                        compact = true, controlHeight = 48.dp, fontSize = 12.sp,
-                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                        onSelect = { choice ->
-                            val compact = choice == 1
-                            if (compact != numbersOnly) {
-                                // Retain the first visible page as columns change. Neither
-                                // this nor the favorites filter changes reading progress.
-                                grid.requestScrollToItem(grid.firstVisibleItemIndex)
-                                onNumbersOnly(compact)
-                            }
-                        })
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val iconOnly = maxWidth < 246.dp * LocalDensity.current.fontScale
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        FittedChoiceTabs(selected = if (numbersOnly) 1 else 0,
+                            labels = listOf("缩略图", "页码"), enabled = visible,
+                            captions = listOf("显示书页预览", "只看页码，暂停缩略图加载"),
+                            height = 48.dp, fontSize = 12.sp,
+                            modifier = Modifier.weight(1f),
+                            choose = { choice ->
+                                val compact = choice == 1
+                                if (compact != numbersOnly) {
+                                    // Retain the first visible page as columns change. Neither
+                                    // this nor the favorites filter changes reading progress.
+                                    grid.requestScrollToItem(grid.firstVisibleItemIndex)
+                                    onNumbersOnly(compact)
+                                }
+                            })
 
-                    if (favorites.isNotEmpty()) TextButton(
-                        enabled = visible, onClick = { focusTarget = null; favoritesOnly = !favoritesOnly },
-                        modifier = Modifier.heightIn(min = 48.dp).semantics {
-                            contentDescription = if (favoritesOnly) "显示本章全部书页" else "只看本章收藏的 ${favorites.size} 页"
-                        }, contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) {
-                        Text(if (favoritesOnly) "全部页" else "收藏页 ${favorites.size}",
-                            style = MaterialTheme.typography.labelMedium)
+                        if (favorites.isNotEmpty()) TextButton(
+                            enabled = visible, onClick = { focusTarget = null; favoritesOnly = !favoritesOnly },
+                            modifier = Modifier.heightIn(min = 48.dp).semantics {
+                                contentDescription = if (favoritesOnly) "显示本章全部书页" else "只看本章收藏的 ${favorites.size} 页"
+                            }, contentPadding = PaddingValues(horizontal = 8.dp),
+                        ) {
+                            if (iconOnly) Icon(if (favoritesOnly) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                null, Modifier.size(19.dp))
+                            else Text(if (favoritesOnly) "全部页" else "收藏页 ${favorites.size}",
+                                style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
                 Box(Modifier.fillMaxWidth().weight(1f, fill = embedded)) {
@@ -6351,11 +6355,11 @@ private fun ReaderNavigatorPreview(
     }
 }
 
-private const val ReaderPageInputLimit = 48
+internal const val ReaderPageInputLimit = 48
 
 /** Accept the same page notation displayed by the reader and copied page counters.
  * Only use a pasted denominator when it matches this chapter. */
-private fun readerJumpIndex(input: String, pageCount: Int): Int? {
+internal fun readerJumpIndex(input: String, pageCount: Int): Int? {
     if (input.isBlank() || input.length > ReaderPageInputLimit || pageCount < 1) return null
     val text = dev.mangaflow.platform.normalizeNfkc(input).trim()
     val ordinal = when {
@@ -6372,7 +6376,7 @@ private fun readerJumpIndex(input: String, pageCount: Int): Int? {
     return ordinal?.takeIf { it in 1..pageCount }?.minus(1)
 }
 
-private data class ReaderJumpPress(val key: Key, val text: String, val destination: Int?)
+internal data class ReaderJumpPress(val key: Key, val text: String, val destination: Int?)
 
 @Composable
 private fun ReaderPageJump(

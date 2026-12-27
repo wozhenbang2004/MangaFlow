@@ -242,8 +242,14 @@ internal actual suspend fun galEntryProblem(context: PlatformContext, game: GalG
             }
             GalRunner.RENPY -> {
                 val version = inspectGalRenpyEdition(context, folder)
-                if (version == null || version != game.androidEdition?.renpyVersion)
-                    "Ren’Py 版本不匹配，请重新识别发行版" else null
+                val release = version?.let(galRenpyReleases::get)
+                when {
+                    release == null || version != game.androidEdition?.renpyVersion ->
+                        "Ren’Py 版本不匹配，请重新识别发行版"
+                    countGalRenpyArchives(context, release) != 2 ->
+                        "请在运行器管理中准备 Ren’Py $version 的本机组件"
+                    else -> null
+                }
             }
             GalRunner.LOCAL_HTML -> {
                 val release = inspectGalLocalHtml(context, folder)
@@ -258,17 +264,18 @@ internal actual suspend fun launchGalGame(
     context: PlatformContext,
     game: GalGame,
     runner: GalRunner,
+    request: GalLaunchRequest,
 ): GalLaunchResult {
     val target = if (runner == GalRunner.AUTO) resolveGalRunner(game) else runner
     if (target !in galRunnersForGame(game)) return unsupportedAndroidGalEntry()
     return when (target) {
-        GalRunner.ANDROID_APP -> launchAndroidGalApp(context, game)
-        GalRunner.PPSSPP -> launchGalPspGame(context, game)
-        GalRunner.KIRIKIRI_WEB -> launchGalgameWeb(context, game)
-        GalRunner.KIRIKIRI_NATIVE, GalRunner.ONS_NATIVE -> launchGalNative(context, game, target)
-        GalRunner.RENPY -> launchGalRenpy(context, game)
-        GalRunner.LOCAL_HTML -> launchGalLocalHtml(context, game)
-        GalRunner.ENGINEHOST, GalRunner.WINLATOR -> dispatchAndroidGalGame(context, game, target)
+        GalRunner.ANDROID_APP -> launchAndroidGalApp(context, game, request)
+        GalRunner.PPSSPP -> launchGalPspGame(context, game, request)
+        GalRunner.KIRIKIRI_WEB -> launchGalgameWeb(context, game, request)
+        GalRunner.KIRIKIRI_NATIVE, GalRunner.ONS_NATIVE -> launchGalNative(context, game, target, request)
+        GalRunner.RENPY -> launchGalRenpy(context, game, request)
+        GalRunner.LOCAL_HTML -> launchGalLocalHtml(context, game, request)
+        GalRunner.ENGINEHOST, GalRunner.WINLATOR -> dispatchAndroidGalGame(context, game, target, request)
         else -> unsupportedAndroidGalEntry()
     }
 }
@@ -276,14 +283,11 @@ internal actual suspend fun launchGalGame(
 private fun unsupportedAndroidGalEntry() = GalLaunchResult(GalLaunchStatus.INVALID_ENTRY,
     "找不到可在此设备运行的入口。请选择安卓版 APK、支持的游戏目录或本机 PSP 游戏文件。")
 
-internal suspend fun prepareAndroidGalEngineCore(context: PlatformContext, game: GalGame): GalLaunchResult =
-    dispatchAndroidGalGame(context, game, GalRunner.ENGINEHOST, installCore = true)
-
 private suspend fun dispatchAndroidGalGame(
     context: PlatformContext,
     game: GalGame,
     runner: GalRunner,
-    installCore: Boolean = false,
+    request: GalLaunchRequest,
 ): GalLaunchResult = withContext(Dispatchers.IO) {
     if (runner !in galRunnersForGame(game)) return@withContext unsupportedAndroidGalEntry()
     val intent = androidGalDispatchIntent(runner)
@@ -310,7 +314,7 @@ private suspend fun dispatchAndroidGalGame(
             return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "游戏目录缺少已确认的引擎文件，请重新选择目录。")
         }
         // Enginehost resolves the game, checks caller access, and verifies the signed core.
-        intent.putExtra("path", path.path).putExtra("autoinstallPlugin", installCore)
+        intent.putExtra("path", path.path).putExtra("autoinstallPlugin", request.prepareEngineCore)
     } else {
         validateGalWindowsLaunch(context, game, runner)?.let { reason ->
             return@withContext GalLaunchResult(GalLaunchStatus.SETUP_REQUIRED, reason)
@@ -329,7 +333,7 @@ private suspend fun dispatchAndroidGalGame(
             GalLaunchResult(GalLaunchStatus.SETUP_REQUIRED, "当前 $label 版本的外部启动入口不可用，请更新或检查运行器设置。")
         } else GalLaunchResult(GalLaunchStatus.RUNNER_MISSING, "请先安装支持外部启动的 $label。")
     }
-    withContext(Dispatchers.Main.immediate) {
+    request.dispatch {
         when {
             startRunner(context, intent) -> GalLaunchResult(GalLaunchStatus.HANDED_OFF, "已请求 $label 启动。首次使用请按运行器提示完成配置。")
             else -> GalLaunchResult(GalLaunchStatus.FAILED, "无法打开 $label，请检查运行器是否启用并重试。")

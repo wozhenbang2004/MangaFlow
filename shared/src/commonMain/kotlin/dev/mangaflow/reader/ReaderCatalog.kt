@@ -4,7 +4,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.stopScroll
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -26,7 +25,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -106,7 +104,8 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionTabContent
-import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.FittedChoiceTabs
+import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
@@ -373,13 +372,13 @@ internal fun ReaderChaptersDialog(
                     )
                     if (compactField) ReaderIcon(Icons.Rounded.ExpandLess, "收起章节搜索", interactive = visible, onClick = ::closeSearch)
                 }
-                if (groups.size > 1 && !searching && !inputShort) MotionTabs(
-                    selected = groups.indexOf(group), labels = groupLabels, enabled = visible, onSelect = {
+                if (groups.size > 1 && !searching && !inputShort) FittedChoiceTabs(
+                    selected = groups.indexOf(group), labels = groupLabels, enabled = visible, choose = {
                         locateCurrent = null
                         selectedGroup = groups[it]
                     },
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    compact = true, controlHeight = 48.dp, underline = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    height = 48.dp, treatment = MotionTabTreatment.Underline,
                     indicator = colors.onSurface.copy(alpha = .75f), fontSize = 12.sp,
                 )
                 if (!inputShort && (chapters.size > 1 || filtered)) Row(Modifier.fillMaxWidth(),

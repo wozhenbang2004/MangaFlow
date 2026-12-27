@@ -83,7 +83,8 @@ internal val NovelBookmark.location get() = NovelReadingLocation(book.key, volum
 // Some older records predate the provider's UUID. Never merge two known,
 // different editions just because the public book and chapter ids were reused.
 internal fun NovelBook.sameDownloadEdition(other: NovelBook): Boolean =
-    key == other.key && (remoteUuid.isBlank() || other.remoteUuid.isBlank() || remoteUuid == other.remoteUuid)
+    sourceId == other.sourceId && id == other.id &&
+        (remoteUuid.isBlank() || other.remoteUuid.isBlank() || remoteUuid == other.remoteUuid)
 
 internal fun NovelDownload.matches(point: NovelCheckpoint): Boolean =
     location == point.location && chapter.locator == point.chapter.locator && book.sameDownloadEdition(point.book)

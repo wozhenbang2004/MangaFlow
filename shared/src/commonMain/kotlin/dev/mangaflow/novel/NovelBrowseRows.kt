@@ -49,7 +49,22 @@ private class NovelFilteredRows(
 ) : AbstractList<List<NovelBook>>() {
     override val size get() = indicesInSource.size
     override fun get(index: Int) = source[indicesInSource[index]]
-    fun rowOf(key: NovelBookKey) = indicesInSource.binarySearch(source.novelRowOf(key)).let { if (it < 0) -1 else it }
+    fun rowOf(key: NovelBookKey): Int {
+        val target = source.novelRowOf(key)
+        if (target < 0) return -1
+        var low = 0
+        var high = indicesInSource.lastIndex
+        while (low <= high) {
+            val mid = low + (high - low) / 2
+            val row = indicesInSource[mid]
+            when {
+                row < target -> low = mid + 1
+                row > target -> high = mid - 1
+                else -> return mid
+            }
+        }
+        return -1
+    }
 }
 
 internal suspend fun filterNovelRows(

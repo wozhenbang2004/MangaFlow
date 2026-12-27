@@ -109,6 +109,7 @@ internal fun ReaderExperienceStatus(
     onInspectingChange: (Boolean) -> Unit,
     preparationUpdates: StateFlow<ReaderPreparationState>,
     nextChapterPreparation: ReaderNextChapterPreparation? = null,
+    onRetryNextManifest: ((ReaderNextChapterPreparation) -> Unit)? = null,
     standbyAvailability: ReaderSourceStandbyAvailability = ReaderSourceStandbyAvailability(),
     onOpenSources: (() -> Unit)? = null,
     onRetryStandby: ((String) -> Unit)? = null,
@@ -365,7 +366,9 @@ internal fun ReaderExperienceStatus(
                                     }
                                     nextChapterPreparation?.let { next ->
                                         NextWorkRow(next, counterWidths.workMaximum, expandedWork == ReaderWork.NEXT, bodyEnabled) { toggle(ReaderWork.NEXT) }
-                                        StatusReveal(expandedWork == ReaderWork.NEXT) { NextChapterDetails(next) }
+                                        StatusReveal(expandedWork == ReaderWork.NEXT) {
+                                            NextChapterDetails(next, bodyEnabled && expandedWork == ReaderWork.NEXT, onRetryNextManifest)
+                                        }
                                     }
                                     ReaderStatusDestination(Icons.Outlined.Tune, "预读设置", bodyEnabled) { pendingPolicy = true; close(false) }
                                     ReaderStatusDestination(Icons.Outlined.MoreHoriz, "更多阅读状态", bodyEnabled) { inspect(ReaderStatusSection.MORE) }
@@ -413,7 +416,9 @@ internal fun ReaderExperienceStatus(
                                     }
                                     nextChapterPreparation?.let { next ->
                                         NextWorkRow(next, counterWidths.workMaximum, expandedWork == ReaderWork.NEXT, bodyEnabled) { toggle(ReaderWork.NEXT) }
-                                        StatusReveal(expandedWork == ReaderWork.NEXT) { NextChapterDetails(next) }
+                                        StatusReveal(expandedWork == ReaderWork.NEXT) {
+                                            NextChapterDetails(next, bodyEnabled && expandedWork == ReaderWork.NEXT, onRetryNextManifest)
+                                        }
                                     }
                                 }
                                 ReaderStatusSection.SOURCES -> {
@@ -1429,7 +1434,8 @@ private fun StandbyDetails(row: ReaderSourceStandby, reserve: String, expanded: 
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-private fun NextChapterDetails(next: ReaderNextChapterPreparation) {
+private fun NextChapterDetails(next: ReaderNextChapterPreparation, enabled: Boolean,
+    retry: ((ReaderNextChapterPreparation) -> Unit)?) {
     val status = mangaStatusColors()
     val failed = next.failedPages > 0 || next.phase == ReaderNextChapterPreparationPhase.FAILED
     val active = next.manifestActive || next.activePages > 0
@@ -1476,6 +1482,11 @@ private fun NextChapterDetails(next: ReaderNextChapterPreparation) {
         StatusExplanation("下一话从跨页打开。按当前上限先准备续读页，另一页在打开时读取。", error = false)
     }
     next.reason?.let { StatusExplanation(it, error = next.phase == ReaderNextChapterPreparationPhase.FAILED) }
+    if (next.canRetryManifest && retry != null) androidx.compose.runtime.key(next.attemptId, next.chapterId) {
+        MotionTextButton(onClick = { retry(next) }, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text("重新准备下一话目录")
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

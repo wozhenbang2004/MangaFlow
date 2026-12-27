@@ -46,11 +46,13 @@ internal actual suspend fun galManagedFiles(context: PlatformContext, visibleGam
 internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory =
     withContext(Dispatchers.IO) { desktopGalSnapshots(context, gameId).list() }
 
-internal actual suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup =
+internal actual suspend fun createGalSaveBackup(
+    context: PlatformContext, game: GalGame, processExitCode: Int?,
+): GalSaveBackup =
     withContext(Dispatchers.IO) {
         val source = desktopGalSaveFolder(context, game)
         desktopGalSnapshots(context, game.id).create(preRestore = false, edition = game.saveEdition(),
-            localBinding = game.saveBinding()) { copyDesktopSave(source, it) }
+            localBinding = game.saveBinding(), processExitCode = processExitCode) { copyDesktopSave(source, it) }
     }
 
 internal actual suspend fun compareGalSaveBackup(

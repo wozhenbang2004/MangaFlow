@@ -18,6 +18,7 @@ import kotlinx.datetime.TimeZone
 internal class GalRunningSession(
     val elapsedMillis: () -> Long,
     val completion: Deferred<Long>,
+    val exitCode: () -> Int? = { null },
     val display: (@Composable (title: String, onRelease: () -> Unit) -> Unit)? = null,
 ) {
     val openedAt = wallTimeMillis()
@@ -59,6 +60,8 @@ internal data class GalSaveBackup(
     val edition: GalSaveEdition? = null,
     // Like the cloud receipt, this binding stays in the local version record only.
     val localBinding: String? = null,
+    // Only a confirmed Windows process exit has a code. Never derive one from a timeout.
+    val processExitCode: Int? = null,
 )
 
 /** A portable hint for comparing saves, never a launch instruction or proof of compatibility.
@@ -129,7 +132,9 @@ internal expect fun rememberGalBackupImportPicker(onResult: (String?) -> Unit): 
 internal expect suspend fun prepareGalSaveFolder(context: PlatformContext, game: GalGame, uri: String): String
 internal expect suspend fun galSaveRecoveryWarning(context: PlatformContext, game: GalGame): String?
 internal expect suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory
-internal expect suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup
+internal expect suspend fun createGalSaveBackup(
+    context: PlatformContext, game: GalGame, processExitCode: Int? = null,
+): GalSaveBackup
 internal expect suspend fun compareGalSaveBackup(context: PlatformContext, game: GalGame, confirmed: GalSaveBackup): GalRestoreReview
 internal expect suspend fun restoreGalSaveBackup(
     context: PlatformContext, game: GalGame, confirmed: GalSaveBackup, review: GalRestoreReview,

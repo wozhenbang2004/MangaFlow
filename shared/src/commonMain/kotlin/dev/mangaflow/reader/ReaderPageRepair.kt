@@ -94,6 +94,9 @@ internal data class ReaderRepairState(
     val busy: Boolean = false,
     val reason: String? = null,
     val switchReady: ReaderPageReplacement? = null,
+    val nextFailure: Int? = null,
+    val lastConfirmed: Int? = null,
+    val undoing: Int? = null,
 )
 
 internal data class ReaderRepairRenderContext(
@@ -130,6 +133,7 @@ internal class ReaderPageRepairController(
     private val primaryEnvironment = environment(chapter.sourceId, primaryOwner, chapter.id, primaryHeaders).orEmpty()
     private val failureWindow = ReaderSourceFailureWindow()
     private val attempted = mutableSetOf<Int>()
+    private val manuallyRepaired = mutableSetOf<Int>()
     private val leases = mutableMapOf<Int, () -> Unit>()
     private val mutableState = MutableStateFlow(ReaderRepairState())
     val state = mutableState.asStateFlow()
@@ -138,7 +142,7 @@ internal class ReaderPageRepairController(
     private var lastSwitchAt: Long? = null
     private var closed = false
     private val foreground = MutableStateFlow(true)
-    private val saving get() = mutableState.value.selection?.phase == ReaderRepairPhase.SAVING
+    private val saving get() = mutableState.value.let { it.selection?.phase == ReaderRepairPhase.SAVING || it.undoing != null }
     private var selectionLease: (() -> Unit)? = null
 
     fun updatePresentation(updated: Chapter, width: Int, height: Int) {
@@ -185,16 +189,25 @@ internal class ReaderPageRepairController(
             })
     }
     fun suspendAutomatic() {
-        if (closed || mutableState.value.selection != null) return
+        if (closed || saving || mutableState.value.selection != null) return
         revision++; job?.cancel(); job = null; attempted.clear()
         mutableState.value = mutableState.value.copy(busy = false, switchReady = null)
     }
     fun succeeded(index: Int) {
         failureWindow.succeeded(index); attempted.remove(index)
+        val current = mutableState.value
+        if (current.nextFailure == index && current.selection != null)
+            mutableState.value = current.copy(nextFailure = failureWindow.nextFailure(current.selection.primaryIndex, current.replacements.keys))
         if (mutableState.value.switchReady?.alignment?.primaryIndex == index)
             mutableState.value = mutableState.value.copy(switchReady = null)
     }
-    fun failed(index: Int) { if (index in primaryPages.indices) failureWindow.failed(index) }
+    fun failed(index: Int) {
+        if (index !in primaryPages.indices) return
+        failureWindow.failed(index)
+        val current = mutableState.value
+        if (current.selection != null && current.nextFailure == null && index != current.selection.primaryIndex &&
+            index !in current.replacements) mutableState.value = current.copy(nextFailure = index)
+    }
     fun primaryResource(index: Int, native: Page, resource: Page) {
         if (valid() && primaryPages.getOrNull(index) == native && mutableState.value.primaryReferences[index] != resource)
             mutableState.value = mutableState.value.copy(primaryReferences = mutableState.value.primaryReferences + (index to resource))
@@ -244,9 +257,10 @@ internal class ReaderPageRepairController(
         val current = mutableState.value
         val stale = invalid.filter { observed[it] === current.replacements[it] }
         if (stale.isNotEmpty()) {
-            stale.forEach { leases.remove(it)?.invoke(); attempted.remove(it) }
+            stale.forEach { leases.remove(it)?.invoke(); attempted.remove(it); manuallyRepaired.remove(it) }
             mutableState.value = current.copy(replacements = current.replacements - stale,
                 switchReady = current.switchReady?.takeUnless { it.alignment.primaryIndex in stale },
+                lastConfirmed = current.lastConfirmed?.takeUnless { it in stale },
                 reason = "备用版本已更新，已恢复原页，请重新对齐")
         }
     }
@@ -375,7 +389,7 @@ internal class ReaderPageRepairController(
     fun select(index: Int, variant: ChapterVariant) = select(index, variant, forceRefresh = false, preferredTarget = null)
 
     private fun select(index: Int, variant: ChapterVariant, forceRefresh: Boolean,
-        preferredTarget: Int?, requiredTargetEnvironment: String? = null) {
+        preferredTarget: Int?, requiredTargetEnvironment: String? = null, lastConfirmed: Int? = null) {
         if (saving || !valid() || index !in primaryPages.indices || chapter.variants.none { it.storageId == variant.storageId }) return
         val generation = ++revision
         job?.cancel()
@@ -389,7 +403,9 @@ internal class ReaderPageRepairController(
                 ?.let { PendingReaderRepairTarget(target, it) }
         }
         mutableState.value = mutableState.value.copy(
-            selection = ReaderRepairSelection(index, variant, pendingTarget = pending), busy = false, reason = null)
+            selection = ReaderRepairSelection(index, variant, pendingTarget = pending), busy = false, reason = null,
+            nextFailure = failureWindow.nextFailure(index, mutableState.value.replacements.keys), switchReady = null,
+            lastConfirmed = lastConfirmed ?: mutableState.value.takeIf { it.selection?.primaryIndex == index }?.lastConfirmed)
         job = scope.launch {
             try {
                 val nearby = withContext(Dispatchers.IO) { store.readNearby(workId, chapter.id, index) }
@@ -486,10 +502,11 @@ internal class ReaderPageRepairController(
     }
 
     /** The user confirms only this artwork pair. Neighbouring page numbers are never inferred. */
-    fun confirm(selection: ReaderRepairSelection) {
+    fun confirm(selection: ReaderRepairSelection, reviewNext: Int? = null) {
         if (mutableState.value.selection !== selection) return
+        if (reviewNext != null && mutableState.value.nextFailure != reviewNext) return
         val prepared = selection.preview ?: return
-        if (selection.phase != ReaderRepairPhase.READY || !valid()) return
+        if (saving || selection.phase != ReaderRepairPhase.READY || !valid()) return
         val generation = ++revision
         job?.cancel()
         mutableState.value = mutableState.value.copy(selection = selection.copy(phase = ReaderRepairPhase.SAVING))
@@ -519,38 +536,58 @@ internal class ReaderPageRepairController(
                 if (!ownsCommit(generation)) return@launch
                 applyReplacement(selection.primaryIndex, ReaderPageReplacement(saved, selection.variant,
                     selection.pages[selection.targetIndex], selection.headers, prepared.page))
+                manuallyRepaired += selection.primaryIndex
                 selectionLease?.invoke(); selectionLease = null
-                mutableState.value = mutableState.value.copy(selection = null, reason = null)
+                mutableState.value = mutableState.value.copy(selection = null, reason = null, nextFailure = null, lastConfirmed = null)
+                // Never silently advance to a different page. The exact offered failure must
+                // still be outstanding after the disk write. A new pair needs a fresh review.
+                if (reviewNext != null && reviewNext != selection.primaryIndex && failureWindow.isFailed(reviewNext) &&
+                    reviewNext !in mutableState.value.replacements && foreground.value) {
+                    job = null
+                    select(reviewNext, selection.variant, forceRefresh = false, preferredTarget = null,
+                        lastConfirmed = selection.primaryIndex)
+                    if (mutableState.value.selection != null) return@launch
+                }
                 onManualResult(ReaderCommandReceipt(ReaderCommandKind.REPAIR,
                     "已替换第 ${selection.primaryIndex + 1} 页 · ${selection.variant.sourceName.ifBlank { selection.variant.sourceId }}"))
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) {
+            } catch (cancel: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (ownsCommit(generation)) selectionFailure(generation, "保存中断，请重试并核对当前记录", false)
+            } catch (failure: Exception) {
                 if (ownsCommit(generation)) selectionFailure(generation, failure.message ?: "对齐未能保存", false)
             }
         }
     }
 
     fun undo(index: Int) {
-        if (saving) return
-        val replacement = mutableState.value.replacements[index] ?: return
+        if (saving || !valid()) return
+        val before = mutableState.value
+        if (before.selection != null && before.selection.primaryIndex != index) return
+        val replacement = before.replacements[index] ?: return
         val generation = ++revision
         job?.cancel()
+        // Protect the same compare-and-remove operation while a dialog is present and
+        // when undo came directly from the page. No automatic switch may race it.
+        mutableState.value = before.copy(undoing = index, busy = true, switchReady = null, reason = null)
         job = scope.launch {
             try {
                 check(withContext(Dispatchers.IO) { store.remove(replacement.alignment) }) { "对齐已被更新，请重新打开。" }
-                if (generation != revision || !valid()) return@launch
+                if (!ownsCommit(generation)) return@launch
                 leases.remove(index)?.invoke()
-                mutableState.value = mutableState.value.copy(replacements = mutableState.value.replacements - index,
-                    selection = null, switchReady = null, reason = null)
-                onManualResult(ReaderCommandReceipt(ReaderCommandKind.REPAIR, "已撤回第 ${index + 1} 页的替换"))
+                manuallyRepaired.remove(index)
                 attempted.remove(index)
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) {
-                if (generation == revision && valid()) {
-                    val reason = failure.message ?: "暂未撤回本页替换"
-                    mutableState.value = mutableState.value.copy(reason = reason)
-                    if (mutableState.value.selection == null) onManualResult(ReaderCommandReceipt(ReaderCommandKind.ISSUE, reason))
-                }
+                val current = mutableState.value
+                mutableState.value = current.copy(replacements = current.replacements - index, undoing = null, busy = false,
+                    selection = null, switchReady = null, reason = null, nextFailure = null, lastConfirmed = null)
+                onManualResult(ReaderCommandReceipt(ReaderCommandKind.REPAIR, "已撤回第 ${index + 1} 页的替换"))
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (!ownsCommit(generation)) return@launch
+                val reason = if (failure is CancellationException) "撤回中断，请重新核对本页" else failure.message ?: "暂未撤回本页替换"
+                val current = mutableState.value
+                mutableState.value = current.copy(undoing = null, busy = false, reason = reason,
+                    selection = current.selection?.copy(phase = ReaderRepairPhase.ERROR, reason = reason))
+                if (current.selection == null) onManualResult(ReaderCommandReceipt(ReaderCommandKind.ISSUE, reason))
             }
         }
     }
@@ -569,7 +606,7 @@ internal class ReaderPageRepairController(
     }
     private fun offerSwitch(index: Int, replacement: ReaderPageReplacement) {
         val config = policy.state.value.recovery
-        if (!failureWindow.shouldSwitch(index, config)) return
+        if (index in manuallyRepaired || !failureWindow.shouldSwitch(index, config)) return
         if (lastSwitchAt?.let { monotonicTimeMillis() - it < config.switchCooldownSeconds.coerceAtLeast(0).toLong() * 1000L } == true) return
         mutableState.value = mutableState.value.copy(switchReady = replacement)
     }

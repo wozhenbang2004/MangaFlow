@@ -2,13 +2,14 @@ package dev.mangaflow.novel
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,7 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -32,7 +32,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -41,6 +40,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
@@ -89,6 +90,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import dev.mangaflow.ui.CompactSearchResumeButton
+import dev.mangaflow.ui.FittedChoiceTabs
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
@@ -203,6 +205,7 @@ private data class NovelDirectoryJump(val volume: String, val chapterId: String?
 private fun String.dockTitle(): String =
     if (length <= 48) this else take(48).trimEnd { it.isHighSurrogate() || it.isWhitespace() } + "…"
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NovelDetailPane(
     detail: NovelDetail,
@@ -684,8 +687,8 @@ internal fun NovelDetailPane(
                     controls()
                 }
             }
-            if (wrap) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+            if (wrap) FlowRow(Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End, itemVerticalAlignment = Alignment.CenterVertically) {
                 controls()
             }
             if (volumes.size > 1) NovelDetailVolumes(volumes, activeVolume?.id, checkpoint?.volumeId, active,
@@ -1179,46 +1182,56 @@ private fun NovelDetailVolumes(
     volumes: List<NovelVolume>, activeId: String?, resumeId: String?, active: Boolean,
     onSelect: (String) -> Unit, onAll: () -> Unit,
 ) {
-    val selected = volumes.indexOfFirst { it.id == activeId }
-    val rail = rememberLazyListState(selected.coerceAtLeast(0))
-    val motion = LocalMotionEnabled.current
+    val selected = remember(volumes, activeId) { volumes.indexOfFirst { it.id == activeId } }
     val colors = MaterialTheme.colorScheme
-    LaunchedEffect(rail, selected, activeId, motion) {
-        if (selected < 0) return@LaunchedEffect
-        val bounds = rail.layoutInfo
-        val visible = bounds.visibleItemsInfo.any { it.key == activeId &&
-            it.offset >= bounds.viewportStartOffset && it.offset + it.size <= bounds.viewportEndOffset }
-        if (!visible) {
-            if (motion && bounds.visibleItemsInfo.isNotEmpty()) rail.animateScrollToItem(selected)
-            else rail.scrollToItem(selected)
-        }
-    }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        BoxWithConstraints(Modifier.weight(1f)) {
-            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val share = (maxWidth - 4.dp * (volumes.size - 1)) / volumes.size.coerceAtLeast(1)
-            val fit = share >= 76.dp * scale
-            val limit = if (fit) minOf(180.dp * scale, share) else 180.dp * scale
-            LazyRow(Modifier.fillMaxWidth(), state = rail, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                itemsIndexed(volumes, key = { _, volume -> volume.id }) { index, volume ->
-                    val chosen = volume.id == activeId
-                    val interaction = remember { MutableInteractionSource() }
-                    Row(Modifier.widthIn(min = 44.dp, max = limit).heightIn(min = 46.dp)
-                        .selectable(chosen, interactionSource = interaction, indication = null, enabled = active,
-                            role = Role.Tab, onClick = { onSelect(volume.id) })
-                        .motionPress(interaction, enabled = active).padding(vertical = 5.dp)
-                        .background(if (chosen) colors.primary.copy(alpha = .13f) else Color.Transparent, RoundedCornerShape(12.dp))
-                        .padding(horizontal = if (fit && share < 112.dp * scale) 7.dp else 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (volume.id == resumeId) Icon(Icons.Filled.Bookmark, "上次阅读的分卷", Modifier.size(14.dp), tint = colors.primary)
-                        Text(volume.title.ifBlank { "第 ${index + 1} 卷" }, color = if (chosen) colors.primary else DetailSecondary,
-                            style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
-                    }
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val all = "全部 ${volumes.size} 卷"
+    fun name(index: Int) = volumes[index].title.ifBlank { "第 ${index + 1} 卷" }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // A long catalogue has a searchable picker of its own. Keep its current
+        // volume and both neighbours reachable without clipping a row of tabs.
+        val inline = volumes.size in 2..6 && maxWidth >= 44.dp + 116.dp * scale * volumes.size &&
+            volumes.indices.all { name(it).length <= 6 }
+        val neighbours = !inline && selected >= 0 && maxWidth >= 88.dp + 116.dp * scale
+        val showOrdinal = maxWidth >= 88.dp + 224.dp * scale
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (inline) {
+                val labels = volumes.indices.map { name(it) }
+                FittedChoiceTabs(labels, selected, { onSelect(volumes[it].id) }, active, Modifier.weight(1f),
+                    captions = labels.mapIndexed { index, title ->
+                        if (volumes[index].id == resumeId) "$title · 上次阅读的分卷" else title
+                    }, symbol = { index ->
+                        if (volumes[index].id == resumeId) Icon(Icons.Filled.Bookmark, "上次阅读的分卷",
+                            Modifier.size(14.dp), tint = colors.primary)
+                    })
+                DetailAction(Icons.Outlined.ExpandMore, all, enabled = active, onClick = onAll)
+            } else {
+                if (neighbours) DetailAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                    if (selected > 0) "上一卷 · " + name(selected - 1) else "上一卷",
+                    enabled = active && selected > 0) {
+                    volumes.getOrNull(selected - 1)?.let { onSelect(it.id) }
+                }
+                val title = if (selected < 0) all else name(selected)
+                MotionTextButton(onClick = onAll, enabled = active,
+                    modifier = Modifier.weight(1f).heightIn(min = 46.dp).semantics {
+                        stateDescription = if (selected < 0) all else "当前第 ${selected + 1} 卷，共 ${volumes.size} 卷，查看全部分卷"
+                    }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    if (selected >= 0 && activeId == resumeId) Icon(Icons.Filled.Bookmark, "上次阅读的分卷",
+                        Modifier.size(14.dp), tint = colors.primary)
+                    Text(title, Modifier.weight(1f, fill = false).padding(horizontal = 4.dp),
+                        style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (showOrdinal && selected >= 0) Text("${selected + 1} / ${volumes.size}", color = DetailSecondary,
+                        style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
+                }
+                if (neighbours) DetailAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    if (selected < volumes.lastIndex) "下一卷 · " + name(selected + 1) else "下一卷",
+                    enabled = active && selected < volumes.lastIndex) {
+                    volumes.getOrNull(selected + 1)?.let { onSelect(it.id) }
                 }
             }
         }
-        DetailAction(Icons.Outlined.ExpandMore, "全部 ${volumes.size} 卷", enabled = active, onClick = onAll)
     }
 }
 
@@ -1337,10 +1350,10 @@ internal fun NovelBookSourceSheet(
         ) {
             items(sources, key = { it.key.homeResumeKey() }) { source ->
                 val selected = source.key == currentEdition
-                val point = progress[source.key]?.takeIf {
-                    source.acceptsEditionPosition(it) && book.compatibleWith(it.book)
-                }
                 val display = if (selected) book else source
+                val point = progress[source.key]?.takeIf {
+                    source.acceptsEditionPosition(it) && display.sameDownloadEdition(it.book) && book.compatibleWith(it.book)
+                }
                 val group = sameSource[source.sourceId].orEmpty()
                 val site = sourceLabel(source.sourceId)
                 val title = if (group.size < 2) site else "$site · ${group.indexOf(source) + 1}/${group.size}"
@@ -1415,8 +1428,9 @@ private fun NovelEditionConfirmation(
     val action = review.intent
     val destination = if (action is NovelEditionIntent.Locate) action.match.detail.book else action.edition
     val colors = MaterialTheme.colorScheme
-    val recent = review.baseline?.recent ?: review.position
-    val recorded = review.baseline?.chapter
+    val lastVisit = review.baseline?.recent ?: review.position
+    val recent = lastVisit?.takeIf { destination.acceptsEditionPosition(it) }
+    val recorded = review.baseline?.chapter?.takeIf { destination.acceptsEditionPosition(it) }
     val details = when (action) {
         is NovelEditionIntent.Locate -> "只在目标目录定位，不打开正文。两版进度各自保留。"
         is NovelEditionIntent.Resume -> "从这个版本自己的记录继续。翻页、滚动或朗读后才更新它的进度。"
@@ -1456,7 +1470,8 @@ private fun NovelEditionConfirmation(
                 } else null
                 Text(listOfNotNull("目标版上次阅读", recentVolume, recent.chapterPosition()).joinToString(" · "),
                     style = MaterialTheme.typography.bodyMedium)
-            } else Text("目标版暂无可续读记录", style = MaterialTheme.typography.bodyMedium)
+            } else Text(if (lastVisit == null) "目标版暂无可续读记录" else "目标版记录与当前资料不符，请在目录中核对。",
+                style = MaterialTheme.typography.bodyMedium)
             if (recorded != null && recorded != recent) Text("目标章节另有记录 · " + recorded.chapterPosition(),
                 style = MaterialTheme.typography.bodySmall, color = DetailSecondary)
             if (action is NovelEditionIntent.Locate && listOfNotNull(recent, recorded).any {

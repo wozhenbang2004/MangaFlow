@@ -39,6 +39,21 @@ private val demoHost = setOf("raw.githubusercontent.com")
 private val renpyHosts = setOf("www.renpy.org", "renpy.org")
 private val digestPattern = Regex("[a-f0-9]{64}")
 
+internal const val GAL_RENPY_WEB_LIMIT = 100L * 1024 * 1024
+internal const val GAL_RENPY_SDK_LIMIT = 250L * 1024 * 1024
+internal class GalCoreOffline : IllegalStateException("未联网，本机缺少通过校验的运行组件。联网后可手动重试。")
+
+// This lightweight inventory runs for a whole page of games, often sharing a release.
+// Only the launch/setup path can certify the contents of each archive by its digest.
+internal fun countGalRenpyArchives(context: PlatformContext, release: GalRenpyRelease): Int {
+    val root = File(context.noBackupFilesDir, "galgame-core-archives")
+    fun present(hash: String, limit: Long): Int {
+        val file = File(root, "$hash.zip")
+        return if (file.isFile && file.length() in 1L..limit) 1 else 0
+    }
+    return present(release.webSha256, GAL_RENPY_WEB_LIMIT) + present(release.sdkSha256, GAL_RENPY_SDK_LIMIT)
+}
+
 internal suspend fun verifiedGalUpstreamArchive(
     context: PlatformContext,
     url: String,
@@ -74,6 +89,7 @@ internal suspend fun verifiedGalUpstreamArchive(
             onProgress(1f)
             return@withLock cache
         }
+        if (galOffline(context)) throw GalCoreOffline()
         // A process kill can leave this unpublished part. The same digest is serialized.
         val staging = File(root, "$sha256.part")
         try {
@@ -115,7 +131,9 @@ private suspend fun downloadGalCoreArchive(
                     if (response.code in listOf(301, 302, 303, 307, 308)) {
                         response.header("Location")?.let(address::resolve) ?: error("运行核心下载缺少有效跳转地址。")
                     } else {
-                        check(response.isSuccessful) { "无法取得固定版本的核心（HTTP ${response.code}）。" }
+                        check(response.code == 200 && response.header("Content-Range") == null) {
+                            "无法取得完整的核心（HTTP ${response.code}）。"
+                        }
                         receiveArchive(response.body, staging, sha256, maximumBytes, progress)
                         null
                     }

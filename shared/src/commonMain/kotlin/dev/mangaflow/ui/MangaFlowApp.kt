@@ -2935,6 +2935,7 @@ private fun MangaFlowContent(
                                 onConfirmedCloudChapter = model::onConfirmedCloudChapter,
                                 onReadingProgress = model::onMangaReadingProgress,
                                 onNearChapterEnd = model::prefetchNextChapter,
+                                onRetryNextManifest = model::retryNextChapterManifest,
                                 chaptersLoading = current.session.chaptersLoading,
                                 chaptersError = current.session.chaptersError,
                                 onRetryChapters = model::retryReadingChapters,

@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -39,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.AndroidLandscapeSystemBars
@@ -83,11 +86,15 @@ class GalRenpyActivity : ComponentActivity() {
                 var status by remember { mutableStateOf("核对官方运行时") }
                 var fraction by remember { mutableStateOf<Float?>(null) }
                 var error by remember { mutableStateOf<String?>(null) }
+                var connectionIssue by remember { mutableStateOf(false) }
                 var prepared by remember { mutableStateOf<GalRenpyWeb?>(null) }
                 var ready by remember { mutableStateOf(false) }
                 LaunchedEffect(attempt) {
                     val current = attempt
+                    var preparingCore = false
                     error = null
+                    connectionIssue = false
+                    status = "核对官方运行时"
                     fraction = null
                     ready = false
                     try {
@@ -95,12 +102,15 @@ class GalRenpyActivity : ComponentActivity() {
                             status = "核对作品目录与 Ren’Py 版本"
                             recheckGalRenpyGame(applicationContext, it, release)
                         }
+                        preparingCore = true
+                        status = "准备 Ren’Py ${release.version} 运行组件"
                         val core = prepareGalRenpyCore(applicationContext, release) { message, progress ->
-                            main.post { if (current == attempt && !closing && prepared == null && !ready) {
+                            main.post { if (current == attempt && preparingCore && !isFinishing && !closing && error == null) {
                                 status = message
                                 fraction = progress
                             } }
                         }
+                        preparingCore = false
                         if (game != null) {
                             require(gameId.isNotBlank()) { "缺少作品标识。" }
                             status = "读取游戏脚本与素材"
@@ -126,7 +136,13 @@ class GalRenpyActivity : ComponentActivity() {
                         }
                     } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) {
                         releaseSession("游戏尚未产生存档回执")
-                        error = failure.message?.take(180) ?: "无法载入 Ren’Py。"
+                        connectionIssue = preparingCore && (failure is GalCoreOffline || failure.galConnectionFailure())
+                        error = when {
+                            failure is GalCoreOffline -> failure.galRuntimeMessage("请联网后重试。")
+                            connectionIssue -> "未能连接官方运行组件来源，请检查网络后重试。"
+                            failure is SecurityException -> "游戏目录访问受限，请重新选择目录并授权。"
+                            else -> failure.galRuntimeMessage("无法载入 Ren’Py。请核对发行版、目录权限与本机空间。")
+                        }
                     }
                 }
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding()) {
@@ -174,13 +190,20 @@ class GalRenpyActivity : ComponentActivity() {
                             runCatching { view.stopLoading(); view.destroy() }
                         })
                     } else Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(error ?: status, style = MaterialTheme.typography.titleMedium)
-                            if (error == null && !ready) fraction?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
-                                ?: LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (error == null && !ready && fraction == null) GalLoadingLine(status)
+                            else Text(error ?: status, style = MaterialTheme.typography.titleMedium)
+                            if (error == null && !ready) fraction?.let {
+                                LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth())
+                            }
                             if (ready || error == null) Text("存档按作品内容和 Ren’Py 版本独立保留。重新选择相同发行版可恢复进度。",
                                 style = MaterialTheme.typography.bodySmall)
+                            if (connectionIssue && error != null) CompositionLocalProvider(LocalMangaContext provides this@GalRenpyActivity) {
+                                RecoveryHint(active = true)
+                            }
                             if (error != null) MotionTextButton(onClick = {
+                                if (error == null || isFinishing || closing) return@MotionTextButton
+                                error = null
                                 prepared = null
                                 releaseSession("重试前未取得存档回执")
                                 attempt++

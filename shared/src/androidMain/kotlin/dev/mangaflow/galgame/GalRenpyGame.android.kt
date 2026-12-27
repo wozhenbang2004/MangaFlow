@@ -155,28 +155,30 @@ internal fun openGalRenpySetup(context: PlatformContext, version: String): Boole
     return startRunner(context, Intent(context, GalRenpyActivity::class.java).putExtra(GAL_RENPY_VERSION, version))
 }
 
-internal suspend fun launchGalRenpy(context: PlatformContext, game: GalGame): GalLaunchResult {
+internal suspend fun launchGalRenpy(
+    context: PlatformContext, game: GalGame, request: GalLaunchRequest,
+): GalLaunchResult {
     val version = game.androidEdition?.renpyVersion
     val folder = game.folderUri
     if (version == null || version !in galRenpyReleases || folder.isNullOrBlank()) return GalLaunchResult(
         GalLaunchStatus.INVALID_ENTRY, "请选择可匹配官方 Ren’Py 版本的游戏目录。")
     if (WebView.getCurrentWebViewPackage() == null) return GalLaunchResult(
         GalLaunchStatus.RUNNER_MISSING, "请启用 Android System WebView 后再运行。")
-    val opened = withContext(Dispatchers.Main.immediate) {
-        startRunner(context, Intent(context, GalRenpyActivity::class.java)
+    return request.dispatch {
+        val opened = startRunner(context, Intent(context, GalRenpyActivity::class.java)
             .putExtra(GAL_RENPY_VERSION, version).putExtra(GAL_RENPY_FOLDER, folder)
             .putExtra(GAL_RENPY_GAME, game.id).putExtra(GAL_RENPY_TITLE, game.title.take(150)))
-    }
-    return if (opened) GalLaunchResult(GalLaunchStatus.OPENING, "正在应用内准备 Ren’Py $version。")
+        if (opened) GalLaunchResult(GalLaunchStatus.OPENING, "正在应用内准备 Ren’Py $version。")
         else GalLaunchResult(GalLaunchStatus.FAILED, "无法打开内置 Ren’Py 播放器。")
+    }
 }
 
 internal suspend fun prepareGalRenpyCore(context: PlatformContext, release: GalRenpyRelease,
     progress: (String, Float?) -> Unit): GalRenpyCore = withContext(Dispatchers.IO) {
-    val web = verifiedGalUpstreamArchive(context, release.url("web"), release.webSha256, 100L * MIB) {
+    val web = verifiedGalUpstreamArchive(context, release.url("web"), release.webSha256, GAL_RENPY_WEB_LIMIT) {
         progress("准备 Ren’Py ${release.version} 网页运行时", it)
     }
-    val sdk = verifiedGalUpstreamArchive(context, release.url("sdk"), release.sdkSha256, 250L * MIB) {
+    val sdk = verifiedGalUpstreamArchive(context, release.url("sdk"), release.sdkSha256, GAL_RENPY_SDK_LIMIT) {
         progress("准备同版 Python 脚本与引擎资源", it)
     }
     GalRenpyCore(release, web, sdk)

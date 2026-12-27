@@ -6,11 +6,13 @@ import dev.mangaflow.novel.NovelDocument
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.ui.platform.showPlatformMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 internal fun interface NovelVoice {
     suspend fun speak(text: String, onStarted: () -> Unit)
@@ -22,7 +24,8 @@ private fun novelVoiceLanguage(document: NovelDocument, index: Int): String {
     var han = 0
     var latin = 0
     var kana = 0
-    for (block in document.blocks.asSequence().drop(index).take(12)) {
+    for (offset in 0 until 12) {
+        val block = document.blocks.getOrNull(index + offset) ?: break
         if (block !is NovelBlock.Text) continue
         for (char in block.text.take(192)) when (char) {
             in '一'..'鿿' -> han++
@@ -48,11 +51,42 @@ private val novelVoiceGate = Mutex()
 
 internal class NovelSentence(val block: Int, val start: Int, val end: Int)
 
+private class SentenceSteps(val heard: NovelSentence, val previous: NovelSentence?, val next: NovelSentence?)
+
+// Use the voice's actual segmentation, including the bounded chunks of a very
+// long paragraph. Only a fresh start inside a paragraph needs a backward lookup.
+private suspend fun NovelDocument.adjacentSentence(from: NovelSentence, backwards: Boolean): NovelSentence? {
+    val context = currentCoroutineContext()
+    val indices = if (backwards) from.block downTo 0 else from.block..blocks.lastIndex
+    for (index in indices) {
+        context.ensureActive()
+        val text = (blocks[index] as? NovelBlock.Text)?.text ?: continue
+        val boundary = if (backwards && index == from.block) from.start else text.length
+        var start = if (!backwards && index == from.block) from.end else 0
+        var last = -1
+        while (start < boundary) {
+            context.ensureActive()
+            val end = sentenceEnd(text, start)
+            if ((start until end).any { !text[it].isWhitespace() }) {
+                if (!backwards) return NovelSentence(index, start, end)
+                last = start
+            }
+            start = end
+        }
+        if (last >= 0) return NovelSentence(index, last, sentenceEnd(text, last))
+    }
+    return null
+}
+
 internal class NovelSpeech(initialSpeed: Int) {
     private var sessionJob: Job? = null
     private var endNarration: (() -> Unit)? = null
     private var request by mutableStateOf<NarrationRequest?>(null)
     private var position: NarrationRequest? = null
+    private var priorUtterance: NovelSentence? = null
+    private var steps by mutableStateOf<SentenceSteps?>(null)
+    val hasPrevious get() = steps?.previous != null
+    val hasNext get() = steps?.next != null
     var speed by mutableIntStateOf(initialSpeed.coerceIn(-1, 2))
         private set
     val playing get() = request != null
@@ -75,10 +109,24 @@ internal class NovelSpeech(initialSpeed: Int) {
     fun changeRate() {
         speed = if (speed == 2) -1 else speed + 1
         request?.let { active ->
-            endNarration?.invoke()
             val resume = position?.takeIf { it.revision == active.revision } ?: active
+            val previous = priorUtterance
+            pause()
+            priorUtterance = previous
             request = NarrationRequest(resume.revision, resume.block, resume.offset)
         }
+    }
+
+    fun step(backwards: Boolean, revision: Int) {
+        if (request?.revision != revision) return
+        val options = steps?.takeIf { it.heard === sentence } ?: return
+        val target = (if (backwards) options.previous else options.next) ?: return
+        val previous = if (backwards) null else sentence
+        pause()
+        // No speculative cursor update: only the replacement voice's actual
+        // onStarted callback can adopt a new point and begin counting time.
+        priorUtterance = previous
+        request = NarrationRequest(revision, target.block, target.start)
     }
 
     fun pause() {
@@ -86,6 +134,8 @@ internal class NovelSpeech(initialSpeed: Int) {
         request = null
         position = null
         sentence = null
+        steps = null
+        priorUtterance = null
         // ON_PAUSE may be the final callback before composition is suspended.
         // Release the voice without waiting for another frame.
         sessionJob?.cancel()
@@ -99,6 +149,15 @@ internal class NovelSpeech(initialSpeed: Int) {
         val narration by rememberUpdatedState(onNarration)
         val owner by rememberUpdatedState(owns)
         val current = request ?: return
+        val heard = sentence
+        if (heard != null && available && current.revision == revision) LaunchedEffect(current, heard, document) {
+            val previous = priorUtterance
+            val targets = withContext(Dispatchers.Default) {
+                SentenceSteps(heard, previous ?: document.adjacentSentence(heard, backwards = true),
+                    document.adjacentSentence(heard, backwards = false))
+            }
+            if (request === current && sentence === heard && owner(revision)) steps = targets
+        }
         LaunchedEffect(current, available, revision, speed) {
             if (request !== current) return@LaunchedEffect
             if (!available || current.revision != revision) {
@@ -144,6 +203,9 @@ internal class NovelSpeech(initialSpeed: Int) {
                                             endNarration = finish
                                             report(true)
                                             position = NarrationRequest(revision, index, first)
+                                            if (sentence != null) priorUtterance = sentence
+                                            // Keep control focus while the next lookup runs.
+                                            // step() verifies the exact utterance before acting.
                                             sentence = NovelSentence(index, first, end)
                                             follow(index, first)
                                         }

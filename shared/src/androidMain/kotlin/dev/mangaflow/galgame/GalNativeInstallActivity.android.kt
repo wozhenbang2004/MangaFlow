@@ -30,11 +30,9 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import dev.mangaflow.ui.MangaFlowTheme
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.ui.motion.MotionButton
@@ -210,44 +208,16 @@ class GalNativeInstallActivity : ComponentActivity() {
 
 @androidx.compose.runtime.Composable
 internal fun GalNativeCoreManagement(context: dev.mangaflow.platform.PlatformContext, runner: GalRunner,
-    game: GalGame?, onNotice: (String) -> Unit) {
+    game: GalGame?, library: GalGameLibrary, onNotice: (String) -> Unit) {
     val core = GalNativeCore.entries.firstOrNull { it.runner == runner } ?: return
     dev.mangaflow.ui.motion.MotionTextButton(onClick = {
         try {
             val intent = Intent(context, GalNativeInstallActivity::class.java).putExtra("core", core.slug)
             if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-        } catch (e: Exception) { onNotice(e.localizedMessage ?: "无法打开组件管理。") }
+        } catch (_: Exception) { onNotice("无法打开组件管理。") }
     }) {
         androidx.compose.material3.Text("管理 " + core.runner.title)
     }
-    if (game != null) {
-        var ask by remember(game.id, core) { mutableStateOf(false) }
-        var running by remember(game.id, core) { mutableStateOf(false) }
-        val scope = androidx.compose.runtime.rememberCoroutineScope()
-        val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-        val state by androidx.compose.runtime.produceState(false to false, game.id, game.folderUri, core, lifecycle) {
-            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
-                value = nativeSnapshotState(context, game, core)
-                awaitCancellation()
-            }
-        }
-        if (state.first) {
-            dev.mangaflow.ui.motion.MotionTextButton(onClick = { ask = true }, enabled = state.second && !running) {
-                androidx.compose.material3.Text("恢复切换前原生存档")
-            }
-        }
-        if (ask) androidx.compose.material3.AlertDialog(onDismissRequest = { ask = false },
-            title = { androidx.compose.material3.Text("恢复《${game.title}》的存档？") },
-            text = { androidx.compose.material3.Text("将恢复 ${core.runner.title} 切换前的快照。当前存档会先另行备份。") },
-            dismissButton = { androidx.compose.material3.TextButton(onClick = { ask = false }) { androidx.compose.material3.Text("取消") } },
-            confirmButton = { androidx.compose.material3.TextButton(onClick = {
-                ask = false
-                running = true
-                scope.launch {
-                    try { restoreNativeSnapshot(context, game, core); onNotice("已恢复切换前原生存档。") } catch (e: CancellationException) { throw e } catch (e: Exception) { onNotice(e.localizedMessage ?: "未能恢复存档。") }
-                    finally { running = false }
-                }
-            }) { androidx.compose.material3.Text("恢复") } })
-    }
+    if (game != null) GalNativeSnapshotControls(context, game, core, library, onNotice)
 }

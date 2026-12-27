@@ -157,7 +157,9 @@ internal fun hasGalNativeCore(context: Context, core: GalNativeCore): Boolean = 
         activity.permission == "dev.mangaflow.permission.GAL_NATIVE"
 } catch (_: PackageManager.NameNotFoundException) { false }
 
-internal suspend fun launchGalNative(context: PlatformContext, game: GalGame, runner: GalRunner): GalLaunchResult =
+internal suspend fun launchGalNative(
+    context: PlatformContext, game: GalGame, runner: GalRunner, request: GalLaunchRequest,
+): GalLaunchResult =
     withContext(Dispatchers.IO) {
         val core = GalNativeCore.entries.firstOrNull { it.runner == runner }
         val folder = game.folderUri
@@ -168,18 +170,30 @@ internal suspend fun launchGalNative(context: PlatformContext, game: GalGame, ru
             return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "未在这个安装的根目录找到核心可读的启动脚本或主封包。")
         val app = context.applicationContext
         val installed = hasGalNativeCore(app, core)
-        val token = GalNativeProvider.offer(app, core, game.id, folder)
-        val uri = Uri.Builder().scheme("content").authority(app.packageName + ".gal.native").appendPath(token).build()
-        val intent = if (installed) Intent("dev.mangaflow.gal.PLAY").setComponent(core.activity).setData(uri)
-        else Intent(context, GalNativeInstallActivity::class.java).putExtra("core", core.slug)
-            .putExtra("gameTitle", game.title).setData(uri)
         // An Application context needs NEW_TASK. That would give the companion an independent task.
         // Resolve Kayo's foreground activity, whose normal startActivity keeps the game on its back stack.
         val activity = generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext?.takeUnless { base -> base === it } }.filterIsInstance<android.app.Activity>().firstOrNull()
             ?: return@withContext GalLaunchResult(GalLaunchStatus.FAILED, "请返回 Kayo 游戏库再启动。")
-        withContext(Dispatchers.Main.immediate) { activity.startActivity(intent) }
-        if (installed) GalLaunchResult(GalLaunchStatus.OPENING, "正在准备这部游戏，等待原生核心绘制。")
-        else GalLaunchResult(GalLaunchStatus.OPENING, "正在打开 Kayo 原生组件安装页。")
+        request.checkWindow()
+        val token = GalNativeProvider.offer(app, core, game.id, folder)
+        var accepted = false
+        try {
+            val uri = Uri.Builder().scheme("content").authority(app.packageName + ".gal.native").appendPath(token).build()
+            val intent = if (installed) Intent("dev.mangaflow.gal.PLAY").setComponent(core.activity).setData(uri)
+            else Intent(context, GalNativeInstallActivity::class.java).putExtra("core", core.slug)
+                .putExtra("gameTitle", game.title).setData(uri)
+            request.dispatch {
+                if (activity.isFinishing || activity.isDestroyed || !startRunner(activity, intent)) {
+                    GalLaunchResult(GalLaunchStatus.FAILED, "无法打开原生核心，请在游戏库检查运行组件后重试。")
+                } else {
+                    accepted = true
+                    if (installed) GalLaunchResult(GalLaunchStatus.OPENING, "正在准备这部游戏，等待原生核心绘制。")
+                    else GalLaunchResult(GalLaunchStatus.OPENING, "正在打开 Kayo 原生组件安装页。")
+                }
+            }
+        } finally {
+            if (!accepted) GalNativeProvider.withdraw(app, core, token)
+        }
     }
 
 internal fun nativeSaveFile(context: Context, core: GalNativeCore, gameId: String, edition: String): File {
@@ -206,30 +220,4 @@ private fun replaceNativeCopy(source: File, target: File) {
         source.inputStream().use { input -> stage.outputStream().use { out -> input.copyTo(out); out.fd.sync() } }
         android.system.Os.rename(stage.path, target.path)
     } finally { stage.delete() }
-}
-
-/** Both backup and restore select the last verified installation at this exact path. An active
- * companion owns its private copy until its acknowledged write-back and finish retire the token. */
-internal suspend fun nativeSnapshotState(context: Context, game: GalGame, core: GalNativeCore): Pair<Boolean, Boolean> =
-    withContext(Dispatchers.IO) {
-        synchronized(GalNativeProvider.mutation) {
-            val edition = game.folderUri?.let { GalNativeProvider.lastEdition(context, core, game.id, it) }
-            val exists = edition?.let { File(nativeSaveFile(context, core, game.id, it).path + ".before-switch").isFile } == true
-            exists to !GalNativeProvider.ownsGame(context, core, game.id)
-        }
-    }
-
-internal suspend fun restoreNativeSnapshot(context: Context, game: GalGame, core: GalNativeCore) = withContext(Dispatchers.IO) {
-    val path = game.folderUri ?: error("当前作品没有安装目录。")
-    val observed = GalNativeProvider.readEdition(context, core, path)
-    synchronized(GalNativeProvider.mutation) {
-        check(!GalNativeProvider.ownsGame(context, core, game.id)) { "请先退出本作品，等待核心交回存档。" }
-        val edition = GalNativeProvider.lastEdition(context, core, game.id, path)
-        check(edition == observed) { "安装文件与快照对应的发行版本不同，已保留原快照。" }
-        val active = nativeSaveFile(context, core, game.id, observed)
-        val prior = File(active.path + ".before-switch")
-        check(prior.isFile && active.isFile) { "没有这个版本和核心的切换前快照。" }
-        replaceNativeCopy(active, File(active.path + ".before-restore"))
-        replaceNativeCopy(prior, active)
-    }
 }

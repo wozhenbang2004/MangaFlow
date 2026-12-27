@@ -34,6 +34,16 @@ internal class ReaderSourceFailureWindow {
     fun failed(index: Int) { if (index >= 0) outcomes[index] = false }
     fun succeeded(index: Int) { if (index >= 0) outcomes[index] = true }
     fun isFailed(index: Int): Boolean = outcomes[index] == false
+    /** One candidate in reading order. Missing outcomes are not failures. */
+    fun nextFailure(index: Int, repaired: Set<Int>): Int? {
+        var first = Int.MAX_VALUE
+        var next = Int.MAX_VALUE
+        for ((page, success) in outcomes) {
+            if (success || page == index || page in repaired) continue
+            if (page > index) next = minOf(next, page) else first = minOf(first, page)
+        }
+        return next.takeUnless { it == Int.MAX_VALUE } ?: first.takeUnless { it == Int.MAX_VALUE }
+    }
     fun shouldSwitch(index: Int, policy: ReaderRecoveryPreferences): Boolean {
         if (!policy.autoSwitch || policy.sourceLocked || outcomes[index] != false) return false
         val failures = outcomes.filterValues { !it }.keys.sorted()

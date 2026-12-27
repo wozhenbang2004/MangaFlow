@@ -48,6 +48,7 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
         cloudVersionKey: String? = null,
         edition: GalSaveEdition? = null,
         localBinding: String? = null,
+        processExitCode: Int? = null,
         beforePublish: () -> Unit = {},
         copy: suspend (Path) -> GalSaveCopyLimit,
     ): GalSaveBackup {
@@ -61,12 +62,14 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
             check(copied.files > 0 || preRestore) { "该存档目录还没有文件。" }
             val now = wallTimeMillis()
             val backup = GalSaveBackup(id, sourceCreatedAt ?: now, copied.files, preRestore, sourceTitle, copied.bytes, now,
-                cloudVersionKey, copied.fingerprint(), edition, localBinding)
+                cloudVersionKey, copied.fingerprint(), edition, localBinding, processExitCode)
             val metadata = JSONObject().put("createdAt", backup.createdAt).put("fileCount", copied.files)
                 .put("preRestore", preRestore).put("sourceTitle", sourceTitle)
                 .put("payloadBytes", copied.bytes).put("addedAt", now).putSaveInfo(backup)
             if (cloudVersionKey != null) metadata.put("cloudVersion", cloudVersionKey)
             if (localBinding != null) metadata.put("localBinding", localBinding)
+            // This describes the local process, not the portable save. Exclude it from ZIP / WebDAV.
+            if (processExitCode != null) metadata.put("processExitCode", processExitCode)
             Files.write(pending.resolve("version-1"), metadata.toString().encodeToByteArray())
             currentCoroutineContext().ensureActive()
             beforePublish()
@@ -97,7 +100,8 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
             GalSaveBackup(id, createdAt, fileCount, preRestore, stored.optString("sourceTitle", null), bytes, addedAt,
                 stored.optString("cloudVersion", null)?.takeIf(galCloudVersionKey::matches),
                 stored.saveFingerprint(), stored.saveEdition(),
-                stored.optString("localBinding", null)?.also { check(galCloudVersionKey.matches(it)) })
+                stored.optString("localBinding", null)?.also { check(galCloudVersionKey.matches(it)) },
+                stored.optString("processExitCode").toIntOrNull()?.takeIf { !preRestore && !stored.has("sourceTitle") })
         }.getOrNull()
     }
 }

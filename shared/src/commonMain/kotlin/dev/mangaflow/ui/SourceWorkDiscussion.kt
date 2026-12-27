@@ -1,11 +1,9 @@
 package dev.mangaflow.ui
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -16,7 +14,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
-import androidx.compose.ui.platform.LocalDensity
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaReview
 import dev.mangaflow.data.ReviewPage
@@ -29,7 +26,6 @@ import dev.mangaflow.data.sourceFailureSummary
 import dev.mangaflow.data.sources.BodySourceInfo
 import dev.mangaflow.data.sources.SourceComment
 import dev.mangaflow.ui.motion.MotionTabTreatment
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import kotlinx.coroutines.CancellationException
@@ -152,22 +148,18 @@ internal fun SourceCapabilityComments(
     }
     Column(modifier.motionInputGate(active)) {
         val desktop = platformKind == PlatformKind.DESKTOP
-        if (works.size > 1) BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        if (works.size > 1) androidx.compose.runtime.key(works.map { it.source.id to it.manga.id }) {
             val labels = works.map { candidate ->
                 if (works.count { it.source.id == candidate.source.id } == 1) candidate.source.name
                 else "${candidate.source.name} · ${candidate.manga.title}"
             }
-            val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val width = maxWidth.coerceAtLeast(92.dp * fontScale * labels.size)
-            Box(Modifier.horizontalScroll(rememberScrollState())) {
-                MotionTabs(selected = works.indexOf(work), labels = labels,
-                    onSelect = { index -> if (active) {
-                        selected = works[index].manga.id
-                        selectedProvider = works[index].source.id
-                    } },
-                    modifier = Modifier.width(width), controlHeight = 44.dp, compact = true,
-                    treatment = MotionTabTreatment.Underline, tooltips = labels)
-            }
+            FittedChoiceTabs(labels = labels, selected = works.indexOf(work), enabled = active,
+                choose = { index -> if (active) {
+                    selected = works[index].manga.id
+                    selectedProvider = works[index].source.id
+                } },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                treatment = MotionTabTreatment.Underline)
         }
         val source = remember(work, lane.session) {
             ReviewSource(provider.id, provider.name, ReviewStatus.READY, "", subjectId = manga.id,

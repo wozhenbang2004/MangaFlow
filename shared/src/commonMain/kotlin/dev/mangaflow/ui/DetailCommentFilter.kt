@@ -12,7 +12,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,7 +51,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -66,8 +66,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -130,24 +128,6 @@ internal fun DetailCommentFilter(
     val sourceInk = selected?.let { reviewSourceAccent(it, DetailForeground.luminance() > .5f) } ?: DetailForeground
     val markerColor = animateColorAsState(sourceInk, if (motion) tween(MangaMotion.Quick) else snap(),
         label = "comment-source-ink")
-    val sourceScroll = rememberScrollState()
-    val density = LocalDensity.current
-    var stripWidth by remember { mutableIntStateOf(0) }
-    LaunchedEffect(visible, selectedSource, stripWidth, sourceScroll.maxValue) {
-        if (!visible || selectedSource < 0 || stripWidth <= 0) return@LaunchedEffect
-        val cell = with(density) { 44.dp.roundToPx() }
-        val step = cell + with(density) { 2.dp.roundToPx() }
-        val start = selectedSource * step
-        val current = sourceScroll.value
-        val target = when {
-            start < current -> start
-            start + cell > current + stripWidth -> start + cell - stripWidth
-            else -> current
-        }.coerceIn(0, sourceScroll.maxValue)
-        if (target != current) {
-            if (motion) sourceScroll.animateScrollTo(target) else sourceScroll.scrollTo(target)
-        }
-    }
     val pending = remember(sources) { sources.filter {
         it.status == ReviewStatus.UNAVAILABLE || it.reviewsError != null ||
             (it.status == ReviewStatus.NO_MATCH && it.candidates.isNotEmpty())
@@ -170,60 +150,66 @@ internal fun DetailCommentFilter(
         Column(Modifier.fillMaxWidth().motionInputGate(visible)
             .padding(start = 12.dp, end = 12.dp, bottom = 4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                if (platformKind == PlatformKind.DESKTOP) {
-                    var open by remember { mutableStateOf(false) }
-                    val chosen = reviewSources.firstOrNull { it.id == selected }
-                    val selectSource: (String?) -> Unit = { id ->
-                        onSelect(id)
-                        detailsId = id?.takeIf { candidate -> pending.any { it.id == candidate } }
-                    }
-                    val choices = listOf(DesktopMenuAction("全部评论来源", selected = selected == null) { selectSource(null) }) +
-                        reviewSources.map { source ->
-                            val status = when {
-                                source.loadingMore -> "读取中"
-                                source.status == ReviewStatus.UNAVAILABLE || source.reviewsError != null -> "暂不可用"
-                                source.status == ReviewStatus.NO_MATCH && source.candidates.isNotEmpty() -> "待匹配"
-                                else -> null
+                BoxWithConstraints(Modifier.weight(1f)) {
+                    val density = androidx.compose.ui.platform.LocalDensity.current
+                    val cellWidth = with(density) { 44.dp.roundToPx() }
+                    val gapWidth = with(density) { 2.dp.roundToPx() }
+                    val count = reviewSources.size + 1
+                    if (platformKind == PlatformKind.DESKTOP ||
+                        count.toLong() * cellWidth + (count - 1L) * gapWidth > constraints.maxWidth) {
+                        var open by remember(visible, reviewSources.map { it.id }) { mutableStateOf(false) }
+                        val chosen = reviewSources.firstOrNull { it.id == selected }
+                        val selectSource: (String?) -> Unit = { id ->
+                            onSelect(id)
+                            detailsId = id?.takeIf { candidate -> pending.any { it.id == candidate } }
+                        }
+                        val choices = listOf(ActionMenuEntry("全部评论来源", selected = selected == null) { selectSource(null) }) +
+                            reviewSources.map { source ->
+                                val status = when {
+                                    source.loadingMore -> "读取中"
+                                    source.status == ReviewStatus.UNAVAILABLE || source.reviewsError != null -> "暂不可用"
+                                    source.status == ReviewStatus.NO_MATCH && source.candidates.isNotEmpty() -> "待匹配"
+                                    else -> null
+                                }
+                                ActionMenuEntry(listOfNotNull(source.name, status).joinToString(" · "),
+                                    selected = selected == source.id) { selectSource(source.id) }
                             }
-                            DesktopMenuAction(listOfNotNull(source.name, status).joinToString(" · "),
-                                selected = selected == source.id) { selectSource(source.id) }
+                        Box(Modifier.fillMaxWidth()) {
+                            dev.mangaflow.ui.motion.MotionTextButton(onClick = { open = !open }, enabled = visible,
+                                modifier = Modifier.heightIn(min = 44.dp).semantics {
+                                    stateDescription = if (open) "来源已展开" else "来源已收起"
+                                }) {
+                                if (chosen != null) ReviewSourceMark(chosen.id, size = 17.dp)
+                                else Icon(Icons.Outlined.Public, null, Modifier.size(17.dp))
+                                Spacer(Modifier.width(7.dp))
+                                Text(chosen?.name ?: "全部评论来源", Modifier.weight(1f, fill = false),
+                                    style = MaterialTheme.typography.labelLarge, maxLines = 2)
+                                Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(15.dp))
+                            }
+                            AnchoredActionMenu(open && visible, choices, { open = false }, alignToStart = true)
                         }
-                    Box(Modifier.weight(1f)) {
-                        dev.mangaflow.ui.motion.MotionTextButton(onClick = { open = !open }, enabled = visible,
-                            modifier = Modifier.heightIn(min = 40.dp).semantics {
-                                stateDescription = if (open) "来源已展开" else "来源已收起"
-                            }) {
-                            if (chosen != null) ReviewSourceMark(chosen.id, size = 17.dp)
-                            else Icon(Icons.Outlined.Public, null, Modifier.size(17.dp))
-                            Spacer(Modifier.width(7.dp))
-                            Text(chosen?.name ?: "全部评论来源", Modifier.weight(1f, fill = false),
-                                style = MaterialTheme.typography.labelLarge, maxLines = 2)
-                            Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(15.dp))
+                    } else Row(Modifier.selectableGroup().drawBehind {
+                            if (selectedSource >= 0) {
+                                val cell = 44.dp.roundToPx().toFloat()
+                                val offset = cursor.value * (cell + 2.dp.roundToPx())
+                                val x = if (layoutDirection == LayoutDirection.Rtl) size.width - cell - offset else offset
+                                val h = minOf(size.height, 36.dp.toPx())
+                                drawRoundRect(markerColor.value.copy(alpha = .11f), Offset(x + 2.dp.toPx(), (size.height - h) / 2f),
+                                    Size(cell - 4.dp.toPx(), h), CornerRadius(h / 2f))
+                            }
+                        },
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        SourceChoice(null, "全部评论来源", selected == null, ownHighlight = false) {
+                            detailsId = null
+                            onSelect(null)
                         }
-                        DesktopActionPopup(open && visible, choices, { open = false }, alignToStart = true)
-                    }
-                } else Row(Modifier.weight(1f).onSizeChanged { stripWidth = it.width }
-                    .horizontalScroll(sourceScroll).selectableGroup().drawBehind {
-                        if (selectedSource >= 0) {
-                            val cell = 44.dp.roundToPx().toFloat()
-                            val offset = cursor.value * (cell + 2.dp.roundToPx())
-                            val x = if (layoutDirection == LayoutDirection.Rtl) size.width - cell - offset else offset
-                            val h = minOf(size.height, 36.dp.toPx())
-                            drawRoundRect(markerColor.value.copy(alpha = .11f), Offset(x + 2.dp.toPx(), (size.height - h) / 2f),
-                                Size(cell - 4.dp.toPx(), h), CornerRadius(h / 2f))
-                        }
-                    },
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    SourceChoice(null, "全部评论来源", selected == null, ownHighlight = false) {
-                        detailsId = null
-                        onSelect(null)
-                    }
-                    reviewSources.forEach { source ->
-                        androidx.compose.runtime.key(source.id) {
-                            SourceChoice(source.id, source.name, selected == source.id, source, ownHighlight = false) {
-                                onSelect(source.id)
-                                detailsId = source.id.takeIf { id -> pending.any { it.id == id } }
+                        reviewSources.forEach { source ->
+                            androidx.compose.runtime.key(source.id) {
+                                SourceChoice(source.id, source.name, selected == source.id, source, ownHighlight = false) {
+                                    onSelect(source.id)
+                                    detailsId = source.id.takeIf { id -> pending.any { it.id == id } }
+                                }
                             }
                         }
                     }
@@ -248,10 +234,9 @@ internal fun DetailCommentFilter(
                     fadeIn(tween(if (motion) MangaMotion.Quick else 0)),
                 exit = shrinkVertically(tween(if (motion) MangaMotion.Content else 0), shrinkTowards = Alignment.Top) +
                     fadeOut(tween(if (motion) MangaMotion.Quick else 0))) {
-                Row(Modifier.fillMaxWidth().motionInputGate(visible && more)
-                    .graphicsLayer { translationY = -8.dp.toPx() * (1f - disclosure.value) }
-                    .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(Modifier.fillMaxWidth().motionInputGate(visible && more)
+                    .graphicsLayer { translationY = -8.dp.toPx() * (1f - disclosure.value) },
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                     FilterToggle(Icons.AutoMirrored.Outlined.Article, "仅长评", longOnly) { onLongOnly(!longOnly) }
                     FilterToggle(Icons.Outlined.VisibilityOff, "折叠推广", hidePromotions) { onHidePromotions(!hidePromotions) }
                     if (pending.isNotEmpty()) MotionTextButton(onClick = {
@@ -274,7 +259,7 @@ internal fun DetailCommentFilter(
                     (LocalMangaWindow.current.height * .28f).coerceIn(72.dp, 168.dp))
                     .motionInputGate(visible && details != null)
                     .verticalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
-                    if (pending.size > 1) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    if (pending.size > 1) FlowRow(Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         pending.forEach { source ->
                             SourceChoice(source.id, source.name + "，来源状态", detailsId == source.id, source) {

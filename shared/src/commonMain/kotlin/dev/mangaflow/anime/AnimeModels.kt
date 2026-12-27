@@ -442,6 +442,9 @@ data class AnimeNextEpisodePreparation(
     val detail: String? = null,
     /** Only retries the media for a still valid address. Never starts an episode or chooses a line. */
     val canRetryMedia: Boolean = false,
+    /** A transient address failure can retry that exact line while this viewing still owns it. */
+    val canRetryAddress: Boolean = false,
+    val sourceName: String? = null,
 )
 
 enum class AnimeSourceMeasurementPhase(internal val evidencePriority: Int = 0) {

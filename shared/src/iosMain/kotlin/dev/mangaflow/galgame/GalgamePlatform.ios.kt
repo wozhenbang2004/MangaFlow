@@ -14,6 +14,7 @@ internal actual suspend fun launchGalGame(
     context: PlatformContext,
     game: GalGame,
     runner: GalRunner,
+    request: GalLaunchRequest,
 ): GalLaunchResult = GalLaunchResult(GalLaunchStatus.FAILED, "当前平台暂不支持 Galgame")
 
 

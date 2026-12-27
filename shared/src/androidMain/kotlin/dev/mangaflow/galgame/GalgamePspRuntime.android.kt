@@ -46,7 +46,9 @@ internal fun validGalPspFile(context: PlatformContext, game: GalGame): Uri? =
         pspDocumentName(context, it) != null && pspDocumentReadable(context, it)
     }
 
-internal suspend fun launchGalPspGame(context: PlatformContext, game: GalGame): GalLaunchResult =
+internal suspend fun launchGalPspGame(
+    context: PlatformContext, game: GalGame, request: GalLaunchRequest,
+): GalLaunchResult =
     withContext(Dispatchers.IO) {
         val document = validGalPspFile(context, game)
         if (document == null) {
@@ -56,7 +58,7 @@ internal suspend fun launchGalPspGame(context: PlatformContext, game: GalGame): 
         val intent = ppssppPackages.firstNotNullOfOrNull { name ->
             pspLaunchIntent(name, document).takeIf { canDispatch(context, it) }
         } ?: return@withContext GalLaunchResult(GalLaunchStatus.RUNNER_MISSING, "请安装或更新可打开此游戏的 PPSSPP。")
-        withContext(Dispatchers.Main.immediate) {
+        request.dispatch {
             if (startRunner(context, intent)) GalLaunchResult(GalLaunchStatus.HANDED_OFF, "已将游戏文件交给 PPSSPP。")
             else GalLaunchResult(GalLaunchStatus.FAILED, "PPSSPP 无法取得游戏文件，请重新选择文件后重试。")
         }

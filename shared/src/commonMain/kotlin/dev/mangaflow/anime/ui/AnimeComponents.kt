@@ -69,12 +69,10 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopFloatingSurface
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
-import dev.mangaflow.ui.SectionTabViewport
+import dev.mangaflow.ui.FittedChoiceTabs
 import dev.mangaflow.ui.rememberBrowseTabInk
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
@@ -320,15 +318,7 @@ internal fun AnimeChoiceStrip(
     modifier: Modifier = Modifier,
     active: Boolean = true,
 ) {
-    if (labels.isEmpty()) return
-    val index = selected.coerceIn(labels.indices)
-    SectionTabViewport(index, labels.size, animeTabWidth(labels),
-        modifier.fillMaxWidth().motionInputGate(active), enabled = active) { width ->
-        MotionTabs(index, labels, onSelect = onSelect, modifier = Modifier.width(width),
-            controlHeight = 44.dp, treatment = MotionTabTreatment.Soft, enabled = active,
-            fullWidthIndicator = true, selectionVisible = selected in labels.indices, tooltips = labels,
-            selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Medium)
-    }
+    FittedChoiceTabs(labels, selected, onSelect, active, modifier.fillMaxWidth().motionInputGate(active))
 }
 
 @Composable

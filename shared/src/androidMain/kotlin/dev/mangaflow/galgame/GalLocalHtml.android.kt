@@ -4,10 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import dev.mangaflow.platform.PlatformContext
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
@@ -98,11 +96,13 @@ internal suspend fun inspectGalHtmlScripts(layout: GalHtmlLayout, resolve: suspe
     return GalHtmlRelease(layout.entry, digest.digest().joinToString("") { "%02x".format(it) })
 }
 
-internal suspend fun launchGalLocalHtml(context: PlatformContext, game: GalGame): GalLaunchResult {
+internal suspend fun launchGalLocalHtml(
+    context: PlatformContext, game: GalGame, request: GalLaunchRequest,
+): GalLaunchResult {
     val folder = game.folderUri ?: return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请重新选择游戏目录。")
     val edition = game.androidEdition ?: return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请重新识别游戏的发行版。")
     val entry = edition.htmlEntry ?: return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "此发行版没有浏览器入口。")
-    return withContext(Dispatchers.Main.immediate) {
+    return request.dispatch {
         val intent = Intent(context, GalLocalHtmlActivity::class.java)
             .putExtra("folder", folder).putExtra("entry", entry).putExtra("identity", edition.htmlIdentity)
             .putExtra("game", game.id).putExtra("title", game.title).putExtra("engine", game.engine.name)

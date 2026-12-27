@@ -12,7 +12,7 @@ import kotlin.coroutines.CoroutineContext
 /** A work's native chapter identifiers can repeat across volumes. Keep both dimensions,
  * and retain the order of pending and stored positions rather than sorting by a peer's clock. */
 internal class NovelDetailRecords(
-    owner: NovelBookKey, rows: List<NovelCheckpoint>, marks: List<NovelBookmark>, context: CoroutineContext? = null,
+    owner: NovelBook, rows: List<NovelCheckpoint>, marks: List<NovelBookmark>, context: CoroutineContext? = null,
 ) {
     val byVolume = mutableMapOf<String, MutableMap<String, NovelCheckpoint>>()
     val marksByVolume = mutableMapOf<String, MutableMap<String, MutableList<NovelBookmark>>>()
@@ -22,12 +22,12 @@ internal class NovelDetailRecords(
     init {
         rows.forEachIndexed { index, point ->
             if (index % 128 == 0) context?.ensureActive()
-            if (point.blockIndex >= 0 && point.book.id == owner.id && point.book.sourceId == owner.sourceId)
+            if (point.blockIndex >= 0 && owner.sameDownloadEdition(point.book))
                 byVolume.getOrPut(point.volumeId) { linkedMapOf() }.getOrPut(point.chapter.id) { point }
         }
         marks.forEachIndexed { index, mark ->
             if (index % 128 == 0) context?.ensureActive()
-            if (mark.blockIndex >= 0 && mark.book.id == owner.id && mark.book.sourceId == owner.sourceId) {
+            if (mark.blockIndex >= 0 && owner.sameDownloadEdition(mark.book)) {
                 marksByVolume.getOrPut(mark.volumeId) { mutableMapOf() }
                     .getOrPut(mark.chapter.id) { mutableListOf() }.add(mark)
                 bookmarkCount++
@@ -40,14 +40,14 @@ internal class NovelDetailRecords(
  * A change of volume or a download progress tick never rebuilds the whole book. */
 @Composable
 internal fun rememberNovelDetailRecords(
-    owner: NovelBookKey, library: NovelLibraryState, recent: List<NovelCheckpoint>, services: NovelServices,
+    owner: NovelBook, library: NovelLibraryState, recent: List<NovelCheckpoint>, services: NovelServices,
 ): NovelDetailRecords? {
     fun build(context: CoroutineContext? = null): NovelDetailRecords {
         val snapshot = services.readingSnapshot()
         return if (snapshot.readUnavailable) NovelDetailRecords(owner, emptyList(), emptyList())
         else NovelDetailRecords(owner, snapshot.chapterProgress, snapshot.bookmarks, context)
     }
-    val result = remember(owner, library.chapterProgress, library.bookmarks, library.readUnavailable, recent, services) {
+    val result = remember(owner.key, owner.remoteUuid, library.chapterProgress, library.bookmarks, library.readUnavailable, recent, services) {
         val large = library.chapterProgress.size + library.bookmarks.size > 256
         mutableStateOf(if (large) null else build())
     }
@@ -58,7 +58,7 @@ internal fun rememberNovelDetailRecords(
 }
 
 internal fun NovelCheckpoint.sameParagraph(other: NovelCheckpoint) =
-    location == other.location && chapter.locator == other.chapter.locator &&
+    location == other.location && book.sameDownloadEdition(other.book) && chapter.locator == other.chapter.locator &&
         blockIndex == other.blockIndex && anchor == other.anchor
 
 internal val NovelCheckpoint.pastStart get() = blockIndex > 0 || anchor != null

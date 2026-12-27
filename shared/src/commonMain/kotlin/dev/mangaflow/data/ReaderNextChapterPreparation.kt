@@ -41,6 +41,9 @@ data class ReaderNextChapterPreparation(
     val openingLayout: ReaderOpeningLayout? = null,
     val openingPartnerIndex: Int? = null,
     val openingReadyPages: Int = 0,
+    /** Only a transient directory failure before the first page ticket is eligible. */
+    val canRetryManifest: Boolean = false,
+    val attemptId: Long = 0L,
 ) {
     val openingSize: Int get() = if (openingPartnerIndex == null) 1 else 2
     val openingReady: Boolean get() = requestedPages > 0 && openingReadyPages == openingSize

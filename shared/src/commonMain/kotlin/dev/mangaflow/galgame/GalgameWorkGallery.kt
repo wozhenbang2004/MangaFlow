@@ -2,12 +2,13 @@ package dev.mangaflow.galgame
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +20,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,14 +45,13 @@ import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import dev.mangaflow.platform.LocalMangaContext
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
-import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionPress
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalProfileGallery(
     game: GalOnlineGame,
@@ -97,18 +102,27 @@ internal fun GalProfileGallery(
     preview?.let { image ->
         val index = images.indexOf(image)
         if (index < 0) return@let
-        fun step(direction: Int) { images.getOrNull(index + direction)?.let { preview = it } }
+        fun step(direction: Int) {
+            if (preview == image) images.getOrNull(index + direction)?.let { preview = it }
+        }
         MotionDialog(visible = true, onDismissRequest = { preview = null }, maximumWidth = 1160.dp,
             properties = DialogProperties(usePlatformDefaultWidth = false)) {
             GalPanelSurface(compact, gallery = true) {
-                BoxWithConstraints(Modifier.fillMaxWidth().padding(if (compact) 6.dp else 10.dp)) {
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(if (compact) 6.dp else 10.dp).onPreviewKeyEvent { event ->
+                    if (images.size < 2 || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed ||
+                        event.key != Key.DirectionLeft && event.key != Key.DirectionRight) false
+                    else {
+                        if (event.type == KeyEventType.KeyDown) step(if (event.key == Key.DirectionLeft) -1 else 1)
+                        true
+                    }
+                }) {
                     val sideControls = maxWidth >= 440.dp && maxWidth >= maxHeight * 1.25f
                     @Composable
                     fun Header() {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text(image.label ?: image.kind.title, style = MaterialTheme.typography.titleMedium,
                                 maxLines = if (sideControls) 2 else 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                            if (platformKind == PlatformKind.DESKTOP && images.size > 1) {
+                            if (images.size > 1) {
                                 Text("${index + 1} / ${images.size}", Modifier.padding(horizontal = 6.dp),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
                             }
@@ -124,10 +138,16 @@ internal fun GalProfileGallery(
                     }
                     @Composable
                     fun PreviewActions() {
-                        MotionTextButton(onClick = { step(-1) }, enabled = index > 0) { Text("上一张") }
-                        MotionTextButton(onClick = { step(1) }, enabled = index < images.lastIndex) { Text("下一张") }
+                        if (images.size > 1) Row {
+                            MotionIconButton(onClick = { step(-1) }, enabled = index > 0, tooltip = "上一张") {
+                                Icon(Icons.Outlined.ChevronLeft, "上一张")
+                            }
+                            MotionIconButton(onClick = { step(1) }, enabled = index < images.lastIndex, tooltip = "下一张") {
+                                Icon(Icons.Outlined.ChevronRight, "下一张")
+                            }
+                        }
                         if (image.referer == null && image.kind != GalWorkImageKind.GALLERY) {
-                            MotionButton(onClick = { onUse(image) }, enabled = canUse) {
+                            MotionButton(onClick = { if (preview == image && canUse) onUse(image) }, enabled = canUse) {
                                 Text(if (image.kind == GalWorkImageKind.COVER) "设为库封面" else "设为库横版图")
                             }
                         }
@@ -146,9 +166,8 @@ internal fun GalProfileGallery(
                         Column(Modifier.fillMaxWidth().height(maxHeight.coerceAtMost(740.dp))) {
                             Header()
                             PreviewImage(Modifier.weight(1f).fillMaxWidth())
-                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically) { PreviewActions() }
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
+                                itemVerticalAlignment = Alignment.CenterVertically) { PreviewActions() }
                         }
                     }
                 }

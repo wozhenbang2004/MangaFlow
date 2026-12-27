@@ -501,7 +501,8 @@ internal fun GalgameWorkspace(
     var appPickerOpen by remember { mutableStateOf(false) }
     LaunchedEffect(library) { library.load(); library.downloads.restore() }
     val items = library.items.orEmpty()
-    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val launchLifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycle by launchLifecycle.currentStateAsState()
     // Personal shelves are opt-in. Leaving this view/account discards their selection.
     val personalPicks by rememberUpdatedState(rememberPersonalPicksEnabled(TodayKind.GAME))
     var shelf by remember(library, view, active, catalogueScope, range) { mutableStateOf<GalShelfPage?>(null) }
@@ -775,6 +776,7 @@ internal fun GalgameWorkspace(
     fun play(
         game: GalGame, requested: GalRunner? = null,
         windowsEntry: String? = null, showWindowsChoices: Boolean = false, decision: GalSaveLinkDecision? = null,
+        prepareEngineCore: Boolean = false,
     ) {
         if (working || !workspaceActive || library.isStarting(game.id)) return
         if (library.runningGame(game.id)?.display != null) {
@@ -819,9 +821,9 @@ internal fun GalgameWorkspace(
                 suspend fun startTarget(): GalLaunchResult? {
                     currentCoroutineContext().ensureActive()
                     if (!workspaceActive || platformKind == PlatformKind.ANDROID && lifecycle != Lifecycle.State.RESUMED) return null
-                    return library.startGame(target, route) {
-                        currentCoroutineContext().ensureActive()
-                        workspaceActive && (platformKind != PlatformKind.ANDROID || lifecycle == Lifecycle.State.RESUMED)
+                    return library.startGame(context, target, route, prepareEngineCore) {
+                        workspaceActive && accountRevision === touchGalSessionChanges.value &&
+                            (platformKind != PlatformKind.ANDROID || launchLifecycle.currentState == Lifecycle.State.RESUMED)
                     }
                 }
                 val result = startTarget() ?: return@launch
@@ -845,7 +847,7 @@ internal fun GalgameWorkspace(
                 throw cancelled
             } catch (failure: Exception) {
                 launchIssue = GalLaunchIssue(target, route, GalLaunchResult(GalLaunchStatus.FAILED,
-                    failure.message?.take(240) ?: "启动失败。请检查游戏目录和运行方式。"))
+                    failure.galRuntimeMessage("启动失败。请检查游戏目录、权限和运行方式。")))
             } finally {
                 launching = null
                 working = false
@@ -2073,7 +2075,20 @@ internal fun GalgameWorkspace(
 
     if (runtimePanelOpen) GalPanel(runtimeEntry?.let { "管理《${it.title}》的运行器" } ?: "安卓运行工具",
         { runtimePanelOpen = false; runtimeEntry = null }) {
-        GalRuntimeManagement(context, runtimeEntry, runtimeEntry?.let(::resolveGalRunner), library.downloads, ::notify)
+        val preview = runtimeEntry
+        val target = preview?.let { row -> library.items?.firstOrNull {
+            it.id == row.id && it.addedAt == row.addedAt && it.sameLaunchSettings(row) && it.sameSaveLink(row) &&
+                !it.needsRunnerSetup() && editor?.hasChanges(it) == false
+        } }
+        GalRuntimeManagement(context, preview, preview?.let(::resolveGalRunner), library, ::notify,
+            onPlayReady = target?.let { stored -> { prepare: Boolean ->
+                if (runtimePanelOpen && runtimeEntry === preview && !working && workspaceActive &&
+                    library.items?.contains(stored) == true && editor?.hasChanges(stored) == false) {
+                    runtimePanelOpen = false
+                    runtimeEntry = null
+                    play(stored, prepareEngineCore = prepare)
+                }
+            } })
     }
 
     windowsEntryChoice?.let { choice ->
@@ -2099,8 +2114,10 @@ internal fun GalgameWorkspace(
             color = MaterialTheme.colorScheme.onErrorContainer)
         if (issue.result.status in setOf(GalLaunchStatus.RUNNER_MISSING, GalLaunchStatus.SETUP_REQUIRED)) {
             if (platformKind == PlatformKind.ANDROID) {
-                GalRuntimeManagement(context, issue.game, issue.runner, library.downloads, ::notify,
-                    onPlayReady = { play(issue.game, issue.runner) })
+                GalRuntimeManagement(context, issue.game, issue.runner, library, ::notify,
+                    onPlayReady = { prepare ->
+                        if (launchIssue === issue) play(issue.game, issue.runner, prepareEngineCore = prepare)
+                    })
             }
         }
         val alternatives = remember(issue) { galRunnersForGame(issue.game).filter { it != issue.runner } }
@@ -2128,12 +2145,25 @@ internal fun GalgameWorkspace(
                         editor = GalEditor(issue.game)
                         chooseFolder()
                     }) { Text("重新授权或定位目录") }
-                    MotionTextButton(onClick = { play(issue.game, issue.runner) }) { Text("重试启动") }
-                } else MotionButton(onClick = { play(issue.game, issue.runner) }) { Text("重试开始游戏") }
+                    MotionTextButton(onClick = { if (launchIssue === issue) play(issue.game, issue.runner) }) { Text("重试启动") }
+                } else if (issue.runner !in setOf(GalRunner.ENGINEHOST, GalRunner.PPSSPP, GalRunner.WINLATOR) ||
+                    issue.result.status !in setOf(GalLaunchStatus.RUNNER_MISSING, GalLaunchStatus.SETUP_REQUIRED)) {
+                    MotionButton(onClick = { if (launchIssue === issue) play(issue.game, issue.runner) }) { Text("重试启动") }
+                }
                 MotionTextButton(onClick = { launchIssue = null; editor = GalEditor(issue.game) }) { Text("管理游戏") }
             }
             alternatives.forEach { runner ->
-                MotionTextButton(onClick = { play(issue.game, runner) }) { Text("用 ${runner.displayTitle()} 启动") }
+                val confirm = issue.game.needsSaveLinkDecision(issue.game.copy(runner = runner))
+                MotionTextButton(onClick = {
+                    if (launchIssue === issue) {
+                        if (confirm) {
+                            launchIssue = null
+                            editor = GalEditor(issue.game, runner = runner)
+                        } else play(issue.game, runner)
+                    }
+                }) {
+                    Text(if (confirm) "改用 ${runner.displayTitle()} · 核对存档" else "用 ${runner.displayTitle()} 启动")
+                }
             }
         }
     } }

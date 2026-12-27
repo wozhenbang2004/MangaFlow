@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,6 +41,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.RecoveryHint
+import dev.mangaflow.ui.FittedChoiceTabs
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -123,15 +126,17 @@ private suspend fun inspectRuntime(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal actual fun GalRuntimeManagement(
     context: PlatformContext,
     game: GalGame?,
     runner: GalRunner?,
-    downloads: GalDownloadCenter,
+    library: GalGameLibrary,
     onNotice: (String) -> Unit,
-    onPlayReady: (() -> Unit)?,
+    onPlayReady: ((prepareEngineCore: Boolean) -> Unit)?,
 ) {
+    val downloads = library.downloads
     val selectedRunner = game?.let { entry ->
         (runner?.takeUnless { it == GalRunner.AUTO } ?: resolveGalRunner(entry)).takeIf { it in galRunnersForGame(entry) }
     }
@@ -151,8 +156,10 @@ internal actual fun GalRuntimeManagement(
     var webCoreInstalled by remember(context, game?.id, game?.folderUri) { mutableStateOf<Boolean?>(null) }
     var webDataAvailable by remember(context, game?.id, game?.folderUri) { mutableStateOf<Boolean?>(null) }
     var webCheckFailed by remember(context, game?.id, game?.folderUri) { mutableStateOf(false) }
+    val renpy = if (showRenpy) game?.androidEdition?.renpyVersion?.let(galRenpyReleases::get) else null
+    var localArchives by remember(context, renpy) { mutableStateOf<Int?>(null) }
     var checkRequest by remember(context, game?.id) { mutableStateOf(0) }
-    LaunchedEffect(context, lifecycle, runtimes, showWebCore, game?.id, game?.folderUri, game?.engine, checkRequest) {
+    LaunchedEffect(context, lifecycle, runtimes, showWebCore, renpy, game?.id, game?.folderUri, game?.engine, checkRequest) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshots = emptyMap()
             // A slow or inaccessible third-party core provider should not block
@@ -161,6 +168,16 @@ internal actual fun GalRuntimeManagement(
                 launch {
                     val result = inspectRuntime(context, runtime.runner, game?.engine)
                     snapshots = snapshots + (runtime.runner to result)
+                }
+            }
+            if (renpy != null) launch {
+                localArchives = null
+                localArchives = try {
+                    withContext(Dispatchers.IO) { countGalRenpyArchives(context, renpy) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    -1
                 }
             }
             if (showWebCore) launch {
@@ -218,7 +235,6 @@ internal actual fun GalRuntimeManagement(
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text("Ren’Py", style = MaterialTheme.typography.titleMedium)
                 Text("由 Kayo 加载与游戏发行版匹配的官方 Web 核心。", style = MaterialTheme.typography.bodySmall)
-                val required = game?.androidEdition?.renpyVersion
                 fun prepare(version: String) {
                     if (!openGalRenpySetup(context, version)) onNotice("无法打开 Ren’Py 核心管理。")
                 }
@@ -227,25 +243,33 @@ internal actual fun GalRuntimeManagement(
                     MotionTextButton(onClick = { choosing = true }) { Text("选择预装版本") }
                     if (choosing) GalPanel("预装 Ren’Py 版本", { choosing = false }) {
                         val families = remember { galRenpyReleases.keys.toList().asReversed().groupBy { it.substringBeforeLast('.') } }
-                        var family by remember { mutableStateOf(families.keys.first()) }
-                        androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            items(families.size) { index ->
-                                val value = families.keys.elementAt(index)
-                                MotionTextButton(onClick = { family = value }, enabled = value != family) { Text(value) }
+                        val options = remember(families) { families.keys.toList() }
+                        var family by remember { mutableStateOf(options.first()) }
+                        Text("版本系列", style = MaterialTheme.typography.labelLarge)
+                        FittedChoiceTabs(options, options.indexOf(family), { family = options[it] }, true, Modifier.fillMaxWidth())
+                        Text("Ren’Py $family · 选择与游戏一致的版本", style = MaterialTheme.typography.labelLarge)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            families[family].orEmpty().forEach { version ->
+                                MotionTextButton(onClick = { choosing = false; prepare(version) }) { Text(version) }
                             }
                         }
-                        families[family].orEmpty().forEach { version ->
-                            MotionTextButton(onClick = { choosing = false; prepare(version) }) { Text("Ren’Py $version") }
-                        }
                     }
-                } else if (required != null && required in galRenpyReleases) {
-                    MotionTextButton(onClick = { prepare(required) }) { Text("准备 Ren’Py $required") }
-                }
+                } else if (renpy != null) {
+                    Text(when (localArchives) {
+                        null -> "正在读取本机组件…"
+                        -1 -> "未能读取本机组件，请核对可用空间。"
+                        2 -> "两个组件均在本机，启动时会重新校验。"
+                        else -> "已有 $localArchives / 2 个组件，准备或启动时需要联网。"
+                    }, style = MaterialTheme.typography.bodySmall)
+                    MotionTextButton(onClick = { prepare(renpy.version) }) {
+                        Text(if (localArchives == 2) "核对并修复 Ren’Py ${renpy.version}" else "准备 Ren’Py ${renpy.version}")
+                    }
+                } else Text("请先重新识别游戏目录，确认发行版使用的 Ren’Py 版本。", style = MaterialTheme.typography.bodySmall)
             }
         }
         native.forEach { candidate ->
             if (showWebCore || showRenpy || candidate != native.first()) HorizontalDivider()
-            GalNativeCoreManagement(context, candidate, game, onNotice)
+            GalNativeCoreManagement(context, candidate, game, library, onNotice)
         }
         runtimes.forEachIndexed { index, runtime ->
             if (showWebCore || showRenpy || native.isNotEmpty() || index > 0) HorizontalDivider()
@@ -262,7 +286,7 @@ private fun GalRuntimeRow(
     snapshot: AndroidGalRuntimeSnapshot?,
     downloads: GalDownloadCenter,
     onNotice: (String) -> Unit,
-    onPlayReady: (() -> Unit)?,
+    onPlayReady: ((prepareEngineCore: Boolean) -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
     val asset = runtime.download
@@ -271,7 +295,6 @@ private fun GalRuntimeRow(
     val transfer = downloads.states[asset.key]
     val compatibleAbi = Build.SUPPORTED_ABIS.any { it in runtime.supportedAbis }
     var verifying by remember(asset.key) { mutableStateOf(false) }
-    var preparingCore by remember(asset.key, game?.id) { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
 
     fun requestInstall(file: GalDownloadedFile) {
@@ -329,21 +352,18 @@ private fun GalRuntimeRow(
         }
 
         if (installed?.launchAvailable == true) {
-            val selectedGameHasFolder = game?.folderUri != null
-            if (runtime.runner == GalRunner.ENGINEHOST && game != null && selectedGameHasFolder &&
-                (snapshot?.coreLabels.isNullOrEmpty() || onPlayReady == null)) {
-                MotionButton(enabled = !preparingCore, onClick = {
-                    if (preparingCore) return@MotionButton
-                    preparingCore = true
-                    scope.launch {
-                        try {
-                            onNotice(prepareAndroidGalEngineCore(context, game).message)
-                        } finally {
-                            preparingCore = false
-                        }
-                    }
-                }) { Text(if (preparingCore) "正在打开…" else "准备所需核心并启动") }
-            } else if (onPlayReady != null) MotionButton(onClick = onPlayReady) { Text("开始游戏") }
+            val prepare = runtime.runner == GalRunner.ENGINEHOST && game?.folderUri != null && snapshot?.coreLabels.isNullOrEmpty()
+            if (onPlayReady != null) {
+                if (prepare) Text("由 Enginehost 检查所需核心，缺少时可能联网安装。", style = MaterialTheme.typography.bodySmall)
+                MotionButton(onClick = {
+                    if (lifecycle.currentState == Lifecycle.State.RESUMED) onPlayReady(prepare)
+                }) { Text(if (prepare) "准备所需核心并启动" else "开始游戏") }
+                if (prepare) MotionTextButton(onClick = {
+                    if (lifecycle.currentState == Lifecycle.State.RESUMED) onPlayReady(false)
+                }) { Text("仅尝试启动，不安装核心") }
+            } else if (game != null) {
+                Text("请先保存游戏位置和运行设置，再从作品页启动。", style = MaterialTheme.typography.bodySmall)
+            }
         } else if (snapshot != null && !snapshot.failed && compatibleAbi) {
             when (transfer?.phase) {
                 GalDownloadPhase.PREPARING -> Unit
@@ -497,7 +517,7 @@ internal fun GalWebCoreManagement(context: PlatformContext, onBack: () -> Unit) 
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            error = failure.message ?: "无法读取核心目录。"
+            error = failure.galRuntimeMessage("无法读取核心目录。")
         }
     }
 
@@ -518,7 +538,7 @@ internal fun GalWebCoreManagement(context: PlatformContext, onBack: () -> Unit) 
                 error = "无法完成下载，请检查网络连接和设备可用空间。"
             } catch (failure: Exception) {
                 refresh++
-                error = failure.message?.take(180) ?: "准备核心失败，请重试。"
+                error = failure.galRuntimeMessage("准备核心失败，请重试。")
             } finally {
                 working = null
                 operation = null

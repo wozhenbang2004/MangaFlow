@@ -124,6 +124,13 @@ internal fun GalLocalOverview(
                     library.items?.any { it == game } == true
             }
         }
+        library.recentSettlement(game)?.nonZeroExit?.let { code ->
+            Text("上次进程退出码 · ${code.galExitLabel()}", color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.titleSmall)
+            Text(code.galExitAdvice(), style = MaterialTheme.typography.bodySmall)
+            if (game.saveFolderUri != null)
+                Text("如需回退，请先在「管理存档」核对备份时间和文件差异。", style = MaterialTheme.typography.bodySmall)
+        }
         if (game.folderUri != null || game.pspDocumentUri != null || game.androidPackageName != null) {
             Text("启动位置",
                 style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })

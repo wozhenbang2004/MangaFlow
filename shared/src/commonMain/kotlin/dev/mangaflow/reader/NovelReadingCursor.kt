@@ -1,5 +1,6 @@
 package dev.mangaflow.reader
 
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -29,7 +30,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
 private data class NovelCursorValue(val block: Int, val offset: Int)
-private class NovelReveal(val point: NovelCursorValue, val revision: Int, val follow: Boolean)
+private class NovelReveal(
+    val point: NovelCursorValue, val revision: Int, val follow: Boolean, val screenY: Int? = null,
+)
 
 /** The paragraph being read can differ from the first lazy item, e.g. at the chapter end.
  * Only actual reading input and started utterances move the logical cursor. */
@@ -82,7 +85,27 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
     }
 
     fun align(revision: Int, follow: Boolean = false) {
-        if (offset > 0) reveal = NovelReveal(point, revision, follow)
+        if ((offset > 0 || follow) && reveal?.takeIf { it.revision == revision }?.screenY == null)
+            reveal = NovelReveal(point, revision, follow)
+    }
+
+    // Keep the active line at the same screen ordinate across a font change.
+    // An offset into a long paragraph must never be replaced by its first line.
+    fun beforeReflow(list: LazyListState, revision: Int) {
+        // A larger heading at the very start must not push the book off its opening edge.
+        if (block == 0 && offset == 0 && !list.canScrollBackward) return
+        val info = list.layoutInfo
+        val item = info.visibleItemsInfo.firstOrNull { it.index == block }
+        val layout = layouts[block]
+        if (layout == null || item == null) {
+            align(revision)
+            return
+        }
+        val top = layout.getLineTop(layout.getLineForOffset(offset)).roundToInt() +
+            if (block == 0) headingHeight else 0
+        val y = item.offset + top - info.viewportStartOffset
+        val visible = y in 0 until (info.viewportEndOffset - info.viewportStartOffset)
+        reveal = NovelReveal(point, revision, follow = false, screenY = if (visible) y else info.beforeContentPadding)
     }
 
     fun report(send: (Int, Int, NovelSaveIssue?) -> Boolean, confirm: Boolean = false, retry: NovelSaveIssue? = null) {
@@ -130,15 +153,30 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
             try {
                 if (request.revision != revision()) return@LaunchedEffect
                 val index = request.point.block
+                if (request.screenY != null) {
+                    // The old layout can still be registered during composition.
+                    withFrameNanos { }
+                    if (reveal !== request || request.revision != revision() || list.isScrollInProgress) return@LaunchedEffect
+                    if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
+                }
                 // Wait only for this text's own layout. Never retain offscreen paragraphs.
                 val layout = withTimeoutOrNull(1_500L) {
                     snapshotFlow { layouts[index] }.filterNotNull().first()
                 } ?: return@LaunchedEffect
-                withFrameNanos { }
+                if (request.screenY == null) withFrameNanos { }
                 if (reveal !== request || request.revision != revision() || list.isScrollInProgress) return@LaunchedEffect
                 val current = layouts[index] ?: layout
                 val line = current.getLineForOffset(request.point.offset)
                 val dy = current.getLineTop(line).roundToInt() + if (index == 0) headingHeight else 0
+                if (request.screenY != null) {
+                    val view = list.layoutInfo
+                    val item = view.visibleItemsInfo.firstOrNull { it.index == index }
+                    if (item != null) {
+                        val delta = item.offset + dy - view.viewportStartOffset - request.screenY
+                        if (delta != 0) list.scrollBy(delta.toFloat())
+                        return@LaunchedEffect
+                    }
+                }
                 if (request.follow) {
                     val view = list.layoutInfo
                     val item = view.visibleItemsInfo.firstOrNull { it.index == index }

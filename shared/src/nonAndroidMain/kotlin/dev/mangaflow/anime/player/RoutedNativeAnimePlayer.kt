@@ -119,7 +119,7 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
         val cache = streamCache
         if (cache == null) return@withContext if (request.positionMs == 0L)
             AnimeStartupCacheResult(cacheStartup(request.asset, request.maximumBytes, request.validUntil))
-        else AnimeStartupCacheResult(0L, detail = "当前平台仅支持起始片段预读")
+        else AnimeStartupCacheResult(0L, detail = "当前平台仅支持起始片段预读", retryable = false)
         rawStartup?.let(::retireRawStartup)
         val snapshot = state.value
         val pending = RawStartup(request.asset, snapshot.sessionGeneration, snapshot.timelineGeneration, request.validUntil)
@@ -173,6 +173,15 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
             if (cachedStartup === receipt) cachedStartup = null
         }
         return media.bytes.size.toLong()
+    }
+
+    override val startupFrameSupported: Boolean get() = supportsDecoderStartup
+
+    override fun retainsStartupFrame(asset: AnimePlaybackAsset): Boolean {
+        val parked = startup ?: return false
+        return parked.asset === asset && parked.ready && startupCurrent(parked) &&
+            parked.transport?.lastFailure == null &&
+            parked.backend?.state?.value?.let { it.mediaStatus == MediaStatus.Ready && !it.playWhenReady } == true
     }
 
     override suspend fun prepareStartup(asset: AnimePlaybackAsset, positionMs: Long, byteLimit: Long,
@@ -241,7 +250,8 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
     }
 
     private fun startupCurrent(pending: DecoderStartup) = state.value.sessionGeneration == pending.session &&
-        state.value.timelineGeneration == pending.timeline && options.sameDecoderStartupOptions(pending.options) &&
+        state.value.ownsNextStartup(pending.timeline) &&
+        (options === pending.options || options.sameDecoderStartupOptions(pending.options)) &&
         monotonicTimeMillis() < pending.validUntil && pending.asset.expiresAt?.let { it > wallTimeMillis() } != false
 
     private fun admits(pending: DecoderStartup, next: AnimePlayerRequest) = pending.ready && foreground &&
@@ -452,7 +462,12 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
                 }
                 if (isCurrent(generation) && engine.value === native) {
                     if (fact.mediaStatus == MediaStatus.Ready && !fact.isBuffering) recoveryNotice = null
-                    if (!state.value.isPlaying && !state.value.ended) startup?.let(::retireDecoderStartup)
+                    if (!state.value.isPlaying && !state.value.ended) startup?.let { parked ->
+                        // A jump over credits can briefly buffer before the native Ended event.
+                        // Keep only a finished, still-matching decoder across that exact jump.
+                        if (!parked.ready || !foreground || state.value.endingSkipFromTimeline != parked.timeline ||
+                            !startupCurrent(parked)) retireDecoderStartup(parked)
+                    }
                     onPlaybackStateNative()
                 }
             }

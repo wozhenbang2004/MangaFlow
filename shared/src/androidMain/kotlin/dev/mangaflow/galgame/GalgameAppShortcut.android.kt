@@ -159,7 +159,9 @@ internal actual suspend fun isGalAppShortcutInstalled(
         (minimumVersion == null || installed.galVersionCode() >= minimumVersion) && findGalAppIntent(context, name) != null
 }
 
-internal suspend fun launchAndroidGalApp(context: PlatformContext, game: GalGame): GalLaunchResult =
+internal suspend fun launchAndroidGalApp(
+    context: PlatformContext, game: GalGame, request: GalLaunchRequest,
+): GalLaunchResult =
     withContext(Dispatchers.IO) {
         val packageName = galAndroidPackageName(game.androidPackageName)
             ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请先为这部作品选择已安装的 Android 应用。")
@@ -172,7 +174,7 @@ internal suspend fun launchAndroidGalApp(context: PlatformContext, game: GalGame
         if (game.androidVersionCode?.let { installed.galVersionCode() < it } == true) {
             return@withContext GalLaunchResult(GalLaunchStatus.SETUP_REQUIRED, "本机仍是较旧版本，请先完成所选游戏包的系统安装。")
         }
-        withContext(Dispatchers.Main.immediate) {
+        request.dispatch {
             if (startRunner(context, intent)) GalLaunchResult(GalLaunchStatus.HANDED_OFF, "已打开 Android 游戏。")
             else GalLaunchResult(GalLaunchStatus.FAILED, "无法打开 Android 游戏，请检查应用是否启用。")
         }

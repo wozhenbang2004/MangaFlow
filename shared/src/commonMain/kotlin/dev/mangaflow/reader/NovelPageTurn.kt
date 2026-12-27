@@ -1,7 +1,11 @@
 package dev.mangaflow.reader
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.FloatState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
@@ -13,11 +17,59 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import kotlin.math.abs
+
+/** Claim one horizontal touch only after direction is clear. Vertical reading,
+ * a second finger, child actions and the system's back edges keep ownership. */
+@Composable
+internal fun Modifier.novelPageSwipe(enabled: Boolean, pageStep: () -> Float, onTurn: (Float) -> Unit): Modifier {
+    val turn by rememberUpdatedState(onTurn)
+    val measureStep by rememberUpdatedState(pageStep)
+    if (!enabled) return this
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            if (down.type != PointerType.Touch) return@awaitEachGesture
+            val viewport = size
+            val edge = 24.dp.toPx()
+            if (down.position.x < edge || down.position.x > viewport.width - edge) return@awaitEachGesture
+            val slop = viewConfiguration.touchSlop
+            val distance = maxOf(slop * 2f, minOf(72.dp.toPx(), viewport.width * .18f))
+            // Consuming a drag may hide the toolbars before release. Use the
+            // unobscured reading height from the start of this gesture.
+            val step = measureStep()
+            var direction = 0
+            while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.singleOrNull() ?: break
+                if (change.id != down.id || change.isConsumed || viewport != size) break
+                val delta = change.position - down.position
+                val dx = abs(delta.x)
+                val dy = abs(delta.y)
+                if (direction == 0) {
+                    if (dy >= slop && dy * 1.5f >= dx) break
+                    if (dx <= slop || dx <= dy * 1.5f) {
+                        if (!change.pressed) break
+                        continue
+                    }
+                    direction = if (delta.x < 0f) 1 else -1
+                }
+                change.consume()
+                if (!change.pressed) {
+                    if (change.previousPressed && -delta.x * direction >= distance && dx > dy * 1.5f)
+                        turn(step * direction)
+                    break
+                }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun novelPaperTurnAllowed(): Boolean {

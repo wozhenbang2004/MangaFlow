@@ -70,6 +70,9 @@ internal fun GalLastPlaySummary(game: GalGame, library: GalGameLibrary, enabled:
 
 private data class GalFolderChange(val owner: GalGame, val target: String?)
 
+private val GalSaveBackup.exitLabel: String?
+    get() = processExitCode?.let { if (it == 0) "退出时自动备份" else "自动备份 · 退出码 ${it.galExitLabel()}" }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Boolean, initiallyExpanded: Boolean = false) {
@@ -264,11 +267,13 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     val backups = inventory?.backups.orEmpty()
     val skipped = inventory?.unreadable ?: 0
     val canSelect = allowed && !reading && !readFailed
-    val counts = remember(backups) { listOf(backups.size, backups.count { it.sourceTitle != null }, backups.count { it.preRestore }) }
+    val counts = remember(backups) { listOf(backups.size, backups.count { it.sourceTitle != null },
+        backups.count { it.preRestore }, backups.count { it.processExitCode != null }) }
     val filtered = remember(backups, filter) {
         when (filter) {
             1 -> backups.filter { it.sourceTitle != null }
             2 -> backups.filter { it.preRestore }
+            3 -> backups.filter { it.processExitCode != null }
             else -> backups
         }
     }
@@ -306,13 +311,15 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     if (backups.isNotEmpty()) Text("导出的 ZIP 未加密，含作品名、存档文件及目录结构。请保存在私人位置。",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    if (filter != 0 || counts[1] > 0 || counts[2] > 0) {
-        CollectionTabs(listOf("全部", "导入", "恢复前"), filter, { chosen ->
+    if (filter != 0 || counts[1] > 0 || counts[2] > 0 || counts[3] > 0) {
+        val labels = if (filter == 3 || counts[3] > 0) listOf("全部", "导入", "恢复前", "自动")
+            else listOf("全部", "导入", "恢复前")
+        CollectionTabs(labels, filter, { chosen ->
             if (filter != chosen) {
                 filter = chosen
                 page = 0
             }
-        }, Modifier.fillMaxWidth(), enabled = !mutating, counts = counts, unit = "份")
+        }, Modifier.fillMaxWidth(), enabled = !mutating, counts = counts.take(labels.size), unit = "份")
     }
     if (reference != null) {
         MotionTextButton(onClick = { compareId = null }) {
@@ -330,6 +337,7 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         val details = listOfNotNull(
             backup.cloudVersionKey?.let { "云端导入 ${galCloudVersionLabel(it)}" },
             "恢复前".takeIf { backup.preRestore },
+            backup.exitLabel,
             if (empty) "空目录" else "${backup.fileCount} 个文件",
             backup.payloadBytes?.let(::galTransferAmount),
         ).joinToString(" · ")
@@ -439,6 +447,9 @@ private fun GalCompareSaves(
                 chosen.sourceTitle != null && chosen.edition == null -> add("导入文件没有版本信息，无法核对存档格式。")
                 chosen.sourceTitle != null -> add("导入备份可能来自不同发行版，请确认存档格式兼容。")
             }
+            chosen.processExitCode?.takeIf { it != 0 }?.let { code ->
+                add("此备份创建于游戏进程返回 ${code.galExitLabel()} 后。文件校验无法确认游戏是否正常保存，请核对进度。")
+            }
             if (chosen.payloadSha256 == null) add("旧备份没有原始校验记录。只能确认恢复时的文件与本次预览一致。")
             if (latest != null && chosen.createdAt < latest.createdAt) add("所选版本早于最近一次本机备份。")
         }
@@ -461,7 +472,7 @@ private fun GalCompareSaves(
                             item.cloudVersionKey != null -> "云端导入 ${galCloudVersionLabel(item.cloudVersionKey)}"
                             item.sourceTitle != null -> "ZIP 导入"
                             item.preRestore -> "恢复前"
-                            else -> "本机备份"
+                            else -> item.exitLabel ?: "本机备份"
                         }
                         val verified = if (primary) checked?.selected else null
                         Text(listOfNotNull(kind, "${item.fileCount} 个文件", verified?.let { "${it.directories} 个子目录" },

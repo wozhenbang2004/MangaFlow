@@ -491,6 +491,17 @@ internal class AndroidAnimePlayer(
             preparedVideoRetainedBytes = reusablePreparedVideo?.receipt?.bytes ?: 0L, preparedVideoIssue = null)
     }
 
+    override val startupFrameSupported: Boolean get() = true
+
+    override fun retainsStartupFrame(asset: AnimePlaybackAsset): Boolean {
+        val owner = startup ?: return false
+        return owner.asset === asset && owner.firstFrame && owner.player.playerError == null &&
+            owner.player.playbackState == Player.STATE_READY && owner.player.currentPosition == owner.positionMs &&
+            owner.validUntil > SystemClock.elapsedRealtime() && owner.asset.expiresAt?.let { it > wallTimeMillis() } != false &&
+            (options === owner.options || sameStartupConfiguration(options, owner.options)) &&
+            loadControls[owner.player]?.hasCompatibleBackBuffer(options) == true
+    }
+
     override suspend fun prepareStartup(asset: AnimePlaybackAsset, positionMs: Long, byteLimit: Long, validUntil: Long): Boolean =
         withContext(Dispatchers.Main.immediate) {
             if (byteLimit <= 0L || !foreground || state.value.isBuffering ||

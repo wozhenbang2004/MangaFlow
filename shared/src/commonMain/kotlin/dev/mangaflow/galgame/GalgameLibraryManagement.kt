@@ -104,8 +104,12 @@ internal fun GalLibraryManagement(
     val failures = library.autoSnapshotFailures
     val unsaved = library.failedPlaytimes
     val pending = library.pendingHostWrites
-    val attention = remember(list, failures, unsaved, pending) {
-        list.rows.filter { it.game.id in failures || it.game.id in unsaved || it.game.id in pending }
+    val attention = remember(list, failures, unsaved, pending, library.activeSessions) {
+        list.rows.filter {
+            val last = library.recentSettlement(it.game)
+            it.game.id in failures || it.game.id in unsaved || it.game.id in pending ||
+                last?.nonZeroExit != null || last?.interrupted == true
+        }
     }
     val choices = linkedMapOf(
         GalManagementList.LOCAL to list.local,
@@ -185,7 +189,7 @@ internal fun GalLibraryManagement(
         GalManagementList.UNLINKED -> "包括网页游戏和未关联本机文件的记录。可在作品详情中编辑。"
         GalManagementList.EDITIONS -> "按当前列表中无冲突的 VNDB 或 Bangumi 标识归组，每个版本独立管理入口与记录。"
         GalManagementList.SAVES -> "仅列出目录版游戏。请在对应版本中选择专用存档目录。"
-        GalManagementList.ATTENTION -> "在对应版本中查看自动备份或游玩记录的写入情况。"
+        GalManagementList.ATTENTION -> "打开对应版本，核对上次退出、自动备份和游玩记录。"
         GalManagementList.WEEK -> "按本机记录的游玩时长排序。"
     }
     Text(if (shown.isEmpty()) "当前范围没有匹配记录。" else hint,
@@ -200,7 +204,9 @@ internal fun GalLibraryManagement(
             in failures -> "自动备份失败"
             in unsaved -> "时长待保存"
             in pending -> "会话待写入"
-            else -> null
+            else -> library.recentSettlement(game)?.let { last ->
+                if (last.interrupted) "上次会话中断" else last.nonZeroExit?.let { "退出码 ${it.galExitLabel()}" }
+            }
         }
         val detail = listOfNotNull(
             "已隐藏".takeIf { game.hidden },

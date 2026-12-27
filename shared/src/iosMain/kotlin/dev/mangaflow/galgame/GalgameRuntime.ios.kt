@@ -8,9 +8,9 @@ internal actual fun GalRuntimeManagement(
     context: PlatformContext,
     game: GalGame?,
     runner: GalRunner?,
-    downloads: GalDownloadCenter,
+    library: GalGameLibrary,
     onNotice: (String) -> Unit,
-    onPlayReady: (() -> Unit)?,
+    onPlayReady: ((prepareEngineCore: Boolean) -> Unit)?,
 ) = Unit
 
 @Composable
