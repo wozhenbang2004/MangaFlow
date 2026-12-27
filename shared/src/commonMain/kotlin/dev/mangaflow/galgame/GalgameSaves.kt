@@ -101,6 +101,17 @@ internal fun GalGame.sharesSaveTree(other: GalGame): Boolean {
 
 internal data class GalSaveInventory(val backups: List<GalSaveBackup>, val unreadable: Int)
 
+/** Ephemeral proof of the two trees the user compared. No names or file contents are retained. */
+internal data class GalSaveContents(
+    val files: Int, val bytes: Long, val payload: String, val directories: Int, val layout: String,
+)
+
+internal data class GalRestoreReview(
+    val current: GalSaveContents, val selected: GalSaveContents,
+    val added: Int, val updated: Int, val removed: Int,
+    val peers: Set<String> = emptySet(),
+)
+
 internal expect val galSaveBackupsAvailable: Boolean
 
 internal class GalBackupExportLauncher(private val request: (String) -> Unit) {
@@ -117,6 +128,9 @@ internal expect suspend fun prepareGalSaveFolder(context: PlatformContext, game:
 internal expect suspend fun galSaveRecoveryWarning(context: PlatformContext, game: GalGame): String?
 internal expect suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory
 internal expect suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup
-internal expect suspend fun restoreGalSaveBackup(context: PlatformContext, game: GalGame, confirmed: GalSaveBackup): GalSaveBackup
+internal expect suspend fun compareGalSaveBackup(context: PlatformContext, game: GalGame, confirmed: GalSaveBackup): GalRestoreReview
+internal expect suspend fun restoreGalSaveBackup(
+    context: PlatformContext, game: GalGame, confirmed: GalSaveBackup, review: GalRestoreReview,
+): GalSaveBackup
 internal expect suspend fun exportGalSaveBackup(context: PlatformContext, game: GalGame, backupId: String, uri: String)
 internal expect suspend fun importGalSaveBackup(context: PlatformContext, game: GalGame, uri: String): GalSaveBackup

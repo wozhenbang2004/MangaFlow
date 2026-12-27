@@ -547,7 +547,8 @@ internal fun SourceImportSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
                     MotionTextButton(onClick = { prepared = null; failure = null; installNotice = null }, enabled = busy == null) { Text("重新选择") }
                     MotionButton(onClick = {
-                        val handle = operations.installSource(store, registry, bundle, markAdult)
+                        val handle = operations.installSource(store, registry, bundle, markAdult,
+                            installed.firstOrNull { it.sourceId == bundle.sourceId }?.digest)
                         failure = null
                         if (handle.accepted) {
                             installNotice = null

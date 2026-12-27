@@ -10,7 +10,6 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import dev.mangaflow.json.JSONObject
@@ -28,7 +27,8 @@ data class BodySourceRegistryEntry(
 class BodySourceRegistry(context: Context, sources: List<BodySourceInfo>) {
     private val disk = context.applicationContext.getSharedPreferences("mangaflow_library", PRIVATE_STORAGE)
     private var installedSources = sources.distinctBy { it.id }.toList()
-    private val mutex = Mutex()
+    private val mutex = mangaRegistryWriter
+    private var loadedEpoch = restoreEpoch
     private val mutableEntries = MutableStateFlow(readEntries())
     val entries: StateFlow<List<BodySourceRegistryEntry>> = mutableEntries.asStateFlow()
 
@@ -58,15 +58,28 @@ class BodySourceRegistry(context: Context, sources: List<BodySourceInfo>) {
         entry.copy(enabled = true, removed = false)
     }
 
+    internal val restoreEpoch: Long get() = restored.value
+
+    internal suspend fun enableInstalled(
+        id: String, digest: String, markAdult: Boolean, epoch: Long, isCurrent: () -> Boolean,
+    ) = update(id) { entry ->
+        check(entry.isInstalled && entry.source.revision == digest && epoch == restoreEpoch && isCurrent()) {
+            "来源或分区设置已变更，请重新核对。"
+        }
+        entry.copy(enabled = true, removed = false, adult = entry.adult || markAdult)
+    }
+
     suspend fun updateInstalledSources(sources: List<BodySourceInfo>) = withContext(Dispatchers.IO) {
         mutex.withLock {
             val next = sources.distinctBy { it.id }.toList()
             val saved = JSONObject(disk.getString(KEY, "{}") ?: "{}")
-            mutableEntries.value.forEach { entry ->
+            // The script collector can run before the restore listener reloads this cache.
+            val entries = if (loadedEpoch == restoreEpoch) mutableEntries.value else readEntries()
+            entries.forEach { entry ->
                 val value = saved.optJSONObject(entry.source.id) ?: JSONObject()
                     .put("enabled", entry.enabled).put("removed", entry.removed)
                 value.put("source", encodeSource(entry.source))
-                value.put("adult", entry.adult)
+                if (!value.has("adult") || entry.source.adult) value.put("adult", entry.adult)
                 if (next.none { it.id == entry.source.id }) value.put("enabled", false).put("removed", true)
                 saved.put(entry.source.id, value)
             }
@@ -78,17 +91,24 @@ class BodySourceRegistry(context: Context, sources: List<BodySourceInfo>) {
             }
             check(disk.edit().putString(KEY, saved.toString()).commit()) { "来源安装状态未能保存，请检查存储空间。" }
             installedSources = next
-            mutableEntries.value = readEntries()
+            reloadLocked()
         }
     }
 
-    suspend fun reload() = withContext(Dispatchers.IO) { mutex.withLock { mutableEntries.value = readEntries() } }
+    private fun reloadLocked() {
+        mutableEntries.value = readEntries()
+        loadedEpoch = restoreEpoch
+    }
+
+    suspend fun reload() = withContext(Dispatchers.IO) { mutex.withLock { reloadLocked() } }
 
     private suspend fun update(
         sourceId: String,
         transform: (BodySourceRegistryEntry) -> BodySourceRegistryEntry,
-    ) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+    ) {
+        val epoch = restoreEpoch
+        withContext(Dispatchers.IO) { mutex.withLock {
+            check(epoch == restoreEpoch && loadedEpoch == epoch) { "来源设置已从备份恢复，请重新核对。" }
             val current = mutableEntries.value
             val index = current.indexOfFirst { it.source.id == sourceId }
             require(index >= 0) { "这个来源尚未安装，无法修改。" }
@@ -103,7 +123,7 @@ class BodySourceRegistry(context: Context, sources: List<BodySourceInfo>) {
                 "来源设置未能保存，请检查存储空间后重试。"
             }
             mutableEntries.value = next
-        }
+        } }
     }
 
     private fun readEntries(): List<BodySourceRegistryEntry> {
@@ -134,7 +154,12 @@ class BodySourceRegistry(context: Context, sources: List<BodySourceInfo>) {
     private fun encodeSource(source: BodySourceInfo) = JSONObject().put("name", source.name)
         .put("language", source.language).put("homeUrl", source.homeUrl).put("iconUrl", source.iconUrl).put("revision", source.revision).put("adult", source.adult)
 
-    private companion object {
-        const val KEY = "body_source_registry"
+    companion object {
+        private const val KEY = ScriptBackupProfiles.KEY
+        private val restored = MutableStateFlow(0L)
+        internal val replacements = restored.asStateFlow()
+
+        // Called by LibraryStore while holding the same registry writer.
+        internal fun libraryReplaced() { restored.value++ }
     }
 }

@@ -27,7 +27,12 @@ internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId:
 internal actual suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup =
     error("此平台暂不支持 Galgame 存档备份。")
 
-internal actual suspend fun restoreGalSaveBackup(context: PlatformContext, game: GalGame, confirmed: GalSaveBackup): GalSaveBackup =
+internal actual suspend fun compareGalSaveBackup(context: PlatformContext, game: GalGame, confirmed: GalSaveBackup): GalRestoreReview =
+    error("此平台暂不支持 Galgame 存档恢复。")
+
+internal actual suspend fun restoreGalSaveBackup(
+    context: PlatformContext, game: GalGame, confirmed: GalSaveBackup, review: GalRestoreReview,
+): GalSaveBackup =
     error("此平台暂不支持 Galgame 存档恢复。")
 
 internal actual suspend fun exportGalSaveBackup(context: PlatformContext, game: GalGame, backupId: String, uri: String) {

@@ -139,6 +139,7 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import dev.mangaflow.storage.mangaRegistryWriter
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import dev.mangaflow.platform.ConcurrentSet
@@ -2656,13 +2657,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val state = _sourceManagement.value ?: return
         if (state.connecting || state.sourceId != "komiic" || domain !in KomiicBodySource.BASE_URLS) return
         val request = sourceManagementRequest
+        val epoch = library.backupRestored.value
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) {
+                withContext(Dispatchers.IO) { mangaRegistryWriter.withLock {
+                    check(epoch == library.backupRestored.value) { "来源设置已恢复，请重新选择线路。" }
                     check(sourcePreferences.edit().putString("body_source_komiic_domain", domain).commit()) {
                         "来源线路未能保存，请检查存储空间。"
                     }
-                }
+                } }
                 repository.invalidatePageCache("komiic")
                 if (request != sourceManagementRequest || _sourceManagement.value?.work?.id != state.work.id ||
                     _sourceManagement.value?.sourceId != "komiic") return@launch
@@ -2906,9 +2909,13 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
     }
 
-    private suspend fun saveSourceResumePolicy(policy: String) = withContext(Dispatchers.IO) {
-        check(sourcePreferences.edit().putString("source_resume_policy", policy).commit()) { "续读选择未能保存，请检查存储空间。" }
-        _sourceResumePolicy.value = policy
+    private suspend fun saveSourceResumePolicy(policy: String) {
+        val epoch = library.backupRestored.value
+        withContext(Dispatchers.IO) { mangaRegistryWriter.withLock {
+            check(epoch == library.backupRestored.value) { "来源设置已恢复，请重新选择续读方式。" }
+            check(sourcePreferences.edit().putString("source_resume_policy", policy).commit()) { "续读选择未能保存，请检查存储空间。" }
+            _sourceResumePolicy.value = policy
+        } }
     }
 
     fun confirmSourceResumeChoice(samePage: Boolean, remember: Boolean) {

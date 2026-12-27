@@ -7,29 +7,33 @@ import kotlin.time.Instant
 
 // Formats: PotatoVN f18d015 Galgame.cs and RecordPlayTimeTask.cs, LunaBox 38bdde2 PlayniteGame,
 // and YukiHub 5e77852's Vnite gameDocs.json / legacy LunaBox games.csv migration contracts.
-internal fun parseGalForeignLibrary(payload: String, objectRoot: JSONObject?, maxRows: Int): List<GalGame> {
-    val games = when {
+internal fun parseGalForeignLibrary(payload: String, objectRoot: JSONObject?, maxRows: Int): GalLibraryFile {
+    // Retain repeated IDs for review. Different versions must not silently inherit the first row.
+    return when {
         objectRoot != null -> {
             require(objectRoot.length() in 1..maxRows) { "Vnite 游戏库条目数有误。" }
-            objectRoot.keys().asSequence().map { id ->
+            GalLibraryFile("Vnite JSON", objectRoot.keys().asSequence().map { id ->
                 readVniteGame(objectRoot.getJSONObject(id), id)
-            }.toList()
+            }.toList())
         }
         payload.startsWith('[') -> {
             val rows = JSONArray(payload)
             require(rows.length() in 1..maxRows) { "游戏库条目数有误。" }
             val first = rows.getJSONObject(0)
-            val convert: (JSONObject) -> GalGame = when {
-                first.has("Name") && first.has("Ids") && (first.has("Uuid") || first.has("RssType")) -> ::readPotatoGame
-                first.has("metadata") && (first.has("_id") || first.has("id")) -> { row -> readVniteGame(row) }
-                first.has("name") && first.has("source_type") && first.has("source_id") -> ::readPlayniteGame
+            fun parse(format: String, convert: (JSONObject) -> GalGame) =
+                GalLibraryFile(format, List(rows.length()) { index -> convert(rows.getJSONObject(index)) })
+            when {
+                first.has("Name") && first.has("Ids") && (first.has("Uuid") || first.has("RssType")) ->
+                    parse("PotatoVN JSON", ::readPotatoGame)
+                first.has("metadata") && (first.has("_id") || first.has("id")) ->
+                    parse("Vnite JSON") { readVniteGame(it) }
+                first.has("name") && first.has("source_type") && first.has("source_id") ->
+                    parse("Playnite JSON", ::readPlayniteGame)
                 else -> error("未识别此游戏库格式。请使用游戏库备份或对应软件的导出文件。")
             }
-            List(rows.length()) { index -> convert(rows.getJSONObject(index)) }
         }
-        else -> readLegacyLunaBox(payload, maxRows)
+        else -> GalLibraryFile("LunaBox CSV", readLegacyLunaBox(payload, maxRows))
     }
-    return games.distinctBy(GalGame::id)
 }
 
 private fun readPotatoGame(row: JSONObject): GalGame {
@@ -176,6 +180,7 @@ private fun readGalCsv(payload: String, maxRows: Int): List<List<String>> = buil
     var quoteClosed = false
     var index = 0
     fun finishField() {
+        require(row.size < 512) { "CSV 列数超过上限。" }
         row.add(field.toString())
         field.clear()
         quoteClosed = false

@@ -347,7 +347,7 @@ private fun AnimeSourceManagerDetail(
     onRemoved: () -> Unit,
 ) {
     var technicalExpanded by remember { mutableStateOf(false) }
-    var removeConfirm by remember { mutableStateOf(false) }
+    var removeConfirm by remember(source.id, source.revision) { mutableStateOf(false) }
     val native = fixedBuiltIn || source.id in BUNDLED_ANIME_SOURCE_IDS
     val preparation = state.sourcePreparation[source.id]
     val preparationNote = preparation?.message
@@ -393,7 +393,7 @@ private fun AnimeSourceManagerDetail(
             Text("移除已安装脚本。作品关联与观看记录保留，可重新准备后继续。", style = MaterialTheme.typography.bodyMedium)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 MotionTextButton(onClick = { removeConfirm = false }) { Text("取消") }
-                MotionButton(onClick = { controller.removeSource(source.id); onRemoved() }, enabled = !busy,
+                MotionButton(onClick = { controller.removeSource(source.id, source.revision); onRemoved() }, enabled = !busy,
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("确认移除") }
             }
         } else when {

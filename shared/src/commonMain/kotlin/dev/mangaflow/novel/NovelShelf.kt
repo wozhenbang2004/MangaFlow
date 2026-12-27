@@ -138,8 +138,8 @@ internal fun NovelShelf(
     }
     // Per-book checks publish several intermediate states. Only a change to the
     // relevant membership set should move a tile or re-sort a large collection.
-    val owners = remember(library.saved) { library.saved.associateBy { it.key } }
-    val checks = remember(following, owners, library.following) {
+    val owners = remember(library.saved, library.restoreEpoch) { library.saved.associateBy { it.key } }
+    val checks = remember(following, owners, library.following, library.restoreEpoch) {
         following.filter { (key, result) -> key in library.following && owners[key] === result.observed }
     }
     val updated = remember(checks) { checks.filterValues { it.updated }.keys }

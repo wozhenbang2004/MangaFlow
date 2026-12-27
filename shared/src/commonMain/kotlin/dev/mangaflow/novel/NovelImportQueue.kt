@@ -32,7 +32,7 @@ internal class ImportStatus(
 /** Keep temporary picker grants only in the running batch. Retry always starts with a fresh choice. */
 internal class NovelImportQueue(private val services: NovelServices, private val scope: CoroutineScope) {
     private class Request(
-        val expectedId: String?, val done: (NovelBook) -> Unit, val failed: (String) -> Unit,
+        val expectedId: String?, val done: (NovelBook) -> Unit, val failed: (String) -> Unit, val restoreEpoch: Long,
     )
     private var request by mutableStateOf<Request?>(null)
     private var work by mutableStateOf<Job?>(null)
@@ -52,7 +52,7 @@ internal class NovelImportQueue(private val services: NovelServices, private val
     ) {
         if (busy) return
         reportOpen = false
-        request = Request(expectedId, done, failed)
+        request = Request(expectedId, done, failed, services.library.state.value.restoreEpoch)
         try {
             picker.launch(arrayOf("application/epub+zip", "text/plain", "application/octet-stream", "*/*"))
         } catch (_: Exception) {
@@ -66,6 +66,8 @@ internal class NovelImportQueue(private val services: NovelServices, private val
         if ((owner.expectedId != null) != repair || running) return
         request = null
         if (uris.isEmpty()) return
+        if (owner.restoreEpoch != services.library.state.value.restoreEpoch)
+            return owner.failed("轻小说记录已恢复，请重新选择文件。")
         if (repair && uris.size != 1) return owner.failed("请选择原来的那一本书。")
         repairing = owner.expectedId
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -103,7 +105,7 @@ internal class NovelImportQueue(private val services: NovelServices, private val
         suspend fun flush() {
             if (pending.isEmpty()) return
             val books = pending.map { it.book }
-            novelResult { services.library.recordLocalImports(books, !repair, initial) }.onSuccess {
+            novelResult { services.library.recordLocalImports(books, !repair, initial, owner.restoreEpoch) }.onSuccess {
                 saved += pending.size
                 restored += pending.count { it.repaired }
                 reused += pending.count { it.reused }

@@ -55,6 +55,22 @@ internal data class LocalNovelImport(val book: NovelBook, val reused: Boolean, v
 // through portable backups, where the book index itself is intentionally absent.
 private fun chapterLocator(id: String, layout: Int) = if (layout == 1) id else "local2/$id"
 
+/** Portable positions have no local index to consult. Validate only the native identity
+ * and layout recorded in the backup. A device can still import the original later. */
+internal fun requireLocalNovelBookId(id: String) {
+    require(localBookId.matches(id)) { INCOMPATIBLE }
+}
+
+internal fun localNovelBackupLayout(volume: String, chapter: NovelChapter): Int {
+    require(volume == "local" && localChapterId.matches(chapter.id) && !chapter.locked &&
+        chapter.id.drop(1).toInt() <= 10_000) { INCOMPATIBLE }
+    return when (chapter.locator) {
+        chapterLocator(chapter.id, 1) -> 1
+        chapterLocator(chapter.id, 2) -> 2
+        else -> error(INCOMPATIBLE)
+    }
+}
+
 // Backups contain cursors but no files. On a second device the same original
 // may already have been imported with a different chapter layout.
 internal fun NovelLibraryState.requireLocalPositions(

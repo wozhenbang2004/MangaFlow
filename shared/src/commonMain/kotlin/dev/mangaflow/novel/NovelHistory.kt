@@ -200,9 +200,9 @@ internal fun NovelHistory(
         }
     }
     val view = HistoryView.entries[scope]
-    val messages = remember { SnackbarHostState() }
-    val actions = rememberCoroutineScope()
-    var pending by remember { mutableStateOf(emptySet<NovelBookmark>()) }
+    val messages = remember(library.restoreEpoch) { SnackbarHostState() }
+    val actions = key(library.restoreEpoch) { rememberCoroutineScope() }
+    var pending by remember(library.restoreEpoch) { mutableStateOf(emptySet<NovelBookmark>()) }
     fun remove(mark: NovelBookmark) {
         if (!active || mark in pending || mark !in library.bookmarks) return
         pending += mark
@@ -470,11 +470,11 @@ private fun HistoryTimeline.RecordCommands(
     }
     val context = LocalMangaContext.current
     val desktop = platformKind == PlatformKind.DESKTOP
-    var captured by remember(point, active) { mutableStateOf<NovelHistorySelection?>(null) }
-    var anchored by remember(point, active) { mutableStateOf(false) }
+    var captured by remember(point, active, library.restoreEpoch) { mutableStateOf<NovelHistorySelection?>(null) }
+    var anchored by remember(point, active, library.restoreEpoch) { mutableStateOf(false) }
     fun capture(trigger: Boolean) {
         if (!active) return
-        captured = NovelHistorySelection(point, library.chapterProgress.filter { it.book.key == point.book.key })
+        captured = NovelHistorySelection(point, library.chapterProgress.filter { it.book.key == point.book.key }, library.restoreEpoch)
         anchored = trigger
     }
     val target = captured

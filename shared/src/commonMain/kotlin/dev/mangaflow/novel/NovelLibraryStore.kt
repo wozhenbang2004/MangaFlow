@@ -15,11 +15,15 @@ import dev.mangaflow.platform.storage.StorageLock
 import dev.mangaflow.platform.storage.filesDir
 import dev.mangaflow.platform.storage.syncStorageFile
 import dev.mangaflow.platform.wallTimeMillis
+import dev.mangaflow.storage.ReadingBackupFailure
+import dev.mangaflow.storage.ReadingBackupGuard
+import dev.mangaflow.storage.ReadingBackupPart
 import dev.mangaflow.sync.LanLibrarySnapshot
 import dev.mangaflow.sync.LanReadingBook
 import dev.mangaflow.sync.LanReadingItem
 import dev.mangaflow.sync.captureNovelReading
 import dev.mangaflow.sync.projectNovelReading
+import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -31,10 +35,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString.Companion.toByteString
 
 internal data class NovelCheckpoint(
@@ -113,13 +120,27 @@ internal data class NovelLibraryState(
     // Keep unreadable entries available for repair without advertising
     // them as readable in the shelf, history, catalogue or adjacent turns.
     val damaged: Set<NovelDownload> = emptySet(),
+    // Process-local only. An old reader or confirmation must retire even when the
+    // restored records happen to be identical, including an empty chapter cursor.
+    val restoreEpoch: Long = 0L,
 )
 
 internal data class NovelLibraryBackupCounts(val saved: Int, val history: Int, val bookmarks: Int)
 
+private fun NovelLibraryState.readingRecords() = copy(downloads = emptyList(), damaged = emptySet())
+
+private fun NovelLibraryState.readingCounts(): NovelLibraryBackupCounts {
+    // LAN can retain chapter history independently of the book's Continue position.
+    val books = progress.mapTo(mutableSetOf()) { it.book.key }
+    chapterProgress.mapTo(books) { it.book.key }
+    return NovelLibraryBackupCounts(saved.size, books.size, bookmarks.size)
+}
+
 // A LAN merge can change a chapter without changing the separately chosen recent branch.
 // A removal is scoped to both projections as they were shown to the reader.
-internal class NovelHistorySelection(val recent: NovelCheckpoint, val chapters: List<NovelCheckpoint>) {
+internal class NovelHistorySelection(
+    val recent: NovelCheckpoint, val chapters: List<NovelCheckpoint>, val restoreEpoch: Long,
+) {
     val book get() = recent.book
 }
 
@@ -130,6 +151,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     private val offlineRoot = StorageFile(application.filesDir, "novel-offline")
     private val ready = CompletableDeferred<Unit>()
     private val writer = Mutex()
+    private val queuedPositions = MutableStateFlow(0)
     private val inspection = Mutex()
     private val mutableState = MutableStateFlow(NovelLibraryState())
     val state: StateFlow<NovelLibraryState> = mutableState.asStateFlow()
@@ -195,16 +217,25 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
 
     suspend fun exportBackup(): JSONObject = withContext(Dispatchers.IO) {
         awaitLoaded()
-        writer.withLock {
-            requireReadable()
-            encodeReading(mutableState.value, portable = true)
+        val snapshot = withTimeoutOrNull(5_000L) { exportSnapshot() }
+            ?: throw ReadingBackupFailure("轻小说记录仍在保存，请稍后重新导出。")
+        encodeReading(snapshot, portable = true)
+    }
+
+    private suspend fun exportSnapshot(): NovelLibraryState {
+        // Exit checkpoints need the writer themselves. Wait outside it, then recheck
+        // under the lock in case another position was queued while we waited.
+        while (true) {
+            queuedPositions.first { it == 0 }
+            writer.withLock {
+                requireReadable()
+                if (queuedPositions.value == 0) return mutableState.value.readingRecords()
+            }
         }
     }
 
-    fun validateBackup(document: JSONObject): NovelLibraryBackupCounts {
-        val reading = decodeReading(document, portable = true)
-        return NovelLibraryBackupCounts(reading.saved.size, reading.progress.size, reading.bookmarks.size)
-    }
+    fun validateBackup(document: JSONObject): NovelLibraryBackupCounts =
+        decodeReading(document, portable = true).readingCounts()
 
     suspend fun awaitRestoreReady() {
         awaitLoaded()
@@ -212,12 +243,41 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         requireReadable()
     }
 
-    suspend fun restoreBackup(document: JSONObject): Unit = withContext(Dispatchers.IO) {
+    // The displayed exit position can be queued before it reaches the writer.
+    // A review must not authorize replacing it just because disk still looks unchanged.
+    internal fun reservePositionWrite(): () -> Unit {
+        val released = atomic(false)
+        queuedPositions.update { it + 1 }
+        return {
+            if (released.compareAndSet(false, true)) queuedPositions.update { it - 1 }
+        }
+    }
+
+    internal suspend fun reviewRestore(): ReadingBackupGuard = withContext(Dispatchers.IO) {
+        awaitLoaded()
+        val reviewed = writer.withLock {
+            if (mutableState.value.readUnavailable)
+                throw ReadingBackupFailure("无法读取本机轻小说记录，已保留书架和离线索引。")
+            mutableState.value.readingRecords()
+        }
+        val counts = reviewed.readingCounts()
+        ReadingBackupGuard(ReadingBackupPart.NOVEL,
+            "书架 ${counts.saved} · 历史 ${counts.history} · 书签 ${counts.bookmarks}") {
+            // Download completion, verification and removal change a separate projection.
+            queuedPositions.value == 0 && mutableState.value.readingRecords() == reviewed
+        }
+    }
+
+    internal suspend fun restoreBackup(document: JSONObject, guard: ReadingBackupGuard): Unit = withContext(Dispatchers.IO) {
         val restored = decodeReading(document, portable = true)
         awaitRestoreReady()
         writer.withLock {
             requireReadable()
-            persist(restored, archives, discardMissingDays = true)
+            guard.verify(ReadingBackupPart.NOVEL)
+            // Preserve the live offline index, damaged generations and device LAN journal.
+            // Publish the new epoch together with the library only after the atomic write.
+            persist(restored.copy(restoreEpoch = mutableState.value.restoreEpoch + 1L),
+                archives, discardMissingDays = true)
         }
     }
 
@@ -251,12 +311,12 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
 
     // A catalogue card is less complete than an opened edition. Check under
     // the writer lock so a concurrent save or follow keeps the richer entry.
-    suspend fun addFromCatalogue(book: NovelBook) = change { before ->
+    suspend fun addFromCatalogue(book: NovelBook, restoreEpoch: Long) = change(restoreEpoch) { before ->
         if (before.saved.any { it.key == book.key }) before
         else before.copy(saved = listOf(book) + before.saved)
     }
 
-    suspend fun setSaved(book: NovelBook, saved: Boolean) = change { before ->
+    suspend fun setSaved(book: NovelBook, saved: Boolean, restoreEpoch: Long) = change(restoreEpoch) { before ->
         if (saved) {
             val entries = before.saved
             val index = entries.indexOfFirst { it.key == book.key }
@@ -271,8 +331,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     // Publish a group of successful local copies in one index write. A
     // repair may refresh metadata, but must not re-add an off-shelf book.
     suspend fun recordLocalImports(
-        books: List<NovelBook>, addToShelf: Boolean, initiallySaved: Set<NovelBookKey>,
-    ) = change { before ->
+        books: List<NovelBook>, addToShelf: Boolean, initiallySaved: Set<NovelBookKey>, restoreEpoch: Long,
+    ) = change(restoreEpoch) { before ->
         require(books.all { it.sourceId == "local_novel" })
         val replacements = books.associateBy(NovelBook::key)
         val existing = before.saved.mapTo(mutableSetOf(), NovelBook::key)
@@ -290,7 +350,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         )
     }
 
-    suspend fun setFollowing(book: NovelBook, following: Boolean) = change { before ->
+    suspend fun setFollowing(book: NovelBook, following: Boolean, restoreEpoch: Long) = change(restoreEpoch) { before ->
         if (following) {
             require(book.sourceId != "local_novel") { "本地小说无需追更。" }
             before.copy(
@@ -337,7 +397,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             chapterProgress = chapters)
     }
 
-    suspend fun removeProgress(expected: NovelHistorySelection) = change(discardMissingDays = true) { before ->
+    suspend fun removeProgress(expected: NovelHistorySelection) = change(expected.restoreEpoch, discardMissingDays = true) { before ->
         val key = expected.book.key
         check(before.progress.firstOrNull { it.book.key == key } == expected.recent &&
             before.chapterProgress.filter { it.book.key == key } == expected.chapters) {
@@ -347,15 +407,15 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             chapterProgress = before.chapterProgress.filterNot { it.book.key == key })
     }
 
-    suspend fun removeBookmark(expected: NovelBookmark) = change { before ->
+    suspend fun removeBookmark(expected: NovelBookmark, restoreEpoch: Long) = change(restoreEpoch) { before ->
         // A bookmark re-created at the same block has a different savedAt.
         check(expected in before.bookmarks) { "书签已变化，请重新选择。" }
         before.copy(bookmarks = before.bookmarks - expected)
     }
 
     suspend fun setBookmark(
-        book: NovelBook, volumeId: String, chapter: NovelChapter, blockIndex: Int, saved: Boolean,
-    ) = change { before ->
+        book: NovelBook, volumeId: String, chapter: NovelChapter, blockIndex: Int, saved: Boolean, restoreEpoch: Long,
+    ) = change(restoreEpoch) { before ->
         require(blockIndex >= 0)
         before.checkLocalWrite(book, chapter)
         val mark = before.bookmarks.firstOrNull {
@@ -533,13 +593,14 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     }
 
     private suspend fun change(
-        discardMissingDays: Boolean = false, transform: (NovelLibraryState) -> NovelLibraryState,
+        restoreEpoch: Long? = null, discardMissingDays: Boolean = false, transform: (NovelLibraryState) -> NovelLibraryState,
     ): Unit =
         withContext(Dispatchers.IO) {
             awaitLoaded()
             writer.withLock {
                 requireReadable()
                 val before = mutableState.value
+                check(restoreEpoch == null || before.restoreEpoch == restoreEpoch) { "轻小说记录已恢复，请重新选择。" }
                 val after = transform(before)
                 if (after != before) persist(after, archives, discardMissingDays = discardMissingDays)
             }
@@ -581,7 +642,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             val removed = before.progress.mapNotNullTo(mutableSetOf()) { it.book.key.takeUnless(retained::contains) }
             if (removed.isNotEmpty()) readingActivity.forget(removed)
         }
-        if (before.copy(downloads = emptyList(), damaged = emptySet()) != next.copy(downloads = emptyList(), damaged = emptySet())) {
+        if (before.readingRecords() != next.readingRecords()) {
             lanRevision++
             if (notifyLan) mutableLanReadingRevision.value = lanRevision
         }
@@ -605,26 +666,85 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                 chapterRow(it.book, it.volumeId, it.chapter, portable).put("block", it.blockIndex).put("at", it.savedAt)
             }))
 
+    // The general JSON adapter accepts objects as strings, numeric strings and
+    // fractional/out-of-range numbers. Do not let those become valid restore keys.
+    private fun JSONObject.readingText(name: String, portable: Boolean): String {
+        if (!portable) return getString(name)
+        val text = get(name)
+        require(text is String && text.isNotBlank() && '\u0000' !in text) { "轻小说记录缺少有效标识。" }
+        return text
+    }
+
+    // A LAN peer may provide an empty display title. Preserve it as metadata,
+    // without relaxing the requirements for identifiers and locators.
+    private fun JSONObject.readingTitle(portable: Boolean): String {
+        if (portable) require(opt("title") is String) { "轻小说标题格式无效。" }
+        return getString("title")
+    }
+
+    private fun JSONObject.readingNumber(name: String, maximum: Long): Long {
+        val number = when (val raw = get(name)) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            else -> error("轻小说记录的数字格式无效。")
+        }
+        require(number in 0L..maximum) { "轻小说记录的数字超出范围。" }
+        return number
+    }
+
+    private inline fun <T, K> List<T>.uniqueRows(portable: Boolean, key: (T) -> K): List<T> {
+        val rows = distinctBy(key)
+        require(!portable || size == rows.size) { "轻小说备份中存在重复记录。" }
+        return rows
+    }
+
     private fun decodeReading(document: JSONObject, portable: Boolean = false): NovelLibraryState {
-        check(document.getInt("format") == FORMAT) { "小说书架版本不支持。" }
-        val saved = rows(document, "saved").map { decodeBook(it, portable) }.distinctBy(NovelBook::key)
+        val format = if (portable) document.readingNumber("format", Int.MAX_VALUE.toLong()).toInt()
+            else document.getInt("format")
+        check(format == FORMAT) { "小说书架版本不支持。" }
+        val saved = rows(document, "saved").map { decodeBook(it, portable) }.uniqueRows(portable, NovelBook::key)
         val savedKeys = saved.mapTo(mutableSetOf(), NovelBook::key)
-        val following = rows(document, "following").map { NovelBookKey(it.getString("source"), it.getString("id")) }
-            .filterTo(mutableSetOf()) { it in savedKeys }
-        fun checkpoint(it: JSONObject): NovelCheckpoint =
-            NovelCheckpoint(decodeBook(it.getJSONObject("book"), portable), it.getString("volume"),
-                decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"),
-                if (portable) null else NovelTextAnchor.decode(it.optJSONObject("textAnchor")))
+        val following = mutableSetOf<NovelBookKey>()
+        for (row in rows(document, "following")) {
+            val owner = NovelBookKey(row.readingText("source", portable), row.readingText("id", portable))
+            // Older clients allowed following local books. Keep that flag so the
+            // user can still turn it off, while refreshFollowing skips local files.
+            if (portable) require(owner in savedKeys && owner !in following) {
+                "轻小说追更记录与书架不一致。"
+            }
+            if (owner in savedKeys) following += owner
+        }
+        val layouts = mutableMapOf<NovelBookKey, Int>()
+        fun checkpoint(row: JSONObject): NovelCheckpoint {
+            val book = decodeBook(row.getJSONObject("book"), portable)
+            val volume = row.readingText("volume", portable)
+            val chapterRow = row.getJSONObject("chapter")
+            val chapter = decodeChapter(chapterRow, portable)
+            if (portable && book.sourceId == "local_novel") {
+                // URL sanitization may fall back to the chapter id for a website.
+                // That fallback is not proof of a legacy local file layout.
+                require(chapterRow.opt("locator") == chapter.locator) { "本地小说章节标识无效。" }
+                val layout = localNovelBackupLayout(volume, chapter)
+                require(layouts.getOrPut(book.key) { layout } == layout) { "本地小说章节排版版本不一致。" }
+            }
+            val block = if (portable) row.readingNumber("block", Int.MAX_VALUE.toLong()).toInt()
+                else row.getInt("block").coerceAtLeast(0)
+            // Zero denotes an unknown legacy date. Keep timestamps representable in calendar views.
+            val time = if (portable) row.readingNumber("at", 253_402_300_799_999L) else row.getLong("at")
+            return NovelCheckpoint(book, volume, chapter, block, time,
+                if (portable) null else NovelTextAnchor.decode(row.optJSONObject("textAnchor")))
+        }
         val progress = rows(document, "progress").map(::checkpoint)
-            .sortedByDescending(NovelCheckpoint::updatedAt).distinctBy { it.location }
+            .sortedByDescending(NovelCheckpoint::updatedAt).uniqueRows(portable) { it.location }
         // The v1 document derived the recent chapter from each chapter's history. A selected
         // cross-device recent branch can differ, so retain that separate projection once recorded.
-        val recent = (if (document.has("recent")) rows(document, "recent").map(::checkpoint) else progress)
-            .sortedByDescending(NovelCheckpoint::updatedAt).distinctBy { it.book.key }
+        val recent = if (document.has("recent")) rows(document, "recent").map(::checkpoint)
+            .sortedByDescending(NovelCheckpoint::updatedAt).uniqueRows(portable) { it.book.key }
+        else progress.distinctBy { it.book.key }
         val bookmarks = rows(document, "bookmarks").map {
-            NovelBookmark(decodeBook(it.getJSONObject("book"), portable), it.getString("volume"),
-                decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"))
-        }.sortedByDescending(NovelBookmark::savedAt).distinctBy { it.location to it.blockIndex }
+            val point = checkpoint(it)
+            NovelBookmark(point.book, point.volumeId, point.chapter, point.blockIndex, point.updatedAt)
+        }.sortedByDescending(NovelBookmark::savedAt).uniqueRows(portable) { it.location to it.blockIndex }
         return NovelLibraryState(saved = saved, progress = recent, following = following,
             chapterProgress = progress, bookmarks = bookmarks)
     }
@@ -700,9 +820,10 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                 .put("locator", chapterLocator(chapter.id, chapter.locator, portable)).put("locked", chapter.locked))
 
     private fun decodeChapter(row: JSONObject, portable: Boolean = false): NovelChapter {
-        val id = row.getString("id")
-        return NovelChapter(id, row.getString("title"), chapterLocator(id, row.getString("locator"), portable),
-            row.optBoolean("locked"))
+        val id = row.readingText("id", portable)
+        val locator = row.readingText("locator", portable)
+        if (portable && row.has("locked")) require(row.opt("locked") is Boolean) { "轻小说章节权限标记无效。" }
+        return NovelChapter(id, row.readingTitle(portable), chapterLocator(id, locator, portable), row.optBoolean("locked"))
     }
 
     private fun encodeBook(book: NovelBook, portable: Boolean = false) = JSONObject().put("source", book.sourceId)
@@ -710,11 +831,18 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         .put("cover", backupUrl(book.cover, portable)).put("summary", book.summary).put("url", backupUrl(book.url, portable))
         .put("latest", book.latest).put("updated", book.updated).put("remoteUuid", book.remoteUuid)
 
-    private fun decodeBook(row: JSONObject, portable: Boolean = false) = NovelBook(
-        row.getString("source"), row.getString("id"), row.getString("title"), row.optString("author"),
-        backupUrl(row.optString("cover"), portable), row.optString("summary"), backupUrl(row.optString("url"), portable),
-        row.optString("latest"), row.optString("updated"), row.optString("remoteUuid"),
-    )
+    private fun decodeBook(row: JSONObject, portable: Boolean = false): NovelBook {
+        val source = row.readingText("source", portable)
+        val id = row.readingText("id", portable)
+        if (portable && source == "local_novel") requireLocalNovelBookId(id)
+        fun metadata(name: String): String {
+            if (portable && !row.isNull(name)) require(row.opt(name) is String) { "轻小说书目信息无效。" }
+            return row.optString(name)
+        }
+        return NovelBook(source, id, row.readingTitle(portable), metadata("author"),
+            backupUrl(metadata("cover"), portable), metadata("summary"), backupUrl(metadata("url"), portable),
+            metadata("latest"), metadata("updated"), metadata("remoteUuid"))
+    }
 
     private fun backupUrl(value: String, portable: Boolean): String {
         if (!portable) return value

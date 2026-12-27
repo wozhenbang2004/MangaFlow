@@ -56,15 +56,15 @@ internal class AutomaticAnimeSources(
         }
     }
 
-    suspend fun start() = gate.withLock { startLocked(AUTOMATIC_ANIME_SOURCE_IDS) }
+    suspend fun start(epoch: Long) = gate.withLock { startLocked(AUTOMATIC_ANIME_SOURCE_IDS, epoch) }
 
-    suspend fun retry(ids: Set<String> = AUTOMATIC_ANIME_SOURCE_IDS) = gate.withLock {
+    suspend fun retry(epoch: Long, ids: Set<String> = AUTOMATIC_ANIME_SOURCE_IDS) = gate.withLock {
         startLocked(ids.filterTo(linkedSetOf()) { id ->
             state.value[id]?.let { it.phase == SourcePreparationPhase.FAILED && it.canRetry } == true
-        })
+        }, epoch)
     }
 
-    private fun startLocked(ids: Set<String>) {
+    private fun startLocked(ids: Set<String>, epoch: Long) {
         for (id in ids) {
             if (jobs[id]?.isActive == true) continue
             if (publishExisting(id)) continue
@@ -83,7 +83,7 @@ internal class AutomaticAnimeSources(
                                 }
                             }
                             if (!prepare) return@launch
-                            store.installAutomatically(id)
+                            store.installAutomatically(id, epoch)
                         }
                         gate.withLock {
                             jobs.remove(id)
@@ -115,18 +115,18 @@ internal class AutomaticAnimeSources(
         }
     }
 
-    suspend fun restore(id: String) = gate.withLock {
+    suspend fun restore(id: String, epoch: Long) = gate.withLock {
         require(id in AUTOMATIC_ANIME_SOURCE_IDS) { "此来源不属于自动准备目录。" }
-        check(preferences.edit().remove("removed:$id").commit()) { "无法保存来源恢复选择。" }
+        store.setAutomaticRemoval(id, removed = false, epoch = epoch)
         // Persist and schedule under the same gate. A later removal can cancel this exact job;
         // global retry still respects all other tombstones and disabled installed packages.
-        startLocked(setOf(id))
+        startLocked(setOf(id), epoch)
     }
 
-    suspend fun suppress(id: String) {
+    suspend fun suppress(id: String, epoch: Long) {
         if (id !in AUTOMATIC_ANIME_SOURCE_IDS) return
         gate.withLock {
-            check(preferences.edit().putBoolean("removed:$id", true).commit()) { "无法保存来源移除偏好。" }
+            store.setAutomaticRemoval(id, removed = true, epoch = epoch)
             jobs.remove(id)?.cancelAndJoin()
             publish(id, SourcePreparationPhase.DISABLED, "已按你的选择移除，不会自动重装。")
         }

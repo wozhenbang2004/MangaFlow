@@ -238,8 +238,11 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
             }
         }
         scope.launch {
-            library.backupRestored.drop(1).collect {
-                copyShelfSync.invalidateAfterRestore()
+            library.backupRestored.drop(1).collect { copyShelfSync.invalidateAfterRestore() }
+        }
+        scope.launch {
+            BodySourceRegistry.replacements.collect { epoch ->
+                if (epoch == 0L) return@collect
                 try { bodySources.reload() }
                 catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) { mutableSourceError.value = "漫画源设置未能刷新，请重新打开应用。" }

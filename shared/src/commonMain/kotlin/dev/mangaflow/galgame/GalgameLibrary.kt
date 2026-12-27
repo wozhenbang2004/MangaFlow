@@ -122,6 +122,7 @@ internal data class GalGame(
     // carry evidence of when a game was actually running.
     val playDays: Map<String, Long> = emptyMap(),
     val hostDayCounters: Map<String, Map<String, Long>> = emptyMap(),
+    val lastSettlement: GalPlaySettlement? = null,
 )
 
 /** Merge only the part of a cumulative sample accepted by the existing
@@ -425,6 +426,7 @@ internal fun encodeGalGame(game: GalGame): JSONObject = JSONObject()
     .put("androidEdition", game.androidEdition?.toJson()).put("androidVersionCode", game.androidVersionCode)
     .put("lastRequestAt", game.lastRequestAt).put("requestedRunner", game.requestedRunner?.name)
     .apply {
+        game.lastSettlement?.let { put("lastSettlement", it.encode()) }
         if (game.manualPlaytimeMillis > 0) put("manualPlaytime", game.manualPlaytimeMillis)
         if (game.playDays.isNotEmpty()) put("playDays", JSONObject(game.playDays))
         if (game.hostDayCounters.isNotEmpty()) put("hostDayCounters",
@@ -477,6 +479,7 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
     }?.toInt() ?: 0,
     requestToken = entry.optString("requestToken", null)?.takeIf { it.length in 1..80 },
     lastHostSession = entry.optString("lastHostSession", null), lastHostMillis = entry.optLong("lastHostMillis").coerceAtLeast(0),
+    lastSettlement = entry.readGalSettlement(),
     hostCounters = entry.optJSONObject("hostCounters")?.let { counters ->
         counters.keys().asSequence().filter { it.length in 1..80 }.associateWith { counters.optLong(it).coerceAtLeast(0) }
     }.orEmpty(),
@@ -499,12 +502,13 @@ private fun JSONObject.manualTime(): Long =
     optLong("manualPlaytime").coerceIn(0L, optLong("playtime").coerceAtLeast(0L))
 
 private fun GalGame.portableGame(): GalGame {
+    fun cleanLink(page: String) = page.toHttpUrlOrNull()?.let { it.query == null && it.fragment == null } == true
     fun portableArt(value: String?): String? = value?.takeIf { it.length <= 2048 }?.let {
-        runCatching { animePublicUrl(it) }.getOrNull()?.takeIf { url -> url.query == null }?.toString()
+        runCatching { animePublicUrl(it) }.getOrNull()?.takeIf { url -> url.query == null && url.fragment == null }?.toString()
     }
     val source = onlineSource
     val page = if (source != null && onlinePage != null) {
-        galProviderPage(source, onlinePage)?.takeIf { it.toHttpUrlOrNull()?.query == null }
+        galProviderPage(source, onlinePage)?.takeIf(::cleanLink)
     } else null
     return copy(
         title = title.take(200), folderUri = null, executable = null, runner = GalRunner.AUTO, steamId = null,
@@ -515,15 +519,12 @@ private fun GalGame.portableGame(): GalGame {
         saveFolderUri = null, localeLauncherUri = null, androidPackageName = null, androidSigningKey = null, pspDocumentUri = null,
         kirikiriWebCompatible = null, androidEdition = null, androidVersionCode = null,
         lastHostSession = null, lastHostMillis = 0, hostCounters = emptyMap(), lastRequestAt = 0, requestedRunner = null,
-        playDays = emptyMap(), hostDayCounters = emptyMap(),
+        playDays = emptyMap(), hostDayCounters = emptyMap(), lastSettlement = null,
         requestToken = null, requestMinutes = 0,
-        autoSnapshotOnExit = false,
-        catalogReference = catalogReference?.takeIf { it.page.toHttpUrlOrNull()?.query == null },
+        autoSnapshotOnExit = false, preferEmbeddedWindow = true,
+        catalogReference = catalogReference?.takeIf { cleanLink(it.page) },
     )
 }
-
-internal data class GalLibraryImportReceipt(val added: Int, val kept: Int)
-internal class GalLibraryPreview(val additions: List<GalGame>, val skipped: Int)
 
 internal class GalGameLibrary(private val context: PlatformContext) {
     val downloads = GalDownloadCenter(context)
@@ -548,6 +549,9 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     suspend fun load() = writeLock.withLock {
         if (loaded) return@withLock
         items = withContext(Dispatchers.IO) { runCatching { readGames(prefs.getString("games", null)) }.getOrNull() }
+        autoSnapshotFailures = items.orEmpty().mapNotNull { game ->
+            game.lastSettlement?.failure?.takeIf { game.autoSnapshotOnExit }?.let { game.id to it }
+        }.toMap()
         loaded = true
     }
 
@@ -636,6 +640,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 manualPlaytimeMillis = entry.manualPlaytimeMillis, requestMinutes = entry.requestMinutes,
                 requestToken = entry.requestToken,
                 lastHostSession = entry.lastHostSession, lastHostMillis = entry.lastHostMillis, hostCounters = entry.hostCounters,
+                lastSettlement = entry.lastSettlement,
                 saveFolderUri = linked,
                 autoSnapshotOnExit = linked != null && entry.autoSnapshotOnExit,
                 favorite = entry.favorite,
@@ -916,43 +921,48 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         val payload = readDocumentText(context, uri, GAL_LIBRARY_BACKUP_LIMIT)
         val snapshot = writeLock.withLock { checkNotNull(items) { "无法读取既有游戏库。" } }
         return withContext(Dispatchers.Default) {
-            val incoming = parseLibraryBackup(payload)
-            val known = snapshot.mapTo(hashSetOf(), GalGame::id)
-            val additions = incoming.filter { known.add(it.id) }
-            GalLibraryPreview(additions, incoming.size - additions.size)
+            GalLibraryPreview(parseLibraryBackup(payload), snapshot)
         }
     }
 
-    suspend fun importLibrary(preview: GalLibraryPreview): GalLibraryImportReceipt {
-        // Keep the exact previewed rows even if the selected document changes.
-        // A concurrent addition wins. A removed duplicate is never resurrected.
-        var added = 0
+    suspend fun refreshLibraryPreview(preview: GalLibraryPreview): GalLibraryPreview {
+        val snapshot = writeLock.withLock { checkNotNull(items) }
+        return withContext(Dispatchers.Default) { GalLibraryPreview(preview.file, snapshot) }
+    }
+
+    suspend fun importLibrary(preview: GalLibraryPreview, selected: Set<String>, hidden: Boolean, notes: Boolean): Int {
+        // Only the exact sanitized records shown in the preview can be added. Do not read the
+        // document a second time or turn an earlier duplicate into a newly selected game.
+        val snapshot = writeLock.withLock { checkNotNull(items) }
+        val additions = withContext(Dispatchers.Default) {
+            preview.selectedGames(snapshot, selected, hidden, notes)
+        }
         mutate { current ->
-            val currentIds = current.mapTo(hashSetOf(), GalGame::id)
-            val newGames = preview.additions.filter { currentIds.add(it.id) }
-            added = newGames.size
-            current + newGames
+            if (current !== snapshot) throw GalLibraryConflict("游戏库有变化，请刷新预览后再确认。")
+            current + additions
         }
-        return GalLibraryImportReceipt(added, preview.skipped + preview.additions.size - added)
+        return additions.size
     }
 
-    private fun parseLibraryBackup(payload: String): List<GalGame> {
+    private fun parseLibraryBackup(payload: String): GalLibraryFile {
         val text = payload.removePrefix("\uFEFF").trimStart()
         val container = text.takeIf { it.startsWith('{') }?.let(::JSONObject)
         if (container == null || container.optString("format") != GAL_LIBRARY_FORMAT) {
-            return parseGalForeignLibrary(text, container, GAL_LIBRARY_BACKUP_GAMES).map { it.portableGame() }
+            val parsed = parseGalForeignLibrary(text, container, GAL_LIBRARY_BACKUP_GAMES)
+            return GalLibraryFile(parsed.format, parsed.games.map { it.portableGame() })
         }
         require(container.optInt("version") == GAL_LIBRARY_FORMAT_VERSION) { "此游戏库备份的版本暂不支持。" }
         val entries = container.getJSONArray("games")
         require(entries.length() <= GAL_LIBRARY_BACKUP_GAMES) { "这份游戏库备份包含太多条目。" }
-        val ids = hashSetOf<String>()
-        return List(entries.length()) { index ->
+        val games = List(entries.length()) { index ->
             decodeGalGame(entries.getJSONObject(index)).portableGame().also { game ->
-                require(game.id.length <= 2_080 && game.id.none(Char::isISOControl) && game.title.isNotBlank() && ids.add(game.id)) {
+                require(game.id.length <= 2_080 && game.id.none(Char::isISOControl) &&
+                    game.title.isNotBlank() && game.title.none(Char::isISOControl)) {
                     "第 ${index + 1} 个游戏的名称或标识有误。"
                 }
             }
         }
+        return GalLibraryFile("Kayo 游戏库 JSON", games)
     }
 
     suspend fun toggleFavorite(expected: GalGame, origins: List<GalOnlineGame>) = mutate { current ->
@@ -1025,6 +1035,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 // Counters are committed alongside the total before the receipt store is
                 // acknowledged. A cancelled acknowledgement can safely replay the batch.
                 entry.copy(lastOpenedAt = maxOf(entry.lastOpenedAt, checkNotNull(latest.firstFrameAt)),
+                    lastSettlement = entry.confirmedHostPlay(latest, counters.getValue(latest.sessionId)) ?: entry.lastSettlement,
                     lastHostSession = latest.sessionId, lastHostMillis = counters.getValue(latest.sessionId),
                     hostCounters = counters, playtimeMillis = total, playDays = days, hostDayCounters = dayCounters)
             }
@@ -1093,17 +1104,36 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     }
 
     private data class PlayDelta(val openedAt: Long, val millis: Long, val days: Map<String, Long>)
-    private data class LastPlay(val openedAt: Long, val duration: Long, val backedUp: Boolean)
-    // Concurrent games finish independently. A later exit cannot clear a different edition's result.
-    private val lastPlays = mutableStateMapOf<String, LastPlay>()
+    // Keep a fallback for this visit if the summary itself cannot be written.
+    private val lastPlays = mutableStateMapOf<String, GalPlaySettlement>()
+
+    private suspend fun recordExit(started: GalGame, session: GalRunningSession, duration: Long?, backup: GalExitBackup) {
+        val record = GalPlaySettlement(started.settlementBinding(), session.openedAt, duration, backup)
+        val id = started.id
+        try {
+            mutate { current ->
+                current.map { game ->
+                    if (game.id == id && sessions[id] === session && game.settlementBinding() == record.binding)
+                        game.copy(lastSettlement = record) else game
+                }
+            }
+            lastPlays.remove(id)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            lastPlays[id] = record
+            PlatformNotices.show("上次游玩摘要未能保存，请检查本机可用空间。")
+        }
+    }
 
     fun lastPlayLabel(game: GalGame): String? {
         if (game.id in failedPlaytimes) return "游玩时长待写入"
-        val last = lastPlays[game.id] ?: return null
+        val last = lastPlays[game.id]?.takeIf { it.binding == game.settlementBinding() } ?: game.lastSettlement ?: return null
+        val duration = last.duration ?: return null
         if (game.id in activeSessions || last.openedAt < game.lastRequestAt ||
             last.openedAt < game.lastOpenedAt) return null
-        return "上次游玩 ${galTrackedTime(last.duration)}" + when {
-            last.backedUp -> " · 已自动备份"
+        return "上次游玩 ${galTrackedTime(duration)}" + when {
+            last.backup == GalExitBackup.SAVED -> " · 已自动备份"
             game.id in autoSnapshotFailures -> " · 自动备份失败"
             else -> ""
         }
@@ -1212,9 +1242,9 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     fun trackSession(id: String, session: GalRunningSession?) {
         if (session == null || id in activeSessions) return
-        val autoSnapshot = if (platformKind == PlatformKind.DESKTOP && galSaveBackupsAvailable) {
-            items.orEmpty().firstOrNull { it.id == id && it.autoSnapshotOnExit && it.saveFolderUri != null }
-        } else null
+        val owner = items.orEmpty().firstOrNull { it.id == id }
+        val autoSnapshot = owner?.takeIf { platformKind == PlatformKind.DESKTOP && galSaveBackupsAvailable &&
+            it.autoSnapshotOnExit && it.saveFolderUri != null }
         sessions = sessions + (id to session)
         val job = sessionScope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -1235,8 +1265,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                     }
                     first = false
                     if (finished != null) {
-                        val backedUp = autoSnapshot != null && snapshotAfterExit(autoSnapshot)
-                        lastPlays[id] = LastPlay(session.openedAt, finished, backedUp)
+                        val result = when {
+                            autoSnapshot == null -> GalExitBackup.NONE
+                            snapshotAfterExit(autoSnapshot) -> GalExitBackup.SAVED
+                            else -> GalExitBackup.FAILED
+                        }
+                        if (owner != null) recordExit(owner, session, finished, result)
                         break
                     }
                 }
@@ -1244,7 +1278,10 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 throw failure
             } catch (_: Exception) {
                 if (autoSnapshot == null) PlatformNotices.show("无法继续记录此次游玩时长。")
-                else reportAutoSnapshotFailure(autoSnapshot, "无法确认本地游戏进程已退出。")
+                else {
+                    reportAutoSnapshotFailure(autoSnapshot, "无法确认本地游戏进程已退出。")
+                    recordExit(autoSnapshot, session, null, GalExitBackup.FAILED)
+                }
             } finally {
                 sessions = sessions - id
                 settlement.remove(id)
@@ -1274,8 +1311,10 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                     autoSnapshotOnExit = entry.autoSnapshotOnExit && folder != null)
             }
         }
-        autoSnapshotFailures = autoSnapshotFailures - id
-        if (folder != game.saveFolderUri) lastPlays.remove(id)
+        if (folder != game.saveFolderUri) {
+            autoSnapshotFailures = autoSnapshotFailures - id
+            lastPlays.remove(id)
+        }
     }
 
     suspend fun setAutoSnapshotOnExit(expected: GalGame, enabled: Boolean) = withSaveOperation(expected) { game ->
@@ -1289,7 +1328,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             check(current.any { it.id == id && it.sameSaveLink(expected) } && !hasLiveGalHost(id)) {
                 "版本或存档设置已变化，请重新确认。"
             }
-            current.map { if (it.id == id) it.copy(autoSnapshotOnExit = enabled) else it }
+            current.map { if (it.id == id) it.copy(autoSnapshotOnExit = enabled).clearBackupIssue() else it }
         }
         autoSnapshotFailures = autoSnapshotFailures - id
     }
@@ -1309,8 +1348,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 true
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (failure: Exception) {
-                reportAutoSnapshotFailure(game, failure.message?.take(150) ?: "请检查存档目录和剩余空间。")
+            } catch (_: Exception) {
+                reportAutoSnapshotFailure(game, "请检查存档目录、权限与可用空间后手动备份。")
                 false
             }
         }
@@ -1318,18 +1357,46 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     private fun reportAutoSnapshotFailure(game: GalGame, reason: String) {
         autoSnapshotFailures = autoSnapshotFailures + (game.id to reason)
-        PlatformNotices.show("《${game.title.take(40)}》自动备份失败。$reason")
+        PlatformNotices.show("游戏自动备份失败。$reason")
     }
 
     suspend fun saveBackups(gameId: String): GalSaveInventory = saveLock.withLock {
         readGalSaveBackups(context, gameId)
     }
 
-    suspend fun createSaveBackup(game: GalGame): GalSaveBackup =
-        withSaveOperation(game) { createGalSaveBackup(context, it) }
+    suspend fun createSaveBackup(game: GalGame): GalSaveBackup = withSaveOperation(game) { current ->
+        val snapshot = createGalSaveBackup(context, current)
+        if (game.id in autoSnapshotFailures) {
+            try {
+                mutate { rows -> rows.map { if (it.id == game.id) it.clearBackupIssue() else it } }
+                autoSnapshotFailures = autoSnapshotFailures - game.id
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                PlatformNotices.show("手动备份已完成，上次备份提醒暂时无法清除。")
+            }
+        }
+        snapshot
+    }
+
+    private fun savePeers(game: GalGame) = items.orEmpty().asSequence()
+        .filter { it.id != game.id && game.sharesSaveTree(it) }.map { it.saveBinding() }.toSet()
+
+    suspend fun compareSaveBackup(game: GalGame, backup: GalSaveBackup): GalRestoreReview {
+        // A read-only preview must not mark the game as mutating or block an active session's exit.
+        fun requireAvailable() {
+            check(game in items.orEmpty() && !isStarting(game.id) && game.id !in activeSessions &&
+                activeSaveGame == null && !hasLiveGalHost(game.id)) { "版本或运行状态已变化，请重新核对。" }
+            requireIdleSaveTree(game)
+        }
+        requireAvailable()
+        val comparison = compareGalSaveBackup(context, game, backup)
+        requireAvailable()
+        return comparison.copy(peers = savePeers(game))
+    }
 
     suspend fun restoreSaveBackup(
-        confirmedGame: GalGame, confirmed: GalSaveBackup, reviewed: GalSaveInventory,
+        confirmedGame: GalGame, confirmed: GalSaveBackup, reviewed: GalSaveInventory, comparison: GalRestoreReview,
     ): GalSaveBackup =
         withSaveOperation(confirmedGame) { current ->
             check(current.saveFolderUri != null && current == confirmedGame) {
@@ -1338,7 +1405,10 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             check(confirmed in reviewed.backups && readGalSaveBackups(context, current.id) == reviewed) {
                 "备份列表已变化，请重新比较后再恢复。"
             }
-            restoreGalSaveBackup(context, current, confirmed)
+            check(comparison.current != comparison.selected && savePeers(current) == comparison.peers) {
+                "存档内容相同或关联目录已变化，请重新核对。"
+            }
+            restoreGalSaveBackup(context, current, confirmed, comparison)
         }
 
     suspend fun exportSaveBackup(game: GalGame, backupId: String, uri: String) =
@@ -1396,13 +1466,17 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     private suspend fun mutate(transform: (List<GalGame>) -> List<GalGame>) = writeLock.withLock {
         val current = checkNotNull(items) { "无法读取既有游戏库。" }
-        val next = transform(current)
-        if (next == current) return@withLock
+        val proposed = transform(current)
+        if (proposed == current) return@withLock
         withContext(NonCancellable) {
-            withContext(Dispatchers.IO) {
+            val next = withContext(Dispatchers.IO) {
+                val checked = proposed.mapIndexed { index, game ->
+                    if (game === current.getOrNull(index)) game else game.validateSettlement()
+                }
                 val json = JSONArray()
-                next.forEach { json.put(encodeGalGame(it)) }
+                checked.forEach { json.put(encodeGalGame(it)) }
                 check(prefs.edit().putString("games", json.toString()).commit()) { "无法保存游戏库。" }
+                checked
             }
             items = next
         }
@@ -1413,7 +1487,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         return runCatching {
             val entries = JSONArray(raw)
             List(entries.length()) { index ->
-                decodeGalGame(entries.getJSONObject(index)).also { require(it.title.isNotBlank()) }
+                decodeGalGame(entries.getJSONObject(index)).validateSettlement().also { require(it.title.isNotBlank()) }
             }.distinctBy { it.id }
         }.getOrNull()
     }

@@ -53,10 +53,24 @@ internal actual suspend fun createGalSaveBackup(context: PlatformContext, game: 
             localBinding = game.saveBinding()) { copyDesktopSave(source, it) }
     }
 
+internal actual suspend fun compareGalSaveBackup(
+    context: PlatformContext, game: GalGame, confirmed: GalSaveBackup,
+): GalRestoreReview = withContext(Dispatchers.IO) {
+    val target = desktopGalSaveFolder(context, game, checkOnly = true)
+    check(Files.notExists(desktopRestoreStage(target), NOFOLLOW_LINKS)) { "请先核对上次未完成的恢复。" }
+    val snapshots = GalSaveSnapshots(Path.of(context.dataRoot).toRealPath(), game.id)
+    val (backup, payload) = snapshots.payload(confirmed.id)
+    check(confirmed == backup) { "备份记录已变化，请重新核对。" }
+    val source = copyDesktopSave(payload, null, compare = true)
+    check(source.matches(backup)) { "备份内容校验失败。" }
+    source.compareWith(copyDesktopSave(target, null, compare = true))
+}
+
 internal actual suspend fun restoreGalSaveBackup(
     context: PlatformContext,
     game: GalGame,
     confirmed: GalSaveBackup,
+    review: GalRestoreReview,
 ): GalSaveBackup = withContext(Dispatchers.IO) {
     val target = desktopGalSaveFolder(context, game)
     val snapshots = desktopGalSnapshots(context, game.id)
@@ -70,12 +84,17 @@ internal actual suspend fun restoreGalSaveBackup(
     var installed = false
     try {
         val restored = Files.createDirectory(staging.resolve("restored"))
-        check(copyDesktopSave(payload, restored).matches(backup)) { "备份内容校验失败，未更改当前存档。" }
+        copyDesktopSave(payload, restored).verifySelected(backup, review)
+        copyDesktopSave(restored, null).verifySelected(backup, review)
         val protection = snapshots.create(preRestore = true, edition = game.saveEdition(),
-            localBinding = game.saveBinding()) { copyDesktopSave(target, it) }
+            localBinding = game.saveBinding()) { destination ->
+            copyDesktopSave(target, destination).also { it.verifyCurrent(review) }
+        }
         currentCoroutineContext().ensureActive()
         Files.move(target, oldFolder, ATOMIC_MOVE)
         try {
+            // A writer could have touched a nested file during the safety copy.
+            copyDesktopSave(oldFolder, null).verifyCurrent(review)
             check(Files.notExists(target, NOFOLLOW_LINKS)) { "目标目录已被重新创建。" }
             Files.move(restored, target, ATOMIC_MOVE)
             installed = true
@@ -86,7 +105,7 @@ internal actual suspend fun restoreGalSaveBackup(
             } catch (rollbackFailure: Exception) {
                 keepStaging = true
                 failure.addSuppressed(rollbackFailure)
-                throw IOException("恢复未完成。原始存档仍在 ${oldFolder}，请保留该目录。", failure)
+                throw IOException("恢复未完成。请保留存档旁的 ${staging.fileName} 目录，核对其中的 previous 和「恢复前」备份。", failure)
             }
             throw IOException("无法替换存档目录。原始存档已放回，请退出游戏后重试。", failure)
         }
@@ -128,16 +147,19 @@ private fun desktopGalSaveFolder(
     return selected
 }
 
-private suspend fun copyDesktopSave(source: Path, destination: Path): GalSaveCopyLimit {
+/** A null destination walks and hashes the same validated paths without opening an output. */
+private suspend fun copyDesktopSave(source: Path, destination: Path?, compare: Boolean = false): GalSaveCopyLimit {
     val job = currentCoroutineContext()
-    val limit = GalSaveCopyLimit()
+    val limit = GalSaveCopyLimit(compare)
     Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
         override fun preVisitDirectory(directory: Path, attrs: BasicFileAttributes): FileVisitResult {
             job.ensureActive()
             check(directory.toRealPath() == directory) { "存档目录中含有链接，请选择实际存档目录。" }
             if (directory != source) {
                 limit.visit()
-                Files.createDirectory(destination.resolve(source.relativize(directory)))
+                val relative = source.relativize(directory)
+                limit.addDirectory(relative.joinToString("/"))
+                if (destination != null) Files.createDirectory(destination.resolve(relative))
             }
             return FileVisitResult.CONTINUE
         }
@@ -148,20 +170,20 @@ private suspend fun copyDesktopSave(source: Path, destination: Path): GalSaveCop
             check(attrs.isRegularFile && !attrs.isSymbolicLink && file.toRealPath() == file) {
                 "存档目录中含有链接或不可备份的文件。"
             }
-            val copy = destination.resolve(source.relativize(file))
+            val copy = destination?.resolve(source.relativize(file))
             Files.newInputStream(file, NOFOLLOW_LINKS).use { input ->
-                Files.newOutputStream(copy, CREATE_NEW, WRITE).use { output ->
+                copy?.let { Files.newOutputStream(it, CREATE_NEW, WRITE) }.use { output ->
                     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                     while (true) {
                         job.ensureActive()
                         val count = input.read(buffer)
                         if (count == -1) break
                         limit.addBytes(buffer, count)
-                        output.write(buffer, 0, count)
+                        output?.write(buffer, 0, count)
                     }
                 }
             }
-            Files.setLastModifiedTime(copy, attrs.lastModifiedTime())
+            if (copy != null) Files.setLastModifiedTime(copy, attrs.lastModifiedTime())
             limit.addFile(source.relativize(file).joinToString("/"))
             return FileVisitResult.CONTINUE
         }

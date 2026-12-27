@@ -1,6 +1,10 @@
 package dev.mangaflow.data.plugins
 
 import dev.mangaflow.data.SourceException
+import dev.mangaflow.storage.ReadingBackupFailure
+import dev.mangaflow.storage.ReadingBackupGuard
+import dev.mangaflow.storage.ReadingBackupPart
+import dev.mangaflow.storage.ScriptBackupProfiles
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.HttpUrl
@@ -12,6 +16,7 @@ import dev.mangaflow.platform.storage.StorageFile
 import dev.mangaflow.platform.storage.StorageInput
 import dev.mangaflow.platform.storage.applicationContext
 import dev.mangaflow.platform.storage.filesDir
+import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.*
@@ -48,6 +53,13 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
     private val application = context.applicationContext
     private val file = StorageAtomicFile(StorageFile(context.applicationContext.filesDir, "source-plugins/packages.json"))
     private val mutex = Mutex()
+    private val restored = atomic(0L)
+    internal val restoreEpoch: Long get() = restored.value
+
+    private fun requireCurrent(epoch: Long) {
+        check(restoreEpoch == epoch) { "漫画源已从备份恢复，请重新核对来源。" }
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutableInstalled = MutableStateFlow<List<ScriptSourcePackage>>(emptyList())
     val installed: StateFlow<List<ScriptSourcePackage>> = mutableInstalled.asStateFlow()
@@ -236,6 +248,7 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
     }
 
     suspend fun update(sourceId: String) {
+        val epoch = restoreEpoch
         ready.await()
         val old = installed.value.firstOrNull { it.sourceId == sourceId }
             ?: throw SourceException("这个脚本源尚未安装。")
@@ -247,6 +260,7 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
         require(prepared.sourceId == sourceId) { "更新源身份不一致。" }
         runtime.validate(prepared)
         withContext(Dispatchers.IO) { mutex.withLock {
+            requireCurrent(epoch)
             require(mutableInstalled.value.firstOrNull { it.sourceId == sourceId }?.digest == old.digest) {
                 "检查期间脚本已更改，请重新检查更新。"
             }
@@ -265,9 +279,10 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
         }
     }
 
-    internal suspend fun applyHostRepair(sourceId: String, expectedDigest: String): Boolean = withContext(Dispatchers.IO) {
+    internal suspend fun applyHostRepair(sourceId: String, expectedDigest: String, epoch: Long): Boolean = withContext(Dispatchers.IO) {
         ready.await()
         val prepared = mutex.withLock {
+            requireCurrent(epoch)
             check(mutableLoadError.value == null) { "请先恢复来源存储，再应用兼容修复。" }
             val current = mutableInstalled.value.firstOrNull { it.sourceId == sourceId && it.digest == expectedDigest }
                 ?: return@withContext false
@@ -276,6 +291,7 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
         validatePackage(prepared)
         runtime.validate(prepared)
         mutex.withLock {
+            requireCurrent(epoch)
             currentCoroutineContext().ensureActive()
             check(mutableLoadError.value == null) { "请先恢复来源存储，再应用兼容修复。" }
             // A manual edit, update, removal or restored package supersedes this snapshot.
@@ -307,6 +323,7 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
 
     /** Explicit local repairs retain the upstream base and are protected from one-click updates. */
     suspend fun patch(sourceId: String, code: String) {
+        val epoch = restoreEpoch
         ready.await()
         val old = installed.value.firstOrNull { it.sourceId == sourceId } ?: throw SourceException("来源未安装。")
         val candidate = preview(code, old.metadata.optString("sourceCodeUrl").ifBlank { old.origin })
@@ -318,6 +335,7 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
         val repaired = changed.copy(metadata = metadata, digest = digest(changed.code, metadata))
         runtime.validate(repaired)
         withContext(Dispatchers.IO) { mutex.withLock {
+            requireCurrent(epoch)
             require(mutableInstalled.value.firstOrNull { it.sourceId == sourceId }?.digest == old.digest) {
                 "来源已更改，请重新应用修订。"
             }
@@ -327,13 +345,17 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
         } }
     }
 
-    suspend fun install(bundle: ScriptSourcePackage) {
+    internal suspend fun install(bundle: ScriptSourcePackage, expectedDigest: String?, epoch: Long) {
         ready.await()
+        requireCurrent(epoch)
         val checked = withContext(Dispatchers.IO) { copyPackage(bundle).also(::validatePackage) }
         runtime.validate(checked)
         withContext(Dispatchers.IO) { mutex.withLock {
+            requireCurrent(epoch)
             val stable = checked
-            if (mutableInstalled.value.any { it.sourceId == stable.sourceId && it.digest == stable.digest }) return@withLock
+            val current = mutableInstalled.value.firstOrNull { it.sourceId == stable.sourceId }?.digest
+            check(current == expectedDigest) { "本机来源已更新，请重新选择安装。" }
+            if (current == stable.digest) return@withLock
             val next = mutableInstalled.value.filterNot { it.sourceId == stable.sourceId } + stable
             validatePackages(next)
             val nextDescriptors = JSONObject(descriptors.toString()).put(stable.sourceId, descriptor(stable))
@@ -350,12 +372,14 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
         }
     }
 
-    internal suspend fun installIfUnseen(bundle: ScriptSourcePackage): Boolean {
+    internal suspend fun installIfUnseen(bundle: ScriptSourcePackage, epoch: Long): Boolean {
+        requireCurrent(epoch)
         if (hasSourceHistory(bundle.sourceId)) return false
         val checked = withContext(Dispatchers.IO) { copyPackage(bundle).also(::validatePackage) }
         runtime.validate(checked)
         return withContext(Dispatchers.IO) { mutex.withLock {
             currentCoroutineContext().ensureActive()
+            requireCurrent(epoch)
             check(mutableLoadError.value == null) { "请先恢复来源存储，再准备精选来源。" }
             if (descriptors.has(checked.sourceId) || mutableInstalled.value.any { it.sourceId == checked.sourceId })
                 return@withLock false
@@ -367,8 +391,10 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
     }
 
     suspend fun remove(sourceId: String) {
+        val epoch = restoreEpoch
         ready.await()
         withContext(Dispatchers.IO) { mutex.withLock {
+            requireCurrent(epoch)
             val current = mutableInstalled.value.firstOrNull { it.sourceId == sourceId } ?: return@withLock
             val nextDescriptors = JSONObject(descriptors.toString()).put(sourceId, descriptor(current))
             commit(mutableInstalled.value.filterNot { it.sourceId == sourceId }, nextDescriptors)
@@ -377,19 +403,51 @@ class SourcePluginStore constructor(context: PlatformContext, val runtime: Javas
 
     suspend fun exportBackup(): JSONArray = withContext(Dispatchers.IO) {
         ready.await()
-        mutex.withLock { JSONArray(mutableInstalled.value.map(::encodePackage)) }
+        mutex.withLock {
+            if (mutableLoadError.value != null)
+                throw ReadingBackupFailure("未能读取漫画源，已停止导出，避免用空备份替换原记录。")
+            val registry = JSONObject(ScriptBackupProfiles.snapshot(application) ?: "{}")
+            JSONArray(mutableInstalled.value.map { bundle ->
+                val restricted = registry.optJSONObject(bundle.sourceId)?.optBoolean("adult") == true ||
+                    adultSourceMetadata(bundle.metadata)
+                encodePackage(bundle).put("restrictedProfile", restricted)
+            })
+        }
     }
 
     suspend fun validateBackup(array: JSONArray): Unit = withContext(Dispatchers.IO) { decodePackages(array); Unit }
 
-    suspend fun restoreBackup(array: JSONArray) {
+    internal suspend fun reviewRestore(includeRegistry: Boolean): ReadingBackupGuard {
+        ready.await()
+        return mutex.withLock {
+            val installed = mutableInstalled.value
+            val epoch = restoreEpoch
+            val error = mutableLoadError.value
+            val profile = if (includeRegistry) ScriptBackupProfiles.snapshot(application) else null
+            ReadingBackupGuard(ReadingBackupPart.MANGA_SOURCES, null) {
+                restoreEpoch == epoch && mutableInstalled.value === installed && mutableLoadError.value == error &&
+                    (!includeRegistry || ScriptBackupProfiles.snapshot(application) == profile)
+            }
+        }
+    }
+
+    internal suspend fun restoreBackup(array: JSONArray, guard: ReadingBackupGuard) {
         val packages = withContext(Dispatchers.IO) { decodePackages(array) }
         ready.await()
         withContext(Dispatchers.IO) { mutex.withLock {
+            guard.verify(ReadingBackupPart.MANGA_SOURCES)
             val nextDescriptors = JSONObject(descriptors.toString())
             mutableInstalled.value.forEach { nextDescriptors.put(it.sourceId, descriptor(it)) }
             packages.forEach { nextDescriptors.put(it.sourceId, descriptor(it)) }
-            commit(packages, nextDescriptors)
+            val profiles = packages.mapIndexed { index, bundle ->
+                val restricted = if (adultSourceMetadata(bundle.metadata)) true
+                    else array.getJSONObject(index).opt("restrictedProfile") as? Boolean
+                bundle.sourceId to restricted
+            }.toMap()
+            ScriptBackupProfiles.install(application, profiles, guard) {
+                commit(packages, nextDescriptors)
+                restored.incrementAndGet()
+            }
         } }
     }
 

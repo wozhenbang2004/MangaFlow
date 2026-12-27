@@ -4,6 +4,8 @@ import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.anime.player.AnimeVideoEnhancementMode
 import dev.mangaflow.anime.player.AnimeVisibleWatch
+import dev.mangaflow.storage.ReadingBackupGuard
+import dev.mangaflow.storage.ReadingBackupPart
 import dev.mangaflow.storage.mergeObservedDays
 import dev.mangaflow.anime.cloud.CloudPreference
 import dev.mangaflow.sync.LanLibrarySnapshot
@@ -20,6 +22,7 @@ import dev.mangaflow.platform.storage.StorageFile
 import dev.mangaflow.platform.storage.filesDir
 import dev.mangaflow.platform.storage.StorageLock
 import dev.mangaflow.background.ApplicationOperations
+import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -39,6 +42,23 @@ internal data class AnimeUndo(
     val bindings: List<AnimeSourceBinding>,
     val expectedRevision: Long,
 )
+
+internal data class AnimeBackupCounts(val entries: Int, val summary: String)
+
+private fun AnimeLibraryState.backupCounts(): AnimeBackupCounts {
+    val watched = mutableSetOf<String>()
+    var followed = 0
+    for ((id, entry) in entries) {
+        if (entry.followed) followed++
+        if (entry.completedEpisodeIds.isNotEmpty() || entry.resume?.let { ownedProgress(id, it.episodeId) } != null)
+            watched.add(id)
+    }
+    for (row in progress.values) {
+        val id = row.subjectId.takeIf(String::isNotBlank) ?: legacyProgressOwners[row.episodeId] ?: continue
+        if (id in entries && id !in watched && ownedProgress(id, row.episodeId) != null) watched.add(id)
+    }
+    return AnimeBackupCounts(entries.size, "记录 ${entries.size} 部 · 追番 $followed 部 · 有进度 ${watched.size} 部")
+}
 
 /** A native playback session's cumulative readings can arrive more than once or out of order. */
 internal class AnimeWatchTimeCursor(val subjectId: String, val restoreEpoch: Long, val clearedAt: Long?) {
@@ -129,7 +149,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
     private val mutableState = MutableStateFlow(AnimeLibraryState())
     val state = mutableState.asStateFlow()
     private var lanLedger: String? = null
-    private var lanRevision = 0L
+    private val lanRevision = atomic(0L)
     private val mutableLanRevision = MutableStateFlow(0L)
     val lanReadingRevision = mutableLanRevision.asStateFlow()
 
@@ -139,7 +159,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                 mutableState.value = withContext(Dispatchers.IO) {
                     if (!file.baseFile.exists() && !StorageFile(file.baseFile.path + ".bak").exists())
                         AnimeLibraryState()
-                    else decode(file.openRead().use { it.bufferedReader().readText() }, loadLedger = true)
+                    else decode(JSONObject(file.openRead().use { it.bufferedReader().readText() }), loadLedger = true)
                 }
             } catch (failure: Exception) {
                 // A damaged file is retained. No mutation may overwrite it with an empty library.
@@ -182,9 +202,11 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         editBindings: (List<AnimeSourceBinding>) -> List<AnimeSourceBinding>,
         transform: (AnimeLibraryEntry) -> AnimeLibraryEntry, sessionAllowed: Boolean,
     ): AnimeLibraryEntry {
+        val epoch = state.value.restoreEpoch
         if (sessionAllowed) awaitLoaded() else awaitReady()
         return writer.withLock {
             val before = mutableState.value
+            check(before.restoreEpoch == epoch) { "番剧记录已恢复，请重新核对后操作。" }
             val previous = before.entries[subject.id]
             val current = previous ?: AnimeLibraryEntry(subject)
             check(expectedRevision == null || current.revision == expectedRevision) {
@@ -208,6 +230,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             )
             if (readFailure != null) {
                 check(sessionAllowed)
+                lanRevision.incrementAndGet()
                 mutableState.value = next
             } else persist(next)
             changed
@@ -280,10 +303,11 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
 
     suspend fun setTrackingTarget(subjectId: String, providerId: String, ownerId: String, remoteId: String,
         isCurrent: () -> Boolean = { true }) {
+        val epoch = state.value.restoreEpoch
         awaitReady()
         writer.withLock {
             val before = mutableState.value
-            check(isCurrent()) { "作品、资料关联或本地记录已经变化，请重新核对追番目标。" }
+            check(before.restoreEpoch == epoch && isCurrent()) { "作品、资料关联或本地记录已经变化，请重新核对追番目标。" }
             persist(before.copy(trackingTargets = before.trackingTargets +
                 (trackingKey(subjectId, providerId, ownerId) to remoteId)))
         }
@@ -318,14 +342,14 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
 
     suspend fun captureLanReading(): LanLibrarySnapshot {
         awaitReady()
-        return writer.withLock { captureAnimeReading(mutableState.value, lanRevision, lanLedger) }
+        return writer.withLock { captureAnimeReading(mutableState.value, lanRevision.value, lanLedger) }
     }
 
     suspend fun applyLanReading(snapshot: LanLibrarySnapshot, books: Map<String, LanReadingBook>,
         projection: Map<String, LanReadingItem>, ledger: String, current: () -> Boolean): Boolean {
         awaitReady()
         return writer.withLock {
-            if (lanRevision != snapshot.revision) return@withLock false
+            if (lanRevision.value != snapshot.revision) return@withLock false
             val before = mutableState.value
             val after = projectAnimeReading(before, snapshot, books, projection)
             check(current()) { "同步范围或设备授权已改变。" }
@@ -448,25 +472,45 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         }
     }
 
-    fun validateBackup(document: JSONObject): Int = decode(document.toString()).entries.size
+    internal fun validateBackup(document: JSONObject): AnimeBackupCounts = decode(document).backupCounts()
 
-    suspend fun restoreBackup(document: JSONObject) {
-        val validated = decode(document.toString())
+    internal suspend fun reviewRestore(): ReadingBackupGuard = withContext(Dispatchers.IO) {
+        // An explicit restore may repair a failed initial read. Do not report that as an empty library.
+        ready.await()
+        val (local, revision) = writer.withLock {
+            mutableState.value.takeUnless { readFailure != null || it.readUnavailable } to lanRevision.value
+        }
+        // Count immutable records off the writer. The revision also includes ledger-only
+        // sync writes and playback associations made in a read-fault session.
+        ReadingBackupGuard(ReadingBackupPart.ANIME, local?.backupCounts()?.summary) { lanRevision.value == revision }
+    }
+
+    internal suspend fun restoreBackup(document: JSONObject, guard: ReadingBackupGuard) {
+        val snapshot = JSONObject(document.toString())
+        val validated = decode(snapshot)
         ready.await()
         writer.withLock {
+            guard.verify(ReadingBackupPart.ANIME)
             // Publication and clearing the read fault are one commit even if the caller leaves.
             withContext(NonCancellable) {
-                persist(validated.copy(undo = null, restoreEpoch = mutableState.value.restoreEpoch + 1,
-                    cloudPreference = validated.cloudPreference.copy(accountId = mutableState.value.cloudPreference.accountId)))
+                val local = mutableState.value
+                // Earlier exports may predate these preferences. A missing section carries
+                // no request to reset a local choice or transfer a device account.
+                persist(validated.copy(undo = null, restoreEpoch = local.restoreEpoch + 1,
+                    settings = if (snapshot.isNull("settings")) local.settings else validated.settings,
+                    cloudPreference = if (snapshot.isNull("cloudPreference")) local.cloudPreference
+                        else validated.cloudPreference.copy(accountId = local.cloudPreference.accountId)))
                 readFailure = null
             }
         }
     }
 
     private suspend fun update(transform: (AnimeLibraryState) -> AnimeLibraryState) {
+        val epoch = state.value.restoreEpoch
         awaitReady()
         writer.withLock {
             val before = mutableState.value
+            check(before.restoreEpoch == epoch) { "番剧记录已恢复，请重新核对后操作。" }
             val next = transform(before)
             if (next != before) persist(next)
         }
@@ -508,7 +552,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             throw IllegalStateException("追番记录未能保存，旧记录仍然保留。请检查存储空间后重试。", failure)
         }
         lanLedger = ledger
-        lanRevision++
+        val revision = lanRevision.incrementAndGet()
         mutableState.value = next
         if (notifyLan && (before.progress !== next.progress || before.confirmedCloudMappings !== next.confirmedCloudMappings ||
             before.cloudPreference != next.cloudPreference || before.entries !== next.entries &&
@@ -516,7 +560,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                 val old = before.entries[id]
                 old == null || item.followed != old.followed || item.status != old.status ||
                     item.completedEpisodeIds != old.completedEpisodeIds || item.resume != old.resume
-            }))) mutableLanRevision.value = lanRevision
+            }))) mutableLanRevision.value = revision
     }
 
     private fun encode(state: AnimeLibraryState, ledger: String? = null): String = JSONObject()
@@ -543,9 +587,13 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             }
         }.toString()
 
-    private fun decode(text: String, loadLedger: Boolean = false): AnimeLibraryState {
-        val json = JSONObject(text)
-        check(json.getInt("format") == 1) { "追番记录版本无法识别。" }
+    // Missing fields are valid in older libraries. A present value of the wrong shape
+    // must not be treated as an instruction to clear history, settings or a resume point.
+    private fun JSONObject.optionalObject(key: String) = if (isNull(key)) null else getJSONObject(key)
+    private fun JSONObject.optionalArray(key: String) = if (isNull(key)) null else getJSONArray(key)
+
+    private fun decode(json: JSONObject, loadLedger: Boolean = false): AnimeLibraryState {
+        check(json.getDouble("format") == 1.0) { "追番记录版本无法识别。" }
         val entryRows = objects(json.getJSONArray("entries")).map(::decodeEntry)
         val entries = entryRows.associateBy { it.subject.id }
         require(entries.size == entryRows.size) { "备份中存在重复的番剧身份。" }
@@ -584,17 +632,16 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         require(entries.values.all { entry -> entry.resume?.let { resume ->
             progress[resume.episodeId]?.let { it.subjectId.isEmpty() || it.subjectId == entry.subject.id } != false
         } != false }) { "观看位置与所属番剧不一致。" }
-        val targets = json.optJSONObject("trackingTargets") ?: JSONObject()
-        val undo = json.optJSONObject("undo")?.let {
-            AnimeUndo(it.getString("subjectId"), it.optJSONObject("before")?.let(::decodeEntry),
+        val targets = json.optionalObject("trackingTargets") ?: JSONObject()
+        val undo = json.optionalObject("undo")?.let {
+            AnimeUndo(it.getString("subjectId"), it.optionalObject("before")?.let(::decodeEntry),
                 objects(it.getJSONArray("bindings")).map(::decodeBinding), it.getLong("revision"))
         }
-        val dismissed = json.optJSONObject("dismissedResume") ?: JSONObject()
-        val cleared = json.optJSONObject("clearedHistoryAt") ?: JSONObject()
-        val cloud = json.optJSONObject("cloudPreference")
-        val mappings = json.optJSONObject("cloudMappings") ?: JSONObject()
-        if (loadLedger) lanLedger = json.optString("lanLedger", null)
-        return AnimeLibraryState(entries, bindings, progress,
+        val dismissed = json.optionalObject("dismissedResume") ?: JSONObject()
+        val cleared = json.optionalObject("clearedHistoryAt") ?: JSONObject()
+        val cloud = json.optionalObject("cloudPreference")
+        val mappings = json.optionalObject("cloudMappings") ?: JSONObject()
+        val decoded = AnimeLibraryState(entries, bindings, progress,
             targets.keys().asSequence().associateWith { key ->
                 val target = JSONObject(key)
                 require(target.getString("subject").isNotBlank() && target.getString("provider").isNotBlank() &&
@@ -609,12 +656,15 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                     mapping.getString(episode).also { require(it.matches(Regex("[a-f0-9]{64}"))) }
                 }
             },
-            settings = json.optJSONObject("settings")?.let(::decodeSettings) ?: AnimePlaybackSettings(),
-            searchHistory = strings(json.optJSONArray("searchHistory") ?: JSONArray()).filter { it.isNotBlank() }.distinct(),
+            settings = json.optionalObject("settings")?.let(::decodeSettings) ?: AnimePlaybackSettings(),
+            searchHistory = strings(json.optionalArray("searchHistory") ?: JSONArray()).filter { it.isNotBlank() }.distinct(),
             dismissedResume = dismissed.keys().asSequence().associateWith { dismissed.getLong(it) },
             clearedHistoryAt = cleared.keys().asSequence().associateWith { cleared.getLong(it) },
             discoveryColumns = if (json.isNull("discoveryColumns")) null else json.getInt("discoveryColumns")
                 .also { require(it >= 0) { "发现页列数无效。" } })
+        // A later repair must never carry a journal out of a document whose remaining fields failed validation.
+        if (loadLedger) lanLedger = json.optString("lanLedger", null)
+        return decoded
     }
 
     private fun encodeEntry(entry: AnimeLibraryEntry) = JSONObject()
@@ -638,18 +688,18 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         status = AnimeWatchStatus.valueOf(json.getString("status")),
         followed = json.getBoolean("followed"),
         completedEpisodeIds = strings(json.getJSONArray("completed")).toSet(),
-        resume = json.optJSONObject("resume")?.let(::decodeProgress),
+        resume = json.optionalObject("resume")?.let(::decodeProgress),
         updatedAt = json.getLong("updated"), revision = json.getLong("revision"),
         folder = json.optString("folder"), pinned = json.optBoolean("pinned"),
-        excludedSourceIds = json.optJSONArray("excludedSourceIds")?.let { strings(it).toSet() } ?: emptySet(),
+        excludedSourceIds = json.optionalArray("excludedSourceIds")?.let { strings(it).toSet() } ?: emptySet(),
         preferredPlaybackSourceId = json.optString("preferredPlaybackSourceId").takeIf { it.length in 1..256 },
-        episodeSkips = json.optJSONObject("episodeSkips")?.let { AnimeEpisodeSkips(it.getInt("opening"), it.getInt("ending")) },
-        nativeMetadata = json.optJSONObject("nativeMetadata")?.let(::decodeSubject)
+        episodeSkips = json.optionalObject("episodeSkips")?.let { AnimeEpisodeSkips(it.getInt("opening"), it.getInt("ending")) },
+        nativeMetadata = json.optionalObject("nativeMetadata")?.let(::decodeSubject)
             ?.takeIf { it.canonicalBangumiId() != null },
         metadataAutoMatchDisabled = json.optBoolean("metadataAutoMatchDisabled"),
-        catalogDetail = json.optJSONObject("catalogDetail")?.let(AnimeDocumentCodec::detail),
+        catalogDetail = json.optionalObject("catalogDetail")?.let(AnimeDocumentCodec::detail),
         visibleWatchMillis = json.optLong("visibleWatchMillis").coerceAtLeast(0L),
-        visibleWatchDays = dev.mangaflow.storage.readObservedDays(json.optJSONObject("visibleWatchDays"), json.optLong("visibleWatchMillis")),
+        visibleWatchDays = dev.mangaflow.storage.readObservedDays(json.optionalObject("visibleWatchDays"), json.optLong("visibleWatchMillis")),
     ).also(::validateCatalogueEntry)
 
     private fun catalogueEpisodeKey(subject: AnimeSubject, episodeId: String): Boolean =
@@ -686,7 +736,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         .put("preferredExplicitly", binding.preferredExplicitly)
 
     private fun decodeBinding(json: JSONObject): AnimeSourceBinding {
-        val ids = json.optJSONObject("externalIds") ?: JSONObject()
+        val ids = json.optionalObject("externalIds") ?: JSONObject()
         val mappings = json.getJSONObject("episodes")
         val preferred = json.optBoolean("preferred")
         val automatic = json.optBoolean("automatic", false)

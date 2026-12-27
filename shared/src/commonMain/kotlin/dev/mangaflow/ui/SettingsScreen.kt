@@ -15,6 +15,7 @@ import dev.mangaflow.background.ApplicationOperationKind
 import dev.mangaflow.background.ApplicationOperationPhase
 import dev.mangaflow.background.UserOperationKeys
 import dev.mangaflow.background.InspectedReadingBackup
+import dev.mangaflow.background.ExportedReadingBackup
 import dev.mangaflow.background.WebDavOperationDraft
 import dev.mangaflow.background.exportReadingBackup
 import dev.mangaflow.background.inspectReadingBackup
@@ -178,6 +179,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import dev.mangaflow.storage.LibraryBackupInfo
 import dev.mangaflow.storage.ReadingBackupPart
+import dev.mangaflow.storage.ReadingBackupReview
+import dev.mangaflow.storage.ReadingBackupFailure
+import kotlinx.coroutines.CancellationException
 import dev.mangaflow.storage.LibraryStore
 import androidx.compose.material.icons.outlined.SwapHoriz
 import dev.mangaflow.storage.PageTurnGesture
@@ -420,12 +424,12 @@ fun SettingsScreen(
         }
         exportSaving = false
     }
-    fun exportBackup(allProfilesConfirmed: Boolean) {
-        if (!confirmFileExport || !allProfilesConfirmed || !screenActive || backupBusy != null) return
+    fun exportBackup(selected: Set<ReadingBackupPart>, confirmed: Boolean) {
+        if (!confirmFileExport || selected.isEmpty() || !confirmed || !screenActive || backupBusy != null) return
         confirmFileExport = false
         backupNotice = null
         webDavNotice = null
-        if (!operations.exportReadingBackup(libraryStore, allProfilesConfirmed).accepted)
+        if (!operations.exportReadingBackup(libraryStore, selected, confirmed).accepted)
             backupNotice = BackupNotice("已有备份操作，请稍后再导出。", PreferenceNoticeKind.ERROR)
     }
     val importBackup = rememberOpenDocumentPicker() { uri ->
@@ -468,12 +472,13 @@ fun SettingsScreen(
             return@LaunchedEffect
         }
         when (operation.kind) {
-            ApplicationOperationKind.BACKUP_EXPORT -> operations.result<String>(operation.id)?.let { result ->
-                val payload = result.await()
+            ApplicationOperationKind.BACKUP_EXPORT -> operations.result<ExportedReadingBackup>(operation.id)?.let { result ->
+                val file = result.await()
                 operations.consumeResult(operation.id)
                 // The document picker belongs only to this active UI, never to the worker.
                 exportSaving = true
-                backupWriter.launch("$APP_DISPLAY_NAME-backup.json", payload)
+                val name = if (file.partial) "$APP_DISPLAY_NAME-partial-backup.json" else "$APP_DISPLAY_NAME-backup.json"
+                backupWriter.launch(name, file.payload)
             }
             ApplicationOperationKind.BACKUP_INSPECT -> operations.result<InspectedReadingBackup>(operation.id)?.let { result ->
                 val inspected = result.await()
@@ -514,9 +519,9 @@ fun SettingsScreen(
     }
 
     fun runWebDav(action: String, draft: WebDavBackupDraft? = null, replaceRemote: Boolean = false,
-        allProfilesConfirmed: Boolean = false) {
+        confirmed: Boolean = false, selected: Set<ReadingBackupPart> = emptySet()) {
         if (backupBusy != null || !screenActive) return
-        if (action == "upload" && (!allProfilesConfirmed || webDavConnectionOnly || !showWebDav)) return
+        if (action == "upload" && (!confirmed || selected.isEmpty() || webDavConnectionOnly || !showWebDav)) return
         backupNotice = null
         webDavNotice = null
         try {
@@ -524,7 +529,7 @@ fun SettingsScreen(
                 else DownloadRouteSnapshot(DownloadRouteMode.SYSTEM)
             val accepted = draft?.let { WebDavOperationDraft(it.endpoint, it.username, it.password, it.remotePath) }
             val operation = operations.webDav(libraryStore, webDavStore, action, accepted, route,
-                replaceRemote, allProfilesConfirmed)
+                replaceRemote, confirmed, selected)
             if (!operation.accepted) webDavNotice = BackupNotice("已有备份操作，请稍后重试", PreferenceNoticeKind.ERROR)
         } catch (_: Exception) {
             webDavNotice = BackupNotice("备份线路不可用，请检查连接设置", PreferenceNoticeKind.ERROR)
@@ -1046,6 +1051,7 @@ fun SettingsScreen(
         onConfirm = ::exportBackup,
     )
     BackupRestoreDialog(
+        library = libraryStore,
         pending = pendingRestore.takeIf { screenActive },
         backdrop = sourceBackdrop,
         busy = restoringId != null || backupBusy == "restore",
@@ -1059,12 +1065,14 @@ fun SettingsScreen(
                 }
             }
         },
-        onConfirm = { pending, selectedParts, allProfilesConfirmed ->
+        onConfirm = { pending, snapshot, allProfilesConfirmed ->
+            val selectedParts = snapshot.selected
             if (pending !== pendingRestore || !screenActive || restoringId != null ||
+                pending.payload != snapshot.payload || !pending.info.available.containsAll(selectedParts) ||
                 backupBusy != null || selectedParts.isEmpty() ||
                 (!allProfilesConfirmed && selectedParts.any { it.includesAllProfiles }))
                 return@BackupRestoreDialog
-            val handle = operations.restoreReadingBackup(libraryStore, pending.payload, selectedParts, allProfilesConfirmed)
+            val handle = operations.restoreReadingBackup(libraryStore, snapshot, allProfilesConfirmed)
             if (handle.accepted) {
                 backupNotice = null
                 webDavNotice = null
@@ -1109,7 +1117,7 @@ fun SettingsScreen(
             }
         },
         onSave = { runWebDav("save", it) },
-        onUpload = { draft, replace, confirmed -> runWebDav("upload", draft, replace, confirmed) },
+        onUpload = { draft, replace, confirmed, parts -> runWebDav("upload", draft, replace, confirmed, parts) },
         onDownload = { runWebDav("download", it) },
         onClear = { runWebDav("clear") },
     )
@@ -1257,7 +1265,7 @@ private fun WebDavBackupDialog(
     onCancel: () -> Unit,
     onClosed: () -> Unit,
     onSave: (WebDavBackupDraft) -> Unit,
-    onUpload: (WebDavBackupDraft, Boolean, Boolean) -> Unit,
+    onUpload: (WebDavBackupDraft, Boolean, Boolean, Set<ReadingBackupPart>) -> Unit,
     onDownload: (WebDavBackupDraft) -> Unit,
     onClear: () -> Unit,
     connectionOnly: Boolean = false,
@@ -1321,31 +1329,40 @@ private fun WebDavBackupDialog(
                     }
                     val upload = pendingUpload
                     if (upload != null) {
-                        var allowReplace by remember(upload, active) { mutableStateOf(false) }
-                        var allowAllProfiles by remember(upload, active) { mutableStateOf(false) }
+                        var parts by remember(upload) { mutableStateOf(ReadingBackupPart.entries.toSet()) }
+                        val selected = parts
+                        var allowReplace by remember(upload, active, selected) { mutableStateOf(false) }
+                        var confirmed by remember(upload, active, selected) { mutableStateOf(false) }
                         val replaceRemote = allowReplace
                         PreferenceDialogBody(Modifier.weight(1f, fill = false)) {
                             Text("服务器", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                             Text(upload.endpoint, style = MaterialTheme.typography.bodyMedium)
                             Text("远端文件", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                             Text(upload.remotePath, style = MaterialTheme.typography.bodyMedium)
-                            BackupExportPermission(true, allowAllProfiles, active) { allowAllProfiles = it }
-                            BackupChoiceRow("允许覆盖同名文件", if (replaceRemote) "会替换远端当前版本，请先确认备份内容。"
-                                else "仅新建文件。遇到同名备份时停止上传。", replaceRemote, caution = true,
-                                enabled = active) { allowReplace = it }
+                            BackupExportPermission(true, selected, confirmed, active, { parts = it }) { confirmed = it }
+                            val warning = when {
+                                !replaceRemote -> "仅新建文件。遇到同名备份时停止上传。"
+                                selected.size < ReadingBackupPart.entries.size -> "会替换整个文件，未选项目将从远端备份移除。建议另存。"
+                                else -> "会替换远端当前版本，请先确认备份内容。"
+                            }
+                            BackupChoiceRow("允许覆盖同名文件", warning, replaceRemote, caution = true,
+                                enabled = active && selected.isNotEmpty()) { allowReplace = it }
                         }
                         Row(Modifier.fillMaxWidth().padding(top = 8.dp),
                             horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
                             TextButton(onClick = dismissStep) { Text("取消") }
-                            Button(onClick = {
-                                if (active && pendingUpload === upload && replaceRemote == allowReplace && allowAllProfiles) {
-                                    pendingUpload = null
-                                    onUpload(upload, replaceRemote, allowAllProfiles)
+                            key(upload, selected, replaceRemote, confirmed) {
+                                Button(onClick = {
+                                    if (active && pendingUpload === upload && replaceRemote == allowReplace && confirmed &&
+                                        selected.isNotEmpty() && parts == selected) {
+                                        pendingUpload = null
+                                        onUpload(upload, replaceRemote, confirmed, selected)
+                                    }
+                                }, enabled = active && pendingUpload === upload && confirmed && selected.isNotEmpty(),
+                                    colors = if (replaceRemote) ButtonDefaults.buttonColors(containerColor = colors.error,
+                                        contentColor = colors.onError) else ButtonDefaults.buttonColors()) {
+                                    Text(if (replaceRemote) "覆盖上传" else "新建上传")
                                 }
-                            }, enabled = active && pendingUpload === upload && allowAllProfiles,
-                                colors = if (replaceRemote) ButtonDefaults.buttonColors(containerColor = colors.error,
-                                    contentColor = colors.onError) else ButtonDefaults.buttonColors()) {
-                                Text(if (replaceRemote) "覆盖上传" else "新建上传")
                             }
                         }
                         return@dialogBody
@@ -1452,23 +1469,26 @@ private fun WebDavTransferAction(icon: ImageVector, title: String, detail: Strin
 
 @Composable
 private fun BackupExportDialog(
-    visible: Boolean, backdrop: HazeState?, onDismiss: () -> Unit, onConfirm: (Boolean) -> Unit,
+    visible: Boolean, backdrop: HazeState?, onDismiss: () -> Unit,
+    onConfirm: (Set<ReadingBackupPart>, Boolean) -> Unit,
 ) {
-    var allowAllProfiles by remember(visible) { mutableStateOf(false) }
+    var parts by remember(visible) { mutableStateOf(ReadingBackupPart.entries.toSet()) }
+    val selected = parts
+    var confirmed by remember(visible, selected) { mutableStateOf(false) }
     MotionDialog(visible = visible, onDismissRequest = onDismiss, maximumWidth = 520.dp) {
         ReadingBackupPanel(backdrop, Modifier.padding(horizontal = 12.dp).fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height * .84f)
                 .padding(horizontal = 16.dp, vertical = 12.dp)) {
                 PreferenceHeading("导出阅读备份", Modifier.padding(vertical = 4.dp))
                 PreferenceDialogBody(Modifier.weight(1f, fill = false)) {
-                    BackupExportPermission(false, allowAllProfiles, visible) { allowAllProfiles = it }
+                    BackupExportPermission(false, selected, confirmed, visible, { parts = it }) { confirmed = it }
                 }
                 Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = onDismiss, enabled = visible) { Text("取消") }
                     Button(onClick = {
-                        if (visible && allowAllProfiles) onConfirm(allowAllProfiles)
-                    }, enabled = visible && allowAllProfiles) { Text("选择保存位置") }
+                        if (visible && confirmed && selected.isNotEmpty() && selected == parts) onConfirm(selected, confirmed)
+                    }, enabled = visible && confirmed && selected.isNotEmpty()) { Text("选择保存位置") }
                 }
             }
         }
@@ -1477,12 +1497,13 @@ private fun BackupExportDialog(
 
 @Composable
 private fun BackupRestoreDialog(
+    library: LibraryStore,
     pending: PendingLibraryRestore?,
     backdrop: HazeState?,
     busy: Boolean,
     error: String?,
     onDismiss: () -> Unit,
-    onConfirm: (PendingLibraryRestore, Set<ReadingBackupPart>, Boolean) -> Unit,
+    onConfirm: (PendingLibraryRestore, ReadingBackupReview, Boolean) -> Unit,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     var retained by remember { mutableStateOf(pending) }
@@ -1497,7 +1518,21 @@ private fun BackupRestoreDialog(
             val selectedParts = selection
             val selectable = pending === restore && !busy
             val acrossProfiles = selectedParts.any { it.includesAllProfiles }
-            var allowAllProfiles by remember(pending, error, selectedParts, review, busy) { mutableStateOf(false) }
+            var attempt by remember(pending, review, selectedParts) { mutableStateOf(0) }
+            var checked by remember(pending, review, selectedParts, attempt) { mutableStateOf<ReadingBackupReview?>(null) }
+            var checkError by remember(pending, review, selectedParts, attempt) { mutableStateOf<String?>(null) }
+            LaunchedEffect(pending, review, selectedParts, attempt) {
+                if (!review || pending !== restore || selectedParts.isEmpty() || busy) return@LaunchedEffect
+                try {
+                    checked = library.reviewRestore(restore.payload, selectedParts)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    checkError = (failure as? ReadingBackupFailure)?.reason ?: "未能核对本机记录，请检查存储后重试。"
+                }
+            }
+            val snapshot = checked?.takeIf { it.selected == selectedParts }
+            var allowAllProfiles by remember(pending, error, snapshot, busy) { mutableStateOf(false) }
             val colors = MaterialTheme.colorScheme
             ReadingBackupPanel(backdrop, Modifier.padding(horizontal = 12.dp).fillMaxWidth()) {
                 Column(Modifier.heightIn(max = LocalMangaWindow.current.height * .84f)
@@ -1514,8 +1549,10 @@ private fun BackupRestoreDialog(
                         CopyShelfValue(error) { message ->
                             Text(message, style = MaterialTheme.typography.bodySmall, color = colors.error)
                         }
-                        BackupRestoreChoices(restore.info, selectedParts, review, selectable) { selection = it }
-                        if (review && acrossProfiles) {
+                        BackupRestoreChoices(restore.info, selectedParts, review, snapshot, checkError, selectable) {
+                            selection = it
+                        }
+                        if (snapshot != null && acrossProfiles) {
                             BackupChoiceRow("同意覆盖所选项目的全部分区",
                                 "范围包含受限分区。备份中缺少的本机记录或来源会被清除，无法撤销。",
                                 allowAllProfiles, caution = true, enabled = selectable) { allowAllProfiles = it }
@@ -1531,26 +1568,34 @@ private fun BackupRestoreDialog(
                                 else -> "取消"
                             })
                         }
-                        Button(onClick = {
-                            if (selectable && selectedParts.isNotEmpty() && selection == selectedParts && reviewing == review) {
-                                if (!review) reviewing = true
-                                else if (!acrossProfiles || allowAllProfiles) onConfirm(restore, selectedParts, allowAllProfiles)
+                        key(restore, selectedParts, review, snapshot, allowAllProfiles) {
+                            Button(onClick = {
+                                if (selectable && selectedParts.isNotEmpty() && selection == selectedParts && reviewing == review) {
+                                    when {
+                                        !review -> reviewing = true
+                                        checkError != null -> attempt++
+                                        snapshot != null && snapshot === checked && (!acrossProfiles || allowAllProfiles) ->
+                                            onConfirm(restore, snapshot, allowAllProfiles)
+                                    }
+                                }
+                            }, enabled = selectable && selectedParts.isNotEmpty() &&
+                                (!review || checkError != null || (snapshot != null && (!acrossProfiles || allowAllProfiles))),
+                                colors = if (snapshot != null) ButtonDefaults.buttonColors(containerColor = colors.error,
+                                    contentColor = colors.onError) else ButtonDefaults.buttonColors(),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)) {
+                                if (busy) {
+                                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text(when {
+                                    busy -> "恢复中"
+                                    checkError != null -> "重新核对"
+                                    review && snapshot == null -> "核对中"
+                                    review -> "确认覆盖"
+                                    selectedParts.isEmpty() -> "请先选择"
+                                    else -> "检查覆盖范围"
+                                })
                             }
-                        }, enabled = selectable && selectedParts.isNotEmpty() &&
-                            (!review || !acrossProfiles || allowAllProfiles),
-                            colors = if (review) ButtonDefaults.buttonColors(containerColor = colors.error,
-                                contentColor = colors.onError) else ButtonDefaults.buttonColors(),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)) {
-                            if (busy) {
-                                CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
-                                Spacer(Modifier.width(6.dp))
-                            }
-                            Text(when {
-                                busy -> "恢复中"
-                                review -> "确认覆盖"
-                                selectedParts.isEmpty() -> "请先选择"
-                                else -> "检查覆盖范围"
-                            })
                         }
                     }
                 }

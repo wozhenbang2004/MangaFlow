@@ -188,7 +188,7 @@ actual fun rememberTextDocumentSaver(onResult: (DocumentSaveResult) -> Unit): Te
                 throw cancelled
             } catch (error: Exception) {
                 documentCleanup.launch { runCatching { FileSystem.SYSTEM.deleteRecursively(folder.toPath()) } }
-                latest.value(DocumentSaveResult(false, error.message ?: "备份导出失败"))
+                latest.value(DocumentSaveResult(false, "备份导出失败，请检查文件权限与可用空间。"))
             }
         }
     } }

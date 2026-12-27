@@ -21,6 +21,9 @@ import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.storage.readSecret
 import dev.mangaflow.platform.storage.writeSecret
 import dev.mangaflow.platform.storage.deleteSecret
+import dev.mangaflow.storage.ReadingBackupGuard
+import dev.mangaflow.storage.ReadingBackupPart
+import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
@@ -44,6 +47,9 @@ class LanercSourceStore private constructor(context: PlatformContext) {
     private val preparationPreferences = preferences(application, "anime-source-preparation")
     private val file = StorageAtomicFile(StorageFile(application.filesDir, "anime-sources/packages.json"))
     private val writer = Mutex()
+    private val storageRevision = atomic(0L)
+    private val restoreGeneration = atomic(0L)
+    internal val restoreEpoch: Long get() = restoreGeneration.value
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val packages = MutableStateFlow<Map<String, LanercInstalledPackage>>(emptyMap())
     private var builtIns: Map<String, BuiltInChoice> = emptyMap()
@@ -76,7 +82,7 @@ class LanercSourceStore private constructor(context: PlatformContext) {
                     require(root.getInt("version") in 1..3)
                     val choices = root.optJSONArray("builtIns") ?: JSONArray()
                     require(choices.length() <= STORED_BUNDLED_ANIME_SOURCE_IDS.size)
-                    builtIns = (0 until choices.length()).associate { index ->
+                    val nativeChoices = (0 until choices.length()).associate { index ->
                         val item = choices.getJSONObject(index)
                         val id = item.getString("id")
                         require(id in STORED_BUNDLED_ANIME_SOURCE_IDS)
@@ -84,7 +90,8 @@ class LanercSourceStore private constructor(context: PlatformContext) {
                         require(revision.matches(Regex("[A-Za-z0-9-]{1,100}")))
                         id to BuiltInChoice(item.getBoolean("enabled"), item.getBoolean("removed"), revision)
                     }
-                    require(builtIns.size == choices.length())
+                    require(nativeChoices.size == choices.length())
+                    builtIns = nativeChoices
                     val array = root.getJSONArray("packages")
                     require(array.length() <= STORED_SOURCE_COUNT)
                     val restored = (0 until array.length()).map { decode(array.getJSONObject(it)) }
@@ -115,14 +122,24 @@ class LanercSourceStore private constructor(context: PlatformContext) {
 
     private val automatic = AutomaticAnimeSources(application, this, scope)
     val preparation = automatic.state
-    suspend fun retryAutomaticSources() { ready.await(); automatic.retry() }
-    suspend fun retryAutomaticSource(id: String) = actionGate(id).withLock {
+    suspend fun retryAutomaticSources() {
+        val epoch = restoreEpoch
         ready.await()
-        automatic.retry(setOf(id))
+        automatic.retry(epoch)
     }
-    suspend fun restoreAutomaticSource(id: String) = actionGate(id).withLock {
-        ready.await()
-        automatic.restore(id)
+    suspend fun retryAutomaticSource(id: String) {
+        val epoch = restoreEpoch
+        actionGate(id).withLock {
+            ready.await()
+            automatic.retry(epoch, setOf(id))
+        }
+    }
+    suspend fun restoreAutomaticSource(id: String) {
+        val epoch = restoreEpoch
+        actionGate(id).withLock {
+            ready.await()
+            automatic.restore(id, epoch)
+        }
     }
 
     private val operationGuard = SynchronizedObject()
@@ -138,11 +155,37 @@ class LanercSourceStore private constructor(context: PlatformContext) {
         requireActiveSource(id)
         packageOperations.getOrPut(id) { Mutex() }
     }
-    init { scope.launch { ready.await(); automatic.start() } }
+    init {
+        val epoch = restoreEpoch
+        scope.launch { ready.await(); automatic.start(epoch) }
+    }
 
-    internal suspend fun installAutomatically(id: String) = packageGate(id).withLock {
+    internal suspend fun installAutomatically(id: String, epoch: Long) = packageGate(id).withLock {
         require(id in AUTOMATIC_ANIME_SOURCE_IDS)
-        download(id, update = false, initialEnabled = id !in AUTOMATIC_ANIME_INACTIVE_IDS)
+        download(id, update = false, epoch = epoch, initialEnabled = id !in AUTOMATIC_ANIME_INACTIVE_IDS)
+    }
+
+    private fun checkRestoreEpoch(epoch: Long) {
+        if (restoreEpoch != epoch) throw LanercPackagePreparationException(LanercPackageStage.STORAGE,
+            "番剧源已从备份恢复，请重新选择来源。")
+    }
+
+    /** Removal choices also determine native defaults in older source backups. Serialize
+     * just the preference commit here; cancellation of an installer must not hold the writer. */
+    internal suspend fun setAutomaticRemoval(id: String, removed: Boolean, epoch: Long) {
+        require(id in AUTOMATIC_ANIME_SOURCE_IDS)
+        ready.await()
+        withContext(Dispatchers.IO) { writer.withLock {
+            checkRestoreEpoch(epoch)
+            check(!loadFailure) { "来源存储未能读取，不能更改来源准备偏好。" }
+            val key = "removed:$id"
+            val editor = preparationPreferences.edit()
+            if (removed) editor.putBoolean(key, true) else editor.remove(key)
+            // Preferences publish memory before flushing. A failed flush must still
+            // invalidate a prior preview, and a retry must attempt to flush again.
+            if (preparationPreferences.getBoolean(key) != removed) storageRevision.incrementAndGet()
+            check(editor.commit()) { "无法保存来源准备偏好。" }
+        } }
     }
 
     suspend fun homeSections(id: String): List<LanercBrowseSection> = readHomeSections(id)
@@ -161,31 +204,39 @@ class LanercSourceStore private constructor(context: PlatformContext) {
      * it never executes unverified directory bytes or silently updates an installed revision.
      * A known URL is not an integrity guarantee: pin downloaded bytes before validation executes JS.
      */
-    suspend fun install(id: String) = packageGate(id).withLock {
-        if (id in BUNDLED_ANIME_SOURCE_IDS) editBuiltIn(id, enabled = true, removed = false)
-        else download(id, update = false)
+    suspend fun install(id: String) = install(id, restoreEpoch)
+
+    private suspend fun install(id: String, epoch: Long) = packageGate(id).withLock {
+        if (id in BUNDLED_ANIME_SOURCE_IDS) editBuiltIn(id, enabled = true, removed = false, epoch = epoch)
+        else download(id, update = false, epoch = epoch)
     }
-    suspend fun update(id: String) = packageGate(id).withLock {
-        check(id !in BUNDLED_ANIME_SOURCE_IDS) { "此来源已内置，随应用版本更新，无需下载脚本。" }
-        download(id, update = true)
+    suspend fun update(id: String) {
+        val epoch = restoreEpoch
+        packageGate(id).withLock {
+            check(id !in BUNDLED_ANIME_SOURCE_IDS) { "此来源已内置，随应用版本更新，无需下载脚本。" }
+            download(id, update = true, epoch = epoch)
+        }
     }
 
     suspend fun installAllVideo(): Map<String, String> {
         val failures = linkedMapOf<String, String>()
+        val epoch = restoreEpoch
         for (descriptor in LANERC_SOURCE_DIRECTORY.filter { it.kind == LanercSourceKind.VIDEO }) {
+            checkRestoreEpoch(epoch)
             if (state.value.any { it.id == descriptor.id && it.installed }) continue
-            try { install(descriptor.id) }
+            try { install(descriptor.id, epoch) }
             catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) { failures[descriptor.id] = "该来源未能安装，可单独重试。" }
         }
         return failures
     }
 
-    private suspend fun download(id: String, update: Boolean, initialEnabled: Boolean = true) {
+    private suspend fun download(id: String, update: Boolean, epoch: Long, initialEnabled: Boolean = true) {
         ready.await()
         val descriptor = descriptor(id)
         require(installable(descriptor)) { unsupported(descriptor) ?: "此类来源暂不支持。" }
         val expected = writer.withLock {
+            checkRestoreEpoch(epoch)
             if (loadFailure) throw LanercPackagePreparationException(LanercPackageStage.STORAGE,
                 "来源存储未能读取，原文件仍保留。请重启应用或恢复来源备份后重试。")
             packages.value[id]
@@ -196,6 +247,7 @@ class LanercSourceStore private constructor(context: PlatformContext) {
         try {
             // The existing installer transport keeps its DNS/public-IP, route and redirect guards.
             val code = fetchPluginText(application, descriptor.scriptUrl)
+            checkRestoreEpoch(epoch)
             stage = LanercPackageStage.INTEGRITY
             require(code.encodeToByteArray().size in 1..MAX_CODE_BYTES) { "脚本文件过大或为空。" }
             val digest = animeHash(code)
@@ -207,11 +259,15 @@ class LanercSourceStore private constructor(context: PlatformContext) {
                 optionsKey = expected?.optionsKey.orEmpty())
             stage = LanercPackageStage.ENGINE
             LanercEnginePreparation.awaitReady(application)
+            checkRestoreEpoch(epoch)
             stage = LanercPackageStage.COMPATIBILITY
             runtime.validate(next, descriptor)
             stage = LanercPackageStage.STORAGE
             withContext(Dispatchers.IO) {
                 writer.withLock {
+                    // A missing package can be missing both before and after a replacement.
+                    // Comparing only the two null package revisions would resurrect an old install.
+                    checkRestoreEpoch(epoch)
                     if (packages.value[id]?.revision != expected?.revision)
                         throw LanercPackagePreparationException(LanercPackageStage.STORAGE,
                             "来源已被其他操作更改，请重新检查此来源。")
@@ -237,6 +293,7 @@ class LanercSourceStore private constructor(context: PlatformContext) {
             val problem = failure as? LanercPackagePreparationException ?: LanercPackagePreparationException(stage, message)
             writer.withLock {
                 // A backup restore or setting change may have already replaced this exact package.
+                checkRestoreEpoch(epoch)
                 if (packages.value[id]?.revision == expected?.revision) {
                     packageErrors[id] = PackageError(expected?.revision, problem.message.orEmpty())
                     mutableState.value = project(packages.value)
@@ -251,20 +308,23 @@ class LanercSourceStore private constructor(context: PlatformContext) {
         else edit(id) { it.copy(enabled = enabled, revision = randomUuid()) }
     }
 
-    private suspend fun editBuiltIn(id: String, enabled: Boolean, removed: Boolean) {
+    private suspend fun editBuiltIn(id: String, enabled: Boolean, removed: Boolean, epoch: Long = restoreEpoch) {
         ready.await()
         withContext(Dispatchers.IO) { writer.withLock {
+            checkRestoreEpoch(epoch)
             check(!loadFailure) { "来源存储未能读取，不能覆盖原文件。" }
             commit(packages.value, builtIns + (id to BuiltInChoice(enabled, removed, randomUuid())))
         } }
     }
     suspend fun setOptions(id: String, optionsJson: String) {
+        val epoch = restoreEpoch
         requireActiveSource(id)
         check(id !in BUNDLED_ANIME_SOURCE_IDS) { "此内建来源仅使用匿名接口，不需要私密参数。" }
         require(optionsJson.encodeToByteArray().size <= 65_536) { "来源参数过大。" }
         val options = JSONObject(optionsJson).toString()
         ready.await()
         withContext(Dispatchers.IO) { writer.withLock {
+            checkRestoreEpoch(epoch)
             check(!loadFailure) { "来源存储未能读取，不能覆盖原文件。" }
             val current = packages.value[id] ?: error("请先安装该来源。")
             val key = randomUuid()
@@ -283,22 +343,33 @@ class LanercSourceStore private constructor(context: PlatformContext) {
             revision = randomUuid(), previousCode = installed.code, previousDigest = installed.digest,
             previousVersion = installed.version)
     }
-    suspend fun remove(id: String): Unit = actionGate(id).withLock {
-        automatic.suppress(id)
-        packageGate(id).withLock removePackage@ {
-            if (id in BUNDLED_ANIME_SOURCE_IDS) {
-                // A durable tombstone prevents automatic registration from undoing the user's removal.
-                editBuiltIn(id, enabled = false, removed = true)
-                return@removePackage
-            }
+    suspend fun remove(id: String, expectedRevision: String? = null) {
+        val epoch = restoreEpoch
+        actionGate(id).withLock {
             ready.await()
-            withContext(Dispatchers.IO) { writer.withLock {
-                check(!loadFailure) { "来源存储未能读取，不能覆盖原文件。" }
-                val old = packages.value[id]
-                commit(packages.value - id)
-                if (packageErrors.remove(id) != null) mutableState.value = project(packages.value)
-                if (old?.optionsKey?.isNotEmpty() == true) runCatching { deleteSecret(application, optionsSecret(id, old.optionsKey)) }
-            } }
+            fun current() {
+                checkRestoreEpoch(epoch)
+                check(expectedRevision == null || state.value.singleOrNull { it.id == id }?.revision == expectedRevision) {
+                    "来源已变化，请重新确认移除。"
+                }
+            }
+            current()
+            automatic.suppress(id, epoch)
+            packageGate(id).withLock removePackage@ {
+                if (id in BUNDLED_ANIME_SOURCE_IDS) {
+                    // A durable tombstone prevents automatic registration from undoing the user's removal.
+                    editBuiltIn(id, enabled = false, removed = true, epoch = epoch)
+                    return@removePackage
+                }
+                withContext(Dispatchers.IO) { writer.withLock {
+                    current()
+                    check(!loadFailure) { "来源存储未能读取，不能覆盖原文件。" }
+                    val old = packages.value[id]
+                    commit(packages.value - id)
+                    if (packageErrors.remove(id) != null) mutableState.value = project(packages.value)
+                    if (old?.optionsKey?.isNotEmpty() == true) runCatching { deleteSecret(application, optionsSecret(id, old.optionsKey)) }
+                } }
+            }
         }
     }
 
@@ -320,40 +391,84 @@ class LanercSourceStore private constructor(context: PlatformContext) {
     }
 
     fun validateBackup(value: JSONArray) {
+        validatedScripts(value)
+    }
+
+    private fun validatedScripts(value: JSONArray): List<LanercInstalledPackage> {
         require(value.length() <= STORED_SOURCE_COUNT && value.toString().encodeToByteArray().size <= MAX_STORE_BYTES) { "来源备份过大。" }
-        val items = (0 until value.length()).map { index ->
+        val scripts = mutableListOf<LanercInstalledPackage>()
+        val ids = mutableSetOf<String>()
+        repeat(value.length()) { index ->
             val item = value.getJSONObject(index)
-            require(!item.has("options") && !item.has("optionsKey")) { "来源备份不能包含私密参数。" }
+            require(!item.has("options") && !item.has("optionsKey") && !item.has("optionsJson")) { "来源备份不能包含私密参数。" }
+            val id = item.get("id") as? String ?: error("来源标识不完整。")
+            require(ids.add(id)) { "来源备份包含重复来源。" }
             if (item.optBoolean("builtIn", false)) {
-                require(item.getString("id") in STORED_BUNDLED_ANIME_SOURCE_IDS && !item.has("code"))
+                require(id in STORED_BUNDLED_ANIME_SOURCE_IDS && !item.has("code") && item.isNull("previousCode"))
                 item.getBoolean("enabled")
                 item.getBoolean("removed")
-                item.getString("id")
-            } else decode(item, loadPrivateOptions = false).id
+            } else {
+                require(item.get("code") is String && (item.isNull("previousCode") || item.get("previousCode") is String))
+                scripts += decode(item, loadPrivateOptions = false)
+            }
         }
-        require(items.distinct().size == items.size) { "来源备份包含重复来源。" }
+        return scripts
+    }
+
+    private fun sourceSummary(scripts: Int, choices: Set<String>): String {
+        val native = when {
+            choices.isEmpty() -> "保留本机内置选择"
+            !choices.containsAll(BUNDLED_ANIME_SOURCE_IDS) -> "内置选择 ${choices.size} 项，其余沿用本机"
+            else -> "内置选择 ${choices.size} 项"
+        }
+        return "脚本包 $scripts 个 · $native"
+    }
+
+    /** Count stored records, including disabled scripts and explicit native removals. */
+    internal fun backupSummary(value: JSONArray): String {
+        val choices = mutableSetOf<String>()
+        var scripts = 0
+        for (index in 0 until value.length()) {
+            val item = value.getJSONObject(index)
+            if (item.optBoolean("builtIn", false)) choices.add(item.getString("id")) else scripts++
+        }
+        return sourceSummary(scripts, choices)
+    }
+
+    internal suspend fun reviewRestore(): ReadingBackupGuard {
+        ready.await()
+        return writer.withLock {
+            val revision = storageRevision.value
+            val summary = if (loadFailure) null else
+                sourceSummary(packages.value.size, BUNDLED_ANIME_SOURCE_IDS + builtIns.keys)
+            // A preview retains neither script contents nor private parameter values.
+            ReadingBackupGuard(ReadingBackupPart.ANIME_SOURCES, summary) { storageRevision.value == revision }
+        }
     }
 
     /** Restore is the user's explicit grant for these known packages; no code is evaluated here. */
-    suspend fun restoreBackup(value: JSONArray) {
+    internal suspend fun restoreBackup(value: JSONArray, guard: ReadingBackupGuard) {
         val snapshot = JSONArray(value.toString())
-        validateBackup(snapshot)
+        val scripts = validatedScripts(snapshot)
         ready.await()
-        withContext(Dispatchers.IO) { writer.withLock {
+        withContext(Dispatchers.IO) {
             val entries = (0 until snapshot.length()).map { snapshot.getJSONObject(it) }
-            val next = entries.filterNot { it.optBoolean("builtIn", false) }
-                .map { decode(it, loadPrivateOptions = false).copy(revision = randomUuid()) }.associateBy { it.id }
+            val next = scripts.associate { it.id to it.copy(revision = randomUuid()) }
             val restoredChoices = entries.filter { it.optBoolean("builtIn", false) }.associate { item ->
                 item.getString("id") to BuiltInChoice(item.getBoolean("enabled"), item.getBoolean("removed"), randomUuid())
             }
-            val old = packages.value
-            // Legacy backups lack native choices; do not erase this device's explicit choices.
-            commit(next, builtIns + restoredChoices)
-            loadFailure = false
-            old.values.filter { it.optionsKey.isNotEmpty() }.forEach { installed ->
-                runCatching { deleteSecret(application, optionsSecret(installed.id, installed.optionsKey)) }
+            writer.withLock {
+                guard.verify(ReadingBackupPart.ANIME_SOURCES)
+                withContext(NonCancellable) {
+                    val old = packages.value
+                    // Legacy backups lack native choices; do not erase this device's explicit choices.
+                    commit(next, builtIns + restoredChoices, restoring = true)
+                    old.values.filter { it.optionsKey.isNotEmpty() }.forEach { installed ->
+                        runCatching { deleteSecret(application, optionsSecret(installed.id, installed.optionsKey)) }
+                    }
+                }
             }
-        } }
+        }
     }
 
     private fun optionsSecret(id: String, key: String): String = "anime-lanerc-options:" + animeHash(id + "\n" + key)
@@ -368,15 +483,18 @@ class LanercSourceStore private constructor(context: PlatformContext) {
 
     private suspend fun edit(id: String, transform: (LanercInstalledPackage) -> LanercInstalledPackage) {
         requireActiveSource(id)
+        val epoch = restoreEpoch
         ready.await()
         withContext(Dispatchers.IO) { writer.withLock {
+            checkRestoreEpoch(epoch)
             check(!loadFailure) { "来源存储未能读取，不能覆盖原文件。" }
             val current = packages.value[id] ?: error("请先安装该来源。")
             commit(packages.value + (id to transform(current)))
         } }
     }
 
-    private suspend fun commit(next: Map<String, LanercInstalledPackage>, choices: Map<String, BuiltInChoice> = builtIns) = withContext(NonCancellable) {
+    private suspend fun commit(next: Map<String, LanercInstalledPackage>, choices: Map<String, BuiltInChoice> = builtIns,
+        restoring: Boolean = false) = withContext(NonCancellable) {
         // Persist the legacy-owner preference, so subsequently deleting that old source cannot
         // silently activate a different adapter or change playback identity.
         val effectiveChoices = BUNDLED_ANIME_SOURCE_IDS.filter { id ->
@@ -392,6 +510,12 @@ class LanercSourceStore private constructor(context: PlatformContext) {
         try { output.write(bytes); file.finishWrite(output) }
         catch (failure: Exception) { file.failWrite(output); throw failure }
         val previous = packages.value
+        storageRevision.incrementAndGet()
+        if (restoring) {
+            restoreGeneration.incrementAndGet()
+            loadFailure = false
+            packageErrors.clear()
+        }
         packages.value = next
         builtIns = effectiveChoices
         packageErrors.entries.removeAll { (id, error) -> error.revision != next[id]?.revision }

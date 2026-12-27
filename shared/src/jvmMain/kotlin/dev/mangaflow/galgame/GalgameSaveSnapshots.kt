@@ -133,7 +133,7 @@ internal fun JSONObject.saveEdition(): GalSaveEdition? {
     )
 }
 
-internal class GalSaveCopyLimit {
+internal class GalSaveCopyLimit(compare: Boolean = false) {
     var files: Int = 0
         private set
     private var entries = 0
@@ -144,6 +144,39 @@ internal class GalSaveCopyLimit {
     // order and timestamp precision cannot alter the result. No filename leaves this object.
     private val content = MessageDigest.getInstance("SHA-256")
     private val records = ArrayList<String>()
+    private val directories = ArrayList<String>()
+    private val byPath = if (compare) HashMap<String, String>() else null
+
+    /** This instance is the desired snapshot. Only counts survive the read-only walk. */
+    fun compareWith(current: GalSaveCopyLimit): GalRestoreReview {
+        val wanted = checkNotNull(byPath)
+        val prior = checkNotNull(current.byPath)
+        return GalRestoreReview(current.reviewedContents(), reviewedContents(),
+            added = wanted.keys.count { it !in prior },
+            updated = wanted.count { (path, hash) -> path in prior && prior[path] != hash },
+            removed = prior.keys.count { it !in wanted })
+    }
+
+    // Keep the existing archive fingerprint stable. Empty directories also matter when
+    // deciding whether a live tree can be replaced, so bind them separately for this review.
+    fun addDirectory(name: String) {
+        directories.add(MessageDigest.getInstance("SHA-256").digest(name.encodeToByteArray()).galCloudHex())
+    }
+
+    fun reviewedContents(): GalSaveContents {
+        val layout = MessageDigest.getInstance("SHA-256")
+        directories.sort()
+        for (record in directories) layout.update(record.encodeToByteArray())
+        return GalSaveContents(files, bytes, fingerprint(), directories.size, layout.digest().galCloudHex())
+    }
+
+    fun verifyCurrent(review: GalRestoreReview) {
+        check(reviewedContents() == review.current) { "当前存档与预览不一致，未执行替换。请退出游戏并重新核对。" }
+    }
+
+    fun verifySelected(backup: GalSaveBackup, review: GalRestoreReview) {
+        check(matches(backup) && reviewedContents() == review.selected) { "备份内容已变化，未更改当前存档，请重新核对。" }
+    }
 
     fun fingerprint(): String {
         val tree = MessageDigest.getInstance("SHA-256")
@@ -162,8 +195,14 @@ internal class GalSaveCopyLimit {
 
     fun addFile(name: String) {
         val leaf = MessageDigest.getInstance("SHA-256")
-        leaf.update(name.encodeToByteArray())
-        records.add(leaf.digest(content.digest()).galCloudHex())
+        val path = name.encodeToByteArray()
+        leaf.update(path)
+        val hash = leaf.digest(content.digest()).galCloudHex()
+        records.add(hash)
+        if (byPath != null) {
+            // digest() reset the per-file hasher. Index by a second digest of the path alone.
+            check(byPath.put(leaf.digest(path).galCloudHex(), hash) == null) { "存档包含重复文件名。" }
+        }
         files++
     }
 

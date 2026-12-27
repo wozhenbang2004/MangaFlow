@@ -58,7 +58,7 @@ data class UnifiedWorkSettings(
  */
 class UnifiedChapterStore(context: Context) {
     private val disk = context.applicationContext.getSharedPreferences("mangaflow_library", PRIVATE_STORAGE)
-    private val lock = StorageLock()
+    private val lock = mangaMetadataLock
     private val anchorLock = StorageLock()
     private val anchorMemory = mutableMapOf<String, Map<String, String>>()
     private val pendingAnchors = mutableMapOf<String, Map<String, String>>()
@@ -422,13 +422,15 @@ class UnifiedChapterStore(context: Context) {
     companion object {
         const val KEY = "unified_chapters_v1"
         const val ANCHOR_KEY = "unified_chapter_anchors_v1"
-        private val anchorBackupGuard = StorageLock()
+        private val anchorBackupGuard = mangaMetadataLock
         private val restoreEpoch = AtomicLong(0L)
 
-        internal fun <T> withLibraryRestore(action: () -> T): T = synchronized(anchorBackupGuard) {
-            restoreEpoch.incrementAndGet()
-            action()
-        }
+        internal fun <T> withLibraryRestore(guard: ReadingBackupGuard, action: () -> T): T =
+            synchronized(anchorBackupGuard) {
+                guard.verify(ReadingBackupPart.MANGA)
+                restoreEpoch.incrementAndGet()
+                action()
+            }
 
         internal fun validateAnchors(encoded: String) {
             val root = JSONObject(encoded)

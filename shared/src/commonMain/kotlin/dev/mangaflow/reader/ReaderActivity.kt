@@ -1,6 +1,7 @@
 package dev.mangaflow.reader
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,15 +45,20 @@ internal fun RecordReaderActivity(
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val confirm by rememberUpdatedState(onReadingConfirmed)
-    LaunchedEffect(lifecycle, manga.id, chapterId, eligible, library) {
+    // Capture the value, not a delegated state read in a cancelled effect's finally block.
+    val epoch = library.backupRestored.collectAsState().value
+    LaunchedEffect(lifecycle, manga.id, chapterId, eligible, library, epoch) {
         if (eligible) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            val confirmation = launch { delay(3_000L); confirm(manga.id, chapterId) }
+            val confirmation = launch {
+                delay(3_000L)
+                if (epoch == library.backupRestored.value) confirm(manga.id, chapterId)
+            }
             var last = monotonicTimeMillis()
             fun flush() {
                 val now = monotonicTimeMillis()
                 val elapsed = (now - last).coerceAtLeast(0L)
                 last = now
-                if (elapsed > 0L) library.recordReadingTime(manga, elapsed, wallTimeMillis())
+                if (elapsed > 0L) library.recordReadingTime(manga, elapsed, wallTimeMillis(), epoch)
             }
             try {
                 while (true) {

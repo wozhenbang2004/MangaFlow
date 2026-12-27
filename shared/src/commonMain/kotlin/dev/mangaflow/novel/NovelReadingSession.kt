@@ -33,9 +33,9 @@ internal data class NovelTextAnchor(val offset: Int, val length: Int, val checks
 
 /** The two LAN projections are independent. Nothing about another volume, the book
  * metadata, downloads or a new bookmark should invalidate this reader. */
-internal class NovelReadingBaseline(val recent: NovelCheckpoint?, val chapter: NovelCheckpoint?) {
+internal class NovelReadingBaseline(val recent: NovelCheckpoint?, val chapter: NovelCheckpoint?, val restoreEpoch: Long) {
     fun unchanged(other: NovelReadingBaseline) =
-        recent.sameCursor(other.recent) && chapter.sameCursor(other.chapter)
+        restoreEpoch == other.restoreEpoch && recent.sameCursor(other.recent) && chapter.sameCursor(other.chapter)
 
     private fun NovelCheckpoint?.sameCursor(other: NovelCheckpoint?): Boolean {
         if (this == null || other == null) return this === other
@@ -50,6 +50,7 @@ internal fun NovelLibraryState.baseline(location: NovelReadingLocation) = NovelR
     chapterProgress.firstOrNull {
         it.book.key == location.owner && it.volumeId == location.volumeId && it.chapter.id == location.chapterId
     },
+    restoreEpoch,
 )
 
 internal class NovelPositionChanged(val current: NovelReadingBaseline) : Exception()
@@ -71,6 +72,7 @@ internal fun NovelCheckpoint.paragraphPosition() =
 /** One opened body, including its final queued write after leaving the reader.
  * Only the ordered progress writer advances committed, and only after a durable write. */
 internal class NovelReadingSession(val location: NovelReadingLocation, initial: NovelReadingBaseline) {
+    val restoreEpoch = initial.restoreEpoch
     var committed = initial
     val issue = MutableStateFlow<NovelSaveIssue?>(null)
 }

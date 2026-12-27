@@ -42,7 +42,8 @@ internal class StarterSourceInstaller(private val context: PlatformContext,
     fun start(retry: Boolean = false): Unit = synchronized(control) {
         if (job?.isCompleted == false || attempted && !retry && mutableState.value.error == null) return@synchronized
         attempted = true
-        val next = scope.launch(start = CoroutineStart.LAZY) { install(prepareExistingEngine = retry) }
+        val epoch = store.restoreEpoch
+        val next = scope.launch(start = CoroutineStart.LAZY) { install(epoch, prepareExistingEngine = retry) }
         job = next
         next.start()
         Unit
@@ -52,7 +53,7 @@ internal class StarterSourceInstaller(private val context: PlatformContext,
         synchronized(control) { job?.cancel() }
     }
 
-    private suspend fun install(prepareExistingEngine: Boolean) {
+    private suspend fun install(epoch: Long, prepareExistingEngine: Boolean) {
         mutableState.value = StarterSourceState(running = true, phase = "正在准备精选来源")
         try {
             store.ready.await()
@@ -70,6 +71,10 @@ internal class StarterSourceInstaller(private val context: PlatformContext,
             val failed = mutableListOf<String>()
             for (source in pending) {
                 currentCoroutineContext().ensureActive()
+                if (store.restoreEpoch != epoch) {
+                    mutableState.value = mutableState.value.copy(phase = "来源已恢复", error = null)
+                    return
+                }
                 // A manual import/removal while another source downloaded takes precedence.
                 if (!store.hasSourceHistory(source.sourceId)) {
                     mutableState.value = mutableState.value.copy(phase = "正在安装 ${source.title}",
@@ -87,7 +92,7 @@ internal class StarterSourceInstaller(private val context: PlatformContext,
                             require(prepared.sourceId == source.sourceId && prepared.metadata.optBoolean("isAdult", false)) {
                                 "精选源身份或分区不一致。"
                             }
-                            store.installIfUnseen(prepared)
+                            store.installIfUnseen(prepared, epoch)
                         } }
                     } catch (_: TimeoutCancellationException) { failed += source.title + " · 下载或校验超时" }
                     catch (cancel: CancellationException) { throw cancel }
@@ -100,7 +105,7 @@ internal class StarterSourceInstaller(private val context: PlatformContext,
                 val name = source.metadata.optString("name").ifBlank { "来源" }
                 mutableState.value = mutableState.value.copy(phase = "正在修复 $name", progress = null, preparingEngine = false)
                 try {
-                    withTimeout(30_000L) { store.applyHostRepair(source.sourceId, source.digest) }
+                    withTimeout(30_000L) { store.applyHostRepair(source.sourceId, source.digest, epoch) }
                 } catch (_: TimeoutCancellationException) { failed += name + " · 兼容修复超时" }
                 catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) {

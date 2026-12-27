@@ -3,6 +3,7 @@ package dev.mangaflow.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,6 +22,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.storage.LibraryBackupInfo
 import dev.mangaflow.storage.ReadingBackupPart
+import dev.mangaflow.storage.ReadingBackupReview
 import dev.mangaflow.ui.motion.MotionSwitchThumb
 import dev.mangaflow.ui.motion.motionPress
 
@@ -33,53 +35,133 @@ private fun LibraryBackupInfo.discloseEmpty(part: ReadingBackupPart) = !part.inc
 
 private fun LibraryBackupInfo.describe(part: ReadingBackupPart): String = when (part) {
     ReadingBackupPart.MANGA -> "全部分区 · 收藏、历史、画面、时长及阅读偏好"
-    ReadingBackupPart.ANIME -> "追番 $animeEntries 部 · 播放进度与设置"
+    ReadingBackupPart.ANIME -> animeSummary ?: "记录 $animeEntries 部 · 播放进度与设置"
     ReadingBackupPart.NOVEL -> "书架 $novelSaved · 历史 $novelHistory · 书签 $novelBookmarks"
-    ReadingBackupPart.MANGA_SOURCES -> "全部分区 · 替换本机漫画源脚本"
-    ReadingBackupPart.ANIME_SOURCES -> "$animeSources 个源 · 自定义参数可能需重新填写"
+    ReadingBackupPart.MANGA_SOURCES -> "全部分区 · 保留本机受限和停用标记。分区未知的新脚本默认停用并放入受限分区"
+    ReadingBackupPart.ANIME_SOURCES -> animeSourceSummary ?: "来源配置 $animeSources 项"
+}
+
+private fun ReadingBackupPart.exportHint(): String = when (this) {
+    ReadingBackupPart.MANGA -> "全部分区 · 收藏、历史、画面及阅读偏好"
+    ReadingBackupPart.MANGA_SOURCES -> "全部分区 · 已安装的漫画源脚本"
+    ReadingBackupPart.ANIME -> "追番、播放进度及偏好"
+    ReadingBackupPart.ANIME_SOURCES -> "已安装的脚本和内置选择，不含私密参数"
+    ReadingBackupPart.NOVEL -> "书架、追更、进度及书签，不含正文"
 }
 
 @Composable
 internal fun BackupExportPermission(
-    remote: Boolean, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit,
+    remote: Boolean, selected: Set<ReadingBackupPart>, checked: Boolean, enabled: Boolean,
+    onSelection: (Set<ReadingBackupPart>) -> Unit, onChange: (Boolean) -> Unit,
 ) {
-    Text("备份包含漫画、追番、轻小说记录及来源脚本。漫画资料和漫画源涉及全部分区，可能包含受限分区的内容。",
-        style = MaterialTheme.typography.bodyMedium)
-    BackupChoiceRow(if (remote) "同意上传全部分区" else "同意导出全部分区",
-        if (remote) "备份为明文 JSON。有权读取远端文件的人可查看全部内容。"
-        else "备份为明文 JSON。持有文件的人可查看全部内容，请保存在私有目录。",
-        checked, caution = true, enabled = enabled, onChange = onChange)
+    val colors = MaterialTheme.colorScheme
+    val allProfiles = selected.any { it.includesAllProfiles }
+    Text("备份内容 · 已选 ${selected.size} 项", style = MaterialTheme.typography.titleSmall)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        ReadingBackupPart.entries.forEach { part ->
+            BackupChoiceRow(part.title, part.exportHint(), part in selected,
+                caution = false, enabled = enabled) { choose ->
+                onSelection(if (choose) selected + part else selected - part)
+            }
+        }
+    }
+    val hint = when {
+        selected.isEmpty() -> "请至少选择一项。"
+        selected.size < ReadingBackupPart.entries.size -> "分项文件需用支持分项备份的版本恢复。"
+        else -> "完整备份沿用原格式。"
+    }
+    Text(hint + "游戏库和存档请到游戏专区分别备份。",
+        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    val verb = if (remote) "上传" else "导出"
+    BackupChoiceRow(if (allProfiles) "同意$verb，包含漫画全部分区" else "同意${verb}所选内容",
+        (if (allProfiles) "可能包含受限分区。 " else "") +
+            if (remote) "远端文件为明文 JSON，有读取权限的人可查看所选内容。"
+            else "文件为明文 JSON，请保存在私有目录。",
+        checked, caution = true, enabled = enabled && selected.isNotEmpty(), onChange = onChange)
 }
 
 @Composable
 internal fun BackupRestoreChoices(
     info: LibraryBackupInfo, selected: Set<ReadingBackupPart>, review: Boolean,
+    snapshot: ReadingBackupReview?, reviewError: String?,
     enabled: Boolean, onChange: (Set<ReadingBackupPart>) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     if (review) {
-        Text("将覆盖 " + selected.joinToString("、") { it.title },
-            style = MaterialTheme.typography.titleSmall)
-        val empty = selected.filter { info.discloseEmpty(it) }
-        if (empty.isNotEmpty()) Text(empty.joinToString("、") { it.title } +
-            " 没有作品或来源。继续会清除对应的本机记录。", color = colors.error, style = MaterialTheme.typography.bodyMedium)
-        if (selected.any { it.scriptSource }) Text("来源可能含可执行脚本。仅在信任备份提供者时恢复，已有来源和私密参数可能被替换。",
-            color = colors.error, style = MaterialTheme.typography.bodyMedium)
+        when {
+            reviewError != null -> Text(reviewError, color = colors.error, style = MaterialTheme.typography.bodyMedium)
+            snapshot == null -> Text("正在核对本机记录…", style = MaterialTheme.typography.bodyMedium)
+            else -> {
+                Text("将替换 ${selected.size} 项 · 本机数据变化后需重新核对",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                info.available.filter { it in selected }.forEach { part ->
+                    RestoreComparison(part, info, snapshot[part].localSummary)
+                }
+                if (selected.any { it.scriptSource }) Text("来源可能含可执行脚本。请只恢复可信备份，私密参数可能需要重新填写。",
+                    color = colors.error, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
         return
     }
-    Text("仅覆盖所选项目，保留下载文件和登录状态。涉及全部分区的项目隐藏数量，空备份也会清除所选记录。", color = colors.onSurfaceVariant,
-        style = MaterialTheme.typography.bodySmall)
+    Text("仅覆盖所选项目，保留下载文件和登录状态。漫画及漫画源隐藏数量。游戏库和存档请在游戏专区恢复。",
+        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+    if (info.included != null) Text("分项备份 · 文件中未包含的项目保持原样",
+        style = MaterialTheme.typography.bodySmall, color = colors.primary)
     if (info.unavailable.isNotEmpty()) Text("以下项目未通过校验，已跳过 " +
         info.unavailable.joinToString("、") { it.title }, style = MaterialTheme.typography.bodySmall, color = colors.error)
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         info.available.forEach { part ->
             val empty = info.discloseEmpty(part)
-            BackupChoiceRow(part.title, if (empty) "未收录作品或来源 · 选中后会清除本机记录" else info.describe(part),
+            BackupChoiceRow(part.title, if (empty) part.emptyNotice() else info.describe(part),
                 checked = part in selected, caution = empty || part.scriptSource || part.includesAllProfiles,
                 enabled = enabled) { checked ->
                 onChange(if (checked) selected + part else selected - part)
             }
         }
+    }
+}
+
+private fun ReadingBackupPart.emptyNotice(): String =
+    if (this == ReadingBackupPart.ANIME_SOURCES) "将清空本机脚本包 · 保留内置选择"
+    else "备份没有记录 · 将清除对应的本机记录"
+
+@Composable
+private fun RestoreComparison(part: ReadingBackupPart, info: LibraryBackupInfo, local: String?) {
+    val colors = MaterialTheme.colorScheme
+    val empty = info.discloseEmpty(part)
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+        .background(colors.surfaceContainer).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(part.title, style = MaterialTheme.typography.titleSmall)
+        if (part.includesAllProfiles) {
+            Text(info.describe(part) + " · 数量已隐藏", style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant)
+        } else {
+            val before = local ?: "未能读取记录"
+            val after = info.describe(part)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                if (maxWidth >= 344.dp) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        RestoreValue("本机", before, local == null, Modifier.weight(1f))
+                        RestoreValue("备份", after, empty, Modifier.weight(1f))
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        RestoreValue("本机", before, local == null, Modifier.fillMaxWidth())
+                        RestoreValue("备份", after, empty, Modifier.fillMaxWidth())
+                    }
+                }
+            }
+            if (empty) Text(part.emptyNotice(), style = MaterialTheme.typography.bodySmall, color = colors.error)
+        }
+    }
+}
+
+@Composable
+private fun RestoreValue(label: String, content: String, caution: Boolean, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, color = if (caution) colors.error else colors.primary, style = MaterialTheme.typography.labelMedium)
+        Text(content, color = if (caution) colors.error else colors.onSurface, style = MaterialTheme.typography.bodyMedium)
     }
 }
 

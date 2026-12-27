@@ -34,7 +34,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.security.MessageDigest
 import java.text.DateFormat
 import java.util.Date
 
@@ -46,14 +45,10 @@ internal fun galEvidenceDevice(context: Context): GalEvidenceDevice {
     val gpu = graphics.renderer?.takeIf { it.isNotBlank() }
     val build = Build.FINGERPRINT?.takeUnless { it.isBlank() || it == Build.UNKNOWN }
     return GalEvidenceDevice(graphics, if (gpu != null && build != null)
-        evidenceHash(build, gpu, graphics.gl.orEmpty(), graphics.vulkan.orEmpty()) else null)
+        galEvidenceHash(build, gpu, graphics.gl.orEmpty(), graphics.vulkan.orEmpty()) else null)
 }
 
-private fun evidenceHash(vararg fields: String): String =
-    MessageDigest.getInstance("SHA-256").digest(fields.joinToString("\u0000").toByteArray(Charsets.UTF_8))
-        .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
-
-internal fun htmlEvidenceEntry(entry: String, scripts: String) = evidenceHash(entry, scripts)
+internal fun htmlEvidenceEntry(entry: String, scripts: String) = galEvidenceHash(entry, scripts)
 
 internal fun galWebViewCore(base: String): String? = try {
     WebView.getCurrentWebViewPackage()?.let { provider ->
@@ -76,9 +71,9 @@ internal fun galNativeCoreName(context: Context, core: GalNativeCore): String? {
 
 internal fun GalEvidenceDevice.session(context: Context, gameId: String, edition: String, core: String?,
     folder: String, runner: GalRunner, entry: String = ""): GalHostSession {
-    val group = if (core != null && fingerprint != null) evidenceHash(edition, core, fingerprint) else null
+    val group = if (core != null && fingerprint != null) galEvidenceHash(edition, core, fingerprint) else null
     return GalHostSession(context, gameId, edition, core ?: (runner.title + " · 组件版本未确认"), group,
-        evidenceHash(folder, runner.name, entry))
+        galEvidenceHash(folder, runner.name, entry))
 }
 
 private enum class RuntimeCheck(val title: String, val observed: String) {
@@ -114,8 +109,8 @@ private suspend fun runtimeEvidence(context: Context, game: GalGame, runner: Gal
         device.fingerprint == null -> "设备构建或 GPU 未能确认，暂不能关联实测记录。"
         core == null -> "所选核心的本机版本未能确认。"
         receipt == null || folder == null -> "先用所选核心运行这份发行版，再记录实测结果。"
-        receipt.directoryBinding != evidenceHash(folder, runner.name, entry) || receipt.core != core ||
-            receipt.evidenceGroup != evidenceHash(receipt.editionId, core, device.fingerprint) ->
+        receipt.directoryBinding != galEvidenceHash(folder, runner.name, entry) || receipt.core != core ||
+            receipt.evidenceGroup != galEvidenceHash(receipt.editionId, core, device.fingerprint) ->
             "上次会话与当前目录、核心版本或设备环境不匹配。请重新打开游戏后记录。"
         receipt.closedAt != null && game.requestedRunner == runner && game.lastRequestAt > receipt.closedAt ->
             "正在等待最近一次启动的宿主回执。"

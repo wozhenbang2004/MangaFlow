@@ -137,7 +137,9 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
                     throw cancelled
                 } catch (failure: Exception) {
                     failed = true
-                    feedback = failure.message?.take(175) ?: "处理存档失败。"
+                    // Filesystem and document-provider exceptions can contain full paths.
+                    feedback = failure.message?.takeIf { '/' !in it && '\\' !in it && "content:" !in it && "file:" !in it }
+                        ?.take(175) ?: "处理存档失败，请核对目录权限、可用空间与备份完整性。"
                 }
                 // Even a failed replacement may have successfully published a safety snapshot.
                 refresh()
@@ -158,8 +160,12 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     val import = rememberGalBackupImportPicker { uri ->
         val owner = importOwner
         importOwner = null
-        if (uri != null && owner != null) perform("备份已导入。选择「比较与恢复」才会修改当前存档。") {
-            library.importSaveBackup(owner, uri)
+        if (uri != null && owner != null) perform("备份已导入，当前存档未改动。请先比较，再按需确认恢复。") {
+            val imported = library.importSaveBackup(owner, uri)
+            filter = 0
+            page = 0
+            focusedBackup = imported.id
+            reveal = imported.id
         }
     }
     val export = rememberGalBackupExportPicker { uri ->
@@ -293,6 +299,8 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     else if (skipped > 0) Text("另有 $skipped 份备份记录无法读取，已保留原文件。",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    if (backups.isNotEmpty()) Text("导出的 ZIP 未加密，含作品名、存档文件及目录结构。请保存在私人位置。",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (filter != 0 || counts[1] > 0 || counts[2] > 0) {
         CollectionTabs(listOf("全部", "导入", "恢复前"), filter, { chosen ->
             if (filter != chosen) {
@@ -349,7 +357,7 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
             }
             MotionTextButton(onClick = {
                 exportOwner = game to backup.id
-                val safeTitle = game.title.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(60)
+                val safeTitle = if (game.hidden) "" else game.title.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(60)
                 val timestamp = formatInstantMillis(backup.createdAt, "yyyyMMdd-HHmmss")
                 export.launch("${safeTitle.ifBlank { "galgame" }}-$timestamp.zip")
             }, enabled = canSelect, modifier = Modifier.semantics { contentDescription = "导出 ZIP · $date" }) { Text("导出 ZIP") }
@@ -357,14 +365,13 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         val reviewed = inventory
         if (pending == backup && canSelect && reviewed != null) {
             val other = reference?.takeUnless { it == backup } ?: latest?.takeUnless { it == backup }
-            val shared = library.items.orEmpty().any { it.id != game.id && game.sharesSaveTree(it) }
-            GalCompareSaves(game, backup, other, other != null && other == reference, latest, shared,
+            GalCompareSaves(library, game, backup, other, other != null && other == reference, latest,
                 allowRestore = selectedFolder != null && recovery == null,
-                onDismiss = { pending = null }, onRestore = restore@{
+                onDismiss = { pending = null }, onRestore = restore@{ comparison ->
                     if (pending != backup || reviewed != inventory || mutating || reading || readFailed) return@restore
                     pending = null
                     perform("已恢复所选备份，原目录已另存到「恢复前」。") {
-                        val safety = library.restoreSaveBackup(game, backup, reviewed)
+                        val safety = library.restoreSaveBackup(game, backup, reviewed, comparison)
                         compareId = safety.id
                     }
                 })
@@ -383,14 +390,32 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GalCompareSaves(
-    game: GalGame, chosen: GalSaveBackup, other: GalSaveBackup?, pinned: Boolean, latest: GalSaveBackup?,
-    shared: Boolean, allowRestore: Boolean, onDismiss: () -> Unit, onRestore: () -> Unit,
+    library: GalGameLibrary, game: GalGame, chosen: GalSaveBackup, other: GalSaveBackup?, pinned: Boolean, latest: GalSaveBackup?,
+    allowRestore: Boolean, onDismiss: () -> Unit, onRestore: (GalRestoreReview) -> Unit,
 ) {
     val local = remember(game) { game.saveEdition() }
-    val warnings = remember(game, chosen, latest, shared) {
+    var attempt by remember(game, chosen) { mutableStateOf(0) }
+    var review by remember(game, chosen, allowRestore, attempt) { mutableStateOf<GalRestoreReview?>(null) }
+    var failed by remember(game, chosen, allowRestore, attempt) { mutableStateOf(false) }
+    LaunchedEffect(game, chosen, allowRestore, attempt) {
+        if (!allowRestore) return@LaunchedEffect
+        try {
+            review = library.compareSaveBackup(game, chosen)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    val checked = review
+    val same = checked != null && checked.current == checked.selected
+    val canReplace = allowRestore && checked != null && !same && !failed
+    val warnings = remember(game, chosen, latest, checked) {
         buildList {
-            if (chosen.fileCount == 0) add("这份备份为空。恢复后当前目录将清空。")
-            if (shared) add("其他版本也关联了这个目录或其上下级目录，恢复可能影响它们。")
+            if (chosen.fileCount == 0) add("这份备份没有文件。恢复后当前文件仅保留在「恢复前」备份中。")
+            else if (checked != null && (checked.current.files > 0 || checked.current.directories > 0))
+                add("将替换整个存档目录，当前独有的文件和子目录只会保留在「恢复前」备份中。")
+            if (checked != null && checked.peers.isNotEmpty()) add("其他版本也关联了这个目录或其上下级目录，恢复可能影响它们。")
             if (chosen.sourceTitle != null && !chosen.sourceTitle.equals(game.title, ignoreCase = true))
                 add("来源作品名与本机不同。")
             if (chosen.localBinding != null && chosen.localBinding != game.saveBinding())
@@ -400,11 +425,11 @@ private fun GalCompareSaves(
                 chosen.sourceTitle != null && chosen.edition == null -> add("导入文件没有版本信息，无法核对存档格式。")
                 chosen.sourceTitle != null -> add("导入备份可能来自不同发行版，请确认存档格式兼容。")
             }
-            if (chosen.payloadSha256 == null) add("旧备份没有内容校验记录，只能核对文件数量和已记录的大小。")
+            if (chosen.payloadSha256 == null) add("旧备份没有原始校验记录。只能确认恢复时的文件与本次预览一致。")
             if (latest != null && chosen.createdAt < latest.createdAt) add("所选版本早于最近一次本机备份。")
         }
     }
-    var accepted by remember(game, chosen, warnings, allowRestore) { mutableStateOf(false) }
+    var accepted by remember(game, chosen, warnings, checked, attempt) { mutableStateOf(false) }
     GalPanel("核对存档", onDismiss, maximumWidth = 720.dp) {
         Text("《${game.title}》 · ${local.label}", style = MaterialTheme.typography.titleMedium)
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -424,7 +449,9 @@ private fun GalCompareSaves(
                             item.preRestore -> "恢复前"
                             else -> "本机备份"
                         }
-                        Text(listOfNotNull(kind, "${item.fileCount} 个文件", item.payloadBytes?.let(::galTransferAmount))
+                        val verified = if (primary) checked?.selected else null
+                        Text(listOfNotNull(kind, "${item.fileCount} 个文件", verified?.let { "${it.directories} 个子目录" },
+                            (verified?.bytes ?: item.payloadBytes)?.let(::galTransferAmount))
                             .joinToString(" · "), style = MaterialTheme.typography.bodySmall)
                         item.sourceTitle?.let { Text("来自《$it》", style = MaterialTheme.typography.bodySmall) }
                         Text(item.edition?.label ?: "未记录版本", style = MaterialTheme.typography.bodySmall)
@@ -442,21 +469,44 @@ private fun GalCompareSaves(
                 chosen.payloadSha256 == other.payloadSha256 -> "两份备份记录的文件路径和内容相同。"
                 else -> "两份备份记录的文件路径或内容不同。"
             }
-            Text("$comparison 对照仅涉及备份，当前存档可能另有进度。", style = MaterialTheme.typography.bodySmall)
+            Text(comparison, style = MaterialTheme.typography.bodySmall)
         }
         if (allowRestore) {
-            Text("将替换此目录 · ${game.saveFolderUri}", style = MaterialTheme.typography.bodyMedium)
-            Text("请先退出游戏和运行器。替换前会将当前存档另存到「恢复前」。", style = MaterialTheme.typography.bodySmall)
-            for (warning in warnings) Text(warning, color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall)
-            if (warnings.isNotEmpty()) MotionCheckOption("已核对版本、目标目录和上述风险", accepted, enabled = true) {
-                accepted = it
+            Text("当前存档 · ${galFolderLabel(game.saveFolderUri.orEmpty())}", style = MaterialTheme.typography.bodyMedium)
+            when {
+                failed -> Text("无法核对内容。请检查目录读写权限、游戏运行状态和备份完整性。当前存档未改动。",
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                checked == null -> Text("正在只读比较当前目录与备份，关闭可取消…", style = MaterialTheme.typography.bodySmall)
+                else -> {
+                    Text("${checked.current.files} 个文件 · ${checked.current.directories} 个子目录 · ${galTransferAmount(checked.current.bytes)} · " +
+                        if (same) "内容与所选备份一致，无需替换" else "内容或目录结构不同",
+                        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+                    if (!same) {
+                        val impact = if (checked.added == 0 && checked.updated == 0 && checked.removed == 0)
+                            "文件一致，仅子目录结构不同。"
+                        else "文件变更 · 新增 ${checked.added} · 改写 ${checked.updated} · 移除 ${checked.removed}"
+                        Text(impact, style = MaterialTheme.typography.bodyMedium)
+                        Text("请先退出游戏和运行器。替换前将再次校验，并另存当前目录到「恢复前」。", style = MaterialTheme.typography.bodySmall)
+                        for (warning in warnings) Text(warning, color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall)
+                        if (warnings.isNotEmpty()) MotionCheckOption("已核对版本、目标目录和上述风险", accepted, enabled = true) {
+                            accepted = it
+                        }
+                    }
+                }
             }
         } else Text("如需恢复，请先选择可用的专用存档目录。", style = MaterialTheme.typography.bodySmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MotionTextButton(onClick = onDismiss) { Text(if (allowRestore) "取消" else "关闭") }
-            if (allowRestore) MotionButton(onClick = onRestore, enabled = warnings.isEmpty() || accepted) {
-                Text(if (chosen.fileCount == 0) "确认还原为空目录" else "确认恢复所选备份")
+            MotionTextButton(onClick = onDismiss) { Text(if (canReplace) "取消" else "关闭") }
+            if (failed || checked != null) MotionTextButton(onClick = {
+                review = null
+                accepted = false
+                attempt++
+            }) { Text("重新比较") }
+            if (canReplace && checked != null) MotionButton(onClick = {
+                if (review === checked && (warnings.isEmpty() || accepted)) onRestore(checked)
+            }, enabled = warnings.isEmpty() || accepted) {
+                Text(if (chosen.fileCount == 0) "确认恢复无文件备份" else "确认恢复所选备份")
             }
         }
     }

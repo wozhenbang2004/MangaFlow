@@ -60,6 +60,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     private sealed interface ProgressAction
     private class Save(
         val point: NovelCheckpoint, val session: NovelReadingSession, val retry: NovelSaveIssue?,
+        val release: () -> Unit,
     ) : ProgressAction {
         val key = point.location
     }
@@ -67,6 +68,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
 
     private val positions = Channel<ProgressAction>(Channel.UNLIMITED, onUndeliveredElement = { action ->
         if (action is Remove) action.done.cancel()
+        if (action is Save) action.release()
     })
     private val pending = MutableStateFlow<List<Save>>(emptyList())
     val lastSaveIssue = MutableStateFlow<NovelReadingSession?>(null)
@@ -76,25 +78,27 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
             for (action in positions) {
                 when (action) {
                     is Save -> {
-                        // Only a newer position from this exact visit can supersede its own write.
-                        if (action !in pending.value) continue
                         try {
+                            // Only a newer position from this exact visit can supersede its own write.
+                            if (action !in pending.value) continue
                             val session = action.session
-                            if (action.retry !== session.issue.value) continue
+                            if (action.retry !== session.issue.value || session.restoreEpoch != library.state.value.restoreEpoch) continue
                             // Use the timestamp shown while this write was pending, including
                             // when a removal for that exact history is already in the channel.
                             library.saveProgress(action.point, action.retry?.changed ?: session.committed)
-                            session.committed = NovelReadingBaseline(action.point, action.point)
+                            session.committed = NovelReadingBaseline(action.point, action.point, session.restoreEpoch)
                             session.issue.value = null
                             lastSaveIssue.compareAndSet(session, null)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
+                            if (action.session.restoreEpoch != library.state.value.restoreEpoch) continue
                             val changed = (failure as? NovelPositionChanged)?.current ?: action.retry?.changed
                             action.session.issue.value = NovelSaveIssue(changed)
                             lastSaveIssue.value = action.session
                         } finally {
                             pending.update { it - action }
+                            action.release()
                         }
                     }
                     is Remove -> try {
@@ -120,10 +124,18 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     val displayProgress = combine(library.state, pending) { _, _ -> currentProgress() }.distinctUntilChanged()
     val displayLibrary = combine(library.state, pending) { _, _ -> readingSnapshot() }.distinctUntilChanged()
 
+    // Never overlay an outgoing visit on the freshly restored shelf while the writer drains.
+    private fun List<Save>.currentFor(stored: NovelLibraryState): List<Save> {
+        if (all { it.session.restoreEpoch == stored.restoreEpoch }) return this
+        return filter { it.session.restoreEpoch == stored.restoreEpoch }
+    }
+
     fun currentProgress(): List<NovelCheckpoint> {
-        val saves = pending.value
+        // Read the queue first. A writer removes an entry only after updating the store.
+        val queued = pending.value
         val stored = library.state.value
         if (stored.readUnavailable) return emptyList()
+        val saves = queued.currentFor(stored)
         if (saves.isEmpty()) return stored.progress
         return mergeRecent(saves.map { it.point }, stored.progress)
     }
@@ -131,13 +143,15 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     // A turn only needs two cursors. Avoid copying the full chapter history on
     // the UI thread while the outgoing chapter's checkpoint is being written.
     fun currentBaseline(location: NovelReadingLocation): NovelReadingBaseline {
-        val saves = pending.value
+        val queued = pending.value
         val stored = library.state.value
+        val saves = queued.currentFor(stored)
         if (saves.isEmpty() || stored.readUnavailable) return stored.baseline(location)
         return NovelReadingBaseline(
             saves.firstOrNull { it.key.owner == location.owner }?.point
                 ?: stored.progress.firstOrNull { it.book.key == location.owner },
             saves.firstOrNull { it.key == location }?.point ?: stored.baseline(location).chapter,
+            stored.restoreEpoch,
         )
     }
 
@@ -150,8 +164,9 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     }
 
     fun readingSnapshot(): NovelLibraryState {
-        val saves = pending.value
+        val queued = pending.value
         val stored = library.state.value
+        val saves = queued.currentFor(stored)
         if (saves.isEmpty() || stored.readUnavailable) return stored
         val chapters = saves.distinctBy { it.key }.map { it.point }
         val keys = saves.mapTo(mutableSetOf()) { it.key }
@@ -203,13 +218,16 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         session: NovelReadingSession, book: NovelBook, volumeId: String, chapter: NovelChapter,
         position: Int, anchor: NovelTextAnchor?, retry: NovelSaveIssue?,
     ): Boolean {
-        if (session.location != NovelReadingLocation(book.key, volumeId, chapter.id)) return false
+        if (session.restoreEpoch != library.state.value.restoreEpoch ||
+            session.location != NovelReadingLocation(book.key, volumeId, chapter.id)) return false
         val issue = session.issue.value
         if (retry !== issue) return false
-        val save = Save(NovelCheckpoint(book, volumeId, chapter, position, wallTimeMillis(), anchor), session, retry)
+        val save = Save(NovelCheckpoint(book, volumeId, chapter, position, wallTimeMillis(), anchor),
+            session, retry, library.reservePositionWrite())
         pending.update { listOf(save) + it.filterNot { old -> old.session === session } }
         if (positions.trySend(save).isFailure) {
             pending.update { it - save }
+            save.release()
             session.issue.value = NovelSaveIssue(issue?.changed)
             lastSaveIssue.value = session
             return false
@@ -265,11 +283,11 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
             buildMap {
                 for ((key, result) in rows) if (key in snapshot.following) put(key, result)
                 for ((book, owner) in requests) {
-                    val old = rows[book.key]
+                    val old = rows[book.key]?.takeIf { it.observed === book }
                     if (old?.checking == true || retry != null && old !== retry[book.key]) continue
                     val lifetime = if (old?.problem == null) successTtl else failureTtl
                     val recent = old?.checkedAt?.let { now - it in 0L until lifetime } == true
-                    if (!force && retry == null && old?.observed === book && recent) continue
+                    if (!force && retry == null && recent) continue
                     put(book.key, NovelFollowResult(updated = old?.updated == true, observed = book, request = owner))
                 }
             }
@@ -312,7 +330,8 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
                         // A no-op save retains the old object. Future checks compare against
                         // the actual published shelf entry, not the temporary network model.
                         val saved = library.state.value.saved.firstOrNull { it.key == book.key }
-                        finish(if (saved == entry && book.key in library.state.value.following) NovelFollowResult(updated = update,
+                        finish(if (saved == entry && book.key in library.state.value.following &&
+                            library.state.value.restoreEpoch == snapshot.restoreEpoch) NovelFollowResult(updated = update,
                             observed = saved, checkedAt = monotonicTimeMillis()) else null)
                     } else finish(null)
                 } catch (cancelled: CancellationException) {

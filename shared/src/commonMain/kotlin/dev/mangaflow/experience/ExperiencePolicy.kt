@@ -12,7 +12,7 @@ import dev.mangaflow.platform.storage.preferences
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.sync.Mutex
+import dev.mangaflow.storage.mangaRegistryWriter
 import kotlinx.coroutines.sync.withLock
 
 internal val maximumBackgroundPageParallelism: Int get() = if (platformKind == PlatformKind.DESKTOP) 12 else 6
@@ -23,7 +23,8 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
     private val disk = preferences(app, "mangaflow_library")
     private val lock = StorageLock()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val configurationWrites = Mutex()
+    // This configuration shares the manga preferences file with the backup writer.
+    private val configurationWrites = mangaRegistryWriter
     private var configurationWriteActive = false
     private var failedConfiguration: ConfigurationRecord? = null
     private var resources = ExperienceResources()

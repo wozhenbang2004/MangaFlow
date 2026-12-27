@@ -71,10 +71,21 @@ internal actual suspend fun createGalSaveBackup(context: PlatformContext, game: 
         }
     }
 
+internal actual suspend fun compareGalSaveBackup(
+    context: PlatformContext, game: GalGame, confirmed: GalSaveBackup,
+): GalRestoreReview = withContext(Dispatchers.IO) {
+    val folder = androidGalSaveFolder(context, game)
+    val (backup, payload) = androidGalSnapshots(context, game.id).payload(confirmed.id)
+    check(backup == confirmed) { "备份记录已变化，请重新核对。" }
+    check(folder.children(folder.root).all { it.canMove }) { "此目录不支持安全替换。" }
+    folder.compare(payload, backup)
+}
+
 internal actual suspend fun restoreGalSaveBackup(
     context: PlatformContext,
     game: GalGame,
     confirmed: GalSaveBackup,
+    review: GalRestoreReview,
 ): GalSaveBackup = withContext(Dispatchers.IO) {
     val folder = androidGalSaveFolder(context, game)
     val snapshots = androidGalSnapshots(context, game.id)
@@ -83,10 +94,12 @@ internal actual suspend fun restoreGalSaveBackup(
     val original = folder.children(folder.root)
     check(original.none { it.name.startsWith(AndroidRestorePrefix) }) { "检测到未完成的恢复，请先保留现场并核对「恢复前」备份。" }
     check(original.all { it.canMove }) { "此目录不支持安全替换。可备份，请在文件管理器中选择其他存档目录以恢复。" }
-    val protection = snapshots.create(preRestore = true, edition = game.saveEdition(),
-        localBinding = game.saveBinding()) { destination -> folder.copyTo(destination) }
-    folder.replaceFrom(payload, backup, original)
-    protection
+    folder.replaceFrom(payload, backup, original, review) { pendingId ->
+        snapshots.create(preRestore = true, edition = game.saveEdition(),
+            localBinding = game.saveBinding()) { destination ->
+            folder.copyTo(destination, pendingId).also { it.verifyCurrent(review) }
+        }
+    }
 }
 
 internal fun androidGalSnapshots(context: PlatformContext, gameId: String): GalSaveSnapshots =
@@ -149,33 +162,49 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
     fun children(parent: Uri): List<SaveDocument> =
         query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(parent)))
 
-    suspend fun copyTo(destination: Path): GalSaveCopyLimit {
-        val limit = GalSaveCopyLimit()
-        val seen = hashSetOf(rootId)
-        suspend fun copyDirectory(parent: Uri, target: Path, depth: Int) {
+    suspend fun compare(source: Path, backup: GalSaveBackup): GalRestoreReview {
+        val selected = GalSaveCopyLimit(compare = true)
+        copyFrom(source, null, selected, 0)
+        check(selected.matches(backup)) { "备份内容校验失败。" }
+        return selected.compareWith(copyTo(null, compare = true))
+    }
+
+    suspend fun copyTo(
+        destination: Path?, pendingId: String? = null, from: Uri = root, compare: Boolean = false,
+    ): GalSaveCopyLimit {
+        val limit = GalSaveCopyLimit(compare)
+        val seen = hashSetOf(DocumentsContract.getDocumentId(from))
+        suspend fun copyDirectory(parent: Uri, target: Path?, depth: Int, prefix: String) {
             check(depth <= 40) { "存档子目录层级过深。" }
             for (entry in children(parent)) {
                 currentCoroutineContext().ensureActive()
+                if (depth == 0 && entry.id == pendingId && entry.directory && entry.name.startsWith(AndroidRestorePrefix)) continue
                 limit.visit()
                 check(seen.add(entry.id) && safeGalSaveName(entry.name) &&
                     !entry.name.startsWith(AndroidRestorePrefix)
                 ) { "存档目录含有重名、无效路径或尚未处理的恢复目录。" }
-                val path = target.resolve(entry.name)
+                val path = target?.resolve(entry.name)
+                val relative = prefix + entry.name
                 val uri = documentUri(entry.id)
-                if (entry.directory) copyDirectory(uri, Files.createDirectory(path), depth + 1)
-                else {
+                if (entry.directory) {
+                    limit.addDirectory(relative)
+                    copyDirectory(uri, path?.let { Files.createDirectory(it) }, depth + 1, "$relative/")
+                } else {
                     requireNotNull(resolver.openInputStream(uri)) { "无法打开存档文件。" }.use { input ->
-                        Files.newOutputStream(path, CREATE_NEW, WRITE).use { output -> copySaveBytes(input, output, limit) }
+                        path?.let { Files.newOutputStream(it, CREATE_NEW, WRITE) }.use { output -> copySaveBytes(input, output, limit) }
                     }
-                    limit.addFile(destination.relativize(path).joinToString("/"))
+                    limit.addFile(relative)
                 }
             }
         }
-        copyDirectory(root, destination, 0)
+        copyDirectory(from, destination, 0, "")
         return limit
     }
 
-    suspend fun replaceFrom(source: Path, backup: GalSaveBackup, original: List<SaveDocument>) {
+    suspend fun replaceFrom(
+        source: Path, backup: GalSaveBackup, original: List<SaveDocument>, review: GalRestoreReview,
+        protect: suspend (String) -> GalSaveBackup,
+    ): GalSaveBackup {
         val suffix = randomUuid()
         val pending = makeDirectory(root, "${AndroidRestorePrefix}new-$suffix")
         var previous: Uri? = null
@@ -183,9 +212,14 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
         try {
             val limit = GalSaveCopyLimit()
             copyFrom(source, pending, limit, 0)
-            check(limit.matches(backup)) { "备份内容校验失败，未更改当前存档。" }
+            limit.verifySelected(backup, review)
+            // Verify the provider's actual output, not just bytes sent to its stream.
+            copyTo(null, from = pending).verifySelected(backup, review)
             val desired = children(pending)
             check(desired.all { it.canMove }) { "此目录不支持安全恢复。" }
+            // Snapshot the live tree only after staging. Exclude exactly our own directory,
+            // and verify nested content against the review before the first provider move.
+            val protection = protect(DocumentsContract.getDocumentId(pending))
             check(children(root).filterNot { it.id == DocumentsContract.getDocumentId(pending) }.toSet() == original.toSet()) {
                 "存档目录在恢复期间发生变化，请退出游戏后重试。"
             }
@@ -199,6 +233,8 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
                 preserveStaging = true
                 try {
                     original.forEach { movedOld += move(it, root, prior) }
+                    // A writer could have touched a nested file during the safety copy.
+                    copyTo(null, from = prior).verifyCurrent(review)
                     desired.forEach { movedNew += move(it, pending, root) }
                     val installed = children(root).filterNot { it.id in scratch }
                     check(installed.size == desired.size && installed.map { it.name to it.directory }.toSet() ==
@@ -220,6 +256,7 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
                     throw IOException("无法替换存档。原始存档已放回，请退出游戏后重试。", failure)
                 }
             }
+            return protection
         } finally {
             if (!preserveStaging) {
                 runCatching { DocumentsContract.deleteDocument(resolver, pending) }
@@ -228,7 +265,7 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
         }
     }
 
-    private suspend fun copyFrom(source: Path, target: Uri, limit: GalSaveCopyLimit, depth: Int, rootPath: Path = source) {
+    private suspend fun copyFrom(source: Path, target: Uri?, limit: GalSaveCopyLimit, depth: Int, rootPath: Path = source) {
         check(depth <= 40) { "存档子目录层级过深。" }
         Files.newDirectoryStream(source).use { paths ->
             for (path in paths) {
@@ -239,13 +276,15 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
                     "备份包含不能安全恢复的文件。"
                 }
                 if (Files.isDirectory(path, NOFOLLOW_LINKS)) {
-                    copyFrom(path, makeDirectory(target, name), limit, depth + 1, rootPath)
+                    limit.addDirectory(rootPath.relativize(path).joinToString("/"))
+                    copyFrom(path, target?.let { makeDirectory(it, name) }, limit, depth + 1, rootPath)
                 } else {
                     check(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "备份含有不可恢复的文件。" }
                     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                         ?: "application/octet-stream"
-                    val file = create(target, mime, name)
-                    requireNotNull(resolver.openOutputStream(file, "w")) { "无法写入存档文件。" }.use { output ->
+                    target?.let { requireNotNull(resolver.openOutputStream(create(it, mime, name), "w")) {
+                        "无法写入存档文件。"
+                    } }.use { output ->
                         Files.newInputStream(path, NOFOLLOW_LINKS).use { input -> copySaveBytes(input, output, limit) }
                     }
                     limit.addFile(rootPath.relativize(path).joinToString("/"))
@@ -289,13 +328,13 @@ private const val AndroidRestorePrefix = ".kayo-save-restore-"
 private fun safeGalSaveName(name: String): Boolean =
     name.isNotBlank() && name != "." && name != ".." && name.none { it == '/' || it == '\\' || it.isISOControl() }
 
-private suspend fun copySaveBytes(input: InputStream, output: OutputStream, limit: GalSaveCopyLimit) {
+private suspend fun copySaveBytes(input: InputStream, output: OutputStream?, limit: GalSaveCopyLimit) {
     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
     while (true) {
         currentCoroutineContext().ensureActive()
         val count = input.read(buffer)
         if (count == -1) break
         limit.addBytes(buffer, count)
-        output.write(buffer, 0, count)
+        output?.write(buffer, 0, count)
     }
 }

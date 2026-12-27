@@ -3,7 +3,6 @@ package dev.mangaflow.storage
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.sha256
-import dev.mangaflow.platform.storage.StorageLock
 import dev.mangaflow.platform.storage.dataDirectory
 import dev.mangaflow.platform.storage.getSharedPreferences
 import dev.mangaflow.platform.wallTimeMillis
@@ -119,18 +118,37 @@ internal class ReaderPageRepairStore(context: PlatformContext) {
         .put("target", v.targetVariantId).put("targetManifest", v.targetManifest)
         .put("targetEnvironment", v.targetEnvironment).put("targetPage", v.targetIndex)
         .put("confirmed", v.confirmedAt).put("revision", v.revision)
-    private fun decode(v: JSONObject): ReaderPageAlignment? = runCatching {
-        ReaderPageAlignment(v.getString("work"), v.getString("logical"), v.getString("primary"),
-            v.getString("manifest"), v.getString("environment"), v.getInt("page"),
-            v.getString("target"), v.getString("targetManifest"), v.getString("targetEnvironment"),
-            v.getInt("targetPage"), v.getLong("confirmed"), v.getLong("revision"))
-            .takeIf { it.primaryIndex >= 0 && it.targetIndex >= 0 && it.revision > 0L }
-    }.getOrNull()
-
     companion object {
+        fun validateBackup(values: Map<String, Any>) {
+            if (KEY !in values && REVISION !in values) return
+            val revision = values[REVISION] as Long
+            require(revision in 1L until Long.MAX_VALUE)
+            val root = JSONObject(values[KEY] as String)
+            root.keys().forEach { id ->
+                val json = root.getJSONObject(id)
+                for (name in listOf("work", "logical", "primary", "manifest", "target", "targetManifest")) {
+                    require((json.get(name) as String).isNotBlank())
+                }
+                require(json.get("environment") is String && json.get("targetEnvironment") is String)
+                require((json.get("page") as Long) in 0L..Int.MAX_VALUE.toLong())
+                require((json.get("targetPage") as Long) in 0L..Int.MAX_VALUE.toLong())
+                require(json.get("confirmed") is Long && json.get("revision") is Long)
+                val item = requireNotNull(decode(json))
+                require(item.revision <= revision && id == key(item.workId, item.primaryChapterId, item.primaryIndex))
+            }
+        }
+
+        private fun decode(v: JSONObject): ReaderPageAlignment? = runCatching {
+            ReaderPageAlignment(v.getString("work"), v.getString("logical"), v.getString("primary"),
+                v.getString("manifest"), v.getString("environment"), v.getInt("page"),
+                v.getString("target"), v.getString("targetManifest"), v.getString("targetEnvironment"),
+                v.getInt("targetPage"), v.getLong("confirmed"), v.getLong("revision"))
+                .takeIf { it.primaryIndex >= 0 && it.targetIndex >= 0 && it.revision > 0L }
+        }.getOrNull()
+
         private const val KEY = "reader_page_repairs_v1"
         private const val REVISION = "reader_page_repairs_revision"
-        private val lock = StorageLock()
+        private val lock = mangaMetadataLock
         private val failedWrites = mutableMapOf<String, FailedWrite>()
         private fun key(work: String, chapter: String, index: Int) =
             sha256("${work.length}:$work${chapter.length}:$chapter:$index".encodeToByteArray())

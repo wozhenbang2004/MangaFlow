@@ -11,6 +11,7 @@ import dev.mangaflow.storage.BodySourceRegistry
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStore
 import dev.mangaflow.storage.LibraryBackupInfo
+import dev.mangaflow.storage.ReadingBackupReview
 import dev.mangaflow.storage.ReadingBackupPart
 import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.WebDavBackupStore
@@ -44,7 +45,8 @@ internal sealed interface LocalImportInput {
     }
 }
 
-internal data class InspectedReadingBackup(val payload: String, val info: LibraryBackupInfo)
+internal class InspectedReadingBackup(val payload: String, val info: LibraryBackupInfo)
+internal class ExportedReadingBackup(val payload: String, val partial: Boolean)
 internal data class WebDavOperationDraft(
     val endpoint: String, val username: String, val password: String, val remotePath: String,
 )
@@ -118,11 +120,12 @@ internal fun ApplicationOperations.clearStorageCache(
 }
 
 internal fun ApplicationOperations.exportReadingBackup(
-    library: LibraryStore, allProfilesConfirmed: Boolean,
-): ApplicationOperationHandle<String> {
-    require(allProfilesConfirmed)
+    library: LibraryStore, selected: Set<ReadingBackupPart>, confirmed: Boolean,
+): ApplicationOperationHandle<ExportedReadingBackup> {
+    val accepted = selected.toSet()
+    require(confirmed && accepted.isNotEmpty())
     return submit(UserOperationKeys.BACKUP, ApplicationOperationKind.BACKUP_EXPORT, "准备阅读备份") {
-        library.exportBackup()
+        ExportedReadingBackup(library.exportBackup(accepted), accepted.size != ReadingBackupPart.entries.size)
     }
 }
 
@@ -138,21 +141,22 @@ internal fun ApplicationOperations.inspectReadingBackup(
 }
 
 internal fun ApplicationOperations.restoreReadingBackup(
-    library: LibraryStore, payload: String, selected: Set<ReadingBackupPart>, allProfilesConfirmed: Boolean,
+    library: LibraryStore, review: ReadingBackupReview, allProfilesConfirmed: Boolean,
 ): ApplicationOperationHandle<String> {
-    val accepted = selected.toSet()
+    val accepted = review.selected
     require(accepted.isNotEmpty() && (allProfilesConfirmed || accepted.none { it.includesAllProfiles }))
     return submit(UserOperationKeys.BACKUP, ApplicationOperationKind.BACKUP_RESTORE,
-        "恢复阅读记录") { library.restoreBackup(payload, accepted) }
+        "恢复阅读记录") { library.restoreBackup(review) }
 }
 
 /** Configuration and route intent are fixed for this explicit operation, never silently replayed. */
 internal fun ApplicationOperations.webDav(
     library: LibraryStore, store: WebDavBackupStore,
     action: String, draft: WebDavOperationDraft?, route: DownloadRouteSnapshot,
-    replaceRemote: Boolean, allProfilesConfirmed: Boolean,
+    replaceRemote: Boolean, confirmed: Boolean, selected: Set<ReadingBackupPart>,
 ): ApplicationOperationHandle<InspectedReadingBackup?> {
-    require(action != "upload" || allProfilesConfirmed)
+    val selectedParts = selected.toSet()
+    require(action != "upload" || (confirmed && selectedParts.isNotEmpty()))
     val kind = when (action) {
         "upload" -> ApplicationOperationKind.WEBDAV_UPLOAD
         "download" -> ApplicationOperationKind.WEBDAV_READ
@@ -170,7 +174,7 @@ internal fun ApplicationOperations.webDav(
         if (action == "save") return@submit null
         val snapshot = store.captureTransfer(route)
         when (action) {
-            "upload" -> { store.upload(library.exportBackup(), snapshot, replaceRemote); null }
+            "upload" -> { store.upload(library.exportBackup(selectedParts), snapshot, replaceRemote); null }
             "download" -> store.download(snapshot).let { payload ->
                 InspectedReadingBackup(payload, library.inspectBackup(payload))
             }
@@ -181,18 +185,23 @@ internal fun ApplicationOperations.webDav(
 
 internal fun ApplicationOperations.installSource(
     store: SourcePluginStore, registry: BodySourceRegistry, bundle: ScriptSourcePackage, markAdult: Boolean,
+    expectedDigest: String?,
 ): ApplicationOperationHandle<String> {
+    val sourceEpoch = store.restoreEpoch
+    val registryEpoch = registry.restoreEpoch
     val accepted = bundle.copy(metadata = JSONObject(bundle.metadata.toString()))
     return submit(UserOperationKeys.SOURCE_INSTALL,
         ApplicationOperationKind.SOURCE_INSTALL, "安装漫画源") {
-        store.install(accepted)
+        store.install(accepted, expectedDigest, sourceEpoch)
         withTimeout(10_000L) {
             registry.entries.first { entries -> entries.any {
                 it.isInstalled && it.source.id == accepted.sourceId && it.source.revision == accepted.digest
             } }
         }
-        if (markAdult) registry.setAdult(accepted.sourceId, true)
-        registry.restore(accepted.sourceId)
+        registry.enableInstalled(accepted.sourceId, accepted.digest, markAdult, registryEpoch) {
+            store.restoreEpoch == sourceEpoch &&
+                store.installed.value.any { it.sourceId == accepted.sourceId && it.digest == accepted.digest }
+        }
         accepted.metadata.optString("name")
     }
 }

@@ -30,7 +30,7 @@ internal class NovelReadingActivity(
     context: PlatformContext, scope: CoroutineScope, private val library: NovelLibraryStore,
 ) {
     private sealed interface Change
-    private class Read(val book: NovelBookKey, val millis: Long, val end: Long) : Change
+    private class Read(val book: NovelBookKey, val millis: Long, val end: Long, val restoreEpoch: Long) : Change
     private class Forget(val books: Set<NovelBookKey>) : Change
 
     private val changes = Channel<Change>(Channel.UNLIMITED)
@@ -99,7 +99,10 @@ internal class NovelReadingActivity(
                     val elapsed = minOf(change.millis, Long.MAX_VALUE - total)
                     total += elapsed
                     val snapshot = library.state.value
-                    if (elapsed > 0L && !snapshot.readUnavailable && snapshot.progress.any { it.book.key == change.book }) {
+                    // A closing reader can still contribute real foreground time, but its
+                    // last tick must never attach a day to a newly imported history row.
+                    if (elapsed > 0L && !snapshot.readUnavailable && snapshot.restoreEpoch == change.restoreEpoch &&
+                        snapshot.progress.any { it.book.key == change.book }) {
                         val owner = change.book.homeResumeKey()
                         val key = dayStorageKey(owner)
                         val next = addObservedDuration(rows[owner].orEmpty(), elapsed, change.end)
@@ -133,8 +136,8 @@ internal class NovelReadingActivity(
         }
     }
 
-    fun add(book: NovelBookKey, durationMillis: Long) {
-        if (durationMillis in 1L..30_000L) changes.trySend(Read(book, durationMillis, wallTimeMillis()))
+    fun add(book: NovelBookKey, durationMillis: Long, restoreEpoch: Long) {
+        if (durationMillis in 1L..30_000L) changes.trySend(Read(book, durationMillis, wallTimeMillis(), restoreEpoch))
     }
 
     fun forget(books: Set<NovelBookKey>) {

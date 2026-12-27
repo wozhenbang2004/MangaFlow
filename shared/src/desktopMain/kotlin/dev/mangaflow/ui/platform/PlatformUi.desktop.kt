@@ -43,6 +43,9 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.Comparator
 import javax.swing.JFileChooser
 import javax.swing.filechooser.FileNameExtensionFilter
@@ -81,6 +84,7 @@ private fun JFileChooser.configureDocumentTypes(mimeTypes: Array<String>) {
             "application/x-cbz", "application/vnd.comicbook+zip") } ->
             FileNameExtensionFilter("ZIP / CBZ 漫画", "zip", "cbz")
         "application/pdf" in types -> FileNameExtensionFilter("PDF 漫画", "pdf")
+        "text/csv" in types -> FileNameExtensionFilter("游戏库 · JSON / CSV", "json", "csv")
         "application/json" in types -> FileNameExtensionFilter("JSON 文本", "json", "txt")
         types.any { it == "application/javascript" || it == "text/javascript" } ->
             FileNameExtensionFilter("JS 漫画源", "js")
@@ -114,6 +118,7 @@ actual fun rememberDocumentPicker(kind: DocumentPickerKind, onResult: (List<Stri
                             "image/*" in types && "video/*" in types -> "选择壁纸"
                             "video/*" in types -> "选择本机视频"
                             "image/*" in types -> "选择图片"
+                            "text/csv" in types -> "导入游戏库"
                             "application/json" in types -> "导入阅读备份"
                             else -> "选择文件"
                         }
@@ -136,6 +141,19 @@ actual fun rememberDocumentPicker(kind: DocumentPickerKind, onResult: (List<Stri
         }
     }
 }
+
+private data class BackupFileStamp(val key: Any?, val size: Long, val modified: FileTime, val created: FileTime)
+private class BackupFileSelection(val path: Path, val stamp: BackupFileStamp?)
+private class BackupFileChanged : Exception()
+
+private fun backupFileStamp(path: Path): BackupFileStamp? {
+    val attributes = try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    } catch (_: java.nio.file.NoSuchFileException) { return null }
+    if (!attributes.isRegularFile) throw BackupFileChanged()
+    return BackupFileStamp(attributes.fileKey(), attributes.size(), attributes.lastModifiedTime(), attributes.creationTime())
+}
+
 @Composable
 actual fun rememberTextDocumentSaver(onResult: (DocumentSaveResult) -> Unit): TextDocumentSaver {
     val latest = rememberUpdatedState(onResult)
@@ -145,37 +163,54 @@ actual fun rememberTextDocumentSaver(onResult: (DocumentSaveResult) -> Unit): Te
             val selection = runCatching {
                 val owner = desktopDialogOwner()
                 val chooser = JFileChooser(lastSaveDirectory?.takeIf { it.isDirectory }).apply {
-                    dialogTitle = "导出阅读备份"
+                    dialogTitle = "导出备份"
                     approveButtonText = "保存备份"
-                    addChoosableFileFilter(FileNameExtensionFilter("JSON 阅读备份", "json"))
+                    addChoosableFileFilter(FileNameExtensionFilter("JSON 备份", "json"))
                     selectedFile = File(currentDirectory, File(name).name)
                 }
                 val choice = chooser.showSaveDialog(owner)
                 lastSaveDirectory = chooser.currentDirectory
                 if (choice != JFileChooser.APPROVE_OPTION) null
-                else chooser.selectedFile.takeIf { file ->
-                    !file.exists() || JOptionPane.showConfirmDialog(owner, "覆盖已存在的同名文件？", "导出备份",
-                        JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION
+                else {
+                    val target = chooser.selectedFile.toPath().toAbsolutePath()
+                    val stamp = backupFileStamp(target)
+                    if (stamp == null || JOptionPane.showConfirmDialog(owner, "替换现有文件？未导出的内容不会保留。", "导出备份",
+                            JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION) BackupFileSelection(target, stamp)
+                    else null
                 }
             }
             val file = selection.getOrNull()
-            if (selection.isFailure) scope.launch { latest.value(DocumentSaveResult(false, "无法打开保存窗口，请重试。")) }
+            if (selection.isFailure) scope.launch {
+                latest.value(DocumentSaveResult(false, "无法使用此保存位置，请改选普通文件。"))
+            }
             else if (file == null) scope.launch { latest.value(DocumentSaveResult(false)) }
             else scope.launch {
                 val result = runCatching { withContext(Dispatchers.IO) {
-                    val target = file.toPath().toAbsolutePath()
+                    val target = file.path
                     val temporary = Files.createTempFile(target.parent, ".mangaflow-export-", ".json")
                     try {
                         Files.newBufferedWriter(temporary, StandardCharsets.UTF_8).use { it.write(text) }
-                        try { Files.move(temporary, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
-                        catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-                            Files.move(temporary, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        // An approval applies only to the inspected file. A new export never requests replacement.
+                        val reviewed = file.stamp
+                        if (reviewed == null) Files.move(temporary, target)
+                        else {
+                            if (backupFileStamp(target) != reviewed) throw BackupFileChanged()
+                            try {
+                                Files.move(temporary, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                                if (backupFileStamp(target) != reviewed) throw BackupFileChanged()
+                                Files.move(temporary, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                            }
                         }
                     } finally { Files.deleteIfExists(temporary) }
                 } }
-                latest.value(if (result.isSuccess) DocumentSaveResult(true) else DocumentSaveResult(false,
-                    result.exceptionOrNull()?.message ?: "备份导出失败"))
+                latest.value(when (result.exceptionOrNull()) {
+                    null -> DocumentSaveResult(true)
+                    is BackupFileChanged, is java.nio.file.FileAlreadyExistsException ->
+                        DocumentSaveResult(false, "目标文件已变化，请重新选择保存位置。")
+                    else -> DocumentSaveResult(false, "备份导出失败，请检查文件权限与可用空间。")
+                })
             }
         }
     } }

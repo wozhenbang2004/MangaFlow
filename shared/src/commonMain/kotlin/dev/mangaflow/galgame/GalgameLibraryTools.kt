@@ -25,6 +25,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.motion.MotionButton
@@ -405,14 +408,23 @@ private fun GalLibraryTransferTools(
     var busy by transfer
     var preview by remember(library) { mutableStateOf<GalLibraryPreview?>(null) }
     var wholeLibrary by remember { mutableStateOf(false) }
-    var includeHidden by remember { mutableStateOf(false) }
-    var includeNotes by remember { mutableStateOf(false) }
     val source = if (wholeLibrary) library.items.orEmpty() else results
+    var includeHidden by remember(source) { mutableStateOf(false) }
+    var includeNotes by remember(source, includeHidden) { mutableStateOf(false) }
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    LaunchedEffect(lifecycle) {
+        if (!lifecycle.isAtLeast(Lifecycle.State.STARTED)) {
+            includeHidden = false
+            includeNotes = false
+        }
+    }
     val selection = remember(source, includeHidden) { if (includeHidden) source else source.filterNot(GalGame::hidden) }
     val writer = rememberTextDocumentSaver { result ->
         busy = false
+        includeHidden = false
+        includeNotes = false
         if (result.saved) PlatformNotices.show("游戏库已导出。")
-        else result.error?.let(PlatformNotices::show)
+        else if (result.error != null) PlatformNotices.show("游戏库导出失败，请检查所选目录的权限和剩余空间。")
     }
     val reader = rememberOpenDocumentPicker { uri ->
         if (uri == null) return@rememberOpenDocumentPicker
@@ -420,6 +432,8 @@ private fun GalLibraryTransferTools(
             releasePickedDocuments(listOf(uri))
             return@rememberOpenDocumentPicker
         }
+        includeHidden = false
+        includeNotes = false
         busy = true
         scope.launch {
             try {
@@ -436,32 +450,32 @@ private fun GalLibraryTransferTools(
     }
     val pending = preview
     if (pending != null) {
-        Text("导入预览", style = MaterialTheme.typography.titleSmall)
-        Text("将新增 ${pending.additions.size} 条，跳过 ${pending.skipped} 条重复记录。现有游戏和存档不会被替换。")
-        Text("其中隐藏游戏 ${pending.additions.count(GalGame::hidden)} 条，含备注 ${pending.additions.count { it.notes.isNotBlank() }} 条。",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (pending.additions.isNotEmpty()) MotionButton(onClick = {
-                if (busy || preview !== pending) return@MotionButton
-                busy = true
-                scope.launch {
-                    try {
-                        val result = library.importLibrary(pending)
+        fun applySelection(selected: Set<String>?, hidden: Boolean = false, notes: Boolean = false) {
+            if (busy || !enabled || preview !== pending) return
+            busy = true
+            scope.launch {
+                try {
+                    if (selected == null) preview = library.refreshLibraryPreview(pending)
+                    else {
+                        val added = library.importLibrary(pending, selected, hidden, notes)
                         preview = null
-                        PlatformNotices.show("已新增 ${result.added} 条，跳过 ${result.kept} 条重复记录。")
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        PlatformNotices.show("无法写入游戏库，请检查可用空间后重试。")
-                    } finally { busy = false }
-                }
-            }, enabled = enabled && !busy) { Text("确认导入") }
-            MotionTextButton(onClick = { preview = null }, enabled = !busy) { Text("返回") }
+                        PlatformNotices.show("已新增 $added 条，保留已有记录。另有 ${pending.file.games.size - added} 条未导入。")
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: GalLibraryConflict) {
+                    PlatformNotices.show("游戏库已有变化，未写入。请重新比对后确认。")
+                } catch (_: Exception) {
+                    PlatformNotices.show("无法更新游戏库，请检查可用空间后重试。")
+                } finally { busy = false }
+            }
         }
+        GalLibraryImportReview(pending, enabled && !busy, onBack = { preview = null },
+            onRefresh = { applySelection(null) }, onConfirm = { ids, hidden, notes -> applySelection(ids, hidden, notes) })
         return
     }
     Text("导出游戏库", style = MaterialTheme.typography.titleSmall)
-    Text("JSON 明文保存作品、收藏、标签、评分和累计时长。游戏文件和存档需另行迁移。当前筛选沿用游戏库的搜索与筛选条件。",
+    Text("独立 JSON 明文保存作品、收藏、标签、评分和累计时长。游戏文件、存档、启动设置与阅读备份需另行管理。当前筛选沿用游戏库的搜索与筛选条件。",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     CollectionTabs(listOf("当前筛选", "整个游戏库"), if (wholeLibrary) 1 else 0, {
         wholeLibrary = it == 1
@@ -485,7 +499,9 @@ private fun GalLibraryTransferTools(
                 throw cancelled
             } catch (failure: Exception) {
                 busy = false
-                PlatformNotices.show(failure.message?.take(160) ?: "无法导出游戏库备份。")
+                includeHidden = false
+                includeNotes = false
+                PlatformNotices.show(failure.message?.takeIf { it.startsWith("游戏库") } ?: "无法导出游戏库备份。")
             }
         }
     }, enabled = enabled && !busy && selection.isNotEmpty()) { Text("导出 JSON · ${selection.size} 条") }
@@ -496,7 +512,7 @@ private fun GalLibraryTransferTools(
         MotionTextButton(onClick = { showFormats = !showFormats }) { Text(if (showFormats) "收起格式" else "支持格式") }
     }
     if (showFormats) {
-        Text("漫流备份 · JSON\nPotatoVN · 解压后选择 data.galgames.json\n" +
+        Text("Kayo 游戏库 · JSON\nPotatoVN · 解压后选择 data.galgames.json\n" +
             "Vnite · gameDocs.json\nPlaynite · 导出到 LunaBox 的 JSON\nLunaBox · 旧版备份中的 games.csv",
             style = MaterialTheme.typography.bodySmall)
     }

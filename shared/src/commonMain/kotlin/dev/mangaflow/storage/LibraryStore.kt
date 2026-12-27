@@ -77,6 +77,7 @@ data class ChapterProgress(
 /** Both entries can move independently during sync or a selective restore. */
 internal data class ReaderCheckpoint(
     val mangaId: String, val chapterId: String, val chapter: ChapterProgress?, val recent: ReadingProgress?,
+    val restoreEpoch: Long,
 ) {
     // A LAN review can legitimately choose different chapter and continue positions.
     // Preserve local scaling data only when it describes the exact same location.
@@ -126,9 +127,13 @@ data class LibraryBackupInfo(
     val novelBookmarks: Int? = null,
     val mangaSources: Int? = null,
     val unavailable: Set<ReadingBackupPart> = emptySet(),
+    val animeSummary: String? = null,
+    val animeSourceSummary: String? = null,
+    val included: Set<ReadingBackupPart>? = null,
 ) {
     val available: Set<ReadingBackupPart> get() = buildSet {
-        if (ReadingBackupPart.MANGA !in unavailable) add(ReadingBackupPart.MANGA)
+        if (included?.contains(ReadingBackupPart.MANGA) != false && ReadingBackupPart.MANGA !in unavailable)
+            add(ReadingBackupPart.MANGA)
         if (animeEntries != null) add(ReadingBackupPart.ANIME)
         if (novelSaved != null) add(ReadingBackupPart.NOVEL)
         if (mangaSources != null) add(ReadingBackupPart.MANGA_SOURCES)
@@ -460,43 +465,68 @@ class LibraryStore(context: Context) {
         }
     }.getOrDefault(emptyMap())
 
-    suspend fun exportBackup(): String = withContext(Dispatchers.IO) {
+    internal suspend fun exportBackup(selected: Set<ReadingBackupPart>): String = withContext(Dispatchers.IO) {
         backupLock.withLock {
-            awaitReady()
-            val sourceStore = SourcePluginStore.get(application)
-            sourceStore.ready.await()
-            val sourcePackages = sourceStore.exportBackup()
-            val animeLibrary = AnimeLibraryStore.get(application).exportBackup()
-            val animeSourcePackages = LanercSourceStore.get(application).exportBackup()
-            val novelLibrary = NovelLibraryStore.get(application).exportBackup()
-            val root = withProgressIdle(forBackup = true) {
-                val entries = JSONArray()
-                disk.all.entries.filter { it.key != RESUME_TARGETS_KEY && it.key != LAN_READING_LEDGER_KEY }
-                    .sortedBy { it.key }.forEach { (key, value) ->
-                    val entry = JSONObject().put("key", key)
-                    when (value) {
-                        is String -> entry.put("type", "string").put("value", value)
-                        is Boolean -> entry.put("type", "boolean").put("value", value)
-                        is Int -> entry.put("type", "int").put("value", value)
-                        is Long -> entry.put("type", "long").put("value", value)
-                        is Float -> entry.put("type", "float").put("value", value.toDouble())
-                        is Set<*> -> entry.put("type", "stringSet").put("value",
-                            JSONArray(value.filterIsInstance<String>().sorted()))
-                        else -> error("无法备份字段 $key")
-                    }
-                    entries.put(entry)
-                }
-                JSONObject()
-                    .put("format", BACKUP_FORMAT)
-                    .put("version", BACKUP_VERSION)
-                    .put("createdAt", wallTimeMillis())
-                    .put("entries", entries)
+            require(selected.isNotEmpty())
+            val encoded = encodeBackup(selected)
+            currentCoroutineContext().ensureActive()
+            // Verify the actual serialized file before offering it to the picker or replacing a remote copy.
+            if (encoded.length > MAX_BACKUP_BYTES || encoded.encodeToByteArray().size > MAX_BACKUP_BYTES) {
+                throw ReadingBackupFailure("所选内容超过 8 MiB，请分开备份阅读记录和来源脚本。")
             }
-            root.put("sourcePackages", sourcePackages).put("animeLibrary", animeLibrary)
-                .put("animeSourcePackages", animeSourcePackages).put("novelLibrary", novelLibrary).toString().also {
-                requireBackupSize(it, "阅读备份（含追番、轻小说记录与漫画源代码）超过 8 MiB，已停止导出。")
+            try {
+                decodeBackup(encoded, selected)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: ReadingBackupFailure) {
+                throw ReadingBackupFailure(failure.reason + "已停止导出，可取消选择该项后重试。", failure)
+            } catch (failure: Exception) {
+                throw ReadingBackupFailure("备份内容未通过回读校验，已停止导出。可取消选择异常项目后重试。", failure)
             }
+            encoded
         }
+    }
+
+    private suspend fun encodeBackup(selected: Set<ReadingBackupPart>): String {
+        // Preserve v1 for complete backups. Older clients must reject partial files instead
+        // of interpreting an intentionally omitted library as a request to clear it.
+        val partial = selected.size != ReadingBackupPart.entries.size
+        val root = JSONObject().put("format", BACKUP_FORMAT)
+            .put("version", if (partial) PARTIAL_BACKUP_VERSION else BACKUP_VERSION)
+            .put("createdAt", wallTimeMillis())
+        if (partial) root.put("included", JSONArray(selected.map { it.name }))
+        if (ReadingBackupPart.MANGA_SOURCES in selected)
+            root.put("sourcePackages", SourcePluginStore.get(application).exportBackup())
+        if (ReadingBackupPart.ANIME in selected)
+            root.put("animeLibrary", AnimeLibraryStore.get(application).exportBackup())
+        if (ReadingBackupPart.ANIME_SOURCES in selected)
+            root.put("animeSourcePackages", LanercSourceStore.get(application).exportBackup())
+        if (ReadingBackupPart.NOVEL in selected)
+            root.put("novelLibrary", NovelLibraryStore.get(application).exportBackup())
+        if (ReadingBackupPart.MANGA in selected) {
+            awaitReady()
+            val snapshot = withProgressIdle(forBackup = true) {
+                disk.all.filterKeys { it != RESUME_TARGETS_KEY && it != LAN_READING_LEDGER_KEY }
+                    .mapValues { (_, value) -> if (value is Set<*>) value.toSet() else value }
+            }
+            val entries = JSONArray()
+            snapshot.entries.sortedBy { it.key }.forEach { (key, value) ->
+                val entry = JSONObject().put("key", key)
+                when (value) {
+                    is String -> entry.put("type", "string").put("value", value)
+                    is Boolean -> entry.put("type", "boolean").put("value", value)
+                    is Int -> entry.put("type", "int").put("value", value)
+                    is Long -> entry.put("type", "long").put("value", value)
+                    is Float -> entry.put("type", "float").put("value", value.toDouble())
+                    is Set<*> -> entry.put("type", "stringSet").put("value",
+                        JSONArray(value.filterIsInstance<String>().sorted()))
+                    else -> throw ReadingBackupFailure("漫画设置含无法导出的字段，已停止备份。")
+                }
+                entries.put(entry)
+            }
+            root.put("entries", entries)
+        }
+        return root.toString()
     }
 
     suspend fun inspectBackup(encoded: String): LibraryBackupInfo = withContext(Dispatchers.IO) {
@@ -511,26 +541,50 @@ class LibraryStore(context: Context) {
         }
     }
 
-    internal suspend fun restoreBackup(encoded: String, selected: Set<ReadingBackupPart>): String = withContext(Dispatchers.IO) {
+    internal suspend fun reviewRestore(
+        encoded: String,
+        selected: Set<ReadingBackupPart>,
+    ): ReadingBackupReview = withContext(Dispatchers.IO) {
         backupLock.withLock {
-            require(selected.isNotEmpty())
-            val decoded = decodeBackup(encoded, selected)
+            ReadingBackupReview(encoded, selected.map { part ->
+                when (part) {
+                    ReadingBackupPart.MANGA -> {
+                        awaitReady()
+                        withProgressIdle(forBackup = true) {
+                            val before = disk.all.mapValues { (_, value) -> if (value is Set<*>) value.toSet() else value }
+                            ReadingBackupGuard(part, null) { before == disk.all }
+                        }
+                    }
+                    ReadingBackupPart.MANGA_SOURCES -> SourcePluginStore.get(application).reviewRestore(
+                        includeRegistry = ReadingBackupPart.MANGA !in selected)
+                    ReadingBackupPart.ANIME -> AnimeLibraryStore.get(application).reviewRestore()
+                    ReadingBackupPart.ANIME_SOURCES -> LanercSourceStore.get(application).reviewRestore()
+                    ReadingBackupPart.NOVEL -> NovelLibraryStore.get(application).reviewRestore()
+                }
+            })
+        }
+    }
+
+    internal suspend fun restoreBackup(review: ReadingBackupReview): String = withContext(Dispatchers.IO) {
+        backupLock.withLock {
+            val selected = review.selected
+            val decoded = decodeBackup(review.payload, selected)
             if (ReadingBackupPart.MANGA in selected) {
                 awaitReady()
-                // Check before replacing any selected source packages. A reader may still
-                // save again during that step, so restoreManga checks under the lock too.
+                // Include progress that was still queued when the user pressed confirm.
                 withProgressIdle(forBackup = true) { Unit }
             }
             if (decoded.novelLibrary != null) NovelLibraryStore.get(application).awaitRestoreReady()
+            review.verifyAll()
             currentCoroutineContext().ensureActive()
             // Validate all selected sections first. The stores commit independently, so a failure
             // receipt names the actual completed sections rather than claiming a global rollback.
             withContext(NonCancellable) {
                 val complete = mutableListOf<String>()
-                suspend fun applyPart(part: ReadingBackupPart, action: suspend () -> Unit) {
+                suspend fun applyPart(part: ReadingBackupPart, action: suspend (ReadingBackupGuard) -> Unit) {
                     if (part !in selected) return
                     try {
-                        action()
+                        action(review[part])
                         complete += part.title
                     } catch (failure: Exception) {
                         val done = if (complete.isEmpty()) "" else "已恢复 " + complete.joinToString("、") + "。"
@@ -538,68 +592,77 @@ class LibraryStore(context: Context) {
                         throw ReadingBackupFailure("$done${part.title}恢复未完成。$detail", failure)
                     }
                 }
+                // Installing scripts can refresh source settings in the library preferences.
+                applyPart(ReadingBackupPart.MANGA) { restoreManga(decoded.values, it) }
                 applyPart(ReadingBackupPart.MANGA_SOURCES) {
-                    SourcePluginStore.get(application).restoreBackup(requireNotNull(decoded.sourcePackages))
-                }
-                applyPart(ReadingBackupPart.MANGA) { restoreManga(decoded.values) }
-                applyPart(ReadingBackupPart.ANIME_SOURCES) {
-                    LanercSourceStore.get(application).restoreBackup(requireNotNull(decoded.animeSourcePackages))
+                    SourcePluginStore.get(application).restoreBackup(requireNotNull(decoded.sourcePackages), it)
                 }
                 applyPart(ReadingBackupPart.ANIME) {
-                    AnimeLibraryStore.get(application).restoreBackup(requireNotNull(decoded.animeLibrary))
+                    AnimeLibraryStore.get(application).restoreBackup(requireNotNull(decoded.animeLibrary), it)
+                }
+                applyPart(ReadingBackupPart.ANIME_SOURCES) {
+                    LanercSourceStore.get(application).restoreBackup(requireNotNull(decoded.animeSourcePackages), it)
                 }
                 applyPart(ReadingBackupPart.NOVEL) {
-                    NovelLibraryStore.get(application).restoreBackup(requireNotNull(decoded.novelLibrary).document)
+                    NovelLibraryStore.get(application).restoreBackup(requireNotNull(decoded.novelLibrary).document, it)
                 }
                 "已恢复 " + complete.joinToString("、")
             }
         }
     }
 
-    private suspend fun restoreManga(values: Map<String, Any>) {
-        withProgressIdle(forBackup = true) {
-            val previous = disk.all.toMap()
-            val writeFailure = try {
-                // A backup cannot restore an account-specific continuation choice.
-                val restoredValues = values - RESUME_TARGETS_KEY - LAN_READING_LEDGER_KEY
-                val localLedger = previous[LAN_READING_LEDGER_KEY]
-                if (writeBackupValues(if (localLedger == null) restoredValues else
-                        restoredValues + (LAN_READING_LEDGER_KEY to localLedger))) null
-                else IllegalStateException("无法写入备份，请检查存储空间。")
-            } catch (failure: Exception) { failure }
-            if (writeFailure != null) {
-                // SharedPreferences can update memory even when its disk commit fails.
-                // Put back the original snapshot and report the source store separately.
-                val restored = runCatching { writeBackupValues(previous) }.getOrDefault(false)
-                val libraryState = if (restored) "书架与阅读设置未替换，原数据已保留。"
-                    else "书架与阅读设置未能完整写入，状态可能部分更新，请检查存储空间后重试。"
-                throw ReadingBackupFailure(libraryState, writeFailure)
+    private suspend fun restoreManga(values: Map<String, Any>, guard: ReadingBackupGuard) {
+        mangaRegistryWriter.withLock {
+            withProgressIdle(forBackup = true) {
+                UnifiedChapterStore.withLibraryRestore(guard) { replaceManga(values) }
             }
-
-            progressEpoch++
-            pendingReadingActivity = null
-            progressWrite = null
-            pendingChapterPositions.clear()
-            pendingLongImagePositions.clear()
-            pendingLibraryValues.clear()
-            pendingProgressRemovals.clear()
-            ignoreStoredProgress = false
-            restoreLegacyLongImages = readLegacyLongImageMigration()
-            _favorites.value = readArray("favorites") { readManga(it) }.distinctBy(Manga::id)
-            _favoriteAddedTimes.value = readFavoriteAddedTimes(_favorites.value)
-            _resumeTargets.value = emptyMap()
-            _history.value = readArray("history", ::readProgress).distinctBy { it.manga.id }
-            historyRemovals.clear()
-            chapterIndexes.clear()
-            _chapterHistoryRevision.value++
-            _shelfStates.value = readShelfStates()
-            _pageCollections.value = readArray(PAGE_COLLECTIONS_KEY, ::readPageCollection).distinctBy(PageCollection::key)
-            _readingActivity.value = readArray(READING_ACTIVITY_KEY, ::readReadingActivity).distinctBy { it.manga.id }
-            _preferences.value = readPreferences()
-            _mangaPreferences.value = readMangaPreferences()
-            _backupRestored.value++
-            _lanReadingRevision.value++
         }
+    }
+
+    private fun replaceManga(values: Map<String, Any>) {
+        val previous = disk.all.toMap()
+        val writeFailure = try {
+            // A backup cannot restore an account-specific continuation choice.
+            val restoredValues = ScriptBackupProfiles.preserveLocal(
+                values - RESUME_TARGETS_KEY - LAN_READING_LEDGER_KEY, previous)
+            val localLedger = previous[LAN_READING_LEDGER_KEY]
+            if (writeBackupValues(if (localLedger == null) restoredValues else
+                    restoredValues + (LAN_READING_LEDGER_KEY to localLedger))) null
+            else IllegalStateException("无法写入备份，请检查存储空间。")
+        } catch (failure: Exception) { failure }
+        if (writeFailure != null) {
+            // SharedPreferences can update memory even when its disk commit fails.
+            // Put back the original snapshot and report the source store separately.
+            val restored = runCatching { writeBackupValues(previous) }.getOrDefault(false)
+            val libraryState = if (restored) "书架与阅读设置未替换，原数据已保留。"
+                else "书架与阅读设置未能完整写入，状态可能部分更新，请检查存储空间后重试。"
+            throw ReadingBackupFailure(libraryState, writeFailure)
+        }
+
+        progressEpoch++
+        pendingReadingActivity = null
+        progressWrite = null
+        pendingChapterPositions.clear()
+        pendingLongImagePositions.clear()
+        pendingLibraryValues.clear()
+        pendingProgressRemovals.clear()
+        ignoreStoredProgress = false
+        restoreLegacyLongImages = readLegacyLongImageMigration()
+        _favorites.value = readArray("favorites") { readManga(it) }.distinctBy(Manga::id)
+        _favoriteAddedTimes.value = readFavoriteAddedTimes(_favorites.value)
+        _resumeTargets.value = emptyMap()
+        _history.value = readArray("history", ::readProgress).distinctBy { it.manga.id }
+        historyRemovals.clear()
+        chapterIndexes.clear()
+        _chapterHistoryRevision.value++
+        _shelfStates.value = readShelfStates()
+        _pageCollections.value = readArray(PAGE_COLLECTIONS_KEY, ::readPageCollection).distinctBy(PageCollection::key)
+        _readingActivity.value = readArray(READING_ACTIVITY_KEY, ::readReadingActivity).distinctBy { it.manga.id }
+        _preferences.value = readPreferences()
+        _mangaPreferences.value = readMangaPreferences()
+        BodySourceRegistry.libraryReplaced()
+        _backupRestored.value++
+        _lanReadingRevision.value++
     }
 
     private fun writeBackupValues(values: Map<String, Any?>): Boolean {
@@ -615,7 +678,7 @@ class LibraryStore(context: Context) {
                 else -> error("备份字段 $key 的值不支持")
             }
         }
-        return UnifiedChapterStore.withLibraryRestore { editor.commit() }
+        return editor.commit()
     }
 
     /** Take the snapshot or replace the backup under the same lock that admits the next writer. */
@@ -652,11 +715,22 @@ class LibraryStore(context: Context) {
         requireBackupSize(encoded, "阅读备份超过 8 MiB，已停止读取。")
         val root = JSONObject(encoded)
         require(root.optString("format") == BACKUP_FORMAT) { "请选择 $APP_DISPLAY_NAME 阅读备份文件" }
-        if (root.opt("version") != BACKUP_VERSION.toLong()) throw ReadingBackupFailure("当前版本无法读取这份备份，请核对版本。")
+        val included = when (root.opt("version")) {
+            BACKUP_VERSION.toLong() -> null
+            PARTIAL_BACKUP_VERSION.toLong() -> {
+                val list = root.getJSONArray("included")
+                require(list.length() in 1 until ReadingBackupPart.entries.size)
+                val parts = (0 until list.length()).map { ReadingBackupPart.valueOf(list.get(it) as String) }.toSet()
+                require(parts.size == list.length() && (selected == null || parts.containsAll(selected)))
+                parts
+            }
+            else -> throw ReadingBackupFailure("当前版本无法读取这份备份，请核对版本。")
+        }
         val unavailable = mutableSetOf<ReadingBackupPart>()
         suspend fun <T : Any> section(part: ReadingBackupPart, key: String, read: suspend () -> T): T? {
             if (selected != null && part !in selected) return null
-            if (!root.has(key) && selected == null && part != ReadingBackupPart.MANGA) return null
+            if (included != null && part !in included) return null
+            if (included == null && !root.has(key) && selected == null && part != ReadingBackupPart.MANGA) return null
             return try {
                 read()
             } catch (cancelled: CancellationException) {
@@ -690,23 +764,25 @@ class LibraryStore(context: Context) {
         }
         val animeSources = section(ReadingBackupPart.ANIME_SOURCES, "animeSourcePackages") {
             val packages = root.getJSONArray("animeSourcePackages")
-            LanercSourceStore.get(application).validateBackup(packages)
-            packages
+            val store = LanercSourceStore.get(application)
+            store.validateBackup(packages)
+            packages to store.backupSummary(packages)
         }
         val novel = section(ReadingBackupPart.NOVEL, "novelLibrary") {
             val document = root.getJSONObject("novelLibrary")
             NovelBackupPayload(document, NovelLibraryStore.get(application).validateBackup(document))
         }
         val info = LibraryBackupInfo(
-            createdAt = root.optLong("createdAt").coerceAtLeast(0L),
+            createdAt = (root.opt("createdAt") as? Long)?.takeIf { it in 1L..253_402_300_799_999L } ?: 0L,
             favorites = manga?.second?.favorites ?: 0, history = manga?.second?.history ?: 0,
             bookmarks = manga?.second?.bookmarks ?: 0, mangaSources = sourcePackages?.length(),
-            animeEntries = anime?.second, animeSources = animeSources?.length(),
+            animeEntries = anime?.second?.entries, animeSummary = anime?.second?.summary,
+            animeSources = animeSources?.first?.length(), animeSourceSummary = animeSources?.second,
             novelSaved = novel?.counts?.saved, novelHistory = novel?.counts?.history,
-            novelBookmarks = novel?.counts?.bookmarks, unavailable = unavailable.toSet(),
+            novelBookmarks = novel?.counts?.bookmarks, unavailable = unavailable.toSet(), included = included,
         )
         if (info.available.isEmpty()) throw ReadingBackupFailure("备份没有通过校验的项目，请选择其他文件。")
-        return DecodedBackup(info, manga?.first.orEmpty(), sourcePackages, anime?.first, animeSources, novel)
+        return DecodedBackup(info, manga?.first.orEmpty(), sourcePackages, anime?.first, animeSources?.first, novel)
     }
 
     private fun decodeMangaValues(array: JSONArray): Map<String, Any> {
@@ -714,7 +790,12 @@ class LibraryStore(context: Context) {
         repeat(array.length()) { index ->
             val entry = array.optJSONObject(index) ?: error("备份字段损坏")
             val key = entry.get("key") as String
-            require(key.isNotBlank() && key.length <= 512 && key !in values)
+            // A source may encode a long URL in both the work and chapter identifiers.
+            val scoped = key.startsWith(CHAPTER_PROGRESS_PREFIX) || key.startsWith(SPREAD_PREFIX) ||
+                key.startsWith(BOOKMARK_PREFIX) || key.startsWith(LONG_IMAGE_POSITION_PREFIX) ||
+                key.startsWith("picture_migrated:$BOOKMARK_PREFIX")
+            val maximum = if (scoped) 64 * 1024 else 512
+            require(key.isNotBlank() && key.length <= maximum && key !in values && '\u0000' !in key)
             val raw = entry.get("value")
             // The shared JSON adapter unwraps integral literals to Long on every target.
             val value: Any = when (entry.get("type")) {
@@ -733,15 +814,47 @@ class LibraryStore(context: Context) {
                 key == "restore_legacy_vertical_positions" -> require(value is Boolean)
                 key.startsWith(LONG_IMAGE_POSITION_PREFIX) -> require(value is Float)
                 key.startsWith("picture_migrated:") -> require(value is Set<*>)
-                key.startsWith(CHAPTER_PROGRESS_PREFIX) -> JSONObject(value as String)
-                key.startsWith(SPREAD_PREFIX) -> JSONArray(value as String)
+                key.startsWith(CHAPTER_PROGRESS_PREFIX) -> {
+                    val position = JSONObject(value as String)
+                    require((position.get("pageIndex") as Long) in 0L..Int.MAX_VALUE.toLong())
+                    require((position.get("pageCount") as Long) in 0L..Int.MAX_VALUE.toLong())
+                }
+                key.startsWith(SPREAD_PREFIX) -> {
+                    val pages = JSONArray(value as String)
+                    val singles = mutableSetOf<Long>()
+                    repeat(pages.length()) { index ->
+                        val page = pages.get(index) as Long
+                        require(page in 0L..Int.MAX_VALUE.toLong() && singles.add(page))
+                    }
+                }
+                key == ScriptBackupProfiles.KEY -> {
+                    val registry = JSONObject(value as String)
+                    registry.keys().forEach { id ->
+                        val entry = registry.getJSONObject(id)
+                        for (flag in listOf("enabled", "removed", "adult"))
+                            require(!entry.has(flag) || entry.get(flag) is Boolean)
+                    }
+                }
                 key == UnifiedChapterStore.KEY -> UnifiedChapterStore.validateBackup(value as String)
                 key == UnifiedChapterStore.ANCHOR_KEY -> UnifiedChapterStore.validateAnchors(value as String)
-                key == "reader_preferences" || key == MANGA_READER_PREFERENCES_KEY ||
-                    key == SHELF_STATES_KEY || key == FAVORITE_ADDED_TIMES_KEY -> JSONObject(value as String)
+                key == "experience_mode_v1" || key == "body_source_komiic_domain" ||
+                    key == "source_resume_policy" -> require(value is String)
+                key == "reader_preferences" || key == "experience_overrides_v1" -> JSONObject(value as String)
+                key == MANGA_READER_PREFERENCES_KEY || key == SHELF_STATES_KEY || key == FAVORITE_ADDED_TIMES_KEY -> {
+                    val records = JSONObject(value as String)
+                    records.keys().forEach { id ->
+                        require(id.isNotBlank())
+                        when (key) {
+                            MANGA_READER_PREFERENCES_KEY -> records.getJSONObject(id)
+                            SHELF_STATES_KEY -> require(records.get(id) is String)
+                            else -> require(records.get(id) is Long)
+                        }
+                    }
+                }
             }
             values[key] = value
         }
+        ReaderPageRepairStore.validateBackup(values)
         return values
     }
 
@@ -754,13 +867,22 @@ class LibraryStore(context: Context) {
     private data class MangaCounts(val favorites: Int, val history: Int, val bookmarks: Int)
 
     private fun mangaCounts(values: Map<String, Any>): MangaCounts {
-        // Mirror the store's identity rules. Invalid arrays must never look like an empty library.
+        // The JSON adapter normally tolerates strings as numbers and objects as strings.
+        // Only accept valid identities and page numbers before replacing an entire library.
+        fun validManga(json: JSONObject) {
+            require((json.get("id") as String).isNotBlank() && json.get("title") is String)
+            if (json.has("sourceId")) require(json.get("sourceId") is String)
+        }
+        fun page(row: JSONObject, name: String): Long =
+            (row.get(name) as Long).also { require(it in 0L..Int.MAX_VALUE.toLong()) }
         fun records(key: String, identity: (JSONObject) -> String): Int {
             val raw = values[key] ?: return 0
             val array = JSONArray(raw as String)
             val ids = mutableSetOf<String>()
             repeat(array.length()) { index ->
-                val id = identity(array.getJSONObject(index))
+                val row = array.getJSONObject(index)
+                validManga(if (key == "favorites") row else row.getJSONObject("manga"))
+                val id = identity(row)
                 require(id.isNotBlank())
                 ids += id
             }
@@ -770,16 +892,26 @@ class LibraryStore(context: Context) {
         val legacy = values.keys.filter { it.startsWith(BOOKMARK_PREFIX) }.sumOf { key ->
             val migrated = (values["picture_migrated:$key"] as? Set<*>)?.filterIsInstance<String>().orEmpty().toSet()
             val old = JSONArray(values.getValue(key) as String)
+            val pages = mutableSetOf<Long>()
             (0 until old.length()).count { index ->
-                val page = old.getJSONObject(index).getInt("pageIndex")
-                require(page >= 0)
-                page.toString() !in migrated
+                val indexInChapter = page(old.getJSONObject(index), "pageIndex")
+                pages.add(indexInChapter) && indexInChapter.toString() !in migrated
             }
         }
         return MangaCounts(
             records("favorites") { readManga(it).id },
-            records("history") { readProgress(it).manga.id },
-            records(PAGE_COLLECTIONS_KEY) { readPageCollection(it).key } + legacy,
+            records("history") {
+                require((it.get("chapterId") as String).isNotBlank())
+                if (it.has("pageIndex")) page(it, "pageIndex")
+                if (it.has("pageCount")) page(it, "pageCount")
+                readProgress(it).manga.id
+            },
+            records(PAGE_COLLECTIONS_KEY) {
+                require((it.getJSONObject("chapter").get("id") as String).isNotBlank())
+                page(it, "firstPage")
+                if (it.has("lastPage")) page(it, "lastPage")
+                readPageCollection(it).key
+            } + legacy,
         )
     }
 
@@ -1253,7 +1385,7 @@ class LibraryStore(context: Context) {
 
     internal fun readerCheckpoint(mangaId: String, chapterId: String): ReaderCheckpoint? = synchronized(lock) {
         if (!stateRestored) null else ReaderCheckpoint(mangaId, chapterId,
-            progressFor(mangaId, chapterId), progressFor(mangaId))
+            progressFor(mangaId, chapterId), progressFor(mangaId), _backupRestored.value)
     }
 
     /** Called by one measured reader. Check and enqueue under the same writer lock, including
@@ -1326,7 +1458,8 @@ class LibraryStore(context: Context) {
             _chapterHistoryRevision.value++
             _lanReadingRevision.value++
             startProgressWriter()
-            ReaderCommit(true, ReaderCheckpoint(manga.id, chapter.id, position, if (replaceRecent) progress else recent))
+            ReaderCommit(true, ReaderCheckpoint(manga.id, chapter.id, position, if (replaceRecent) progress else recent,
+                _backupRestored.value))
         }
     }
 
@@ -1554,10 +1687,11 @@ class LibraryStore(context: Context) {
     }
 
     /** Monotonic foreground time is allocated to local calendar days, including midnight/DST. */
-    fun recordReadingTime(manga: Manga, elapsedMillis: Long, endedAt: Long = wallTimeMillis()) {
+    fun recordReadingTime(manga: Manga, elapsedMillis: Long, endedAt: Long, restoreEpoch: Long) {
         if (elapsedMillis <= 0L) return
         synchronized(lock) {
-            if (deferUntilReady { recordReadingTime(manga, elapsedMillis, endedAt) }) return@synchronized
+            if (restoreEpoch != _backupRestored.value ||
+                deferUntilReady { recordReadingTime(manga, elapsedMillis, endedAt, restoreEpoch) }) return@synchronized
             val previous = _readingActivity.value.firstOrNull { it.manga.id == manga.id }
                 ?: ReadingActivity(manga)
             val days = previous.days.toMutableMap()
@@ -1832,6 +1966,7 @@ class LibraryStore(context: Context) {
     private companion object {
         const val BACKUP_FORMAT = "MangaFlowLibraryBackup"
         const val BACKUP_VERSION = 1
+        const val PARTIAL_BACKUP_VERSION = 2
         const val MAX_BACKUP_BYTES = 8 * 1024 * 1024
         const val MAX_DECODED_CHAPTER_POSITIONS = 512
         const val MAX_INDEXED_BOOKS = 4

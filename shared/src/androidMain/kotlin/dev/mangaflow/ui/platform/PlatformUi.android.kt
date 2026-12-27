@@ -101,16 +101,24 @@ actual fun rememberTextDocumentSaver(onResult: (DocumentSaveResult) -> Unit): Te
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val text = pending[0]
         pending[0] = null
-        if (uri == null || text == null) latest.value(DocumentSaveResult(false))
+        if (uri == null) latest.value(DocumentSaveResult(false))
+        else if (text == null) latest.value(DocumentSaveResult(false, "备份内容已释放，请重新导出。"))
         else scope.launch {
             val result = runCatching { writeDocumentText(context, uri.toString(), text) }
             latest.value(if (result.isSuccess) DocumentSaveResult(true) else DocumentSaveResult(false,
-                result.exceptionOrNull()?.message ?: "备份导出失败"))
+                "备份导出失败，请检查文件权限与可用空间。"))
         }
     }
     return remember(launcher) { TextDocumentSaver { name, text ->
         if (pending[0] != null) latest.value(DocumentSaveResult(false, "请先完成当前导出"))
-        else { pending[0] = text; launcher.launch(name) }
+        else {
+            pending[0] = text
+            try { launcher.launch(name) }
+            catch (_: Exception) {
+                pending[0] = null
+                latest.value(DocumentSaveResult(false, "无法打开保存窗口，请检查系统文件管理器。"))
+            }
+        }
     } }
 }
 

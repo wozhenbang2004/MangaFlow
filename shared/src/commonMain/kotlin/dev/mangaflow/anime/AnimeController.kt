@@ -10011,7 +10011,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun updateSource(id: String) = sourceOperation(id) { sources.extensions.update(id) }
     fun rollbackSource(id: String) = sourceOperation(id) { sources.extensions.rollback(id) }
     fun enableSource(id: String, enabled: Boolean) = sourceOperation(id) { sources.extensions.setEnabled(id, enabled) }
-    fun removeSource(id: String) = sourceOperation(id) { sources.extensions.remove(id) }
+    fun removeSource(id: String, expectedRevision: String?) = sourceOperation(id) {
+        sources.extensions.remove(id, expectedRevision)
+    }
     fun setSourceOptions(id: String, optionsJson: String) = sourceOperation(id) { sources.extensions.setOptions(id, optionsJson) }
 
     fun installVideoSources() = sourceOperation("all-video") {
@@ -10023,9 +10025,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private fun sourceOperation(id: String, block: suspend () -> Unit) {
         if (id in mutableState.value.sourceOperationIds || "all-video" in mutableState.value.sourceOperationIds ||
             id == "all-video" && mutableState.value.sourceOperationIds.isNotEmpty()) return
+        val epoch = sources.extensions.restoreEpoch
         mutableState.update { it.copy(sourceOperationIds = it.sourceOperationIds + id) }
         scope.launch {
-            try { sources.extensions.ready.await(); block() }
+            try {
+                sources.extensions.ready.await()
+                check(sources.extensions.restoreEpoch == epoch) { "番剧源已恢复，请重新选择来源。" }
+                block()
+            }
             catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) { notice(failure.message ?: "来源操作未完成，原版本已保留。") }
             finally { mutableState.update { it.copy(sourceOperationIds = it.sourceOperationIds - id) } }
@@ -10358,8 +10365,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private fun notice(message: String) = mutableState.update { it.copy(notice = message) }
 
     private fun mutate(block: suspend () -> Unit) {
+        val epoch = mutableState.value.libraryRestoreEpoch
         scope.launch {
-            try { library.awaitReady(); block() }
+            try {
+                library.awaitReady()
+                check(library.state.value.restoreEpoch == epoch) { "番剧记录已恢复，请重新核对后操作。" }
+                block()
+            }
             catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) { notice(failure.message ?: "操作尚未保存，请重试。") }
         }
