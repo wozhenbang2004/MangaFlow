@@ -1609,9 +1609,9 @@ private fun NovelFindPanel(
             if (!short) ReaderPanelHeading("章内查找", "关闭章内查找", onClose)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 CatalogueKeywordField(query, onQuery, hint = "查找正文或输入段号", enabled = active, focusRequester = focus,
-                    modifier = Modifier.weight(1f).onPreviewKeyEvent { event ->
+                    modifier = Modifier.weight(1f), shortcut = handleKey@{ event ->
                         if ((event.key != Key.Enter && event.key != Key.NumPadEnter) || !active || !focusedWindow ||
-                            event.isAltPressed || event.isShiftPressed || event.isMetaPressed) return@onPreviewKeyEvent false
+                            event.isAltPressed || event.isShiftPressed || event.isMetaPressed) return@handleKey false
                         if (number != null && (event.isCtrlPressed || pressedNumber != null)) {
                             if (event.type == KeyEventType.KeyDown) pressedNumber = number
                             if (event.type == KeyEventType.KeyUp) {
@@ -1619,9 +1619,9 @@ private fun NovelFindPanel(
                                 pressedNumber = null
                                 if (confirmed) onGoTo(number - 1)
                             }
-                            return@onPreviewKeyEvent true
+                            return@handleKey true
                         }
-                        if (first == null || event.isCtrlPressed) return@onPreviewKeyEvent false
+                        if (first == null || event.isCtrlPressed) return@handleKey false
                         if (event.type == KeyEventType.KeyDown) pressedMatch = first
                         if (event.type == KeyEventType.KeyUp) {
                             val confirmed = pressedMatch === first

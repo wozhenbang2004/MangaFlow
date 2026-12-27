@@ -10,8 +10,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +26,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.ui.CollectionTabs
@@ -36,6 +39,7 @@ import dev.mangaflow.ui.todayVisible
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 
 /** Existing preferences contain a provider name or "all". A type is an explicit, narrower selection. */
 internal class GalCatalogScope(val enabled: List<GalSource>, val name: String) {
@@ -55,14 +59,53 @@ internal class GalCatalogScope(val enabled: List<GalSource>, val name: String) {
     }
 }
 
-private data class GalBrowseBatch(
+internal data class GalBrowseBatch(
     val results: Map<GalSource, GalSourceResults> = emptyMap(),
     val pending: Set<GalSource> = emptySet(),
     val completedAt: Map<GalSource, Long> = emptyMap(),
-)
+    val routes: Map<GalSource, String> = emptyMap(),
+) {
+    fun retain(allowed: Map<GalSource, String>): GalBrowseBatch {
+        if (routes.all { (source, version) -> allowed[source] == version }) return this
+        val current = routes.filter { (source, version) -> allowed[source] == version }
+        return GalBrowseBatch(results.filterKeys { it in current }, pending.intersect(current.keys),
+            completedAt.filterKeys { it in current }, current)
+    }
+}
 private const val GAL_BROWSE_FRESH_MS = 5 * 60_000L
 private const val GAL_BROWSE_HISTORY = 6
 private const val GAL_RETRY_GRACE_MS = 20_000L
+private const val GAL_SLOW_MS = 3_500L
+
+private fun GalSource.routeRevision() = when (this) {
+    GalSource.AUTHOR -> "local"
+    GalSource.TWO_D_FAN -> DownloadRoutingStore.sourceRevision("galgame-2dfan")
+    else -> DownloadRoutingStore.sourceRevision("galgame-${name.lowercase()}")
+}
+
+/** Six working queries while visible. On a section change keep only completed, lightweight
+ * public pages for Home and the current confirmed term. Never retain a job or an HTTP client. */
+internal class GalCatalogueMemory {
+    val history = mutableStateOf(emptyMap<String, GalBrowseBatch>())
+
+    fun release(term: String?) {
+        val now = monotonicTimeMillis()
+        val emptyProfile = GalWorkProfile()
+        history.value = history.value.filterKeys { it.isEmpty() || it == term }.mapValues { (_, batch) ->
+            val keep = batch.routes.filterKeys { source ->
+                val completed = batch.completedAt[source] ?: return@filterKeys false
+                val page = batch.results[source] ?: return@filterKeys false
+                source != GalSource.TOUCHGAL && source != GalSource.AUTHOR && source !in batch.pending &&
+                    now - completed in 0L until GAL_BROWSE_FRESH_MS && page.error == null && !page.needsAuthorization &&
+                    page.games.all {
+                        it.synopsis.length <= 2048 && it.directFiles.isEmpty() && it.profile == emptyProfile && it.info.screenshots.isEmpty() &&
+                            '?' !in it.pageUrl && '?' !in it.cover.orEmpty() && '?' !in it.artwork.orEmpty()
+                    }
+            }
+            batch.retain(keep)
+        }.filterValues { it.results.isNotEmpty() }
+    }
+}
 
 /** Stable buckets preserve provider order among equally relevant results.
  * Score each title once, including alternate names from merged catalogue entries. */
@@ -96,6 +139,7 @@ internal class GalCatalogResults(
     val groups: List<GalCatalogGroup>,
     val feeds: Map<GalSource, GalSourceResults>,
     val pending: Set<GalSource>,
+    val slow: Set<GalSource>,
     val suggestions: List<String>,
     val retry: (GalSource?, Boolean) -> Unit,
     val forget: (String?) -> Unit,
@@ -107,24 +151,26 @@ internal class GalCatalogResults(
 
 @Composable
 internal fun rememberGalCatalogue(
-    context: PlatformContext, catalogueScope: Any, range: GalCatalogScope,
+    context: PlatformContext, catalogueScope: GalSearchSession, range: GalCatalogScope,
     sourceList: List<GalSource>, queryText: String, drafting: Boolean, active: Boolean,
     recents: List<String>, highlightsBySource: Map<GalSource, List<GalOnlineGame>>,
 ): GalCatalogResults {
-    var browseHistory by remember(catalogueScope) { mutableStateOf(emptyMap<String, GalBrowseBatch>()) }
-    // Changing a source preference invalidates only that source, across the bounded history.
-    // A credential replacement still creates an entirely separate catalogueScope.
-    LaunchedEffect(catalogueScope, range.enabled) {
-        val allowed = range.enabled.toSet()
-        browseHistory = browseHistory.mapValues { (_, batch) ->
-            if (batch.results.keys.all { it in allowed } && batch.pending.all { it in allowed }) batch
-            else batch.copy(results = batch.results.filterKeys { it in allowed },
-                pending = batch.pending.intersect(allowed), completedAt = batch.completedAt.filterKeys { it in allowed })
+    val memory = catalogueScope.catalogue
+    var browseHistory by memory.history
+    DisposableEffect(catalogueScope) {
+        onDispose {
+            val term = catalogueScope.online.term.trim()
+            memory.release(term.takeIf { it in catalogueScope.recents.value })
         }
+    }
+    val routing by DownloadRoutingStore.get(context).state.collectAsState()
+    val revisions = remember(routing, range.enabled) { range.enabled.associateWith { it.routeRevision() } }
+    LaunchedEffect(catalogueScope, revisions) {
+        browseHistory = browseHistory.mapValues { (_, batch) -> batch.retain(revisions) }
     }
     // Requests are per provider, independent of the other visible filters. Switching between all,
     // a category and a single site keeps completed results and in-flight work for intersecting sites.
-    val batch = browseHistory[queryText] ?: GalBrowseBatch()
+    val batch = browseHistory[queryText]?.retain(revisions) ?: GalBrowseBatch()
     val feeds: Map<GalSource, GalSourceResults> = remember(batch.results, sourceList, drafting) {
         if (drafting) emptyMap() else batch.results.filterKeys { it in sourceList }
     }
@@ -140,9 +186,13 @@ internal fun rememberGalCatalogue(
         }
         browseHistory = history + (queryText to next)
     }
+    val slow = mutableSetOf<GalSource>()
     if (active && !drafting) for (provider in sourceList) key(provider) {
-        LaunchedEffect(catalogueScope, queryText, retries[provider]) {
-            val last = browseHistory[queryText] ?: GalBrowseBatch()
+        val version = revisions.getValue(provider)
+        var delayed by remember(catalogueScope, queryText, version, retries[provider]) { mutableStateOf(false) }
+        if (delayed && provider in pending) slow.add(provider)
+        LaunchedEffect(catalogueScope, queryText, version, retries[provider]) {
+            val last = browseHistory[queryText]?.retain(revisions) ?: GalBrowseBatch()
             val completed = last.completedAt[provider]
             val ttl = if (last.results[provider]?.error == null) GAL_BROWSE_FRESH_MS else GAL_RETRY_GRACE_MS
             if (completed != null && provider !in last.pending &&
@@ -150,17 +200,26 @@ internal fun rememberGalCatalogue(
             // Missing results are already pending. Avoid writing a cache entry for every keystroke.
             if (completed != null && provider !in last.pending) publishBatch(last.copy(pending = last.pending + provider))
             if (queryText.isNotEmpty() && completed == null) delay(280)
-            val result = browseGalSource(context, provider, queryText, refresh = provider in last.pending)
+            if (catalogueScope.owner !== touchGalSessionChanges.value || catalogueScope.online.composing ||
+                queryText != catalogueScope.online.term.trim()) return@LaunchedEffect
+            val timer = launch { delay(GAL_SLOW_MS); delayed = true }
+            val result = try {
+                browseGalSource(context, provider, queryText, refresh = provider in last.pending, owner = catalogueScope.owner)
+            } finally {
+                timer.cancel()
+            }
             currentCoroutineContext().ensureActive()
+            if (catalogueScope.owner !== touchGalSessionChanges.value || provider.routeRevision() != version)
+                return@LaunchedEffect
             val current = browseHistory[queryText] ?: GalBrowseBatch()
-            val preserved = current.results[provider]?.games.orEmpty()
+            val preserved = current.results[provider]?.takeIf { current.routes[provider] == version }?.games.orEmpty()
             val next = if (result.error != null && !result.needsAuthorization) result.copy(games = preserved) else result
             publishBatch(current.copy(results = current.results + (provider to next), pending = current.pending - provider,
-                completedAt = current.completedAt + (provider to monotonicTimeMillis())))
+                completedAt = current.completedAt + (provider to monotonicTimeMillis()), routes = current.routes + (provider to version)))
         }
     }
-    val suggestions = if (drafting) remember(range, browseHistory[""], recents, highlightsBySource) {
-        val catalogue = browseHistory[""]?.results.orEmpty()
+    val suggestions = if (drafting) remember(range, revisions, browseHistory[""], recents, highlightsBySource) {
+        val catalogue = browseHistory[""]?.retain(revisions)?.results.orEmpty()
         sourceList.asSequence().flatMap { provider ->
             (highlightsBySource[provider].orEmpty() + catalogue[provider]?.games.orEmpty()).asSequence().take(3)
         }.map { it.title.trim() }.filter { title ->
@@ -198,10 +257,13 @@ internal fun rememberGalCatalogue(
     }
     val groups = remember(discoveredGames, queryText) { groupGalCatalog(discoveredGames).rankForSearch(queryText) }
     fun retryDiscover(option: GalSource?, failuresOnly: Boolean) {
+        if (catalogueScope.owner !== touchGalSessionChanges.value || queryText != catalogueScope.online.term.trim()) return
         val latest = browseHistory[queryText] ?: return
         val wanted = sourceList.filter {
             val result = latest.results[it]
-            result != null && !result.needsAuthorization && it !in latest.pending &&
+            // A retry returning an identical page is still a new completion.
+            result != null && latest.completedAt[it] == batch.completedAt[it] && latest.routes[it] == revisions[it] &&
+                !result.needsAuthorization && it !in latest.pending &&
                 (option == null || it == option) && (!failuresOnly || result.error != null)
         }
         if (wanted.isEmpty() || drafting) return
@@ -213,7 +275,7 @@ internal fun rememberGalCatalogue(
         if (!drafting) return
         browseHistory = browseHistory.filterKeys { it.isEmpty() || term != null && !it.equals(term, true) }
     }
-    return GalCatalogResults(sourceList, groups, feeds, pending, suggestions, ::retryDiscover, ::forget)
+    return GalCatalogResults(sourceList, groups, feeds, pending, slow, suggestions, ::retryDiscover, ::forget)
 }
 
 internal data class GalCatalogCard(
@@ -337,6 +399,7 @@ internal class GalCatalogControls(
     val searching: Boolean,
     val failed: Int,
     val waiting: Int,
+    val slow: Int,
     val sourceCount: Int,
     val selectedOrigin: String?,
     val onChoose: (String) -> Unit,
@@ -365,6 +428,7 @@ internal fun GalCatalogueRail(
     val total = controls.sourceCount
     val summary = when {
         total == 0 -> "选择来源"
+        controls.slow > 0 -> "${controls.slow} 较慢"
         controls.waiting > 0 -> "${total - controls.waiting}/$total"
         controls.failed > 0 -> "${controls.failed} 异常"
         count > 0 -> "$count 部"

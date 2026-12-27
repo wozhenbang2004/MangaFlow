@@ -105,9 +105,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -235,6 +233,7 @@ internal fun ExpandingSearchBar(
     @Suppress("UNUSED_PARAMETER") subtleCompactInputGlass: Boolean = false,
     focusRequest: Int = 0,
     externalTrigger: Boolean = false,
+    queryLimit: Int = Int.MAX_VALUE,
     results: @Composable (maxHeight: Dp, active: Boolean) -> Unit,
 ) {
     val access = LocalGlassAccessibilitySettings.current
@@ -271,10 +270,16 @@ internal fun ExpandingSearchBar(
         focusInputOnExpand && searchTarget != SearchTarget.TAG)
     val hasScope = searchTarget != null
     val inputEndInset = if (hasScope) 88.dp else 44.dp
-    val displayedQuery = if (expanded) query else retainedQuery
-    // IME composition and cursor adjustments belong to the field. A programmatic replacement
-    // (history, completion, restored query) starts at the end and drops the old composing range.
-    val editor = remember { mutableStateOf(TextFieldValue(displayedQuery, TextRange(displayedQuery.length))) }
+    val ownerQuery = if (expanded) query else retainedQuery
+    val editor = remember(expanded, searchTarget, placeholder, queryLimit) {
+        SearchEditBuffer(ownerQuery, queryLimit.coerceAtLeast(0))
+    }
+    val shown = editor.display(ownerQuery)
+    val displayedQuery = shown.text
+    val composing = shown.composition != null
+    val escape = remember(editor, active, windowFocused) { mutableStateOf(false) }
+    val transfer = remember(editor, active, windowFocused) { mutableStateOf<(() -> Boolean)?>(null) }
+    SideEffect { editor.acknowledge(ownerQuery) }
     // Desktop triggers live outside the overlay. Start a newly mounted search at its trigger too.
     val visibility = remember { MutableTransitionState(false) }
     visibility.targetState = expanded
@@ -310,7 +315,10 @@ internal fun ExpandingSearchBar(
     val resumeEditor = expanded && !active && inputFocused && platformKind == PlatformKind.DESKTOP
     LaunchedEffect(expanded, active) {
         if (resumeEditor) focusPending = true
-        if (!expanded || !active) scopeExpanded = false
+        if (!expanded || !active) {
+            scopeExpanded = false
+            editor.cancelComposition()
+        }
         if ((!expanded || !active) && inputFocused) {
             keyboard?.hide()
             focus.clearFocus(force = true)
@@ -324,6 +332,7 @@ internal fun ExpandingSearchBar(
         }
     }
     val dismiss = {
+        editor.cancelComposition()
         scopeExpanded = false
         keyboard?.hide()
         focus.clearFocus(force = true)
@@ -335,7 +344,8 @@ internal fun ExpandingSearchBar(
     BackHandler(android && imeVisible && !scopeExpanded) {
         if (keyboard != null) keyboard.hide() else dismiss()
     }
-    MotionBackHandler(active && expanded && !imeVisible && !scopeExpanded, state = back.takeIf { motion }, onBack = dismiss)
+    BackHandler(active && expanded && !imeVisible && !scopeExpanded && composing) { editor.cancelComposition() }
+    MotionBackHandler(active && expanded && !imeVisible && !scopeExpanded && !composing, state = back.takeIf { motion }, onBack = dismiss)
     MotionBackHandler(active && expanded && scopeExpanded, state = null, onBack = { scopeExpanded = false })
 
     // Only the overlay takes IME insets. The toolbar and browsing content keep their layout.
@@ -345,16 +355,18 @@ internal fun ExpandingSearchBar(
         if ((!android && platformKind != PlatformKind.DESKTOP) || !active || !expanded ||
             event.key != Key.Escape || event.isAltPressed || event.isMetaPressed || event.isCtrlPressed) {
             false
-        } else {
-            if (event.type == KeyEventType.KeyUp) {
-                when {
-                    scopeExpanded -> scopeExpanded = false
-                    android && imeVisible && keyboard != null -> keyboard.hide()
-                    else -> dismiss()
-                }
+        } else if (event.type == KeyEventType.KeyDown) {
+            escape.value = !editor.composing
+            escape.value
+        } else if (event.type == KeyEventType.KeyUp && escape.value) {
+            escape.value = false
+            if (!editor.composing) when {
+                scopeExpanded -> scopeExpanded = false
+                android && imeVisible && keyboard != null -> keyboard.hide()
+                else -> dismiss()
             }
             true
-        }
+        } else false
     }) {
         val endInset = 8.dp
         val availableWidth = (maxWidth - endInset).coerceAtLeast(44.dp)
@@ -397,8 +409,9 @@ internal fun ExpandingSearchBar(
         // caret at the far start, outside the reveal until only the start padding is clipped.
         LaunchedEffect(focusPending, focusRequest, expanded, active, inputPlaced, windowFocused,
             scopeExpanded, searchTarget, exposedWidth) {
-            if (focusPending && expanded && active && inputPlaced && windowFocused && !scopeExpanded &&
-                searchTarget != SearchTarget.TAG) {
+            // TAG already opts out of automatic focus at creation and scope change.
+            // Explicit clear/fill actions still return to that same field.
+            if (focusPending && expanded && active && inputPlaced && windowFocused && !scopeExpanded) {
                 snapshotFlow {
                     !back.gesturing && !back.completed && exposedWidth.value >= panelWidth - 12.dp
                 }.first { it }
@@ -483,18 +496,10 @@ internal fun ExpandingSearchBar(
                             else Modifier)
                         .padding(start = 16.dp, end = inputEndInset),
                         verticalAlignment = Alignment.CenterVertically) {
-                        val field = editor.value
-                        val shown = if (field.text == displayedQuery) field
-                            else TextFieldValue(displayedQuery, TextRange(displayedQuery.length))
-                        if (field !== shown) SideEffect { if (editor.value === field) editor.value = shown }
                         BasicTextField(
                             value = shown,
                             onValueChange = { next ->
-                                if (editorActive) {
-                                    val changed = editor.value.text != next.text
-                                    editor.value = next
-                                    if (changed) onQuery(next.text)
-                                }
+                                if (editorActive) editor.edit(next, onQuery)
                             },
                             enabled = editorActive,
                             interactionSource = searchInteraction,
@@ -503,8 +508,10 @@ internal fun ExpandingSearchBar(
                             cursorBrush = SolidColor(colors.primary),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(onSearch = {
-                                if (editorActive) {
-                                    // The IME can commit its last syllable and submit before the owner recomposes.
+                                if (editorActive && (!editor.composing || android && imeVisible)) {
+                                    // A soft keyboard can combine the final commit with its explicit Search action.
+                                    // Desktop Enter still belongs to a pending candidate selection.
+                                    if (editor.composing) editor.edit(editor.value.copy(composition = null), onQuery)
                                     val submitted = editor.value.text
                                     if (!desktopWorkspace) {
                                         keyboard?.hide()
@@ -514,18 +521,29 @@ internal fun ExpandingSearchBar(
                                 }
                             }),
                             modifier = Modifier.weight(1f).fillMaxHeight()
-                                .desktopSearchPaneKey(if (editorActive && !imeVisible) resultFocus.results else null)
                                 .focusRequester(requester)
                                 .onPreviewKeyEvent { event ->
-                                    !imeVisible && editorActive &&
-                                        event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown &&
-                                        !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed &&
+                                    if (!editorActive || imeVisible || editor.composing ||
+                                        event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
+                                        transfer.value = null
+                                        false
+                                    } else if (event.key == Key.F6) {
+                                        // Only a complete F6 gesture initiated in this editor may change panes.
+                                        if (event.type == KeyEventType.KeyDown) {
+                                            transfer.value = resultFocus.results
+                                            transfer.value != null
+                                        } else if (event.type == KeyEventType.KeyUp) {
+                                            val target = transfer.value
+                                            transfer.value = null
+                                            target != null && target === resultFocus.results && target()
+                                        } else false
+                                    } else event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown &&
                                         !event.isShiftPressed && resultFocus.results?.invoke() == true
                                 }
                                 .onFocusChanged {
                                     inputFocused = it.isFocused
                                     resultFocus.editing = it.isFocused
-                                    if (it.isFocused) focusPending = false
+                                    if (it.isFocused) focusPending = false else transfer.value = null
                                 }
                                 .onPlaced { inputPlaced = it.size.width > 0 && it.size.height > 0 }
                                 .semantics { contentDescription = placeholder },
@@ -558,8 +576,8 @@ internal fun ExpandingSearchBar(
                                 val showClear by remember(amount) { derivedStateOf { amount.value > 0f } }
                                 if (visible || showClear) MotionIconButton({
                                     if (visible && exposed) {
-                                        onQuery("")
-                                        if (requester.requestFocus()) keyboard?.show()
+                                        editor.replace("", onQuery)
+                                        focusPending = true
                                     }
                                 }, Modifier.size(44.dp), enabled = visible, tooltip = "清除关键词") {
                                     if (density.fontScale <= 1.45f) {
@@ -574,9 +592,8 @@ internal fun ExpandingSearchBar(
                     }
                     val fill: (String) -> Unit = { value ->
                         if (editorActive) {
-                            editor.value = TextFieldValue(value, TextRange(value.length))
-                            onQuery(value)
-                            if (requester.requestFocus()) keyboard?.show()
+                            editor.replace(value, onQuery)
+                            focusPending = true
                         }
                     }
                     CompositionLocalProvider(LocalDesktopSearchFocus provides resultFocus, LocalSearchFill provides fill) {
@@ -593,6 +610,7 @@ internal fun ExpandingSearchBar(
                     backdrop = backdrop, maxWidth = (panelWidth - 52.dp).coerceAtLeast(36.dp),
                     onExpandedChange = {
                         if (it) {
+                            editor.cancelComposition()
                             focusPending = inputFocused && (desktopWorkspace || imeVisible && (android || focusInputOnExpand))
                             keyboard?.hide()
                             focus.clearFocus(force = true)

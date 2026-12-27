@@ -228,6 +228,8 @@ data class AnimeSourceResult(
     val overlappingPage: Boolean = false,
     val fromSearchCache: Boolean = false,
     val retryingAlias: Boolean = false,
+    /** In the source picker, a failed refresh and a failed append can both retain earlier rows. */
+    val failedPage: Int? = null,
 )
 
 data class AnimeEpisodeOption(

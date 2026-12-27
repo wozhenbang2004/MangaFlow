@@ -1,11 +1,6 @@
 package dev.mangaflow.ui
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.snap
-import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.LocalMotionEnabled
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,6 +57,7 @@ import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.ZoneGlyph
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
@@ -106,17 +102,8 @@ internal fun DrawerModuleTabs(
             itemContent = { index, current, tint ->
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     if (!short) {
-                        val emphasis = animateFloatAsState(
-                            if (current) 1f else 0f,
-                            if (motion) spring(
-                                MangaMotion.GestureDamping,
-                                MangaMotion.GestureStiffness)
-                            else snap(), label = "drawer-zone-emphasis")
-                        Icon(choices[index].icon, null, Modifier.size(20.dp).graphicsLayer {
-                            scaleX = .94f + .1f * emphasis.value
-                            scaleY = scaleX
-                            translationY = -1.dp.toPx() * emphasis.value
-                        }, tint = tint)
+                        ZoneGlyph(choices[index].icon, current,
+                            motion && !access.touchExploration && !access.increaseContrast, tint)
                     }
                     Text(labels[index], style = MaterialTheme.typography.labelMedium,
                         lineHeight = 16.sp, fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,

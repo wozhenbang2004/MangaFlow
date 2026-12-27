@@ -92,4 +92,6 @@ internal data class NovelBrowseState(
     val partialTerms: Map<String, String> = emptyMap(),
     val loadingPages: Map<String, Int> = emptyMap(),
     val grouping: Boolean = false,
+    val supplemental: Set<String> = emptySet(),
+    val slow: Set<String> = emptySet(),
 )

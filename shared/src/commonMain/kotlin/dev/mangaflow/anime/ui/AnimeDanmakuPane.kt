@@ -17,6 +17,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -29,6 +30,7 @@ import dev.mangaflow.ui.*
 import dev.mangaflow.ui.motion.*
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 /** Forms exclude frame positions, so an open setting does not recompose on every video frame. */
 @Composable
@@ -40,10 +42,14 @@ internal fun AnimeDanmakuPane(section: AnimePlayerPanel, controller: AnimeContro
     val state by formState.collectAsStateWithLifecycle(initialValue = control.state.value.copy(
         visible = emptyList(), positionMs = 0L, playing = false))
     val current = screen.detail?.episodes?.firstOrNull { it.id == screen.selectedEpisodeId }
-    var query by remember(state.ownerKey) { mutableStateOf(screen.detail?.subject?.title.orEmpty()) }
-    var episodeQuery by remember(state.ownerKey) { mutableStateOf(current?.let {
+    var query by remember(state.ownerKey) { mutableStateOf(state.query.ifBlank { screen.detail?.subject?.title.orEmpty() }) }
+    var episodeQuery by remember(state.ownerKey) { mutableStateOf(if (state.query.isNotBlank()) state.episodeQuery else current?.let {
         if (it.kind == AnimeEpisodeKind.MAIN) animeEpisodeNumber(it.number) else it.title
     }.orEmpty()) }
+    val nameInput = remember(state.ownerKey) { AnimeSearchInput(query, limit = 200) }
+    val episodeInput = remember(state.ownerKey) { AnimeSearchInput(episodeQuery, limit = 30) }
+    var anchor by remember(state.ownerKey) { mutableStateOf(nameInput) }
+    val searchScope = rememberCoroutineScope()
     var fontDraft by remember(state.ownerKey) { mutableStateOf(state.settings.fontScale.toString()) }
     var densityDraft by remember(state.ownerKey) { mutableStateOf(state.settings.density.toString()) }
     var offsetDraft by remember(state.ownerKey) { mutableStateOf(state.settings.offsetMs.toString()) }
@@ -62,19 +68,45 @@ internal fun AnimeDanmakuPane(section: AnimePlayerPanel, controller: AnimeContro
             offsetDraft = state.settings.offsetMs.toString(); wordsDraft = state.settings.blockedWords.joinToString("，")
         }
     }
-    val canSearch = query.isNotBlank() && !state.searching && state.ownerKey != null
-    val submitSearch: () -> Unit = { if (canSearch) control.search(query.trim(), episodeQuery.trim()) }
+    val owner = state.ownerKey
+    val canSearch = query.isNotBlank() && !state.searching && owner != null && !nameInput.composing && !episodeInput.composing
+    val submitSearch: () -> Unit = {
+        val live = control.state.value
+        if (query.isNotBlank() && owner != null && owner == live.ownerKey && !live.searching &&
+            !nameInput.composing && !episodeInput.composing) {
+            scroll.requestScrollToItem(0)
+            control.search(query.trim(), episodeQuery.trim())
+        }
+    }
+    val submitted = state.query to state.episodeQuery
+    fun ownsResults() = control.state.value.ownerKey == owner && query.trim() == submitted.first &&
+        episodeQuery.trim() == submitted.second && !nameInput.composing && !episodeInput.composing
+    val editing = state.query.isNotBlank() && (query.trim() != state.query || episodeQuery.trim() != state.episodeQuery)
+    val groups = remember(state.candidates) {
+        state.candidates.distinctBy { it.episodeId }.groupBy { it.animeId to it.animeTitle }
+    }
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val desktop = platformKind == PlatformKind.DESKTOP
         val paired = desktop && maxWidth >= 422.dp * scale
         val pinnedSearch = desktop && maxHeight >= 356.dp * scale && section == AnimePlayerPanel.DANMAKU_SEARCH && state.configured
+        val reveal: (() -> Unit)? = if (editing || groups.isEmpty()) null else ({
+            searchScope.launch {
+                if (!ownsResults()) return@launch
+                scroll.scrollToItem(if (pinnedSearch) 2 else 3)
+                anchor.results.requestSearchFocus { ownsResults() }
+            }
+        })
         val searchForm: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 DanmakuFieldPair(paired, first = {
-                    AnimeTextField(query, { query = it }, "番剧名称或别名", onSubmit = submitSearch)
+                    AnimeSearchField(query, { query = it }, "番剧名称或别名", onSubmit = submitSearch,
+                        input = nameInput, revealResults = reveal,
+                        inputModifier = Modifier.onFocusChanged { if (it.isFocused) anchor = nameInput })
                 }, second = {
-                    AnimeTextField(episodeQuery, { episodeQuery = it }, "集号或集名，可留空", onSubmit = submitSearch)
+                    AnimeSearchField(episodeQuery, { episodeQuery = it }, "集号或集名，可留空", onSubmit = submitSearch,
+                        input = episodeInput, revealResults = reveal,
+                        inputModifier = Modifier.onFocusChanged { if (it.isFocused) anchor = episodeInput })
                 })
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     MotionButton(onClick = submitSearch, enabled = canSearch,
@@ -88,7 +120,8 @@ internal fun AnimeDanmakuPane(section: AnimePlayerPanel, controller: AnimeContro
         }
         Column(Modifier.fillMaxWidth()) {
             if (pinnedSearch) Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)) { searchForm() }
-            AnimeScrollableList(Modifier.weight(1f, fill = false).fillMaxWidth(), state = scroll,
+            AnimeScrollableList(Modifier.weight(1f, fill = false).fillMaxWidth()
+                .dismissSearchKeyboardOnScroll(section == AnimePlayerPanel.DANMAKU_SEARCH), state = scroll,
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = if (pinnedSearch) 2.dp else 16.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (section) {
@@ -129,22 +162,46 @@ internal fun AnimeDanmakuPane(section: AnimePlayerPanel, controller: AnimeContro
                         }
                     }
                     AnimePlayerPanel.DANMAKU_SEARCH -> {
-                        if (state.candidates.isNotEmpty()) item {
-                            AnimeQuietLabel("找到 ${state.candidates.distinctBy { it.episodeId }.size} 集 · 核对季度与集号")
-                        }
                         if (!state.configured) item {
                             AnimeMessage("先配置弹幕服务", "填写你自己的弹弹play应用凭据后，可通过官方服务搜索剧集。",
                                 action = "配置服务", onAction = { onSection(AnimePlayerPanel.DANMAKU_ACCESS) })
                         } else {
                             if (!pinnedSearch) item(key = "search-form") { searchForm() }
-                            state.candidates.distinctBy { it.episodeId }.groupBy { it.animeId to it.animeTitle }.forEach { (anime, episodes) ->
+                            if (editing) item(key = "restore-search") {
+                                MotionTextButton(onClick = {
+                                    if (control.state.value.ownerKey == owner) {
+                                        query = submitted.first
+                                        episodeQuery = submitted.second
+                                    }
+                                }, modifier = Modifier.animeSearchResults(anchor)) {
+                                    Text("返回上次查询 · " + listOf(submitted.first, submitted.second)
+                                        .filter(String::isNotBlank).joinToString(" · "), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (!editing && groups.isNotEmpty()) item(key = "danmaku-count") {
+                                AnimeQuietLabel("找到 ${groups.values.sumOf { it.size }} 集 · 核对季度与集号")
+                            }
+                            if (!editing) groups.forEach { (anime, episodes) ->
                                 item(key = "anime:${anime.first}:${anime.second}") { AnimeSectionTitle(anime.second) }
                                 items(episodes, key = { it.episodeId }) { candidate ->
                                     AnimeSelection(candidate.episodeTitle, selected = state.selected?.episodeId == candidate.episodeId,
-                                        onClick = { control.select(candidate); onSection(AnimePlayerPanel.DANMAKU) })
+                                        modifier = Modifier.animeSearchResults(anchor) {
+                                            searchScope.launch {
+                                                if (!pinnedSearch) scroll.scrollToItem(0)
+                                                anchor.field.requestSearchFocus { ownsResults() }
+                                            }
+                                        },
+                                        onClick = {
+                                            val live = control.state.value
+                                            if (ownsResults() && live.query == submitted.first && live.episodeQuery == submitted.second &&
+                                                candidate in live.candidates) {
+                                                control.select(candidate)
+                                                onSection(AnimePlayerPanel.DANMAKU)
+                                            }
+                                        })
                                 }
                             }
-                            if (!state.searching && state.query.isNotBlank() && state.candidates.isEmpty() && state.error == null) item {
+                            if (!editing && !state.searching && state.query.isNotBlank() && state.candidates.isEmpty() && state.error == null) item {
                                 AnimeMessage("没有找到对应弹幕", "试试别名，或清空集号后查看候选。")
                             }
                         }

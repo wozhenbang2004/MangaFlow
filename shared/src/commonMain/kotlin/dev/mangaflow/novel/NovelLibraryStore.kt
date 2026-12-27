@@ -60,6 +60,10 @@ internal data class NovelArchiveCheck(val checked: Int, val damaged: Int)
 // A selected recent cursor and an independently merged chapter cursor can
 // refer to different volumes. View lookups must include the volume as well.
 internal data class NovelReadingLocation(val owner: NovelBookKey, val volumeId: String, val chapterId: String)
+// Both legacy files already store a native volume ID. Use it when building the in-memory
+// index without rewriting chapter locators, manifests, or immutable generation folders.
+internal data class NovelChapterKey(val book: NovelBookKey, val volumeId: String, val chapterId: String)
+internal val NovelDownload.downloadKey get() = NovelChapterKey(book.key, volumeId, chapter.id)
 internal val NovelDownload.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
 internal val NovelCheckpoint.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
 internal val NovelBookmark.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
@@ -137,14 +141,13 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     private var lanRevision = 0L
     private var lanLedger: String? = null
 
-    private data class ChapterKey(val book: NovelBookKey, val chapter: String)
     private data class Archive(val entry: NovelDownload, val digest: String? = null) {
         val generation get() = entry.generation
-        val key get() = ChapterKey(entry.book.key, entry.chapter.id)
+        val key = entry.downloadKey
     }
 
-    private var archives: Map<ChapterKey, Archive> = emptyMap()
-    private val activeInstalls = mutableMapOf<ChapterKey, String>()
+    private var archives: Map<NovelChapterKey, Archive> = emptyMap()
+    private val activeInstalls = mutableMapOf<NovelChapterKey, String>()
 
     init {
         ApplicationOperations.get(application).scope.launch {
@@ -370,7 +373,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     ): Unit = withContext(Dispatchers.IO) {
         require(!chapter.locked && document.blocks.isNotEmpty()) { "章节尚未取得可保存的正文。" }
         awaitLoaded()
-        val key = ChapterKey(book.key, chapter.id)
+        val key = NovelChapterKey(book.key, volumeId, chapter.id)
         val generation = randomUuid()
         val reserved = writer.withLock {
             requireReadable()
@@ -432,15 +435,12 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
-    suspend fun downloaded(
-        key: NovelBookKey, chapterId: String, volumeId: String? = null, expected: NovelDownload? = null,
-    ): NovelDocument? = withContext(Dispatchers.IO) {
+    suspend fun downloaded(key: NovelChapterKey, expected: NovelDownload? = null): NovelDocument? = withContext(Dispatchers.IO) {
         awaitLoaded()
         writer.withLock {
-            val archive = archives[ChapterKey(key, chapterId)]
+            val archive = archives[key]
             check(expected == null || archive?.entry === expected) { "离线版本已变化，请返回下载页重新选择。" }
             if (archive == null) return@withLock null
-            if (volumeId != null && archive.entry.volumeId != volumeId) return@withLock null
             val before = mutableState.value.damaged
             // A quick open validates sizes only for images. It must not clear
             // a digest mismatch found by the user's full check.
@@ -471,7 +471,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         awaitRestoreReady()
         val (candidates, observedDamage) = writer.withLock {
             targets.mapNotNull { entry ->
-                archives[ChapterKey(entry.book.key, entry.chapter.id)]?.takeIf {
+                archives[entry.downloadKey]?.takeIf {
                     it.entry === entry && it.key !in activeInstalls
                 }
             } to mutableState.value.damaged
@@ -511,7 +511,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val entries = removal.entries
         val damaged = mutableState.value.damaged
         val selected = entries.map { entry ->
-            val chapter = ChapterKey(entry.book.key, entry.chapter.id)
+            val chapter = entry.downloadKey
             val archive = checkNotNull(archives[chapter]) { "离线章节已移除，请重新选择。" }
             check(archive.entry === entry && chapter !in activeInstalls &&
                 entry.book.key == removal.first.book.key && entry.volumeId == removal.first.volumeId &&
@@ -545,14 +545,14 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     }
 
     private fun persist(
-        next: NovelLibraryState, nextArchives: Map<ChapterKey, Archive>,
+        next: NovelLibraryState, nextArchives: Map<NovelChapterKey, Archive>,
         nextLanLedger: String? = lanLedger, notifyLan: Boolean = true,
         knownDamaged: Set<NovelDownload> = mutableState.value.damaged,
         discardMissingDays: Boolean = false,
     ) {
         val before = mutableState.value
         val damaged = if (archives === nextArchives) knownDamaged else knownDamaged.filterTo(mutableSetOf()) {
-            nextArchives[ChapterKey(it.book.key, it.chapter.id)]?.entry === it
+            nextArchives[it.downloadKey]?.entry === it
         }
         val document = encodeReading(next).put("downloads", JSONArray(nextArchives.values.map { archive ->
             val item = archive.entry
@@ -624,7 +624,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             chapterProgress = progress, bookmarks = bookmarks)
     }
 
-    private fun decode(document: JSONObject): Pair<NovelLibraryState, Map<ChapterKey, Archive>> {
+    private fun decode(document: JSONObject): Pair<NovelLibraryState, Map<NovelChapterKey, Archive>> {
         val reading = decodeReading(document)
         val damaged = mutableSetOf<NovelDownload>()
         val listed = rows(document, "downloads").map {
@@ -680,7 +680,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
-    private fun downloadEntries(stored: Map<ChapterKey, Archive>, damaged: Set<NovelDownload>): List<NovelDownload> =
+    private fun downloadEntries(stored: Map<NovelChapterKey, Archive>, damaged: Set<NovelDownload>): List<NovelDownload> =
         stored.values.asSequence().map(Archive::entry).filterNot { it in damaged }
             .sortedByDescending(NovelDownload::savedAt).toList()
 

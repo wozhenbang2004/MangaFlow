@@ -27,12 +27,14 @@ import dev.mangaflow.anime.AnimeController
 import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.anime.canonicalDoubanId
 import dev.mangaflow.ui.DesktopVerticalScrollbar
+import dev.mangaflow.ui.requestSearchFocus
 import dev.mangaflow.ui.mangaFontFamily
 import dev.mangaflow.enhancement.ui.mediaSettingsPage
 import dev.mangaflow.typography.MangaFontScene
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import kotlinx.coroutines.CancellationException
 
 /** One local presentation, so Workspace Back still understands a preview even without keyboard focus. */
@@ -41,19 +43,24 @@ internal class AnimePlayerBrowseVisit(val subjectId: String) {
         private set
     var focusRevision by mutableIntStateOf(1)
         private set
+    var returnId by mutableStateOf<String?>(null)
+        private set
 
     fun preview(id: String) {
+        returnId = null
         previewId = id
         focusRevision++
     }
 
     fun returnToResults(): Boolean {
-        if (previewId == null) return false
-        focusSearch()
+        returnId = previewId ?: return false
+        previewId = null
+        focusRevision++
         return true
     }
 
     fun focusSearch() {
+        returnId = null
         previewId = null
         focusRevision++
     }
@@ -81,8 +88,11 @@ internal fun AnimePlayerBrowseRail(
         else emptyList()
     }
     val preview = previewId?.let { id -> rows.firstOrNull { it.id == id } }
-    val inputFocus = remember { FocusRequester() }
+    val input = remember { AnimeSearchInput(draft) }
     val previewFocus = remember { FocusRequester() }
+    val rowFocus = remember { FocusRequester() }
+    val keyboardNavigation = rememberKeyboardNavigation()
+    var escapePressed by remember(active) { mutableStateOf(false) }
     var focusTargetPlaced by remember(preview?.id) { mutableStateOf(false) }
     var appliedFocus by remember { mutableIntStateOf(0) }
     val resultsList = rememberLazyListState()
@@ -94,30 +104,44 @@ internal fun AnimePlayerBrowseRail(
         if (previewId != null && preview == null && visit.previewId == previewId) visit.returnToResults()
     }
     val focusRevision = visit.focusRevision
-    LaunchedEffect(focusRevision, active, focusTargetPlaced, preview?.id) {
+    val returnId = visit.returnId.takeIf { focusRevision != appliedFocus && ownsResults }
+    LaunchedEffect(focusRevision, active, focusTargetPlaced, preview?.id, returnId) {
         if (!active || !focusTargetPlaced || focusRevision == appliedFocus || preview?.id != visit.previewId) {
             return@LaunchedEffect
         }
-        val target = if (preview == null) inputFocus else previewFocus
-        if (target.requestFocus()) appliedFocus = focusRevision
+        fun current() = isActive && visit.focusRevision == focusRevision && visit.previewId == preview?.id
+        if (returnId != null && keyboardNavigation()) {
+            val index = rows.indexOfFirst { it.id == returnId }
+            if (index >= 0 && !resultsList.isScrollInProgress) {
+                if (resultsList.layoutInfo.visibleItemsInfo.none { it.key == returnId }) resultsList.scrollToItem(index + 1)
+                if (rowFocus.requestSearchFocus { current() && keyboardNavigation() }) {
+                    appliedFocus = focusRevision
+                    return@LaunchedEffect
+                }
+            }
+        }
+        val target = if (preview == null) input.field else previewFocus
+        if (target.requestSearchFocus(::current)) appliedFocus = focusRevision
     }
 
     fun ownsLiveResults() = isActive && draft.trim() == term && term.isNotEmpty() &&
         catalogue.state.value.query == term
     fun submit() {
-        if (!isActive || draft.isBlank()) return
+        if (!isActive || draft.isBlank() || input.composing) return
         if (catalogue.state.value.query != draft.trim()) resultsList.requestScrollToItem(0)
         catalogue.submit(draft)
     }
 
     Column(modifier.motionInputGate(active).onPreviewKeyEvent { event ->
         if (!isActive || event.key != Key.Escape) false
-        else {
-            if (event.type == KeyEventType.KeyUp) {
-                if (!visit.returnToResults()) onClose()
-            }
+        else if (event.type == KeyEventType.KeyDown) {
+            escapePressed = !input.composing
+            escapePressed
+        } else if (event.type == KeyEventType.KeyUp && escapePressed) {
+            escapePressed = false
+            if (!input.composing && !visit.returnToResults()) onClose()
             true
-        }
+        } else false
     }.semantics { paneTitle = "边看边逛" }.padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
             if (preview != null) MotionIconButton(onClick = { visit.returnToResults() }, enabled = active,
@@ -134,10 +158,10 @@ internal fun AnimePlayerBrowseRail(
             }
         }
         if (preview == null) {
-            AnimeTextField(draft, { draft = it }, placeholder = "搜索番剧",
+            AnimeSearchField(draft, { draft = it }, placeholder = "搜索番剧", input = input,
                 enabled = active, onSubmit = ::submit, emptyHint = "作品名或别名",
-                inputModifier = Modifier.focusRequester(inputFocus).onPlaced { focusTargetPlaced = true })
-            MotionTextButton(onClick = ::submit, enabled = active && term.isNotEmpty(),
+                inputModifier = Modifier.onPlaced { focusTargetPlaced = true })
+            MotionTextButton(onClick = ::submit, enabled = active && term.isNotEmpty() && !input.composing,
                 modifier = Modifier.align(Alignment.End).heightIn(min = 40.dp)) { Text("查找") }
         }
         Box(Modifier.weight(1f).fillMaxWidth().mediaSettingsPage(preview?.id ?: Unit, true)) {
@@ -208,11 +232,16 @@ internal fun AnimePlayerBrowseRail(
                     }
                 }
             } else {
-                LazyColumn(Modifier.fillMaxSize(), state = list, userScrollEnabled = active,
+                LazyColumn(Modifier.fillMaxSize().animeSearchResults(input, active), state = list, userScrollEnabled = active,
                     contentPadding = PaddingValues(top = 4.dp, end = 6.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     if (!ownsResults) item(key = "catalogue-draft") {
-                        AnimeQuietLabel("输入作品名查找，不会中断播放。", Modifier.padding(vertical = 8.dp))
+                        val previous = search.query
+                        if (previous.isNotBlank()) MotionTextButton(onClick = {
+                            if (isActive && catalogue.state.value.query == previous) draft = previous
+                        }, enabled = active) {
+                            Text("返回「$previous」的结果", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        } else AnimeQuietLabel("输入作品名查找，不会中断播放。", Modifier.padding(vertical = 8.dp))
                     } else {
                         val index = search.index
                         item(key = "catalogue-status") {
@@ -247,7 +276,8 @@ internal fun AnimePlayerBrowseRail(
                                     if (ownsLiveResults() && catalogue.state.value.index.displayedItems.any { it == row }) {
                                         visit.preview(row.id)
                                     }
-                                }, openLabel = "查看作品资料，不切换播放")
+                                }, openLabel = "查看作品资料，不切换播放", matchedQuery = term,
+                                modifier = if (row.id == returnId) Modifier.focusRequester(rowFocus) else Modifier)
                         }
                         if (search.index.canLoadMore || search.index.loading && search.index.page > 0) item(key = "catalogue-more") {
                             if (search.index.loading) AnimeQuietLabel("正在加载更多", Modifier.padding(vertical = 10.dp))

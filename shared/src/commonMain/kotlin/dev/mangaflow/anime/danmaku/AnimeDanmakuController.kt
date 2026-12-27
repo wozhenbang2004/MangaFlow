@@ -101,7 +101,8 @@ class AnimeDanmakuController(context: PlatformContext, scope: CoroutineScope, pr
             val epoch = generation
             val sequence = ++searchSequence
             searchJob?.cancel()
-            mutableState.value = mutableState.value.copy(query = query, searching = true, candidates = emptyList(), error = null, notice = null)
+            mutableState.value = mutableState.value.copy(query = query, episodeQuery = episode, searching = true,
+                candidates = emptyList(), error = null, notice = null)
             owned.launch(start = CoroutineStart.LAZY) {
                 try {
                     ready.await()

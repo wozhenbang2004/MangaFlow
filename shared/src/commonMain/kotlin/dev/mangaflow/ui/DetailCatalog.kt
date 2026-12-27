@@ -102,7 +102,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -560,14 +559,14 @@ internal fun DetailCatalog(
                 val single = searchResults.singleOrNull()?.takeUnless { downloadMode }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     ChapterSearchField(chapterQuery, ::editSearch, desktopFindRequest,
-                        active && !sourcePresent, Modifier.widthIn(max = 440.dp * fontScale).fillMaxWidth()
-                            .onPreviewKeyEvent { event ->
-                                val match = firstMatch
-                                if (event.key == Key.DirectionDown && active && !sourcePresent && match != null) {
-                                    if (event.type == KeyEventType.KeyDown) firstMatchFocus = match.catalogueKey
-                                    true
-                                } else false
-                            },
+                        active && !sourcePresent, Modifier.widthIn(max = 440.dp * fontScale).fillMaxWidth(),
+                        shortcut = { event ->
+                            val match = firstMatch
+                            if (event.key == Key.DirectionDown && active && !sourcePresent && match != null) {
+                                if (event.type == KeyEventType.KeyDown) firstMatchFocus = match.catalogueKey
+                                true
+                            } else false
+                        },
                         onOpenMatch = single?.let { match -> { readChapter(match) } }, showFindShortcut = roomy,
                         openMatchKey = openKey(single), acceptNumpadEnter = true)
                 }

@@ -113,9 +113,11 @@ import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.CompactMenuAction
 import dev.mangaflow.ui.CommunityPanel
 import dev.mangaflow.ui.DesktopVerticalScrollbar
+import dev.mangaflow.ui.DesktopSearchFocus
 import dev.mangaflow.ui.DesktopSectionTabs
 import dev.mangaflow.ui.desktopTabContentWidth
 import dev.mangaflow.ui.rememberSearchReceipt
+import dev.mangaflow.ui.requestSearchFocus
 import dev.mangaflow.ui.searchReceipt
 import dev.mangaflow.ui.SearchLayerBackHandler
 import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
@@ -136,6 +138,7 @@ import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.*
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -308,7 +311,10 @@ internal fun AnimeDetailPane(
     }
     var reviewedMetadata by rememberSaveable(subject.id, "metadata-candidate") { mutableStateOf<String?>(null) }
     var unlinkMetadata by rememberSaveable(subject.id, "metadata-unlink") { mutableStateOf(false) }
-    fun LazyListScope.metadataPicker(paneActive: Boolean, forComments: Boolean = false, forRelated: Boolean = false) {
+    val metadataInput = remember(subject.id) { AnimeSearchInput(metadataQuery, limit = 160) }
+    val scope = rememberCoroutineScope()
+    fun LazyListScope.metadataPicker(paneActive: Boolean, position: LazyListState,
+        forComments: Boolean = false, forRelated: Boolean = false) {
         val linked = linkedMetadata.takeUnless { forComments }
         val provenance = if (!forComments && !forRelated && (platformKind == PlatformKind.ANDROID || windowsPlatform)) {
             linked?.canonicalBangumiId()?.let { id ->
@@ -322,7 +328,7 @@ internal fun AnimeDetailPane(
             }
         } else null
         nativeMetadataPicker(linked, provenance, metadataSearch, paneActive,
-            metadataQuery, reviewedMetadata, unlinkMetadata && !forComments,
+            metadataQuery, reviewedMetadata, unlinkMetadata && !forComments, metadataInput, position, scope,
             onQueryChange = {
                 metadataQuery = it
                 reviewedMetadata = null
@@ -332,9 +338,16 @@ internal fun AnimeDetailPane(
                 unlinkMetadata = false
                 controller.searchNativeMetadata(subject.id, metadataQuery)
             },
-            onReview = { reviewedMetadata = it },
+            onReview = {
+                if (metadataSearch != null && controller.state.value.nativeMetadataSearch === metadataSearch &&
+                    metadataQuery.trim().take(160) == metadataSearch.query) reviewedMetadata = it
+            },
             onRequestUnlink = { unlinkMetadata = it },
-            onSave = { controller.setNativeMetadata(subject.id, it) },
+            onSave = {
+                if (controller.state.value.nativeMetadataSearch === metadataSearch &&
+                    (it == null || it == reviewedMetadata && metadataQuery.trim().take(160) == metadataSearch?.query))
+                    controller.setNativeMetadata(subject.id, it)
+            },
             onClose = {
                 unlinkMetadata = false
                 reviewedMetadata = null
@@ -500,7 +513,6 @@ internal fun AnimeDetailPane(
     }
     val liveScores = observedAnimeRatingSnapshot(subject, detailScores, enabled = active).scores
     val motion = LocalMotionEnabled.current
-    val scope = rememberCoroutineScope()
     var catalogueHeaderOffset by remember(subject.id) { mutableFloatStateOf(0f) }
     var informationOwnsHeader by remember(subject.id) { mutableStateOf(false) }
     var measuredHero by remember(subject.id) { mutableIntStateOf(0) }
@@ -862,7 +874,7 @@ internal fun AnimeDetailPane(
                                             state = position, userScrollEnabled = paneActive,
                                             contentPadding = PaddingValues(start = horizontal, top = 8.dp,
                                                 end = horizontal, bottom = listEnd)) {
-                                            metadataPicker(paneActive, forComments = true)
+                                            metadataPicker(paneActive, position, forComments = true)
                                         }
                                         if (wide) DesktopVerticalScrollbar(position, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
                                     }
@@ -915,7 +927,7 @@ internal fun AnimeDetailPane(
                                                 }
                                             }
                                         }
-                                        if (supportsMetadataLink && !state.libraryReadUnavailable) metadataPicker(paneActive)
+                                        if (supportsMetadataLink && !state.libraryReadUnavailable) metadataPicker(paneActive, position)
                                     }
                                     if (wide) DesktopVerticalScrollbar(position, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
                                 }
@@ -990,7 +1002,7 @@ internal fun AnimeDetailPane(
                                                 }
                                             }
                                             if (relatedReferenceId == null && supportsMetadataLink && !state.libraryReadUnavailable)
-                                                metadataPicker(paneActive, forRelated = true)
+                                                metadataPicker(paneActive, position, forRelated = true)
                                             relationRows.forEach { (label, rows) ->
                                                 item(key = "related-group:$label") {
                                                     AnimeSectionTitle(label, modifier = Modifier.semantics { heading() })
@@ -1087,6 +1099,7 @@ internal fun AnimeDetailPane(
                             else -> Column(Modifier.fillMaxSize()
                                 .dismissSearchKeyboardOnScroll(paneActive && episodeSearch)
                                 .animeLocalFind(paneActive, episodeSearch, catalogue.size > 1, ::startEpisodeSearch, ::closeEpisodeSearch)) {
+                                val episodeFinder = remember(subject.id) { DesktopSearchFocus() }
                                 fun activateEpisode(episode: AnimeEpisode, sources: Boolean, shown: EpisodeSelection) {
                                     val latest = controller.state.value
                                     if (!ownsWork() || !interactive || target != detailTab || statusPresent || discussionChecksPresent ||
@@ -1163,7 +1176,7 @@ internal fun AnimeDetailPane(
                                             onOpenMatch = if (match != null && matchSelection != null)
                                                 ({ activateEpisode(match, false, matchSelection) }) else null,
                                             submitSingleMatch = true,
-                                            acceptNumpadEnter = true)
+                                            acceptNumpadEnter = true, paneFocus = episodeFinder)
                                         if (search.isNotEmpty() && episodeIndex != null &&
                                             sectionWidth >= 352.dp * fontScale) AnimeQuietLabel("${episodes.size} 集")
                                         DetailAction(Icons.Outlined.Close, "收起集数查找", enabled = paneActive,
@@ -1345,7 +1358,8 @@ internal fun AnimeDetailPane(
                                             if (showRanges && !scrollRanges) {
                                                 AnimeEpisodeRanges(episodes, columns, position, prefix, paneActive, horizontal)
                                             }
-                                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                            AnimeFindResultsBox(episodeFinder, paneActive && episodeSearch,
+                                                Modifier.weight(1f).fillMaxWidth()) {
                                                 LazyColumn(Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(paneActive),
                                                     state = position, userScrollEnabled = paneActive,
                                                     contentPadding = PaddingValues(start = horizontal, end = horizontal, top = 4.dp, bottom = listEnd),
@@ -1633,6 +1647,9 @@ private fun LazyListScope.nativeMetadataPicker(
     query: String,
     reviewedId: String?,
     unlink: Boolean,
+    input: AnimeSearchInput,
+    position: LazyListState,
+    scope: CoroutineScope,
     onQueryChange: (String) -> Unit,
     onSearch: () -> Unit,
     onReview: (String) -> Unit,
@@ -1645,6 +1662,10 @@ private fun LazyListScope.nativeMetadataPicker(
     automaticError: String?,
     onRetryAutomatic: (() -> Unit)?,
 ) {
+    val editing = search != null && query.trim().take(160) != search.query
+    val showCandidates = search != null && !unlink && !editing
+    // Only this field and its contiguous candidate rows belong to the metadata picker.
+    val fieldIndex = when { forComments -> 0; forRelated -> 2; else -> 1 }
     item(key = "native-metadata") {
         if (automaticPending && search == null && linked == null) {
             AnimeDetailStatus(when {
@@ -1683,7 +1704,7 @@ private fun LazyListScope.nativeMetadataPicker(
             if (search == null && automaticError != null)
                 AnimeDiscoveryInlineStatus(automaticError, retry = onRetryAutomatic.takeIf { active })
             if (search == null && remember { query.isBlank() })
-                AnimeTextField(query, onQueryChange, "全名或原名", enabled = active)
+                AnimeSearchField(query, onQueryChange, "全名或原名", enabled = active, input = input, onSubmit = onSearch)
             if (search != null) {
                 val editable = active && !search.saving
                 if (unlink && linked != null) {
@@ -1693,10 +1714,17 @@ private fun LazyListScope.nativeMetadataPicker(
                         MotionButton(onClick = { onSave(null) }, enabled = editable) { Text("解除关联") }
                     }
                 } else {
-                    AnimeTextField(query, onQueryChange, "全名或原名", enabled = editable,
-                        onSubmit = { if (editable && query.isNotBlank()) onSearch() })
+                    AnimeSearchField(query, onQueryChange, "全名或原名", enabled = editable, input = input,
+                        onSubmit = onSearch, revealResults = if (showCandidates && search.candidates.isNotEmpty()) ({
+                            scope.launch {
+                                position.scrollToItem(fieldIndex + 1)
+                                input.results.requestSearchFocus { editable && !input.composing }
+                            }
+                        }) else null)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MotionTextButton(onClick = onSearch, enabled = editable && query.isNotBlank()) { Text("搜索 Bangumi") }
+                        MotionTextButton(onClick = onSearch, enabled = editable && query.isNotBlank() && !input.composing) {
+                            Text("搜索 Bangumi")
+                        }
                         if (linked != null) MotionTextButton(onClick = { onRequestUnlink(true) }, enabled = editable) {
                             Text("解除关联")
                         }
@@ -1704,6 +1732,9 @@ private fun LazyListScope.nativeMetadataPicker(
                 }
                 when {
                     search.saving -> AnimeDetailStatus("正在保存资料关联", Icons.Outlined.Info, loading = true)
+                    editing && !unlink -> MotionTextButton(onClick = { onQueryChange(search.query) }, enabled = editable) {
+                        Text("返回「${search.query}」的结果", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     search.loading -> AnimeDetailStatus("正在查找 ${search.query}", Icons.Outlined.Search, loading = true)
                     search.error != null -> AnimeDetailStatus("资料操作未完成", Icons.Outlined.Info, detail = search.error)
                     !unlink && search.candidates.isEmpty() -> AnimeQuietLabel("未找到 ${search.query} 的资料，可用原名或加上季度再搜索。")
@@ -1712,10 +1743,15 @@ private fun LazyListScope.nativeMetadataPicker(
             }
         }
     }
-    if (search != null && !unlink) items(search.candidates, key = { "metadata:${it.id}" }) { candidate ->
+    if (search != null && showCandidates) items(search.candidates, key = { "metadata:${it.id}" }) { candidate ->
         val reviewed = candidate.id == reviewedId
-        val enabled = active && !search.saving
-        Column(Modifier.motionInputGate(enabled)) {
+        val enabled = active && !search.saving && !input.composing
+        Column(Modifier.motionInputGate(enabled).animeSearchResults(input, enabled) {
+            scope.launch {
+                position.scrollToItem(fieldIndex)
+                input.field.requestSearchFocus { enabled }
+            }
+        }) {
             AnimeSubjectRow(candidate, subtitle = listOfNotNull(
                 candidate.year?.toString(), candidate.episodeCount?.let { "$it 集" },
                 "#${candidate.id.substringAfter(':')}",

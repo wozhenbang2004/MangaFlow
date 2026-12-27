@@ -117,7 +117,6 @@ import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Leaderboard
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.FileDownload
-import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Close
@@ -2053,6 +2052,14 @@ private fun MangaFlowContent(
     var measuredDrawerWidth by remember { mutableFloatStateOf(0f) }
     var drawerSheet by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val drawerWidthPx = measuredDrawerWidth.takeIf { it > 0f } ?: with(density) { drawerWidth.toPx() }
+    // Both ends of a swipe read the drawer position in their draw phase only.
+    val navigationFold = remember(drawer, drawerWidthPx, motion) {
+        derivedStateOf {
+            val offset = drawer.currentOffset
+            if (!motion || !offset.isFinite() || drawerWidthPx <= 0f) 0f
+            else (1f + offset / drawerWidthPx).coerceIn(0f, 1f)
+        }
+    }
     LaunchedEffect(desktopNavigationVisible) {
         if (desktopNavigationVisible) drawer.snapTo(DrawerValue.Closed)
     }
@@ -2590,14 +2597,7 @@ private fun MangaFlowContent(
                             Row(Modifier.fillMaxWidth().sceneArrival(drawerScene, 0, 6.dp)
                                 .padding(start = if (compactLandscape) 8.dp else 12.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
-                                val fold = remember(drawer, drawerWidthPx, motion) {
-                                    derivedStateOf {
-                                        val offset = drawer.currentOffset
-                                        if (!motion || !offset.isFinite() || drawerWidthPx <= 0f) 0f
-                                        else (1f + offset / drawerWidthPx).coerceIn(0f, 1f)
-                                    }
-                                }
-                                KayoMark(LocalPlatformAccessibilityPreferences.current.increaseContrast, unfold = fold)
+                                KayoMark(LocalPlatformAccessibilityPreferences.current.increaseContrast, unfold = navigationFold)
                                 Spacer(Modifier.width(8.dp))
                                 Text(APP_DISPLAY_NAME, Modifier.weight(1f).semantics { heading() },
                                     style = MaterialTheme.typography.titleLarge, letterSpacing = (-.5f).sp,
@@ -3254,9 +3254,10 @@ private fun MangaFlowContent(
                                 if (!desktopNavigationVisible && exteriorNavigationHost == null) Box {
                                     val showUpdate = hasUpdate && current.section != Section.SETTINGS
                                     val description = if (showUpdate) "打开导航，${updateOffer?.description.orEmpty()}" else "打开导航"
-                                    MotionIconButton(modifier = Modifier.size(44.dp).focusRequester(toolsFocus),
+                                    MotionIconButton(modifier = Modifier.size(44.dp).focusRequester(toolsFocus)
+                                        .semantics { contentDescription = description },
                                         tooltip = description, onClick = openNavigation) {
-                                        Icon(Icons.Outlined.Menu, description, Modifier.size(22.dp))
+                                        KayoMark(LocalPlatformAccessibilityPreferences.current.increaseContrast, navigationFold)
                                     }
                                     if (showUpdate) Box(
                                         Modifier.align(Alignment.TopEnd).padding(8.dp).size(5.dp)

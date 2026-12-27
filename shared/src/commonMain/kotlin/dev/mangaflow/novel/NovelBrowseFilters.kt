@@ -26,6 +26,7 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 internal enum class NovelLibraryChoice(val label: String) {
@@ -48,17 +49,20 @@ internal data class NovelBrowseFilter(
         sources.label.takeIf { sources != NovelSourceCount.ANY }, author.takeIf { it.isNotBlank() }?.let { "作者 · $it" })
         .joinToString("  ·  ")
 
-    fun accepts(group: List<NovelBook>, reading: NovelBrowseReading?): Boolean {
+    // A paragraph adjustment does not change membership of the resumable shelf.
+    fun eligible(reading: NovelBrowseReading?): Set<NovelBookKey>? = when (library) {
+        NovelLibraryChoice.ANY -> null
+        NovelLibraryChoice.RESUME -> reading?.positions?.keys.orEmpty()
+        NovelLibraryChoice.SAVED -> reading?.saved.orEmpty()
+    }
+
+    fun accepts(group: List<NovelBook>, eligible: Set<NovelBookKey>?): Boolean {
         // NovelCatalogue permits at most one edition per source in a row.
         if (sources == NovelSourceCount.SINGLE && group.size != 1 ||
             sources == NovelSourceCount.MULTIPLE && group.size < 2) return false
-        return group.any { book ->
-            (author.isEmpty() || book.author.contains(author, ignoreCase = true)) && when (library) {
-                NovelLibraryChoice.ANY -> true
-                NovelLibraryChoice.RESUME -> reading?.positions?.containsKey(book.key) == true
-                NovelLibraryChoice.SAVED -> reading?.saved?.contains(book.key) == true
-            }
-        }
+        if (author.isEmpty() && eligible == null) return true
+        return group.any { book -> (eligible == null || book.key in eligible) &&
+            (author.isEmpty() || book.author.contains(author, ignoreCase = true)) }
     }
 }
 
@@ -83,18 +87,24 @@ internal fun rememberNovelBrowseView(
     val rows = state.groups
     if (!filter.applied || rows.isEmpty()) return remember(state, filter) { NovelBrowseView(state, rows.size, filter) }
     val reading = LocalNovelBrowseReading.current.takeIf { filter.needsLibrary }
+    val eligible = filter.eligible(reading)
     val unavailable = filter.needsLibrary && (readUnavailable || reading == null)
     val waiting = filter.needsLibrary && !libraryReady
     // Never retain clickable rows from a former query, login or route while filtering a long visit.
-    var matches by remember(rows, filter, reading, unavailable, waiting) {
+    var matches by remember(rows, filter, eligible, unavailable, waiting) {
         mutableStateOf<List<List<NovelBook>>?>(when {
             unavailable -> emptyList()
             waiting || rows.size > 300 -> null
-            else -> rows.filter { filter.accepts(it, reading) }
+            else -> rows.filter { filter.accepts(it, eligible) }
         })
     }
-    if (matches == null && !waiting) LaunchedEffect(rows, filter, reading) {
-        matches = withContext(Dispatchers.Default) { rows.filter { filter.accepts(it, reading) } }
+    if (matches == null && !waiting) LaunchedEffect(rows, filter, eligible) {
+        matches = withContext(Dispatchers.Default) {
+            rows.filterIndexed { index, group ->
+                if (index % 128 == 0) ensureActive()
+                filter.accepts(group, eligible)
+            }
+        }
     }
     // Filtering does not request extra pages, even if it shrinks a scrolling viewport to one row.
     return remember(state, matches, filter, unavailable) {
@@ -142,12 +152,19 @@ internal fun NovelBrowseFilterSheet(
     var draft by rememberNovelBrowseFilter(initial)
     val choice = draft.copy(author = draft.author.trim())
     val reading = LocalNovelBrowseReading.current
+    val eligible = choice.eligible(reading)
     val valid = !choice.needsLibrary || recordsReady && reading != null
-    var count by remember(rows, choice, reading, valid) { mutableStateOf<Int?>(null) }
-    LaunchedEffect(rows, choice, reading, valid) {
+    var count by remember(rows, choice, eligible, valid) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(rows, choice, eligible, valid) {
         if (!valid) return@LaunchedEffect
         if (choice.author.isNotEmpty()) delay(120)
-        count = withContext(Dispatchers.Default) { rows.count { choice.accepts(it, reading) } }
+        count = withContext(Dispatchers.Default) {
+            var index = 0
+            rows.count { group ->
+                if (index++ % 128 == 0) ensureActive()
+                choice.accepts(group, eligible)
+            }
+        }
     }
     MotionBottomSheet(onDismissRequest = onDismiss, backdrop = backdrop) { dismiss ->
         NovelSheetHeading("筛选已载入作品", dismiss)

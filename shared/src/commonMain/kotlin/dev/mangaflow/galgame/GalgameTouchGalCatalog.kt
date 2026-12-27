@@ -16,9 +16,12 @@ import dev.mangaflow.platform.storage.readSecret
 import dev.mangaflow.platform.storage.writeSecret
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private val touchGalSession = kotlinx.coroutines.flow.MutableStateFlow(Any())
+private val touchGalCredentials = Mutex()
 internal val touchGalSessionChanges: kotlinx.coroutines.flow.StateFlow<Any> get() = touchGalSession
 
 private const val TOUCHGAL_SOURCE = "galgame-touchgal"
@@ -39,28 +42,35 @@ internal suspend fun hasGalTouchGalToken(context: PlatformContext): Boolean = re
 internal suspend fun saveGalTouchGalToken(context: PlatformContext, token: String) {
     require(isGalTouchGalToken(token)) { "请输入有效格式的 TouchGal API Token。" }
     withContext(Dispatchers.IO) {
-        writeSecret(context, TOUCHGAL_SECRET, token)
-        touchGalSession.value = Any()
+        touchGalCredentials.withLock {
+            writeSecret(context, TOUCHGAL_SECRET, token)
+            touchGalSession.value = Any()
+        }
     }
 }
 
 internal suspend fun clearGalTouchGalToken(context: PlatformContext) = withContext(Dispatchers.IO) {
-    deleteSecret(context, TOUCHGAL_SECRET)
-    touchGalSession.value = Any()
+    touchGalCredentials.withLock {
+        deleteSecret(context, TOUCHGAL_SECRET)
+        touchGalSession.value = Any()
+    }
 }
 
-private suspend fun readGalTouchGalToken(context: PlatformContext): String? = withContext(Dispatchers.IO) {
-    readSecret(context, TOUCHGAL_SECRET)?.takeIf(::isGalTouchGalToken)
+private suspend fun readGalTouchGalToken(context: PlatformContext, owner: Any? = null): String? = withContext(Dispatchers.IO) {
+    touchGalCredentials.withLock {
+        if (owner != null && owner !== touchGalSession.value) return@withLock null
+        readSecret(context, TOUCHGAL_SECRET)?.takeIf(::isGalTouchGalToken)
+    }
 }
 
 // Public business endpoints documented by developer.touchgal.com; empty queries have no catalog endpoint.
-internal suspend fun browseGalTouchGal(context: PlatformContext, query: String): List<GalOnlineGame> {
+internal suspend fun browseGalTouchGal(context: PlatformContext, query: String, owner: Any): List<GalOnlineGame> {
     val keyword = query.trim()
     val letters = keyword.count { it.code !in 0xdc00..0xdfff }
     if (letters !in 3..100) return emptyList()
     val url = touchGalApi.newBuilder().addPathSegment("search").addQueryParameter("keyword", keyword)
         .addQueryParameter("limit", "24").addQueryParameter("allowNsfw", "false").build()
-    val data = readTouchGal(context, url, AnimeSourceStage.SEARCH)
+    val data = readTouchGal(context, url, AnimeSourceStage.SEARCH, owner)
     val rows = data.optJSONArray("items") ?: error("TouchGal 没有返回搜索列表。")
     return withContext(Dispatchers.Default) {
         rows.objects().mapNotNull(::touchGalGame).distinctBy(GalOnlineGame::key).take(24)
@@ -214,8 +224,10 @@ private fun touchGalText(raw: String, limit: Int): String = raw.take(16_384).tak
 
 internal class GalTouchGalAccessDenied(message: String) : IllegalStateException(message)
 
-private suspend fun readTouchGal(context: PlatformContext, url: HttpUrl, stage: AnimeSourceStage): JSONObject {
-    val token = readGalTouchGalToken(context) ?: throw GalTouchGalAccessDenied("请先在来源设置中保存 TouchGal API Token。")
+private suspend fun readTouchGal(
+    context: PlatformContext, url: HttpUrl, stage: AnimeSourceStage, owner: Any = touchGalSession.value,
+): JSONObject {
+    val token = readGalTouchGalToken(context, owner) ?: throw GalTouchGalAccessDenied("请先在来源设置中保存 TouchGal API Token。")
     return withGalCatalogHttp(context, TOUCHGAL_SOURCE) { http ->
         val response = try {
             http.json(url, stage, token = token, sameOriginRedirects = true)
@@ -226,7 +238,7 @@ private suspend fun readTouchGal(context: PlatformContext, url: HttpUrl, stage: 
                 else -> throw failure
             }
         }
-        check(readGalTouchGalToken(context) == token) { "TouchGal 凭据已更新，请重新加载。" }
+        check(readGalTouchGalToken(context, owner) == token) { "TouchGal 凭据已更新，请重新加载。" }
         check(response.optBoolean("success")) { "TouchGal 没有返回有效数据。" }
         response.optJSONObject("data") ?: error("TouchGal 没有返回有效数据。")
     }

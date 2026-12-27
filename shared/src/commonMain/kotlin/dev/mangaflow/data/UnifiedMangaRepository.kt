@@ -600,7 +600,18 @@ class UnifiedMangaRepository(
     suspend fun searchAll(query: String, pages: Map<String, Int>? = null, forceRefresh: Boolean = false,
         target: SearchTarget = SearchTarget.TITLE, selectedTags: List<MangaTag> = emptyList(),
         revalidateThrough: Int = 0, titleVariants: Map<String, Int> = emptyMap(),
-        onUpdate: (FederatedSearchPage) -> Unit = {}): FederatedSearchPage = withContext(Dispatchers.IO) {
+        onUpdate: (FederatedSearchPage) -> Unit = {}): FederatedSearchPage {
+        val window = FederatedSearchWindow(0, 0, "", pages?.keys)
+        return try {
+            searchAllWithRetries(window, query, pages, forceRefresh, target, selectedTags,
+                revalidateThrough, titleVariants, onUpdate)
+        } finally { window.close() }
+    }
+
+    internal suspend fun searchAllWithRetries(window: FederatedSearchWindow, query: String, pages: Map<String, Int>?,
+        forceRefresh: Boolean, target: SearchTarget, selectedTags: List<MangaTag>,
+        revalidateThrough: Int, titleVariants: Map<String, Int>,
+        onUpdate: (FederatedSearchPage) -> Unit): FederatedSearchPage = withContext(Dispatchers.IO) {
         if (target == SearchTarget.TRANSLATION_GROUP)
             throw SourceException("汉化组仅支持拷贝专用检索。")
         val text = query.trim()
@@ -621,81 +632,112 @@ class UnifiedMangaRepository(
             states[id] = FederatedSearchSource(id, infos[id]?.name ?: sourceDisplayName(id), loading = true)
         }
         val hits = LinkedHashMap<Pair<String, String>, Manga>()
-        val updateLock = Mutex()
-        var lastRound = 0
-        fun snapshot() = FederatedSearchPage(hits.values.toList(), states.toMap(), lastRound)
+        val rounds = mutableMapOf<String, Int>()
+        fun snapshot() = FederatedSearchPage(hits.values.toList(), states.toMap(), rounds.values.maxOrNull() ?: 0)
         ensureEligibility(eligibility)
         onUpdate(snapshot())
         // Unicode folding/transliteration are query work, not per-adapter work.
         val title = if (target == SearchTarget.TITLE && tags.isEmpty())
             TitleQuery(text) else null
         // Different sources start independently; each adapter retains its own request limits.
-        supervisorScope {
-            requested.map { (sourceId, initialPage) -> async {
-                var page = initialPage
-                // Belongs to this search, never to a mutable repository-wide last request.
-                var variant = if (initialPage > 0) titleVariants[sourceId] ?: 0 else 0
-                var round = 0
-                val found = LinkedHashMap<Pair<String, String>, Manga>()
-                val state = try {
-                    require(sourceId in infos && !infos.getValue(sourceId).adult) {
-                        "普通漫画检索禁止访问成人来源。"
-                    }
-                    require(page >= 0) { "搜索分页无效。" }
-                    // Each provider follows only its own cursor. A slow first page on one
-                    // site must not stall the next page of every other site.
-                    var next: Int?
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        ensureEligibility(eligibility, sourceId)
-                        val cursor = page
-                        val result = withTimeout(15_000L) {
-                            if (title != null) {
-                                if (cursor == 0) firstTitlePage(sourceId, title, forceRefresh) { variant = it }
-                                else searchSource(sourceId, title.terms.getOrNull(variant)
-                                    ?: throw SourceException("搜索条件已变化，请重新搜索。"),
-                                    cursor, forceRefresh = forceRefresh, adult = false)
-                            } else listing(SearchKey(sourceId, text, cursor, adult = false, target = target, tags = tags)) {
-                                searchSourceFields(sourceId, text, cursor, target, tags)
+        kotlinx.coroutines.coroutineScope {
+            var running = 0
+            fun start(sourceId: String, initialPage: Int, refresh: Boolean, attempt: Int = 0) {
+                running++
+                launch {
+                    var page = initialPage
+                    // Belongs to this search, never to a mutable repository-wide last request.
+                    var variant = if (initialPage > 0) titleVariants[sourceId] ?: 0 else 0
+                    var round = 0
+                    val found = LinkedHashMap<Pair<String, String>, Manga>()
+                    val state = try {
+                        require(sourceId in infos && !infos.getValue(sourceId).adult) {
+                            "普通漫画检索禁止访问成人来源。"
+                        }
+                        require(page >= 0) { "搜索分页无效。" }
+                        // Each provider follows only its own cursor. A slow first page on one
+                        // site must not stall the next page of every other site.
+                        var next: Int?
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            ensureEligibility(eligibility, sourceId)
+                            val cursor = page
+                            val result = withTimeout(15_000L) {
+                                if (title != null) {
+                                    if (cursor == 0) firstTitlePage(sourceId, title, refresh) { variant = it }
+                                    else searchSource(sourceId, title.terms.getOrNull(variant)
+                                        ?: throw SourceException("搜索条件已变化，请重新搜索。"),
+                                        cursor, forceRefresh = refresh, adult = false)
+                                } else listing(SearchKey(sourceId, text, cursor, adult = false, target = target, tags = tags)) {
+                                    searchSourceFields(sourceId, text, cursor, target, tags)
+                                }
                             }
+                            next = if (result.hasMore) result.nextPage ?: (cursor + 1) else null
+                            require(next == null || next > cursor) { "该来源没有返回有效的下一页。" }
+                            val batch = result.items.associateBy(::federatedMangaIdentity)
+                            require(batch.all { (key, work) -> key.first == sourceId && work.sourceId == sourceId }) {
+                                "作品与当前来源不一致。"
+                            }
+                            found.putAll(batch)
+                            if (next == null || round >= revalidateThrough) break
+                            page = next
+                            round++
                         }
-                        next = if (result.hasMore) result.nextPage ?: (cursor + 1) else null
-                        require(next == null || next > cursor) { "该来源没有返回有效的下一页。" }
-                        val batch = result.items.associateBy(::federatedMangaIdentity)
-                        require(batch.all { (key, work) -> key.first == sourceId && work.sourceId == sourceId }) {
-                            "作品与当前来源不一致。"
-                        }
-                        found.putAll(batch)
-                        if (next == null || round >= revalidateThrough) break
-                        page = next
-                        round++
+                        FederatedSearchSource(sourceId, infos.getValue(sourceId).name,
+                            hasMore = next != null, nextPage = next, titleVariant = variant)
+                    } catch (cancel: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        FederatedSearchSource(sourceId, infos[sourceId]?.name ?: sourceDisplayName(sourceId),
+                            error = if (cancel is kotlinx.coroutines.TimeoutCancellationException) "该来源搜索超时，请重试。"
+                                else "该来源搜索已中断，请重试。", failedPage = page,
+                            titleVariant = variant, replayRange = revalidateThrough > 0)
+                    } catch (failure: Exception) {
+                        FederatedSearchSource(sourceId, infos[sourceId]?.name ?: sourceDisplayName(sourceId),
+                            error = if (failure is MissingCopySearchTag) "拷贝未收录所选标签，请调整标签或查看其他来源。"
+                                else searchFailureMessage(failure), failedPage = page,
+                            titleVariant = variant, replayRange = revalidateThrough > 0)
                     }
-                    FederatedSearchSource(sourceId, infos.getValue(sourceId).name,
-                        hasMore = next != null, nextPage = next, titleVariant = variant)
-                } catch (cancel: CancellationException) {
                     currentCoroutineContext().ensureActive()
-                    FederatedSearchSource(sourceId, infos[sourceId]?.name ?: sourceDisplayName(sourceId),
-                        error = if (cancel is kotlinx.coroutines.TimeoutCancellationException) "该来源搜索超时，请重试。"
-                            else "该来源搜索已中断，请重试。", failedPage = page,
-                        titleVariant = variant, replayRange = revalidateThrough > 0)
-                } catch (failure: Exception) {
-                    FederatedSearchSource(sourceId, infos[sourceId]?.name ?: sourceDisplayName(sourceId),
-                        error = if (failure is MissingCopySearchTag) "拷贝未收录所选标签，请调整标签或查看其他来源。"
-                            else searchFailureMessage(failure), failedPage = page,
-                        titleVariant = variant, replayRange = revalidateThrough > 0)
+                    window.events.send(FederatedSearchWindow.Event.Finished(state.copy(retryAttempt = attempt), found, round))
                 }
-                currentCoroutineContext().ensureActive()
-                updateLock.withLock {
-                    ensureEligibility(eligibility, sourceId)
-                    lastRound = maxOf(lastRound, round)
-                    hits.putAll(found)
-                    states[sourceId] = state
-                    onUpdate(snapshot())
+            }
+            requested.forEach { (id, page) -> start(id, page, forceRefresh) }
+            // Status, hits and retries share one collector. Other sources retain their cursor,
+            // page order and in-flight work when a failed source starts again.
+            while (running > 0 || !window.closeIfIdle()) {
+                when (val event = window.events.receive()) {
+                    is FederatedSearchWindow.Event.Finished -> {
+                        running--
+                        val id = event.source.sourceId
+                        ensureEligibility(eligibility, id)
+                        rounds[id] = event.round
+                        hits.putAll(event.hits)
+                        states[id] = event.source
+                        // Never publish idle before closing the retry gate. A queued retry
+                        // must not be superseded by automatic pagination.
+                        if (running > 0) onUpdate(snapshot())
+                    }
+                    is FederatedSearchWindow.Event.Retry -> {
+                        val previous = event.failure
+                        val id = previous.sourceId
+                        val initial = requested[id]
+                        if (states[id] === previous && previous.error != null && !previous.loading && initial != null) {
+                            ensureEligibility(eligibility, id)
+                            // Rebuild this exact range, including the original title spelling
+                            // and cursor on a failed append. Never mix two partial replays.
+                            hits.keys.removeAll { it.first == id }
+                            rounds.remove(id)
+                            states[id] = previous.copy(loading = true, error = null, failedPage = null)
+                            onUpdate(snapshot())
+                            start(id, initial, refresh = true, attempt = previous.retryAttempt + 1)
+                        }
+                        window.consumed(id)
+                    }
                 }
-            } }.forEach { it.await() }
+            }
         }
         ensureEligibility(eligibility)
-        snapshot()
+        snapshot().also { if (requested.isNotEmpty()) onUpdate(it) }
     }
 
     private suspend fun searchSourceFields(sourceId: String, query: String, page: Int,

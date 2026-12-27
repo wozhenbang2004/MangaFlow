@@ -16,6 +16,8 @@ data class FederatedSearchSource(
     val titleVariant: Int = 0,
     /** An interrupted refresh of a retained range must be replayed as one unit. */
     val replayRange: Boolean = false,
+    /** Distinguish identical errors even if the intervening loading state was conflated. */
+    val retryAttempt: Int = 0,
 )
 
 data class FederatedSearchPage(

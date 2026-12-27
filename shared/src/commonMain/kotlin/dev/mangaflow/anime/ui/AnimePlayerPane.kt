@@ -2707,6 +2707,7 @@ private fun AnimePlayerEpisodes(
     var lastScrolledEpisodeId by rememberSaveable(subjectId) { mutableStateOf<String?>(null) }
     val catalogueScroll = rememberLazyGridState()
     val resultScroll = rememberLazyGridState()
+    val episodeFinder = remember { DesktopSearchFocus() }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val usingKeys = rememberKeyboardNavigation()
@@ -2881,7 +2882,7 @@ private fun AnimePlayerEpisodes(
                         openMatchKey = match, acceptNumpadEnter = true, submitSingleMatch = true,
                         showKeyboardOnOpen = platformKind == PlatformKind.ANDROID,
                         showFindShortcut = !narrow, subject = "剧集",
-                        placeholder = if (narrow) "集号或标题" else "搜索全部剧集")
+                        placeholder = if (narrow) "集号或标题" else "搜索全部剧集", paneFocus = episodeFinder)
                     if (!narrow) Text(count, style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 } else if (watchFilter == 0) AnimeEpisodeCount(selected, completed, Modifier.weight(1f))
@@ -2917,7 +2918,7 @@ private fun AnimePlayerEpisodes(
                 }
             }
             if (!scrollFilters) filters()
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            AnimeFindResultsBox(episodeFinder, active && searchVisible, Modifier.weight(1f).fillMaxWidth()) {
                 LazyVerticalGrid(GridCells.Fixed(columns),
                     modifier = Modifier.fillMaxSize().dismissSearchKeyboardOnScroll(active && searchVisible),
                     state = scroll, userScrollEnabled = active,

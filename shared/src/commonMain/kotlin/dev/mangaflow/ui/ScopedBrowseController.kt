@@ -58,7 +58,7 @@ internal interface BrowseUiActions {
     )
     fun refresh()
     fun retryBrowse()
-    fun retrySearchSource(key: String, id: String)
+    fun retrySearchSource(key: String, shown: List<FederatedSearchSource>)
     fun loadMore()
     fun browseBackground(selection: BrowseState): BrowseState
 }
@@ -86,7 +86,7 @@ internal class StandardBrowseActions(private val model: MangaViewModel) : Browse
     }
     override fun refresh() { if (active) model.refresh() }
     override fun retryBrowse() { if (active) model.retryBrowse() }
-    override fun retrySearchSource(key: String, id: String) { if (active) model.retrySearchSource(key, id) }
+    override fun retrySearchSource(key: String, shown: List<FederatedSearchSource>) { if (active) model.retrySearchSource(key, shown) }
     override fun loadMore() { if (active) model.loadMore() }
     override fun browseBackground(selection: BrowseState): BrowseState = model.browseBackground(selection)
 }
@@ -471,8 +471,12 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
         val failed = state.value.searchSources.values.filter { it.error != null }.associate { it.sourceId to (it.failedPage ?: 0) }
         if (failed.isEmpty()) refresh() else startLoad(state.value, failed, force = true)
     }
-    override fun retrySearchSource(key: String, id: String) {
-        if (state.value.cacheKey == key) retrySource(id)
+    override fun retrySearchSource(key: String, shown: List<FederatedSearchSource>) {
+        val current = state.value
+        if (!active || disposed || requestJob?.isActive == true || current.cacheKey != key) return
+        val failed = shown.filter { it.error != null && !it.loading && current.searchSources[it.sourceId] == it }
+            .associate { it.sourceId to (it.failedPage ?: 0) }
+        if (failed.isNotEmpty()) startLoad(current, failed, force = true)
     }
     fun retrySource(id: String) {
         if (!active || disposed) return

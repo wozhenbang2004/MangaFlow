@@ -81,6 +81,7 @@ import dev.mangaflow.data.SourceDiscoveryStatus
 import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.data.FederatedSearchSource
 import dev.mangaflow.data.FederatedSearchPage
+import dev.mangaflow.data.FederatedSearchWindow
 import dev.mangaflow.data.FederatedSearchGrouper
 import dev.mangaflow.data.MangaGenreDirectory
 import dev.mangaflow.data.MangaTagKind
@@ -176,6 +177,8 @@ data class BrowseState(
     /** Presentation only: the existing typing debounce will recheck a cached zero. */
     val emptySearchRecheckPending: Boolean = false,
     val discoveryRevision: String? = null,
+    /** Only failed sources in this live batch. Cached failures can wait for the next batch. */
+    val liveFailures: Set<String> = emptySet(),
 ) {
     val isSearch: Boolean get() = searchTarget != SearchTarget.TITLE || query.isNotBlank() || selectedTags.isNotEmpty()
     // An empty author/group field and the TAG directory filter are not source queries.
@@ -451,6 +454,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private val messages = Channel<String>(Channel.BUFFERED)
     val events = messages.receiveAsFlow()
     private var browseJob: Job? = null
+    private var federatedWindow: FederatedSearchWindow? = null
     private var typingDelay: CompletableDeferred<Unit>? = null
     private class PreparedDiscoveryPage(val result: Deferred<MangaPage>, val matches: () -> Boolean,
         val sameSource: () -> Boolean)
@@ -1182,6 +1186,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
 
     fun loadMore() {
         val state = _browse.value
+        // An accepted tap during final grouping takes precedence over automatic paging.
+        val closing = federatedWindow
+        if (closing?.requestId == browseRequestId && closing.late.isNotEmpty()) return
         if (state.loading || state.refreshing || state.loadingMore || !state.hasMore || state.error != null) return
         if (!state.isSearch && state.discoveryRevision != discoveryRevision()) {
             refreshBrowse()
@@ -1202,10 +1209,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
 
     fun retryBrowse() = retryBrowse(null)
 
-    internal fun retrySearchSource(key: String, id: String) {
+    internal fun retrySearchSource(key: String, shown: List<FederatedSearchSource>) {
         val state = _browse.value
-        if (state.cacheKey != key || !state.isFederatedSearch || state.searchSources[id]?.error == null) return
-        retryBrowse(id)
+        if (state.cacheKey == key && state.isFederatedSearch) retryBrowse(shown)
     }
 
     private suspend fun recoverSearchSources(state: BrowseState, failed: List<FederatedSearchSource>,
@@ -1219,10 +1225,26 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
     }
 
-    private fun retryBrowse(only: String?) {
+    private fun retryBrowse(only: List<FederatedSearchSource>?) {
         val state = _browse.value
-        if (state.loading || state.refreshing || state.loadingMore) return
-        val failed = state.searchSources.values.filter { it.error != null && (only == null || only == it.sourceId) }
+        val shown = only?.associateBy { it.sourceId }
+        val batch = federatedWindow?.takeIf {
+            it.requestId == browseRequestId && it.cacheGeneration == browseCache.generation &&
+                state.isFederatedSearch && state.cacheKey == it.queryKey
+        }
+        val failed = state.searchSources.values.filter {
+            it.error != null && (shown == null || shown[it.sourceId] == it || batch?.late?.get(it.sourceId) === it)
+        }
+        if (state.loading || state.refreshing || state.loadingMore) {
+            if (batch == null) return
+            for (source in failed) {
+                if (source.sourceId !in state.liveFailures || !batch.includes(source.sourceId)) continue
+                // Projection can lag the last network event. Merge late taps into a single
+                // targeted recovery and recheck the exact failures on the UI thread.
+                if (!batch.retry(source)) batch.late[source.sourceId] = source
+            }
+            return
+        }
         if (state.isFederatedSearch && failed.isNotEmpty()) {
             val requestId = ++browseRequestId
             val generation = browseCache.generation
@@ -1413,6 +1435,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     if (current.cacheKey != state.cacheKey || requestId != browseRequestId ||
                         generation != browseCache.generation) current else {
                         current.copy(items = groupedItems, sourceMatches = groupedMatches, sourceChoiceIds = choiceIds,
+                            liveFailures = if (pending) partial.sources.filterValues { it.error != null }.keys.toSet() else emptySet(),
                             searchSources = statuses, sourceNextPages = next, hasMore = next.isNotEmpty(),
                             loading = pending && noHits,
                             refreshing = pending && !noHits && page == 0,
@@ -1425,25 +1448,38 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     }
                 }
             }
-            // Cumulative snapshots can supersede one another. Never hold the repository's
-            // publication lock across title normalization, identity grouping or UI updates.
-            coroutineScope {
-                val snapshots = Channel<FederatedSearchPage>(Channel.CONFLATED)
-                launch(Dispatchers.Default) {
-                    for (partial in snapshots) {
-                        currentCoroutineContext().ensureActive()
-                        publish(partial)
+            // A single, conflated stream owns projection. Keep the retry window attached until
+            // the last cumulative result is visible, including after network work has ended.
+            if (requestId != browseRequestId || generation != browseCache.generation) return
+            val batch = FederatedSearchWindow(requestId, generation, state.cacheKey, requestedPages?.keys)
+            federatedWindow = batch
+            try {
+                coroutineScope {
+                    val snapshots = Channel<FederatedSearchPage>(Channel.CONFLATED)
+                    launch(Dispatchers.Default) {
+                        for (partial in snapshots) {
+                            currentCoroutineContext().ensureActive()
+                            publish(partial)
+                        }
                     }
+                    try {
+                        repository.searchAllWithRetries(batch, state.searchKeyword, requestedPages, forceRefresh = forceRefresh,
+                            target = state.searchTarget, selectedTags = state.selectedTags,
+                            revalidateThrough = revalidateThrough,
+                            titleVariants = state.searchSources.mapValues { it.value.titleVariant }) { snapshots.trySend(it) }
+                    } finally { snapshots.close() }
                 }
-                try {
-                    repository.searchAll(state.searchKeyword, requestedPages, forceRefresh = forceRefresh,
-                        target = state.searchTarget, selectedTags = state.selectedTags,
-                        revalidateThrough = revalidateThrough,
-                        titleVariants = state.searchSources.mapValues { it.value.titleVariant }) { snapshots.trySend(it) }
-                } finally { snapshots.close() }
+            } finally {
+                batch.close()
+                if (federatedWindow === batch) federatedWindow = null
             }
             if (requestId != browseRequestId || generation != browseCache.generation) return
             val current = _browse.value
+            val late = batch.late.values.filter { current.searchSources[it.sourceId] === it }
+            if (late.isNotEmpty() && current.cacheKey == batch.queryKey) {
+                retryBrowse(late)
+                return
+            }
             val snapshot = BrowseSnapshot(current.cacheKey, current.items, current.page, current.hasMore, current.updatedAt,
                 sourceMatches = current.sourceMatches, sourceNextPages = current.sourceNextPages,
                 sourceChoiceIds = current.sourceChoiceIds, searchSources = current.searchSources)

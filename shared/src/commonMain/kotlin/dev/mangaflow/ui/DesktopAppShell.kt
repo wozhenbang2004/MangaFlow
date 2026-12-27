@@ -146,16 +146,17 @@ internal fun Modifier.desktopSearchPaneKey(target: (() -> Boolean)?): Modifier =
 /** F6 or down-arrow enters a visible group without a retained per-item focus map.
  * Registering the group does not request focus, including on Android touch screens. */
 @Composable
-internal fun Modifier.desktopSearchResultsGroup(enabled: Boolean): Modifier {
+internal fun Modifier.desktopSearchResultsGroup(enabled: Boolean, preferred: FocusRequester? = null): Modifier {
     if (!enabled || (platformKind != PlatformKind.DESKTOP && platformKind != PlatformKind.ANDROID)) return this
     val focus = LocalDesktopSearchFocus.current ?: return this
     val requester = remember { FocusRequester() }
+    val visible by rememberUpdatedState(preferred)
     DisposableEffect(focus, requester) {
-        val enter: () -> Boolean = { requester.requestFocus() }
+        val enter: () -> Boolean = { visible?.tryAttachedFocus() == true || requester.tryAttachedFocus() }
         focus.results = enter
         onDispose { if (focus.results === enter) focus.results = null }
     }
-    return desktopSearchPaneKey(focus.field?.let { field -> { field.requestFocus() } })
+    return desktopSearchPaneKey(focus.field?.let { field -> { field.tryAttachedFocus() } })
         .focusRequester(requester).focusGroup()
 }
 

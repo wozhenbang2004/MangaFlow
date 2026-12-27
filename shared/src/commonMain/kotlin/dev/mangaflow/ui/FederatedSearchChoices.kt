@@ -321,14 +321,17 @@ internal fun SearchProviderLine(
 /** Keep the status and recovery action reachable even when the sources outgrow the toolbar. */
 @Composable
 internal fun SearchSourceProgress(
-    search: BrowseState, backdrop: HazeState?, active: Boolean, onRetry: () -> Unit,
-    onRetrySource: (key: String, id: String) -> Unit, modifier: Modifier, wide: Boolean,
+    search: BrowseState, backdrop: HazeState?, active: Boolean,
+    onRetrySource: (key: String, shown: List<FederatedSearchSource>) -> Unit, modifier: Modifier, wide: Boolean,
 ) {
     val sources = search.searchSources.values
     if (sources.isEmpty()) return
     val finished = sources.count { !it.loading }
     val failed = sources.count { !it.loading && it.error != null }
     val busy = search.loading || search.refreshing || search.loadingMore
+    val retryable = sources.filter { !it.loading && it.error != null && (!busy || it.sourceId in search.liveFailures) }
+    val retryCount = retryable.size
+    val onRetry = { onRetrySource(search.cacheKey, retryable) }
     // The caller already scopes this control to the complete query key.
     val statusReceipt = rememberSearchReceipt(sources.size,
         if (busy || finished < sources.size || search.fromCache || search.error != null) null else finished to failed, active)
@@ -380,7 +383,7 @@ internal fun SearchSourceProgress(
             }
             CompactGlassPopover(visible = expanded && active, backdrop = backdrop, onDismiss = { expanded = false },
                 alignToStart = true, maximumWidth = 332.dp, maximumHeight = 408.dp) {
-                if (failed > 0) CompactMenuAction(Icons.Outlined.Refresh, "重试 $failed 个失败来源", enabled = !busy && active) {
+                if (retryCount > 0) CompactMenuAction(Icons.Outlined.Refresh, "重试 $retryCount 个失败来源", enabled = active) {
                     expanded = false
                     onRetry()
                 }
@@ -422,8 +425,9 @@ internal fun SearchSourceProgress(
                             count == 0 -> "无匹配"
                             else -> "$count 部"
                         }
-                        val retry: (() -> Unit)? = if (!active || busy || lane.error == null) null
-                            else ({ onRetrySource(search.cacheKey, lane.sourceId) })
+                        val retry: (() -> Unit)? = if (!active || lane.loading || lane.error == null ||
+                            busy && lane.sourceId !in search.liveFailures) null
+                            else ({ onRetrySource(search.cacheKey, listOf(lane)) })
                         SearchProviderLine(name, status, lane.error.takeUnless { lane.loading },
                             Modifier.padding(horizontal = 12.dp), onRetry = retry) {
                             ChapterSourceLogo(lane.sourceId, name, Modifier.size(17.dp), muted = lane.loading)
@@ -432,9 +436,9 @@ internal fun SearchSourceProgress(
                 }
             }
         }
-        if (wide && failed > 0 && search.items.isNotEmpty())
-            MotionTextButton(onClick = onRetry, enabled = active && !busy) {
-                Text("重试失败来源", style = MaterialTheme.typography.labelMedium)
+        if (wide && retryCount > 0 && search.items.isNotEmpty())
+            MotionTextButton(onClick = onRetry, enabled = active) {
+                Text("重试 $retryCount 个来源", style = MaterialTheme.typography.labelMedium)
             }
     }
 }

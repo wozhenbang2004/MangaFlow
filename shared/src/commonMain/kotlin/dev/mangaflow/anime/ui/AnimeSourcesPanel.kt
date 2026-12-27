@@ -66,6 +66,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.motion.*
+import kotlinx.coroutines.launch
 
 private data class EpisodeMappingDraft(val sourceId: String, val catalogKey: String, val episode: AnimeSourceEpisode)
 
@@ -154,6 +155,8 @@ internal fun AnimeSourcesPanel(
     val detailVisit = controller.relatedSourceVisit
     val submittedTerm = state.sourceSearchTerm
     var query by remember(subject?.id, detailVisit) { mutableStateOf(submittedTerm.ifBlank { subject?.title.orEmpty() }) }
+    val searchInput = remember(subject?.id, detailVisit) { AnimeSearchInput(query) }
+    val searchScope = rememberCoroutineScope()
     val editingSearch = query.trim() != submittedTerm
     var mapping by remember(subject?.id, focusEpisode?.id) { mutableStateOf<EpisodeMappingDraft?>(null) }
     var rangeReview by remember(subject?.id, focusEpisode?.id, visible) { mutableStateOf<AnimeController.EpisodeRangeReview?>(null) }
@@ -326,8 +329,15 @@ internal fun AnimeSourcesPanel(
     }
     fun ownsSearch() = visible && manageExpanded && tools == AnimeSourceTools.SEARCH && isPickerCurrent() &&
         controller.relatedSourceVisit == detailVisit && controller.state.value.sourceSearchTerm == submittedTerm
-    fun ownsResult(result: AnimeSourceResult) = ownsSearch() && query.trim() == submittedTerm &&
+    fun ownsResult(result: AnimeSourceResult) = ownsSearch() && !searchInput.composing && query.trim() == submittedTerm &&
         controller.state.value.sourceResults.any { it == result }
+    fun Modifier.sourceSearchTarget() = animeSearchResults(searchInput, visible) {
+        searchScope.launch {
+            if (!ownsSearch()) return@launch
+            (if (editingSearch) draftScroll else searchScroll).scrollToItem(0)
+            searchInput.field.requestSearchFocus { ownsSearch() }
+        }
+    }
     // A provider finishing another page should not reclassify all the other sites.
     val searchSections = if (!manageExpanded || !presenting) emptyList() else state.sourceResults.map { result ->
         key(result.providerId) {
@@ -1024,7 +1034,9 @@ internal fun AnimeSourcesPanel(
                                                         }, modifier = Modifier.heightIn(min = 48.dp)) { Text("应用 $count 集对应") }
                                                     }
                                                 }
-                                                AnimeTextField(episodeQuery, { episodeQuery = it }, "筛选来源集名或编号")
+                                                val episodeInput = remember(title.referenceKey()) { AnimeSearchInput(episodeQuery) }
+                                                AnimeSearchField(episodeQuery, { episodeQuery = it }, "筛选来源集名或编号",
+                                                    input = episodeInput)
                                                 val sourceEpisodes = selectedGroup?.let(sourceGroups::get) ?: sourceGroups.values.flatten()
                                                 val matchingEpisodes = sourceEpisodes.filter { episode ->
                                                     episodeQuery.isBlank() || episode.title.contains(episodeQuery, ignoreCase = true) ||
@@ -1034,6 +1046,7 @@ internal fun AnimeSourcesPanel(
                                                     val selected = mapping?.catalogKey == title.referenceKey() && mapping?.episode == episode
                                                     val summary = animeSourceEpisodeSummary(episode) + if (selected) " · 待应用" else ""
                                                     AnimeSourceProviderRow(sourceId, episode.title, summary,
+                                                        modifier = Modifier.animeSearchResults(episodeInput),
                                                         onClickLabel = "选择此映射",
                                                         onClick = {
                                                             rangeReview = null
@@ -1158,19 +1171,38 @@ internal fun AnimeSourcesPanel(
                             }
                         }
                         if (manageExpanded) {
+                            val results = searchSections.filter { it.hasRows || it.result.hasMore || it.result.loadingMore }
+                            val searching = searchSections.count { it.result.loading || it.result.loadingMore }
+                            val failed = searchSections.map { it.result }.filter { !it.loading && !it.loadingMore && it.error != null }
+                            val target = when {
+                                editingSearch -> 1.takeIf { submittedTerm.isNotBlank() }
+                                failed.isNotEmpty() -> if (searching > 0) 2 else 1
+                                results.isNotEmpty() -> if (searching > 0) 3 else 2
+                                else -> null
+                            }
                             item(key = "search-sources") {
                                 val focusManager = LocalFocusManager.current
                                 val keyboard = LocalSoftwareKeyboardController.current
                                 fun submit() {
-                                    if (!ownsSearch() || query.isBlank()) return
-                                    focusManager.clearFocus()
-                                    keyboard?.hide()
+                                    if (!ownsSearch() || query.isBlank() || searchInput.composing) return
+                                    if (platformKind == PlatformKind.ANDROID) {
+                                        focusManager.clearFocus()
+                                        keyboard?.hide()
+                                    }
                                     controller.searchSources(query)
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    AnimeTextField(query, { if (ownsSearch()) query = it }, "番剧原名、别名或关键词", Modifier.weight(1f),
+                                    AnimeSearchField(query, { if (ownsSearch()) query = it }, "番剧原名、别名或关键词",
+                                        Modifier.weight(1f), input = searchInput,
+                                        revealResults = if (target == null) null else ({
+                                            searchScope.launch {
+                                                if (!ownsSearch()) return@launch
+                                                (if (editingSearch) draftScroll else searchScroll).scrollToItem(target)
+                                                searchInput.results.requestSearchFocus { ownsSearch() && !searchInput.composing }
+                                            }
+                                        }),
                                         enabled = visible, showLabel = false, emptyHint = "番剧原名、别名或关键词", onSubmit = ::submit)
-                                    MotionIconButton(onClick = ::submit, enabled = visible && query.isNotBlank(),
+                                    MotionIconButton(onClick = ::submit, enabled = visible && query.isNotBlank() && !searchInput.composing,
                                         modifier = Modifier.size(48.dp), tooltip = "搜索播放来源") {
                                         Icon(Icons.Outlined.Search, "搜索来源", Modifier.size(21.dp))
                                     }
@@ -1179,7 +1211,7 @@ internal fun AnimeSourcesPanel(
                             if (editingSearch) {
                                 if (submittedTerm.isNotBlank()) item(key = "restore-source-search") {
                                     MotionTextButton(onClick = { if (ownsSearch()) query = submittedTerm },
-                                        enabled = visible, modifier = Modifier.heightIn(min = 48.dp)) {
+                                        enabled = visible, modifier = Modifier.heightIn(min = 48.dp).sourceSearchTarget()) {
                                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, Modifier.size(18.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text("返回「$submittedTerm」的结果", maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1187,7 +1219,35 @@ internal fun AnimeSourcesPanel(
                                 }
                                 return@sourceItems
                             }
-                            val results = searchSections.filter { it.hasRows || it.result.hasMore || it.result.loadingMore }
+                            val empty = searchSections.filter { !it.hasRows && !it.result.hasMore && !it.result.loading &&
+                                !it.result.loadingMore && it.result.error == null && it.result.items.isEmpty() && it.result.page > 0 }
+                            if (searching > 0) item(key = "search-progress") { AnimeQuietLabel("$searching 个来源正在搜索") }
+                            if (failed.size > 1) item(key = "search-diagnostics-toggle") {
+                                AnimeSourceDisclosure(searchDiagnosticsExpanded, "${failed.size} 个来源未完成",
+                                    modifier = Modifier.sourceSearchTarget()) {
+                                    searchDiagnosticsExpanded = !searchDiagnosticsExpanded
+                                }
+                            }
+                            if (failed.size == 1 || searchDiagnosticsExpanded) {
+                                items(failed, key = { "search-diagnostics:" + it.providerId }) { result ->
+                                    val available = controller.sourceHomes[result.providerId] != null
+                                    Column(Modifier.sourceSearchTarget(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        AnimeSectionTitle(result.name,
+                                            if (available) result.error else "请在管理片源中检查安装与启用状态。")
+                                        if (available) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            MotionTextButton(onClick = {
+                                                if (ownsResult(result)) controller.retrySourceSearch(result.providerId)
+                                            }, enabled = visible) {
+                                                val page = result.failedPage
+                                                Text(if (page != null && page > 1) "重试第 $page 页" else "重试搜索")
+                                            }
+                                            MotionTextButton(onClick = { if (ownsResult(result)) openWebsite(result.providerId) }) {
+                                                Text("打开来源网站")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             results.forEach { section ->
                                 val result = section.result
                                 val site = result.providerId
@@ -1203,7 +1263,7 @@ internal fun AnimeSourcesPanel(
                                             title.episodeCount?.let { "$it 集" },
                                             "已排除自动关联".takeIf { title.sourceId in excludedSourceIds }).joinToString(" · ")
                                         AnimeSourceProviderRow(site, title.title, detail,
-                                            modifier = previewFocus(title),
+                                            modifier = previewFocus(title).sourceSearchTarget(),
                                             onClickLabel = "核对${result.name}的目录",
                                             onClick = { if (ownsResult(result)) openPreview(title) },
                                             trailing = { Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp),
@@ -1212,21 +1272,24 @@ internal fun AnimeSourcesPanel(
                                 }
                                 candidates(section.matching)
                                 if (section.others.isNotEmpty()) item(key = "search-disclosure:$site") {
-                                    AnimeSourceDisclosure(expanded, "其他搜索结果 · ${section.others.size}") {
+                                    AnimeSourceDisclosure(expanded, "其他搜索结果 · ${section.others.size}",
+                                        modifier = Modifier.sourceSearchTarget()) {
                                         if (ownsResult(result))
                                             expandedResults = if (expanded) expandedResults - site else expandedResults + site
                                     }
                                 }
                                 if (expanded) candidates(section.others)
                                 if (result.error != null || result.hasMore) item(key = "search-more:$site") {
-                                    Column {
+                                    Column(Modifier.sourceSearchTarget()) {
                                         if (result.error != null) {
-                                            AnimeQuietLabel(result.error)
                                             MotionTextButton(onClick = {
                                                 if (ownsResult(result)) controller.retrySourceSearch(site)
-                                            }, enabled = visible && !result.loading && !result.loadingMore) { Text("重试搜索") }
+                                            }, enabled = visible && !result.loading && !result.loadingMore) {
+                                                val page = result.failedPage
+                                                Text(if (page != null && page > 1) "重试第 $page 页" else "重试搜索")
+                                            }
                                         }
-                                        if (result.hasMore) MotionTextButton(onClick = {
+                                        if (result.hasMore && result.error == null) MotionTextButton(onClick = {
                                             if (ownsResult(result)) controller.loadMoreSourceSearch(site)
                                         }, enabled = visible && !result.loading && !result.loadingMore,
                                             modifier = Modifier.heightIn(min = 44.dp)) {
@@ -1235,36 +1298,11 @@ internal fun AnimeSourcesPanel(
                                     }
                                 }
                             }
-                            val searching = searchSections.count { it.result.loading }
-                            val searchIssues = searchSections.filter { section ->
-                                val result = section.result
-                                !result.loading && !result.loadingMore && !section.hasRows && !result.hasMore &&
-                                    (result.error != null || (result.page > 0 && result.items.isEmpty()))
-                            }.map { it.result }
-                            if (searching == 0 && results.isEmpty() && searchIssues.isEmpty()) item {
+                            if (searching == 0 && results.isEmpty() && failed.isEmpty()) item {
                                 AnimeMessage("没有其他候选片源", "可更换作品原名或别名再查找。", icon = Icons.Outlined.Search)
                             }
-                            if (searching > 0) item(key = "search-progress") { AnimeQuietLabel("$searching 个来源正在搜索") }
-                            if (searchIssues.isNotEmpty()) {
-                                item(key = "search-diagnostics-toggle") {
-                                    AnimeSourceDisclosure(searchDiagnosticsExpanded, "搜索详情") {
-                                        searchDiagnosticsExpanded = !searchDiagnosticsExpanded
-                                    }
-                                }
-                                if (searchDiagnosticsExpanded) items(searchIssues, key = { "search-diagnostics:" + it.providerId }) { result ->
-                                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                        AnimeSectionTitle(result.name, result.error ?: "没有找到候选")
-                                        if (result.error != null) {
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                MotionTextButton(onClick = {
-                                                    if (ownsResult(result)) controller.retrySourceSearch(result.providerId)
-                                                }, enabled = visible) { Text("重试搜索") }
-                                                if (controller.sourceHomes[result.providerId] != null)
-                                                    MotionTextButton(onClick = { openWebsite(result.providerId) }) { Text("打开来源网站") }
-                                            }
-                                        }
-                                    }
-                                }
+                            if (empty.isNotEmpty()) item(key = "search-empty") {
+                                AnimeQuietLabel("未找到候选 · " + empty.joinToString("、") { it.result.name })
                             }
                         }
                     }
@@ -1334,7 +1372,8 @@ internal fun AnimeSourcesPanel(
                         val listState = if (manageExpanded) {
                             if (editingSearch) draftScroll else searchScroll
                         } else pageScrolls.getOrPut(tools) { LazyListState() }
-                        AnimeScrollableList(Modifier.weight(1f, fill = false), state = listState,
+                        AnimeScrollableList(Modifier.weight(1f, fill = false)
+                            .dismissSearchKeyboardOnScroll(visible && manageExpanded), state = listState,
                             contentPadding = PaddingValues(start = if (wide) 3.dp else 16.dp, end = 16.dp, top = 10.dp, bottom = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             entries()
@@ -1530,8 +1569,8 @@ private fun AnimeSourceProviderRow(sourceId: String, title: String, detail: Stri
 }
 
 @Composable
-private fun AnimeSourceDisclosure(expanded: Boolean, label: String, onClick: () -> Unit) {
-    MotionTextButton(onClick = onClick, modifier = Modifier.heightIn(min = 44.dp).semantics {
+private fun AnimeSourceDisclosure(expanded: Boolean, label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    MotionTextButton(onClick = onClick, modifier = modifier.heightIn(min = 44.dp).semantics {
         stateDescription = if (expanded) "已展开" else "已收起"
     }) {
         Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))

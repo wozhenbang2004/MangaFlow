@@ -238,7 +238,7 @@ private fun ColumnScope.DriveFolderContents(
                     else -> Icons.Outlined.Description
                 }
                 AnimePaneChoice(entry.name, false, {
-                    if (allowed() && !busy && !loading && folder.contents === listing) {
+                    if (allowed() && !busy && !loading && folder.contents === listing && folder.filters.ready) {
                         if (file.directory) navigate(DriveFolder(account, file.path, folder))
                         else if (detail != null && file.isVideo) submit {
                             val asset = withContext(Dispatchers.Default) {
@@ -252,7 +252,8 @@ private fun ColumnScope.DriveFolderContents(
                 }, icon = icon, detail = if (file.directory) null else listOfNotNull(
                     file.name.substringAfterLast('.', "").uppercase().takeIf { it.length in 1..10 },
                     entry.size?.takeIf { it >= 0L }?.let(::animeBytes),
-                ).joinToString(" · ").ifBlank { entry.type.label }, enabled = usable)
+                ).joinToString(" · ").ifBlank { entry.type.label }, enabled = usable && folder.filters.ready,
+                    modifier = Modifier.animeSearchResults(folder.filters.input, usable && folder.filters.searching))
             }
         }
     }

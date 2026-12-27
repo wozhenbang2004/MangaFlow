@@ -435,7 +435,7 @@ internal fun Modifier.animeLocalFind(
     onDismiss: () -> Unit,
 ): Modifier {
     if (platformKind != PlatformKind.DESKTOP || !active) return this
-    return onPreviewKeyEvent { event ->
+    return onKeyEvent { event ->
         when {
             event.isAltPressed || event.isMetaPressed || event.isShiftPressed -> false
             searching && event.key == Key.Escape -> {

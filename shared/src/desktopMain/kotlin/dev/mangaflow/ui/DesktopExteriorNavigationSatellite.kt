@@ -5,7 +5,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.focusable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -16,13 +15,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.ComposeDialog
 import androidx.compose.ui.awt.SwingDialog
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -89,7 +85,6 @@ private fun DesktopExteriorNavigationSatellite(
     val bounds = placement.bounds(controller.expandedBounds)
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val focus = remember { FocusRequester() }
     LaunchedEffect(hovered, controller.canHover, controller.open, controller.hoverSuppressed) {
         if (!hovered) controller.releaseHoverSuppression()
         if (hovered && controller.canHover && !controller.open && !controller.hoverSuppressed) {
@@ -141,12 +136,6 @@ private fun DesktopExteriorNavigationSatellite(
             controller.updateSatelliteBounds(dialog)
         },
     ) {
-        LaunchedEffect(controller.pinned, controller.visible) {
-            if (controller.pinned && controller.visible) {
-                withFrameNanos { }
-                focus.requestFocus()
-            }
-        }
         val manager = LocalFocusManager.current
         Box(
             Modifier.fillMaxSize().motionInputGate(controller.canActivate)
@@ -161,8 +150,7 @@ private fun DesktopExteriorNavigationSatellite(
                     }
                     if (event.type == KeyEventType.KeyDown) manager.moveFocus(direction)
                     true
-                }
-                .focusRequester(focus).focusable(controller.pinned),
+                },
             contentAlignment = AbsoluteAlignment.CenterLeft,
         ) {
             CompositionLocalProvider(

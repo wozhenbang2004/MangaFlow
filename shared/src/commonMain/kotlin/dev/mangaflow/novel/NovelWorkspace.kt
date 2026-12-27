@@ -288,6 +288,7 @@ internal fun NovelWorkspace(
     fun versionFor(id: String) = NovelSourceVersion(DownloadRoutingStore.sourceRevision(novelRouteId(id)),
         if (id == "wenku8") services.websiteAccounts.wenkuRevision.value else 0L)
     val versions = remember(services, routes, wenkuRevision) { services.online.associate { it.id to versionFor(it.id) } }
+    val searchPositions = remember(services, versions) { NovelSearchPositions() }
     val feed = if (requestQuery.isNotBlank()) NovelFeed.DISCOVER else tab.feed ?: NovelFeed.DISCOVER
     val scopeKey = NovelCatalogueKey(feed, requestQuery)
     val selectedVersions = remember(versions, feed, requestQuery.isNotBlank(), requestedSources) {
@@ -374,7 +375,7 @@ internal fun NovelWorkspace(
     val rebuilding = if (offlineReader) transfers.keys else emptySet()
     val offlineVolumes = remember(library.downloads, currentKey, rebuilding) {
         if (currentKey == null) emptyList() else library.downloads.filter {
-            it.book.key == currentKey && NovelChapterKey(currentKey, it.chapter.id) !in rebuilding
+            it.book.key == currentKey && it.downloadKey !in rebuilding
         }.offlineVolumes()
     }
     val onlineDetail = detailResult?.getOrNull() ?: directoryMemory?.detail
@@ -559,7 +560,7 @@ internal fun NovelWorkspace(
         val original = entry.observed ?: services.currentBaseline(location)
         val body = if (offlineReader) {
             checkNotNull(archive) { "离线版本已变化，请返回下载页重新选择。" }
-            services.library.downloaded(book.key, chapter.id, volume, expected = archive)
+            services.library.downloaded(NovelChapterKey(book.key, volume, chapter.id), expected = archive)
                 ?: error("本章的离线正文或插图不完整。可联网补下，阅读位置会保留。")
         } else services.read(book, chapter, volume)
         val cursor = entry.checkpoint ?: original.chapter.takeIf { entry.position == null }
@@ -625,9 +626,8 @@ internal fun NovelWorkspace(
         val latest = services.currentProgress().firstOrNull { it.book.key == key }
         if (latest == null || services.readableCheckpoints(services.library.state.value, listOf(latest)).isEmpty()) {
             problem = "这部轻小说的上次阅读位置已不可用。"
-        } else if (offered != null && (offered.book.key != key || offered.volumeId != latest.volumeId ||
-                offered.chapter.id != latest.chapter.id)) {
-            problem = "阅读记录已移至其他章节，请重新选择。"
+        } else if (offered != null && !offered.sameParagraph(latest)) {
+            problem = "上次阅读位置已变化，请重新选择。"
         } else read(latest.book, latest.volumeId, latest.chapter, checkpoint = latest)
     }
 
@@ -920,7 +920,7 @@ internal fun NovelWorkspace(
         services.downloadVolume(book, fromVolume, selected, index, volume?.copy(chapters = chapters))
     }
     val requestDownload: (NovelBook, String, NovelChapter) -> Unit = { book, fromVolume, chapter ->
-        val job = transfers[NovelChapterKey(book.key, chapter.id)]
+        val job = transfers[NovelChapterKey(book.key, fromVolume, chapter.id)]
         when {
             job == null -> queueChapters(book, fromVolume, listOf(chapter))
             job.volumeId != fromVolume -> Unit
@@ -937,7 +937,7 @@ internal fun NovelWorkspace(
             if (opened == null) {
                 val damaged = if (offlineReader && documentResult?.isFailure == true) library.damaged.firstOrNull {
                     it === target.archive && !it.chapter.locked && it.book.sourceId != services.local.id &&
-                        NovelChapterKey(it.book.key, it.chapter.id) !in transfers
+                        it.downloadKey !in transfers
                 } else null
                 val localFailure = !offlineReader && target.book.sourceId == services.local.id && documentResult?.isFailure == true
                 NovelWorkStatus(target.chapter.title, if (localFailure) repairMessage(target.book)
@@ -969,8 +969,11 @@ internal fun NovelWorkspace(
                         it.book.key == target.book.key && it.volumeId == target.volumeId && it.chapter.id == target.chapter.id
                     }.associateBy(NovelBookmark::blockIndex)
                 }
-                val downloadKey = NovelChapterKey(target.book.key, target.chapter.id)
+                val downloadKey = NovelChapterKey(target.book.key, target.volumeId, target.chapter.id)
                 val chapterJob = transfers[downloadKey]
+                val archived = remember(library.downloads, downloadKey) {
+                    library.downloads.any { it.downloadKey == downloadKey }
+                }
                 val readerReady by rememberUpdatedState(pageActive && !dialogOpen && lifecycleState.isAtLeast(Lifecycle.State.RESUMED))
                 fun ownsChapter() = readerReady && reading === target
                 key(target, opened.session) { NovelReaderPane(
@@ -1009,7 +1012,7 @@ internal fun NovelWorkspace(
                             requestDownload(target.book, target.volumeId, target.chapter)
                     },
                     canDownload = !offlineReader && target.book.sourceId != services.local.id &&
-                        library.downloads.none { it.book.key == target.book.key && it.chapter.id == target.chapter.id } &&
+                        !archived &&
                         (chapterJob == null || chapterJob.volumeId == target.volumeId && !chapterJob.isActive),
                     bookmarkedPositions = chapterMarks.keys,
                     onBookmark = { index, marked ->
@@ -1155,9 +1158,10 @@ internal fun NovelWorkspace(
                     matchedChapter = matchedChapter,
                     onDirectoryLocated = { directoryTarget = null },
                     onDownload = { chapter ->
-                        val key = NovelChapterKey(detail.book.key, chapter.id)
-                        if (volumeId != null && ownsChapter(chapter) && workTransfers[key] === services.downloads.value[key])
-                            requestDownload(detail.book, volumeId, chapter)
+                        if (volumeId != null && ownsChapter(chapter)) {
+                            val key = NovelChapterKey(detail.book.key, volumeId, chapter.id)
+                            if (workTransfers[key] === services.downloads.value[key]) requestDownload(detail.book, volumeId, chapter)
+                        }
                     },
                     onSave = { runWork("无法保存书架") {
                         services.library.setSaved(detail.book, library.saved.none { it.key == detail.book.key })
@@ -1233,6 +1237,7 @@ internal fun NovelWorkspace(
                 CompositionLocalProvider(LocalNovelBrowseReading provides quickRead) {
                     NovelBrowsePane(
                         searchHistory = searchHistory,
+                        searchPositions = searchPositions,
                         readingShelf = readingShelf, libraryReady = libraryReady,
                         readUnavailable = library.readUnavailable,
                         localSource = services.local.id to services.local.label,
@@ -1345,7 +1350,7 @@ internal fun NovelWorkspace(
                     val location = entry.location
                     val cursor = latest.progress.firstOrNull { it.location == location }
                         ?: latest.chapterProgress.firstOrNull { it.location == location }
-                    if (NovelChapterKey(entry.book.key, entry.chapter.id) in services.downloads.value ||
+                    if (entry.downloadKey in services.downloads.value ||
                         latest.downloads.none { it === entry } || latest.readUnavailable || cursor != position) {
                         problem = "离线章节或阅读位置已变化，请重新选择。"
                     } else read(entry.book, entry.volumeId, entry.chapter, origin = NovelReaderOrigin.OFFLINE,

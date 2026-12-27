@@ -56,6 +56,7 @@ import dev.mangaflow.anime.AnimeController
 import dev.mangaflow.anime.AnimeLibraryEntry
 import dev.mangaflow.anime.AnimeDiscoveryFormat
 import dev.mangaflow.anime.AnimeDiscoveryItem
+import dev.mangaflow.anime.AnimeDiscoveryProvider
 import dev.mangaflow.anime.AnimeSearchGroup
 import dev.mangaflow.anime.AnimeSourceTitle
 import dev.mangaflow.anime.AnimeSourceResult
@@ -317,6 +318,7 @@ internal fun LazyListScope.animeSearchResults(
         }
         val queryCount = if (distinguishQueries) "查询 $returned/$total" else "来源 $returned/$total"
         val progress = when {
+            pending > 0 && failureCount > 0 -> "$returned/$total · $failureCount 项失败"
             pending > 0 && search.searchLoadingMore -> "加载更多"
             pending > 0 -> queryCount
             failureCount > 0 -> if (distinguishQueries) "$failureCount 项查询可重试" else "$failureCount 个来源需重试"
@@ -326,7 +328,7 @@ internal fun LazyListScope.animeSearchResults(
         BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             // Late responses must not add a line and move the first result under a finger.
-            val compact = maxWidth < 32.dp + 276.dp * scale
+            val compact = maxWidth < 60.dp + 276.dp * scale
             val headline = when {
                 !compact -> label
                 groups.isNotEmpty() -> "${groups.size} 部"
@@ -337,8 +339,8 @@ internal fun LazyListScope.animeSearchResults(
             }
             val action = when {
                 !compact -> progress
-                pending > 0 -> "$returned/$total"
                 failureCount > 0 -> "$failureCount 项失败"
+                pending > 0 -> "$returned/$total"
                 cached -> "含缓存"
                 distinguishQueries -> "$total 项查询"
                 else -> "$total 个来源"
@@ -347,11 +349,17 @@ internal fun LazyListScope.animeSearchResults(
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     // Keep the title anchored when the last source finishes or grouping takes over.
-                    Box(Modifier.size(16.dp).searchReceipt(receipt), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(44.dp).searchReceipt(receipt), contentAlignment = Alignment.Center) {
                         when {
+                            failureCount > 0 -> {
+                                val retryLabel = "重试 $failureCount 项失败查询"
+                                MotionIconButton(onClick = { if (active) controller.retrySearch(search) },
+                                    enabled = active, modifier = Modifier.size(44.dp), tooltip = retryLabel) {
+                                    Icon(Icons.Outlined.Refresh, retryLabel, Modifier.size(20.dp), colors.error)
+                                }
+                            }
                             showSpinner -> MotionBusyIndicator(Modifier.size(14.dp), colors.onSurfaceVariant, 1.5.dp)
                             loading -> Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), colors.onSurfaceVariant)
-                            failureCount > 0 -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), colors.error)
                             else -> Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), colors.primary)
                         }
                     }
@@ -368,7 +376,7 @@ internal fun LazyListScope.animeSearchResults(
                                     if (cached) "，含缓存" else ""
                             },
                             colors = ButtonDefaults.textButtonColors(contentColor = when {
-                                failureCount > 0 && !loading -> colors.error
+                                failureCount > 0 -> colors.error
                                 pending > 0 -> colors.primary
                                 else -> colors.onSurfaceVariant
                             }),
@@ -408,7 +416,7 @@ internal fun LazyListScope.animeSearchResults(
             search.canPageSearch -> AnimeMessage("当前结果没有匹配", icon = Icons.Outlined.Search)
             search.index.fromCache -> AnimeMessage("缓存中未找到匹配的番剧", "可重新查询最新目录。", action = "重新查询",
                 icon = Icons.Outlined.Search, onAction = {
-                    if (active && controller.searchState.value.index === search.index) controller.retrySearchIndex()
+                    if (active) controller.retrySearchIndex(search)
                 })
             else -> AnimeMessage(if (matchingReference) "未找到对应番剧" else "没有匹配的番剧",
                 if (matchingReference) "已保留所选来源。试试原名或别名。" else "试试原名、别名或更短的关键词。",
@@ -504,16 +512,12 @@ internal fun LazyListScope.animeSearchResults(
                     Text("重试 $failureCount 项", style = MaterialTheme.typography.labelMedium, maxLines = 1,
                         overflow = TextOverflow.Ellipsis)
                 }
-                if (search.searchLoadingMore) Row(verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                if (search.searchLoadingMore) {
                     MotionBusyIndicator(Modifier.size(14.dp), MaterialTheme.colorScheme.onSurfaceVariant, 1.5.dp)
-                    AnimeQuietLabel("正在加载更多")
-                } else if (search.canPageSearch) MotionTextButton(
-                    onClick = {
-                        val current = controller.searchState.value
-                        if (active && current.query == search.query && current.catalogProvider == search.catalogProvider &&
-                            current.indexOnly == search.indexOnly) controller.loadMoreCatalog()
-                    },
+                    if (!search.canPageSearch) AnimeQuietLabel("正在加载更多")
+                }
+                if (search.canPageSearch) MotionTextButton(
+                    onClick = { if (active) controller.loadMoreCatalog(search) },
                     enabled = active, modifier = Modifier.heightIn(min = 48.dp),
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface)) {
                     Text(if (groups.isEmpty()) "继续查找" else "更多结果", maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -678,7 +682,9 @@ private fun animeSearchDisplaySubject(group: AnimeSearchGroup, controller: Anime
 internal fun AnimeSearchProgressSheet(
     search: AnimeUnifiedSearchState, controller: AnimeController, backdrop: HazeState, onDismiss: () -> Unit,
 ) {
-    fun currentSearch(): AnimeUnifiedSearchState? = controller.searchState.value.takeIf { current ->
+    fun currentSearch(): AnimeUnifiedSearchState? = controller.searchStateFor(
+        search.indexOnly && search.catalogProvider == AnimeDiscoveryProvider.BANGUMI
+    ).value.takeIf { current ->
         current.query == search.query && current.indexOnly == search.indexOnly && current.catalogProvider == search.catalogProvider
     }
     var filter by remember(search.query, search.indexOnly, search.catalogProvider) { mutableIntStateOf(0) }
@@ -746,7 +752,7 @@ internal fun AnimeSearchProgressSheet(
                                 restart = index.restartRequired, failedPage = index.failedPage) {
                                 if (currentSearch()?.index === index && index.error != null && !index.loading) {
                                     retried = retried + catalogueId
-                                    controller.retrySearchIndex()
+                                    controller.retrySearchIndex(search)
                                 }
                             }
                         }

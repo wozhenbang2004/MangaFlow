@@ -24,7 +24,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.storage.compareByNatural
-import dev.mangaflow.ui.ChapterSearchField
+import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
+import dev.mangaflow.ui.requestSearchFocus
 import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.CompactMenuAction
 import dev.mangaflow.ui.motion.*
@@ -60,6 +61,8 @@ internal fun AnimeLocalVideosPane(controller: AnimeController, screen: AnimeScre
     val current = queue
     val files = current?.files.orEmpty()
     val selected = controller.playingLocalQueue?.file(screen.selectedEpisodeId)?.key
+    val input = remember(current) { AnimeSearchInput(query) }
+    val filtering = files.size >= 10 || query.isNotEmpty()
     val visit = controller.relatedSourceVisit
     val actions = picker == null && scan == null
     fun apply(next: LocalAnimeQueue?, feedback: String) {
@@ -211,7 +214,8 @@ internal fun AnimeLocalVideosPane(controller: AnimeController, screen: AnimeScre
                 }
             }
         }
-        AnimeScrollableList(Modifier.weight(1f, fill = false).fillMaxWidth(), state = list,
+        AnimeScrollableList(Modifier.weight(1f, fill = false).fillMaxWidth()
+            .dismissSearchKeyboardOnScroll(actions && filtering), state = list,
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp)) {
             if (current == null) item(key = "local-intro") {
@@ -230,9 +234,16 @@ internal fun AnimeLocalVideosPane(controller: AnimeController, screen: AnimeScre
                             AnimeQuietLabel("当前视频继续播放，选择视频后启用新列表。")
                     }
                 }
-                if (files.size >= 10 || query.isNotEmpty()) item(key = "local-find") {
-                    ChapterSearchField(query, { query = it }, 0, actions, Modifier.fillMaxWidth(),
-                        placeholder = "按文件名或序号查找", subject = "视频")
+                if (filtering) item(key = "local-find") {
+                    AnimeSearchField(query, { query = it }, "按文件名或序号查找", enabled = actions,
+                        showLabel = false, directory = true, emptyHint = "按文件名或序号查找", input = input,
+                        revealResults = if (indices.isEmpty()) null else ({
+                            scanScope.launch {
+                                if (store.queue.value !== current) return@launch
+                                list.scrollToItem(2)
+                                input.results.requestSearchFocus { store.queue.value === current && actions }
+                            }
+                        }))
                 }
                 if (indices.isEmpty()) item(key = "local-empty") {
                     AnimeMessage("没有匹配的视频", action = "清除筛选", onAction = { query = "" })
@@ -243,7 +254,13 @@ internal fun AnimeLocalVideosPane(controller: AnimeController, screen: AnimeScre
                     var open by remember(current, file) { mutableStateOf(false) }
                     val playing = selected == file.key
                     val enabled = actions && !screen.resolving
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().animeSearchResults(input, filtering && enabled) {
+                        scanScope.launch {
+                            if (store.queue.value !== current) return@launch
+                            list.scrollToItem(1)
+                            input.field.requestSearchFocus { store.queue.value === current && actions }
+                        }
+                    }, verticalAlignment = Alignment.CenterVertically) {
                         LocalVideoRow(file, index, position, playing, enabled, { play(index) }, Modifier.weight(1f))
                         Box {
                             MotionIconButton({ open = true }, enabled = enabled, modifier = Modifier.size(48.dp),

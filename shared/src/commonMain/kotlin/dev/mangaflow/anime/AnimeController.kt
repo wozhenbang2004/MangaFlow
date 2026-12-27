@@ -93,6 +93,7 @@ import dev.mangaflow.experience.ExperiencePolicyStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -195,7 +196,24 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private val sources = AnimeSourceRepository(context)
     private val lineHealth = AnimeLineHealthStore(context, scope)
     private val unifiedSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder)
+    // Looking up a catalogue reference must not cancel title sources or steal their page cursors.
+    private val referenceSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder)
     internal val searchState = unifiedSearch.state
+    internal var searchReturn: AnimeSearchReturn? = null
+    internal fun searchStateFor(reference: Boolean) = if (reference) referenceSearch.state else searchState
+
+    private fun searchEngine(indexOnly: Boolean, provider: AnimeDiscoveryProvider) =
+        if (indexOnly && provider == AnimeDiscoveryProvider.BANGUMI) referenceSearch else unifiedSearch
+
+    private fun reconcileSearch() {
+        unifiedSearch.reconcile()
+        referenceSearch.reconcile()
+    }
+
+    internal fun releaseReferenceSearch() {
+        if (referenceSearch.state.value.query.isNotBlank())
+            referenceSearch.search("", indexOnly = true, provider = AnimeDiscoveryProvider.BANGUMI, resubmit = false)
+    }
     private val discovery = AnimeDiscoveryRepository(context)
     private val discoveryTags = AnimeTagDirectoryRepository(context)
     val sourceBrowse = AnimeSourceBrowseController(context, scope, sources)
@@ -1112,7 +1130,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     previousBindings = stored.bindings
                     if (stored.restoreEpoch != restoreEpoch) {
                         restoreEpoch = stored.restoreEpoch
-                        unifiedSearch.reconcile()
+                        searchReturn = null
+                        reconcileSearch()
                         pendingPlaybackSourcePreferences.clear()
                         ++detailGeneration
                         cancelPendingResume()
@@ -1224,6 +1243,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     sourceCatalogs = it.sourceCatalogs.filterNot { catalog -> catalog.title.sourceId in changed },
                     sourceResults = it.sourceResults.map { result -> if (result.providerId in changed)
                         result.copy(items = emptyList(), loading = false, loadingMore = false, hasMore = false, page = 0,
+                            failedPage = null, matchedTerm = null, overlappingPage = false,
                             error = "来源版本或启用状态已改变，请单独刷新。") else result }) }
                 if (changed.isNotEmpty()) {
                     active?.takeIf { it.option.sourceId in changed }?.interruptHealthObservation()
@@ -1244,7 +1264,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     if (preparationTarget?.option?.sourceId in changed) clearPreparation()
                     rebuildOptions()
                 }
-                unifiedSearch.reconcile()
+                reconcileSearch()
                 mutableState.value.detail?.let { startSourceAggregation(it) }
                 resolveNativeMetadata()
                 projectRoutes()
@@ -1258,7 +1278,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 resolveNativeMetadata()
                 loadDetailRelated()
                 mutableState.value.detail?.let { startSourceAggregation(it) }
-                unifiedSearch.reconcile()
+                reconcileSearch()
                 invalidatePreparation()
                 prepareDetailOpeningAddresses()
                 if (discoveryVisible && foreground) ensureDiscovery()
@@ -1289,12 +1309,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         provider: AnimeDiscoveryProvider = AnimeDiscoveryProvider.DOUBAN) {
         val keyword = query.trim()
         if (keyword.isNotEmpty() && !indexOnly) mutate { library.rememberSearch(keyword) }
-        unifiedSearch.search(keyword, indexOnly, provider)
+        searchEngine(indexOnly, provider).search(keyword, indexOnly, provider)
     }
 
     /** Restoring a submitted result or matching a catalogue reference is not a new history action. */
     internal fun searchWithoutHistory(term: String, indexOnly: Boolean, provider: AnimeDiscoveryProvider) {
-        unifiedSearch.search(term, indexOnly, provider, resubmit = false)
+        searchEngine(indexOnly, provider).search(term, indexOnly, provider, resubmit = false)
     }
 
     fun clearSearchHistory() = mutate { library.clearSearchHistory() }
@@ -1306,10 +1326,21 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     fun setDiscoveryColumns(columns: Int) = mutate { library.setDiscoveryColumns(columns) }
 
-    internal fun loadMoreCatalog() = unifiedSearch.loadMore()
-    internal fun retrySearchIndex() = unifiedSearch.retryIndex()
+    internal fun loadMoreCatalog(snapshot: AnimeUnifiedSearchState) {
+        val engine = searchEngine(snapshot.indexOnly, snapshot.catalogProvider)
+        val current = engine.state.value
+        if (current.query == snapshot.query && current.catalogProvider == snapshot.catalogProvider &&
+            current.indexOnly == snapshot.indexOnly) engine.loadMore()
+    }
+
+    internal fun retrySearchIndex(snapshot: AnimeUnifiedSearchState) {
+        val engine = searchEngine(snapshot.indexOnly, snapshot.catalogProvider)
+        if (engine.state.value.index === snapshot.index) engine.retryIndex()
+    }
+
     internal fun retrySearchProvider(sourceId: String) = unifiedSearch.retrySource(sourceId)
-    internal fun retrySearch(snapshot: AnimeUnifiedSearchState = searchState.value) = unifiedSearch.retryFailed(snapshot)
+    internal fun retrySearch(snapshot: AnimeUnifiedSearchState) =
+        searchEngine(snapshot.indexOnly, snapshot.catalogProvider).retryFailed(snapshot)
 
     internal fun newPlaybackCatalogueSearch(panelScope: CoroutineScope): AnimePlaybackCatalogueSearch =
         AnimePlaybackCatalogueSearch(
@@ -3438,10 +3469,23 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val retained = if (sameQuery) mutableState.value.sourceResults.associateBy { it.providerId } else emptyMap()
         mutableState.update { it.copy(sourceError = null, sourceSearchTerm = keyword, sourceResults =
             enabled.map { source -> retained[source.id] ?: AnimeSourceResult(source.id, source.name) }) }
-        enabled.forEach { requestSourceSearch(it.id, append = false) }
+        val retrying = enabled.any { retained[it.id]?.error != null }
+        enabled.forEach { source ->
+            val row = retained[source.id]
+            when {
+                row?.error != null -> retrySourceSearch(source.id)
+                !retrying || row == null || row.page == 0 -> requestSourceSearch(source.id, append = false)
+                else -> Unit
+            }
+        }
     }
 
-    fun retrySourceSearch(sourceId: String) = requestSourceSearch(sourceId, append = false, forceRefresh = true)
+    fun retrySourceSearch(sourceId: String) {
+        val row = mutableState.value.sourceResults.firstOrNull { it.providerId == sourceId } ?: return
+        if (row.error == null) return
+        val append = row.hasMore && row.page > 0 && row.failedPage == row.page + 1
+        requestSourceSearch(sourceId, append = append, forceRefresh = true)
+    }
     fun loadMoreSourceSearch(sourceId: String) = requestSourceSearch(sourceId, append = true)
 
     private fun requestSourceSearch(sourceId: String, append: Boolean, forceRefresh: Boolean = false) {
@@ -3451,7 +3495,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (keyword.isBlank()) return
         val existing = mutableState.value.sourceResults.firstOrNull { it.providerId == sourceId }
         val previous = existing ?: AnimeSourceResult(sourceId, provider.name)
-        if (sourceSearchJobs[sourceId]?.isActive == true || append && !previous.hasMore) return
+        if (sourceSearchJobs[sourceId]?.isActive == true || append && (!previous.hasMore ||
+                previous.page == Int.MAX_VALUE || previous.error != null && !forceRefresh)) return
         val page = if (append) previous.page + 1 else 1
         val owner = detailGeneration
         val generation = searchGeneration
@@ -3462,8 +3507,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (mutableState.value.sourceSearchTerm.isBlank() || existing == null) mutableState.update {
             it.copy(sourceSearchTerm = keyword, sourceResults = if (existing == null) it.sourceResults + previous else it.sourceResults)
         }
-        updateSourceResult(previous.copy(loading = !append, loadingMore = append, error = null))
-        sourceSearchJobs[sourceId] = scope.launch {
+        updateSourceResult(previous.copy(loading = !append, loadingMore = append, error = null, failedPage = null))
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             fun current() = generation == searchGeneration && sourceSearchRequests[sourceId] == request &&
                 currentDetail(owner, detail.subject.id) && epoch == library.state.value.restoreEpoch
             try {
@@ -3479,7 +3524,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 check(items.all { it.sourceId == sourceId }) { "来源搜索返回了不同来源的条目。" }
                 if (!current()) return@launch
                 if (!append && items.isEmpty() && previous.items.isNotEmpty()) {
-                    updateSourceResult(previous.copy(loading = false, loadingMore = false,
+                    updateSourceResult(previous.copy(loading = false, loadingMore = false, failedPage = page,
                         error = "这次没有返回条目，已保留上次结果。"))
                     return@launch
                 }
@@ -3488,14 +3533,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 updateSourceResult(AnimeSourceResult(provider.id, provider.name,
                     items = if (append) previous.items + added else items, page = page,
                     matchedTerm = matchedTerm, overlappingPage = added.isEmpty() && items.isNotEmpty(),
-                    hasMore = provider.supportsSearchPagination && items.isNotEmpty() &&
+                    hasMore = provider.supportsSearchPagination && page < Int.MAX_VALUE && items.isNotEmpty() &&
                         (added.isNotEmpty() || !previous.overlappingPage)))
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) {
-                if (current()) updateSourceResult(previous.copy(loading = false, loadingMore = false,
-                    error = failure.message ?: "这个来源暂未响应，请单独重试。"))
+            } catch (failure: Exception) {
+                if (failure is CancellationException && !isActive) throw failure
+                if (current()) updateSourceResult(previous.copy(loading = false, loadingMore = false, failedPage = page,
+                    error = animeSearchFailure(failure)))
             }
         }
+        sourceSearchJobs[sourceId] = job
+        job.start()
     }
 
     private fun updateSourceResult(result: AnimeSourceResult) = mutableState.update {

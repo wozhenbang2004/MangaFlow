@@ -36,6 +36,7 @@ data class AnimeDanmakuState(
     val searching: Boolean = false,
     val loading: Boolean = false,
     val query: String = "",
+    val episodeQuery: String = "",
     val candidates: List<AnimeDanmakuCandidate> = emptyList(),
     val selected: AnimeDanmakuCandidate? = null,
     val selectionLabel: String? = null,

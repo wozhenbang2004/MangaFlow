@@ -91,9 +91,10 @@ private fun AnimeUnifiedSearchState.currentReferences(group: AnimeSearchGroup): 
 }
 
 private fun AnimeUnifiedSearchState.currentReferences(choice: AnimeVersionChoice): List<AnimeSourceTitle> {
+    if (query != choice.query || catalogProvider != choice.catalogProvider || indexOnly != choice.indexOnly)
+        return emptyList()
     val original = currentReferences(choice.group)
-    if ((platformKind != PlatformKind.ANDROID && !windowsPlatform) || original.isEmpty() ||
-        query != choice.query || catalogProvider != choice.catalogProvider || indexOnly != choice.indexOnly) return original
+    if ((platformKind != PlatformKind.ANDROID && !windowsPlatform) || original.isEmpty()) return original
 
     // A preserved card key can belong to just one half of a split. Require all surviving native anchors.
     val subjectId = choice.group.subject?.id
@@ -323,15 +324,25 @@ private fun AnimeWorkspaceContent(
         }
     }
     val keyboardInput = rememberKeyboardNavigation()
-    var resultVisit by remember(controller) { mutableStateOf<AnimeResultVisit?>(null) }
+    var returnToSearch by rememberSaveable { mutableStateOf(false) }
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    val savedSearch = remember(controller) {
+        controller.searchReturn?.takeIf { (returnToSearch || searchExpanded) && it.visit == controller.relatedSourceVisit }
+    }
     val titleResults = rememberLazyListState()
     val referenceResults = rememberLazyListState()
-    val search by controller.searchState.collectAsStateWithLifecycle()
-    var browseCandidate by remember { mutableStateOf<AnimeSourceTitle?>(null) }
+    var browseCandidate by remember(controller) { mutableStateOf(savedSearch?.reference) }
+    fun currentSearch() = controller.searchStateFor(browseCandidate != null).value
+    val searchFlow = controller.searchStateFor(browseCandidate != null)
+    val search = key(searchFlow) { searchFlow.collectAsStateWithLifecycle() }.value
     var titleDraft by rememberSaveable {
         mutableStateOf(controller.searchState.value.takeUnless { it.indexOnly }?.query.orEmpty())
     }
-    var referenceDraft by remember { mutableStateOf("") }
+    var referenceDraft by remember(controller) { mutableStateOf(savedSearch?.referenceDraft.orEmpty()) }
+    var resultVisit by remember(controller) {
+        val restored = savedSearch?.takeIf { it.query == currentSearch().query }
+        mutableStateOf(restored?.group?.let { AnimeResultVisit(currentSearch().versionChoice(it), restored.keyboard) })
+    }
     fun currentQuery(): String = if (browseCandidate == null) titleDraft else referenceDraft
     fun updateDraft(text: String) {
         if (browseCandidate == null) titleDraft = text else referenceDraft = text
@@ -341,7 +352,24 @@ private fun AnimeWorkspaceContent(
     var tagChoicesOpen by rememberSaveable { mutableStateOf(false) }
     var consumedSearchRequest by rememberSaveable { mutableIntStateOf(0) }
     var consumedBackRequest by rememberSaveable { mutableIntStateOf(0) }
-    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    DisposableEffect(controller) {
+        controller.searchReturn = null
+        onDispose {
+            val live = currentSearch()
+            val visit = resultVisit?.takeIf { it.owns(live) }
+            controller.searchReturn = if (!searchExpanded && !returnToSearch || tagSearchMode && browseCandidate == null) null
+            else {
+                // A delayed exact hit may have moved the visible work while a different section was open.
+                val scroll = if (browseCandidate == null) titleResults else referenceResults
+                val firstKey = scroll.layoutInfo.visibleItemsInfo.firstOrNull()?.key
+                val anchor = visit?.selection?.group ?: live.groups.firstOrNull {
+                    it.key == firstKey && live.query == currentQuery().trim()
+                }
+                AnimeSearchReturn(controller.relatedSourceVisit, browseCandidate,
+                    if (browseCandidate == null) "" else referenceDraft, live.query, anchor, visit?.keyboard == true)
+            }
+        }
+    }
     // Retain the last display while the panel closes, but cancel the subscription immediately.
     // A refresh belongs to one live query and service revision, never the next opening.
     val shareIndex = controller.cloud?.index?.takeIf {
@@ -366,7 +394,6 @@ private fun AnimeWorkspaceContent(
         }
     }
     var followSearchStart by rememberSaveable { mutableStateOf(true) }
-    var returnToSearch by rememberSaveable { mutableStateOf(false) }
     var focusSearchInput by rememberSaveable { mutableStateOf(true) }
     var searchPresent by remember { mutableStateOf(false) }
     var searchForeground by remember { mutableStateOf<State<Float>?>(null) }
@@ -382,6 +409,11 @@ private fun AnimeWorkspaceContent(
     var storageDestination by remember { mutableStateOf<String?>(null) }
     var detailSearchOrigin by remember(controller) { mutableStateOf<AnimeDetailSearchOrigin?>(null) }
     var pendingSearchRestore by remember(controller) { mutableStateOf<AnimeDetailSearchOrigin?>(null) }
+    val retainingReference = browseCandidate != null || detailSearchOrigin?.candidate != null ||
+        pendingSearchRestore?.candidate != null
+    LaunchedEffect(controller, retainingReference) {
+        if (!retainingReference && browseCandidate == null) controller.releaseReferenceSearch()
+    }
     val tagSearch = tagSearchMode && browseCandidate == null
     val choosingTags = tagChoicesOpen || tagDraft.isNotBlank()
     var searchVersionChoice by remember { mutableStateOf<AnimeVersionChoice?>(null) }
@@ -629,7 +661,7 @@ private fun AnimeWorkspaceContent(
         if (next.isEmpty()) return
         val matchingReference = browseCandidate != null
         val provider = if (matchingReference) AnimeDiscoveryProvider.BANGUMI else AnimeDiscoveryProvider.DOUBAN
-        val previous = controller.searchState.value
+        val previous = currentSearch()
         if (previous.query != next || previous.indexOnly != matchingReference || previous.catalogProvider != provider) {
             followSearchStart = resultVisit == null
             (if (matchingReference) referenceResults else titleResults).requestScrollToItem(0)
@@ -701,7 +733,7 @@ private fun AnimeWorkspaceContent(
         if (route.depth == 0) {
             detailHistory.clear()
             returnToSearch = searchExpanded
-            val results = controller.searchState.value
+            val results = currentSearch()
             resultVisit = if (!searchExpanded || tagSearch || results.query != currentQuery().trim()) null else {
                 val chosen = searchGroup ?: subjectId?.let { id -> results.groups.singleOrNull { it.subject?.id == id } }
                 chosen?.let { AnimeResultVisit(results.versionChoice(it), keyboardInput()) }
@@ -742,7 +774,7 @@ private fun AnimeWorkspaceContent(
             openingSubject = previous.detail.subject
             controller.returnToVisitedDetail(previous.detail, previous.related, previous.candidates, previous.scores)
             previous.tagQuery?.let { openDetailTagSearch(previous.detail.subject.id, it) }
-            val candidates = controller.searchState.value.groups
+            val candidates = currentSearch().groups
                 .firstOrNull { returnToSearch && it.subject?.id == previous.detail.subject.id }?.sources.orEmpty()
             if (candidates.isNotEmpty()) controller.stageSearchCandidates(previous.detail.subject.id, candidates)
         } else {
@@ -754,7 +786,7 @@ private fun AnimeWorkspaceContent(
                 focusSearchInput = false
                 searchExpanded = true
                 if (!tagSearchMode || browseCandidate != null) {
-                    val current = controller.searchState.value
+                    val current = currentSearch()
                     val indexOnly = browseCandidate != null
                     val provider = if (indexOnly) AnimeDiscoveryProvider.BANGUMI else AnimeDiscoveryProvider.DOUBAN
                     val term = currentQuery().trim()
@@ -916,11 +948,13 @@ private fun AnimeWorkspaceContent(
         choice: AnimeVersionChoice? = null,
     ) {
         if (!active || !searchExpanded || !searchRouteActive) return
-        val current = controller.searchState.value
+        val current = currentSearch()
         val matchingReference = browseCandidate != null
         val provider = if (matchingReference) AnimeDiscoveryProvider.BANGUMI else AnimeDiscoveryProvider.DOUBAN
         if (tagSearchMode && !matchingReference || current.query != currentQuery().trim() ||
             current.indexOnly != matchingReference || current.catalogProvider != provider) return
+        if (choice != null && (choice.query != current.query || choice.indexOnly != current.indexOnly ||
+                choice.catalogProvider != current.catalogProvider)) return
         // The sheet dismisses asynchronously. A newly offered version may have changed cards in the meantime.
         if (choice != null && chosenVersion != null && choice.group.sources.none { it.sameSearchReference(chosenVersion) } &&
             current.currentReferences(choice).none { it.sameSearchReference(chosenVersion) }) return
@@ -929,9 +963,12 @@ private fun AnimeWorkspaceContent(
                 group.sources.any { it.sameSearchReference(chosenVersion) }
             }
             visibleGroup.subject != null -> current.groups.firstOrNull { it.subject?.id == visibleGroup.subject.id }
-            else -> current.groups.firstOrNull { it.key == visibleGroup.key && it.sources.any { source ->
-                visibleGroup.sources.any { source.sameSearchReference(it) }
-            } }
+            // Merging or splitting can transfer the old key to a different version. A native
+            // card displays its first catalogue, so resolve the tap using that exact identity.
+            else -> visibleGroup.sources.firstOrNull()?.let { displayed ->
+                current.groups.singleOrNull { group -> group.sources.any { it.sameSearchReference(displayed) } }
+                    ?.takeIf { group -> current.currentReferences(group).any { it.sameSearchReference(displayed) } }
+            }
         } ?: return
         val group = matched.copy(sources = current.currentReferences(matched))
         if (chooseVersion) {
@@ -960,7 +997,10 @@ private fun AnimeWorkspaceContent(
             }
             return
         }
-        beginDetailNavigation(searchGroup = matched)
+        // An explicitly selected version can split off a card while the detail is open.
+        // Restore the row carrying that exact version, even when the original row kept its key.
+        beginDetailNavigation(searchGroup = if (version == null) matched else
+            matched.copy(subject = null, sources = listOf(version)))
         openingSubject = subject
         openingSearch = AnimeSearchOpening(requestedGroup, primary)
         controller.openSearchGroup(requestedGroup, preferredReference = primary)
@@ -1428,6 +1468,7 @@ private fun AnimeWorkspaceContent(
             if (!playing && (route.depth == 0 && !directoryDetailOpen && !desktopSectionNavigation ||
                     searchExpanded || searchPresent)) ExpandingSearchBar(
                 expanded = searchExpanded, query = if (tagSearch) tagDraft else currentQuery(),
+                queryLimit = if (tagSearch) 80 else Int.MAX_VALUE,
                 externalTrigger = desktopSectionNavigation,
                 active = active && searchRouteActive && (!directoryDetailOpen || searchExpanded || searchPresent) &&
                     !overlayVisible, backdrop = backdrop,
@@ -1517,7 +1558,7 @@ private fun AnimeWorkspaceContent(
                 val searchPull = rememberBottomPullLoadState(
                     key = listOf(search.query, search.catalogProvider, search.indexOnly),
                     enabled = !desktop && canPage, loading = search.searchLoadingMore,
-                    canScrollForward = { searchScroll.canScrollForward }, onLoadMore = controller::loadMoreCatalog,
+                    canScrollForward = { searchScroll.canScrollForward }, onLoadMore = { controller.loadMoreCatalog(search) },
                     actionLabel = "加载更多番剧")
                 val trailingKeys = remember(desktop, search.groups) {
                     if (desktop) search.groups.takeLast(4).map { it.key }.toSet() else emptySet()
@@ -1529,7 +1570,7 @@ private fun AnimeWorkspaceContent(
                         val info = searchScroll.layoutInfo
                         (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 5 &&
                             info.visibleItemsInfo.any { it.key in trailingKeys }
-                    }, onMore = controller::loadMoreCatalog)
+                    }, onMore = { controller.loadMoreCatalog(search) })
                 BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = height)) {
                 val searchScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val twoColumns = mediaSearchFitsTwoColumns(maxWidth, height, searchScale)
@@ -1550,6 +1591,19 @@ private fun AnimeWorkspaceContent(
                 val focusTarget = animeResultReturnFocus(returning, search, searchScroll, twoColumns, headingCount) {
                     if (resultVisit === it) resultVisit = null
                 }
+                // Register only a visible card. Updating the target never moves focus by itself.
+                val cardRequester = remember(searchScroll) { FocusRequester() }
+                val visibleCard by remember(searchScroll, headingCount) {
+                    derivedStateOf {
+                        val layout = searchScroll.layoutInfo
+                        layout.visibleItemsInfo.firstOrNull {
+                            it.index >= headingCount && it.offset < layout.viewportEndOffset &&
+                                it.offset + it.size > layout.viewportStartOffset
+                        }?.key as? String
+                    }
+                }
+                val cardTarget = focusTarget ?: if (inputActive && ownsResults && search.groups.isNotEmpty())
+                    visibleCard?.let { it to cardRequester } else null
                 // LazyColumn pairs use the left card's key. A late exact match can
                 // move that key to a right-hand slot, where lazy key anchoring alone
                 // loses it. Capture the current work before measuring the new pairs.
@@ -1573,7 +1627,7 @@ private fun AnimeWorkspaceContent(
                 // A short draft must never clamp the last submitted result list on either platform.
                 val visibleScroll = if (ownsResults) searchScroll else remember(term, matchingReference) { LazyListState() }
                 LazyColumn(Modifier.align(Alignment.TopCenter).widthIn(max = if (twoColumns) 1100.dp else MangaLayout.ListWidth)
-                    .desktopSearchResultsGroup(inputActive && (!ownsResults || search.groups.isNotEmpty()))
+                    .desktopSearchResultsGroup(inputActive, preferred = cardTarget?.second)
                     .fillMaxWidth().heightIn(max = height).motionInputGate(inputActive)
                     .then(if (desktop) Modifier else Modifier.bottomPullLoad(searchPull)),
                     state = visibleScroll, userScrollEnabled = inputActive,
@@ -1594,6 +1648,21 @@ private fun AnimeWorkspaceContent(
                     } }
                     when {
                         !ownsResults -> item(key = "search-draft") {
+                            if (term.isNotEmpty() && search.query.isNotBlank() && search.indexOnly == matchingReference &&
+                                search.catalogProvider == catalogProvider &&
+                                (matchingReference || !state.libraryReadUnavailable && search.query in state.searchHistory)) {
+                                MotionTextButton(onClick = {
+                                    if (inputActive && ownsInput() && currentQuery().trim() == term &&
+                                        currentSearch().query == search.query) {
+                                        if (!desktop) releaseSearchInput()
+                                        updateDraft(search.query)
+                                    }
+                                }, enabled = inputActive, modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("返回「${search.query}」的结果", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
                             AnimeSearchDraft(term, state.searchHistory,
                                 state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME)]?.items.orEmpty(),
                                 matchingReference, inputActive, onSubmit = { keyword ->
@@ -1618,7 +1687,7 @@ private fun AnimeWorkspaceContent(
                                 }
                             },
                             workActions = workActions.forCurrent { subject ->
-                                val current = controller.searchState.value
+                                val current = currentSearch()
                                 if (inputActive && ownsInput() && !current.indexOnly &&
                                     current.query == currentQuery().trim() && current.catalogProvider == search.catalogProvider)
                                     current.groups.firstOrNull { it.subject?.id == subject.id }?.subject
@@ -1632,7 +1701,7 @@ private fun AnimeWorkspaceContent(
                             }, pull = searchPull,
                             history = historyBySubject, onResume = { entry ->
                                 val live = controller.state.value
-                                val current = controller.searchState.value
+                                val current = currentSearch()
                                 if (inputActive && ownsInput() && !live.libraryReadUnavailable && showsResume(entry, live) &&
                                     live.libraryRestoreEpoch == state.libraryRestoreEpoch && current.query == currentQuery().trim() &&
                                     !current.indexOnly && current.catalogProvider == search.catalogProvider &&
@@ -1647,7 +1716,7 @@ private fun AnimeWorkspaceContent(
                                     openSearchResult(selected, chooseVersion = true)
                                 }
                             },
-                            twoColumns = twoColumns, focusTarget = focusTarget)
+                            twoColumns = twoColumns, focusTarget = cardTarget)
                     }
                 }
                 if (desktop) Box(Modifier.matchParentSize()) {

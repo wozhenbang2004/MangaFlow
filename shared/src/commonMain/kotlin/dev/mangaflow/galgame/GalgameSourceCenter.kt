@@ -99,6 +99,7 @@ internal fun GalSourceCenter(
             val summary = listOfNotNull(
                 range.title,
                 "已响应 ${sourceList.size - pending.size} / ${sourceList.size}".takeIf { sourceList.isNotEmpty() },
+                "${results.slow.size} 个响应较慢".takeIf { results.slow.isNotEmpty() },
                 "$failedCount 个异常".takeIf { failedCount > 0 },
                 "$retainedCount 个保留上次结果".takeIf { retainedCount > 0 },
                 (if (queryText.isEmpty()) "$unsupported 个仅供搜索" else "$unsupported 个需调整关键词")
@@ -168,6 +169,7 @@ internal fun GalSourceCenter(
                     option == GalSource.TOUCHGAL && !touchGalLoaded -> "正在检查授权"
                     option == GalSource.TOUCHGAL && !touchGalConfigured -> "待授权"
                     !enabled -> "已停用"
+                    option in results.slow -> if (result?.games.isNullOrEmpty()) "响应较慢，仍在读取" else "刷新较慢 · 保留上次结果"
                     option in pending -> if (result?.games.isNullOrEmpty()) "读取中" else "正在刷新 · 保留上次结果"
                     result?.error != null -> if (result.games.isEmpty()) result.error
                         else "${result.error} 已保留 ${result.games.size} 部。"

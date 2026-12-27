@@ -231,6 +231,7 @@ internal fun AnimeLibrary(
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val searchFocus = remember { FocusRequester() }
+    val finder = remember { DesktopSearchFocus() }
     var focusPending by remember { mutableStateOf(false) }
     fun startSearch() {
         if (!searching) viewState.searchQuery = ""
@@ -245,7 +246,8 @@ internal fun AnimeLibrary(
     LaunchedEffect(contentActive, searching, focusPending) {
         if (contentActive && searching && focusPending) {
             withFrameNanos { }
-            if (searchFocus.requestFocus() && platformKind == PlatformKind.ANDROID) keyboard?.show()
+            if (searchFocus.requestSearchFocus { contentActive && viewState.searchQuery != null } &&
+                platformKind == PlatformKind.ANDROID) keyboard?.show()
             focusPending = false
         }
     }
@@ -400,10 +402,10 @@ internal fun AnimeLibrary(
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (searching) {
-                    ReadingQueryField(viewState.searchQuery.orEmpty(), {
+                    CatalogueKeywordField(viewState.searchQuery.orEmpty(), {
                         if (contentActive && viewState.searchQuery != null) viewState.searchQuery = it
                     }, if (showingHistory) "片名、集数、来源或版本" else "片名、别名、年份或拼音",
-                        searchFocus, Modifier.weight(1f), contentActive)
+                        contentActive, Modifier.weight(1f), focusRequester = searchFocus, paneFocus = finder)
                     AnimeQuietLabel(if (matches == null) "查找中" else if (perEpisode) "${entries.size} 集" else "${entries.size} 部")
                     MotionIconButton(onClick = ::finishSearch, enabled = contentActive,
                         modifier = Modifier.size(44.dp), tooltip = "关闭查找") {
@@ -508,7 +510,8 @@ internal fun AnimeLibrary(
             val positionKey = if (showingHistory)
                 "history:$historyMode:${viewState.historyRange}:${viewState.historyUnfinished}:${viewState.historyFollowed}"
                 else "$filter:${folder?.length ?: -1}:$folder:$order:${followedStatus?.name.orEmpty()}"
-            Box(Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop).background(listBackground)) {
+            AnimeFindResultsBox(finder, contentActive && searching,
+                Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop).background(listBackground)) {
                 positions.SaveableStateProvider(if (term.isEmpty()) positionKey else "find:$positionKey") {
                     val savedPosition = if (term.isEmpty() && filter != 1 && folder == null && order == 0 &&
                         !perEpisode && !historyFiltered) scroll

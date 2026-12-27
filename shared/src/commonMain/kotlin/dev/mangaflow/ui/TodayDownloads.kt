@@ -10,7 +10,7 @@ import dev.mangaflow.MangaViewModel
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.anime.sources.AnimeSourceRepository
 import dev.mangaflow.galgame.GalDownloadPhase
-import dev.mangaflow.novel.NovelChapterKey
+import dev.mangaflow.novel.downloadKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -87,7 +87,7 @@ private fun novelDownloads(model: MangaViewModel, works: List<TodayEntry>): Flow
         // A queued repair can still have an old archive in the library.
         shelf.downloads.count { row ->
             row.book.key in visible && row.book.sourceId != novels.local.id && row !in shelf.damaged &&
-                NovelChapterKey(row.book.key, row.chapter.id) !in pending
+                row.downloadKey !in pending
         }
     }
 }

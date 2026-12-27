@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.*
@@ -89,42 +90,49 @@ internal fun KayoMark(contrast: Boolean, unfold: State<Float>? = null, pointer: 
     }
     Box(Modifier.size(24.dp).drawWithCache {
         val u = size.minDimension / 24f
+        // A rounded book spine and two die-cut leaves share one hinge. Both sides of
+        // the diagonal keep a distinct silhouette in monochrome and at 1× density.
         val spine = Path().apply {
-            moveTo(2*u, 5*u)
-            lineTo(7*u, 2*u)
-            lineTo(7*u, 19*u)
-            lineTo(2*u, 22*u)
+            moveTo(1.75f*u, 6.15f*u)
+            cubicTo(1.75f*u, 3.9f*u, 3.05f*u, 2.3f*u, 5.6f*u, 2.3f*u)
+            lineTo(7.05f*u, 2.3f*u)
+            lineTo(7.05f*u, 18.45f*u)
+            cubicTo(7.05f*u, 20.5f*u, 5.6f*u, 21.7f*u, 3.45f*u, 21.7f*u)
+            lineTo(1.75f*u, 21.7f*u)
             close()
         }
         val page = Path().apply {
-            moveTo(9*u, 10*u)
-            lineTo(16*u, 3*u)
-            lineTo(22*u, 3*u)
-            lineTo(12*u, 14*u)
-            lineTo(9*u, 14*u)
+            moveTo(8.55f*u, 10.45f*u)
+            lineTo(14.6f*u, 3.8f*u)
+            cubicTo(15.55f*u, 2.7f*u, 16.4f*u, 2.3f*u, 18.2f*u, 2.3f*u)
+            lineTo(22.65f*u, 2.3f*u)
+            lineTo(13.6f*u, 12.4f*u)
+            lineTo(8.55f*u, 13.65f*u)
             close()
         }
         val fold = Path().apply {
-            moveTo(9*u, 10*u)
-            lineTo(15*u, 10*u)
-            lineTo(22*u, 21*u)
-            lineTo(16*u, 21*u)
-            lineTo(9*u, 14*u)
+            moveTo(8.55f*u, 10.45f*u)
+            lineTo(14.7f*u, 10.45f*u)
+            lineTo(22.65f*u, 21.7f*u)
+            lineTo(17.45f*u, 21.7f*u)
+            cubicTo(16.15f*u, 21.7f*u, 15.35f*u, 21.35f*u, 14.55f*u, 20.4f*u)
+            lineTo(8.55f*u, 13.65f*u)
             close()
         }
         val edge = Path().apply {
-            moveTo(9*u, 10*u)
-            lineTo(15*u, 10*u)
-            lineTo(12.5f*u, 13.5f*u)
+            moveTo(8.55f*u, 10.45f*u)
+            lineTo(14.7f*u, 10.45f*u)
+            lineTo(12.35f*u, 13.35f*u)
             close()
         }
         val sheet = Brush.linearGradient(listOf(underside, accent), Offset(9*u, 10*u), Offset(19*u, 21*u))
+        val hinge = Offset(8.55f*u, 12*u)
         onDrawBehind {
-            val t = unfold?.value ?: 0f
+            val t = if (contrast) 0f else unfold?.value?.coerceIn(0f, 1f) ?: 0f
             val follow = tilt?.value ?: Offset.Zero
             drawPath(spine, paper)
-            rotate(-5f * t + follow.y * 10f, Offset(9*u, 10*u)) { drawPath(page, accent) }
-            rotate(4f * t - follow.x * 9f, Offset(9*u, 10*u)) {
+            rotate(-7f * t + follow.y * 5f, hinge) { drawPath(page, accent) }
+            rotate(6f * t - follow.x * 5f, hinge) {
                 drawPath(fold, sheet)
                 drawPath(edge, paper)
             }
@@ -166,11 +174,14 @@ internal fun DesktopExteriorNavigation(
     val ready = rememberUpdatedState(interactive)
     // A hover never steals input. A deliberate Alt+N or pin enters the same tab that
     // the in-window switcher would select. Keep traversal usable when motion is off.
-    LaunchedEffect(interactive, pinned, index, tabs, access.touchExploration) {
-        if (interactive && pinned && !access.touchExploration) {
-            withFrameNanos { }
-            tabs.getOrNull(index.coerceAtLeast(0))?.requestFocus()
-        }
+    val strip = remember { FocusRequester() }
+    LaunchedEffect(open, interactive, pinned, index, tabs, access.touchExploration) {
+        if (!open || !pinned) return@LaunchedEffect
+        withFrameNanos { }
+        // Accept digits as soon as the satellite takes focus. Click targets only
+        // become interactive after reveal. Both focus targets share the key handler.
+        if (!interactive || access.touchExploration ||
+            tabs.getOrNull(index.coerceAtLeast(0))?.tryAttachedFocus() != true) strip.tryAttachedFocus()
     }
     val targets = remember(zones.size) { mutableMapOf<Int, Rect>() }
     var dragged by remember { mutableStateOf<Int?>(null) }
@@ -249,6 +260,8 @@ internal fun DesktopExteriorNavigation(
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(Modifier.fillMaxWidth().offset(y = towardWindow).padding(horizontal = 6.dp)
             .height(46.dp).semantics { paneTitle = "专区导航" }
+            .zoneShortcuts(open && pinned, zones.map { it.icon }) { select.value(it) }
+            .focusRequester(strip).focusable(open && pinned)
             .onPreviewKeyEvent { event ->
                 if (!interactive || !pinned || tabs.isEmpty() || event.isAltPressed || event.isShiftPressed ||
                     event.isCtrlPressed || event.isMetaPressed) return@onPreviewKeyEvent false
@@ -366,6 +379,7 @@ private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Bo
     val focus = motionFocusVisible(source.collectIsFocusedAsState().value)
     val active = dragged || enabled && (hovered || focus)
     val chosen = zone?.selected == true
+    val shortcuts = LocalDesktopExteriorNavigationPinned.current
     val colors = MaterialTheme.colorScheme
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val ink = if (chosen || active || contrast) colors.onSurface else colors.onSurfaceVariant
@@ -378,16 +392,21 @@ private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Bo
     val shape = RoundedCornerShape(10.dp)
     Row(modifier.height(38.dp).motionInputGate(enabled)
         .semantics {
-            if (zone == null) contentDescription = update?.description ?: "设置" else selected = chosen
+            if (zone == null) contentDescription = update?.description ?: "设置" else {
+                selected = chosen
+                if (shortcuts) zoneNumber(zone.icon)?.let { stateDescription = "快捷键 $it" }
+            }
         }
         .personaContact(enabled && !chosen)
         .clickable(enabled = enabled, interactionSource = source, indication = null,
             role = if (zone == null) Role.Button else Role.Tab, onClick = onOpen)
         .drawWithContent {
+            if (chosen) drawRoundRect(accent.copy(alpha = if (contrast) .12f else .08f),
+                cornerRadius = CornerRadius(10.dp.toPx()))
             drawRoundRect(fill, alpha = emphasis.value, cornerRadius = CornerRadius(10.dp.toPx()))
             drawContent()
             if (chosen) {
-                val line = minOf(size.width * .45f, 26.dp.toPx())
+                val line = minOf(size.width * .32f, 22.dp.toPx())
                 val h = if (contrast) 3.dp.toPx() else 2.dp.toPx()
                 drawRoundRect(accent, Offset((size.width - line) / 2f, size.height - h), Size(line, h),
                     cornerRadius = CornerRadius(h / 2f))
@@ -403,7 +422,7 @@ private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Bo
         }
         if (zone != null) {
             Spacer(Modifier.width(6.dp))
-            Text(zone.title, color = ink, fontSize = 13.sp, fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium,
+            Text(zone.title, color = if (chosen) accent else ink, fontSize = 13.sp, fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }

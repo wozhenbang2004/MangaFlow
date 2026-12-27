@@ -94,6 +94,7 @@ internal fun AnchoredActionMenu(
     val access = LocalPlatformAccessibilityPreferences.current
     val desktop = platformKind == PlatformKind.DESKTOP
     val scale = LocalDensity.current.fontScale.coerceIn(1f, 1.5f)
+    val zoneMenu = desktop && glassRole == GlassSurfaceRole.NAVIGATION
     CompactGlassPopover(open, backdrop, onDismiss, onPresenceChange = { present ->
         if (present != mounted) {
             mounted = present
@@ -101,7 +102,7 @@ internal fun AnchoredActionMenu(
         }
     }, alignToStart = alignToStart, maximumWidth = maximumWidth * scale,
         maximumHeight = if (desktop) 368.dp * scale else Dp.Infinity,
-        pointerAnchor = pointerAnchor, sizeToContent = true, focusable = takeFocus, panelModifier = panelModifier,
+        pointerAnchor = pointerAnchor, sizeToContent = !zoneMenu, focusable = takeFocus, panelModifier = panelModifier,
         glassRole = glassRole) {
         val (destructive, ordinary) = shown.partition { it.destructive }
         val entries = if (destructive.isEmpty()) shown else ordinary + destructive
@@ -118,7 +119,18 @@ internal fun AnchoredActionMenu(
                 requesters[first].requestFocus()
             }
         }
-        Column(Modifier.semantics { paneTitle = "操作菜单" }
+        fun activate(action: ActionMenuEntry) {
+            if (!open || !action.enabled || activated) return
+            if (!action.keepOpen) {
+                activated = true
+                onDismiss()
+            }
+            action.onClick()
+        }
+        Column(Modifier.semantics { paneTitle = if (zoneMenu) "切换专区" else "操作菜单" }
+            .then(if (zoneMenu) Modifier.zoneShortcuts(open && takeFocus, entries.map { it.icon }) {
+                activate(entries[it])
+            } else Modifier)
             .pointerInput(open) {
                 awaitPointerEventScope {
                     while (true) {
@@ -157,17 +169,12 @@ internal fun AnchoredActionMenu(
                 if (ordinary.isNotEmpty() && destructive.isNotEmpty() && index == ordinary.size) {
                     Spacer(Modifier.height(if (desktop) 6.dp else 8.dp))
                 }
-                ActionMenuRow(action, modifier = Modifier.focusRequester(requesters[index]).onFocusChanged {
+                val target = Modifier.focusRequester(requesters[index]).onFocusChanged {
                     if (it.isFocused) focused = index else if (focused == index) focused = -1
-                }, reserveIcon = reserveIcon, reserveCheck = reserveCheck, showKeyboardFocus = showFocus) {
-                    if (open && action.enabled && !activated) {
-                        if (!action.keepOpen) {
-                            activated = true
-                            onDismiss()
-                        }
-                        action.onClick()
-                    }
                 }
+                if (zoneMenu) ZoneMenuRow(action, target, showFocus, takeFocus && open) { activate(action) }
+                else ActionMenuRow(action, modifier = target, reserveIcon = reserveIcon, reserveCheck = reserveCheck,
+                    showKeyboardFocus = showFocus) { activate(action) }
             }
         }
     }

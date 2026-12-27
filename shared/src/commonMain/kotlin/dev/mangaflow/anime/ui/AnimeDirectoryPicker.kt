@@ -8,9 +8,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Check
@@ -26,14 +23,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -161,6 +155,8 @@ internal fun AnimeDirectoryPicker(controller: AnimeController, sources: List<Ani
 private fun DirectorySheet(choices: List<DirectoryChoice>, current: DirectoryChoice?, backdrop: HazeState,
     onSelect: (DirectoryChoice) -> Unit, onDismiss: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
+    val input = remember { AnimeSearchInput(query) }
+    val focus = LocalFocusManager.current
     val groups = remember(choices, query) {
         val terms = normalizeNfkc(query).trim().lowercase().split(' ').filter(String::isNotBlank)
         choices.filter { entry -> terms.all { it in entry.searchText } }.groupBy { it.group }
@@ -175,7 +171,9 @@ private fun DirectorySheet(choices: List<DirectoryChoice>, current: DirectoryCho
             .semantics { paneTitle = "全部片源目录" }) {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DirectorySearch(query, onChange = { query = it; category = null }, modifier = Modifier.weight(1f))
+                AnimeSearchField(query, { query = it; category = null }, "搜索片源目录", Modifier.weight(1f),
+                    emptyHint = "搜索片源目录", showLabel = false, directory = true, input = input,
+                    onSubmit = { focus.clearFocus() })
                 MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp), tooltip = "关闭目录选择") {
                     Icon(Icons.Outlined.Close, "关闭目录选择", Modifier.size(18.dp))
                 }
@@ -191,7 +189,8 @@ private fun DirectorySheet(choices: List<DirectoryChoice>, current: DirectoryCho
                     }
                 }) { wide ->
                 val shown = if (wide && category != null) groups.filterKeys { it == category } else groups
-                AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = false).selectableGroup(), state = list,
+                AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = false).selectableGroup()
+                    .animeSearchResults(input), state = list,
                     contentPadding = PaddingValues(start = if (wide) 2.dp else 10.dp, end = 12.dp, bottom = 10.dp)) {
                     if (shown.isEmpty()) item(key = "empty") {
                         AnimeMessage(if (query.isBlank()) "暂无可用目录" else "没有匹配的目录",
@@ -243,28 +242,5 @@ private fun DirectoryRow(choice: DirectoryChoice, selected: Boolean, detail: Str
                 color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         if (selected) Icon(Icons.Outlined.Check, null, Modifier.size(18.dp), tint = colors.onPrimaryContainer)
-    }
-}
-
-@Composable
-private fun DirectorySearch(query: String, onChange: (String) -> Unit, modifier: Modifier = Modifier) {
-    val colors = MaterialTheme.colorScheme
-    val focus = LocalFocusManager.current
-    Row(modifier.heightIn(min = 44.dp).background(colors.surfaceContainerLow, RoundedCornerShape(14.dp))
-        .padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Outlined.Search, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
-        BasicTextField(query, onChange, singleLine = true, textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
-            cursorBrush = SolidColor(colors.onSurface), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-            modifier = Modifier.weight(1f).heightIn(min = 44.dp).padding(horizontal = 8.dp)
-                .semantics { contentDescription = "搜索片源目录" },
-            decorationBox = { field -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                if (query.isEmpty()) Text("搜索片源目录", style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                field()
-            } })
-        if (query.isNotEmpty()) MotionIconButton(onClick = { onChange("") }, modifier = Modifier.size(44.dp), tooltip = "清除搜索") {
-            Icon(Icons.Outlined.Close, "清除搜索", Modifier.size(15.dp))
-        }
     }
 }

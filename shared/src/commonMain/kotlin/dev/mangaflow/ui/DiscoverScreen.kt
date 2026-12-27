@@ -2,6 +2,7 @@ package dev.mangaflow.ui
 
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Search
+import dev.mangaflow.data.FederatedSearchSource
 import dev.mangaflow.experience.sourceNetwork
 
 import dev.mangaflow.typography.MangaFontScene
@@ -582,7 +583,7 @@ internal fun DiscoverySearchResults(
     onTarget: (SearchTarget) -> Unit,
     onTag: (MangaTag) -> Unit,
     onRetryTags: () -> Unit,
-    onRetrySource: (key: String, id: String) -> Unit,
+    onRetrySource: (key: String, shown: List<FederatedSearchSource>) -> Unit,
     tagsOnly: Boolean = false,
     onTagQuery: ((String) -> Unit)? = null,
     backdrop: HazeState? = null,
@@ -879,7 +880,7 @@ internal fun DiscoverySearchResults(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (showSourceSummary) key(searchKey) {
-                                SearchSourceProgress(search, backdrop, contentActive, onRetry, onRetrySource,
+                                SearchSourceProgress(search, backdrop, contentActive, onRetrySource,
                                     Modifier.weight(1f), index)
                             }
                             else Spacer(Modifier.weight(1f))
@@ -969,7 +970,7 @@ internal fun DiscoverySearchResults(
                         userScrollEnabled = contentActive,
                         modifier = Modifier.fillMaxWidth().then(if (desktopMainContent) Modifier.fillMaxHeight() else Modifier)
                             .desktopSearchPaneKey(searchFocus?.field?.takeIf { canFocusResults }?.let { field ->
-                                { field.requestFocus(); true }
+                                { field.tryAttachedFocus() }
                             }),
                         contentPadding = PaddingValues(end = scrollbarRoom, bottom = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(if (paired) gutter else 0.dp),

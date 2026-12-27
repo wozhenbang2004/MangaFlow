@@ -40,7 +40,13 @@ import dev.mangaflow.ui.platform.releasePickedDocuments
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import dev.mangaflow.ui.platform.rememberTextDocumentSaver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal enum class GalLibraryVisibility(val title: String) {
     VISIBLE("显示中的游戏"), HIDDEN("隐藏的游戏"), ALL("全部游戏"),
@@ -139,7 +145,7 @@ internal data class GalLibraryFilter(
         if (value == GalLibraryActivity.UNSTARTED && link == GalLibraryLink.UNLINKED) GalLibraryLink.ALL else link)
 }
 
-private val galLibrarySearchSpace = Regex("\\s+")
+private val galLibrarySearchSpace = Regex("[\\s\\u00a0\\u3000]+")
 private val galTagSeparators = Regex("[,，、;；\\n]")
 
 private fun GalGame.matchesLibraryFilter(view: GalView, filter: GalLibraryFilter): Boolean {
@@ -171,22 +177,14 @@ private fun GalGame.matchesLibraryFilter(view: GalView, filter: GalLibraryFilter
         (filter.tag == null || customTags.any { it.equals(filter.tag, ignoreCase = true) })
 }
 
-/** Empty-state recovery only needs the first match, never a second sorted library. */
-internal fun List<GalGame>.hasGalLibraryMatch(query: String, view: GalView, filter: GalLibraryFilter? = null): Boolean {
-    val terms = galSearchTerms(query)
-    return any { (filter == null || it.matchesLibraryFilter(view, filter)) && it.matchesLibraryTerms(terms) }
-}
-
-internal fun galLibraryResults(
+private fun sortedGalLibrary(
     items: List<GalGame>,
     view: GalView,
-    query: String,
     filter: GalLibraryFilter,
-    recentOrder: GalRecentScope = GalRecentScope.ALL,
+    recentOrder: GalRecentScope,
 ): List<GalGame> {
     if (view == GalView.DISCOVER) return emptyList()
-    val terms = galSearchTerms(query)
-    val matched = items.filter { it.matchesLibraryFilter(view, filter) && it.matchesLibraryTerms(terms) }
+    val matched = items.filter { it.matchesLibraryFilter(view, filter) }
     if (matched.size < 2) return matched
     val names = matched.associate { it.id to it.title.lowercase() }
     val byName = compareBy<GalGame> { names.getValue(it.id) }
@@ -205,14 +203,46 @@ internal fun galLibraryResults(
     return matched.sortedWith(ordering.then(byName).thenBy { it.id })
 }
 
-private fun galSearchTerms(query: String) = if (query.isBlank()) emptyList()
-    else query.trim().split(galLibrarySearchSpace).filter(String::isNotEmpty).take(12)
+internal class GalLibraryMatches(val games: List<GalGame>, val hasVisibleMatch: Boolean)
 
-/** Preserve the view's sorted order while the search field changes. */
-internal fun List<GalGame>.filterGalLibraryQuery(query: String): List<GalGame> {
-    if (isEmpty() || query.isBlank()) return this
-    val terms = galSearchTerms(query)
-    return filter { it.matchesLibraryTerms(terms) }
+/** Sort independently of typing. Change the result holder synchronously on every scope change
+ * so the last query, a hidden entry or a previous library can never supply an actionable row. */
+@Composable
+internal fun rememberGalLibraryMatches(
+    items: List<GalGame>, view: GalView, filter: GalLibraryFilter, order: GalRecentScope, term: String,
+): GalLibraryMatches? {
+    val small = view == GalView.DISCOVER || items.size <= 40
+    var ordered by remember(items, view, filter, order) {
+        mutableStateOf(if (small) sortedGalLibrary(items, view, filter, order) else null)
+    }
+    if (ordered == null) {
+        LaunchedEffect(items, view, filter, order) {
+            ordered = withContext(Dispatchers.Default) { sortedGalLibrary(items, view, filter, order) }
+        }
+        return null
+    }
+    val rows = ordered ?: return null
+    fun scan(job: Job?): GalLibraryMatches {
+        val terms = if (term.isBlank()) emptyList() else term.split(galLibrarySearchSpace).filter(String::isNotEmpty).distinct()
+        val games = if (terms.isEmpty()) rows else rows.filter {
+            job?.ensureActive()
+            it.matchesLibraryTerms(terms)
+        }
+        // Clearing filters returns to visible games only. Never reveal a hidden match via the empty state.
+        val reset = GalLibraryFilter(sort = filter.sort)
+        val visible = view != GalView.DISCOVER && (games.any { !it.hidden } || filter != reset && items.any {
+            job?.ensureActive()
+            it.matchesLibraryFilter(view, reset) && it.matchesLibraryTerms(terms)
+        })
+        return GalLibraryMatches(games, visible)
+    }
+    var result by remember(items, rows, view, filter, term) {
+        mutableStateOf(if (small || term.isBlank()) scan(null) else null)
+    }
+    if (result == null) LaunchedEffect(items, rows, view, filter, term) {
+        result = withContext(Dispatchers.Default) { scan(currentCoroutineContext().job) }
+    }
+    return result
 }
 
 internal fun GalGame.libraryBuildLabel(): String? = listOfNotNull(
@@ -228,13 +258,13 @@ private fun GalGame.matchesLibraryTerms(terms: List<String>): Boolean {
     val version = androidVersionCode?.toString()
     val launcher = executable
     return terms.all { term ->
-        title.contains(term, true) || engine.title.contains(term, true) || notes.contains(term, true) ||
+        title.contains(term, true) || engine.title.contains(term, true) ||
             requestedRunner?.title?.contains(term, true) == true || playStatus.title.contains(term, true) ||
             vndbId?.contains(term, true) == true || bangumi?.contains(term, true) == true ||
             onlineSource?.title?.contains(term, true) == true || catalogReference?.source?.title?.contains(term, true) == true ||
             launcher?.contains(term, true) == true || androidPackageName?.contains(term, true) == true ||
             version?.contains(term) == true || runner.title.contains(term, true) || aliases.any { it.contains(term, true) } ||
-            customTags.any { it.contains(term, true) }
+            customTags.any { it.contains(term, true) } || notes.contains(term, true)
     }
 }
 

@@ -5,6 +5,8 @@ import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.experience.ContentCachePreferences
+import dev.mangaflow.net.DownloadRouteException
+import dev.mangaflow.net.networkFailureKind
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -16,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -39,7 +42,10 @@ internal class NovelCatalogue(
     private data class SourcePage(val rows: List<Candidate>, val next: Int?, val lastPage: Int,
         val loadedAt: Long, val term: String, val manualOnly: Boolean)
     private data class Failure(val issue: NovelSourceFailure, val failedAt: Long)
-    private data class Request(val owner: Any, val job: Job, val page: Int)
+    private class Request(val owner: Any, val job: Job, val page: Int) {
+        var supplemental = false
+        var slow = false
+    }
 
     private var sources = emptyList<NovelSource>()
     private var attached = false
@@ -82,6 +88,8 @@ internal class NovelCatalogue(
             sourceCounts = state.sourceCounts.filterKeys { it in retained },
             partialTerms = state.partialTerms.filterKeys { it in retained },
             loadingPages = state.loadingPages.filterKeys { it in retained },
+            supplemental = state.supplemental.intersect(retained),
+            slow = state.slow.intersect(retained),
         )
     }
 
@@ -165,7 +173,8 @@ internal class NovelCatalogue(
     suspend fun repeatSearch() {
         if (query.isBlank()) return
         val failed = sources.mapNotNull { source ->
-            failures[source.id]?.issue?.takeUnless { it.account }?.let { source to it.page }
+            // Resubmitting a term is not permission to retry an access or rate limit.
+            failures[source.id]?.issue?.takeIf { it.automatic }?.let { source to it.page }
         }
         if (failed.isNotEmpty()) load(failed)
         else if (requests.isEmpty() && sources.none { it.id in failures || pages[it.id]?.rows?.isNotEmpty() == true }) {
@@ -186,6 +195,30 @@ internal class NovelCatalogue(
         interrupted.forEach { it.job.cancel() }
     }
 
+    private suspend fun supplement(source: NovelSource, empty: NovelPage): Pair<String, NovelPage> = withContext(Dispatchers.IO) {
+        withTimeout(18_000L) {
+            var failure: Exception? = null
+            for (fragment in searchFragments) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    val found = fragmentSlots.withPermit {
+                        currentCoroutineContext().ensureActive()
+                        withTimeout(9_000L) { source.search(fragment, 0) }
+                    }
+                    if (found.books.isNotEmpty()) return@withTimeout fragment to found
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    // A different spelling cannot repair an unavailable route.
+                    if (!sourceFailure(source.id, 0, error).automatic || error is DownloadRouteException ||
+                        error is kotlinx.coroutines.TimeoutCancellationException || networkFailureKind(error) != null) throw error
+                    failure = error
+                }
+            }
+            failure?.let { throw it }
+            query to empty
+        }
+    }
+
     private suspend fun load(candidates: List<Pair<NovelSource, Int>>) = supervisorScope {
         val started = candidates.mapNotNull { (source, page) ->
             val id = source.id
@@ -197,35 +230,30 @@ internal class NovelCatalogue(
             val firstTerm = if (page == 0) query else pages[id]?.term ?: query
             val job = launch(start = CoroutineStart.LAZY) {
                 var tryingFragments = false
-                try {
-                    val (term, result) = withContext(Dispatchers.IO) {
-                        var used = firstTerm
-                        var found = withTimeout(20_000L) {
-                            if (query.isNotBlank()) source.search(used, page) else source.feed(feed, page)
-                        }
-                        if (page == 0 && query.isNotBlank() && found.books.isEmpty() && searchFragments.isNotEmpty()) withTimeout(18_000L) {
-                            tryingFragments = true
-                            var fragmentFailure: Exception? = null
-                            for (fragment in searchFragments) {
-                                currentCoroutineContext().ensureActive()
-                                used = fragment
-                                try {
-                                    found = fragmentSlots.withPermit {
-                                        currentCoroutineContext().ensureActive()
-                                        withTimeout(9_000L) { source.search(fragment, page) }
-                                    }
-                                } catch (failure: Exception) {
-                                    currentCoroutineContext().ensureActive()
-                                    if (!sourceFailure(id, page, failure).automatic) throw failure
-                                    fragmentFailure = failure
-                                }
-                                if (found.books.isNotEmpty()) break
-                            }
-                            if (found.books.isEmpty()) fragmentFailure?.let { throw it }
-                            tryingFragments = false
-                        }
-                        used to found
+                val slow = if (query.isEmpty()) null else launch {
+                    // Publish one transition per attempt, never a per-frame elapsed timer.
+                    delay(4_000L)
+                    if (current()) {
+                        requests[id]?.slow = true
+                        publish()
                     }
+                }
+                try {
+                    val (original, canSupplement) = withContext(Dispatchers.IO) {
+                        val found = withTimeout(20_000L) {
+                            if (query.isNotBlank()) source.search(firstTerm, page) else source.feed(feed, page)
+                        }
+                        found to (page == 0 && query.isNotBlank() && found.books.isEmpty() && searchFragments.isNotEmpty())
+                    }
+                    if (!current()) return@launch
+                    val (term, result) = if (canSupplement) {
+                        tryingFragments = true
+                        requests[id]?.supplemental = true
+                        publish()
+                        supplement(source, original)
+                    } else firstTerm to original
+                    slow?.cancel()
+                    if (!current()) return@launch
                     val accepted = withContext(Dispatchers.Default) {
                         val existing = prior.mapTo(mutableSetOf()) { it.book.key }
                         val appended = result.books.mapNotNull { book ->
@@ -263,6 +291,7 @@ internal class NovelCatalogue(
                     currentCoroutineContext().ensureActive()
                     if (current()) failures[id] = Failure(sourceFailure(id, page, failure, tryingFragments), monotonicTimeMillis())
                 } finally {
+                    slow?.cancel()
                     if (requests[id]?.owner === owner) {
                         requests.remove(id)
                         publish()
@@ -285,12 +314,19 @@ internal class NovelCatalogue(
         val lists = sources.map { pages[it.id]?.rows.orEmpty() }
         val previous = state.groups
         val (groups, lookup) = withContext(Dispatchers.Default) {
+            val context = coroutineContext
             val anchors = buildMap<NovelBookKey, Int> {
-                previous.forEachIndexed { index, group -> put(group.first().key, index) }
+                previous.forEachIndexed { index, group ->
+                    if (index % 128 == 0) context.ensureActive()
+                    put(group.first().key, index)
+                }
             }
             val rows = groupNovelResults(lists, anchors, if (query.isNotBlank()) exactTitle else null)
             val index = buildMap<NovelBookKey, List<NovelBook>>(rows.size) {
-                for (row in rows) for (book in row) put(book.key, row)
+                for ((i, row) in rows.withIndex()) {
+                    if (i % 128 == 0) context.ensureActive()
+                    for (book in row) put(book.key, row)
+                }
             }
             rows to index
         }
@@ -311,7 +347,9 @@ internal class NovelCatalogue(
             refreshing = requests.any { (id, request) -> request.page == 0 && id in displayed },
             partialTerms = displayed.filterValues { it.term != query && it.rows.isNotEmpty() }.mapValues { it.value.term },
             loadingPages = requests.mapValues { it.value.page },
-            grouping = groups.isEmpty() && rowRevision != publishedRevision && displayed.values.any { it.rows.isNotEmpty() },
+            grouping = rowRevision != publishedRevision && displayed.values.any { it.rows.isNotEmpty() },
+            supplemental = requests.filterValues { it.supplemental }.keys,
+            slow = requests.filterValues { it.slow }.keys,
         )
     }
 }
@@ -346,13 +384,14 @@ private data class Candidate(val book: NovelBook) {
 }
 
 /** Share a result row only for a display candidate. Each edition keeps its native identity. */
-private fun groupNovelResults(
+private suspend fun groupNovelResults(
     lists: List<List<Candidate>>,
     formerRepresentatives: Map<NovelBookKey, Int>,
     exactTitle: String?,
 ): List<List<NovelBook>> {
     val byTitle = linkedMapOf<String, MutableList<MutableList<Candidate>>>()
     for (index in 0 until (lists.maxOfOrNull { it.size } ?: 0)) {
+        if (index % 64 == 0) currentCoroutineContext().ensureActive()
         for (list in lists) {
             val candidate = list.getOrNull(index) ?: continue
             val groups = byTitle.getOrPut(candidate.title) { mutableListOf() }

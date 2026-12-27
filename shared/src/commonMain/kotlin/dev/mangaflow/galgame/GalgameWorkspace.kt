@@ -209,8 +209,7 @@ internal class GalWorkspaceSession(val library: GalGameLibrary) {
     var credentials by mutableStateOf(touchGalSessionChanges.value)
     // An account switch invalidates online visits, not notes drafted for a local edition.
     val detachedRecords = mutableMapOf<String, GalRecordState>()
-    val recents = mutableStateOf<List<String>>(emptyList())
-    var positions by mutableStateOf(GalSearchPositions())
+    var searches = GalSearchSession(credentials)
 }
 
 private data class GalLaunchIssue(val game: GalGame, val runner: GalRunner, val result: GalLaunchResult)
@@ -325,13 +324,18 @@ internal fun GalgameWorkspace(
         previousViews = ArrayList(previousViews.dropLast(1))
         viewName = previous
     }
-    var query by rememberSaveable { mutableStateOf("") }
-    var discoverQuery by rememberSaveable { mutableStateOf("") }
     val sourcePrefs = remember(context) { preferences(context, "galgame_discovery_v1") }
     val sourceWrites = remember(sourcePrefs) { Mutex() }
     var sourceName by rememberSaveable { mutableStateOf(sourcePrefs.getString("source", GalSource.KUNGAL.name)) }
     var hiddenSources by remember(sourcePrefs) { mutableStateOf(sourcePrefs.getStringSet("hidden", emptySet()).orEmpty()) }
     val accountRevision by touchGalSessionChanges.collectAsState()
+    val searches = remember(session, accountRevision) {
+        session.searches.takeIf { it.owner === accountRevision } ?: GalSearchSession(accountRevision)
+    }
+    SideEffect { session.searches = searches }
+    val input = searches.inputs.getValue(view)
+    val query = if (view == GalView.DISCOVER) "" else input.term
+    val onlineInput = searches.online
     var touchGalConfigured by remember(context, accountRevision) { mutableStateOf(false) }
     var touchGalLoaded by remember(context, accountRevision) { mutableStateOf(false) }
     var touchGalReadFailed by remember(context) { mutableStateOf(false) }
@@ -352,11 +356,10 @@ internal fun GalgameWorkspace(
     val enabledSources = remember(hiddenSources, touchGalConfigured) { GalSource.entries.filter { option ->
         option.name !in hiddenSources && (option != GalSource.TOUCHGAL || touchGalConfigured)
     } }
-    val queryText = discoverQuery.trim()
+    val queryText = onlineInput.term.trim()
     // An online search owns its scope until closed. Even the empty editor is separate from the catalogue.
-    var searchOpen by rememberSaveable { mutableStateOf(false) }
-    var searchSource by rememberSaveable { mutableStateOf("all") }
-    val searching = searchOpen || discoverQuery.isNotEmpty()
+    var searchSource by searches.range
+    val searching = onlineInput.open || onlineInput.term.isNotEmpty()
     val drafting = searching && queryText.isEmpty()
     val rangeName = if (searching) searchSource else sourceName ?: "all"
     val range = remember(enabledSources, rangeName) { GalCatalogScope(enabledSources, rangeName) }
@@ -416,23 +419,21 @@ internal fun GalgameWorkspace(
         if (existing >= 0 && existing >= queueEntry) discardDetails(existing + 1)
         else detailHistory = detailHistory + GalDetailVisit(game, GalDetailTab.OVERVIEW, nextDetailSerial++)
     }
-    val catalogueScope = remember(context, accountRevision) { Any() }
+    val catalogueScope = searches
     val catalogueName = sourceName ?: "all"
-    var homeFilter by remember(catalogueScope, catalogueName, view) { mutableStateOf(GalDiscoveryFilter.ALL) }
+    var homeFilter by searches.homeFilter
     val discoveryFilter = if (searching) GalDiscoveryFilter.ALL else homeFilter
     val catalogueKey = if (discoveryFilter == GalDiscoveryFilter.ALL) catalogueName
         else "$catalogueName:${discoveryFilter.name}"
     val selectedDiscoverId = session.catalogueOrigins[catalogueKey]
     // Confirmed searches stay in memory across source toggles, but never across accounts.
-    var recents by session.recents
+    var recents by searches.recents
     fun recordQuery(text: String) {
-        val term = text.take(160).trim()
+        val term = text.take(160).trimEnd { it.isHighSurrogate() }.trim()
         if (term.isNotEmpty()) recents = listOf(term) + recents.filterNot { it.equals(term, true) }.take(9)
     }
     LaunchedEffect(session, accountRevision) {
         if (session.credentials !== accountRevision) {
-            recents = emptyList()
-            session.positions = GalSearchPositions()
             session.catalogueOrigins.clear()
             session.toolMemory.page = null
             val boundary = detailHistory.indexOfFirst {
@@ -456,13 +457,12 @@ internal fun GalgameWorkspace(
                 }
                 state.releases.clear()
             }
-            discoverQuery = ""
             session.credentials = accountRevision
         }
     }
-    val searchPositions = session.positions
+    val searchPositions = searches.positions
     val searchPosition = remember(searchPositions, queryText, rangeName) { searchPositions.position(queryText, rangeName) }
-    var selectedSearchId by rememberSaveable(catalogueScope, queryText, rangeName) { mutableStateOf(searchPosition.origin) }
+    var selectedSearchId by remember(searchPosition) { mutableStateOf(searchPosition.origin) }
     SideEffect { searchPosition.origin = selectedSearchId }
     DisposableEffect(searchPosition) {
         onDispose { searchPositions.save(queryText, rangeName, searchPosition) }
@@ -471,9 +471,8 @@ internal fun GalgameWorkspace(
     val localSearch = view != GalView.DISCOVER && query.isNotBlank()
     val localKey = libraryFilter.paneKey(view, recentScope)
     val refined = libraryFilter.hasRefinements(view)
-    var searchSelection by rememberSaveable(localKey, libraryFilter, query.trim()) { mutableStateOf<String?>(null) }
     val selectedId = when {
-        localSearch -> searchSelection
+        localSearch -> input.selectedId(localKey, libraryFilter)
         refined -> session.refinedSelections[localKey]?.takeIf { it.first == libraryFilter }?.second
         else -> librarySelections[localKey]
     }
@@ -636,7 +635,7 @@ internal fun GalgameWorkspace(
         } else {
             previousViews = arrayListOf()
             viewName = GalView.STAGE.name
-            query = ""
+            searches.inputs.getValue(GalView.STAGE).dismiss()
             session.filters.getValue(GalView.STAGE).value = GalLibraryFilter()
             librarySelections[GalView.STAGE.name] = id
         }
@@ -647,6 +646,7 @@ internal fun GalgameWorkspace(
 
     fun setCatalogue(name: String) {
         if (sourceName == name) return
+        homeFilter = GalDiscoveryFilter.ALL
         sourceName = name
         scope.launch {
             sourceWrites.withLock {
@@ -669,7 +669,7 @@ internal fun GalgameWorkspace(
             val chosen = enabledSources.firstOrNull { it.name == name }
             if (chosen?.queryHint("") != null) {
                 searchSource = name
-                searchOpen = true
+                onlineInput.open = true
             }
         }
     }
@@ -678,14 +678,14 @@ internal fun GalgameWorkspace(
         session.catalogueOrigins.toMap().forEach { (key, origin) ->
             if (key == option.name || key.startsWith(prefix) || origin.startsWith(prefix)) session.catalogueOrigins.remove(key)
         }
-        session.positions.forgetProvider(option)
+        searchPositions.forgetProvider(option)
         if (selectedSearchId?.startsWith(prefix) == true) selectedSearchId = null
         // Keep both scopes explicit. Disabling one site should never submit a query to other sites.
     }
     fun searchTitle(title: String) {
         searchSource = "all"
-        searchOpen = true
-        discoverQuery = title.take(160)
+        onlineInput.open = true
+        onlineInput.replace(title)
         selectView(GalView.DISCOVER)
     }
 
@@ -918,7 +918,7 @@ internal fun GalgameWorkspace(
                 importing = false
                 selectView(GalView.LIBRARY)
                 session.filters.getValue(GalView.LIBRARY).value = GalLibraryFilter()
-                query = ""
+                searches.inputs.getValue(GalView.LIBRARY).dismiss()
                 librarySelections[GalView.LIBRARY.name] = game.id
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -967,11 +967,9 @@ internal fun GalgameWorkspace(
     // Sorting is independent of typing, the status tabs and the history date range.
     val baseFilter = libraryFilter.copy(status = null, period = GalHistoryPeriod.ALL)
     val order = if (view == GalView.RECENT && baseFilter.sort == GalLibrarySort.DEFAULT) recentScope else GalRecentScope.ALL
-    val sortedLibrary = remember(items, view, baseFilter, order) {
-        galLibraryResults(items, view, "", baseFilter, order)
-    }
     val localTerm = query.trim()
-    val matches = remember(sortedLibrary, localTerm) { sortedLibrary.filterGalLibraryQuery(localTerm) }
+    val localResults = rememberGalLibraryMatches(items, view, baseFilter, order, localTerm)
+    val matches = localResults?.games.orEmpty()
     val statusCounts = remember(matches, view) {
         if (view == GalView.RECENT) emptyMap() else matches.groupingBy { it.playStatus }.eachCount()
     }
@@ -1018,15 +1016,21 @@ internal fun GalgameWorkspace(
     val resetPeriod = remember(resetTimeline, period, selectedLibrary, recentScope) {
         resetTimeline && period != GalHistoryPeriod.ALL && selectedLibrary.any { it.activityAt(recentScope) > 0L }
     }
-    val filtersHideResults = remember(view, items, localTerm, libraryFilter, filtered, resetTimeline) {
-        !discover && !resetTimeline && libraryFilter != clearFilter && filtered.isEmpty() && items.isNotEmpty() &&
-            items.hasGalLibraryMatch(localTerm, view, clearFilter)
-    }
+    val filtersHideResults = !discover && !resetTimeline && libraryFilter != clearFilter && filtered.isEmpty() &&
+        localResults?.hasVisibleMatch == true
     val results = rememberGalCatalogue(context, catalogueScope, range, sourceList, queryText, drafting,
-        active = discover && active, recents = recents, highlightsBySource = highlightsBySource)
+        active = discover && active && !onlineInput.composing && (stageVisible || sourcePickerOpen) &&
+            lifecycle.isAtLeast(Lifecycle.State.STARTED),
+        recents = recents, highlightsBySource = highlightsBySource)
     val groups = results.groups
     val feeds = results.feeds
     val pending = results.pending
+    val slow = results.slow
+    val waitingLabel = when (slow.size) {
+        0 -> null
+        1 -> "${slow.first().title} 仍在响应"
+        else -> "${slow.size} 个来源响应较慢"
+    }
     val onlineById = remember(groups) { groups.associateBy(GalCatalogGroup::id) }
     val lookup = remember(library, items) { library.DiscoveryLookup(items, recordsById) }
     val currentLookup by rememberUpdatedState(lookup)
@@ -1122,23 +1126,22 @@ internal fun GalgameWorkspace(
     fun retryDiscover(option: GalSource? = null, failuresOnly: Boolean = false) = results.retry(option, failuresOnly)
     val canExpandSearch = discover && queryText.isNotEmpty() && !range.all &&
         enabledSources.any { it !in range.sources && it.queryHint(queryText) == null } &&
-        pending.isEmpty() && feeds.size == sourceList.size
+        (slow.isNotEmpty() || pending.isEmpty() && feeds.size == sourceList.size)
     val catalogue = GalCatalogControls(
         range = range, catalogueName = catalogueKey, searching = searching, position = searchPosition,
-        failed = failedCount, waiting = pending.size, sourceCount = sourceList.size,
+        failed = failedCount, waiting = pending.size, slow = slow.size, sourceCount = sourceList.size,
         selectedOrigin = discoverySelection.takeIf { activeSelection != null }, onChoose = ::chooseScope,
         onSearch = { visible ->
             if (visible && !searching && sourceList.isEmpty() && range.sources.isNotEmpty()) searchSource = range.name
-            searchOpen = visible
-            if (!visible) {
-                discoverQuery = ""
+            if (visible) onlineInput.open = true else {
+                onlineInput.dismiss()
                 searchSource = "all"
             }
         },
         recents = recents, suggestions = results.suggestions,
         onSubmit = { text ->
-            recordQuery(text)
-            discoverQuery = text.take(160)
+            onlineInput.replace(text)
+            recordQuery(onlineInput.term)
         },
         onRemove = { term ->
             recents = recents.filterNot { it.equals(term, true) }
@@ -1199,14 +1202,23 @@ internal fun GalgameWorkspace(
         }
     }
 
+    val stageAvailable by rememberUpdatedState(acceptsStageInput)
+    fun ownsRows() = stageAvailable && !working && viewName == view.name && !input.composing &&
+        searches.owner === touchGalSessionChanges.value && input.term.trim() == (if (discover) queryText else localTerm) &&
+        (!discover || onlineInput.open == searching && (if (onlineInput.open) searchSource else sourceName ?: "all") == rangeName)
+
+    fun sourceAllowed(source: GalSource) = source.name !in hiddenSources &&
+        (source != GalSource.TOUCHGAL || touchGalConfigured)
+
     fun openStageGame(game: GalGame, launch: Boolean, tab: GalDetailTab = GalDetailTab.OVERVIEW) {
+        if (!ownsRows()) return
         if (!discover) {
             val current = currentDisplay[game.id]?.takeIf { it.sameLaunchSettings(game) && it.hidden == game.hidden } ?: return
             // Display-only fallback artwork must not enter the editor baseline.
             return openLocalOrDetail(currentRecords[current.id] ?: return, launch)
         }
         val online = currentOnline[game.id]?.main?.takeIf {
-            it.source == game.onlineSource && it.pageUrl == game.onlinePage
+            sourceAllowed(it.source) && it.source == game.onlineSource && it.pageUrl == game.onlinePage
         } ?: return
         if (queryText.isNotEmpty()) selectedSearchId = online.stageId
         recordQuery(queryText)
@@ -1232,7 +1244,6 @@ internal fun GalgameWorkspace(
 
     // The public catalogue keeps window titles behind a deliberate “本机续玩” action.
     // Library tabs can return to their original window, never a replacement process.
-    val stageAvailable by rememberUpdatedState(acceptsStageInput)
     val runningActions = if (discover) emptyList() else library.activeSessions.mapNotNull { id ->
         val game = recordsById[id]?.takeUnless { it.hidden } ?: return@mapNotNull null
         val live = library.runningGame(id)?.takeIf { it.display != null } ?: return@mapNotNull null
@@ -1246,17 +1257,17 @@ internal fun GalgameWorkspace(
     }
     val websiteOpener = LocalGalWebsiteOpener provides ::openWebsite
     Box(modifier.fillMaxSize()) {
-        GalgameStage(stageItems, selected, view, if (discover) discoverQuery else query, working || (!discover && !library.loaded),
+        GalgameStage(stageItems, selected, view, input, working || (!discover && !library.loaded),
             onNavigate = onNavigate, onView = ::selectView,
             onDownloads = { downloadQueueOpen = true },
             onCalendar = { discoveryTool = GalDiscoveryTool.CALENDAR },
             onRankings = { discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS },
-            onQuery = { if (discover) discoverQuery = it.take(160) else query = it.take(160) },
             onImport = {
                 if (library.unreadable) notify("无法读取既有游戏库，已保留原数据。") else { importIssue = null; importing = true }
             },
-            onSelect = { id ->
-                if (localSearch) searchSelection = id
+            onSelect = select@{ id ->
+                if (!ownsRows()) return@select
+                if (localSearch) input.select(localKey, libraryFilter, id)
                 else if (!discover && refined) session.refinedSelections[localKey] = libraryFilter to id
                 else if (!discover) librarySelections[localKey] = id
                 else if (queryText.isEmpty()) onlineById[id]?.main?.let { session.catalogueOrigins[catalogueKey] = it.stageId }
@@ -1283,7 +1294,7 @@ internal fun GalgameWorkspace(
                 }
             },
             onPlayInstalled = { game ->
-                if (stageAvailable && !working && currentShortcut == game && currentRecords[game.id] == game &&
+                if (ownsRows() && currentShortcut == game && currentRecords[game.id] == game &&
                     game.id != library.activeSaveGame && !library.isStarting(game.id) &&
                     (game.id !in library.activeSessions || library.runningGame(game.id)?.display != null)) {
                     openLocalOrDetail(game, launch = true)
@@ -1292,8 +1303,10 @@ internal fun GalgameWorkspace(
             onPlay = { game -> openStageGame(game, launch = true) },
             onDetails = { game -> openStageGame(game, launch = false) },
             onToggleFavorite = { game -> scope.launch { library.load(); save {
+                if (!ownsRows()) return@save
                 val group = currentOnline[game.id].takeIf { discover }
-                if (discover && (group == null || group.main.source != game.onlineSource || group.main.pageUrl != game.onlinePage))
+                if (discover && (group == null || group.main.source != game.onlineSource || group.main.pageUrl != game.onlinePage ||
+                        group.origins.any { !sourceAllowed(it.source) }))
                     return@save
                 val online = group?.main
                 val origins = group?.origins.orEmpty()
@@ -1319,7 +1332,7 @@ internal fun GalgameWorkspace(
                 }
             } } }, modifier = Modifier.fillMaxSize().then(if (visit == null) routeArrival else Modifier),
             active = acceptsStageInput, searchRequest = searchRequest, searchBlocked = !stageVisible || working,
-            loadingLibrary = !discover && !library.loaded,
+            loadingLibrary = !discover && !library.loaded, filteringLibrary = localResults == null,
             catalogue = catalogue,
             desktopProfileNavigation = desktopProfileNavigation,
             onStageBackChange = { stageBack = it },
@@ -1379,6 +1392,7 @@ internal fun GalgameWorkspace(
             emptyMessage = if (!discover) {
                 when {
                     library.unreadable -> "暂时无法读取本机游戏库，已有数据未改动。"
+                    localResults == null -> if (localSearch) "正在搜索${view.title}…" else "正在整理${view.title}…"
                     resetPeriod -> "${period.title}没有匹配的记录"
                     resetTimeline && recentScope == GalRecentScope.OPENED -> "暂无确认打开的游戏，启动请求可在最近活动中查看"
                     resetTimeline -> "暂无匹配的启动请求"
@@ -1391,6 +1405,7 @@ internal fun GalgameWorkspace(
                     selectedSource.queryHint(queryText)?.let { "${selectedSource.title} · $it" }
                 }
                     ?: if (queryText.isEmpty()) "请输入标题搜索这些来源" else "请缩短关键词或切换来源"
+                waitingLabel != null -> "已响应 ${sourceList.size - pending.size} / ${sourceList.size} · $waitingLabel"
                 pending.isNotEmpty() || feeds.size < sourceList.size -> "正在加载线上作品…"
                 allDiscoverSourcesFailed -> failed.values.singleOrNull()?.error ?: "所选来源暂时不可用，可在来源中查看原因"
                 failedCount > 0 -> "已响应的来源暂无匹配，另有 $failedCount 个来源异常"
@@ -1408,6 +1423,7 @@ internal fun GalgameWorkspace(
                 range.sources.isEmpty() -> "选择来源"
                 sourceList.isEmpty() -> if (queryText.isEmpty()) "仅搜索" else "调整关键词"
                 drafting -> "${sourceList.size} 个来源"
+                waitingLabel != null -> "${sourceList.size - pending.size}/${sourceList.size} · $waitingLabel"
                 pending.isNotEmpty() -> "已响应 ${sourceList.size - pending.size} / ${sourceList.size}" +
                     if (failedCount > 0) " · $failedCount 异常" else ""
                 retainedCount > 0 -> "$failedCount 异常 · 已保留结果"
@@ -1581,7 +1597,7 @@ internal fun GalgameWorkspace(
 
     if (libraryToolsOpen && !downloadQueueOpen && visit == null) {
         GalLibraryTools(library, libraryFilter, view, recentScope, { recentScopeName = it.name },
-            filtered, { libraryFilter = it }, enabled = library.loaded && !library.unreadable && !working,
+            filtered, { libraryFilter = it }, enabled = library.loaded && localResults != null && !library.unreadable && !working,
             onDismiss = { libraryToolsOpen = false }, onDownloads = { downloadQueueOpen = true },
             onStorage = {
                 libraryToolsOpen = false
@@ -1620,7 +1636,7 @@ internal fun GalgameWorkspace(
             importing = false
             selectView(GalView.LIBRARY)
             session.filters.getValue(GalView.LIBRARY).value = GalLibraryFilter()
-            query = ""
+            searches.inputs.getValue(GalView.LIBRARY).dismiss()
             val target = game ?: review.added?.firstOrNull()
             if (target != null) librarySelections[GalView.LIBRARY.name] = target.id
             if (game != null) library.items.orEmpty().firstOrNull { it.id == game.id }?.let {
@@ -1773,7 +1789,7 @@ internal fun GalgameWorkspace(
                                 if (!stored) {
                                     selectView(GalView.STAGE)
                                     session.filters.getValue(GalView.STAGE).value = GalLibraryFilter()
-                                    query = ""
+                                    searches.inputs.getValue(GalView.STAGE).dismiss()
                                     librarySelections[GalView.STAGE.name] = game.id
                                 }
                                 if (draft.page == GalEditorPage.EDIT_FROM_OVERVIEW ||

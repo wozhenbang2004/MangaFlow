@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +37,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -242,21 +244,27 @@ internal fun ChapterSearchField(
     acceptNumpadEnter: Boolean = false,
     submitSingleMatch: Boolean = false,
     subject: String = "章节",
+    paneFocus: DesktopSearchFocus? = null,
+    shortcut: ((KeyEvent) -> Boolean)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val keyboard = LocalSoftwareKeyboardController.current
     val style = if (showKeyboardOnOpen) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall
     val requester = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
-    val currentText = remember(query) { mutableStateOf(query) }
+    val editor = remember(subject) { SearchEditBuffer(query, Int.MAX_VALUE) }
+    val shown = editor.display(query)
+    SideEffect { editor.acknowledge(query) }
+    LaunchedEffect(active) { if (!active) editor.cancelComposition() }
     var pressedEnter by remember(active, focused) { mutableStateOf<ChapterEnterPress?>(null) }
     var appliedRequest by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(focusRequest, active) {
         if (active && focusRequest > 0 && appliedRequest != focusRequest) {
             withFrameNanos { }
-            requester.requestFocus()
-            if (showKeyboardOnOpen) keyboard?.show()
-            appliedRequest = focusRequest
+            if (requester.requestSearchFocus { active }) {
+                if (showKeyboardOnOpen) keyboard?.show()
+                appliedRequest = focusRequest
+            }
         }
     }
     val shape = RoundedCornerShape(10.dp)
@@ -270,26 +278,33 @@ internal fun ChapterSearchField(
         .padding(start = 10.dp, end = 3.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.Outlined.Search, null, Modifier.size(17.dp),
             tint = if (active && (focused || query.isNotEmpty())) colors.primary else colors.onSurfaceVariant)
-        BasicTextField(query, onValueChange = {
-            currentText.value = it
-            onQuery(it)
+        BasicTextField(shown, onValueChange = {
+            if (it.composition != null || it.text != editor.value.text) pressedEnter = null
+            if (active) editor.edit(it, onQuery)
         }, enabled = active, singleLine = true,
             textStyle = style.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.primary),
             keyboardOptions = if (showKeyboardOnOpen) KeyboardOptions(imeAction = ImeAction.Search)
                 else KeyboardOptions.Default,
             keyboardActions = if (showKeyboardOnOpen) KeyboardActions(onSearch = {
-                keyboard?.hide()
-                if (submitSingleMatch && active && query.isNotBlank() && currentText.value == query &&
-                    openMatchKey != null) onOpenMatch?.invoke()
+                val composing = editor.composing
+                if (active && composing && !desktop) editor.edit(editor.value.copy(composition = null), onQuery)
+                if (!desktop || !composing) keyboard?.hide()
+                if (submitSingleMatch && active && !composing && query.isNotBlank() &&
+                    editor.value.text == query && openMatchKey != null) onOpenMatch?.invoke()
             })
                 else KeyboardActions.Default,
             modifier = Modifier.weight(1f).heightIn(min = if (showKeyboardOnOpen) 48.dp else 0.dp)
                 .padding(horizontal = 8.dp, vertical = 8.dp)
+                .searchPaneInput(paneFocus, requester, active, shortcut) { editor.composing }
                 .focusRequester(requester).onFocusChanged { focused = it.isFocused }
                 .onPreviewKeyEvent { event ->
                     val opensMatch = event.key == Key.Enter ||
                         (desktop && acceptNumpadEnter && event.key == Key.NumPadEnter)
                     if (!active || !opensMatch) return@onPreviewKeyEvent false
+                    if (editor.composing || editor.value.text != query) {
+                        pressedEnter = null
+                        return@onPreviewKeyEvent false
+                    }
                     if (event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) {
                         pressedEnter = null
                         return@onPreviewKeyEvent false
@@ -300,7 +315,7 @@ internal fun ChapterSearchField(
                         pressedEnter = ChapterEnterPress(event.key, query, openMatchKey)
                     } else if (event.type == KeyEventType.KeyUp) {
                         pressedEnter = null
-                        if (press != null && press.key == event.key && press.query == query && currentText.value == query &&
+                        if (press != null && press.key == event.key && press.query == query && editor.value.text == query &&
                             press.target != null && press.target == openMatchKey) onOpenMatch?.invoke()
                     }
                     onOpenMatch != null || press?.target != null
@@ -308,23 +323,22 @@ internal fun ChapterSearchField(
                 .semantics { contentDescription = if (showFindShortcut) "查找$subject，Ctrl+F" else "查找$subject" },
             decorationBox = { input ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) Text(if (focused && placeholder == chapterSearchHint)
+                    if (shown.text.isEmpty()) Text(if (focused && placeholder == chapterSearchHint)
                         "例如 番外 1-5 或 第2卷至第4卷" else placeholder,
                         color = colors.onSurfaceVariant, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     input()
                 }
             })
-        if (desktop && showFindShortcut && query.isEmpty() && !focused) {
+        if (desktop && showFindShortcut && shown.text.isEmpty()) {
             DesktopShortcutHint("Ctrl+F", Modifier.padding(end = 5.dp))
         }
-        if (desktop && showFindShortcut && focused && active && onOpenMatch != null && query.isNotEmpty())
+        if (desktop && showFindShortcut && focused && active && onOpenMatch != null &&
+            shown.text.isNotEmpty() && !editor.composing && shown.text == query)
             DesktopShortcutHint("Enter", Modifier.padding(end = 4.dp))
-        if (query.isEmpty() && !desktop && showKeyboardOnOpen) Box(Modifier.size(48.dp))
-        if (query.isNotEmpty()) MotionIconButton(onClick = {
-            currentText.value = ""
-            onQuery("")
-            requester.requestFocus()
-            if (showKeyboardOnOpen) keyboard?.show()
+        if (shown.text.isEmpty() && !desktop && showKeyboardOnOpen) Box(Modifier.size(48.dp))
+        if (shown.text.isNotEmpty()) MotionIconButton(onClick = {
+            editor.replace("", onQuery)
+            if (requester.tryAttachedFocus() && showKeyboardOnOpen) keyboard?.show()
         }, enabled = active, modifier = Modifier.size(if (showKeyboardOnOpen) 48.dp else 30.dp),
             tooltip = "清除${subject}搜索") {
             Icon(Icons.Outlined.Close, "清除${subject}搜索", Modifier.size(16.dp))

@@ -196,13 +196,18 @@ internal suspend fun browseGalSources(
 
 internal suspend fun browseGalSource(
     context: PlatformContext, source: GalSource, query: String, refresh: Boolean = false,
+    owner: Any = touchGalSessionChanges.value,
 ): GalSourceResults {
     val term = query.trim()
     source.queryHint(term)?.let { return GalSourceResults(emptyList(), hint = it) }
     return try {
         // Include time queued behind a request from another pane, not just network time.
         withTimeoutOrNull(18_000L) {
-            withGalSourceRequest(source) { readGalCatalogPage(context, source, term, refresh) }
+            withGalSourceRequest(source) {
+                // The request may have waited behind another lookup while the account changed.
+                if (owner !== touchGalSessionChanges.value) GalSourceResults(emptyList(), "账户已变更，请重新搜索。")
+                else readGalCatalogPage(context, source, term, refresh, owner)
+            }
         } ?: GalSourceResults(emptyList(), "请求超时，请检查线路后重试。")
     } catch (cancelled: CancellationException) {
         throw cancelled
@@ -212,7 +217,7 @@ internal suspend fun browseGalSource(
 }
 
 private suspend fun readGalCatalogPage(
-    context: PlatformContext, source: GalSource, query: String, refresh: Boolean,
+    context: PlatformContext, source: GalSource, query: String, refresh: Boolean, owner: Any,
 ): GalSourceResults {
     val rows = when (source) {
         GalSource.AUTHOR -> browseGalAuthorReleases(query)
@@ -220,7 +225,7 @@ private suspend fun readGalCatalogPage(
         GalSource.GALZY -> browseGalGalzy(context, query)
         GalSource.SHIONLIB -> browseGalShionlib(context, query)
         GalSource.SAKUGAL -> browseGalSakuGal(context, query)
-        GalSource.TOUCHGAL -> browseGalTouchGal(context, query)
+        GalSource.TOUCHGAL -> browseGalTouchGal(context, query, owner)
         GalSource.ITCH -> browseGalItch(context, query, refresh)
         GalSource.CNGAL -> browseGalChinese(context, query)
         GalSource.NEXTMOE -> browseGalNextMoe(context, query)

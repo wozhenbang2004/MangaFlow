@@ -305,12 +305,13 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
             val entry = row.item
             val label = episodeByFile[entry.id]?.let(episodes::get)?.let(::animeEpisodeLabel)
             AnimePaneChoice(row.name, false, {
-                if (canBrowse() && folder.entries === rows && !folder.loginRequired) {
+                if (canBrowse() && folder.entries === rows && !folder.loginRequired && folder.filters.ready) {
                     if (entry.directory) visit.folder = QuarkFolder(entry.id, entry.name, folder) else visit.selected = entry
                 }
             }, if (entry.directory) Icons.Outlined.FolderOpen else Icons.Outlined.PlayCircleOutline, detail = label,
                 count = if (entry.directory) null else row.size?.let(::animeBytes),
-                enabled = visible && !folder.loginRequired && !(loading && folder.requestedPage == 0))
+                enabled = visible && !folder.loginRequired && folder.filters.ready && !(loading && folder.requestedPage == 0),
+                modifier = Modifier.animeSearchResults(folder.filters.input, visible && folder.filters.searching))
         }
         item {
             when {

@@ -49,8 +49,8 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     private val registered = (online + local).associateBy(NovelSource::id)
     val library = NovelLibraryStore.get(context)
     private val followTransfers = Semaphore(2)
-    private val downloadQueue = NovelDownloadQueue(context, scope, library) { book, chapter ->
-        read(book, chapter)
+    private val downloadQueue = NovelDownloadQueue(context, scope, library) { book, chapter, volume ->
+        read(book, chapter, volume)
     }
     val downloads = downloadQueue.entries
     val downloadLoading = downloadQueue.loading
@@ -190,8 +190,8 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         source(book.sourceId).chapters(book.id, volume).distinctBy(NovelChapter::id)
     }
 
-    suspend fun read(book: NovelBook, chapter: NovelChapter, volumeId: String? = null): NovelDocument =
-        library.downloaded(book.key, chapter.id, volumeId) ?: withContext(Dispatchers.IO) {
+    suspend fun read(book: NovelBook, chapter: NovelChapter, volumeId: String): NovelDocument =
+        library.downloaded(NovelChapterKey(book.key, volumeId, chapter.id)) ?: withContext(Dispatchers.IO) {
             if (chapter.locked) throw NovelAccessException("这章需要在来源完成授权后阅读。")
             source(book.sourceId).read(book.id, chapter).also {
                 require(it.blocks.isNotEmpty()) { "来源未返回可读正文。" }

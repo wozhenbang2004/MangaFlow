@@ -74,11 +74,10 @@ internal class NovelOfflineRemoval(
     val entries: List<NovelDownload>,
     val bytes: Long?,
     damaged: Set<NovelDownload>,
+    private val volumeTitle: String,
     val filtered: Boolean = false,
 ) {
     val damagedEntries = entries.filterTo(mutableSetOf()) { it in damaged }
     val first get() = entries.first()
-    val scope get() = if (entries.size == 1) first.chapter.title
-        else entries.firstNotNullOfOrNull { it.order?.volumeTitle?.takeIf(String::isNotBlank) }
-            ?: "${first.chapter.title} … ${entries.last().chapter.title}"
+    val scope get() = if (entries.size == 1) "$volumeTitle · ${first.chapter.title}" else volumeTitle
 }

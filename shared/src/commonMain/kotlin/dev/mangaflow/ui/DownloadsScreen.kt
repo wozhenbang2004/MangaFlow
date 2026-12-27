@@ -125,6 +125,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.key
@@ -415,7 +416,7 @@ private fun SelectChapterMatches(query: String, matches: List<DownloadEntry>?, e
     }
 }
 
-private fun Modifier.chapterSearchEscape(enabled: Boolean, onEscape: () -> Unit) = onPreviewKeyEvent { event ->
+private fun chapterSearchEscape(enabled: Boolean, onEscape: () -> Unit): (KeyEvent) -> Boolean = { event ->
     if (enabled && event.key == Key.Escape && event.type == KeyEventType.KeyDown) {
         onEscape()
         true
@@ -2070,10 +2071,10 @@ fun DownloadsScreen(
                                                 }
                                                 ChapterSearchField(inlineQuery, editQuery, if (android) androidInlineFocusRequest else inlineFocusRequest,
                                                     active = canUseChapters, modifier = Modifier.weight(1f)
-                                                        .chapterSearchEscape(desktop && canUseChapters) {
-                                                            if (inlineQuery.isEmpty()) closeInlineSearch() else editQuery("")
-                                                        }
                                                         .onFocusChanged { chapterFieldFocused = it.hasFocus }.focusGroup(),
+                                                    shortcut = chapterSearchEscape(desktop && canUseChapters) {
+                                                        if (inlineQuery.isEmpty()) closeInlineSearch() else editQuery("")
+                                                    },
                                                     showKeyboardOnOpen = !desktop,
                                                     acceptNumpadEnter = desktop,
                                                     openMatchKey = firstMatch?.let { pageFilter to DownloadRunIdentity(it) },
@@ -2827,9 +2828,8 @@ private fun DesktopDownloadChapterPane(
             val firstMatch = visible?.firstOrNull()?.takeIf { !managing && search.isNotEmpty() }
             Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 ChapterSearchField(query, { query = it }, fieldRequest, findActive && !managing,
-                    modifier = Modifier.weight(1f)
-                        .chapterSearchEscape(findActive && !managing && query.isNotEmpty()) { query = "" }
-                        .onFocusChanged { onFindFocus(it.hasFocus) }.focusGroup(),
+                    modifier = Modifier.weight(1f).onFocusChanged { onFindFocus(it.hasFocus) }.focusGroup(),
+                    shortcut = chapterSearchEscape(findActive && !managing && query.isNotEmpty()) { query = "" },
                     openMatchKey = firstMatch?.let { filter to DownloadRunIdentity(it) },
                     onOpenMatch = firstMatch?.let { entry -> { if (query.trim() == search) inspect(entry) } },
                     showFindShortcut = true, acceptNumpadEnter = true)

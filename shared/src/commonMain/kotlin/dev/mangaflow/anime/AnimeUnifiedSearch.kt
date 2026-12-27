@@ -42,6 +42,12 @@ data class AnimeSearchGroup(
     val sources: List<AnimeSourceTitle> = emptyList(),
 )
 
+/** A single in-memory return point for a temporarily unmounted search. Native URLs never enter saved state. */
+internal class AnimeSearchReturn(
+    val visit: Pair<Long, Long>, val reference: AnimeSourceTitle?, val referenceDraft: String,
+    val query: String, val group: AnimeSearchGroup?, val keyboard: Boolean,
+)
+
 internal data class AnimeSearchIndex(
     val items: List<AnimeSubject> = emptyList(),
     val page: Int = 0,
@@ -525,7 +531,7 @@ internal class AnimeUnifiedSearch(
     }
 }
 
-private fun animeSearchFailure(failure: Exception): String {
+internal fun animeSearchFailure(failure: Exception): String {
     if (failure is ExpiredAnimeSearchPage) return "分页已过期。重新查找会从第一页更新这份目录。"
     if (failure is TimeoutCancellationException) return searchFailureMessage(failure)
     if (failure is CancellationException) return "查询中断，已保留当前结果。"
@@ -565,8 +571,11 @@ internal suspend fun searchAnimeVariants(terms: List<String>, target: AnimeSubje
             }
             if (refused) throw error
             // A failed route or transport timeout affects every spelling of this work.
-            if (target == null && (error is DownloadRouteException || error is AnimeSourceReadCache.ReadTimeout ||
-                    networkFailureKind(error) != null)) throw error
+            if (error is DownloadRouteException || error is AnimeSourceReadCache.ReadTimeout ||
+                networkFailureKind(error) != null) {
+                firstResult?.let { return it }
+                throw error
+            }
             failure = error
             continue
         }

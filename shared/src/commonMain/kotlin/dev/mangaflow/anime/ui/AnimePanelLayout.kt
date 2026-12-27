@@ -96,7 +96,7 @@ internal fun AnimePaneLayout(
 
 @Composable
 internal fun AnimePaneChoice(label: String, selected: Boolean, onSelect: () -> Unit, icon: ImageVector? = null,
-    count: String? = null, detail: String? = null, enabled: Boolean = true) {
+    count: String? = null, detail: String? = null, enabled: Boolean = true, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val input = remember { MutableInteractionSource() }
     val hovered = input.collectIsHoveredAsState()
@@ -109,7 +109,7 @@ internal fun AnimePaneChoice(label: String, selected: Boolean, onSelect: () -> U
         if (motion) tween(MangaMotion.Quick) else snap(), label = "anime-pane-choice")
     val marker = animateColorAsState(if (selected) colors.primary else colors.primary.copy(alpha = 0f),
         if (motion) tween(MangaMotion.Quick) else snap(), label = "anime-pane-marker")
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+    Row(modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
         .drawBehind {
             drawRect(fill.value)
             val width = 3.dp.toPx()

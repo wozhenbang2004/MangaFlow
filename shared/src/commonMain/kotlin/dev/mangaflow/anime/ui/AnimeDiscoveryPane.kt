@@ -564,7 +564,8 @@ internal fun AnimeTagSearch(state: AnimeScreenState, controller: AnimeController
                 Icon(Icons.Outlined.Tune, "标签来源与筛选", Modifier.size(18.dp))
             }
         }
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)
+            .desktopSearchResultsGroup(contentActive && showChoices)) {
             AnimeTagPicker(controller, query.provider, selectedTags, draft, contentActive,
                 maxChoicesHeight = (maxHeight - 112.dp).coerceAtLeast(0.dp),
                 choosing = showChoices, onChoosing = onChoosingChange,
@@ -584,7 +585,7 @@ internal fun AnimeTagSearch(state: AnimeScreenState, controller: AnimeController
             val columns = if (platformKind == PlatformKind.DESKTOP) state.discoveryColumns else 1
             AnimeDiscoveryFeedGrid(key, feed, columns, scrolls, 8.dp,
                 partial = rememberDiscoveryHistory(state).partial,
-                modifier = Modifier.fillMaxWidth().weight(1f), active = contentActive,
+                modifier = Modifier.fillMaxWidth().weight(1f).desktopSearchResultsGroup(contentActive), active = contentActive,
                 onOpen = { item -> currentItem(item)?.let(onOpen) },
                 onScores = { item -> currentItem(item)?.let { ratings.open(it.ratingRequest()) } },
                 workActions = workActions.forCurrent { subject -> currentFeed()?.items?.firstNotNullOfOrNull {

@@ -89,6 +89,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.ui.FeaturedCoverColors
+import dev.mangaflow.ui.tryAttachedFocus
 import dev.mangaflow.ui.discoveryPaper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -156,6 +157,8 @@ import dev.mangaflow.ui.searchMatchText
 import dev.mangaflow.ui.SectionTabViewport
 import dev.mangaflow.ui.SegmentedGlassHeader
 import dev.mangaflow.ui.rememberBrowseTabInk
+import dev.mangaflow.ui.rememberSearchReceipt
+import dev.mangaflow.ui.searchReceipt
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -166,6 +169,7 @@ import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.MotionRefreshBox
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.rememberSceneArrival
@@ -189,9 +193,25 @@ internal class NovelBrowseReading(
     val resume: (NovelBookKey, NovelCheckpoint) -> Unit,
 )
 
-// One physical viewport at a time. Pass the edition and pixel offset between
-// the expanded editor and the full results page without retaining a result list.
-private class NovelSearchAnchor(var key: String? = null, var offset: Int = 0)
+// Never retain a grid, result list, or login credentials for an inactive query.
+internal class NovelSearchAnchor(var key: String? = null, var offset: Int = 0, var selection: String? = null)
+
+internal class NovelSearchPositions {
+    private data class Visit(val term: String, val sources: Set<String>, val filter: NovelBrowseFilter)
+    private val recent = linkedMapOf<Visit, NovelSearchAnchor>()
+
+    fun position(term: String, sources: Set<String>, filter: NovelBrowseFilter): NovelSearchAnchor {
+        val visit = Visit(term, sources, filter)
+        val position = recent.remove(visit) ?: NovelSearchAnchor()
+        recent[visit] = position
+        if (recent.size > 16) recent.remove(recent.keys.first())
+        return position
+    }
+
+    fun forget(term: String? = null) {
+        if (term == null) recent.clear() else recent.keys.removeAll { it.term.equals(term, true) }
+    }
+}
 
 // Keep the same lazy layout under the glass while text, the keyboard and search
 // providers change. This value carries no callbacks or network capability.
@@ -352,6 +372,7 @@ internal fun NovelBrowsePane(
     onRefresh: () -> Unit,
     onNavigation: @Composable () -> Unit,
     modifier: Modifier = Modifier,
+    searchPositions: NovelSearchPositions,
     searchRequest: Int = 0,
     searchHistory: NovelSearchHistory = rememberNovelSearchHistory(),
     resultQuery: String = query,
@@ -374,14 +395,6 @@ internal fun NovelBrowsePane(
     val editorReady by remember(navigationRequest) { derivedStateOf { editing && (searchForeground?.value ?: 0f) > .98f } }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
-    var chosenSearchBook by key(navigationRequest, query.trim(), searchSources) { rememberSaveable { mutableStateOf<String?>(null) } }
-    var savedResultFocus by key(navigationRequest, tab, readingShelf, query.trim(), selectedSources) {
-        rememberSaveable { mutableStateOf<String?>(null) }
-    }
-    var returnFocus by remember(navigationRequest, tab, readingShelf, query.trim(), selectedSources) {
-        mutableStateOf(savedResultFocus)
-    }
-    LaunchedEffect(navigationRequest, tab, readingShelf, query.trim(), selectedSources) { savedResultFocus = null }
     val positions = rememberSaveableStateHolder()
     var resultFocusRequest by remember { mutableIntStateOf(0) }
     var handledResultFocus by remember { mutableIntStateOf(0) }
@@ -396,15 +409,25 @@ internal fun NovelBrowsePane(
         else -> feedFilter
     }
     val view = rememberNovelBrowseView(state, filter, libraryReady, readUnavailable)
-    val anchor = remember(term, searchSources, searchFilter) { NovelSearchAnchor() }
+    val showingResults = searchActive && term == resultQuery.trim()
+    val anchor = if (!showingResults) null else remember(searchPositions, term, searchSources, searchFilter) {
+        searchPositions.position(term, searchSources, searchFilter)
+    }
+    var chosenSearchBook by key(navigationRequest, term, searchSources, searchFilter) {
+        rememberSaveable { mutableStateOf(anchor?.selection) }
+    }
+    var returnFocus by key(navigationRequest, tab, readingShelf, term, selectedSources, filter) {
+        rememberSaveable { mutableStateOf<String?>(null) }
+    }
+    val returned = key(navigationRequest, tab, readingShelf, term, selectedSources, filter) {
+        rememberSaveable(saver = NovelReturnPosition.saver) { NovelReturnPosition() }
+    }
+    val requestedEdition = returnFocus
+    val finishReturn: () -> Unit = { if (returnFocus == requestedEdition) returnFocus = null }
     fun applyFilter(next: NovelBrowseFilter) {
         if (!active || filter == next) return
-        savedResultFocus = null
         returnFocus = null
-        if (searchActive) {
-            chosenSearchBook = null
-            searchFilter = next
-        } else feedFilter = next
+        if (searchActive) searchFilter = next else feedFilter = next
     }
     var editionOwner by remember(term, searchSources, navigationRequest, tab, selectedSources, readingShelf) {
         mutableStateOf<NovelBookKey?>(null)
@@ -432,6 +455,7 @@ internal fun NovelBrowsePane(
             editionOwner = null
             sourcesOpen = false
             filterOpen = false
+            returnFocus = null
             focusInput = true
             editing = true
             editorFocus++
@@ -445,7 +469,6 @@ internal fun NovelBrowsePane(
     val editingSources = remember(searchOptions, searchSources) {
         searchOptions.filter { it.available && (searchSources.isEmpty() || it.id in searchSources) }
     }
-    val showingResults = searchActive && term == resultQuery.trim()
     val searchState = if (showingResults) state else remember { NovelBrowseState() }
     val visit = remember(searchActive, activeSources, readingShelf) {
         when {
@@ -454,7 +477,8 @@ internal fun NovelBrowsePane(
             else -> activeSources.joinToString(prefix = "feed/", separator = "") { "${it.id.length}:${it.id}" }
         }
     }
-    val live = NovelBrowseScene(visit, term, selectedSources, readingShelf, view, chosenSearchBook)
+    val selectedBook = chosenSearchBook ?: anchor?.selection
+    val live = NovelBrowseScene(visit, term, selectedSources, readingShelf, view, selectedBook)
     val scene = if (editing) remember(tab, navigationRequest) { live } else live
     val hasShelves = tab == NovelTab.DISCOVER && !scene.searching
     // Keep recent filtered visits independent of both search surfaces and of each other.
@@ -480,7 +504,7 @@ internal fun NovelBrowsePane(
     }
     fun openFilter() {
         if (!active || blocked || term != resultQuery.trim()) return
-        if (editing) releaseInput()
+        if (editing && !desktop) releaseInput()
         filterOpen = true
     }
     fun editSearch() {
@@ -497,14 +521,17 @@ internal fun NovelBrowsePane(
         onSubmitQuery(submitted)
         if (!desktop) releaseInput()
     }
-    fun rememberResult(book: NovelBook) {
+    fun rememberResult(book: NovelBook, opened: NovelBook = book) {
+        val id = novelResultKey(opened)
         if (searchActive && term == resultQuery.trim()) {
             searchHistory.record(term)
-            chosenSearchBook = novelResultKey(book)
+            chosenSearchBook = id
+            anchor?.selection = id
         }
-        // A late source can move the row while the detail opens. Keep the edition for touch
-        // returns too, but only transfer keyboard focus if keyboard navigation is active.
-        savedResultFocus = novelResultKey(book)
+        // The physical row and the edition the reader chose can differ. Keep its
+        // original offset, but follow only that edition through a later regroup.
+        if (returned.edition == novelResultKey(book)) returned.edition = id
+        returnFocus = id
         if (editing && searchActive) releaseInput() else finishEditing()
     }
     val acceptsResult = active && !blocked && term == resultQuery.trim()
@@ -520,7 +547,7 @@ internal fun NovelBrowsePane(
     val resumeFrom = LocalNovelBrowseReading.current
     val resumeResult: (NovelBook, NovelCheckpoint) -> Unit = { book, offered ->
         if (acceptsResult && resumeFrom != null && resumeFrom.positions[offered.book.key] == offered) {
-            rememberResult(book)
+            rememberResult(book, offered.book)
             resumeFrom.resume(book.key, offered)
         }
     }
@@ -661,6 +688,7 @@ internal fun NovelBrowsePane(
                             actionLabel = "刷新轻小说",
                         ) {
                             NovelBrowseResults(scene.view, names, scene.searching, !scene.searching && tab == NovelTab.POPULAR, columns,
+                                returned = returned,
                                 panelActive = browseActive, readingShelf = scene.readingShelf,
                                 searchAnchor = anchor, onChooseEdition = { if (browseActive) chooseEdition(it) },
                                 onOpen = { if (browseActive) openGroup(it) },
@@ -677,7 +705,7 @@ internal fun NovelBrowsePane(
                                 focusRequest = resultFocusRequest.takeIf { browseActive && it != handledResultFocus } ?: 0,
                                 onFocusHandled = { handledResultFocus = it },
                                 returnFocus = returnFocus.takeIf { browseActive },
-                                onReturnFocusHandled = { returnFocus = null })
+                                onReturnFocusHandled = finishReturn)
                         }
                     }
                 }
@@ -705,7 +733,7 @@ internal fun NovelBrowsePane(
                 Column(Modifier.weight(1f)) {
                     if (!short) Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        NovelSourceStatus(editingSources, searchState,
+                        NovelSourceStatus(editingSources, searchState, term, ready && showingResults,
                             onOpen = { sourcesOpen = true }, onRetry = onRetry, modifier = Modifier.weight(1f))
                         if (showingResults) NovelFilterControl(view, ready, ::openFilter)
                     }
@@ -729,24 +757,25 @@ internal fun NovelBrowsePane(
                                     hint = "输入轻小说书名", discoverLabel = "从发现页找书", clearLabel = "清除轻小说搜索记录",
                                     active = ready, searching = searchActive,
                                     onSubmit = { value ->
-                                        if (desktop) draftFocus?.field?.requestFocus()
+                                        if (desktop) draftFocus?.field?.tryAttachedFocus()
                                         submit(value)
-                                    }, onClear = searchHistory::clear, onRemove = searchHistory::remove,
+                                    }, onClear = { searchHistory.clear(); searchPositions.forget() },
+                                    onRemove = { searchHistory.remove(it); searchPositions.forget(it) },
                                 )
                             }
                         }
                     } else positions.SaveableStateProvider("search-editor") {
                         key(term, searchSources, searchFilter) {
                             Box(Modifier.heightIn(max = bodyHeight)) {
-                                NovelBrowseResults(view, names, searching = true, ranked = false, columns = 1,
+                                NovelBrowseResults(view, names, searching = true, ranked = false, columns = 1, returned = returned,
                                     onOpen = openGroup, onResume = resumeResult, onLoadMore = onLoadMore,
                                     onSources = { sourcesOpen = true }, onChooseEdition = chooseEdition, searchAnchor = anchor,
                                     onRefresh = onRefresh, compact = true, selectedUnavailable = selectedUnavailable,
                                     onRetry = onRetry, onEditQuery = ::editSearch, filtered = searchSources.isNotEmpty(),
                                     onClearFilter = { applyFilter(NovelBrowseFilter()) },
-                                    searchTerm = term, selectedResult = chosenSearchBook, panelActive = ready,
-                                    returnFocus = returnFocus.takeIf { ready && it == chosenSearchBook },
-                                    onReturnFocusHandled = { returnFocus = null }, onResetSources = onResetSources)
+                                    searchTerm = term, selectedResult = selectedBook, panelActive = ready,
+                                    returnFocus = returnFocus.takeIf { ready },
+                                    onReturnFocusHandled = finishReturn, onResetSources = onResetSources)
                             }
                         }
                     }
@@ -787,8 +816,8 @@ internal fun NovelBrowsePane(
                 if (searchActive) chosenSearchBook = key
                 returnFocus = key
             },
-            onSource = { choice -> rememberResult(primary); onOpen(choice, editionGroup) },
-            onResumeEdition = { point -> rememberResult(primary); resumeFrom.resume(primary.key, point) },
+            onSource = { choice -> rememberResult(primary, choice); onOpen(choice, editionGroup) },
+            onResumeEdition = { point -> rememberResult(primary, point.book); resumeFrom.resume(primary.key, point) },
         )
     }
 }
@@ -836,6 +865,8 @@ private fun NovelSourceControl(
 private fun NovelSourceStatus(
     sources: List<NovelSourceOption>,
     state: NovelBrowseState,
+    term: String,
+    active: Boolean,
     onOpen: () -> Unit,
     onRetry: (String) -> Unit,
     modifier: Modifier,
@@ -843,6 +874,10 @@ private fun NovelSourceStatus(
     val waiting = sources.count { it.id in state.pending }
     val failed = sources.filter { it.id !in state.pending && it.id in state.errors }
     val completed = sources.size - waiting
+    val busy = waiting > 0 || state.grouping
+    val spinner = rememberDelayedBusy(busy)
+    val receipt = rememberSearchReceipt(term to sources,
+        if (busy) null else state.groups.size to failed.size, active)
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val progress = animateFloatAsState(completed.toFloat() / sources.size.coerceAtLeast(1),
@@ -850,8 +885,12 @@ private fun NovelSourceStatus(
         label = "novel-source-progress")
     val status = when {
         sources.isEmpty() -> "选择可用来源"
+        state.grouping && waiting == 0 -> "正在整理结果"
+        waiting > 0 && waiting == state.supplemental.size -> "分词查询中 · $completed/${sources.size}"
+        waiting > 0 && state.slow.isNotEmpty() -> "仍在查询 · $completed/${sources.size}"
         waiting > 0 -> "已查询 $completed/${sources.size}"
         failed.size == sources.size -> "来源暂不可用"
+        failed.isNotEmpty() -> "${failed.size} 个来源异常"
         sources.size == 1 -> sources.first().label
         else -> "${sources.size} 个来源"
     }
@@ -861,12 +900,12 @@ private fun NovelSourceStatus(
         else -> "${state.groups.size} 本 · $status"
     }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).heightIn(min = 44.dp).clickable(
+        Row(Modifier.weight(1f).heightIn(min = 44.dp).searchReceipt(receipt).clickable(
             interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = "查看和选择小说来源", onClick = onOpen).motionPress(interaction, pressedScale = .985f),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            MotionSwap(waiting > 0) { busy ->
-                if (busy) MotionBusyIndicator(progress = { progress.value }, modifier = Modifier.size(16.dp),
+            MotionSwap(spinner) { spinning ->
+                if (spinning) MotionBusyIndicator(progress = { progress.value }, modifier = Modifier.size(16.dp),
                     color = colors.primary, trackColor = colors.onSurface.copy(alpha = .14f), strokeWidth = 1.6.dp)
                 else Icon(Icons.Outlined.Tune, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
@@ -931,44 +970,83 @@ private class NovelReturnPosition(var edition: String = "", var top: Int = 0, va
     }
 }
 
+private data class NovelResultRow(val index: Int, val key: String)
+
+/** A late source may move an edition under a different title card. Resolve by its
+ * length-prefixed native identity. Never fall back to a title or an old row number. */
+private fun List<List<NovelBook>>.locateEdition(edition: String?): NovelResultRow? {
+    if (edition == null) return null
+    val separator = edition.indexOf(':')
+    if (separator <= 0) return null
+    val size = edition.substring(0, separator).toIntOrNull() ?: return null
+    val start = separator + 1
+    if (size !in 1 until (edition.length - start)) return null
+    val source = edition.substring(start, start + size)
+    val id = edition.substring(start + size)
+    val index = indexOfFirst { group -> group.any { it.sourceId == source && it.id == id } }
+    return if (index < 0) null else NovelResultRow(index, novelResultKey(this[index].first()))
+}
+
 /** An active reader gesture owns the viewport even if the requested site replies much later. */
 @Composable
 private fun RestoreNovelPosition(
     grid: LazyGridState, saved: NovelReturnPosition, edition: String?, itemKey: String?,
-    itemIndex: Int, waiting: Boolean, focused: Boolean, onHandled: () -> Unit, onKeyboard: () -> Unit,
+    itemIndex: Int, waiting: Boolean, focused: Boolean, onHandled: () -> Unit,
+    anchorOffset: Int? = null, interrupted: () -> Boolean = { false }, onKeyboard: () -> Boolean,
 ) {
     if (edition == null) return
     val finish by rememberUpdatedState(onHandled)
     val requestKeyboard by rememberUpdatedState(onKeyboard)
+    val stop by rememberUpdatedState(interrupted)
     val minimumVisible = with(LocalDensity.current) { 44.dp.roundToPx() }
     var userMoved by remember(grid, edition) { mutableStateOf(false) }
     LaunchedEffect(grid, edition) {
-        snapshotFlow { grid.isScrollInProgress }.first { it }
+        snapshotFlow { grid.isScrollInProgress || stop() }.first { it }
         userMoved = true
         finish()
     }
-    LaunchedEffect(grid, edition, itemKey, itemIndex, waiting, focused) {
+    LaunchedEffect(grid, edition, itemKey, itemIndex, waiting, focused, anchorOffset) {
         if (!focused || itemIndex < 0 && waiting) return@LaunchedEffect
+        if (itemIndex < 0 || itemKey == null) {
+            finish()
+            return@LaunchedEffect
+        }
         withFrameNanos {}
-        if (userMoved || grid.isScrollInProgress) return@LaunchedEffect
+        if (userMoved || grid.isScrollInProgress || stop()) return@LaunchedEffect
         val viewport = grid.layoutInfo
         val visible = viewport.visibleItemsInfo.firstOrNull { it.key == itemKey }?.let { item ->
             val start = maxOf(item.offset.y, viewport.viewportStartOffset)
             val end = minOf(item.offset.y + item.size.height, viewport.viewportEndOffset)
             end - start >= minOf(item.size.height, minimumVisible)
         } == true
-        if (itemIndex >= 0 && !visible) {
+        if (anchorOffset != null) {
+            if (grid.firstVisibleItemIndex != itemIndex || grid.firstVisibleItemScrollOffset != anchorOffset)
+                grid.requestScrollToItem(itemIndex, anchorOffset)
+        } else if (!visible) {
             val top = saved.top.takeIf {
                 saved.edition == edition && it <= viewport.viewportEndOffset - minimumVisible &&
                     it >= viewport.viewportStartOffset
             } ?: 0
             grid.requestScrollToItem(itemIndex, -top)
+        }
+        // A paired grid may need a new measure after a resize. Wait for this
+        // item's actual placement and retry only a failed keyboard handoff.
+        withFrameNanos {}
+        if (userMoved || grid.isScrollInProgress || stop()) return@LaunchedEffect
+        if (grid.layoutInfo.visibleItemsInfo.none { it.key == itemKey }) {
+            // A saved pixel offset may exceed the entire item in a more compact layout.
+            grid.requestScrollToItem(itemIndex)
             withFrameNanos {}
         }
-        if (!userMoved && !grid.isScrollInProgress) {
-            if (saved.edition == edition && saved.keyboard) requestKeyboard()
-            finish()
+        if (anchorOffset == null && saved.edition == edition && saved.keyboard) {
+            for (attempt in 0..2) {
+                withFrameNanos {}
+                if (userMoved || grid.isScrollInProgress || stop()) break
+                if (grid.layoutInfo.visibleItemsInfo.any { it.key == itemKey } &&
+                    runCatching { requestKeyboard() }.getOrDefault(false)) break
+            }
         }
+        finish()
     }
 }
 
@@ -997,6 +1075,7 @@ private fun NovelBrowseResults(
     searching: Boolean,
     ranked: Boolean,
     columns: Int,
+    returned: NovelReturnPosition,
     onOpen: (List<NovelBook>) -> Unit,
     onResume: (NovelBook, NovelCheckpoint) -> Unit,
     onLoadMore: (manual: Boolean) -> Unit,
@@ -1030,7 +1109,8 @@ private fun NovelBrowseResults(
     // Replace the first personal row in place. Recommendations never inject an unrelated private title.
     val leadSpan: (LazyGridItemSpanScope.(Int, List<NovelBook>) -> GridItemSpan)? =
         if (readingShelf) ({ index, _ -> GridItemSpan(if (index == 0) maxLineSpan else 1) }) else null
-    val initialLoad = groups.isEmpty() && (state.pending.isNotEmpty() || state.grouping)
+    val waiting = state.pending.isNotEmpty() || state.grouping
+    val initialLoad = groups.isEmpty() && waiting
     val pageFailures = state.errors.filter { (id, error) -> error.page > 0 && id !in state.pending }
     val showPageAction = !initialLoad && (state.hasMore || state.pending.isNotEmpty() || pageFailures.isNotEmpty())
     val colors = MaterialTheme.colorScheme
@@ -1042,13 +1122,12 @@ private fun NovelBrowseResults(
     val savedGrid = rememberLazyGridState()
     var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
     var pinnedStage by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    val returned = rememberSaveable(saver = NovelReturnPosition.saver) { NovelReturnPosition() }
     if (view.checking) {
         QuietLoading("正在筛选已载入作品")
         return
     }
     if (view.loaded > 0 && groups.isEmpty() && view.filter.applied) {
-        LaunchedEffect(returnFocus) { if (returnFocus != null) onReturnFocusHandled() }
+        LaunchedEffect(returnFocus, waiting) { if (returnFocus != null && !waiting) onReturnFocusHandled() }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
             val title = if (view.recordsUnavailable) "无法读取本机记录" else "已载入的作品中没有匹配项"
             val detail = when {
@@ -1114,51 +1193,56 @@ private fun NovelBrowseResults(
             else -> null
         }
         val leading = if (heading == null) 0 else 1
+        val searchFocus = if (compact && (desktop || phoneSearch) && panelActive) LocalDesktopSearchFocus.current else null
+        var pendingAnchor by remember(list, panelActive, searchAnchor) {
+            mutableStateOf(searchAnchor?.key?.takeIf { searching && panelActive && !initialLoad && returnFocus == null })
+        }
+        val target = returnFocus ?: pendingAnchor
+        val resolved = remember(groups, target) { groups.locateEdition(target) }
+        val selected = if (selectedResult == target) resolved?.key else
+            remember(groups, selectedResult) { groups.locateEdition(selectedResult)?.key }
         if (searching) {
             // Follow newly inserted exact hits until a user scroll or a return target owns the list.
             var followStart by rememberSaveable {
-                mutableStateOf(returnFocus == null && savedList.firstVisibleItemIndex == 0 && savedList.firstVisibleItemScrollOffset == 0)
+                mutableStateOf(target == null && savedList.firstVisibleItemIndex == 0 && savedList.firstVisibleItemScrollOffset == 0)
             }
             LaunchedEffect(list) {
                 snapshotFlow { list.isScrollInProgress }.collect { if (it) followStart = false }
             }
             if (panelActive && !initialLoad && searchAnchor != null) DisposableEffect(list, searchAnchor) {
-                val saved = searchAnchor.key
-                if (saved != null && returnFocus == null) {
-                    val index = groups.indexOfFirst { novelResultKey(it.first()) == saved }
-                    if (index >= 0) {
-                        followStart = index == 0 && searchAnchor.offset == 0
-                        list.requestScrollToItem(index, searchAnchor.offset)
-                    }
-                }
                 onDispose {
                     val index = list.firstVisibleItemIndex
                     val first = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
-                    (first?.key as? String)?.let {
+                    if (pendingAnchor == null) (first?.key as? String)?.let {
                         searchAnchor.key = it
                         searchAnchor.offset = list.firstVisibleItemScrollOffset
                     }
                 }
             }
-            LaunchedEffect(groups.firstOrNull()?.firstOrNull()?.key, followStart, returnFocus, panelActive) {
-                if (returnFocus != null) followStart = false
+            LaunchedEffect(groups.firstOrNull()?.firstOrNull()?.key, followStart, target, panelActive) {
+                if (target != null) followStart = false
                 else if (panelActive && followStart && !list.isScrollInProgress && groups.isNotEmpty())
                     list.requestScrollToItem(0)
             }
         }
-        NovelLoadNearEnd(groups.size, state.canLoadOnScroll && panelActive && returnFocus == null, { onLoadMore(false) }, { list.isScrollInProgress }) {
+        NovelLoadNearEnd(groups.size, state.canLoadOnScroll && panelActive && target == null, { onLoadMore(false) }, { list.isScrollInProgress }) {
             (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) - leading
         }
         val rowTargets = remember(list) { mutableMapOf<String, FocusRequester>() }
-        val searchFocus = if (compact && (desktop || phoneSearch) && panelActive) LocalDesktopSearchFocus.current else null
-        val returnIndex = if (returnFocus == null) -1 else groups.indexOfFirst { novelResultKey(it.first()) == returnFocus }
-        RestoreNovelPosition(list, returned, returnFocus, returnFocus,
-            if (returnIndex < 0) -1 else returnIndex + leading, state.pending.isNotEmpty(), windowFocused, onReturnFocusHandled) {
-            if (returnFocus != null && keyboardInput() && searchFocus?.editing != true &&
-                rowTargets[returnFocus]?.requestFocus() != true && desktop) searchFocus?.field?.requestFocus()
+        fun stopRestoring() {
+            pendingAnchor = null
+            onReturnFocusHandled()
         }
-        val chosen by rememberUpdatedState(selectedResult)
+        RestoreNovelPosition(list, returned, target, resolved?.key, resolved?.let { it.index + leading } ?: -1,
+            waiting, windowFocused, ::stopRestoring,
+            anchorOffset = if (returnFocus == null) searchAnchor?.offset else null,
+            interrupted = { returnFocus != null && searchFocus?.editing == true }) {
+            !keyboardInput() || resolved != null && rowTargets[resolved.key]?.tryAttachedFocus() == true
+        }
+        val chosen by rememberUpdatedState(selected)
+        val cancelRestore by rememberUpdatedState(::stopRestoring)
         fun focusVisible(): Boolean {
+            cancelRestore()
             val layout = list.layoutInfo
             val visible = layout.visibleItemsInfo
             val target = chosen?.takeIf { id -> visible.any { it.key == id } }?.let(rowTargets::get)
@@ -1166,7 +1250,7 @@ private fun NovelBrowseResults(
                     if (item.offset.y >= layout.viewportStartOffset && item.offset.y + item.size.height <= layout.viewportEndOffset)
                         (item.key as? String)?.let(rowTargets::get) else null
                 } ?: visible.firstNotNullOfOrNull { (it.key as? String)?.let(rowTargets::get) }
-            return target?.requestFocus() == true
+            return target?.tryAttachedFocus() == true
         }
         if (searchFocus != null && groups.isNotEmpty()) DisposableEffect(searchFocus, list) {
             val enter: () -> Boolean = ::focusVisible
@@ -1209,7 +1293,7 @@ private fun NovelBrowseResults(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 state = list, userScrollEnabled = panelActive,
                 modifier = if (desktop || searchFocus != null) Modifier.desktopSearchPaneKey(searchFocus?.field?.let { field ->
-                    { field.requestFocus() }
+                    { field.tryAttachedFocus() }
                 }).focusGroup() else Modifier,
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(if (roomy) 14.dp else 8.dp),
@@ -1240,7 +1324,7 @@ private fun NovelBrowseResults(
                     val resumeRow: () -> Unit = { if (resume != null) launch(resume) }
                     val interaction = remember { MutableInteractionSource() }
                     val focused = if (desktop || phoneSearch) interaction.collectIsFocusedAsState().value else false
-                    val targetModifier = if (desktop || searchFocus != null || (!compact && returnFocus == rowKey)) {
+                    val targetModifier = if (desktop || searchFocus != null || (!compact && resolved?.key == rowKey)) {
                         val target = remember(rowKey) { FocusRequester() }
                         DisposableEffect(rowKey, target) {
                             rowTargets[rowKey] = target
@@ -1255,11 +1339,11 @@ private fun NovelBrowseResults(
                     }
                     val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
                     val bounds = Modifier.fillMaxWidth().heightIn(min = 72.dp).then(targetModifier)
-                            .then(if (selectedResult == rowKey) Modifier.semantics { stateDescription = "上次选择" } else Modifier)
+                            .then(if (selected == rowKey) Modifier.semantics { stateDescription = "上次选择" } else Modifier)
                             .sceneArrival(if (index < 7) arrival else null, 3 + index / 2)
                             .background(when {
                                 focused -> colors.primary.copy(alpha = .10f)
-                                selectedResult == rowKey -> colors.primary.copy(alpha = .07f)
+                                selected == rowKey -> colors.primary.copy(alpha = .07f)
                                 hovered -> colors.onSurface.copy(alpha = .05f)
                                 else -> Color.Transparent
                             }, RoundedCornerShape(8.dp))
@@ -1371,21 +1455,21 @@ private fun NovelBrowseResults(
         val liveGroups by rememberUpdatedState(groups)
         val grid = if (initialLoad) remember { LazyGridState() } else savedGrid
         val gridTargets = remember(grid) { mutableMapOf<String, FocusRequester>() }
-        val onStage = returnFocus != null && stageGroups.any { novelResultKey(it.first()) == returnFocus }
-        if (onStage && selectedKey != returnFocus) SideEffect { selectedKey = returnFocus }
+        val destination = remember(groups, returnFocus) { groups.locateEdition(returnFocus)?.key }
+        val onStage = destination != null && stageGroups.any { novelResultKey(it.first()) == destination }
+        if (onStage && selectedKey != destination) SideEffect { selectedKey = destination }
         val index = when {
-            returnFocus == null -> -1
+            destination == null -> -1
             onStage -> 0
-            else -> wall.indexOfFirst { novelResultKey(it.first()) == returnFocus }.let {
+            else -> wall.indexOfFirst { novelResultKey(it.first()) == destination }.let {
                 if (it < 0) -1 else it + leading
             }
         }
-        RestoreNovelPosition(grid, returned, returnFocus, if (onStage) StageKey else returnFocus, index,
-            state.pending.isNotEmpty(), windowFocused, onReturnFocusHandled) {
-            if (keyboardInput() && returnFocus != null) {
-                if (onStage && grid.layoutInfo.visibleItemsInfo.any { it.key == StageKey }) stageFocus.requestFocus()
-                else gridTargets[returnFocus]?.requestFocus()
-            }
+        RestoreNovelPosition(grid, returned, returnFocus, if (onStage) StageKey else destination, index,
+            waiting, windowFocused, onReturnFocusHandled) {
+            if (!keyboardInput()) true
+            else if (onStage) stageFocus.tryAttachedFocus()
+            else destination != null && gridTargets[destination]?.tryAttachedFocus() == true
         }
         NovelLoadNearEnd(wall.size, state.canLoadOnScroll && panelActive && returnFocus == null, { onLoadMore(false) }, { grid.isScrollInProgress }) {
             val last = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -1441,7 +1525,7 @@ private fun NovelBrowseResults(
                 contentType = { index, _ -> if (readingShelf && index == 0) "novel-resume" else "novel-book" }) { index, group ->
                 val book = group.first()
                 val rowKey = novelResultKey(book)
-                val targetModifier = if (desktop || returnFocus == rowKey) {
+                val targetModifier = if (desktop || destination == rowKey) {
                     val target = remember(rowKey) { FocusRequester() }
                     DisposableEffect(rowKey, target) {
                         gridTargets[rowKey] = target
@@ -1946,18 +2030,25 @@ private fun NovelPageAction(
             Row(Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                val requiresAccount = failed.values.any { it.account }
+                val retryable = failed.filterValues { !it.account }
                 MotionTextButton(onClick = {
-                    if (requiresAccount) onSources() else failed.keys.forEach(onRetry)
+                    if (retryable.isEmpty()) onSources() else retryable.keys.forEach(onRetry)
                 }, enabled = enabled) {
-                    Text(if (requiresAccount) "查看来源" else "重试翻页")
+                    Text(if (retryable.isEmpty()) "查看来源" else "重试翻页")
                 }
             }
         }
         if (state.hasMore) MotionTextButton(onLoadMore, enabled = enabled) {
             Text(if (localFilter) "加载下一页并筛选" else "加载更多")
         }
-        else if (state.pending.isNotEmpty()) QuietLoading("正在读取其他小说来源")
+        else if (state.pending.isNotEmpty()) {
+            val name = state.slow.singleOrNull()?.let(names::get)
+            QuietLoading(when {
+                state.supplemental.size == state.pending.size -> "正在补查其他书名片段"
+                name != null && state.pending.size == 1 -> "仍在等待$name，可先打开已有结果"
+                else -> "正在读取其他小说来源"
+            })
+        }
     }
 }
 
@@ -1999,11 +2090,13 @@ private fun NovelSourceSheet(
                 val count = state.sourceCounts[id]
                 val loadingPage = state.loadingPages[id] ?: 0
                 val retained = count?.takeIf { it > 0 }?.let { "保留 $it 本 · " }.orEmpty()
+                val slow = if (id in state.slow) " · 响应较慢" else ""
                 val status = when {
                     !source.available -> "不支持$section"
                     id !in applied -> if (chosen) "应用后加入" else "未选择"
-                    id in state.pending && loadingPage > 0 -> "${retained}正在读第 ${loadingPage + 1} 页"
-                    id in state.pending -> if (count == null) "查询中" else "${retained}正在刷新"
+                    id in state.supplemental -> "${retained}原词无匹配，正在分词查询$slow"
+                    id in state.pending && loadingPage > 0 -> "${retained}正在读第 ${loadingPage + 1} 页$slow"
+                    id in state.pending -> if (count == null) "查询中$slow" else "${retained}正在刷新$slow"
                     error != null -> retained + when {
                         error.account -> "需要登录"
                         error.page > 0 -> "第 ${error.page + 1} 页${error.reason}"

@@ -14,14 +14,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.storage.compareByNatural
+import dev.mangaflow.ui.requestSearchFocus
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -41,10 +40,14 @@ internal enum class DriveFileOrder(val label: String) {
 /** Each visited folder owns its search text, type and exact return position. */
 internal class DriveFilters(val relevance: Boolean = false) {
     val scroll = LazyListState()
+    val input = AnimeSearchInput("", limit = 120)
     var searching by mutableStateOf(false)
     var query by mutableStateOf("")
     var type by mutableStateOf(DriveFileType.ALL)
     var order by mutableStateOf(if (relevance) DriveFileOrder.RELEVANCE else DriveFileOrder.NAME)
+    val criteria get() = Triple(query.trim(), type, order)
+    var displayed by mutableStateOf<Triple<String, DriveFileType, DriveFileOrder>?>(null)
+    val ready by derivedStateOf { displayed == criteria }
 
     fun clearSearch() {
         searching = false
@@ -70,7 +73,7 @@ internal fun <T> rememberDriveItems(
     val term = filters.query.trim()
     var result by remember(filters, rows) { mutableStateOf<List<DriveItem<T>>?>(null) }
     LaunchedEffect(rows, filters, order, type, term) {
-        result = withContext(Dispatchers.Default) {
+        val filtered = withContext(Dispatchers.Default) {
             val words = term.split(driveWhitespace).filter(String::isNotEmpty)
             val matches = rows.mapNotNull { row ->
                 currentCoroutineContext().ensureActive()
@@ -87,6 +90,11 @@ internal fun <T> rememberDriveItems(
                 DriveFileOrder.REVERSED -> matches.sortedWith(folders.then(natural.reversed()))
                 DriveFileOrder.SIZE -> matches.sortedWith(folders.thenByDescending { it.size ?: -1L }.then(natural))
             }
+        }
+        val requested = Triple(term, type, order)
+        if (filters.criteria == requested) {
+            filters.displayed = requested
+            result = filtered
         }
     }
     return result
@@ -140,14 +148,13 @@ internal fun DriveBrowserTools(
     }
     if (filters.searching) {
         val focus = LocalFocusManager.current
-        val requester = remember { FocusRequester() }
-        AnimeTextField(filters.query, {
-            filters.query = it.take(120)
+        AnimeSearchField(filters.query, {
+            filters.query = it
             filters.scroll.requestScrollToItem(0)
         }, "筛选已加载的文件名", enabled = active, emptyHint = "筛选已加载的文件名",
-            onSubmit = { focus.clearFocus() }, inputModifier = Modifier.focusRequester(requester), showLabel = false)
-        LaunchedEffect(requester) {
-            if (active && focusSearch) requester.requestFocus()
+            onSubmit = { focus.clearFocus() }, input = filters.input, showLabel = false)
+        LaunchedEffect(filters, active) {
+            if (active && focusSearch) filters.input.field.requestSearchFocus { filters.searching }
             focusSearch = false
         }
     }
