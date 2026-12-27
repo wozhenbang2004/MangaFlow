@@ -591,17 +591,17 @@ internal fun NovelShelf(
 }
 
 private class ShelfGeometry(width: Dp, height: Dp, inset: Dp, scale: Float, list: Boolean) {
-    private val room = width - inset * 2
-    val gap = if (room >= 740.dp) 18.dp else 12.dp
-    val short = height < 328.dp * scale
-    private val wallColumns = MangaLayout.columns(width, 8,
+    private val room: Dp = width - inset * 2
+    val gap: Dp = if (room >= 740.dp) 18.dp else 12.dp
+    val short: Boolean = height < 328.dp * scale
+    private val wallColumns: Int = MangaLayout.columns(width, 8,
         (if (room >= 640.dp) 154.dp else 124.dp) * scale, gap, inset)
-    val wallFits = wallColumns > 1 && !short
-    val rows = list || !wallFits
-    val columns = if (rows) MangaLayout.columns(width, 3, 414.dp * scale, gap, inset) else wallColumns
-    private val lane = (room - gap * (columns - 1)) / columns
-    val spacious = lane >= 390.dp * scale
-    val narrow = lane < 226.dp * scale
+    val wallFits: Boolean = wallColumns > 1 && !short
+    val rows: Boolean = list || !wallFits
+    val columns: Int = if (rows) MangaLayout.columns(width, 3, 414.dp * scale, gap, inset) else wallColumns
+    private val lane: Dp = (room - gap * (columns - 1)) / columns
+    val spacious: Boolean = lane >= 390.dp * scale
+    val narrow: Boolean = lane < 226.dp * scale
 }
 
 @Composable
