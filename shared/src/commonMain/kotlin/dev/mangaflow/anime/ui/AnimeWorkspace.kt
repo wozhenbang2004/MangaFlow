@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Label
@@ -341,9 +342,9 @@ private fun AnimeWorkspaceContent(
             discoveryScrolls.watchingEpoch != state.libraryRestoreEpoch ||
             !picksEnabled && discoveryScrolls.picks != null) discoveryScrolls.watchingEpoch = null
     }
-    val libraryScroll = rememberLazyListState()
-    val historyScroll = rememberLazyListState()
-    val libraryViewState = rememberAnimeLibraryViewState()
+    val libraryScroll = key(state.libraryRestoreEpoch) { rememberLazyGridState() }
+    val historyScroll = key(state.libraryRestoreEpoch) { rememberLazyGridState() }
+    val libraryViewState = rememberAnimeLibraryViewState(state.libraryRestoreEpoch)
     val baseDestination = when {
         directoryOpen -> AnimeWorkspaceDestination.DIRECTORY
         tab == 1 -> if (libraryViewState.filter == 2) AnimeWorkspaceDestination.HISTORY else AnimeWorkspaceDestination.LIBRARY

@@ -123,6 +123,10 @@ internal data class NovelBookmark(
     val savedAt: Long,
 )
 
+internal class NovelShelfRemoval(
+    val books: List<NovelBook>, val following: Set<NovelBookKey>, val epoch: Long,
+)
+
 internal data class NovelLibraryState(
     val saved: List<NovelBook> = emptyList(),
     val progress: List<NovelCheckpoint> = emptyList(),
@@ -388,6 +392,22 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             before.copy(saved = before.saved.filterNot { it.key == book.key },
                 following = before.following - book.key)
         }
+    }
+
+    // A bulk edit belongs to the exact shelf snapshot the user reviewed. Do
+    // not partially remove a set if a sync, repair or follow changed a target.
+    suspend fun removeFromShelf(removal: NovelShelfRemoval) = change(removal.epoch) { before ->
+        val targets = removal.books.associateBy(NovelBook::key)
+        check(targets.isNotEmpty() && targets.size == removal.books.size)
+        val stale = "所选版本或追更状态已变化，本次没有移出作品。请重新选择。"
+        val retained = before.saved.filterNot { actual ->
+            val key = actual.key
+            val expected = targets[key] ?: return@filterNot false
+            check(actual === expected && (key in before.following) == (key in removal.following)) { stale }
+            true
+        }
+        check(before.saved.size - retained.size == targets.size) { stale }
+        before.copy(saved = retained, following = before.following - targets.keys)
     }
 
     // Publish a group of successful local copies in one index write. A

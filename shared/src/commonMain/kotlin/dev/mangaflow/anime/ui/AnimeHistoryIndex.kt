@@ -7,18 +7,69 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.anime.AnimeController
+import dev.mangaflow.anime.AnimeDetail
+import dev.mangaflow.anime.AnimeEpisodeKind
 import dev.mangaflow.anime.AnimeLibraryEntry
 import dev.mangaflow.anime.AnimeScreenState
+import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.anime.AnimeWatchProgress
 import dev.mangaflow.anime.isHandoff
 import dev.mangaflow.anime.cloud.CLOUD_SOURCE
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.ui.platform.minusDays
+import dev.mangaflow.ui.readingTerms
+import dev.mangaflow.ui.rememberReadingMatches
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.atStartOfDayIn
 import kotlinx.datetime.plus
+
+private data class ShelfSearchFields(
+    val subject: AnimeSubject, val folder: String, val catalogue: AnimeDetail?,
+    val owner: String?, val episode: String?, val title: String?, val number: Double?, val kind: AnimeEpisodeKind?,
+    val source: String?, val asset: String?, val download: String?,
+)
+
+/** A watch-time or position write must not blank the current results and rebuild
+ * the pinyin index. Index only searchable fields, then bind matching row numbers
+ * to the latest ordered entries. Changing owner, edition or order invalidates it. */
+@Composable
+internal fun rememberAnimeShelfMatches(
+    entries: List<AnimeLibraryEntry>, term: String, history: AnimeHistoryIndex?,
+    queue: AnimeHistoryQueue, state: AnimeScreenState,
+): List<AnimeLibraryEntry>? {
+    val terms = remember(term) { readingTerms(term) }
+    if (terms.isEmpty() || entries.isEmpty()) return entries
+    val episodes = history != null
+    val fields = remember(entries, episodes) {
+        entries.map { entry ->
+            val row = entry.resume.takeIf { episodes }
+            ShelfSearchFields(entry.subject, entry.folder, entry.catalogDetail.takeIf { episodes },
+                row?.subjectId, row?.episodeId, row?.episodeTitle, row?.episodeNumber, row?.episodeKind,
+                row?.sourceId, row?.assetId, row?.localDownloadId)
+        }
+    }
+    val indices = remember(entries.size) { entries.indices.toList() }
+    val matches = rememberReadingMatches(indices, terms, fields, queue.takeIf { episodes },
+        state.sourceExtensions.takeIf { episodes }, state.sourceResults.takeIf { episodes }, keepPrevious = false) { i ->
+        val entry = entries[i]
+        val subject = entry.subject
+        buildString {
+            appendLine(subject.title)
+            appendLine(subject.originalTitle)
+            appendLine(entry.folder)
+            subject.year?.let { appendLine(it.toString()) }
+            subject.aliases.forEach { appendLine(it) }
+            if (history != null) entry.resume?.let { row ->
+                appendLine(row.episodeTitle)
+                appendLine(animeWatchedEpisodeName(entry, row, history.catalogue[subject.id]?.get(row.episodeId)))
+                appendLine(queue.source(subject.id, row, state))
+            }
+        }
+    } ?: return null
+    return remember(entries, matches) { matches.map { entries[it] } }
+}
 
 /** Display projection only. A row may represent an older episode; mutations always use the real owner. */
 internal class AnimeHistoryIndex(
@@ -80,6 +131,9 @@ internal fun rememberHistoryScope(
             1 -> week until tomorrow
             2 -> today.minusDays(29).atStartOfDayIn(zone).toEpochMilliseconds() until tomorrow
             3 -> 1L until week
+            4 -> today.atStartOfDayIn(zone).toEpochMilliseconds() until tomorrow
+            5 -> today.minusDays(1).atStartOfDayIn(zone).toEpochMilliseconds() until
+                today.atStartOfDayIn(zone).toEpochMilliseconds()
             else -> null
         }
     }

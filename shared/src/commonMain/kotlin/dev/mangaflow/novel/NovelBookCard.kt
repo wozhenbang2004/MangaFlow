@@ -48,13 +48,13 @@ import dev.mangaflow.ui.searchMatchText
 internal fun NovelResumeSpotlight(
     book: NovelBook, point: NovelCheckpoint, source: String, active: Boolean,
     onOpen: () -> Unit, onResume: (NovelCheckpoint) -> Unit, modifier: Modifier = Modifier, status: String? = null,
-    loadCover: Boolean = active,
+    loadCover: Boolean = active, volume: String? = null,
 ) {
     val time = remember(point.updatedAt) {
         if (point.updatedAt > 0L) formatInstantMillis(point.updatedAt, "MM-dd HH:mm") else null
     }
     val origin = listOfNotNull("上次阅读", source.takeIf(String::isNotBlank), status, time).joinToString(" · ")
-    val location = listOfNotNull(point.paragraphPosition(), point.chapter.title.takeIf(String::isNotBlank))
+    val location = listOfNotNull(point.paragraphPosition(), point.chapter.withVolume(volume).takeIf(String::isNotBlank))
         .joinToString("  ·  ")
     key(point.location) {
         NovelBookCommands(book, active, false, onOpen, point, null, onResume, null, null) { _, _ ->

@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -29,9 +28,10 @@ import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.CatalogueKeywordField
-import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.QuietLoading
+import dev.mangaflow.ui.readingTerms
+import dev.mangaflow.ui.rememberReadingMatches
 import dev.mangaflow.ui.motion.LocalMotionSheetAcceptsCallbacks
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
@@ -137,9 +137,17 @@ private fun WenkuLoginPanel(
     }
 }
 
+internal class NovelWenkuShelfVisit {
+    val viewport = NovelCloudViewport()
+    val result = mutableStateOf(emptyList<NovelBook>())
+    val refreshed = mutableStateOf(0L)
+    val error = mutableStateOf<WenkuIssue?>(null)
+    val deadline = mutableStateOf<Long?>(null)
+}
+
 @Composable
 internal fun NovelWenkuShelfSheet(
-    accounts: NovelWebsiteAccounts, owner: WenkuOwner?, active: Boolean,
+    accounts: NovelWebsiteAccounts, owner: WenkuOwner?, visit: NovelWenkuShelfVisit, active: Boolean,
     onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit,
 ) {
     val state by accounts.wenku8State.collectAsState()
@@ -147,20 +155,21 @@ internal fun NovelWenkuShelfSheet(
     val matches = remember(owner, routes, state) { owner != null && state.canUse && accounts.current(owner) }
     var retired by remember(owner) { mutableStateOf(false) }
     val valid = matches && !retired
-    var retry by remember(owner) { mutableIntStateOf(0) }
-    var completed by remember(owner) { mutableIntStateOf(-1) }
-    var busy by remember(owner) { mutableStateOf(true) }
-    var failure by remember(owner) { mutableStateOf<WenkuIssue?>(null) }
-    var retryAt by remember(owner) { mutableStateOf<Long?>(null) }
+    var books by visit.result
+    var fetched by visit.refreshed
+    var failure by visit.error
+    var retryAt by visit.deadline
+    var retry by remember(owner, visit) { mutableIntStateOf(0) }
+    var completed by remember(owner, visit) { mutableIntStateOf(if (fetched > 0L || failure != null) 0 else -1) }
+    var busy by remember(owner, visit) { mutableStateOf(completed < 0) }
     val waiting = rememberNovelRetryTime(retryAt)
-    var books by remember(owner) { mutableStateOf(emptyList<NovelBook>()) }
-    var fetched by remember(owner) { mutableStateOf(0L) }
-    var query by remember(owner) { mutableStateOf("") }
-    LaunchedEffect(owner, valid, retry, active) {
+    val viewport = visit.viewport
+    val query = viewport.query
+    LaunchedEffect(owner, valid, retry, active, visit) {
         if (!valid || owner == null) {
             retired = true
             books = emptyList()
-            query = ""
+            viewport.query = ""
             busy = false
             return@LaunchedEffect
         }
@@ -187,13 +196,18 @@ internal fun NovelWenkuShelfSheet(
         busy = false
     }
     val term = query.trim()
-    val filtered = remember(books, term) {
-        if (term.isBlank()) books else books.filter { it.title.contains(term, ignoreCase = true) }
+    val filtered = rememberReadingMatches(books, remember(term) { readingTerms(term) }, keepPrevious = false) {
+        it.searchFields("")
     }
-    val list = key(owner) { rememberLazyListState() }
-    val results = if (term.isEmpty()) list else key(owner, term) { rememberLazyListState() }
+    val results = rememberCloudList(viewport)
     MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 680.dp) { dismiss ->
         val accepts = LocalMotionSheetAcceptsCallbacks.current
+        val focus = rememberNovelReturnFocus(viewport.focus, active && valid, filtered != null) { target ->
+            if (filtered != null && results.layoutInfo.visibleItemsInfo.none { it.key == target }) {
+                val index = filtered.indexOfFirst { it.collectionRowKey() == target }
+                if (index >= 0) results.scrollToItem(index)
+            }
+        }
         fun owns() = active && accepts() && valid && owner != null && accounts.current(owner)
         val refresh: () -> Unit = { if (!busy && waiting == null && owns()) { busy = true; retry++ } }
         val summary = when {
@@ -206,25 +220,31 @@ internal fun NovelWenkuShelfSheet(
             .padding(horizontal = 18.dp, vertical = 10.dp)) {
             NovelPanelHeading("轻小说文库书架", summary, busy, if (valid && waiting == null) refresh else null, dismiss)
             when {
-                !valid -> EmptyMessage(if (state.status == WenkuStatus.EXPIRED) "需要重新登录" else "账号或线路已变化",
+                !valid -> NovelCollectionEmpty(if (state.status == WenkuStatus.EXPIRED) "需要重新登录" else "账号或线路已变化",
                     "请返回来源账号重新打开书架。本机阅读记录未更改。", "返回来源账号", dismiss)
                 fetched == 0L && busy -> QuietLoading("正在读取文库书架")
-                failure != null && books.isEmpty() -> EmptyMessage("未能读取文库书架", failure!!.message,
+                failure != null && books.isEmpty() -> NovelCollectionEmpty("未能读取文库书架", failure!!.message,
                     "重试".takeIf { waiting == null }, refresh)
-                books.isEmpty() -> EmptyMessage("源站书架为空", "可在文库官网添加收藏。")
+                books.isEmpty() -> NovelCollectionEmpty("源站书架为空", "可在文库官网添加收藏。")
                 else -> {
                     failure?.let { issue ->
                         Text(issue.message + " 下方保留上次读取的书架。", Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }
-                    if (books.size > 5 || query.isNotEmpty()) CatalogueKeywordField(query, { query = it }, "在这份书架中查找书名", true)
-                    LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), state = results) {
+                    if (books.size > 5 || query.isNotEmpty()) CatalogueKeywordField(query,
+                        { if (owns()) viewport.query = it }, "查找已加载的书名或作者", active)
+                    if (filtered == null) QuietLoading("正在查找书架")
+                    else LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), state = results) {
                         if (filtered.isEmpty()) item {
-                            MotionTextButton({ query = "" }) { Text("没有匹配作品，清除查找") }
+                            MotionTextButton({ viewport.query = "" }) { Text("没有匹配作品，清除查找") }
                         }
-                        items(filtered, key = { it.key.homeResumeKey() }) { book ->
-                            NovelCloudBookRow(book, "", term) {
-                                if (owns() && books.any { it === book }) onOpen(book)
+                        items(filtered, key = { it.collectionRowKey() }) { book ->
+                            val key = book.collectionRowKey()
+                            NovelCloudBookRow(book, "", term, focus.modifier(key), active && visibleNovelRow(results, key)) {
+                                if (owns() && books.any { it === book }) {
+                                    focus.launch(key)
+                                    onOpen(book)
+                                }
                             }
                         }
                     }

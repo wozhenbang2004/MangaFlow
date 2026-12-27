@@ -269,6 +269,8 @@ internal class GalStageRows(val games: List<GalGame>) {
 /** A held confirmation stays with the starting tile until release, even after its focus is lost. */
 private class GalTileInput(
     val cards: State<GalCatalogCards?>,
+    val names: State<Map<String, String>>,
+    val sort: GalLibrarySort,
     val versions: State<(GalGame) -> Unit>,
     val favorite: State<(GalGame) -> Unit>,
     val mediaActive: State<Boolean>,
@@ -347,6 +349,7 @@ internal fun GalgameStage(
     onDetails: (GalGame) -> Unit,
     catalogCards: GalCatalogCards?,
     localSelection: Boolean,
+    shelfLabels: Map<String, String>,
     discoveryFilter: GalDiscoveryFilter,
     onDiscoveryFilter: (GalDiscoveryFilter) -> Unit,
     onRecentGames: () -> Unit,
@@ -362,7 +365,7 @@ internal fun GalgameStage(
     searchBlocked: Boolean = false,
     loadingLibrary: Boolean = false,
     filteringLibrary: Boolean = false,
-    primaryAction: @Composable (GalGame) -> GalStageAction,
+    primaryAction: @Composable (GalGame, Boolean) -> GalStageAction,
     onSourceTools: (filtersFirst: Boolean) -> Unit,
     emptyMessage: String? = null,
     onRetryEmpty: (() -> Unit)? = null,
@@ -452,8 +455,8 @@ internal fun GalgameStage(
         reportStageBack(hasStageBack)
         onDispose { if (hasStageBack) reportStageBack(false) }
     }
-    val scenic = !showSearch && !galleryOpen &&
-        (discover || view == GalView.STAGE || games.size == 1 && !recent && !desktopLibrary)
+    // A single filtered result keeps the same hit targets and return path as a full shelf.
+    val scenic = !showSearch && !galleryOpen && (discover || view == GalView.STAGE)
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val highContrast = accessibility.increaseContrast
     val positions = rows.positions
@@ -475,6 +478,7 @@ internal fun GalgameStage(
     var draggingShelf by remember(view) { mutableStateOf(false) }
     val enabled = active && !busy && !searchInput.composing
     val currentCards = rememberUpdatedState(catalogCards)
+    val currentNames = rememberUpdatedState(shelfLabels)
     val currentVersions = rememberUpdatedState<(GalGame) -> Unit> { game ->
         releaseSearchInput()
         onVersions(game)
@@ -482,7 +486,9 @@ internal fun GalgameStage(
     val currentFavorite = rememberUpdatedState(onToggleFavorite)
     val mediaActive = rememberUpdatedState(active && galInForeground())
     val tileInput = remember(view, scenic, enabled, showList, showSearch, query.trim(), catalogue.range.name,
-        libraryFilter, recentScope, discoveryFilter) { GalTileInput(currentCards, currentVersions, currentFavorite, mediaActive) }
+        libraryFilter, recentScope, discoveryFilter) {
+        GalTileInput(currentCards, currentNames, libraryFilter.sort, currentVersions, currentFavorite, mediaActive)
+    }
     var fieldFocused by remember(searchInput, showSearch) { mutableStateOf(false) }
     // An IME can consume the key-down and finish its composition before key-up.
     val searchKeys = remember(searchInput, showSearch, active, searchInput.composing) { mutableSetOf<Key>() }
@@ -497,7 +503,13 @@ internal fun GalgameStage(
     val keyboardNavigation = rememberKeyboardNavigation()
     val browseToggle = remember { FocusRequester() }
     val discoveryChoices = remember { FocusRequester() }
-    var targetAfterLayout by remember(view) { mutableStateOf<String?>(null) }
+    var layoutTarget by remember(searchInput, searchInput.revision, libraryFilter, recentScope) {
+        mutableStateOf<GalVersionSelection?>(null)
+    }
+    val targetAfterLayout = layoutTarget?.takeUnless { rows[it.id]?.let(it::matches) == false }?.id
+    fun revealOnLayout(id: String?) {
+        layoutTarget = id?.let(rows::get)?.let(::GalVersionSelection)
+    }
     var returnToToggle by remember(view) { mutableStateOf(false) }
     fun setDiscoveryCatalogue(show: Boolean, destination: String? = null) {
         if (!discover || galleryOpen == show) return
@@ -507,12 +519,12 @@ internal fun GalgameStage(
             if (target !in positions || !onSelect(target)) return
             if (target != current?.id) pendingGameId = target
         }
-        targetAfterLayout = target
+        revealOnLayout(target)
         returnToToggle = !show && keyboardNavigation()
         discoveryCatalogue = show
     }
     BackHandler(active && galleryOpen) { setDiscoveryCatalogue(false) }
-    LaunchedEffect(galleryOpen, enabled, targetAfterLayout, returnToToggle, tileInput, current?.id) {
+    LaunchedEffect(galleryOpen, enabled, targetAfterLayout, returnToToggle, tileInput, current?.id, current?.addedAt) {
         if (!enabled) return@LaunchedEffect
         val id = targetAfterLayout
         if (id != null && pendingGameId == id && current?.id != id) return@LaunchedEffect
@@ -520,7 +532,8 @@ internal fun GalgameStage(
             val target = withTimeoutOrNull(500L) {
                 snapshotFlow { tileInput.requesters[id] }.filterNotNull().first()
             }
-            if (target != null && keyboardNavigation()) runCatching { target.requestFocus() }
+            if (target != null && keyboardNavigation() && !fieldFocused && searchInput.focusRequest == null)
+                runCatching { target.requestFocus() }
         } else if (returnToToggle && !galleryOpen) {
             withFrameNanos { }
             if (keyboardNavigation() && discover && !showSearch) {
@@ -528,7 +541,7 @@ internal fun GalgameStage(
                 if (!back) runCatching { discoveryChoices.requestFocus() }
             }
         }
-        targetAfterLayout = null
+        layoutTarget = null
         returnToToggle = false
     }
 
@@ -544,7 +557,7 @@ internal fun GalgameStage(
     val returningToTail = discoveryFeature && focusedGameId != null && focusedGameId != current?.id
     val returningToGame = covered && (focusedGameId == current?.id || returningToTail) &&
         current != null && keyboardNavigation()
-    LaunchedEffect(view, active, current?.id, tileInput, loadingLibrary, filteringLibrary) {
+    LaunchedEffect(view, active, current?.id, current?.addedAt, tileInput, loadingLibrary, filteringLibrary) {
         if (!active) {
             covered = true
             return@LaunchedEffect
@@ -557,6 +570,12 @@ internal fun GalgameStage(
             if (!keyboardNavigation() || focusedGame?.id != id || fieldFocused || searchInput.focusRequest != null)
                 return@LaunchedEffect
             if (focusedPrimary && runCatching { primaryFocus.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+            if (!discover && !scenic) {
+                // Editing a score or recording a play may have sorted the edition off screen.
+                // Reveal that exact edition before asking the lazy row for keyboard focus.
+                revealOnLayout(id)
+                return@LaunchedEffect
+            }
             withTimeoutOrNull(500L) {
                 val target = snapshotFlow { tileInput.requesters[id] }.filterNotNull().first()
                 if (keyboardNavigation() && focusedGame?.id == id && !fieldFocused && searchInput.focusRequest == null) {
@@ -569,9 +588,12 @@ internal fun GalgameStage(
     val selectGame: (String) -> Unit = { id ->
         // A queued key from an obsolete query can be refused by the workspace.
         // It must never leave the primary action waiting on an impossible selection.
-        if (enabled && id in positions && id != (pendingGameId ?: current?.id) && onSelect(id)) {
-            feedback.perform(FeelEvent.Selection)
-            pendingGameId = id
+        val moved = id != (pendingGameId ?: current?.id)
+        if (enabled && id in positions && (moved || !discover && !localSelection) && onSelect(id)) {
+            if (moved) {
+                feedback.perform(FeelEvent.Selection)
+                pendingGameId = id
+            }
         }
     }
     val recordFocus: (String) -> Unit = { id ->
@@ -583,7 +605,10 @@ internal fun GalgameStage(
     }
     // A repeat or confirm can arrive between selection and the next layout frame.
     fun selectedAction(block: (GalGame) -> Unit) {
-        current?.takeIf { enabled && !draggingShelf && (pendingGameId == null || pendingGameId == it.id) }?.let(block)
+        val game = current ?: return
+        if (!enabled || draggingShelf || pendingGameId?.let { it != game.id } == true) return
+        if (!discover && !localSelection && !onSelect(game.id)) return
+        block(game)
     }
 
     BoxWithConstraints(modifier.fillMaxSize().background(GalNight).motionInputGate(active)
@@ -643,22 +668,23 @@ internal fun GalgameStage(
         val landscapeDock = wideStage && availableWidth >= 540.dp + 120.dp * (typeScale - 1f) &&
             availableHeight >= 202.dp * typeScale.coerceAtMost(1.5f)
         val desktopPreview = desktopLibrary && !scenic && current != null &&
-            availableWidth >= 748.dp + 112.dp * (typeScale - 1f) && availableHeight >= 280.dp
+            availableWidth >= 758.dp + 216.dp * (typeScale - 1f) && availableHeight >= 310.dp * typeScale.coerceAtMost(1.5f)
         // On a phone keep one results grid and one tap behaviour as the IME opens and closes.
         val compactSearch = android && showSearch && availableWidth < 900.dp * typeScale
         val splitCollection = desktopPreview ||
             !desktopLibrary && !scenic && !galleryOpen && !compactSearch && landscapeDock && current != null
-        val selectionDock = collection && !scenic && !splitCollection && !showSearch &&
-            current != null && availableHeight >= 480.dp * typeScale.coerceAtMost(1.35f)
+        val selectionDock = collection && !scenic && !splitCollection && !showSearch && !showList &&
+            current != null && availableHeight >= 562.dp * typeScale.coerceAtMost(1.5f)
         val hasStage = !discoveryFeature && current != null && (scenic || splitCollection && !desktopLibrary)
         val gridWidth = when {
-            desktopPreview && showList -> (availableWidth * .31f).coerceIn(282.dp, 420.dp)
-            desktopPreview -> (availableWidth * .39f).coerceIn(276.dp, 540.dp)
-            splitCollection -> (availableWidth * .46f).coerceAtMost(720.dp)
+            desktopPreview && showList -> (availableWidth * .44f).coerceIn(
+                344.dp + 104.dp * (typeScale - 1f), 668.dp + 104.dp * (typeScale - 1f))
+            desktopPreview -> (availableWidth * .46f).coerceIn(324.dp, 760.dp)
+            splitCollection -> (availableWidth * .50f).coerceAtMost(720.dp)
             else -> availableWidth
         }
         val previewWidth = availableWidth - gridWidth
-        val gridGutter = if (splitCollection) side * .65f else side
+        val gridGutter = if (splitCollection) minOf(16.dp, side * .65f) else side
         val cardHeight = when {
             compactLandscape -> (availableHeight * .16f).coerceIn(48.dp, 62.dp)
             short -> (availableHeight * .20f).coerceIn(48.dp, 72.dp)
@@ -681,17 +707,17 @@ internal fun GalgameStage(
                 val pair = (gridRoom - gridGap) / 2 - 1.dp
                 if (pair >= 122.dp + 30.dp * (typeScale - 1f)) minOf(ideal, pair) else ideal
             }
-            compactLandscape -> 92.dp + 24.dp * (typeScale - 1f)
-            collection -> {
+            collection || !scenic -> {
                 val pair = (gridRoom - gridGap) / 2 - 1.dp
-                val ideal = 126.dp + 34.dp * (typeScale - 1f)
-                if (pair >= 108.dp + 28.dp * (typeScale - 1f)) minOf(ideal, pair) else ideal
+                val ideal = (if (compactLandscape) 138.dp else if (desktopPreview) 160.dp else 148.dp) +
+                    54.dp * (typeScale - 1f)
+                if (pair >= 120.dp + 46.dp * (typeScale - 1f)) minOf(ideal, pair) else ideal
             }
             else -> 108.dp
         }
         val gridHeight = when {
             discover -> null
-            compactLandscape -> (availableHeight * .31f).coerceIn(84.dp, 108.dp)
+            compactLandscape -> (availableHeight * .33f).coerceIn(80.dp, 144.dp)
             else -> null
         }
         val gridColumns = with(density) {
@@ -701,12 +727,9 @@ internal fun GalgameStage(
         val safeBottom = contentInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
         val discoveryLayout = if (discover && !showSearch) galDiscoveryLayout(
             availableWidth - side * 2, short, onPicks != null, catalogue.offline) else null
-        // Local refinements have their own row when the results can spare it. In a short
-        // window keep the same choices reachable from the management control instead.
-        // Include the refinement row in both budgets so making the first choice
-        // cannot remove its own focus target while the popup is closing.
-        val roomForRail = if (showSearch) availableHeight >= 320.dp * typeScale.coerceAtMost(1.4f)
-            else !short || recent && availableHeight >= 306.dp * typeScale.coerceAtMost(1.4f)
+        // A single fixed row leaves room for the results. Below that budget the
+        // same controls remain available in the header's library management panel.
+        val roomForRail = availableHeight >= (if (showSearch) 304.dp else 280.dp) * typeScale.coerceAtMost(1.5f)
         val libraryCriteria: List<String> = remember(view, libraryFilter, recentScope) {
             if (discover) emptyList() else buildList {
                 if (recent && recentScope != GalRecentScope.ALL) add(recentScope.title)
@@ -734,7 +757,9 @@ internal fun GalgameStage(
             }
             when (action) {
                 GalControllerAction.BACK -> if (galleryOpen) setDiscoveryCatalogue(false) else onControllerBack()
-                GalControllerAction.CONFIRM -> selectedAction(stagePrimary)
+                // Confirming a library row has the same meaning as Enter. Only the
+                // dedicated launcher and labelled play controls dispatch a runner.
+                GalControllerAction.CONFIRM -> selectedAction(if (collection || recent) openDetails else stagePrimary)
                 else -> if (!draggingShelf && current != null) {
                     val origin = pendingGameId ?: current.id
                     val from = if (featured.isEmpty()) positions[origin] ?: currentIndex
@@ -749,7 +774,7 @@ internal fun GalgameStage(
                     val id = if (featured.isEmpty()) games.getOrNull(from + step)?.id else featured.getOrNull(from + step)
                     if (id != null) {
                         selectGame(id)
-                        if (discover && featured.isEmpty() && pendingGameId == id) targetAfterLayout = id
+                        if (discover && featured.isEmpty() && pendingGameId == id) revealOnLayout(id)
                     } else if (featured.isNotEmpty() && action == GalControllerAction.DOWN && pendingGameId == null) {
                         // Even a single poster needs a gamepad path into the visible directory.
                         val next = games.firstOrNull { it.id !in featured }
@@ -812,7 +837,7 @@ internal fun GalgameStage(
                 if (from < 0) return@onPreviewKeyEvent false
                 val target = (from + advance).coerceIn(0, count - 1)
                 val id = if (featured.isEmpty()) games[target].id else featured[target]
-                targetAfterLayout = id
+                revealOnLayout(id)
                 selectGame(id)
             }
             true
@@ -855,8 +880,8 @@ internal fun GalgameStage(
                 onPicks = onPicks,
                 galleryOpen = galleryOpen,
                 listLayout = listLayout,
-                onSwitchLayout = if (collection && !scenic && !showSearch && games.size > 1) ({
-                    targetAfterLayout = current?.id?.takeIf { keyboardNavigation() }
+                onSwitchLayout = if (collection && !scenic && !showSearch) ({
+                    revealOnLayout(current?.id?.takeIf { localSelection && keyboardNavigation() })
                     listLayout = !listLayout
                     feedback.perform(FeelEvent.Selection)
                 }) else null,
@@ -900,7 +925,7 @@ internal fun GalgameStage(
                     onFilter = { next ->
                         focusedGame = null
                         focusedPrimary = false
-                        targetAfterLayout = null
+                        layoutTarget = null
                         returnToToggle = false
                         feedback.perform(FeelEvent.Selection)
                         onDiscoveryFilter(next)
@@ -917,13 +942,22 @@ internal fun GalgameStage(
             if ((collection || recent) && !loadingLibrary && roomForRail) {
                 GalCollectionRail(view, statusCounts, libraryFilter, enabled, onLibraryFilter, scene.takeIf { liveGlass },
                     recentScope, recentCounts, onRecentScope, filteringLibrary,
+                    onRefine = {
+                        releaseSearchInput()
+                        onSourceTools(true)
+                    },
                     onShelf = if (showSearch) null else when (view) {
                         GalView.LIBRARY -> onPicks
                         GalView.RECENT -> onRecentGames
                         else -> null
                     },
                     modifier = Modifier.fillMaxWidth().windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal))
-                        .padding(horizontal = side).sceneArrival(stageScene, 1))
+                        .padding(horizontal = side).sceneArrival(stageScene, 1).onFocusChanged {
+                            if (it.hasFocus) {
+                                focusedPrimary = false
+                                focusedGame = null
+                            }
+                        }.focusGroup())
             }
             if (discover && showSearch && query.isBlank() && catalogue.range.sources.isNotEmpty()) {
                 val frame = Modifier.weight(1f).fillMaxWidth().windowInsetsPadding(safeBottom).padding(horizontal = side)
@@ -993,10 +1027,11 @@ internal fun GalgameStage(
                         else !dock && landscapeDock && availableHeight >= (if (desktopPreview) 680.dp else 460.dp) * typeScale,
                     busy = !enabled || draggingShelf || pendingGameId?.let { it != current.id } == true,
                     discover = discover,
-                    primaryAction = primaryAction(current),
+                    primaryAction = primaryAction(current, true),
                     heroTitleWidth = heroTitleWidth,
                     feature = card?.takeIf { discoveryFeature },
                     activityScope = if (recent) recentScope else GalRecentScope.ALL,
+                    shelfLabel = shelfLabels[current.id],
                     onPlay = { selectedAction(stagePrimary) },
                     installedRelease = candidate?.takeIf { shortcut != null },
                     installedAction = shortcut,
@@ -1156,11 +1191,12 @@ internal fun GalgameStage(
                 }
             } else if (!scenic) {
                 val latestGrid by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
+                    val layout = "$showList:${libraryFilter.sort.name}"
                     @Composable
                     fun Browser(local: GalLocalPosition? = null) {
                         if (showList) {
                             val (state, last) = rememberGalLocalViewport<LazyListState>(
-                                checkNotNull(local), games, positions, currentIndex,
+                                checkNotNull(local), games, positions, currentIndex, layout,
                                 create = { index, offset -> LazyListState(index, offset) },
                                 location = { it.firstVisibleItemIndex to it.firstVisibleItemScrollOffset },
                             )
@@ -1172,7 +1208,7 @@ internal fun GalgameStage(
                             val position = catalogue.position.takeIf { discover && showSearch }
                             val (state, last) = when {
                                 local != null -> rememberGalLocalViewport<LazyGridState>(
-                                    local, games, positions, currentIndex,
+                                    local, games, positions, currentIndex, layout,
                                     create = { index, offset -> LazyGridState(index, offset) },
                                     location = { it.firstVisibleItemIndex to it.firstVisibleItemScrollOffset },
                                 )
@@ -1191,7 +1227,8 @@ internal fun GalgameStage(
                                 previewFirst = splitCollection || selectionDock, local = !discover,
                                 selectedOrigin = if (discover) catalogue.selectedOrigin else current.id.takeIf { localSelection },
                                 pictureLimit = when {
-                                    !discover && gridColumns == 1 && gridHeight == null -> 212.dp
+                                    !discover && gridHeight != null -> gridHeight
+                                    !discover && gridColumns == 1 -> minOf(218.dp, availableHeight * .36f)
                                     !discover -> null
                                     compactLandscape -> (availableHeight * .40f).coerceIn(88.dp, 156.dp)
                                     gridColumns == 1 -> 226.dp
@@ -1203,10 +1240,10 @@ internal fun GalgameStage(
                         galleryOpen -> localPanes.SaveableStateProvider("catalogue:${catalogue.catalogueName}") { Browser() }
                         discover -> Browser()
                         else -> {
-                            val pane = "${libraryFilter.paneKey(view, recentScope)}:$showList"
+                            val pane = libraryFilter.paneKey(view, recentScope)
                             val position = rememberGalLocalPosition(searchInput, pane, libraryFilter, view)
-                            if (position.privatePane) key(position) { Browser(position) }
-                            else localPanes.SaveableStateProvider("$pane:${libraryFilter.sort.name}") { Browser(position) }
+                            if (position.privatePane) key(position, layout) { Browser(position) }
+                            else localPanes.SaveableStateProvider("$pane:$layout") { Browser(position) }
                         }
                     }
                 }
@@ -1320,6 +1357,7 @@ private fun GalCollectionRail(
     onChange: (GalLibraryFilter) -> Unit, backdrop: HazeState?,
     recentScope: GalRecentScope, recentCounts: List<Int>, onRecentScope: (GalRecentScope) -> Unit,
     filteringLibrary: Boolean,
+    onRefine: () -> Unit,
     onShelf: (() -> Unit)?,
     modifier: Modifier,
 ) {
@@ -1337,161 +1375,130 @@ private fun GalCollectionRail(
     }
     val selected = if (recent) recentScope.ordinal else states.indexOf(filter.status)
     val sortLabel = filter.sort.label(view, recentScope)
-    val applied = filter.hasRefinements(view) || filter.period != GalHistoryPeriod.ALL
+    val refinements = remember(filter, recent) { filter.refinements(includeStatus = recent) }
+    val applied = refinements.isNotEmpty()
     val reset = GalLibraryFilter(sort = filter.sort)
+    val summary = remember(refinements, sortLabel) {
+        when (refinements.size) {
+            0 -> sortLabel
+            1 -> refinements.first().first
+            else -> "${refinements.size} 项筛选"
+        }
+    }
+    val description = remember(sortLabel, refinements) {
+        "排序与筛选，当前" + (listOf(sortLabel) + refinements.map { it.first }).joinToString("、")
+    }
     var sorting by remember(view, enabled) { mutableStateOf(false) }
-    val sortButton = remember { FocusRequester() }
-    val filterButton = remember { FocusRequester() }
+    var present by remember(view) { mutableStateOf(false) }
+    val trigger = remember { FocusRequester() }
     val usingKeys = rememberKeyboardNavigation()
-    var restore by remember(view, enabled) { mutableStateOf<FocusRequester?>(null) }
-    fun applyChoice(next: GalLibraryFilter, trigger: FocusRequester = sortButton) {
-        if (!enabled) return
-        restore = trigger
-        if (filter != next) onChange(next)
-    }
-    fun MutableList<ActionMenuEntry>.filterItems(trigger: FocusRequester) {
-        for (link in GalLibraryLink.entries) {
-            add(ActionMenuEntry("入口 · ${link.title}", selected = filter.link == link) {
-                applyChoice(filter.withLink(link), trigger)
-            })
-        }
-        for (activity in GalLibraryActivity.entries) {
-            add(ActionMenuEntry("游玩 · ${activity.title}", selected = filter.activity == activity) {
-                applyChoice(filter.withActivity(activity), trigger)
-            })
+    var restore by remember(view) { mutableStateOf(false) }
+    fun applyChoice(next: GalLibraryFilter) {
+        if (enabled) {
+            restore = usingKeys()
+            if (filter != next) onChange(next)
         }
     }
-    Column(modifier) {
-        BoxWithConstraints(Modifier.fillMaxWidth().background(GalNight.copy(alpha = .92f), RoundedCornerShape(12.dp))
-            .padding(horizontal = 8.dp)) {
-            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val tabs = galCollectionTabsWidth(labels)
-            // Keep enough space for the current choice and menu before offering
-            // extra shortcuts. A long status label must not crowd out the sort key.
-            val showReset = applied && maxWidth >= 96.dp + minOf(tabs, 112.dp * scale)
-            val spare = maxWidth - tabs - if (showReset) 96.dp else 48.dp
-            val wide = maxWidth >= 760.dp * scale && spare >= 344.dp * scale
-            val showSort = maxWidth >= 590.dp * scale && spare >= 96.dp * scale
-            val space = spare - (if (wide) 156.dp * scale else 0.dp) - (if (showSort) 86.dp * scale else 0.dp)
-            val shelfWidth = if (wide) 106.dp * scale else 48.dp
-            val showShelf = onShelf != null && space >= shelfWidth
-            val showFilters = !recent && space >= 48.dp + (if (showShelf) shelfWidth else 0.dp)
-            var filtering by remember(view, enabled, showFilters) { mutableStateOf(false) }
-            var sortPresent by remember(view) { mutableStateOf(false) }
-            var filterPresent by remember(view, showFilters) { mutableStateOf(false) }
-            if (enabled && !filtering && !sorting && !sortPresent && !filterPresent && restore != null) {
-                LaunchedEffect(restore, showFilters) {
-                    withFrameNanos { }
-                    if (usingKeys()) {
-                        val trigger = if (showFilters && restore == filterButton) filterButton else sortButton
-                        trigger.requestFocus()
+    if (restore && enabled && !sorting && !present) LaunchedEffect(Unit) {
+        withFrameNanos { }
+        if (usingKeys()) runCatching { trigger.requestFocus() }
+        restore = false
+    }
+    BoxWithConstraints(modifier.background(GalNight.copy(alpha = .92f), RoundedCornerShape(12.dp))
+        .padding(horizontal = 8.dp)) {
+        // Size the trailing action before composing it. Applying a long user tag or
+        // changing the count never moves a tab, inserts another row or resizes the grid.
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val tabs = galCollectionTabsWidth(labels)
+        val spare = maxWidth - tabs
+        val named = spare >= 118.dp * scale
+        val sortWidth = if (named) minOf(182.dp * scale, spare - 6.dp) else 48.dp
+        val remaining = spare - sortWidth - 4.dp
+        val showShelf = onShelf != null && remaining >= 52.dp
+        val namedShelf = showShelf && remaining >= 114.dp * scale
+        val wide = maxWidth >= 760.dp * scale &&
+            remaining >= 160.dp * scale + (if (namedShelf) 114.dp * scale else 0.dp)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (wide) Text(if (filteringLibrary) "${view.title} · 筛选中" else "${view.title} · ${totals[selected]} 项",
+                color = GalInk, fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 152.dp * scale).semantics { heading() }.padding(end = 8.dp))
+            CollectionTabs(labels, selected, { i ->
+                if (enabled && selected != i) {
+                    if (recent) onRecentScope(GalRecentScope.entries[i]) else onChange(filter.copy(status = states[i]))
+                }
+            }, Modifier.weight(1f), enabled = enabled && !sorting,
+                counts = totals.takeUnless { filteringLibrary }, unit = "项", accent = GalAccent, muted = GalMuted)
+            if (onShelf != null && showShelf) {
+                val label = if (recent) "本机续玩" else "为你选"
+                val glyph = if (recent) Icons.Outlined.SportsEsports else Icons.Outlined.AutoAwesome
+                if (namedShelf) {
+                    MotionTextButton(onClick = onShelf, enabled = enabled && !sorting,
+                        modifier = Modifier.widthIn(max = 110.dp * scale), contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Icon(glyph, null, Modifier.size(17.dp), tint = GalAccent)
+                        Spacer(Modifier.width(5.dp))
+                        Text(label, color = GalAccent, maxLines = 1, style = MaterialTheme.typography.labelLarge)
                     }
-                    restore = null
+                } else GalStageIcon(label, onShelf, enabled && !sorting, Modifier.size(48.dp)) {
+                    Icon(glyph, label, Modifier.size(20.dp), tint = GalAccent)
                 }
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (wide) Text(if (filteringLibrary) "${view.title} · 筛选中" else "${view.title} · ${totals[selected]} 部",
-                    color = GalInk, fontWeight = FontWeight.SemiBold,
-                    style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 152.dp * scale).semantics { heading() }.padding(end = 8.dp))
-                CollectionTabs(labels, selected, { i ->
-                    if (enabled && selected != i) {
-                        if (recent) onRecentScope(GalRecentScope.entries[i]) else onChange(filter.copy(status = states[i]))
-                    }
-                }, Modifier.weight(1f), enabled = enabled && !sorting && !filtering,
-                    counts = totals.takeUnless { filteringLibrary }, accent = GalAccent, muted = GalMuted)
-                if (onShelf != null && showShelf) {
-                    val label = if (recent) "本机续玩" else "为你选"
-                    val glyph = if (recent) Icons.Outlined.SportsEsports else Icons.Outlined.AutoAwesome
-                    if (wide) {
-                        MotionTextButton(onClick = onShelf, enabled = enabled && !sorting && !filtering,
-                            contentPadding = PaddingValues(horizontal = 6.dp)) {
-                            Icon(glyph, null, Modifier.size(17.dp), tint = GalAccent)
-                            Spacer(Modifier.width(5.dp))
-                            Text(label, color = GalAccent, maxLines = 1, style = MaterialTheme.typography.labelLarge)
-                        }
-                    } else GalStageIcon(label, onShelf, enabled && !sorting && !filtering, Modifier.size(44.dp)) {
-                        Icon(glyph, label, Modifier.size(20.dp), tint = GalAccent)
-                    }
-                }
-                if (showSort) Text(sortLabel, Modifier.widthIn(max = 82.dp * scale), color = GalMuted,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
-                if (showFilters) Box {
-                    val label = "筛选入口和游玩情况，当前${filter.link.title}，${filter.activity.title}"
-                    val appliedHere = filter.link != GalLibraryLink.ALL || filter.activity != GalLibraryActivity.ALL
-                    GalStageIcon(label, { filtering = true }, enabled, Modifier.focusRequester(filterButton).size(44.dp),
-                        expanded = filtering) {
-                        Icon(Icons.Outlined.FilterList, label, Modifier.size(21.dp), tint = if (appliedHere) GalAccent else GalInk)
-                    }
-                    AnchoredActionMenu(filtering, if (filtering) buildList { filterItems(filterButton) } else emptyList(),
-                        onDismiss = { filtering = false }, backdrop = backdrop, onPresenceChange = { filterPresent = it },
-                        onKeyboardDismiss = { filtering = false; restore = filterButton })
-                }
-                Box {
-                    val label = when {
-                        recent -> "筛选时间和排序，当前${filter.period.title}，$sortLabel"
-                        !showFilters -> "排序和筛选，当前$sortLabel，${filter.link.title}，${filter.activity.title}"
-                        else -> "游戏排序，当前$sortLabel"
-                    }
-                    GalStageIcon(label, { sorting = true }, enabled, Modifier.focusRequester(sortButton).size(44.dp),
-                        expanded = sorting) {
-                        Icon(Icons.AutoMirrored.Outlined.Sort, label, Modifier.size(20.dp), tint = GalInk)
-                    }
-                    AnchoredActionMenu(sorting, if (sorting) buildList {
-                        if (applied && !showReset) add(ActionMenuEntry("清除筛选，保留排序", icon = Icons.Outlined.ClearAll) {
-                            applyChoice(reset)
-                        })
-                        if (recent) for (period in GalHistoryPeriod.entries) {
-                            add(ActionMenuEntry("时间 · ${period.title}", selected = filter.period == period) {
-                                applyChoice(filter.copy(period = period))
-                            })
-                        }
-                        for (sort in galLibrarySorts(view)) {
-                            val title = sort.label(view, recentScope)
-                            add(ActionMenuEntry(if (recent) "排序 · $title" else title, selected = filter.sort == sort) {
-                                applyChoice(filter.copy(sort = sort))
-                            })
-                        }
-                        if (!recent && !showFilters) filterItems(sortButton)
-                    } else emptyList(), onDismiss = { sorting = false }, backdrop = backdrop,
-                        onPresenceChange = { sortPresent = it }, onKeyboardDismiss = { sorting = false; restore = sortButton })
-                }
-                // Keep the visible tabs stationary when a status is selected. “全部” clears
-                // the status alone, while the extra action resets other active filters too.
-                if (showReset) {
-                    GalStageIcon("清除筛选，保留排序", { onChange(reset) }, enabled, Modifier.size(44.dp)) {
-                        Icon(Icons.Outlined.ClearAll, "清除筛选，保留排序", Modifier.size(20.dp), tint = GalInk)
-                    }
-                }
-            }
-        }
-        if (applied) BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val appliedFilters = remember(filter, recent) { filter.refinements(includeStatus = recent) }
-            val captions = remember(appliedFilters) { appliedFilters.map { it.first } }
-            val widths = rememberTabLabelPixels(captions, 12.sp, FontWeight.SemiBold, FontWeight.Medium)
-            val required = with(LocalDensity.current) {
-                widths.fold(0.dp) { sum, px -> sum + maxOf(68.dp, px.toDp() + 42.dp) + 6.dp }
-            }
-            if (appliedFilters.size > 1 && maxWidth < required) {
-                // Keep a summary in one row even when a user-defined tag is several lines long.
-                val summary = remember(captions) { "${captions.size} 项筛选 · " + captions.joinToString("、") }
-                MaterialTheme(colorScheme = GalCatalogColors) {
-                    GalChoiceMenu(summary, enabled) {
-                        for ((label, next) in appliedFilters) add(ActionMenuEntry("清除 · $label", icon = Icons.Outlined.Close) {
-                            if (enabled) onChange(next)
-                        })
-                    }
-                }
-            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for ((label, next) in appliedFilters) {
-                    MotionTextButton({ onChange(next) }, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text(label, Modifier.weight(1f, fill = false), color = GalInk, style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Box {
+                val glyph = if (applied) Icons.Outlined.FilterList else Icons.AutoMirrored.Outlined.Sort
+                val ink = if (applied || filter.sort != GalLibrarySort.DEFAULT) GalAccent else GalInk
+                val anchor = Modifier.focusRequester(trigger).width(sortWidth)
+                if (named) {
+                    MotionTextButton(onClick = { sorting = true }, enabled = enabled,
+                        modifier = anchor.heightIn(min = 48.dp).semantics { contentDescription = description },
+                        contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Icon(glyph, null, Modifier.size(20.dp), tint = ink)
                         Spacer(Modifier.width(6.dp))
-                        Icon(Icons.Outlined.Close, "清除$label", Modifier.size(15.dp), tint = GalMuted)
+                        Text(summary, Modifier.weight(1f, fill = false), color = ink, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
                     }
+                } else GalStageIcon(description, { sorting = true }, enabled, anchor.height(48.dp), expanded = sorting) {
+                    Icon(glyph, description, Modifier.size(21.dp), tint = ink)
                 }
+                AnchoredActionMenu(sorting, if (sorting) buildList {
+                    add(ActionMenuEntry("完整筛选", icon = Icons.Outlined.Tune) {
+                        if (enabled) {
+                            restore = usingKeys()
+                            onRefine()
+                        }
+                    })
+                    if (applied) {
+                        val only = refinements.singleOrNull()?.takeIf { it.second == reset }
+                        val resetLabel = if (only == null) "清除筛选，保留排序" else "清除 · ${only.first}"
+                        add(ActionMenuEntry(resetLabel, icon = Icons.Outlined.ClearAll) { applyChoice(reset) })
+                        for ((label, next) in refinements) if (next != reset) {
+                            add(ActionMenuEntry("清除 · $label", icon = Icons.Outlined.Close) { applyChoice(next) })
+                        }
+                    }
+                    if (recent) for (period in GalHistoryPeriod.entries) {
+                        add(ActionMenuEntry("时间 · ${period.title}", selected = filter.period == period) {
+                            applyChoice(filter.copy(period = period))
+                        })
+                    }
+                    for (sort in galLibrarySorts(view)) {
+                        add(ActionMenuEntry("排序 · ${sort.label(view, recentScope)}", selected = filter.sort == sort) {
+                            applyChoice(filter.copy(sort = sort))
+                        })
+                    }
+                    if (!recent) {
+                        for (link in GalLibraryLink.entries) {
+                            add(ActionMenuEntry("入口 · ${link.title}", selected = filter.link == link) {
+                                applyChoice(filter.withLink(link))
+                            })
+                        }
+                        for (activity in GalLibraryActivity.entries) {
+                            add(ActionMenuEntry("游玩 · ${activity.title}", selected = filter.activity == activity) {
+                                applyChoice(filter.withActivity(activity))
+                            })
+                        }
+                    }
+                } else emptyList(), onDismiss = { sorting = false }, backdrop = backdrop,
+                    onPresenceChange = { present = it }, onKeyboardDismiss = { sorting = false; restore = true })
             }
         }
     }
@@ -2380,6 +2387,7 @@ private fun GalStageTitle(
     heroTitleWidth: Dp?,
     feature: GalCatalogCard?,
     activityScope: GalRecentScope,
+    shelfLabel: String?,
     onPlay: () -> Unit,
     installedRelease: GalGame?,
     installedAction: String?,
@@ -2395,7 +2403,7 @@ private fun GalStageTitle(
     val actionGlyph = if (compactLandscape) 17.dp else 21.dp
     val hero = heroTitleWidth != null
     val captionArrival = galPaneArrival(game.id, gameIndex, if (hero) 0.dp else 6.dp)
-    val metadata = remember(game, discover, editionCount, feature) {
+    val metadata = remember(game, discover, editionCount, feature, shelfLabel) {
         if (discover) listOfNotNull(
             when {
                 editionCount > 1 -> "本机 $editionCount 版"
@@ -2406,8 +2414,9 @@ private fun GalStageTitle(
             "可在线游玩".takeIf { game.browserPlayable && editionCount == 0 },
         ).joinToString(" · ") else listOfNotNull(
             "已隐藏".takeIf { game.hidden },
-            game.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title,
+            shelfLabel,
             galLibraryLocationLabel(game),
+            game.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title,
         ).joinToString(" · ")
     }
     val activity = if (discover) null else {
@@ -2438,7 +2447,7 @@ private fun GalStageTitle(
                         style = metadataStyle.copy(shadow = GalTitleShadow), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            Text(game.title, Modifier.semantics {
+            Text(if (!showMetadata && shelfLabel != null) "$shelfLabel · ${game.title}" else game.title, Modifier.semantics {
                 heading()
                 if (gameCount > 1 && !showMetadata) stateDescription = "第 ${gameIndex + 1} 部，共 $gameCount 部"
             }, color = GalInk, style = style, fontWeight = FontWeight.Bold,
@@ -2847,21 +2856,19 @@ private fun GalGameGrid(
                     onSelect(game.id)
                     onDetails(game)
                 }
-                val marked = previewFirst || !local && selectedOrigin != null
+                val marked = previewFirst || selectedOrigin != null
                 GalCover(game, marked && game.id == selectedId, enabled, wideTile = false, compact = compact, tileInput = tileInput,
                     visible = viewport.showsGalRow(game.id),
                     onSelect = { if (previewFirst && game.id != selectedId) onSelect(game.id) else open() },
                     onKeyboardFocus = { onKeyboardFocus(game.id) }, onActivate = open, pictureLimit = pictureLimit,
-                    preview = previewFirst, caption = when {
-                        compact -> null
-                        local -> remember(game) {
-                            listOfNotNull("已隐藏".takeIf { game.hidden },
-                                game.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title,
-                                galLibraryLocationLabel(game)).joinToString(" · ")
+                    preview = previewFirst, local = local, caption = when {
+                        local -> remember(game, tileInput.sort) {
+                            listOfNotNull(game.shelfSortLabel(tileInput.sort), galLibraryLocationLabel(game)).joinToString(" · ")
                         }
+                        compact -> null
                         else -> galCardByline(game, tileInput.card(game.id))
                     },
-                    modifier = Modifier.fillMaxWidth().then(if (cardHeight != null) Modifier.height(cardHeight) else Modifier))
+                    modifier = Modifier.fillMaxWidth().then(if (cardHeight != null && !local) Modifier.height(cardHeight) else Modifier))
             }
         }
         if (platformKind == PlatformKind.DESKTOP) {
@@ -2995,12 +3002,13 @@ private fun Modifier.galGameTarget(
 private fun GalGameList(
     games: List<GalGame>, selectedId: String, selectedIndex: Int, side: Dp, compact: Boolean, previewFirst: Boolean,
     enabled: Boolean, tileInput: GalTileInput, onSelect: (String) -> Unit, onKeyboardFocus: (String) -> Unit,
-    primaryAction: @Composable (GalGame) -> GalStageAction, onPlay: (GalGame) -> Unit, onDetails: (GalGame) -> Unit,
+    primaryAction: @Composable (GalGame, Boolean) -> GalStageAction, onPlay: (GalGame) -> Unit, onDetails: (GalGame) -> Unit,
     modifier: Modifier, state: LazyListState, selection: MutableState<String?>, recentScope: GalRecentScope?,
     explicitSelection: Boolean, revealSelected: Boolean,
 ) {
     val today = if (recentScope != null) localToday() else null
     val viewport = rememberGalViewport(state)
+    val keyboardNavigation = rememberKeyboardNavigation()
     var lastSelection by selection
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
     DisposableEffect(tileInput, state, selectedId) {
@@ -3030,106 +3038,144 @@ private fun GalGameList(
     }
     BoxWithConstraints(modifier) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val textAction = recentScope != null && maxWidth - side * 2 >= 324.dp * scale
+        val room = (maxWidth - side * 2).coerceAtLeast(0.dp)
+        // Reserve space for the complete action, then the Chinese title. Dates can
+        // move into a leading column without inserting synthetic rows into the index.
+        val extra = scale - 1f
+        val textAction = !previewFirst && room >= 374.dp + 216.dp * extra
+        val actionWidth = if (textAction) 118.dp * scale else 48.dp
+        val timeWidth = if (recentScope != null && room - actionWidth >= 376.dp + 196.dp * extra)
+            82.dp * scale else 0.dp
+        val body = room - actionWidth - timeWidth
+        val inset = if (body >= 244.dp) 10.dp else 6.dp
+        val gap = if (body >= 278.dp) 12.dp else 8.dp
+        val jacket = when {
+            body < 186.dp + 68.dp * extra -> 0.dp
+            compact || body < 244.dp + 90.dp * extra -> 44.dp
+            body >= 336.dp -> 64.dp
+            else -> 54.dp
+        }
+        val quiet = if (LocalPlatformAccessibilityPreferences.current.increaseContrast) GalMuted else Color(0xFFC3C9D3)
         LazyColumn(Modifier.fillMaxSize().focusGroup(), state = state,
-            contentPadding = PaddingValues(horizontal = side, vertical = if (compact) 4.dp else 10.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 6.dp)) {
+            contentPadding = PaddingValues(horizontal = side, vertical = if (compact) 4.dp else 8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp)) {
             items(games, key = { it.id }) { game ->
-                val selected = game.id == selectedId
+                val selected = game.id == selectedId && (previewFirst || explicitSelection)
                 val interaction = remember { MutableInteractionSource() }
                 val hovered by interaction.collectIsHoveredAsState()
                 var focused by remember { mutableStateOf(false) }
-                val shape = RoundedCornerShape(if (compact) 10.dp else 15.dp)
+                val shape = RoundedCornerShape(if (compact) 10.dp else 14.dp)
                 val visible = viewport.showsGalRow(game.id)
-                val action = if (visible) primaryAction(game) else GalStageAction("查看详情", enabled = false)
-                val play: () -> Unit = {
-                    onSelect(game.id)
-                    if (action.enabled) onPlay(game)
-                }
+                val action = if (visible) primaryAction(game, !previewFirst) else GalStageAction("查看详情", enabled = false)
                 val details = {
                     onSelect(game.id)
                     onDetails(game)
                 }
-                val build = remember(game) { game.libraryBuildLabel() }
-                val accessibleTitle = if (build == null) game.title else "${game.title} · $build"
-                val primary = action.label
-                val glyph = galPrimaryGlyph(primary)
-                val picture = rememberGalTileCover(game, tileInput, wide = false, visible = visible)
-                if (previewFirst) GalPreviewRegistration(tileInput, game.id, picture.decoded)
-                Row(Modifier.fillMaxWidth().clip(shape)
-                    .background(when {
-                        selected -> GalAccent.copy(alpha = .14f)
-                        hovered && enabled -> GalInk.copy(alpha = .06f)
-                        else -> Color.Transparent
-                    })
-                    .then(if (focused) Modifier.border(2.dp, GalAccent, shape) else Modifier)
-                    .drawWithCache {
-                        val width = 3.dp.toPx()
-                        val start = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
-                        onDrawBehind {
-                            if (selected) drawRect(GalAccent, Offset(start, size.height * .24f), Size(width, size.height * .52f))
+                val label = if (previewFirst) "查看版本详情" else action.label
+                val glyph = if (previewFirst) Icons.Outlined.Info else galPrimaryGlyph(label)
+                val canAct = enabled && visible && (previewFirst || action.enabled)
+                val onAction: () -> Unit = {
+                    if (canAct && !state.isScrollInProgress) {
+                        if (previewFirst) details()
+                        else {
+                            onSelect(game.id)
+                            onPlay(game)
                         }
-                    },
+                    }
+                }
+                val marker = tileInput.names.value[game.id]
+                val version = remember(game, marker) {
+                    listOfNotNull("已隐藏".takeIf { game.hidden }, marker, galLibraryLocationLabel(game)).joinToString(" · ")
+                }
+                val accessible = "${game.title} · $version · $label"
+                val picture = rememberGalTileCover(game, tileInput, wide = false, visible = visible && jacket > 0.dp)
+                if (previewFirst) GalPreviewRegistration(tileInput, game.id, picture.decoded)
+                val time = if (timeWidth > 0.dp && recentScope != null && today != null) {
+                    remember(game, recentScope, today) {
+                        val at = game.activityAt(recentScope)
+                        if (at <= 0L) null else readingHistoryDay(localDateAt(at), today) to formatInstantMillis(at, "HH:mm")
+                    }
+                } else null
+                val activity = remember(game, recentScope, today, time, action.sessionSummary, tileInput.sort) {
+                    val order = tileInput.sort
+                    val score = game.personalScore?.takeUnless { order == GalLibrarySort.SCORE }?.let { "$it / 10" }
+                    if (recentScope != null && today != null) {
+                        val event = galActivityLabel(game, recentScope, compact = true, sessionSummary = action.sessionSummary,
+                            today = today, separateClock = time != null)
+                        val includesTime = action.sessionSummary == null && !game.showsRequest(recentScope) && game.playtimeMillis > 0L
+                        val sorted = if (order == GalLibrarySort.TIME && includesTime) null else game.shelfSortLabel(order)
+                        listOfNotNull(event, sorted, score).joinToString(" · ").takeIf(String::isNotBlank)
+                    } else listOfNotNull(game.shelfSortLabel(order), action.sessionSummary,
+                            game.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title, score,
+                            game.playtimeMillis.takeIf {
+                                order != GalLibrarySort.TIME && it > 0 && action.sessionSummary == null
+                            }?.let { galTrackedTime(it) })
+                        .joinToString(" · ").takeIf(String::isNotBlank)
+                }
+                Row(Modifier.fillMaxWidth().clip(shape).background(when {
+                    selected -> GalAccent.copy(alpha = .14f)
+                    hovered && enabled -> GalInk.copy(alpha = .07f)
+                    else -> Color.Transparent
+                }).then(if (focused) Modifier.border(2.dp, GalAccent, shape) else Modifier),
                     verticalAlignment = Alignment.CenterVertically) {
-                    // Match the grid. Selecting a row never starts an executable; the trailing
-                    // button is the explicit action for this exact local entry.
+                    // The preview already owns the prominent launch control. Keep its
+                    // neighbouring list read-only, with a stable details button on every row.
                     GalTileActions(game, tileInput, picture, enabled, details, Modifier.weight(1f)) { onHold ->
                         Row(Modifier.fillMaxWidth()
                             .galGameTarget(game, selected, enabled, visible, tileInput, interaction, shape,
                                 onFocus = { focused = it }, onKeyboardFocus = { onKeyboardFocus(game.id) },
                                 onSelect = { if (previewFirst && !selected) onSelect(game.id) else details() },
                                 onActivate = details, onHold = onHold, preview = previewFirst)
-                            .heightIn(min = if (compact) 58.dp else 70.dp)
-                            .padding(horizontal = if (compact) 6.dp else 10.dp, vertical = 5.dp),
-                            horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+                            .heightIn(min = 56.dp).padding(horizontal = inset, vertical = if (compact) 4.dp else 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(gap),
                             verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(if (compact) 40.dp else 46.dp, if (compact) 48.dp else 58.dp)
-                                .clip(RoundedCornerShape(6.dp)).background(GalInk.copy(alpha = .07f))) {
+                            if (time != null) Column(Modifier.width(timeWidth), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(time.first, style = MaterialTheme.typography.labelLarge, color = GalInk,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(time.second, style = MaterialTheme.typography.bodySmall, color = quiet)
+                            }
+                            if (jacket > 0.dp) Box(Modifier.size(jacket, jacket * 1.36f)
+                                .clip(RoundedCornerShape(8.dp)).background(GalInk.copy(alpha = .07f))) {
                                 if (visible) GalCoverPicture(picture, game.title, miniature = true, active = tileInput.mediaActive.value)
                             }
-                            val activity = remember(game, recentScope, today, action.sessionSummary) {
-                                if (recentScope != null && today != null) galActivityLabel(game, recentScope, compact = true,
-                                    sessionSummary = action.sessionSummary, today = today) ?: galLibraryLocationLabel(game)
-                                else listOfNotNull(action.sessionSummary ?: galLibraryLocationLabel(game),
-                                    game.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title).joinToString(" · ")
-                            }
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(game.title, color = GalInk, style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
-                                val edition = build.takeIf { recentScope != null }
-                                if (edition != null || game.hidden || !compact && (game.favorite || game.personalScore != null)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                        if (game.hidden) Text("已隐藏", style = MaterialTheme.typography.labelMedium, color = GalMuted)
-                                        if (!compact && game.favorite)
-                                            Icon(Icons.Outlined.Favorite, "已收藏", Modifier.size(14.dp), tint = GalAccent)
-                                        if (!compact) game.personalScore?.let {
-                                            Text("$it / 10", style = MaterialTheme.typography.labelMedium, color = GalAccent)
-                                        }
-                                        if (edition != null) Text(edition, style = MaterialTheme.typography.labelMedium, color = GalMuted,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Text(game.title, Modifier.weight(1f, fill = false), color = GalInk,
+                                        style = if (body >= 300.dp && !compact) MaterialTheme.typography.titleMedium
+                                            else MaterialTheme.typography.titleSmall,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    if (game.favorite) Icon(Icons.Outlined.Favorite, "已收藏", Modifier.size(14.dp), tint = GalAccent)
                                 }
-                                if (!textAction && (!action.enabled || primary == "回到游戏")) {
-                                    Text(primary, color = GalAccent, style = MaterialTheme.typography.labelMedium,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                Text(activity, color = GalMuted, style = MaterialTheme.typography.labelMedium, maxLines = 2,
+                                Text(version, color = if (marker != null) GalAccent else quiet,
+                                    style = MaterialTheme.typography.bodySmall, maxLines = if (marker == null) 1 else 2,
                                     overflow = TextOverflow.Ellipsis)
+                                if (activity != null) Text(activity, color = if (action.sessionSummary != null) GalAccent else quiet,
+                                    style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (visible && !textAction && !previewFirst && (!action.enabled || label == "回到游戏"))
+                                    Text(label, color = GalAccent, style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
-                    if (textAction) {
-                        MotionTextButton(play, Modifier.width(116.dp * scale).heightIn(min = 48.dp)
-                            .semantics { contentDescription = "$accessibleTitle · $primary" }, enabled = enabled && action.enabled,
-                            colors = ButtonDefaults.textButtonColors(contentColor = GalAccent, disabledContentColor = GalMuted),
-                            contentPadding = PaddingValues(horizontal = 10.dp)) {
-                            Icon(glyph, null, Modifier.size(17.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text(primary, style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    // Never deliver a pointer or key release to a replacement action.
+                    key(game.addedAt, label, previewFirst) {
+                        val focus = Modifier.onFocusChanged {
+                            if (it.isFocused && canAct && keyboardNavigation()) onKeyboardFocus(game.id)
                         }
-                    } else GalStageIcon(primary, play, enabled && action.enabled, focusColor = GalInk) {
-                        Icon(glyph, "$accessibleTitle · $primary", Modifier.size(if (compact) 18.dp else 21.dp), tint = GalInk)
+                        if (textAction) {
+                            MotionTextButton(onAction, focus.width(actionWidth).heightIn(min = 48.dp)
+                                .semantics { contentDescription = accessible }, enabled = canAct,
+                                colors = ButtonDefaults.textButtonColors(contentColor = GalAccent, disabledContentColor = quiet),
+                                contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                Icon(glyph, null, Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        } else GalStageIcon(label, onAction, canAct, focus.size(48.dp), focusColor = GalInk) {
+                            Icon(glyph, accessible, Modifier.size(21.dp), tint = if (canAct) GalInk else quiet)
+                        }
                     }
                 }
             }
@@ -3155,16 +3201,18 @@ private fun galPrimaryGlyph(label: String) = when {
 // A dispatch request is not evidence of a launch. Duration is only shown when the record has it.
 internal fun galActivityLabel(
     game: GalGame, scope: GalRecentScope, compact: Boolean = false, sessionSummary: String? = null,
-    today: LocalDate = localToday(),
+    today: LocalDate = localToday(), separateClock: Boolean = false,
 ): String? {
     val at = game.activityAt(scope)
     val request = game.showsRequest(scope)
     val event = if (at > 0L) {
-        val time = "${readingHistoryDay(localDateAt(at), today)} ${formatInstantMillis(at, "HH:mm")}"
+        val time = if (separateClock) null else "${readingHistoryDay(localDateAt(at), today)} ${formatInstantMillis(at, "HH:mm")}"
         when {
-            request && game.requestMinutes > 0 -> "$time · ${game.requestedRunner?.title} · 补记 ${game.requestMinutes} 分钟"
-            request -> "$time · 已请求 ${game.requestedRunner?.title} 打开"
+            request && game.requestMinutes > 0 -> listOfNotNull(time, "已请求 ${game.requestedRunner?.title}",
+                "补记 ${game.requestMinutes} 分钟").joinToString(" · ")
+            request -> listOfNotNull(time, "已请求 ${game.requestedRunner?.title} 打开").joinToString(" · ")
             sessionSummary != null -> time
+            time == null -> "已打开"
             compact -> "打开于 $time"
             else -> "上次打开 $time"
         }
@@ -3174,14 +3222,30 @@ internal fun galActivityLabel(
         .joinToString(" · ").takeIf(String::isNotBlank)
 }
 
-internal fun galLibraryLocationLabel(game: GalGame): String = when {
-    game.hasWindowsFolder -> game.libraryBuildLabel()?.let { "Windows · $it" } ?: "本机游戏 · Windows"
-    game.folderUri != null -> if (game.engine == GalEngine.UNKNOWN) "本机游戏 · Android" else "Android · ${game.engine.title}"
-    game.androidPackageName != null -> "Android 应用 · ${game.libraryBuildLabel()}"
-    game.pspDocumentUri != null -> "本机 PSP 游戏"
-    game.browserPlayable -> "网页版"
-    game.onlinePage != null -> game.onlineSource?.let { "${it.title} · 来源记录" } ?: "来源记录"
-    else -> "等待关联游戏目录"
+private fun GalGame.shelfSortLabel(order: GalLibrarySort): String? = when (order) {
+    GalLibrarySort.ADDED -> addedAt.takeIf { it > 0L }?.let { "入库 ${formatInstantMillis(it, "yyyy-MM-dd")}" }
+    GalLibrarySort.RECENT -> lastOpenedAt.takeIf { it > 0L }?.let { "打开 ${formatInstantMillis(it, "yyyy-MM-dd")}" }
+        ?: "暂无打开记录"
+    GalLibrarySort.SCORE -> personalScore?.let { "$it / 10" } ?: "未评分"
+    GalLibrarySort.TIME -> "累计 ${galTrackedTime(playtimeMillis)}"
+    else -> null
+}
+
+internal fun galLibraryLocationLabel(game: GalGame): String {
+    // Show the launch file only. A relative path may disclose a user's folder structure.
+    val entry = game.executable?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf(String::isNotBlank)
+    return when {
+        game.hasWindowsFolder -> listOfNotNull(if (game.runner == GalRunner.WINDOWS_JAPANESE) "Windows 转区"
+            else "Windows", entry ?: "待选启动文件").joinToString(" · ")
+        game.androidPackageName != null -> game.androidVersionCode?.let { "Android · 版本号 $it" } ?: "Android 应用"
+        game.pspDocumentUri != null -> "本机 PSP 游戏"
+        game.folderUri != null && game.runner == GalRunner.WINLATOR && entry != null -> "Winlator · $entry"
+        game.folderUri != null -> if (game.engine == GalEngine.UNKNOWN) "本机游戏 · Android" else "Android · ${game.engine.title}"
+        game.browserPlayable -> game.onlineSource?.let { "网页版 · ${it.title}" } ?: "网页版"
+        game.steamId != null -> "Steam · ${game.steamId}"
+        game.onlinePage != null -> game.onlineSource?.let { "${it.title} · 来源记录" } ?: "来源记录"
+        else -> "等待关联游戏目录"
+    }
 }
 
 private fun galCardByline(game: GalGame, card: GalCatalogCard?): String {
@@ -3222,6 +3286,7 @@ private fun GalCover(
     modifier: Modifier,
     caption: String? = null,
     pictureLimit: Dp? = null,
+    local: Boolean = false,
 ) {
     val shape = RoundedCornerShape(if (compact) 9.dp else 13.dp)
     val interaction = remember { MutableInteractionSource() }
@@ -3266,6 +3331,15 @@ private fun GalCover(
                         start = if (compact) 5.dp else 9.dp, end = if (compact) 5.dp else 9.dp,
                         bottom = if (wideTile || compact) 4.dp else 9.dp))
             }
+            if (local && (game.hidden || game.playStatus != GalPlayStatus.UNMARKED)) {
+                val status = if (game.hidden) "已隐藏" else game.playStatus.title
+                Box(Modifier.align(Alignment.TopStart).padding(start = 6.dp, top = 6.dp,
+                    end = if (game.favorite) 36.dp else 6.dp)
+                    .background(GalNight.copy(alpha = .90f), RoundedCornerShape(7.dp)).padding(horizontal = 7.dp, vertical = 3.dp)) {
+                    Text(status, color = GalInk, style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
             if (game.favorite) {
                 Box(Modifier.align(Alignment.TopEnd).padding(if (wideTile || compact) 4.dp else 7.dp)
                     .size(if (compact) 16.dp else if (wideTile) 20.dp else 25.dp)
@@ -3289,13 +3363,17 @@ private fun GalCover(
             Column(target.then(if (selected || focused) Modifier.background(GalAccent.copy(alpha = .10f)) else Modifier)) {
                 val size = if (pictureLimit != null) Modifier.height(pictureLimit) else Modifier.aspectRatio(.73f)
                 Picture(Modifier.fillMaxWidth().then(size).clip(shape))
-                Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = if (compact) 4.dp else 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(game.title, color = GalInk, style = MaterialTheme.typography.titleSmall,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(caption, color = GalMuted, style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val marker = if (local) tileInput.names.value[game.id] else null
+                    Text(if (marker == null) caption else "$marker · $caption",
+                        color = if (marker != null) GalAccent else GalMuted,
+                        style = if (local) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelSmall,
+                        maxLines = if (marker != null || local && tileInput.sort != GalLibrarySort.DEFAULT) 2 else 1,
+                        overflow = TextOverflow.Ellipsis)
                 }
             }
         } else Picture(target)
@@ -3335,7 +3413,7 @@ private fun GalStageEmpty(
         onManageSources != null -> "管理来源"
         onSearch != null -> "搜索当前来源"
         onExpandSearch != null -> "搜索全部已启用来源"
-        onRetry != null -> "重试来源"
+        onRetry != null -> if (view == GalView.DISCOVER) "重试来源" else "重新读取游戏库"
         onClearFilters != null -> clearFiltersLabel
         hasQuery -> "清除搜索"
         view == GalView.DISCOVER -> null

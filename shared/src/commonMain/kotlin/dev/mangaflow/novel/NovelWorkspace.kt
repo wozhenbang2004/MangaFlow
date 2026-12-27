@@ -446,6 +446,7 @@ internal fun NovelWorkspace(
     var personalSheet by remember { mutableStateOf<NovelPersonalSheet?>(null) }
     var wenkuShelfOwner by remember(services) { mutableStateOf<WenkuOwner?>(null) }
     var copyShelfVersion by remember(services) { mutableStateOf<Long?>(null) }
+    var copyShelfRoute by remember(services) { mutableStateOf<String?>(null) }
     var bookOriginSheet by remember(restoreEpoch) { mutableStateOf<NovelPersonalSheet?>(null) }
     var discussion by remember(restoreEpoch) { mutableStateOf<NovelBook?>(null) }
     var trackingBook by remember(restoreEpoch) { mutableStateOf<NovelBook?>(null) }
@@ -469,6 +470,9 @@ internal fun NovelWorkspace(
     val imports = remember(services, scope) { NovelImportQueue(services, scope) }
     var saveConfirmation by remember { mutableStateOf<NovelOfflineRemoval?>(null) }
     var historyConfirmation by remember(restoreEpoch) { mutableStateOf<NovelHistorySelection?>(null) }
+    var shelfBatch by remember(restoreEpoch, tab, collectionQuery, library.saved, library.following) {
+        mutableStateOf<NovelShelfBatch?>(null)
+    }
     var detailRetry by remember { mutableIntStateOf(0) }
     var chapterRetry by remember { mutableIntStateOf(0) }
     var readerRetry by remember { mutableIntStateOf(0) }
@@ -754,6 +758,16 @@ internal fun NovelWorkspace(
     val requestedAccount = remember(readingTarget, readerRetry) { accountGeneration(readingTarget?.book?.sourceId) }
     var restartChapter by remember(readingTarget, readerRetry) { mutableStateOf(false) }
     val copyRejected = copyAccess == CopySessionAccess.REJECTED
+    // Retain cloud pages only for this account's sheet and the book launched
+    // from it. Closing the route drops the in-memory query and private rows.
+    val cloudPath = bookOriginSheet ?: personalSheet
+    val copyVisit = if (cloudPath == NovelPersonalSheet.COPY_CLOUD)
+        remember(services, copyShelfVersion, copyUsername, copyVersion, copyRejected, versions["copy"]) {
+            NovelCopyCloudVisit(copyShelfRoute)
+        } else null
+    val wenkuVisit = if (cloudPath == NovelPersonalSheet.BROWSE_WENKU || cloudPath == NovelPersonalSheet.WENKU_SHELF)
+        remember(services, wenkuShelfOwner, versions["wenku8"]) { NovelWenkuShelfVisit() }
+        else null
     var remoteFavorite by remember(visit, copyVersion, copyRejected) { mutableStateOf<Boolean?>(null) }
     var remoteFavoriteLoading by remember(visit, copyVersion, copyRejected) { mutableStateOf(false) }
     val browseReady = tabVisible && tab.feed != null && current == null && typedQuery == requestQuery
@@ -1133,11 +1147,12 @@ internal fun NovelWorkspace(
     // A new visit retires unconfirmed choices, including late picker callbacks.
     // An accepted job is application-owned, but must not navigate a different visit.
     val importOrigin = remember(pageActive, destinationRequest, tab, visit, readingTarget, personalSheet,
-        personalQuery, query) { Any() }
+        personalQuery, query, shelfBatch) { Any() }
     val liveImportOrigin by rememberUpdatedState(importOrigin)
     var importChoice by remember(importOrigin) { mutableStateOf<NovelImportChoice?>(null) }
     fun goBack() {
         when {
+            shelfBatch?.review != null -> shelfBatch?.review = null
             historyConfirmation != null -> historyConfirmation = null
             saveConfirmation != null -> saveConfirmation = null
             turnFailure != null -> turnFailure = null
@@ -1158,6 +1173,7 @@ internal fun NovelWorkspace(
             }
             selection != null -> leaveBook()
             browseBack != null -> browseBack?.invoke()
+            shelfBatch != null -> shelfBatch = null
             personalQuery != null -> editPersonalQuery(null)
             historyBook != null -> historyBook = null
             query.isNotEmpty() -> query = ""
@@ -1175,11 +1191,11 @@ internal fun NovelWorkspace(
     }
     // Observe child-owned layers in composition, including a blank search field and the source sheet.
     val bookOpen = reading != null || selection != null
-    val dialogOpen = turnFailure != null || pendingTurn?.review != null || historyConfirmation != null ||
+    val dialogOpen = turnFailure != null || pendingTurn?.review != null || historyConfirmation != null || shelfBatch?.review != null ||
         saveConfirmation != null || problem != null || imports.reportOpen || importChoice != null || discussion != null ||
         trackingBook != null || personalSheet != null || sourceSheetOwner != null
     val localSurface = bookOpen || browseBack != null || dialogOpen || query.isNotEmpty() ||
-        personalQuery != null || historyBook != null
+        personalQuery != null || historyBook != null || shelfBatch != null
     val nestedBack = localSurface || (navigationVisible && tab != NovelTab.DISCOVER)
     // These pages swap inside one live root. A completed outer route preview would
     // gate that same root before it could handle the return to the directory.
@@ -1187,7 +1203,7 @@ internal fun NovelWorkspace(
     MotionBackHandler(enabled = active && platformKind != PlatformKind.DESKTOP && nestedBack && !keyboardOwnsBack,
         state = null, onBack = ::goBack)
     val destinationReady = !pendingDestination && searchRequest == consumedSearch
-    val findAvailable = destinationReady && !dialogOpen && when {
+    val findAvailable = destinationReady && !dialogOpen && shelfBatch == null && when {
         reading != null -> opened != null && !needsRestart && pendingTurn == null
         selection != null -> volumeId != null && chapters.isNotEmpty()
         else -> tab.feed == null && libraryReady && !library.readUnavailable
@@ -1240,6 +1256,7 @@ internal fun NovelWorkspace(
         trackingBook = null
         sourceSheetOwner = null
         historyConfirmation = null
+        shelfBatch = null
         saveConfirmation = null
         problem = null
     }
@@ -2073,6 +2090,7 @@ internal fun NovelWorkspace(
                                         if (known == null) repo.novelFavorite(detail.book.id)
                                         else {
                                             val target = !known
+                                            copyVisit?.shelf?.invalidate()
                                             val confirmed = repo.setNovelFavorite(detail.book.id, detail.book.remoteUuid, target) {
                                                 withContext(Dispatchers.Main.immediate) {
                                                     check(ownsFavorite() && repo.access.value != CopySessionAccess.REJECTED)
@@ -2217,6 +2235,10 @@ internal fun NovelWorkspace(
                 navigationVisible = navigationVisible,
                 tab = tab, onTab = selectTab, navigation = navigation, library = personalLibrary, downloads = transfers,
                 libraryReady = libraryReady && indexed != null, shelfIndex = shelfIndex,
+                batch = shelfBatch, onBatch = { next ->
+                    if (activeNow && liveImportOrigin === importOrigin && selection == null && reading == null &&
+                        tabName == NovelTab.SHELF.name && shelfBatch?.review == null) shelfBatch = next
+                },
                 query = personalQuery, onQuery = ::editPersonalQuery, onFind = ::showPersonalSearch,
                 historyBook = historyBook, collectionQuery = collectionQuery,
                 onHistoryBook = { next ->
@@ -2460,7 +2482,8 @@ internal fun NovelWorkspace(
             }, onDismiss = ::goBack)
         NovelPersonalSheet.BROWSE_WENKU, NovelPersonalSheet.WENKU_SHELF ->
             CompositionLocalProvider(LocalNovelCoversAttached provides artworkAttached) {
-                NovelWenkuShelfSheet(services.websiteAccounts, wenkuShelfOwner, active = fetchActive,
+                if (wenkuVisit != null) NovelWenkuShelfSheet(services.websiteAccounts, wenkuShelfOwner, wenkuVisit,
+                    active = fetchActive,
                     onOpen = { book ->
                         if (personalSheet == panel && fetchCurrent) {
                             personalSheet = null
@@ -2478,6 +2501,7 @@ internal fun NovelWorkspace(
                     onOpenCopyAccount()
                 } else {
                     copyShelfVersion = copyVersion
+                    copyShelfRoute = DownloadRoutingStore.sourceRevision("copy")
                     personalSheet = NovelPersonalSheet.COPY_CLOUD
                 }
             },
@@ -2492,7 +2516,7 @@ internal fun NovelWorkspace(
                 }
             }, onDismiss = ::goBack)
         NovelPersonalSheet.COPY_CLOUD -> CompositionLocalProvider(LocalNovelCoversAttached provides artworkAttached) {
-            NovelCopyCloudSheet(services.copyAccount, copyShelfVersion, active = fetchActive,
+            if (copyVisit != null) NovelCopyCloudSheet(services.copyAccount, copyShelfVersion, copyVisit, active = fetchActive,
                 onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.COPY_CLOUD; openBook(it) }, onDismiss = ::goBack)
         }
         NovelPersonalSheet.STATISTICS -> saveable.SaveableStateProvider("personal/statistics") {
@@ -2564,10 +2588,20 @@ internal fun NovelWorkspace(
 
     // Match the Back stack. A late error waits behind the decision about this exact edition.
     val history = historyConfirmation
+    val removal = shelfBatch?.review
+    val liveRemoval by rememberUpdatedState(removal)
     val offline = saveConfirmation
     val message = problem
     val prompt = when {
         !active -> null
+        removal != null -> {
+            val count = removal.books.size
+            val stop = if (removal.following.isEmpty()) "" else "同时停止 ${removal.following.size} 本追更。"
+            val titles = removal.books.take(2).joinToString("\n") { "${it.title} · ${services.label(it.sourceId)}" }
+            ActionPrompt("从本机书架移出 $count 本？",
+                "${stop}保留阅读记录、书签、离线章节和导入副本。站点收藏不变。",
+                subject = if (count > 2) "$titles\n另有 ${count - 2} 本" else titles, removeLabel = "移出 $count 本")
+        }
         history != null -> ActionPrompt("删除阅读历史？",
             "清除最近阅读、${history.chapters.size} 条章节进度和本书的逐日时长（含朗读）。保留累计时长、书签和离线内容。",
             subject = "${history.book.title} · ${services.label(history.book.sourceId)}\n" +
@@ -2588,11 +2622,18 @@ internal fun NovelWorkspace(
     }
     ActionPromptDialog(prompt, onDismiss = {
         when {
+            removal != null && shelfBatch?.review === removal -> shelfBatch?.review = null
             history != null && historyConfirmation === history -> historyConfirmation = null
             offline != null && saveConfirmation === offline -> saveConfirmation = null
             history == null && offline == null && problem == message -> problem = null
         }
     }, onRemove = when {
+        removal != null -> ({
+            if (activeNow && liveRemoval === removal && shelfBatch?.review === removal) {
+                shelfBatch = null
+                runWork("无法移出书架") { services.library.removeFromShelf(removal) }
+            }
+        })
         history != null -> ({
             if (historyConfirmation === history) {
                 historyConfirmation = null

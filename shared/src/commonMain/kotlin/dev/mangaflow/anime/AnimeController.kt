@@ -1424,6 +1424,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     previousEntries = stored.entries
                     previousDismissedResume = stored.dismissedResume
                     mutableState.update { it.copy(
+                        libraryLoaded = true,
                         libraryReadUnavailable = stored.readUnavailable,
                         dismissedResume = stored.dismissedResume,
                         libraryRestoreEpoch = stored.restoreEpoch,
@@ -10584,16 +10585,17 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
 
     internal fun editShownLibraryEntry(entry: AnimeLibraryEntry, epoch: Long, followed: Boolean? = null,
-        pinned: Boolean? = null, folder: String? = null) = mutate {
+        pinned: Boolean? = null, folder: String? = null, status: AnimeWatchStatus? = null) = mutate {
         library.edit(entry.subject, expectedRevision = entry.revision) { current ->
             val stored = library.state.value
             check(stored.restoreEpoch == epoch && current.subject == entry.subject && entry.subject.id in stored.entries) {
                 "片单已变化，请重新选择。"
             }
             current.copy(followed = followed ?: current.followed, pinned = pinned ?: current.pinned,
-                folder = folder?.trim() ?: current.folder)
+                folder = folder?.trim() ?: current.folder, status = status ?: current.status)
         }
         if (followed != null) notice(if (followed) "已加入追番。" else "已取消追番，观看记录仍保留。")
+        else if (status != null) notice("已更新本机追番状态，观看进度不变。")
     }
 
     fun setWatchStatus(subjectId: String, status: AnimeWatchStatus) {

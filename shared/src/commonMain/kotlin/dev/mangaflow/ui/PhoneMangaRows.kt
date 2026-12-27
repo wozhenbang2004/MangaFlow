@@ -14,6 +14,8 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -24,10 +26,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -56,6 +54,8 @@ import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.federatedMangaIdentity
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.storage.ReadingProgress
+import dev.mangaflow.ui.platform.localDateAt
+import dev.mangaflow.ui.platform.localToday
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
@@ -142,10 +142,6 @@ internal fun PhoneShelfProgress(progress: ReadingProgress, width: Dp, fontScale:
             chapter(Modifier.weight(1f))
             number()
         }
-        detailReadingFraction(progress)?.let { fraction ->
-            ManagementProgressTrack(fraction, "本章阅读进度", colors.primary,
-                Modifier.fillMaxWidth().height(2.dp), interpolateSteps = false)
-        }
     }
 }
 
@@ -170,6 +166,7 @@ internal fun PhoneResumeShelf(
     recent: List<ReadingProgress>, repository: MangaRepository, active: Boolean, onAll: () -> Unit,
     onContinue: (ReadingProgress) -> Unit, onHistory: (Manga) -> Unit,
     rotationPaused: Boolean, onRotationPaused: (Boolean) -> Unit, rotationViewportReady: () -> Boolean,
+    onDetails: (Manga) -> Unit,
 ) {
     if (recent.isEmpty()) return
     val records = remember(recent) { recent.map(ReadingProgress::historyBookKey) }
@@ -244,12 +241,13 @@ internal fun PhoneResumeShelf(
             }
         }
     } else Modifier
-    val accent = MaterialTheme.colorScheme.primary
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Column(Modifier.fillMaxWidth().then(observeTouch)) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val compact = maxWidth < 286.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val separateControls = showRotation && maxWidth < 236.dp
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val compact = maxWidth < 312.dp * scale
+            val separateControls = recent.size > 1 && maxWidth <
+                88.dp * scale + (if (showRotation) 156.dp else 104.dp)
             val controls: @Composable () -> Unit = {
                 if (recent.size > 1) {
                     if (showRotation) {
@@ -277,24 +275,11 @@ internal fun PhoneResumeShelf(
                                 else pager.scrollToPage(next)
                             }
                         }
-                    }, enabled = active, modifier = Modifier.heightIn(min = 48.dp).drawBehind {
-                        // Both ends follow the actual swipe, including a reversal before the page settles.
-                        val inset = 7.dp.toPx()
-                        val track = (size.width - 2f * inset).coerceAtLeast(1f)
-                        val slot = track / recent.size
-                        val at = if (motion) (pager.currentPage + pager.currentPageOffsetFraction)
-                            .coerceIn(0f, recent.lastIndex.toFloat()) else index.toFloat()
-                        val position = if (rtl) recent.lastIndex - at else at
-                        val stretch = .55f * slot * abs(position - kotlin.math.round(position))
-                        val h = 3.dp.toPx()
-                        val y = size.height - h - 3.dp.toPx()
-                        val ends = CornerRadius(h / 2f)
-                        drawRoundRect(accent.copy(alpha = .15f), Offset(inset, y), Size(track, h), ends)
-                        drawRoundRect(accent, Offset(inset + slot * position - stretch, y), Size(slot + 2f * stretch, h), ends)
-                    }.semantics(mergeDescendants = true) {
+                    }, enabled = active, modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
+                        .semantics(mergeDescendants = true) {
                         contentDescription = label
                     }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                        if (!compact) MotionSwap(index, scaleContent = false) { shown ->
+                        if (!compact || separateControls) MotionSwap(index, scaleContent = false) { shown ->
                             Text(mangaNumberText("${shown + 1}/${recent.size}"), style = mangaMetricValueStyle())
                         }
                         Icon(Icons.Outlined.SkipNext, null, Modifier.padding(start = 3.dp).size(18.dp))
@@ -333,8 +318,9 @@ internal fun PhoneResumeShelf(
                     alpha = 1f - .25f * distance
                 }
             }) {
-                PhoneReadingRow(progress, repository, prominent = true, active = active && !pager.isScrollInProgress,
-                    onContinue = onContinue, onHistory = { onHistory(progress.manga) })
+                PhoneReadingRow(progress, repository, prominent = true,
+                    active = active && !pager.isScrollInProgress && index == pager.settledPage,
+                    onDetails = onDetails, onContinue = onContinue, onHistory = { onHistory(progress.manga) })
             }
         }
     }
@@ -346,65 +332,87 @@ internal fun PhoneResumeShelf(
 internal fun PhoneReadingRow(
     progress: ReadingProgress, repository: MangaRepository, onContinue: (ReadingProgress) -> Unit,
     onHistory: () -> Unit, onManage: (() -> Unit)? = null, prominent: Boolean = false, active: Boolean = true,
+    onDetails: ((Manga) -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
-    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val access = LocalPlatformAccessibilityPreferences.current
+    val contrast = access.increaseContrast
     val note = if (contrast) colors.onSurface else colors.onSurfaceVariant
-    val large = LocalDensity.current.fontScale > 1.35f
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val large = scale > 1.35f
     val touch = remember(progress.manga.id) { MutableInteractionSource() }
     val caption = progress.continueChapterCaption()
-    val width = if (prominent) if (large) 64.dp else 86.dp else if (large) 46.dp else 55.dp
     val historyButton: @Composable () -> Unit = {
         MotionIconButton(onClick = onHistory, enabled = active, modifier = Modifier.size(48.dp),
             tooltip = "${progress.manga.title}的章节记录") {
-            Icon(Icons.Outlined.History, "${progress.manga.title}的章节记录", Modifier.size(20.dp), tint = note)
+            Icon(Icons.Outlined.ViewList, "${progress.manga.title}的章节记录", Modifier.size(20.dp), tint = note)
         }
     }
     val paper = if (prominent) {
         val pigment = remember(progress.manga.coverUrl) { FeaturedCoverColors.get(progress.manga.coverUrl) } ?: colors.primary
         val tones = listOf(lerp(colors.surface, pigment, .15f), colors.surfaceContainerLow)
         val ink = if (LocalLayoutDirection.current == LayoutDirection.Rtl) tones.reversed() else tones
-        if (contrast) Modifier.background(colors.surfaceContainerLow, RoundedCornerShape(17.dp))
-        else Modifier.background(Brush.horizontalGradient(ink), RoundedCornerShape(17.dp))
+        if (contrast || access.reduceTransparency) Modifier.background(colors.surfaceContainerLow, RoundedCornerShape(20.dp))
+        else Modifier.background(Brush.horizontalGradient(ink), RoundedCornerShape(20.dp))
     } else Modifier
-    Row(Modifier.fillMaxWidth()
-        .combinedClickable(interactionSource = touch, indication = null, role = Role.Button, enabled = active,
-            onClickLabel = "继续阅读", onClick = { onContinue(progress) },
-            onLongClickLabel = if (onManage != null) "管理阅读记录" else null, onLongClick = onManage)
-        .motionPress(touch, enabled = active, pressedScale = .986f)
-        .then(paper).padding(start = if (prominent) 11.dp else 0.dp, end = if (prominent) 3.dp else 0.dp,
-            top = if (prominent) 11.dp else 8.dp, bottom = if (prominent) 11.dp else 8.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        MangaCover(progress.manga, repository, Modifier.size(width, width * 1.45f)
-            .mangaCoverCard(if (prominent) 10.dp else 7.dp, shadowRadius = 5.dp))
-        Column(Modifier.weight(1f).padding(start = if (prominent) 14.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (prominent) 5.dp else 3.dp)) {
-            Text(progress.manga.title, Modifier.padding(end = if (prominent) 8.dp else 0.dp),
-                style = if (prominent) browseTitleStyle(19.sp, 24.sp) else browseTitleStyle(16.sp, 21.sp),
-                color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (caption.isNotBlank()) Text(caption, Modifier.padding(end = 6.dp), color = note,
-                style = MaterialTheme.typography.bodySmall, maxLines = if (large) 2 else 1, overflow = TextOverflow.Ellipsis)
-            // The history action shares the footer, leaving the full title and chapter width available.
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        if (prominent) {
-                            Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp), tint = colors.primary)
-                            if (!large) Text("续读", color = colors.primary, style = MaterialTheme.typography.labelLarge)
-                        }
-                        Text(mangaNumberText(progress.phonePageNumber()), Modifier.weight(1f, fill = false),
-                            color = if (prominent) colors.primary else note, style = mangaMetricValueStyle(),
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                    detailReadingFraction(progress)?.let { done ->
-                        ManagementProgressTrack(done, "本章阅读进度", colors.primary,
-                            Modifier.fillMaxWidth().height(if (prominent) 3.dp else 2.dp), interpolateSteps = false)
-                    }
-                }
-                if (prominent) historyButton()
-            }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val tight = maxWidth < 280.dp * scale
+        val width = minOf(maxWidth * .3f, when {
+            !prominent -> if (tight) 48.dp else 56.dp
+            tight -> 68.dp
+            maxWidth >= 420.dp * scale -> 112.dp
+            else -> 88.dp
+        })
+        val inlineHistory = !prominent && !tight
+        val coverTarget = if (onDetails == null) Modifier else {
+            val coverTouch = remember(progress.manga.id) { MutableInteractionSource() }
+            Modifier.semantics { contentDescription = progress.manga.title }
+                .clickable(interactionSource = coverTouch, indication = null, role = Role.Button, enabled = active,
+                    onClickLabel = "查看详情与目录", onClick = { onDetails(progress.manga) })
+                .motionPress(coverTouch, enabled = active, pressedScale = .975f)
         }
-        if (!prominent) historyButton()
+        Row(Modifier.fillMaxWidth()
+            .combinedClickable(interactionSource = touch, indication = null, role = Role.Button, enabled = active,
+                onClickLabel = "继续阅读", onClick = { onContinue(progress) },
+                onLongClickLabel = if (onManage != null) "管理阅读记录" else null, onLongClick = onManage)
+            .motionPress(touch, enabled = active, pressedScale = .99f)
+            .then(paper).padding(start = if (prominent) 12.dp else 0.dp, end = if (prominent) 4.dp else 0.dp,
+                top = if (prominent) 12.dp else 8.dp, bottom = if (prominent) 12.dp else 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            MangaCover(progress.manga, repository, Modifier.size(width, width * 1.45f).then(coverTarget)
+                .mangaCoverCard(if (prominent) 12.dp else 8.dp, shadowRadius = 5.dp))
+            Column(Modifier.weight(1f).padding(start = if (tight) 8.dp else 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (prominent && !tight && progress.updatedAt > 0L) {
+                    val day = readingHistoryDay(localDateAt(progress.updatedAt), localToday())
+                    val source = progress.manga.sourceName
+                    Text(mangaNumberText(if (source.isBlank()) day else "$day · $source"),
+                        Modifier.padding(end = 8.dp), color = note, style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text(progress.manga.title, Modifier.padding(end = if (prominent) 8.dp else 0.dp),
+                    style = if (prominent && !tight) browseTitleStyle(20.sp, 26.sp) else browseTitleStyle(16.sp, 21.sp),
+                    color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (caption.isNotBlank()) Text(caption, Modifier.padding(end = 8.dp), color = note,
+                    style = MaterialTheme.typography.bodySmall, maxLines = if (large || prominent) 2 else 1,
+                    overflow = TextOverflow.Ellipsis)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (prominent && !tight) {
+                        Box(Modifier.size(28.dp).mediaReadingRing(detailReadingFraction(progress), colors.primary, contrast),
+                            contentAlignment = Alignment.Center) {
+                            Icon(Icons.Outlined.AutoStories, null, Modifier.size(16.dp), tint = colors.primary)
+                        }
+                    }
+                    val page = progress.phonePageNumber()
+                    val location = if (prominent && !tight) "续读 · $page" else page
+                    Text(mangaNumberText(location), Modifier.weight(1f),
+                        color = if (prominent) colors.primary else note, style = mangaMetricValueStyle(),
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (!inlineHistory) historyButton()
+                }
+            }
+            if (inlineHistory) historyButton()
+        }
     }
 }

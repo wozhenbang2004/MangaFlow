@@ -255,14 +255,17 @@ internal fun ReadingShelfLead(
                     val left = progress.pageCount - page
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                         verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(mangaNumberText("$page / ${progress.pageCount} 页"),
-                            Modifier.padding(end = 8.dp), color = colors.primary,
-                            style = mangaMetricValueStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(Modifier.size(16.dp).mediaReadingRing(page.toFloat() / progress.pageCount,
+                                colors.primary, access.increaseContrast))
+                            Text(mangaNumberText("$page / ${progress.pageCount} 页"), color = colors.primary,
+                                style = mangaMetricValueStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
                         Text(mangaNumberText(if (left == 0) "本章末页" else "本章还剩 $left 页"),
                             color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    ShelfChapterScale(page.toFloat() / progress.pageCount, Modifier.fillMaxWidth().height(10.dp))
                 }
             } else {
                 Text(mangaNumberText(progress.phoneResumeLocation(caption)),

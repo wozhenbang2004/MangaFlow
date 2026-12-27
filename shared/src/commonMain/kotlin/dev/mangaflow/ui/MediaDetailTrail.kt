@@ -40,6 +40,25 @@ import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.motionPress
 
+/** Adjacent text owns the precise position and the accessible value. */
+internal fun Modifier.mediaReadingRing(fraction: Float?, ink: Color, contrast: Boolean): Modifier {
+    val value = fraction?.takeIf { it.isFinite() && it in 0f..1f } ?: return this
+    return drawWithCache {
+        val diameter = size.minDimension
+        val width = minOf((if (contrast) 3.dp else 2.dp).toPx(), diameter * .15f)
+        val stroke = Stroke(width, cap = StrokeCap.Round)
+        val origin = Offset(width / 2f, width / 2f)
+        val bounds = Size(diameter - width, diameter - width)
+        val track = ink.copy(alpha = if (contrast) .3f else .17f)
+        onDrawBehind {
+            if (diameter > 0f) {
+                drawCircle(track, radius = bounds.width / 2f, style = stroke)
+                if (value > 0f) drawArc(ink, -90f, 360f * value, false, origin, bounds, style = stroke)
+            }
+        }
+    }
+}
+
 /**
  * The secondary location action on a work. Its target is a chapter, episode or edition,
  * never a second launch button. Unknown totals (including play time) have no track.
@@ -91,19 +110,8 @@ internal fun MediaDetailTrail(
                 if (showIcon) {
                     // The chapter strip below owns the only horizontal indicator. Keep the media
                     // mark centred even when a provider cannot supply a meaningful denominator.
-                    Box(Modifier.size(30.dp).drawWithCache {
-                        val stroke = Stroke((if (contrast) 3.dp else 2.dp).toPx(), cap = StrokeCap.Round)
-                        val origin = Offset(stroke.width / 2f, stroke.width / 2f)
-                        val diameter = (size.minDimension - stroke.width).coerceAtLeast(0f)
-                        val bounds = Size(diameter, diameter)
-                        val track = ink.copy(alpha = if (contrast) .3f else .17f)
-                        onDrawBehind {
-                            if (value != null) {
-                                drawCircle(track, radius = diameter / 2f, style = stroke)
-                                if (value > 0f) drawArc(ink, -90f, 360f * value, false, origin, bounds, style = stroke)
-                            }
-                        }
-                    }, contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(30.dp).mediaReadingRing(value, ink, contrast),
+                        contentAlignment = Alignment.Center) {
                         Icon(icon, null, Modifier.size(if (value == null) 22.dp else 17.dp), tint = ink)
                     }
                 }

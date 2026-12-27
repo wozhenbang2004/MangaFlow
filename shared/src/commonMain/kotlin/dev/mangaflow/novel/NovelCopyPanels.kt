@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -40,14 +42,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.account.AccountProfile
 import dev.mangaflow.account.CloudPage
@@ -58,19 +59,25 @@ import dev.mangaflow.data.ReviewPage
 import dev.mangaflow.data.ReviewSource
 import dev.mangaflow.data.ReviewStatus
 import dev.mangaflow.experience.ExperiencePolicyStore
+import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.AccountReviewList
 import dev.mangaflow.ui.CatalogueKeywordField
+import dev.mangaflow.ui.FittedChoiceTabs
+import dev.mangaflow.ui.browseTitleStyle
+import dev.mangaflow.ui.mangaCoverCard
+import dev.mangaflow.ui.rememberReadingMatches
+import dev.mangaflow.ui.readingTerms
 import dev.mangaflow.ui.CommunityDiscussionComment
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.SourceAccountField
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionButton
-import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
@@ -246,39 +253,80 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
     }
 }
 
+/** Only the route to a book retains a private cloud list. Store plain offsets,
+ * not a LazyListState with obsolete item providers or a saveable owner. */
+internal class NovelCloudViewport {
+    var query by mutableStateOf("")
+    val focus = NovelReturnTarget()
+    var base = 0 to 0
+    var search = 0 to 0
+    var term = ""
+}
+
+@Composable
+internal fun rememberCloudList(view: NovelCloudViewport): LazyListState {
+    val query = view.query.trim()
+    val list = remember(view, query) {
+        val position = when {
+            query.isEmpty() -> view.base
+            query == view.term -> view.search
+            else -> 0 to 0
+        }
+        LazyListState(position.first, position.second)
+    }
+    DisposableEffect(view, list) {
+        onDispose {
+            val position = list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset
+            if (query.isEmpty()) view.base = position
+            else {
+                view.term = query
+                view.search = position
+            }
+        }
+    }
+    return list
+}
+
+internal class NovelCopyCloudVisit(private val route: String?) {
+    fun currentRoute() = route != null && route == DownloadRoutingStore.sourceRevision("copy")
+    val shelf = PanelPages<CopyNovelCloudEntry> { it.book.key to it.book.remoteUuid }
+    val history = PanelPages<CopyNovelCloudEntry> { it.book.key to it.book.remoteUuid }
+    val favorites = NovelCloudViewport()
+    val recent = NovelCloudViewport()
+    val tab = mutableStateOf(CloudTab.SHELF)
+}
+
+private fun CopyNovelCloudEntry.cloudKey() = "book-" + book.collectionRowKey()
+
 @Composable
 internal fun NovelCopyCloudSheet(
-    account: CopyAccountRepository, expectedVersion: Long?, active: Boolean,
+    account: CopyAccountRepository, expectedVersion: Long?, visit: NovelCopyCloudVisit, active: Boolean,
     onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit,
 ) {
     val profile by account.profile.collectAsStateWithLifecycle()
     val access by account.access.collectAsStateWithLifecycle()
     var retired by remember(account, expectedVersion) { mutableStateOf(false) }
     val owner = profile?.let { PanelAccount(it.username, account.sessionVersion) }
-        ?.takeIf { !retired && it.version == expectedVersion && it.isCurrent(account) && access != CopySessionAccess.REJECTED }
+        ?.takeIf { !retired && visit.currentRoute() && it.version == expectedVersion && it.isCurrent(account) &&
+            access != CopySessionAccess.REJECTED }
     LaunchedEffect(owner) { if (owner == null) retired = true }
     val scope = rememberCoroutineScope()
-    val lifetime = remember(account, owner) { PanelLifetime() }
-    val shelf = remember(lifetime) { PanelPages<CopyNovelCloudEntry> { it.book.key } }
-    val history = remember(lifetime) { PanelPages<CopyNovelCloudEntry> { it.book.key } }
-    var tab by remember(lifetime) { mutableStateOf(CloudTab.SHELF) }
+    val lifetime = remember(account, owner, visit) { PanelLifetime() }
+    val shelf = visit.shelf
+    val history = visit.history
+    var tab by visit.tab
     var opening by remember(lifetime) { mutableStateOf<NovelBook?>(null) }
     val shown = tab
     val pages = if (shown == CloudTab.SHELF) shelf else history
-    var shelfQuery by remember(lifetime) { mutableStateOf("") }
-    var historyQuery by remember(lifetime) { mutableStateOf("") }
-    val query = if (tab == CloudTab.SHELF) shelfQuery else historyQuery
-    val visible = remember(query, pages.items) {
-        val term = query.trim()
-        if (term.isEmpty()) pages.items else pages.items.filter {
-            it.book.title.contains(term, true) || it.book.author.contains(term, true) ||
-                it.readVolumeTitle.contains(term, true)
-        }
+    val viewport = if (shown == CloudTab.SHELF) visit.favorites else visit.recent
+    val query = viewport.query
+    val terms = remember(query) { readingTerms(query) }
+    val visible = rememberReadingMatches(pages.items, terms, keepPrevious = false) {
+        it.book.searchFields("") + "\n" + it.readVolumeTitle
     }
-    val shelfPosition = key(lifetime, CloudTab.SHELF) { rememberLazyListState() }
-    val historyPosition = key(lifetime, CloudTab.HISTORY) { rememberLazyListState() }
     val visibleNow by rememberUpdatedState(active)
-    fun current(): Boolean = visibleNow && shown == tab && lifetime.isOpen() && owner?.isCurrent(account) == true &&
+    fun current(): Boolean = visibleNow && shown == tab && lifetime.isOpen() && visit.currentRoute() &&
+        owner?.isCurrent(account) == true &&
         account.access.value != CopySessionAccess.REJECTED
     fun load(refresh: Boolean = false) {
         if (!current()) return
@@ -297,7 +345,7 @@ internal fun NovelCopyCloudSheet(
     DisposableEffect(lifetime) { onDispose { lifetime.close(); shelf.cancel(); history.cancel() } }
 
     MotionBottomSheet(onDismissRequest = {
-        val selected = opening?.takeIf { current() }
+        val selected = opening?.takeIf { book -> current() && pages.items.any { it.book === book } }
         lifetime.close()
         shelf.cancel()
         history.cancel()
@@ -307,36 +355,51 @@ internal fun NovelCopyCloudSheet(
         val desktop = platformKind == PlatformKind.DESKTOP
         Column(Modifier.fillMaxWidth().fillMaxHeight(.83f).imePadding().padding(horizontal = if (desktop) 22.dp else 16.dp)) {
             val waiting = rememberNovelRetryTime(pages.retryAt)
-            NovelPanelHeading("拷贝云书架", waiting?.let { "$it 后可重试" } ?:
-                profile?.takeIf { owner != null }?.displayName().orEmpty(), pages.busy,
+            val caption = when {
+                owner == null -> ""
+                waiting != null -> "$waiting 后可重试"
+                pages.invalidated -> "云收藏可能已变化，请刷新"
+                pages.error != null && pages.items.isNotEmpty() -> "读取失败，保留上次结果"
+                else -> profile?.displayName().orEmpty()
+            }
+            NovelPanelHeading("拷贝云书架", caption, pages.busy,
                 if (owner != null && waiting == null) ({ load(refresh = true) }) else null, dismiss)
             if (owner == null) {
                 CopyPanelHint(when {
                     access == CopySessionAccess.REJECTED -> access.detail
                     profile == null -> "请先在拷贝账号中登录。"
-                    else -> "拷贝登录已变化，请返回后重新打开云书架。"
+                    else -> "账号或线路已变化，请返回后重新打开云书架。"
                 })
             } else {
-                MotionTabs(tab.ordinal, CloudTab.entries.map(CloudTab::label), onSelect = { tab = CloudTab.entries[it] },
-                    modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
-                    controlHeight = 46.dp, underline = true)
-                val scroll = if (query.isNotBlank()) key(lifetime, tab, query.trim()) { rememberLazyListState() }
-                    else if (tab == CloudTab.SHELF) shelfPosition else historyPosition
+                FittedChoiceTabs(CloudTab.entries.map(CloudTab::label), tab.ordinal, { tab = CloudTab.entries[it] },
+                    active && opening == null, Modifier.widthIn(max = 320.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
+                    treatment = MotionTabTreatment.Underline)
+                val scroll = rememberCloudList(viewport)
+                val focus = rememberNovelReturnFocus(viewport.focus, active, visible != null) { target ->
+                    if (visible != null && scroll.layoutInfo.visibleItemsInfo.none { it.key == target }) {
+                        val index = visible.indexOfFirst { it.cloudKey() == target }
+                        if (index >= 0) scroll.scrollToItem(index)
+                    }
+                }
                 if (pages.items.size > 5 || query.isNotEmpty()) CatalogueKeywordField(query, { value ->
-                    if (tab == CloudTab.SHELF) shelfQuery = value else historyQuery = value
-                }, "查找已加载的书名、作者或卷名", enabled = opening == null,
+                    if (current() && opening == null) viewport.query = value
+                }, "查找已加载的书名、作者或卷名", enabled = active && opening == null,
                     modifier = Modifier.padding(top = 6.dp))
-                AccountReviewList(Modifier.weight(1f).fillMaxWidth(), state = scroll,
+                if (visible == null) QuietLoading("正在查找云端记录")
+                else LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll,
                     contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     if (visible.isEmpty() && pages.items.isNotEmpty()) item("no-match") {
-                        CopyPanelHint("已加载的${tab.label}中没有匹配作品。")
+                        MotionTextButton({ viewport.query = "" }) { Text("已加载的${tab.label}中没有匹配作品，清除查找") }
                     }
-                    items(visible, key = { "book-" + it.book.key.homeResumeKey() }) { entry ->
-                        val caption = if (entry.readVolumeId.isBlank()) ""
-                            else entry.readVolumeTitle.takeIf(String::isNotBlank)?.let { "读到 $it" } ?: "有卷级阅读记录"
-                        NovelCloudBookRow(entry.book, caption, query.trim()) {
-                            if (current() && opening == null) {
+                    items(visible, key = { it.cloudKey() }) { entry ->
+                        val position = if (entry.readVolumeId.isBlank()) ""
+                            else entry.readVolumeTitle.takeIf(String::isNotBlank)?.let { "云端读到 $it" } ?: "有卷级阅读记录"
+                        val key = entry.cloudKey()
+                        NovelCloudBookRow(entry.book, position, query.trim(), focus.modifier(key),
+                            active && visibleNovelRow(scroll, key)) {
+                            if (current() && opening == null && pages.items.any { it === entry }) {
+                                focus.launch(key)
                                 opening = entry.book
                                 dismiss()
                             }
@@ -399,21 +462,23 @@ private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentCo
 }
 
 @Composable
-internal fun NovelCloudBookRow(book: NovelBook, caption: String, highlight: String = "", onOpen: () -> Unit) {
+internal fun NovelCloudBookRow(
+    book: NovelBook, caption: String, highlight: String, modifier: Modifier, loadCover: Boolean, onOpen: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().heightIn(min = 74.dp).clip(RoundedCornerShape(12.dp))
-        .novelAction("打开${book.title}", onOpen)
+    Row(modifier.fillMaxWidth().heightIn(min = 74.dp)
+        .novelAction("查看《${book.title}》目录", onOpen)
         .padding(horizontal = 3.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-        NovelCover(book, Modifier.size(52.dp, 78.dp).clip(RoundedCornerShape(8.dp)), miniature = true)
+        NovelCover(book, Modifier.size(62.dp, 93.dp).mangaCoverCard(9.dp, 5.dp), miniature = true, load = loadCover)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(searchMatchText(book.title, highlight, colors.primary), color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(searchMatchText(book.title, highlight, colors.primary), color = colors.onSurface,
+                style = browseTitleStyle(16.sp, 22.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (book.author.isNotBlank()) Text(searchMatchText(book.author, highlight, colors.primary), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (caption.isNotBlank()) {
                 Text(searchMatchText(caption, highlight, colors.primary), color = colors.primary, style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
         Icon(Icons.Outlined.ChevronRight, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
@@ -434,6 +499,7 @@ private fun LazyListScope.pagination(
                 }
             }
         }
+        pages.invalidated -> item("refresh") { MotionTextButton(onClick = onLoad) { Text("刷新云收藏") } }
         pages.loaded && pages.items.isEmpty() -> item("empty") { CopyPanelHint(empty) }
         pages.loaded && pages.hasMore -> item("more") {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -463,7 +529,7 @@ private data class PanelAccount(val username: String, val version: Long) {
         account.ownsShelfDisplaySession(username, version)
 }
 
-private enum class CloudTab(val label: String) { SHELF("云收藏"), HISTORY("云历史") }
+internal enum class CloudTab(val label: String) { SHELF("云收藏"), HISTORY("云历史") }
 
 private class PanelLifetime {
     private val alive = atomic(true)
@@ -472,7 +538,10 @@ private class PanelLifetime {
 }
 
 /** One retained list per subject or account tab. Replacement invalidates all earlier completions. */
-private class PanelPages<T>(private val identity: (T) -> Any) {
+internal class PanelPages<T>(private val identity: (T) -> Any) {
+    var invalidated by mutableStateOf(false)
+        private set
+    fun invalidate() { if (loaded) invalidated = true }
     var items by mutableStateOf(emptyList<T>())
         private set
     var busy by mutableStateOf(false)
@@ -491,7 +560,7 @@ private class PanelPages<T>(private val identity: (T) -> Any) {
 
     fun load(scope: CoroutineScope, refresh: Boolean, current: () -> Boolean, fallback: String, fetch: suspend (Int) -> CloudPage<T>) {
         if (!current() || busy && !refresh || retryAt?.let { it > monotonicTimeMillis() } == true) return
-        val page = if (refresh) 0 else failed ?: next ?: return
+        val page = if (refresh || invalidated) 0 else failed ?: next ?: return
         val ticket = ++generation
         request?.cancel()
         busy = true
@@ -506,6 +575,7 @@ private class PanelPages<T>(private val identity: (T) -> Any) {
                     items = (if (page == 0) result.items else items + result.items).distinctBy(identity)
                     next = if (result.hasMore) page + 1 else null
                     loaded = true
+                    invalidated = false
                 }
             } catch (cancel: CancellationException) {
                 throw cancel

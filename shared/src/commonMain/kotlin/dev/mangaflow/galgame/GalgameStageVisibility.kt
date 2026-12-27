@@ -21,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 
 // One viewport scan per lazy layout. A re-ordered item at the same index must not inherit
@@ -71,6 +72,8 @@ internal class GalLocalPosition(val filter: GalLibraryFilter, val privatePane: B
     var first: GalVersionSelection? = null
     var offset = 0
     var selected: GalVersionSelection? = null
+    var selectedDistance: Int? = null
+    var layout: String? = null
 }
 
 @Composable
@@ -90,13 +93,19 @@ internal fun rememberGalLocalPosition(
 @Composable
 internal fun <T : Any> rememberGalLocalViewport(
     position: GalLocalPosition, games: List<GalGame>, indices: Map<String, Int>, selectedIndex: Int,
-    create: (Int, Int) -> T, location: (T) -> Pair<Int, Int>,
+    layout: String, create: (Int, Int) -> T, location: (T) -> Pair<Int, Int>,
 ): Pair<T, MutableState<String?>> {
     fun initial(fallback: List<Int>? = null): T {
         val first = position.first
         if (first != null) {
-            val index = indices[first.id]
-            if (index != null && first.matches(games[index])) return create(index, position.offset)
+            val index = indices[first.id]?.takeIf { first.matches(games[it]) }
+            val changed = position.layout != layout
+            val distance = position.selectedDistance
+            // Keep an explicit, visible edition after a sort or relayout. If the user
+            // scrolled past it, preserve the first visible record instead.
+            if (distance != null && position.selected?.matches(games[selectedIndex]) == true &&
+                (changed || index == null || selectedIndex - index != distance)) return create(selectedIndex, 0)
+            if (index != null) return create(index, if (changed) 0 else position.offset)
         } else if (fallback != null && fallback.size == 2 && fallback[0] in games.indices && fallback[1] >= 0) {
             return create(fallback[0], fallback[1])
         }
@@ -110,14 +119,37 @@ internal fun <T : Any> rememberGalLocalViewport(
         mutableStateOf(position.selected?.takeIf { it.matches(games[selectedIndex]) }?.id)
     }
     val rows by rememberUpdatedState(games)
-    val selected by rememberUpdatedState(games[selectedIndex])
-    DisposableEffect(position, state) {
-        onDispose {
-            val (index, offset) = location(state)
-            position.first = rows.getOrNull(index)?.let(::GalVersionSelection)
-            position.offset = offset
-            position.selected = selected.takeIf { it.id == last.value }?.let(::GalVersionSelection)
+    val currentIndex by rememberUpdatedState(selectedIndex)
+    fun capture() {
+        val (index, offset) = location(state)
+        val first = rows.getOrNull(index) ?: return
+        val selected = rows.getOrNull(currentIndex)?.takeIf { it.id == last.value }
+        fun shown(id: String, at: Int) = when (state) {
+            is LazyListState -> state.layoutInfo.visibleItemsInfo.any { it.index == at && it.key == id }
+            is LazyGridState -> state.layoutInfo.visibleItemsInfo.any { it.index == at && it.key == id }
+            else -> false
         }
+        if (!shown(first.id, index)) return
+        position.first = GalVersionSelection(first)
+        position.offset = offset
+        position.selected = selected?.let(::GalVersionSelection)
+        position.selectedDistance = if (selected != null && shown(selected.id, currentIndex)) currentIndex - index else null
+        position.layout = layout
+    }
+    // An immediate grid/list switch creates the replacement before the old layout
+    // is disposed. Track item changes in memory, without observing scroll pixels in UI.
+    LaunchedEffect(position, state, games) {
+        snapshotFlow {
+            val first = when (state) {
+                is LazyListState -> state.firstVisibleItemIndex
+                is LazyGridState -> state.firstVisibleItemIndex
+                else -> location(state).first
+            }
+            Triple(first, currentIndex, last.value)
+        }.collect { capture() }
+    }
+    DisposableEffect(position, state) {
+        onDispose { capture() }
     }
     return state to last
 }

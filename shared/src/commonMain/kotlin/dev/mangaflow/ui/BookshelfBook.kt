@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,7 +39,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -56,13 +54,11 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import dev.mangaflow.data.Manga
@@ -70,7 +66,6 @@ import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.storage.SavedResumeTarget
 import dev.mangaflow.ui.motion.LocalMotionEnabled
-import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.MangaMotion
@@ -197,42 +192,7 @@ internal fun ShelfBookLocation(progress: ReadingProgress, width: Dp, fontScale: 
                     if (stacked) chapter.height else (height - digits.height) / 2)
             }
         }
-        androidx.compose.runtime.key(progress.chapterId) {
-            ShelfChapterScale(page.toFloat() / progress.pageCount, Modifier.fillMaxWidth().height(9.dp))
-        }
     }
-}
-
-/** A non-interactive chapter ruler. Its marks stay outside the measured length of the fill. */
-@Composable
-internal fun ShelfChapterScale(fraction: Float, modifier: Modifier = Modifier) {
-    val colors = MaterialTheme.colorScheme
-    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val position = animateFloatAsState(fraction,
-        if (LocalMotionEnabled.current) androidx.compose.animation.core.tween(MangaMotion.Content) else snap(),
-        label = "chapter-ruler")
-    val track = if (contrast) colors.outline else colors.onSurface.copy(alpha = .15f)
-    val ink = if (contrast) colors.onSurface else colors.primary
-    Box(modifier.semantics {
-        contentDescription = "本章阅读进度"
-        progressBarRangeInfo = androidx.compose.ui.semantics.ProgressBarRangeInfo(fraction, 0f..1f)
-    }.drawBehind {
-        val stroke = if (contrast) 3.dp.toPx() else 2.dp.toPx()
-        if (size.width <= stroke) return@drawBehind
-        val inset = stroke / 2f
-        val run = size.width - stroke
-        val rtl = layoutDirection == LayoutDirection.Rtl
-        fun point(value: Float) = Offset(inset + run * (if (rtl) 1f - value else value), center.y)
-        drawLine(track, point(0f), point(1f), stroke, StrokeCap.Round)
-        val shown = position.value.coerceIn(0f, 1f)
-        drawLine(ink, point(0f), point(shown), stroke, StrokeCap.Round)
-        if (run >= 72.dp.toPx()) for (index in 1..3) {
-            val value = index * .25f
-            val mark = point(value)
-            val end = mark.copy(y = mark.y + 3.dp.toPx())
-            drawLine(if (value <= shown) ink else track, mark, end, 1.dp.toPx())
-        }
-    })
 }
 
 @Composable

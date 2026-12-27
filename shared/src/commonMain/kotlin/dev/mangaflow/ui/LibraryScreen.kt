@@ -124,6 +124,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -147,6 +148,7 @@ import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.PageCollection
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import dev.mangaflow.ui.motion.MotionTabContent
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.BackHandler
@@ -182,13 +184,14 @@ private fun ShelfEntryLayout(
     }
 }
 
-private enum class LibraryToolDestination { MANAGE, HISTORY, COLLECTIONS, STATS, COPY_SYNC, ACCOUNT }
+private enum class LibraryToolDestination { FIND, MANAGE, HISTORY, COLLECTIONS, STATS, COPY_SYNC, ACCOUNT, PROGRESS_SYNC }
 private enum class UnifiedShelfScope { LOCAL, COPY, SITE }
 private const val RevisitFilter = 3
 private const val PictureFilter = 4
-private enum class LocalShelfOrder(val title: String) {
-    RECENT("最近阅读优先"), ADDED("最近收藏优先"), TITLE("按书名排序"), FEWEST("本章剩余页少的优先"),
-    PICTURES("最近收藏画面优先"), DAYS("阅读天数多的优先"), PICKS("为你选 · 未读优先")
+private enum class LocalShelfOrder(val title: String, val short: String) {
+    RECENT("最近阅读优先", "最近阅读"), ADDED("最近收藏优先", "最近收藏"), TITLE("按书名排序", "书名"),
+    FEWEST("本章剩余页少的优先", "本章余页"), PICTURES("最近收藏画面优先", "最近藏图"),
+    DAYS("阅读天数多的优先", "阅读天数"), PICKS("为你选 · 未读优先", "为你选")
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -374,7 +377,7 @@ fun LibraryScreen(
     var revisitKey by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     var shelfFilter by rememberSaveable(adultProfile) { mutableIntStateOf(0) }
     var orderName by rememberSaveable(adultProfile) { mutableStateOf(LocalShelfOrder.RECENT.name) }
-    val localOrder = LocalShelfOrder.valueOf(orderName)
+    val localOrder = LocalShelfOrder.entries.firstOrNull { it.name == orderName } ?: LocalShelfOrder.RECENT
     val localBooksPosition = key(localOrder) { rememberLazyGridState() }
     val copyBooksPosition = rememberLazyGridState()
     val siteBookPositions = siteSources.associate { source -> key(source.id) {
@@ -586,15 +589,19 @@ fun LibraryScreen(
     val illustrated = if (localBrowse && picturesByWork.isNotEmpty()) remember(books, picturesByWork) {
         books.filter { shelfWorkKey(it) in picturesByWork }
     } else emptyList()
-    val slices = remember(localBrowse, ready, books.size, revisit.size, illustrated.size) {
+    // Reading the last unread book or unpinning the last picture must not silently
+    // switch the selected filter to "all" and then reapply it on a later update.
+    val slices = remember(localBrowse, ready, books.size, revisit.size, illustrated.size, shelfFilter) {
         buildList {
             add(Triple(0, "全部", books.size))
-            if (localBrowse && ready in 1 until books.size) {
+            if (localBrowse && (ready in 1 until books.size || shelfFilter in 1..2)) {
                 add(Triple(1, "可续读", ready))
                 add(Triple(2, "从头读", books.size - ready))
             }
-            if (revisit.isNotEmpty()) add(Triple(RevisitFilter, "回访", revisit.size))
-            if (illustrated.size in 1 until books.size) add(Triple(PictureFilter, "有藏图", illustrated.size))
+            if (localBrowse && (revisit.isNotEmpty() || shelfFilter == RevisitFilter))
+                add(Triple(RevisitFilter, "回访", revisit.size))
+            if (localBrowse && (illustrated.size in 1 until books.size || shelfFilter == PictureFilter))
+                add(Triple(PictureFilter, "有藏图", illustrated.size))
         }
     }
     val showSlices = slices.size > 1
@@ -713,10 +720,15 @@ fun LibraryScreen(
             chapterPosition = chapterPositions.forBook(manga))
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-    val actionsWidth = 142.dp + (if (findAvailable) 44.dp else 0.dp) +
-        (if (showHistory && onAdultProgressSync != null) 44.dp else 0.dp)
-    val shelfWidth = (maxWidth - actionsWidth).coerceIn(if (showHistory) 72.dp else 112.dp,
-        if (adultProfile) 284.dp else 196.dp)
+    val headerScale = density.fontScale.coerceAtLeast(1f)
+    // Reserve the same two trailing actions while the selected shelf hydrates.
+    val menuReserve = if (navigation === EdgeHostedNavigation) 0.dp else 44.dp
+    val shelfWidth = (maxWidth - 16.dp - menuReserve - 30.dp - 104.dp)
+        .coerceIn(if (showHistory) 96.dp else 92.dp, if (adultProfile) 284.dp else 196.dp)
+    val findInMenu = if (desktop) maxWidth < 300.dp else maxWidth - menuReserve - shelfWidth < 150.dp
+    val directHistory = desktop && maxWidth >= 370.dp * headerScale
+    val namedHistory = desktop && maxWidth >= 690.dp * headerScale
+    val directStats = desktop && maxWidth >= 820.dp * headerScale
     val historyInset = 16.dp + ((maxWidth - if (desktop) 1040.dp else MangaLayout.ListWidth) / 2f).coerceAtLeast(0.dp)
     // A resize must not attach the sheet's chapter list state to a second viewport underneath it.
     val pinHistoryFilters = historyFilters && maxHeight - headerPadding - bottomInset > 330.dp
@@ -783,12 +795,31 @@ fun LibraryScreen(
             if (!libraryReady) LibraryRestoreStatus(libraryStore, Modifier.padding(top = headerPadding))
             else if (!preparingMatches) CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
             MotionTabContent(if (showHistory) 1 else 0, Modifier.fillMaxSize()) { tab ->
+                val historyReturn = if (tab == 1 && ordinaryCovers)
+                    ShelfReturn.rememberFor("history:$findHistory:" + if (findHistory) filter else historyRange,
+                        if (findHistory) query else "") else null
+                val notices = (if (historyFilters && !pinHistoryFilters) 1 else 0) +
+                    (if (copyNotice != null && importCopy != null) 1 else 0)
+                historyReturn?.RestoreHistory(historyPosition, visibleHistory,
+                    if (splitHistory) notices.coerceAtMost(1) else notices, collectionActive && showHistory)
+                val resumeFromHistory: (ReadingProgress) -> Unit = { progress ->
+                    if (active && showHistory) {
+                        historyReturn?.openingHistory(progress.manga)
+                        onContinue(progress)
+                    }
+                }
+                val detailsFromHistory: (Manga) -> Unit = { manga ->
+                    if (active && showHistory) {
+                        historyReturn?.openingHistory(manga)
+                        onDetails(manga)
+                    }
+                }
                 if (tab == 1 && splitHistory) {
                     val selectionAtRender = desktopHistoryBook
                     DesktopReadingHistory(visibleHistory, repository, libraryStore, historyPosition, collectionActive && showHistory,
-                        onContinue, ::removeHistoryWithUndo, Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp,
+                        resumeFromHistory, ::removeHistoryWithUndo, Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp,
                             top = headerPadding + rangeHeight + 8.dp, bottom = 16.dp + bottomInset).sceneArrival(scene, 1, 8.dp), desktopHistoryBook,
-                        { desktopHistoryBook = it }, onDetails, warmCovers = warmCovers && showHistory,
+                        { desktopHistoryBook = it }, detailsFromHistory, warmCovers = warmCovers && showHistory,
                         chapterPositions = chapterPositions,
                         onSelectedDetails = if (adultProfile || findHistory) null else { manga ->
                             // Retain the work explicitly opened after a committed removal, not while undo is available.
@@ -800,7 +831,7 @@ fun LibraryScreen(
                                 if (opened != null && currentHistory.none { it.historyBookKey() == selectionAtRender })
                                     desktopHistoryBook = opened.historyBookKey()
                             }
-                            onDetails(manga)
+                            detailsFromHistory(manga)
                         },
                         header = if (historyFilters && !pinHistoryFilters || copyNotice != null && importCopy != null) ({
                             Column(Modifier.fillMaxWidth()) {
@@ -847,8 +878,8 @@ fun LibraryScreen(
                             items(books, key = { "history-${it.manga.id}" }, contentType = { "reading-history" }) { progress ->
                                 val bookKey = progress.manga.sourceId to progress.manga.id
                                 val historyActions = listOf(
-                                    DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories) { onContinue(progress) },
-                                    DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { onDetails(progress.manga) },
+                                    DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories) { resumeFromHistory(progress) },
+                                    DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { detailsFromHistory(progress.manga) },
                                     DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { chapterHistoryManga = progress.manga },
                                     DesktopMenuAction("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true) { removeHistoryWithUndo(progress) })
                                 DesktopContextMenuArea(historyActions, backdrop) {
@@ -859,11 +890,11 @@ fun LibraryScreen(
                                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
                                         fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)) {
                                     Box(Modifier.padding(end = if (desktop) 40.dp else 0.dp)) {
-                                    if (androidManga) PhoneReadingRow(progress, repository, onContinue,
-                                        active = active && showHistory,
+                                    if (androidManga) PhoneReadingRow(progress, repository, resumeFromHistory,
+                                        active = collectionActive && showHistory, onDetails = detailsFromHistory,
                                         onManage = { onCancelOpen(); managedBook = bookKey },
                                         onHistory = { onCancelOpen(); managedBook = null; chapterHistoryManga = progress.manga })
-                                    else ContinueRow(progress, repository, onContinue,
+                                    else ContinueRow(progress, repository, resumeFromHistory,
                                         onManage = { onCancelOpen(); managedBook = bookKey },
                                         onHistory = { onCancelOpen(); managedBook = null; chapterHistoryManga = progress.manga },
                                         namedHistory = adultProfile)
@@ -899,6 +930,13 @@ fun LibraryScreen(
                         val jacketWidth = if (journal) minOf(bookWidth * .34f, if (desktop) 106.dp else 90.dp) else bookWidth
                         val copyWidth = if (journal) bookWidth - jacketWidth - 16.dp else bookWidth
                         val decodeSize = if (desktop || journal) density.coverDecodeSize(jacketWidth, .7f) else null
+                        val incompleteCopy = shelfScope == UnifiedShelfScope.COPY && !cloudComplete
+                        val copyFooter = incompleteCopy && visibleFavorites.size > perShelf * 2 &&
+                            cloudHasMore && onMoreCloudFavorites != null
+                        val visit = if (ordinaryCovers && shelfScope != UnifiedShelfScope.SITE)
+                            ShelfReturn.rememberFor("$coverPlacement:$appliedFilter:$findBooks:$orderName",
+                                if (findBooks) query else "") else null
+                        visit?.Restore(favoritesPosition, visibleFavorites, copyFooter, collectionActive && !showHistory)
                         BrowseCoverWarmup(visibleFavorites, repository, warmCovers && !showHistory,
                             favoritesPosition, perShelf) { it.sourceId + ":" + it.id }
                         LazyVerticalGrid(
@@ -925,7 +963,8 @@ fun LibraryScreen(
                                         row.offset.y + row.size.height <= layout.viewportEndOffset - with(density) { bottomInset.roundToPx() }
                                 }
                                 if (androidManga) Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).sceneArrival(scene, 1)) {
-                                    PhoneResumeShelf(recent, repository, active && !showHistory,
+                                    PhoneResumeShelf(recent, repository, collectionActive && !showHistory,
+                                        onDetails = onDetails,
                                         onAll = { onCancelOpen(); showHistory = true },
                                         onContinue = onContinue,
                                         onHistory = { onCancelOpen(); chapterHistoryManga = it },
@@ -958,16 +997,34 @@ fun LibraryScreen(
                                 }
                             }
                             val showCollectionHeading = desktop || adultProfile || shelfScope == UnifiedShelfScope.LOCAL
-                            if (!findBooks && showCollectionHeading && visibleFavorites.isNotEmpty()) item(
+                            if (!findBooks && showCollectionHeading && books.isNotEmpty()) item(
                                 key = if (adultProfile) "adult-shelf-section" else "shelf-collection-section", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
                                 val headingWidth = bookWidth * perShelf + gap * (perShelf - 1)
-                                val tabsWidth = 104.dp * slices.size * fontScale
-                                val stacked = showSlices && headingWidth < tabsWidth + 260.dp * fontScale
+                                val labels = remember(slices) { slices.map { it.second } }
+                                val labelSizes = rememberTabLabelPixels(labels, 14.sp, FontWeight.SemiBold, FontWeight.Medium)
+                                val minimumTabs = with(density) {
+                                    labelSizes.fold(0.dp) { width, px -> width + maxOf(44.dp, px.toDp() + 12.dp) }
+                                }
+                                val toggleView = shelfScope == UnifiedShelfScope.LOCAL && headingWidth >= 104.dp + 130.dp * fontScale
+                                val sort = shelfScope == UnifiedShelfScope.LOCAL && books.size > 1
+                                val titleStyle = if (desktop) browseTitleStyle(22.sp, 29.sp)
+                                    else if (androidManga) browseTitleStyle(20.sp, 26.sp)
+                                    else MaterialTheme.typography.titleLarge
+                                val titleRoom = metricSlotWidth("我的收藏", titleStyle) + 16.dp
+                                val commands = (if (toggleView) 56.dp else 0.dp) + (if (sort) 56.dp else 0.dp)
+                                val tabsBudget = headingWidth - titleRoom - commands - 12.dp
+                                val stacked = showSlices && tabsBudget < minimumTabs + 14.dp * labels.size
+                                val tabsWidth = if (stacked) headingWidth else minOf(tabsBudget,
+                                    minimumTabs + 46.dp * fontScale * labels.size)
+                                val sortStyle = MaterialTheme.typography.labelLarge
+                                val sortSlot = metricSlotWidth("最近阅读", sortStyle) + 48.dp
+                                val remaining = headingWidth - titleRoom - commands - if (showSlices && !stacked)
+                                    tabsWidth + 8.dp else metricSlotWidth("8888+", mangaMetricValueStyle())
+                                val sortWidth = if (remaining >= sortSlot - 48.dp) sortSlot else 48.dp
                                 val sliceTabs: @Composable () -> Unit = {
                                     val enabled = findActive && !showHistory && !managing
-                                    val labels = remember(slices) { slices.map { it.second } }
                                     val counts = remember(slices) { slices.map { it.third } }
                                     CollectionTabs(labels, sliceIndex, { index ->
                                         val choice = slices[index].first
@@ -975,24 +1032,22 @@ fun LibraryScreen(
                                             onCancelOpen()
                                             shelfFilter = choice
                                         }
-                                    }, Modifier.width(if (stacked) headingWidth else tabsWidth),
+                                    }, Modifier.width(tabsWidth),
                                         enabled = enabled, counts = counts, unit = "本")
                                 }
                                 Column(Modifier.fillMaxWidth().sceneArrival(scene, 2, 8.dp)) {
                                     Row(Modifier.fillMaxWidth().heightIn(min = 40.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             if (siteSource != null) ChapterSourceLogo(siteSource.id, siteSource.name, Modifier.size(19.dp))
                                             Text(when {
                                                 siteSource != null -> "${siteSource.name}收藏"
                                                 desktop && shelfScope == UnifiedShelfScope.COPY -> "拷贝收藏"
                                                 else -> "我的收藏"
                                             }, Modifier.weight(1f, fill = false).semantics { heading() },
-                                                style = if (desktop) browseTitleStyle(22.sp, 29.sp)
-                                                    else if (androidManga) browseTitleStyle(20.sp, 26.sp)
-                                                    else MaterialTheme.typography.titleLarge,
+                                                style = titleStyle,
                                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                                             if (!showSlices || stacked) Text(visibleFavorites.size.toString() + if (partial) "+" else "",
                                                 style = mangaMetricValueStyle(),
@@ -1003,7 +1058,7 @@ fun LibraryScreen(
                                                 })
                                         }
                                         if (showSlices && !stacked) sliceTabs()
-                                        if (shelfScope == UnifiedShelfScope.LOCAL && headingWidth >= 104.dp + 130.dp * fontScale) {
+                                        if (toggleView) {
                                             val change = if (journal) "切换到封面网格" else "切换到阅读列表"
                                             MotionIconButton(enabled = findActive && !managing && !showHistory,
                                                 onClick = { shelfRows = !journal }, tooltip = change, modifier = Modifier.size(48.dp)) {
@@ -1011,17 +1066,12 @@ fun LibraryScreen(
                                                     change, Modifier.size(21.dp))
                                             }
                                         }
-                                        if (shelfScope == UnifiedShelfScope.LOCAL && visibleFavorites.size > 1)
-                                            LocalShelfSort(localOrder, findActive && !showHistory, backdrop) { order ->
+                                        if (sort)
+                                            LocalShelfSort(localOrder, findActive && !showHistory && !managing, backdrop, sortWidth) { order ->
                                                 orderName = order.name
                                             }
                                     }
                                     if (stacked) sliceTabs()
-                                    if (shelfScope == UnifiedShelfScope.LOCAL && localOrder != LocalShelfOrder.RECENT)
-                                        MotionSwap(localOrder.title, scaleContent = false) { selection ->
-                                            Text(selection, style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
                                 }
                             }
                             if (revisiting && revisit.isNotEmpty()) item(key = "revisit-reading", span = {
@@ -1098,7 +1148,6 @@ fun LibraryScreen(
                             if (shelfScope == UnifiedShelfScope.COPY && copyNotice != null && importCopy != null) item(key = "copy-new-favorites", span = {
                                 androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                             }) { CopyShelfImportHint(copyNotice, active, importCopy) }
-                            val incompleteCopy = shelfScope == UnifiedShelfScope.COPY && !cloudComplete
                             if (incompleteCopy) item(key = "cloud-shelf-status", span = {
                                 androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                             }) {
@@ -1124,6 +1173,21 @@ fun LibraryScreen(
                                     action = label.takeIf { action != null }, enabled = active && !showHistory,
                                     busy = cloudLoading, onAction = { action?.invoke() })
                             }
+                            if (localBrowse && books.isNotEmpty() && appliedFilter != 0 && visibleFavorites.isEmpty())
+                                item(key = "shelf-filter-empty", span = {
+                                    androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
+                                }) {
+                                    val empty = when (appliedFilter) {
+                                        1 -> "还没有可续读的收藏"
+                                        2 -> "这些收藏都已有阅读进度"
+                                        RevisitFilter -> "本周没有需要回访的收藏"
+                                        else -> "收藏的漫画里还没有藏图"
+                                    }
+                                    EmptyMessage(empty, "仅显示本机书架中的作品。", "查看全部收藏", {
+                                        onCancelOpen()
+                                        shelfFilter = 0
+                                    })
+                                }
                             if (findBooks && books.isNotEmpty() && visibleFavorites.isEmpty()) item(
                                 key = "empty-filter", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }
                             ) {
@@ -1161,7 +1225,13 @@ fun LibraryScreen(
                                 val hasContinuation = preferred != null || saved != null
                                 val cachedCopyProgressUnknown = shelfScope == UnifiedShelfScope.COPY &&
                                     fromCopy && !liveCopyMember && !hasContinuation
+                                var cardFocused by remember(manga.id) { mutableStateOf(false) }
+                                val keyboardReturn = motionFocusVisible(cardFocused)
+                                fun rememberOrigin() {
+                                    visit?.opening(manga, visibleFavorites, position, favoritesPosition, keyboardReturn)
+                                }
                                 val readBook: () -> Unit = {
+                                    rememberOrigin()
                                     if (localizeCopyFirstChapter && shelfScope == UnifiedShelfScope.COPY &&
                                         fromCopy && !hasContinuation)
                                         onOpenCopyShelfBook(manga)
@@ -1186,7 +1256,6 @@ fun LibraryScreen(
                                 val interaction = remember(manga.id) { MutableInteractionSource() }
                                 val hovered by interaction.collectIsHoveredAsState()
                                 val captionFocused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
-                                var cardFocused by remember(manga.id) { mutableStateOf(false) }
                                 var bookMenuOpen by remember(manga.id) { mutableStateOf(false) }
                                 val desktopTools = desktop && (hovered || cardFocused || bookMenuOpen)
                                 val coverKey = remember(manga.id, coverPlacement) { MangaCoverKey(manga.id, coverPlacement) }
@@ -1204,6 +1273,7 @@ fun LibraryScreen(
                                     alpha = 1f - .22f * distance
                                 } else Modifier
                                 val openBookDetails = {
+                                    rememberOrigin()
                                     onCancelOpen()
                                     coverRoute?.select?.invoke(coverKey)
                                     onDetails(manga)
@@ -1317,6 +1387,7 @@ fun LibraryScreen(
                                 }) {
                                     Box(Modifier.fillMaxWidth()) {
                                         Column(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                            .then(visit?.focusTarget(manga) ?: Modifier)
                                             .then(if (captionFocused) Modifier.background(
                                                 MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(8.dp)) else Modifier)
                                             .semantics(mergeDescendants = true) { contentDescription = manga.title }
@@ -1385,8 +1456,7 @@ fun LibraryScreen(
                                 }
                                 }
                             }
-                            if (incompleteCopy && visibleFavorites.size > perShelf * 2 &&
-                                cloudHasMore && onMoreCloudFavorites != null) item(key = "cloud-shelf-more", span = {
+                            if (copyFooter && onMoreCloudFavorites != null) item(key = "cloud-shelf-more", span = {
                                 androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                             }) {
                                 when {
@@ -1463,12 +1533,75 @@ fun LibraryScreen(
                 }) else null)
         }
         val findButton: @Composable () -> Unit = {
-            if (findAvailable) {
-                val label = if (showHistory) "查找阅读记录" else "查找收藏"
-                MotionIconButton(onClick = ::openFind, enabled = findActive,
-                    modifier = Modifier.size(if (desktop) 36.dp else 44.dp),
-                    tooltip = if (desktop) "$label · Ctrl+F" else label) {
-                    Icon(Icons.Outlined.Search, label, Modifier.size(20.dp))
+            val label = if (showHistory) "查找阅读记录" else "查找收藏"
+            if (managing) MotionIconButton(onClick = { managing = false }, enabled = active,
+                modifier = Modifier.size(48.dp), tooltip = "完成管理") {
+                Icon(Icons.Outlined.Check, "完成管理", Modifier.size(21.dp), tint = MaterialTheme.colorScheme.primary)
+            } else MotionIconButton(onClick = ::openFind, enabled = findActive && findAvailable,
+                modifier = Modifier.size(if (desktop) 44.dp else 48.dp),
+                tooltip = if (desktop) "$label · Ctrl+F" else label) {
+                Icon(Icons.Outlined.Search, label, Modifier.size(20.dp))
+            }
+        }
+        val openHistory = { onCancelOpen(); showHistory = true }
+        val moreButton: @Composable () -> Unit = {
+            Box {
+                MotionIconButton(onClick = {
+                    pendingLibraryTool = null
+                    libraryActionsOpen = !libraryActionsOpen
+                }, enabled = active, modifier = Modifier.size(if (desktop) 44.dp else 48.dp), tooltip = "书架工具") {
+                    Icon(Icons.Outlined.MoreHoriz, "书架工具", Modifier.size(22.dp))
+                }
+                CompactGlassPopover(libraryActionsOpen, backdrop, onDismiss = { libraryActionsOpen = false },
+                    maximumWidth = (216.dp * headerScale).coerceAtMost(320.dp),
+                    onPresenceChange = { present ->
+                        libraryActionsPresent = present
+                        if (!present) {
+                            val destination = pendingLibraryTool
+                            pendingLibraryTool = null
+                            if (active) when (destination) {
+                                LibraryToolDestination.FIND -> {
+                                    if (findAvailable && libraryReady) openFind()
+                                    Unit
+                                }
+                                LibraryToolDestination.MANAGE -> { onCancelOpen(); managing = !managing }
+                                LibraryToolDestination.HISTORY -> openHistory()
+                                LibraryToolDestination.COLLECTIONS -> openPictures()
+                                LibraryToolDestination.STATS -> showStats = true
+                                LibraryToolDestination.COPY_SYNC -> onCopySync?.invoke()
+                                LibraryToolDestination.PROGRESS_SYNC -> onAdultProgressSync?.invoke()
+                                LibraryToolDestination.ACCOUNT -> onOpenAccount?.invoke()
+                                null -> Unit
+                            }
+                        }
+                    }) {
+                    fun choose(tool: LibraryToolDestination) {
+                        if (!active || !libraryActionsOpen) return
+                        pendingLibraryTool = tool
+                        libraryActionsOpen = false
+                    }
+                    if (findInMenu && findAvailable && !managing) LibraryToolAction(Icons.Outlined.Search,
+                        if (showHistory) "查找阅读记录" else "查找收藏") { choose(LibraryToolDestination.FIND) }
+                    if (!showHistory && !directHistory) LibraryToolAction(Icons.Outlined.History, "阅读记录") {
+                        choose(LibraryToolDestination.HISTORY)
+                    }
+                    if (!showHistory && (managing || books.isNotEmpty())) LibraryToolAction(
+                        if (managing) Icons.Outlined.Check else Icons.Outlined.Bookmarks,
+                        if (managing) "完成管理" else "管理收藏") { choose(LibraryToolDestination.MANAGE) }
+                    LibraryToolAction(Icons.Outlined.Collections, "画面收藏", collections.size.toString()) {
+                        choose(LibraryToolDestination.COLLECTIONS)
+                    }
+                    if (!directStats) LibraryToolAction(Icons.Outlined.BarChart, "阅读统计") {
+                        choose(LibraryToolDestination.STATS)
+                    }
+                    if (showHistory && onAdultProgressSync != null) LibraryToolAction(
+                        Icons.Outlined.Sync, "同步成人阅读进度") { choose(LibraryToolDestination.PROGRESS_SYNC) }
+                    if (onCopySync != null) LibraryToolAction(Icons.Outlined.Sync, "拷贝同步",
+                        copySyncState?.differences?.size?.takeIf { it > 0 }?.toString()) {
+                        choose(LibraryToolDestination.COPY_SYNC)
+                    }
+                    if (onOpenAccount != null) LibraryToolAction(Icons.Outlined.AccountCircle,
+                        if (adultProfile) "来源账号" else "拷贝账号") { choose(LibraryToolDestination.ACCOUNT) }
                 }
             }
         }
@@ -1485,55 +1618,40 @@ fun LibraryScreen(
                     .padding(horizontal = if (desktop) 20.dp else 8.dp, vertical = if (desktop) 8.dp else 2.dp),
                 phone = androidManga)
         } else if (desktop) {
-            val stackedTools = maxWidth < 728.dp * density.fontScale.coerceAtLeast(1f)
-            val readingStatsAction: @Composable () -> Unit = {
-                MotionIconButton(onClick = { showStats = true }, enabled = active && libraryReady,
-                    modifier = Modifier.size(36.dp), tooltip = "阅读统计") {
-                    Icon(Icons.Outlined.BarChart, "阅读统计", Modifier.size(19.dp))
+            val title = if (showHistory) historyTitle else shelfTitle
+            val heading = !hasShelfTabs || showHistory || maxWidth >= 600.dp * headerScale
+            val sourceWidth = if (adultProfile) 304.dp else 192.dp
+            val inset = MangaLayout.sidePadding(maxWidth)
+            // Keep navigation, scope selection and the two primary commands on one baseline.
+            Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().semantics { paneTitle = title }
+                .onSizeChanged { headerHeightPx = it.height }.sceneArrival(headerClock, 0, 6.dp)
+                .padding(horizontal = inset, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                navigation()
+                if (showHistory) MotionIconButton(onClick = { showHistory = false }, enabled = active,
+                    modifier = Modifier.size(44.dp), tooltip = "返回书架") {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回书架", Modifier.size(20.dp))
                 }
-            }
-            DesktopManagementToolbar(if (showHistory) historyTitle else shelfTitle, Modifier.align(Alignment.TopCenter)
-                .onSizeChanged { headerHeightPx = it.height }.sceneArrival(headerClock, 0, 6.dp),
-                navigation = navigation, minimumToolsWidth = 728.dp) {
-                if (stackedTools) {
-                    findButton()
-                    readingStatsAction()
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    if (heading) DesktopPageHeading(title, Modifier.widthIn(max = 184.dp * headerScale))
+                    if (!showHistory && hasShelfTabs)
+                        scopeTabs(Modifier.widthIn(max = sourceWidth * headerScale).fillMaxWidth(), 44.dp)
                 }
-                if (showHistory) MotionIconButton(onClick = { showHistory = false },
-                    modifier = Modifier.size(36.dp), tooltip = "返回书架") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回书架", Modifier.size(19.dp))
-                } else if (hasShelfTabs) scopeTabs(if (stackedTools) Modifier.width(240.dp * density.fontScale.coerceIn(1f, 1.5f))
-                    else Modifier.widthIn(max = 280.dp).weight(1f, fill = false), 36.dp)
-                if (!stackedTools) {
-                    Spacer(Modifier.weight(1f))
-                    findButton()
+                if (!showHistory && directHistory) {
+                    if (namedHistory) TextButton(onClick = openHistory, enabled = active,
+                        modifier = Modifier.heightIn(min = 44.dp)) {
+                        Icon(Icons.Outlined.History, null, Modifier.size(18.dp))
+                        Text("阅读记录", Modifier.padding(start = 8.dp), maxLines = 1)
+                    } else MotionIconButton(onClick = openHistory, enabled = active, modifier = Modifier.size(44.dp),
+                        tooltip = "阅读记录") { Icon(Icons.Outlined.History, "阅读记录", Modifier.size(20.dp)) }
                 }
-                if (!showHistory) {
-                    val openHistory = { onCancelOpen(); showHistory = true }
-                    if (stackedTools) MotionIconButton(onClick = openHistory, enabled = active, modifier = Modifier.size(36.dp),
-                        tooltip = "阅读记录") { Icon(Icons.Outlined.History, "阅读记录", Modifier.size(19.dp)) }
-                    else TextButton(onClick = openHistory, enabled = active) {
-                        Icon(Icons.Outlined.History, null, Modifier.size(16.dp))
-                        Text("阅读记录", Modifier.padding(start = 5.dp), maxLines = 1)
-                    }
+                if (directStats) MotionIconButton(onClick = { showStats = true }, enabled = active && libraryReady,
+                    modifier = Modifier.size(44.dp), tooltip = "阅读统计") {
+                    Icon(Icons.Outlined.BarChart, "阅读统计", Modifier.size(20.dp))
                 }
-                val accountLabel = if (adultProfile) "来源账号" else "拷贝账号"
-                if (onOpenAccount != null) MotionIconButton(onClick = onOpenAccount,
-                    modifier = Modifier.size(36.dp), tooltip = accountLabel) {
-                    Icon(Icons.Outlined.AccountCircle, accountLabel, Modifier.size(19.dp))
-                }
-                if (onCopySync != null) MotionIconButton(onClick = onCopySync, enabled = active,
-                    modifier = Modifier.size(36.dp), tooltip = "查看拷贝差异") {
-                    Icon(Icons.Outlined.Sync, "查看拷贝差异", Modifier.size(19.dp))
-                }
-                if (showHistory && onAdultProgressSync != null) MotionIconButton(onClick = onAdultProgressSync,
-                    enabled = active, modifier = Modifier.size(44.dp), tooltip = "同步成人阅读进度") {
-                    Icon(Icons.Outlined.Sync, "同步成人阅读进度", Modifier.size(19.dp))
-                }
-                MotionIconButton(onClick = { openPictures() }, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Outlined.Collections, "画面收藏", Modifier.size(19.dp))
-                }
-                if (!stackedTools) readingStatsAction()
+                if (!findInMenu) findButton()
+                moreButton()
             }
         } else Column(Modifier.align(Alignment.TopCenter).onSizeChanged { headerHeightPx = it.height }
             .sceneArrival(headerClock, 0, 6.dp)
@@ -1545,7 +1663,7 @@ fun LibraryScreen(
                 leading = if (hasLeading) ({
                     if (showHistory) Row(Modifier.width(shelfWidth),
                         verticalAlignment = Alignment.CenterVertically) {
-                        MotionIconButton(onClick = { showHistory = false }, modifier = Modifier.size(40.dp),
+                        MotionIconButton(onClick = { showHistory = false }, enabled = active, modifier = Modifier.size(44.dp),
                             tooltip = "返回书架") {
                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回书架", Modifier.size(19.dp))
                         }
@@ -1560,71 +1678,8 @@ fun LibraryScreen(
                 }),
                 actions = {
                     toolbar {
-                        if (managing) MotionIconButton(onClick = { managing = false }, enabled = active,
-                            modifier = Modifier.size(48.dp), tooltip = "完成管理") {
-                            Icon(Icons.Outlined.Check, "完成管理", Modifier.size(21.dp), tint = MaterialTheme.colorScheme.primary)
-                        } else findButton()
-                        if (showHistory && onAdultProgressSync != null) MotionIconButton(onClick = onAdultProgressSync,
-                            enabled = active, modifier = Modifier.size(44.dp), tooltip = "同步成人阅读进度") {
-                            Icon(Icons.Outlined.Sync, "同步成人阅读进度", Modifier.size(19.dp))
-                        }
-                        Box {
-                            MotionIconButton(onClick = {
-                                pendingLibraryTool = null
-                                libraryActionsOpen = !libraryActionsOpen
-                            }, enabled = active, modifier = Modifier.size(44.dp)) {
-                                Icon(Icons.Outlined.MoreHoriz, "书架工具", Modifier.size(21.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            CompactGlassPopover(libraryActionsOpen, backdrop,
-                                onDismiss = { libraryActionsOpen = false },
-                                maximumWidth = (192.dp * density.fontScale.coerceAtLeast(1f)).coerceAtMost(208.dp),
-                                onPresenceChange = { present ->
-                                    libraryActionsPresent = present
-                                    if (!present) {
-                                        val destination = pendingLibraryTool
-                                        pendingLibraryTool = null
-                                        if (active) when (destination) {
-                                            LibraryToolDestination.MANAGE -> { onCancelOpen(); managing = !managing }
-                                            LibraryToolDestination.HISTORY -> { onCancelOpen(); showHistory = true }
-                                            LibraryToolDestination.COLLECTIONS -> openPictures()
-                                            LibraryToolDestination.STATS -> showStats = true
-                                            LibraryToolDestination.COPY_SYNC -> onCopySync?.invoke()
-                                            LibraryToolDestination.ACCOUNT -> onOpenAccount?.invoke()
-                                            null -> Unit
-                                        }
-                                    }
-                                }) {
-                                if (!showHistory && (managing || books.isNotEmpty())) LibraryToolAction(
-                                    if (managing) Icons.Outlined.Check else Icons.Outlined.Bookmarks,
-                                    if (managing) "完成管理" else "管理收藏") {
-                                    pendingLibraryTool = LibraryToolDestination.MANAGE
-                                    libraryActionsOpen = false
-                                }
-                                if (!showHistory) LibraryToolAction(Icons.Outlined.History, "阅读记录") {
-                                    pendingLibraryTool = LibraryToolDestination.HISTORY
-                                    libraryActionsOpen = false
-                                }
-                                LibraryToolAction(Icons.Outlined.Collections, "画面收藏", collections.size.toString()) {
-                                    pendingLibraryTool = LibraryToolDestination.COLLECTIONS
-                                    libraryActionsOpen = false
-                                }
-                                LibraryToolAction(Icons.Outlined.BarChart, "阅读统计") {
-                                    pendingLibraryTool = LibraryToolDestination.STATS
-                                    libraryActionsOpen = false
-                                }
-                                if (onCopySync != null) LibraryToolAction(Icons.Outlined.Sync, "拷贝同步",
-                                    copySyncState?.differences?.size?.takeIf { it > 0 }?.toString()) {
-                                    pendingLibraryTool = LibraryToolDestination.COPY_SYNC
-                                    libraryActionsOpen = false
-                                }
-                                if (onOpenAccount != null) LibraryToolAction(Icons.Outlined.AccountCircle,
-                                    if (adultProfile) "来源账号" else "拷贝账号") {
-                                    pendingLibraryTool = LibraryToolDestination.ACCOUNT
-                                    libraryActionsOpen = false
-                                }
-                            }
-                        }
+                        if (!findInMenu) findButton()
+                        moreButton()
                     }
                 })
         }
@@ -1660,16 +1715,23 @@ fun LibraryScreen(
 }
 
 @Composable
-private fun LocalShelfSort(order: LocalShelfOrder, active: Boolean, backdrop: HazeState,
+private fun LocalShelfSort(order: LocalShelfOrder, active: Boolean, backdrop: HazeState, width: Dp,
     onSelect: (LocalShelfOrder) -> Unit) {
     var expanded by remember(active) { mutableStateOf(false) }
     val label = "本机收藏排序，当前${order.title}"
     Box {
-        MotionIconButton(onClick = { expanded = !expanded }, enabled = active, modifier = Modifier.size(48.dp),
+        val color = if (order == LocalShelfOrder.RECENT) MaterialTheme.colorScheme.onSurfaceVariant
+            else MaterialTheme.colorScheme.primary
+        if (width > 48.dp) TextButton(onClick = { expanded = !expanded }, enabled = active,
+            modifier = Modifier.width(width).heightIn(min = 48.dp).semantics { contentDescription = label },
+            contentPadding = PaddingValues(horizontal = 8.dp)) {
+            Icon(Icons.AutoMirrored.Outlined.Sort, null, Modifier.size(20.dp), tint = color)
+            Spacer(Modifier.width(4.dp))
+            Text(order.short, style = MaterialTheme.typography.labelLarge, color = color,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        } else MotionIconButton(onClick = { expanded = !expanded }, enabled = active, modifier = Modifier.size(48.dp),
             tooltip = label.takeUnless { expanded }) {
-            Icon(Icons.AutoMirrored.Outlined.Sort, label, Modifier.size(20.dp),
-                tint = if (order == LocalShelfOrder.RECENT) MaterialTheme.colorScheme.onSurfaceVariant
-                    else MaterialTheme.colorScheme.primary)
+            Icon(Icons.AutoMirrored.Outlined.Sort, label, Modifier.size(20.dp), tint = color)
         }
         AnchoredActionMenu(expanded && active, LocalShelfOrder.entries.map { choice ->
             ActionMenuEntry(choice.title, selected = order == choice) { onSelect(choice) }
@@ -1743,7 +1805,7 @@ private fun CopyShelfImportHint(state: CopyShelfSyncState, active: Boolean, onIm
 }
 
 
-/** Two quiet actions share the existing anchored glass shell, sized for their actual content. */
+/** Extra shelf actions share one anchored menu on desktop and phone. */
 @Composable
 private fun LibraryToolAction(icon: ImageVector, label: String, count: String? = null, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
@@ -1753,12 +1815,12 @@ private fun LibraryToolAction(icon: ImageVector, label: String, count: String? =
         .motionPress(interaction, pressedScale = .98f)
         .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Icon(icon, null, Modifier.size(17.dp), tint = colors.onSurface.copy(alpha = .86f))
-        Text(label, Modifier.weight(1f), fontSize = 13.sp, lineHeight = 18.sp,
-            color = colors.onSurface.copy(alpha = .86f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (count != null) Text(count, Modifier.widthIn(max = 44.dp), fontSize = 11.sp,
-            color = colors.onSurfaceVariant.copy(alpha = .72f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(label, Modifier.weight(1f), fontSize = 14.sp, lineHeight = 20.sp,
+            color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (count != null) Text(count, Modifier.widthIn(max = 68.dp), style = mangaMetricValueStyle(),
+            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

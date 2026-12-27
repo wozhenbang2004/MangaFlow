@@ -21,6 +21,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -193,25 +194,35 @@ internal fun AnimeDesktopLibraryPreview(entry: AnimeLibraryEntry, subjectRecords
     val catalogue = historyCatalogue(entry)
     val position = rememberLazyListState()
     val colors = MaterialTheme.colorScheme
-    val facts = listOfNotNull(animeSubjectSummary(subject).takeIf(String::isNotBlank),
+    val facts = listOfNotNull(animeSubjectSummary(subject).takeIf { it.isNotBlank() && it != subject.originalTitle },
         animeStatusLabel(entry.status).takeIf { entry.followed }, entry.folder.takeIf(String::isNotBlank)).joinToString(" · ")
-    Box(modifier.motionInputGate(active)) {
+    BoxWithConstraints(modifier.motionInputGate(active)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val wide = maxWidth >= 400.dp * scale
+        val maxWidthForActions = maxWidth - 16.dp
+        val cover = if (wide) 126.dp else if (maxWidth >= 310.dp * scale) 102.dp else 80.dp
+        val title = subject.title.ifBlank { subject.originalTitle.ifBlank { "未命名番剧" } }
         LazyColumn(Modifier.fillMaxSize(), state = position, userScrollEnabled = active,
             contentPadding = PaddingValues(start = 4.dp, top = 12.dp, end = 12.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp)) {
             item(key = "work") {
                 Row(Modifier.fillMaxWidth().padding(bottom = 7.dp), horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    AnimePoster(entry, Modifier.size(88.dp, 132.dp))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(subject.title, Modifier.semantics { heading() }, style = animeWorkTitleStyle(large = true),
+                    verticalAlignment = Alignment.Top) {
+                    AnimePoster(entry, Modifier.width(cover).aspectRatio(2f / 3f))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(title, Modifier.semantics { heading() }, style = animeWorkTitleStyle(large = true),
                             maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        if (subject.originalTitle.isNotBlank() && subject.originalTitle != subject.title)
+                        if (subject.originalTitle.isNotBlank() && subject.originalTitle != title)
                             Text(subject.originalTitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                maxLines = if (wide) 2 else 1, overflow = TextOverflow.Ellipsis)
                         if (facts.isNotBlank()) AnimeQuietLabel(facts)
                         entry.resume?.let { record ->
-                            AnimeQuietLabel(animeWatchLocation(entry, record))
+                            if (record.belongsToWatchHistory(subject.id)) {
+                                AnimeShelfBookmark(animeWatchedEpisodeName(entry, record, catalogue[record.episodeId]), record)
+                                if (!record.completed) animeWatchFraction(record)?.let {
+                                    AnimeWatchProgressLine(it, Modifier.widthIn(max = 224.dp))
+                                }
+                            }
                             AnimeQuietLabel(queue.source(subject.id, record, state))
                         }
                         AnimeSubjectRatings(subject, enabled = active)
@@ -219,14 +230,21 @@ internal fun AnimeDesktopLibraryPreview(entry: AnimeLibraryEntry, subjectRecords
                 }
             }
             item(key = "actions") {
-                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (actionLabel != null) MotionButton(onClick = onPlay, enabled = active) {
+                val stack = actionLabel != null && (!wide && actionLabel.length > 6 || maxWidthForActions < 286.dp * scale)
+                val buttons: @Composable (Modifier) -> Unit = { button ->
+                    if (actionLabel != null) MotionButton(onClick = onPlay, modifier = button, enabled = active) {
                         Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text(actionLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(actionLabel, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    MotionTextButton(onClick = onOpen, enabled = active) { Text("详情与选集") }
+                    if (actionLabel != null) MotionTextButton(onClick = onOpen, enabled = active,
+                        modifier = if (stack) button else Modifier) { Text("详情与选集") }
+                    else MotionButton(onClick = onOpen, enabled = active, modifier = button) { Text("详情与选集") }
                 }
+                if (stack) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    buttons(Modifier.fillMaxWidth())
+                } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) { buttons(Modifier.weight(1f)) }
             }
             if (subject.description.isNotBlank()) item(key = "description") {
                 Text(subject.description.trim(), Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.bodySmall,

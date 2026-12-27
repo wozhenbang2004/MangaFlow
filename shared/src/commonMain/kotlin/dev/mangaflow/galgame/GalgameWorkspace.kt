@@ -497,7 +497,7 @@ internal fun GalgameWorkspace(
     val refined = libraryFilter.hasRefinements(view)
     val selectedVersion = when {
         localSearch -> input.selection(localKey, libraryFilter)
-        refined -> session.refinedSelections[localKey]?.takeIf { it.first == libraryFilter }?.second
+        refined -> session.refinedSelections[localKey]?.takeIf { it.first.sameScope(libraryFilter) }?.second
         else -> librarySelections[localKey]
     }
     val selectedId = selectedVersion?.takeIf { entry -> recordsById[entry.id]?.let(entry::matches) == true }?.id
@@ -1098,7 +1098,7 @@ internal fun GalgameWorkspace(
         resetTimeline && period != GalHistoryPeriod.ALL && selectedLibrary.any { it.activityAt(recentScope) > 0L }
     }
     val filtersHideResults = !discover && !resetTimeline && libraryFilter != clearFilter && filtered.isEmpty() &&
-        localResults?.hasVisibleMatch == true
+        localResults != null && (!localSearch || localResults.hasVisibleMatch)
     val showSourcePicker = sourcePickerOpen && discoveryTool == null && !downloadQueueOpen && visit == null && website == null
     val results = rememberGalCatalogue(context, catalogueScope, range, sourceList, queryText, drafting,
         project = discover || visit != null || showSourcePicker,
@@ -1392,6 +1392,19 @@ internal fun GalgameWorkspace(
         }
     }
     val websiteOpener = LocalGalWebsiteOpener provides ::openWebsite
+    var retryingLibrary by remember(library) { mutableStateOf(false) }
+    fun retryLibrary() {
+        if (!workspaceActive || working || retryingLibrary || !library.unreadable) return
+        retryingLibrary = true
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                library.retryLoad()
+                if (workspaceActive && library.unreadable) notify("仍无法读取游戏库，请检查本机存储后重试。")
+            } finally {
+                retryingLibrary = false
+            }
+        }
+    }
     Box(modifier.fillMaxSize()) {
         GalgameStage(stageRows, selected, view, input, working || (!discover && !library.loaded),
             onNavigate = onNavigate, onView = ::selectView,
@@ -1419,6 +1432,7 @@ internal fun GalgameWorkspace(
             },
             runningActions = runningActions,
             catalogCards = catalogCards, localSelection = localSelection,
+            shelfLabels = localResults?.shelfLabels.orEmpty(),
             discoveryFilter = discoveryFilter,
             onDiscoveryFilter = { homeFilter = it },
             onRecentGames = { if (ownsRows() && !input.open && input.term.isEmpty()) shelf = GalShelfPage.RECENT },
@@ -1483,7 +1497,7 @@ internal fun GalgameWorkspace(
                 }
             } } }, modifier = Modifier.fillMaxSize().then(if (visit == null) routeArrival else Modifier),
             active = acceptsStageInput, searchRequest = searchRequest, searchBlocked = !stageVisible || working,
-            loadingLibrary = !discover && !library.loaded, filteringLibrary = localResults == null,
+            loadingLibrary = !discover && (!library.loaded || retryingLibrary), filteringLibrary = localResults == null,
             catalogue = catalogue,
             desktopProfileNavigation = desktopProfileNavigation,
             onStageBackChange = { stageBack = it },
@@ -1505,10 +1519,10 @@ internal fun GalgameWorkspace(
                 })
                 else -> null
             },
-            primaryAction = { game ->
+            primaryAction = { game, inspectAction ->
                 val running = if (discover) null else library.runningGame(game.id)
                 val action = when {
-                    discover -> GalStageAction("查看详情")
+                    discover || !inspectAction -> GalStageAction("查看详情")
                     running?.display != null -> GalStageAction("回到游戏")
                     running != null -> GalStageAction("游戏运行中", enabled = false)
                     library.isStarting(game.id) -> GalStageAction("正在启动游戏", enabled = false)
@@ -1528,7 +1542,7 @@ internal fun GalgameWorkspace(
                 val summary = when {
                     discover -> null
                     game.id in library.pendingHostWrites || game.id in library.failedPlaytimes -> "游玩记录待同步"
-                    view == GalView.RECENT && recentScope == GalRecentScope.REQUESTS -> null
+                    view == GalView.RECENT && game.showsRequest(recentScope) -> null
                     running != null -> "本次运行 ${rememberGalElapsed(running.elapsedMillis, acceptsStageInput)}"
                     else -> library.lastPlayLabel(game)
                 }
@@ -1542,6 +1556,7 @@ internal fun GalgameWorkspace(
             },
             emptyMessage = if (!discover) {
                 when {
+                    retryingLibrary -> "正在重新读取游戏库…"
                     library.unreadable -> "暂时无法读取本机游戏库，已有数据未改动。"
                     localResults == null -> if (localSearch) "正在搜索${view.title}…" else "正在整理${view.title}…"
                     resetPeriod -> "${period.title}没有匹配的记录"
@@ -1594,8 +1609,11 @@ internal fun GalgameWorkspace(
                 else -> null
             },
             onExpandSearch = if (canExpandSearch) ({ chooseScope("all") }) else null,
-            onRetryEmpty = if (discover && retryCount > 0 && !results.offline)
-                ({ retryDiscover(failuresOnly = true) }) else null)
+            onRetryEmpty = when {
+                !discover && library.unreadable -> ::retryLibrary
+                discover && retryCount > 0 && !results.offline -> ({ retryDiscover(failuresOnly = true) })
+                else -> null
+            })
 
         visit?.takeIf { session.credentials === accountRevision }?.let { visit ->
             val online = visit.game
@@ -1720,6 +1738,7 @@ internal fun GalgameWorkspace(
         val offered = if (discover && !searching && discoveryFilter == GalDiscoveryFilter.ALL) groups else emptyList()
         GalRecentPanel(library, installationChecks, hiddenSources, touchGalConfigured, enabled = canChoose(),
             page = page, personalPicks = personalPicks, catalog = offered,
+            retrying = retryingLibrary, onRetry = { if (canChoose()) retryLibrary() },
             onPage = { if (canChoose() && (it != GalShelfPage.PICKS || personalPicks)) shelf = it },
             onDismiss = { if (currentPanel === panelOwner) shelf = null },
             onLibrary = if (view == GalView.LIBRARY) null else ({
@@ -1826,6 +1845,9 @@ internal fun GalgameWorkspace(
         GalLibraryTools(library, libraryFilter, view, recentScope, { recentScopeName = it.name },
             filtered, statsRows, { libraryFilter = it }, enabled = library.loaded && localResults != null && !library.unreadable && !working,
             filtersFirst = libraryFiltersFirst,
+            filtering = localResults == null || retryingLibrary,
+            filtersEnabled = workspaceActive && library.loaded && !library.unreadable && !working,
+            onRetryRead = if (workspaceActive && library.unreadable && !retryingLibrary && !working) ::retryLibrary else null,
             onDismiss = { libraryToolsOpen = false }, onDownloads = { downloadQueueOpen = true },
             onStorage = {
                 libraryToolsOpen = false

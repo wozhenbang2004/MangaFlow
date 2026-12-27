@@ -26,6 +26,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -139,6 +141,9 @@ internal data class GalLibraryFilter(
         tag != null || engine != null || activity != GalLibraryActivity.ALL || link != GalLibraryLink.ALL ||
         view == GalView.RECENT && status != null
 
+    // A different order changes positions, never which editions a pane may expose.
+    fun sameScope(other: GalLibraryFilter) = this == other || sort != other.sort && copy(sort = other.sort) == other
+
     fun withVisibility(value: GalLibraryVisibility) =
         if (value == visibility) this else copy(visibility = value, tag = null, engine = null, origin = null)
 
@@ -222,7 +227,56 @@ private fun sortedGalLibrary(
     return matched
 }
 
-internal class GalLibraryMatches(val games: List<GalGame>, val hasVisibleMatch: Boolean, view: GalView) {
+/** A display group needs an unambiguous catalogue identifier. The sorting key
+ * is independent of scores and recent play, so a new session never swaps the two labels. */
+internal fun galLinkedEditions(games: List<GalGame>, job: Job? = null): List<List<GalGame>> {
+    val links = GalWorkLinks()
+    for (game in games) {
+        job?.ensureActive()
+        links.observe(game.vndbId, game.bangumiId)
+    }
+    val linked = linkedMapOf<String, MutableList<GalGame>>()
+    for (game in games) {
+        job?.ensureActive()
+        val key = links.key(game.vndbId, game.bangumiId) ?: continue
+        linked.getOrPut(key) { mutableListOf() }.add(game)
+    }
+    return linked.values.filter { it.size > 1 }.onEach { it.sortWith(galEditionOrder) }
+}
+
+private val galEditionOrder = compareBy<GalGame> { it.addedAt }.thenBy { it.id }
+
+/** Number strictly within an already visibility-filtered shelf. A shared title
+ * never establishes a catalogue link or grants access to progress, artwork or a runner. */
+internal fun galShelfLabels(games: List<GalGame>, job: Job? = null): Map<String, String> {
+    if (games.size < 2) return emptyMap()
+    val editions = galLinkedEditions(games, job)
+    val seen = hashMapOf<String, GalGame>()
+    val repeated = mutableMapOf<String, MutableList<GalGame>>()
+    for (game in games) {
+        job?.ensureActive()
+        val name = game.title.trim().lowercase()
+        val previous = seen.put(name, game) ?: continue
+        repeated.getOrPut(name) { mutableListOf(previous) }.add(game)
+    }
+    return buildMap {
+        for (group in editions) {
+            group.forEachIndexed { index, game -> put(game.id, "同作版本 ${index + 1}/${group.size}") }
+        }
+        for (group in repeated.values) {
+            job?.ensureActive()
+            group.sortWith(galEditionOrder)
+            group.forEachIndexed { index, game ->
+                if (game.id !in this) put(game.id, "同名 ${index + 1}/${group.size}")
+            }
+        }
+    }
+}
+
+internal class GalLibraryMatches(
+    val games: List<GalGame>, val hasVisibleMatch: Boolean, view: GalView,
+    val shelfLabels: Map<String, String> = emptyMap(),
+) {
     val statusCounts: Map<GalPlayStatus, Int> = if (view == GalView.RECENT || view == GalView.DISCOVER) emptyMap()
         else games.groupingBy { it.playStatus }.eachCount()
 }
@@ -281,7 +335,7 @@ internal fun rememberGalLibraryMatches(
             job?.ensureActive()
             it.matchesLibraryFilter(view, reset)
         }
-        return GalLibraryMatches(rows, visible, view)
+        return GalLibraryMatches(rows, visible, view, galShelfLabels(rows, job))
     }
     val pane = remember(snapshot, view, base, order) { snapshot.pane(view, base, order) }
     var ordered by remember(pane) { mutableStateOf(pane.ordered ?: if (small && active) sort(null) else null) }
@@ -314,7 +368,7 @@ internal fun rememberGalLibraryMatches(
                 job?.ensureActive()
                 it.matchesLibraryFilter(view, reset) && it.matchesLibraryTerms(terms)
             }
-        return GalLibraryMatches(games, visible, view)
+        return GalLibraryMatches(games, visible, view, scope.shelfLabels)
     }
     val revision = input.revision
     val immediate = small || candidates.size <= 40 && !mayNeedVisibleScan
@@ -378,6 +432,9 @@ internal fun GalLibraryTools(
     onDownloads: () -> Unit,
     onStorage: () -> Unit,
     filtersFirst: Boolean,
+    filtering: Boolean,
+    filtersEnabled: Boolean,
+    onRetryRead: (() -> Unit)?,
     onManage: (GalGame, Boolean) -> Unit,
 ) {
     var tab by rememberSaveable(view) { mutableStateOf(if (filtersFirst) 1 else 0) }
@@ -399,23 +456,36 @@ internal fun GalLibraryTools(
                 time + game.playtimeMillis.coerceAtMost(Long.MAX_VALUE - time)
             } }
             val aggregate = if (statsRows.isEmpty()) "" else " · 可见版本累计 ${galTrackedTime(total)}"
-            Text("$scope · 当前结果 ${results.size} 条$aggregate",
+            val label = when {
+                library.unreadable && filtering -> "$scope · 正在重新读取游戏库…"
+                library.unreadable -> "$scope · 游戏库读取失败"
+                filtering || !library.loaded -> "$scope · 正在整理本机记录…"
+                else -> "$scope · 当前结果 ${results.size} 条$aggregate"
+            }
+            Text(label,
                 style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (onRetryRead != null) MotionTextButton(onClick = onRetryRead) { Text("重新读取游戏库") }
         }
         when (tab) {
             0 -> {
-                GalLibraryManagement(library, results, statsRows, enabled, onStats = { tab = 3 }, onManage = onManage)
+                if (!filtering && library.loaded && !library.unreadable)
+                    GalLibraryManagement(library, results, statsRows, enabled, onStats = { tab = 3 }, onManage = onManage)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MotionTextButton(onClick = onDownloads) { Text("下载记录") }
                     MotionTextButton(onClick = onStorage) { Text("游戏与存档空间") }
                 }
             }
-            1 -> GalLibraryFilters(library, filter, view, recentScope, onRecentScope, onFilterChange, enabled)
+            1 -> if (library.loaded && !library.unreadable)
+                GalLibraryFilters(library, filter, view, recentScope, onRecentScope, onFilterChange, filtersEnabled)
             2 -> GalLibraryTransferTools(library, results, enabled, busy)
             3 -> GalPlayInsights(library, statsRows, scope, enabled) { onManage(it, true) }
         }
     }
 }
+
+private class GalFilterOptions(
+    val origins: List<GalLibraryOrigin>, val tags: List<String>, val engines: List<GalEngine>,
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -424,24 +494,47 @@ private fun GalLibraryFilters(
     recentScope: GalRecentScope, onRecentScope: (GalRecentScope) -> Unit,
     onFilterChange: (GalLibraryFilter) -> Unit, enabled: Boolean,
 ) {
-    val games = remember(library.items, view, filter.visibility) {
-        val visible = GalLibraryFilter(visibility = filter.visibility)
-        library.items.orEmpty().filter { it.matchesLibraryFilter(view, visible) }
+    val snapshot = library.browseSnapshot
+    val visibility = filter.visibility
+    // Derive the choices independently of the current tag, query and sorting order.
+    // Discard them synchronously when the user switches away from a private scope.
+    var options by remember(snapshot, view, visibility) { mutableStateOf<GalFilterOptions?>(null) }
+    if (enabled && options == null) LaunchedEffect(snapshot, view, visibility) {
+        options = withContext(Dispatchers.Default) {
+            val visible = GalLibraryFilter(visibility = visibility)
+            val sources = mutableSetOf<GalSource?>()
+            val tags = linkedMapOf<String, String>()
+            val engines = mutableSetOf<GalEngine>()
+            for (game in snapshot.items) {
+                ensureActive()
+                if (!game.matchesLibraryFilter(view, visible)) continue
+                sources.add(game.onlineSource)
+                engines.add(game.engine)
+                for (tag in game.customTags) tags.getOrPut(tag.lowercase()) { tag }
+            }
+            GalFilterOptions(sources.map(::GalLibraryOrigin).sortedBy { it.title },
+                tags.entries.sortedBy { it.key }.map { it.value }, engines.sortedBy(GalEngine::ordinal))
+        }
     }
-    val origins = remember(games, filter.origin) {
-        (games.map { it.onlineSource }.distinct().map(::GalLibraryOrigin) + listOfNotNull(filter.origin))
-            .distinct().sortedBy { it.title }
-    }
-    val tags = remember(games, filter.tag) { (games.flatMap(GalGame::customTags) + listOfNotNull(filter.tag))
-        .distinctBy { it.lowercase() }.sortedBy { it.lowercase() } }
-    val engines = remember(games, filter.engine) { (games.map(GalGame::engine) + listOfNotNull(filter.engine))
-        .distinct().sortedBy(GalEngine::ordinal) }
+    Text("显示与排序", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         GalLibraryMenu(filter.visibility, GalLibraryVisibility.entries, { it.title }, enabled) {
             onFilterChange(filter.withVisibility(it))
         }
+        GalLibraryMenu(filter.sort, galLibrarySorts(view), { "排序 · ${it.label(view, recentScope)}" }, enabled) {
+            onFilterChange(filter.copy(sort = it))
+        }
+        if (filter != GalLibraryFilter() || view == GalView.RECENT && recentScope != GalRecentScope.ALL) {
+            MotionTextButton(onClick = {
+                if (view == GalView.RECENT) onRecentScope(GalRecentScope.ALL)
+                onFilterChange(GalLibraryFilter())
+            }, enabled = enabled) { Text("全部重置") }
+        }
+    }
+    Text(if (view == GalView.RECENT) "游玩记录" else "游玩与入口",
+        Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (view == GalView.RECENT) {
-            // In short windows and while typing the inline history tabs may be collapsed.
             GalLibraryMenu(recentScope, GalRecentScope.entries, { it.title }, enabled, onRecentScope)
             GalLibraryMenu(filter.period, GalHistoryPeriod.entries, { it.title }, enabled) {
                 onFilterChange(filter.copy(period = it))
@@ -454,34 +547,12 @@ private fun GalLibraryFilters(
                 onFilterChange(filter.withActivity(it))
             }
         }
-        if (origins.size > 1 || filter.origin != null) {
-            GalLibraryMenu(filter.origin, listOf<GalLibraryOrigin?>(null) + origins, { it?.title ?: "所有来源" }, enabled) {
-                onFilterChange(filter.copy(origin = it))
-            }
-        }
         GalLibraryMenu(filter.status, listOf<GalPlayStatus?>(null) + GalPlayStatus.entries, { it?.title ?: "所有游玩状态" }, enabled) {
             onFilterChange(filter.copy(status = it))
         }
-        GalLibraryMenu(filter.tag, listOf<String?>(null) + tags, { it ?: "所有标签" }, enabled) {
-            onFilterChange(filter.copy(tag = it))
-        }
-        if (filter.engine != null || engines.any { it != GalEngine.UNKNOWN }) {
-            GalLibraryMenu(filter.engine, listOf<GalEngine?>(null) + engines, { it?.title ?: "所有引擎" }, enabled) {
-                onFilterChange(filter.copy(engine = it))
-            }
-        }
-        GalLibraryMenu(filter.sort, galLibrarySorts(view), { "排序 · ${it.label(view, recentScope)}" }, enabled) {
-            onFilterChange(filter.copy(sort = it))
-        }
-        if (filter != GalLibraryFilter() || view == GalView.RECENT && recentScope != GalRecentScope.ALL) {
-            MotionTextButton(onClick = {
-                if (view == GalView.RECENT) onRecentScope(GalRecentScope.ALL)
-                onFilterChange(GalLibraryFilter())
-            }, enabled = enabled) { Text("重置筛选") }
-        }
     }
     val explanation = when {
-        view == GalView.RECENT -> "每部作品按最近一次记录统计。启动请求与确认打开分别按各自的时间筛选。"
+        view == GalView.RECENT -> "每个版本只列最近一次活动。启动请求与确认打开分别按各自的时间筛选。"
         filter.activity == GalLibraryActivity.UNSTARTED -> "已关联本机入口，尚无启动或时长记录。启动时会检查入口。"
         filter.activity == GalLibraryActivity.REQUEST_ONLY -> "已发起启动，尚无确认打开或游玩时长。"
         filter.activity == GalLibraryActivity.PLAYED -> "有确认打开记录或已记录游玩时长，含导入与手动补记。"
@@ -490,6 +561,31 @@ private fun GalLibraryFilters(
     }
     if (explanation != null) Text(explanation, style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val choices = options
+    if (choices == null) {
+        if (enabled) GalLoadingLine("正在整理来源、引擎和标签…")
+    } else {
+        val origins = choices.origins.size > 1 || filter.origin != null
+        val engines = filter.engine != null || choices.engines.any { it != GalEngine.UNKNOWN }
+        val tags = filter.tag != null || choices.tags.isNotEmpty()
+        if (origins || tags || engines) {
+            Text("资料与标签", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (origins) GalLibraryMenu(filter.origin, listOf<GalLibraryOrigin?>(null) + choices.origins,
+                    { it?.let { origin -> "来源 · ${origin.title}" } ?: "所有来源" }, enabled) {
+                    onFilterChange(filter.copy(origin = it))
+                }
+                if (engines) GalLibraryMenu(filter.engine, listOf<GalEngine?>(null) + choices.engines,
+                    { it?.let { engine -> "引擎 · ${engine.title}" } ?: "所有引擎" }, enabled) {
+                    onFilterChange(filter.copy(engine = it))
+                }
+                if (tags) GalLibraryMenu(filter.tag, remember(choices) { listOf<String?>(null) + choices.tags },
+                    { it?.let { tag -> "标签 · $tag" } ?: "所有标签" }, enabled) {
+                    onFilterChange(filter.copy(tag = it))
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -750,7 +846,7 @@ internal fun GalLibraryRecordControls(
 
 @Composable
 private fun <T> GalLibraryMenu(selected: T, options: List<T>, label: (T) -> String, enabled: Boolean, onSelect: (T) -> Unit) {
-    GalChoiceMenu(label(selected), enabled = enabled) {
+    GalChoiceMenu(label(selected), enabled = enabled, restoreSelection = true) {
         for (option in options) add(ActionMenuEntry(label(option), selected = option == selected) { onSelect(option) })
     }
 }

@@ -560,6 +560,8 @@ data class AnimeScreenState(
     val libraryRestoreEpoch: Long = 0L,
     /** The term submitted for sourceResults, independent of the live editor and provider aliases. */
     val sourceSearchTerm: String = "",
+    /** The first shelf projection may still be sorting while the workspace is visible. */
+    val libraryLoaded: Boolean = false,
 ) {
     /** Display-only fallback. A search result, unbound preview, or catalogue from
      * another year/season must not supply a synopsis or an external work ID. */

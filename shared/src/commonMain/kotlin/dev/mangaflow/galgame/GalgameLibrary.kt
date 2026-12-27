@@ -587,8 +587,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         private set
     val unreadable: Boolean get() = loaded && items == null
 
-    suspend fun load() = writeLock.withLock {
-        if (loaded) return@withLock
+    suspend fun load() = readLibrary(retry = false)
+    suspend fun retryLoad() = readLibrary(retry = true)
+
+    private suspend fun readLibrary(retry: Boolean) = writeLock.withLock {
+        // A retry queued behind a completed read or an edit must never replace it.
+        if (loaded && (!retry || !unreadable)) return@withLock
         val (snapshot, failures) = withContext(Dispatchers.IO) {
             val rows = try {
                 readGames(prefs.getString("games", null))

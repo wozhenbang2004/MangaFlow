@@ -13,7 +13,7 @@ internal class GalSearchInput {
     private val selections = mutableStateMapOf<String, Pair<GalLibraryFilter, GalVersionSelection>>()
 
     fun selection(pane: String, filter: GalLibraryFilter) =
-        selections[pane]?.takeIf { it.first == filter }?.second
+        selections[pane]?.takeIf { it.first.sameScope(filter) }?.second
 
     fun select(pane: String, filter: GalLibraryFilter, target: GalVersionSelection) {
         selections[pane] = filter to target
@@ -44,7 +44,7 @@ internal class GalSearchInput {
         private set
     var refines by mutableStateOf<Any?>(null)
         private set
-    // Pane names contain only fixed destinations, dates, status tabs and layout.
+    // Pane names contain only fixed destinations, dates and status tabs.
     // Each slot owns one refinement, never a growing collection of tags or queries.
     private val panes = mutableMapOf<String, GalLocalPosition>()
     private val queries = mutableMapOf<String, GalLocalPosition>()
@@ -52,7 +52,7 @@ internal class GalSearchInput {
     fun position(pane: String, filter: GalLibraryFilter, query: Boolean, refined: Boolean): GalLocalPosition {
         val key = if (refined) "$pane:filtered" else pane
         val entries = if (query) queries else panes
-        return entries[key]?.takeIf { it.filter == filter } ?: GalLocalPosition(filter, query || refined)
+        return entries[key]?.takeIf { it.filter.sameScope(filter) } ?: GalLocalPosition(filter, query || refined)
     }
 
     fun retain(pane: String, query: Boolean, refined: Boolean, expected: Any, position: GalLocalPosition) {

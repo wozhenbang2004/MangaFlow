@@ -55,6 +55,7 @@ internal enum class GalShelfPage(val title: String) { RECENT("继续游戏"), LO
 internal fun GalRecentPanel(
     library: GalGameLibrary, checks: GalAppChecks, hidden: Set<String>, authorized: Boolean,
     enabled: Boolean, page: GalShelfPage, personalPicks: Boolean, catalog: List<GalCatalogGroup>,
+    retrying: Boolean, onRetry: () -> Unit,
     onPage: (GalShelfPage) -> Unit, onDismiss: () -> Unit, onLibrary: (() -> Unit)?,
     onCatalog: (GalCatalogGroup) -> Unit,
     onChoose: (GalGame, GalRunningSession?, Boolean) -> Unit,
@@ -68,7 +69,11 @@ internal fun GalRecentPanel(
             { onPage(pages[it]) }, Modifier.fillMaxWidth(), enabled = enabled)
         val items = library.items
         when {
-            library.unreadable -> Text("暂时无法读取游戏库，已有记录已保留。")
+            retrying -> GalLoadingLine("正在重新读取游戏库…")
+            library.unreadable -> {
+                Text("暂时无法读取游戏库，已有记录已保留。")
+                MotionTextButton(onClick = onRetry, enabled = enabled) { Text("重新读取游戏库") }
+            }
             items == null -> Text("正在读取本机记录…")
             page != GalShelfPage.PICKS -> key(page) {
                 GalRecentRows(items, library, checks, hidden, authorized, enabled, page == GalShelfPage.LOCAL, onChoose)
@@ -93,11 +98,17 @@ private fun GalRecentRows(
         }
     }
     // Immediately drop stale rows when visibility or the library changes, including during an IO restore.
-    var rows by remember(items, windows, hidden, authorized) { mutableStateOf<List<GalGame>?>(null) }
-    LaunchedEffect(items, windows, hidden, authorized) {
-        rows = withContext(Dispatchers.Default) { recentGames(items, windows, hidden, authorized, local) }
+    var rows by remember(items, windows, hidden, authorized) {
+        mutableStateOf<Pair<List<GalGame>, Map<String, String>>?>(null)
     }
-    val games = rows.orEmpty()
+    LaunchedEffect(items, windows, hidden, authorized) {
+        rows = withContext(Dispatchers.Default) {
+            val games = recentGames(items, windows, hidden, authorized, local)
+            games to galShelfLabels(games)
+        }
+    }
+    val games = rows?.first.orEmpty()
+    val names = rows?.second.orEmpty()
     var choice by remember { mutableStateOf<GalVersionSelection?>(null) }
     var shown by remember { mutableIntStateOf(10) }
     val selected = games.firstOrNull { choice?.matches(it) == true } ?: games.firstOrNull()
@@ -128,17 +139,14 @@ private fun GalRecentRows(
                     else -> library.lastPlayLabel(game)
                 }
                 val time = galActivityLabel(game, GalRecentScope.OPENED, compact = true, sessionSummary = session)
-                val build = game.androidVersionCode?.let { "版本号 $it" }
-                    ?: game.executable?.substringAfterLast('/')?.substringAfterLast('\\')
-                val caption = listOfNotNull(mode.label.takeIf { details },
-                    game.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title,
-                    resolveGalRunner(game).takeUnless { it == GalRunner.AUTO }?.title, build).joinToString(" · ")
+                val caption = listOfNotNull(names[game.id], mode.label.takeIf { details }, galLibraryLocationLabel(game),
+                    game.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title).joinToString(" · ")
                 val art = remember(game.cover, game.artwork) {
                     GalCoverState(GalCoverImages(game.cover, game.artwork), wide = false)
                 }
                 ResumeSpotlight(
                     modifier = Modifier.bringIntoViewRequester(reveal),
-                    title = game.title, kicker = caption, position = time ?: galLibraryLocationLabel(game),
+                    title = game.title, kicker = caption, position = time ?: "尚无确认打开记录",
                     action = if (details) "查看本机版本" else mode.title(game),
                     enabled = enabled && (mode.playable || details),
                     onResume = { onChoose(game, active, mode.playable) },
@@ -162,10 +170,10 @@ private fun GalRecentRows(
                         GalShelfJacket(game, Modifier.size(width = 40.dp, height = 52.dp))
                         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                             Text(game.title, style = MaterialTheme.typography.titleSmall, color = ink.onSurface,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
                             val activity = if (game.id in windows) "窗口运行中"
                                 else galActivityLabel(game, GalRecentScope.OPENED, compact = true)
-                            Text(listOfNotNull(activity, galLibraryLocationLabel(game)).joinToString(" · "),
+                            Text(listOfNotNull(names[game.id], galLibraryLocationLabel(game), activity).joinToString(" · "),
                                 style = MaterialTheme.typography.bodySmall, color = ink.onSurfaceVariant,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }

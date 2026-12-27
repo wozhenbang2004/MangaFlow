@@ -60,15 +60,11 @@ private class GalManagementIndex(games: List<GalGame>, visible: Set<String>, val
     // Group for display only. Never use title similarity to share launch settings or saves.
     val editionLabels = mutableMapOf<String, String>()
     val editions = buildList<ManagedGame> {
-        val links = GalWorkLinks()
-        val identified = local.filter { it.game.vndbId != null || it.game.bangumiId != null }
-        for (row in identified) links.observe(row.game.vndbId, row.game.bangumiId)
-        val groups = identified.groupBy { links.key(it.game.vndbId, it.game.bangumiId) ?: "vndb:${it.game.vndbId}" }
-        for (group in groups.values) {
-            if (group.size < 2) continue
-            group.forEachIndexed { index, row ->
-                editionLabels[row.game.id] = "同作版本 ${index + 1}/${group.size}"
-                add(row)
+        val byId = local.associateBy { it.game.id }
+        for (group in galLinkedEditions(local.map { it.game })) {
+            group.forEachIndexed { index, game ->
+                editionLabels[game.id] = "同作版本 ${index + 1}/${group.size}"
+                add(byId.getValue(game.id))
             }
         }
     }
@@ -214,7 +210,7 @@ internal fun GalLibraryManagement(
             if (section == GalManagementList.EDITIONS) game.onlineSource?.title else null,
             game.engine.takeUnless { it == GalEngine.UNKNOWN }?.title,
             if (row.needsSetup) "待配置" else row.runner.takeUnless { it == GalRunner.AUTO }?.title,
-            game.androidVersionCode?.let { "版本号 $it" } ?: game.executable?.substringAfterLast('/'),
+            game.androidVersionCode?.let { "版本号 $it" } ?: game.executable?.substringAfterLast('/')?.substringAfterLast('\\'),
             if (section == GalManagementList.WEEK) galTrackedTime(selected?.let { game.playDays[it.toString()] } ?: row.week)
             else if (game.autoSnapshotOnExit) "已开启自动备份" else if (game.saveFolderUri != null) "已关联存档" else null,
         ).joinToString(" · ")

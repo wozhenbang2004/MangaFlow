@@ -6,6 +6,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -32,6 +35,7 @@ import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.CollectionTabs
+import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.KeepSearchSceneStable
@@ -49,6 +53,7 @@ import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.readingTerms
 import dev.mangaflow.ui.screenFitSceneInsets
 import dev.mangaflow.ui.tryAttachedFocus
+import kotlinx.coroutines.ensureActive
 
 @Composable
 internal fun NovelPersonalPane(
@@ -67,6 +72,8 @@ internal fun NovelPersonalPane(
     library: NovelLibraryState,
     libraryReady: Boolean,
     shelfIndex: NovelShelfIndex?,
+    batch: NovelShelfBatch?,
+    onBatch: (NovelShelfBatch?) -> Unit,
     resumableBooks: Map<NovelBookKey, NovelCheckpoint>,
     downloads: Map<NovelChapterKey, NovelDownloadJob>,
     transfersLoading: Boolean,
@@ -123,27 +130,42 @@ internal fun NovelPersonalPane(
         }
     }
     KeepSearchSceneStable(active && query != null)
-    NovelPersonalLayout(active, query != null) { compactFind ->
-        if (!compactFind) NovelWorkspaceHeader(tab, onTab, navigation, navigationVisible = navigationVisible,
+    NovelPersonalLayout(active, query != null) { compactFind, smallTools ->
+        val foldTools = tab == NovelTab.SHELF && smallTools && (hasUpdates || importVisible)
+        val canCheck = active && !checking && libraryReady && !library.readUnavailable
+        if (!compactFind && batch == null) NovelWorkspaceHeader(tab, onTab, navigation, navigationVisible = navigationVisible,
             modifier = Modifier.motionInputGate(active),
-            toolsWidth = (if (importVisible) 44.dp else 0.dp) + when {
+            toolsWidth = (if (importVisible && !foldTools) 44.dp else 0.dp) + when {
                 tab != NovelTab.SHELF -> 0.dp
-                !hasUpdates -> 44.dp
+                !hasUpdates || foldTools -> 44.dp
                 else -> 88.dp
             },
             backdrop = backdrop, actions = {
-                if (importVisible) MotionIconButton(onClick = onImport, enabled = canImport, modifier = Modifier.size(44.dp),
+                if (importVisible && !foldTools) MotionIconButton(onClick = onImport, enabled = canImport, modifier = Modifier.size(44.dp),
                     tooltip = "从本机或网盘导入小说") {
                     Icon(Icons.Outlined.FileOpen, "从本机或网盘导入 TXT、EPUB")
                 }
-                if (tab == NovelTab.SHELF && hasUpdates) MotionIconButton(onClick = onCheckFollowing,
-                    enabled = active && !checking && libraryReady && !library.readUnavailable,
+                if (tab == NovelTab.SHELF && hasUpdates && !foldTools) MotionIconButton(onClick = onCheckFollowing,
+                    enabled = canCheck,
                     modifier = Modifier.size(44.dp), tooltip = "联网检查全部追更", glyphMotion = GlyphMotion.Rotate) {
                     Icon(Icons.Outlined.Refresh, if (checking) "正在检查追更" else "联网检查全部追更")
                 }
-                if (tab == NovelTab.SHELF) MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp),
-                    enabled = active, tooltip = "轻小说书架工具") {
-                    Icon(Icons.Outlined.MoreVert, "轻小说书架工具")
+                if (tab == NovelTab.SHELF) {
+                    val trigger = remember { FocusRequester() }
+                    var expanded by remember(foldTools, active) { mutableStateOf(false) }
+                    Box(Modifier.focusRequester(trigger)) {
+                        MotionIconButton(onClick = { if (foldTools) expanded = true else onOpenTools() },
+                            modifier = Modifier.size(44.dp), enabled = active, tooltip = "轻小说书架工具") {
+                            Icon(Icons.Outlined.MoreVert, "轻小说书架工具")
+                        }
+                        if (foldTools) NovelActionMenu(trigger, expanded, active, buildList {
+                            if (importVisible) add(ActionMenuEntry("从本机或网盘导入", canImport,
+                                icon = Icons.Outlined.FileOpen, onClick = onImport))
+                            if (hasUpdates) add(ActionMenuEntry(if (checking) "正在检查追更" else "联网检查全部追更",
+                                canCheck, icon = Icons.Outlined.Refresh, onClick = onCheckFollowing))
+                            add(ActionMenuEntry("统计、同步与账号", onClick = onOpenTools))
+                        }, { expanded = false }, backdrop = backdrop)
+                    }
                 }
             }, searchAction = {
                 val searchLabel = if (query == null) "查找${tab.label}" else "关闭查找"
@@ -156,7 +178,7 @@ internal fun NovelPersonalPane(
         // The field can leave composition while a single book owns search. A
         // restored collection query must not replay its original focus request.
         var appliedFocus by rememberSaveable { mutableIntStateOf(0) }
-        if (query != null) key(historyBook) {
+        if (query != null && batch == null) key(historyBook) {
             val requester = remember { FocusRequester() }
             val canFocus = active && LocalWindowInfo.current.isWindowFocused
             LaunchedEffect(focusRequest, canFocus) {
@@ -174,9 +196,9 @@ internal fun NovelPersonalPane(
             Row(Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset),
                 verticalAlignment = Alignment.CenterVertically) {
                 ReadingQueryField(query, { onQuery(it) }, when {
-                    historyBook != null -> "查找本书的章节或书签"
+                    historyBook != null -> "查找本书的卷章或书签"
                     compactFind -> "查找${tab.label}中的作品"
-                    tab == NovelTab.SHELF -> "查找书名、别名、作者或续读章节"
+                    tab == NovelTab.SHELF -> "查找书名、别名、作者或续读卷章"
                     else -> "查找书名、别名、作者、来源或章节"
                 }, requester, Modifier.weight(1f), active)
                 if (compactFind) MotionIconButton(clear, Modifier.size(44.dp), enabled = active, tooltip = "关闭查找") {
@@ -184,7 +206,7 @@ internal fun NovelPersonalPane(
                 }
             }
         }
-        if ((tab == NovelTab.SHELF || tab == NovelTab.DOWNLOADS) && (!compactFind || imports.busy)) {
+        if (batch == null && (tab == NovelTab.SHELF || tab == NovelTab.DOWNLOADS) && (!compactFind || imports.busy)) {
             NovelImportStrip(imports, active, library, onOpenBook,
                 Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset))
         }
@@ -192,11 +214,11 @@ internal fun NovelPersonalPane(
         Box(Modifier.weight(1f).widthIn(max = contentLimit).fillMaxWidth().mangaHazeSource(backdrop)
             .sceneArrival(arrival, 2), contentAlignment = Alignment.Center) {
             if (!libraryReady || tab == NovelTab.SHELF && shelfIndex == null) QuietLoading("正在读取轻小说记录")
-            else if (library.readUnavailable) EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
+            else if (library.readUnavailable) NovelCollectionEmpty("小说记录读取失败", "本机保存的记录保留在原处。")
             else content.SaveableStateProvider(tab.name) {
                 when {
                     tab == NovelTab.SHELF && shelfIndex != null ->
-                        NovelShelf(library, shelfIndex, resumableBooks, following, localSourceId,
+                        NovelShelf(library, shelfIndex, resumableBooks, following, localSourceId, batch, onBatch,
                             sourceLabel, terms, inset, backdrop, active, clear, onImport, canImport,
                             imports.revision.takeUnless { imports.running },
                             onOpenBook, onResume, onRetryFollowing, onRepairLocal.takeIf { canImport }, onDiscover)
@@ -216,12 +238,14 @@ internal fun NovelPersonalPane(
 
 @Composable
 private fun NovelPersonalLayout(
-    active: Boolean, finding: Boolean, content: @Composable ColumnScope.(compact: Boolean) -> Unit,
+    active: Boolean, finding: Boolean, content: @Composable ColumnScope.(compact: Boolean, smallTools: Boolean) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(screenFitSceneInsets()).imePadding()
         .dismissSearchKeyboardOnScroll(active && finding)) {
-        val compact = finding && maxHeight < 408.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) { content(compact) }
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val compact = finding && maxHeight < 408.dp * scale
+        val smallTools = maxWidth < 286.dp || maxHeight < 456.dp * scale && maxWidth < 380.dp * scale
+        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) { content(compact, smallTools) }
     }
 }
 
@@ -267,7 +291,98 @@ internal fun NovelBook.searchFields(source: String, chapter: NovelChapter? = nul
 internal fun NovelCheckpoint.chapterPosition(): String =
     if (chapter.title.isBlank()) paragraphPosition() else chapter.title + " · " + paragraphPosition()
 
+// Focus, scroll and the history split pane belong to this edition, even when
+// a provider has reused a public book id for a different remote work.
+internal fun NovelBook.collectionRowKey() = "${remoteUuid.length}:$remoteUuid${key.homeResumeKey()}"
+
+/** A native volume id is opaque. Only use a locally verified directory name,
+ * never a guessed ordinal or the title from another edition of the same work. */
+internal class NovelVolumeLabels(private val files: Map<NovelReadingLocation, NovelDownload>) {
+    fun title(point: NovelCheckpoint): String? =
+        files[point.location]?.takeIf { it.matches(point) }?.order?.volumeTitle?.takeIf(String::isNotBlank)
+
+    fun title(mark: NovelBookmark): String? = files[mark.location]?.takeIf {
+        it.chapter.locator == mark.chapter.locator && it.book.sameReadingEdition(mark.book)
+    }?.order?.volumeTitle?.takeIf(String::isNotBlank)
+}
+
+@Composable
+internal fun rememberNovelVolumeLabels(files: List<NovelDownload>): NovelVolumeLabels? =
+    rememberNovelProjection(files.size, files) { worker ->
+        NovelVolumeLabels(buildMap {
+            for ((index, file) in files.withIndex()) {
+                if (index % 128 == 0) worker?.ensureActive()
+                if (!file.order?.volumeTitle.isNullOrBlank()) put(file.location, file)
+            }
+        })
+    }
+
+internal fun NovelChapter.withVolume(volume: String?): String {
+    val name = volume?.takeIf(String::isNotBlank) ?: return title
+    return when {
+        title.startsWith(name) -> title
+        title.isBlank() -> name
+        else -> "$name · $title"
+    }
+}
+
+@Composable
+internal fun visibleNovelRow(list: LazyListState, key: String) = remember(list, key) {
+    derivedStateOf(structuralEqualityPolicy()) {
+        val visible = list.layoutInfo.visibleItemsInfo
+        visible.isEmpty() || visible.any { it.key == key }
+    }
+}.value
+
+/** A return request lives with its scroll state. Only a newly mounted list
+ * consumes it, so a menu opening or a background refresh cannot steal focus. */
+internal class NovelReturnTarget(var key: String? = null)
+
+internal class NovelReturnFocus(
+    private val target: NovelReturnTarget, private val keyboard: () -> Boolean,
+) {
+    val returning = target.key
+    val requester = FocusRequester()
+
+    fun launch(key: String) { target.key = key.takeIf { keyboard() } }
+    fun modifier(key: String): Modifier =
+        if (returning == key) Modifier.focusRequester(requester) else Modifier
+}
+
+@Composable
+internal fun rememberNovelReturnFocus(
+    target: NovelReturnTarget, active: Boolean, ready: Boolean, locate: suspend (String) -> Unit,
+): NovelReturnFocus {
+    val keyboard = rememberKeyboardNavigation()
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val focus = remember(target, keyboard) { NovelReturnFocus(target, keyboard) }
+    val currentLocate by rememberUpdatedState(locate)
+    LaunchedEffect(focus, active, ready, windowFocused) {
+        val key = focus.returning ?: return@LaunchedEffect
+        if (!active || !ready || !windowFocused || key != target.key) return@LaunchedEffect
+        withFrameNanos { }
+        if (keyboard() && key == target.key) {
+            currentLocate(key)
+            withFrameNanos { }
+            if (keyboard() && key == target.key) focus.requester.tryAttachedFocus()
+        }
+        if (target.key == key) target.key = null
+    }
+    return focus
+}
+
 @Composable
 internal fun NovelNoMatches(onClear: () -> Unit) {
-    EmptyMessage("没有匹配的记录", "换个关键词，或回到原来的列表。", "清除查找", onClear)
+    NovelCollectionEmpty("没有匹配的记录", "换个关键词，或回到原来的列表。", "清除查找", onClear)
+}
+
+/** The empty state replaces the list. Large text and a visible IME must not
+ * keep a recovery action below the bottom of a short viewport. */
+@Composable
+internal fun NovelCollectionEmpty(
+    title: String, detail: String, action: String? = null, onAction: () -> Unit = {},
+) {
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+        EmptyMessage(title, detail, action, onAction)
+    }
 }
