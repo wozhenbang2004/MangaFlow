@@ -204,6 +204,15 @@ internal class NovelSearchAnchor(var key: String? = null, var offset: Int = 0, v
 internal class NovelSearchPositions {
     private data class Visit(val term: String, val sources: Set<String>, val filter: NovelBrowseFilter)
     private val recent = linkedMapOf<Visit, NovelSearchAnchor>()
+    // Unlike the user's own query history, source suggestions expire with
+    // the routes and login generations that produced them.
+    var discovery by mutableStateOf(emptyList<Pair<String, String>>())
+        private set
+
+    fun capture(groups: List<List<NovelBook>>) {
+        discovery = groups.asSequence().take(40).flatten().take(80)
+            .map { it.sourceId to it.title.trim() }.toList()
+    }
 
     fun position(term: String, sources: Set<String>, filter: NovelBrowseFilter): NovelSearchAnchor {
         val visit = Visit(term, sources, filter)
@@ -313,8 +322,6 @@ internal fun NovelWorkspaceHeader(
 internal class NovelSearchHistory(initial: List<String> = emptyList()) {
     var recents by mutableStateOf(initial)
         private set
-    var discovery by mutableStateOf(emptyList<Pair<String, String>>())
-        private set
 
     fun record(value: String) {
         val term = value.trim()
@@ -325,12 +332,7 @@ internal class NovelSearchHistory(initial: List<String> = emptyList()) {
     fun clear() { recents = emptyList() }
     fun remove(term: String) { recents = recents.filterNot { it.equals(term.trim(), ignoreCase = true) } }
 
-    fun capture(groups: List<List<NovelBook>>) {
-        discovery = groups.asSequence().take(40).flatten().take(80)
-            .map { it.sourceId to it.title.trim() }.toList()
-    }
-
-    fun suggest(term: String, selected: Set<String>): List<String> {
+    fun suggest(term: String, selected: Set<String>, discovery: List<Pair<String, String>>): List<String> {
         val recent = if (term.isBlank()) emptySequence() else recents.asSequence().filter { it.contains(term, true) }
         val local = discovery.asSequence().filter { selected.isEmpty() || it.first in selected }
             .map { it.second }.filter { it.contains(term, true) }
@@ -439,16 +441,16 @@ internal fun NovelBrowsePane(
         mutableStateOf<NovelBookKey?>(null)
     }
     val editionGroup = remember(editionOwner, state.groups) {
-        editionOwner?.let { key -> state.groups.firstOrNull { it.size > 1 && it.first().key == key } }
+        editionOwner?.let { key -> state.groups.editionOptions(key) }
     }
     val blocked = sourcesOpen || filterOpen || editionGroup != null
     LaunchedEffect(active) { if (!active) filterOpen = false }
     LaunchedEffect(editionGroup == null, active) {
         if (editionGroup == null || !active) editionOwner = null
     }
-    LaunchedEffect(tab, active, searchActive, readingShelf, resultQuery, state.groups) {
+    LaunchedEffect(tab, active, searchActive, readingShelf, resultQuery, state.groups, state.pending.isEmpty(), searchPositions) {
         if (active && !readingShelf && tab == NovelTab.DISCOVER && !searchActive && resultQuery.isBlank() &&
-            (state.groups.isNotEmpty() || state.pending.isEmpty())) searchHistory.capture(state.groups)
+            (state.groups.isNotEmpty() || state.pending.isEmpty())) searchPositions.capture(state.groups)
     }
     val selectedUnavailable = selectedSources.isNotEmpty() &&
         sourceOptions.none { it.available && it.id in selectedSources }
@@ -485,7 +487,7 @@ internal fun NovelBrowsePane(
     }
     val selectedBook = chosenSearchBook ?: anchor?.selection
     val live = NovelBrowseScene(visit, term, selectedSources, readingShelf, view, selectedBook)
-    val scene = if (editing) remember(tab, navigationRequest) { live } else live
+    val scene = if (editing) remember(tab, navigationRequest, searchPositions) { live } else live
     val hasShelves = tab == NovelTab.DISCOVER && !scene.searching
     // Keep recent filtered visits independent of both search surfaces and of each other.
     val recentVisits = rememberSaveable { arrayListOf<String>() }
@@ -542,7 +544,7 @@ internal fun NovelBrowsePane(
     }
     val acceptsResult = active && !blocked && term == resultQuery.trim()
     val chooseEdition: (NovelBook) -> Unit = { book ->
-        if (acceptsResult && !readingShelf && state.groups.any { it.size > 1 && it.first().key == book.key }) {
+        if (acceptsResult && !readingShelf && state.groups.editionOptions(book.key) != null) {
             if (!desktop) releaseInput()
             editionOwner = book.key
         }
@@ -765,8 +767,8 @@ internal fun NovelBrowsePane(
                     // Keep suggestions and the submit target mounted during debounce and
                     // initial network waits. The source row already reports real progress.
                     if (!showingResults || state.groups.isEmpty() && (state.pending.isNotEmpty() || state.grouping)) {
-                        val suggestions = remember(searchHistory.discovery, searchHistory.recents, searchSources, term) {
-                            searchHistory.suggest(term, searchSources)
+                        val suggestions = remember(searchPositions.discovery, searchHistory.recents, searchSources, term) {
+                            searchHistory.suggest(term, searchSources, searchPositions.discovery)
                         }
                         val draftFocus = LocalDesktopSearchFocus.current
                         key(term) {
@@ -995,6 +997,9 @@ private class NovelReturnPosition(var edition: String = "", var top: Int = 0, va
 
 private data class NovelResultRow(val index: Int, val key: String)
 
+private fun List<List<NovelBook>>.editionOptions(key: NovelBookKey) =
+    getOrNull(novelRowOf(key))?.takeIf { it.size > 1 && it.first().key == key }
+
 /** A late source may move an edition under a different title card. Resolve by its
  * length-prefixed native identity. Never fall back to a title or an old row number. */
 private fun List<List<NovelBook>>.locateEdition(edition: String?): NovelResultRow? {
@@ -1006,7 +1011,7 @@ private fun List<List<NovelBook>>.locateEdition(edition: String?): NovelResultRo
     if (size !in 1 until (edition.length - start)) return null
     val source = edition.substring(start, start + size)
     val id = edition.substring(start + size)
-    val index = indexOfFirst { group -> group.any { it.sourceId == source && it.id == id } }
+    val index = novelRowOf(NovelBookKey(source, id))
     return if (index < 0) null else NovelResultRow(index, novelResultKey(this[index].first()))
 }
 
@@ -1215,6 +1220,7 @@ private fun NovelBrowseResults(
     }
     if (searching || ranked || columns == 1) {
         val list = if (initialLoad) remember { LazyGridState() } else savedList
+        val covers = remember(list) { NovelCoverWindow(list) }
         val phoneSearch = searching && platformKind == PlatformKind.ANDROID
         val heading = when {
             searching || readingShelf -> null
@@ -1335,6 +1341,7 @@ private fun NovelBrowseResults(
                 gridItemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }, span = leadSpan,
                     contentType = { index, _ -> if (readingShelf && index == 0) "novel-resume" else "novel-result" }) { index, group ->
                     val book = group.first()
+                    val loadCover = panelActive && covers.includes(index + leading)
                     val reason = picks.firstOrNull { it.index == index }?.reason
                     val rowKey = novelResultKey(book)
                     fun retain() = returned.capture(list, rowKey, keyboardInput())
@@ -1365,7 +1372,7 @@ private fun NovelBrowseResults(
                     } else Modifier
                     if (readingShelf && index == 0 && resume != null && resume.book.key == book.key) {
                         NovelResumeSpotlight(book, resume, names[book.sourceId] ?: book.sourceId,
-                            panelActive, open, launch, targetModifier.sceneArrival(arrival, 2))
+                            panelActive, open, launch, targetModifier.sceneArrival(arrival, 2), loadCover = loadCover)
                         return@gridItemsIndexed
                     }
                     val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
@@ -1388,7 +1395,7 @@ private fun NovelBrowseResults(
                             .padding(vertical = 4.dp)
                         val cover: @Composable () -> Unit = {
                             NovelCover(book, Modifier.size(coverWidth, coverWidth * 1.5f).mangaCoverCard(8.dp, 4.dp),
-                                miniature = !roomy, canRetry = panelActive && roomy)
+                                miniature = !roomy, canRetry = panelActive && roomy, load = loadCover)
                         }
                         val actions: @Composable () -> Unit = {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1485,21 +1492,21 @@ private fun NovelBrowseResults(
         }
         val leading = (if (showStage) 1 else 0) + (if (heading != null) 1 else 0)
         val stageFocus = remember { FocusRequester() }
-        val liveGroups by rememberUpdatedState(groups)
+        val liveStage by rememberUpdatedState(stageGroups)
         val grid = if (initialLoad) remember { LazyGridState() } else savedGrid
+        val covers = remember(grid) { NovelCoverWindow(grid) }
         val stageInView by remember(grid) {
             derivedStateOf { grid.layoutInfo.visibleItemsInfo.any { it.key == StageKey } }
         }
         val gridTargets = remember(grid) { mutableMapOf<String, FocusRequester>() }
-        val destination = remember(groups, returnFocus) { groups.locateEdition(returnFocus)?.key }
-        val onStage = destination != null && stageGroups.any { novelResultKey(it.first()) == destination }
+        val targetRow = remember(groups, returnFocus) { groups.locateEdition(returnFocus) }
+        val destination = targetRow?.key
+        val onStage = targetRow != null && targetRow.index in stageIndices
         if (!ranking && onStage && selectedKey != destination) SideEffect { selectedKey = destination }
         val index = when {
-            destination == null || ranking -> -1
+            targetRow == null || ranking -> -1
             onStage -> 0
-            else -> wall.indexOfFirst { novelResultKey(it.first()) == destination }.let {
-                if (it < 0) -1 else it + leading
-            }
+            else -> targetRow.index - stageIndices.count { it < targetRow.index } + leading
         }
         RestoreNovelPosition(grid, returned, returnFocus, if (onStage) StageKey else destination, index,
             waiting || ranking, windowFocused, onReturnFocusHandled) {
@@ -1547,7 +1554,7 @@ private fun NovelBrowseResults(
                         returned.capture(grid, id, keyboardInput(), StageKey)
                         onResume(book, point)
                     }, onOpen = { selected ->
-                        liveGroups.firstOrNull { novelResultKey(it.first()) == selected }?.let {
+                        liveStage.firstOrNull { novelResultKey(it.first()) == selected }?.let {
                             rememberStage(selected)
                             returned.capture(grid, selected, keyboardInput(), StageKey)
                             onOpen(it)
@@ -1567,6 +1574,7 @@ private fun NovelBrowseResults(
             gridItemsIndexed(wall, key = { _, group -> novelResultKey(group.first()) }, span = leadSpan,
                 contentType = { index, _ -> if (readingShelf && index == 0) "novel-resume" else "novel-book" }) { index, group ->
                 val book = group.first()
+                val loadCover = panelActive && covers.includes(index + leading)
                 val rowKey = novelResultKey(book)
                 val targetModifier = if (desktop || destination == rowKey) {
                     val target = remember(rowKey) { FocusRequester() }
@@ -1581,7 +1589,7 @@ private fun NovelBrowseResults(
                 if (readingShelf && index == 0 && point != null && point.book.key == book.key) {
                     NovelResumeSpotlight(book, point, names[book.sourceId] ?: book.sourceId,
                         panelActive, { retain(); onOpen(group) }, { retain(); onResume(book, it) },
-                        Modifier.padding(bottom = afterCard).then(targetModifier).sceneArrival(arrival, 2))
+                        Modifier.padding(bottom = afterCard).then(targetModifier).sceneArrival(arrival, 2), loadCover = loadCover)
                     return@gridItemsIndexed
                 }
                 val alternate = point.versionLabel(group, names)
@@ -1609,7 +1617,7 @@ private fun NovelBrowseResults(
                     modifier = Modifier.padding(bottom = afterCard).then(targetModifier)
                         .sceneArrival(if (index < columns * 3) arrival else null, (if (showStage) 5 else 3) + index / columns),
                     resumeSource = alternate, accent = latest && note != null, action = change,
-                    chooseBeforeResume = confirmVersion,
+                    chooseBeforeResume = confirmVersion, loadCover = loadCover,
                     save = reading?.saveAction(book, names[book.sourceId] ?: book.sourceId),
                 )
             }

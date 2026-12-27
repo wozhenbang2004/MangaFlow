@@ -433,7 +433,7 @@ fun DiscoverScreen(
         )
     }
     CompositionLocalProvider(LocalMetricSourceFan provides sourceFan,
-        LocalBrowseWarmupEnabled provides unobscured) {
+        LocalBrowseWarmupEnabled provides (unobscured && !adultProfile)) {
     Box(Modifier.fillMaxSize().mangaHazeSource(searchBackdrop)
         .background(if (backgroundInParent) Color.Transparent else MaterialTheme.colorScheme.background)
         .motionInputGate(active && !searchExpanded)) {
@@ -679,7 +679,6 @@ internal fun DiscoverySearchResults(
             if (scrolling) followStart = false
         }
     }
-    val resultKeys = remember(search.items) { search.items.map(Manga::id) }
     val merging = search.loading || search.refreshing || search.loadingMore ||
         search.emptySearchRecheckPending || search.searchSources.values.any { it.loading }
     LaunchedEffect(reveal, contentActive, search.items, search.sourceMatches, merging) {
@@ -728,7 +727,7 @@ internal fun DiscoverySearchResults(
     val canFocusResults = contentActive && showResults && search.items.isNotEmpty()
     // Freeze the first batch's order while the remaining providers merge their results.
     val resultClock = rememberSceneArrival(searchKey, canFocusResults && !returningToResults)
-    val firstResults = remember(searchKey, resultKeys.isNotEmpty()) { resultKeys.take(10) }
+    val firstResults = remember(searchKey, search.items.isNotEmpty()) { search.items.take(10).map(Manga::id) }
     if (searchFocus != null && rowTargets != null && canFocusResults) DisposableEffect(searchFocus, retainedResults) {
         val enter: () -> Boolean = {
             position.visit = null
@@ -799,8 +798,8 @@ internal fun DiscoverySearchResults(
         translationY = 4.dp.toPx() * awaitingInk.value
     }
     var firstBatch by remember(searchKey) { mutableStateOf<Set<String>?>(null) }
-    if (desktopSearch && federated && resultKeys.isNotEmpty() && firstBatch == null) {
-        SideEffect { firstBatch = resultKeys.toSet() }
+    if (desktopSearch && federated && search.items.isNotEmpty() && firstBatch == null) {
+        SideEffect { firstBatch = search.items.mapTo(hashSetOf(), Manga::id) }
     }
     val animateMatches = desktopMotion && federated && followStart && firstBatch != null && !retainedResults.isScrollInProgress
     // A failed refresh can leave a perfectly usable cached count on screen.
@@ -814,7 +813,6 @@ internal fun DiscoverySearchResults(
     val showSourceSummary = federated && search.searchSources.isNotEmpty() && sourceControls == null
     val showSummary = showSourceSummary ||
         (showResults && (desktopSearch || search.items.isNotEmpty())) || showCacheStatus
-    BrowseCoverWarmup(search.items, repository, contentActive && showResults, retainedResults, columns = 2)
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val searchTail = if (desktopSearch && !adultProfile) remember(search.items) { browsePageTail(search.items, Manga::id) }
         else emptyMap()
@@ -827,7 +825,7 @@ internal fun DiscoverySearchResults(
             else !retainedResults.lastScrolledBackward && (retainedResults.lastScrolledForward || !retainedResults.canScrollForward) &&
                 info.nearBrowsePage(searchTail) { it == "search-result" }
         }, onMore = onMore)
-    CompositionLocalProvider(LocalBrowseWarmupEnabled provides contentActive) {
+    CompositionLocalProvider(LocalBrowseWarmupEnabled provides (contentActive && !adultProfile)) {
     BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = maxHeight)) {
         val desktopPair = desktopMainContent && !adultProfile &&
             mediaSearchFitsTwoColumns(maxWidth, this.maxHeight, fontScale)
@@ -838,6 +836,8 @@ internal fun DiscoverySearchResults(
         val gutter = 16.dp
         val minTileWidth = 82.dp + 228.dp * fontScale
         val paired = desktopPair || (tagPanel && maxWidth - scrollbarRoom >= minTileWidth * 2 + gutter)
+        BrowseCoverWarmup(search.items, repository, contentActive && showResults && !adultProfile,
+            retainedResults, columns = if (paired) 2 else 1)
         val inlineSummary = tagPanel && showSummary && search.selectedTags.isNotEmpty() &&
             maxWidth >= 524.dp * fontScale
         val fullRowActions = phoneSearch && maxWidth < 180.dp + 100.dp * fontScale
@@ -1549,7 +1549,7 @@ private fun DiscoveryPane(
             displayedBooks.filterNot { (it.sourceId to it.id) in promoted }
         }
     }
-    BrowseCoverWarmup(catalogue, repository, active, grid, visibleColumns)
+    BrowseCoverWarmup(catalogue, repository, active && !layoutPresent && !adultProfile, grid, visibleColumns)
     val preferredWidth = when {
         indexed -> maxWidth
         ranking || desktop && columns == 1 -> MangaLayout.ListWidth

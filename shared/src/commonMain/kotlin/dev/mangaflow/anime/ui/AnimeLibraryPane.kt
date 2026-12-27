@@ -518,6 +518,11 @@ internal fun AnimeLibrary(
                         else rememberLazyListState()
                     // A one-row loading state must not clamp the restored result position.
                     val position = if (matches == null) remember { LazyListState() } else savedPosition
+                    val artwork = rememberDiscoveryArtwork(contentActive, position)
+                    fun recordKey(entry: AnimeLibraryEntry): String {
+                        val id = entry.subject.id
+                        return if (perEpisode) "episode:${id.length}:$id:${entry.resume?.episodeId}" else "work:$id"
+                    }
                     if (term.isNotEmpty()) {
                         var previousTerm by rememberSaveable { mutableStateOf(term) }
                         LaunchedEffect(term) {
@@ -543,6 +548,7 @@ internal fun AnimeLibrary(
                                     modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
                                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null),
                                     featured = !split, active = contentActive, rowWidth = rowWidth,
+                                    loadArtwork = artwork.shows(continuation.subject.id),
                                     previewSelected = if (split) preview?.subject?.id == continuation.subject.id else null,
                                     onManage = { selectedEpisode = null; entryPresent = true; selectedId = continuation.subject.id })
                             }
@@ -605,10 +611,7 @@ internal fun AnimeLibrary(
                             if (showingHistory) item(key = "date:$date", contentType = "date") {
                                 PhoneHistoryDate(readingHistoryDay(date, today), records.size, if (perEpisode) "集" else "部")
                             }
-                            items(records, key = { entry ->
-                                val id = entry.subject.id
-                                if (perEpisode) "episode:${id.length}:$id:${entry.resume?.episodeId}" else "work:$id"
-                            }, contentType = { "library-work" }) { entry ->
+                            items(records, key = ::recordKey, contentType = { "library-work" }) { entry ->
                                 val record = entry.resume
                                 val historyRecord = record?.takeIf { showingHistory }
                                 val historyPlayback = historyRecord?.let {
@@ -654,6 +657,7 @@ internal fun AnimeLibrary(
                                             selectedId = entry.subject.id
                                         },
                                         showRatings = !showingHistory && !split, active = contentActive, historyPlayback = historyPlayback,
+                                        loadArtwork = artwork.shows(recordKey(entry)),
                                         rowWidth = rowWidth,
                                         historySource = historyRecord?.let { queue.source(entry.subject.id, it, state) },
                                         hiddenResume = historyRecord != null && history.owners[entry.subject.id]?.resume == historyRecord &&
@@ -753,6 +757,7 @@ internal fun AnimeLibraryWorkRow(
     hiddenResume: Boolean = false,
     historySource: String? = null,
     rowWidth: Dp = MangaLayout.ListWidth,
+    loadArtwork: Boolean = true,
 ) {
     val colors = MaterialTheme.colorScheme
     val resume = entry.resume
@@ -820,7 +825,7 @@ internal fun AnimeLibraryWorkRow(
                 // Only the lead poster supplies pixels to its own play lens.
                 val artwork = rememberHazeState()
                 Box(Modifier.size(70.dp, 105.dp), contentAlignment = Alignment.BottomEnd) {
-                    AnimePoster(entry, Modifier.fillMaxSize().mangaHazeSource(artwork))
+                    AnimePoster(entry, Modifier.fillMaxSize().mangaHazeSource(artwork), loadArtwork = loadArtwork)
                     LiquidGlassSurface(artwork, Modifier.padding(4.dp).size(28.dp),
                         cornerRadius = 14.dp, role = GlassSurfaceRole.ARTWORK,
                         trackPointer = true, elevation = 0.dp, preferSource = true,
@@ -828,7 +833,7 @@ internal fun AnimeLibraryWorkRow(
                         Icon(Icons.Outlined.PlayArrow, null, Modifier.align(Alignment.Center).size(19.dp))
                     }
                 }
-            } else if (includePoster) AnimePoster(entry, Modifier.size(50.dp, 75.dp))
+            } else if (includePoster) AnimePoster(entry, Modifier.size(50.dp, 75.dp), loadArtwork = loadArtwork)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 if (featured) Text(actionLabel, style = MaterialTheme.typography.labelMedium,
                     color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -852,7 +857,7 @@ internal fun AnimeLibraryWorkRow(
                 else if (!historySource.isNullOrBlank()) AnimeQuietLabel(historySource)
                 if (extra.isNotBlank() && !featured && historyPlayback == null) Text(extra, style = MaterialTheme.typography.labelSmall,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (showRatings) AnimeSubjectRatings(entry.subject, enabled = active)
+                if (showRatings) AnimeSubjectRatings(entry.subject, enabled = active && loadArtwork)
             }
         }
         val actions: @Composable () -> Unit = {

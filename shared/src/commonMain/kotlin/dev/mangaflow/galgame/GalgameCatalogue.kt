@@ -165,11 +165,10 @@ internal class GalCatalogResults(
 @Composable
 internal fun rememberGalCatalogue(
     context: PlatformContext, catalogueScope: GalSearchSession, range: GalCatalogScope,
-    sourceList: List<GalSource>, queryText: String, drafting: Boolean, active: Boolean,
+    sourceList: List<GalSource>, queryText: String, drafting: Boolean, active: Boolean, project: Boolean,
     recents: List<String>, highlightsBySource: Map<GalSource, List<GalOnlineGame>>,
 ): GalCatalogResults {
     val memory = catalogueScope.catalogue
-    val offline = rememberGalOffline(context)
     val currentRange by rememberUpdatedState(range)
     val visible by rememberUpdatedState(active && !drafting)
     var browseHistory by memory.history
@@ -182,8 +181,17 @@ internal fun rememberGalCatalogue(
     val routing by DownloadRoutingStore.get(context).state.collectAsState()
     val revisions = remember(routing, range.enabled) { range.enabled.associateWith { it.routeRevision() } }
     LaunchedEffect(catalogueScope, revisions) {
-        browseHistory = browseHistory.mapValues { (_, batch) -> batch.retain(revisions) }
+        if (browseHistory.values.any { batch -> batch.routes.any { revisions[it.key] != it.value } }) {
+            browseHistory = browseHistory.mapValues { (_, batch) -> batch.retain(revisions) }
+        }
     }
+    // Local tabs need neither online groups nor a connectivity collector. Keep the owner
+    // and route invalidation above alive until the actual workspace is released.
+    if (!project) return remember {
+        GalCatalogResults(emptyList(), emptyList(), emptyMap(), emptySet(), emptySet(), emptyList(),
+            offline = false, retry = { _, _ -> }, forget = {})
+    }
+    val offline = rememberGalOffline(context)
     // Requests are per provider, independent of the other visible filters. Switching between all,
     // a category and a single site keeps completed results and in-flight work for intersecting sites.
     val batch = browseHistory[queryText]?.retain(revisions) ?: GalBrowseBatch()
@@ -195,12 +203,14 @@ internal fun rememberGalCatalogue(
     }
     var retries by remember(catalogueScope, queryText) { mutableStateOf(emptyMap<GalSource, Int>()) }
     fun publishBatch(next: GalBrowseBatch) {
-        val history = (browseHistory - queryText).toMutableMap()
+        val history = browseHistory.toMutableMap()
+        history.remove(queryText)
         if (history.size >= GAL_BROWSE_HISTORY) {
             // The blank-query catalogue remains available on back even after many searches.
             history.keys.firstOrNull(String::isNotEmpty)?.let { history.remove(it) }
         }
-        browseHistory = history + (queryText to next)
+        history[queryText] = next
+        browseHistory = history
     }
     val slow = mutableSetOf<GalSource>()
     if (active && !drafting) for (provider in sourceList) key(provider) {
@@ -323,6 +333,7 @@ internal fun rememberGalCatalogue(
 }
 
 internal data class GalCatalogCard(
+    val group: GalCatalogGroup,
     val game: GalGame,
     val images: GalCoverImages,
     val editions: Int,
@@ -343,19 +354,35 @@ internal enum class GalDiscoveryFilter(val title: String) {
     }
 }
 
-internal class GalCatalogCards(private val cards: List<GalCatalogCard>) {
-    val games = cards.map(GalCatalogCard::game)
-    val byId = cards.associateBy { it.game.id }
-
-    fun count(filter: GalDiscoveryFilter) = if (filter == GalDiscoveryFilter.ALL) games.size
-        else cards.count(filter::accepts)
+internal class GalCatalogCards(
+    groups: List<GalCatalogGroup>, previous: Map<String, GalCatalogCard>, lookup: GalGameLibrary.DiscoveryLookup,
+    hidden: Set<String>, authorized: Boolean,
+) {
+    // One ordered index owns both the rendered card and the exact provider group for
+    // its callbacks. A late merge must replace the group even when the title is unchanged.
+    val byId: Map<String, GalCatalogCard> = buildMap(groups.size) {
+        for (group in groups) {
+            val old = previous[group.id]
+            put(group.id, if (old != null && old.group == group) old else group.card(lookup, hidden, authorized))
+        }
+    }
+    val games = byId.values.map(GalCatalogCard::game)
+    // Only an opened filter menu needs the complete distribution.
+    private val counts by lazy {
+        val totals = IntArray(GalDiscoveryFilter.entries.size)
+        for (card in byId.values) for (filter in GalDiscoveryFilter.entries) {
+            if (filter.accepts(card)) totals[filter.ordinal]++
+        }
+        totals
+    }
+    fun count(filter: GalDiscoveryFilter) = if (filter == GalDiscoveryFilter.ALL) games.size else counts[filter.ordinal]
 
     fun select(filter: GalDiscoveryFilter): List<GalGame> = if (filter == GalDiscoveryFilter.ALL) games
-        else cards.mapNotNull { if (filter.accepts(it)) it.game else null }
+        else byId.values.mapNotNull { if (filter.accepts(it)) it.game else null }
 }
 
 private class GalCardCache {
-    var previous = emptyMap<String, Pair<GalCatalogGroup, GalCatalogCard>>()
+    var previous = emptyMap<String, GalCatalogCard>()
 }
 
 private fun GalCatalogGroup.card(
@@ -377,7 +404,7 @@ private fun GalCatalogGroup.card(
         origins.any { lookup.entry(it)?.let { entry -> entry in records && entry.favorite } == true }
     val game = stageGame(images, favorite)
     val providers = if (origins.size == 1) 1 else origins.distinctBy(GalOnlineGame::source).size
-    return GalCatalogCard(game, images, installed.size, shortcut, providers)
+    return GalCatalogCard(this, game, images, installed.size, shortcut, providers)
 }
 
 /** Only project new or merged works when another provider finishes. All library associations
@@ -389,20 +416,17 @@ internal fun rememberGalCatalogCards(
 ): GalCatalogCards {
     val cache = remember(scope, term, lookup, hidden, authorized) { GalCardCache() }
     val cards = remember(groups, cache) {
-        groups.map { group ->
-            val known = cache.previous[group.id]
-            if (known != null && known.first == group) known else group to group.card(lookup, hidden, authorized)
-        }
+        GalCatalogCards(groups, cache.previous, lookup, hidden, authorized)
     }
-    val indexed = remember(cards) { cards.associateBy { it.first.id } }
-    SideEffect { cache.previous = indexed }
-    return remember(cards) { GalCatalogCards(cards.map { it.second }) }
+    SideEffect { cache.previous = cards.byId }
+    return cards
 }
 
 // Only lightweight anchors live beyond the visible search. A retained LazyGridState would also
 // keep its last layout and item providers alive for each query and range.
 internal class GalSearchPosition {
     var origin: String? = null
+    var firstOrigin: String? = null
     var lastSelection: String? = null
     var index = 0
     var offset = 0
@@ -427,6 +451,7 @@ internal class GalSearchPositions {
         history.keys.removeAll { it.second == provider.name }
         for (position in history.values) {
             if (position.origin?.startsWith(prefix) == true) position.origin = null
+            if (position.firstOrigin?.startsWith(prefix) == true) position.firstOrigin = null
             if (position.lastSelection?.startsWith(prefix) == true) position.lastSelection = null
         }
     }

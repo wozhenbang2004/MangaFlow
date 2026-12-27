@@ -4,17 +4,21 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -48,6 +52,23 @@ import kotlinx.coroutines.withContext
 
 private enum class CoverStatus { LOADING, READY, FAILED }
 
+internal val LocalNovelCoversAttached = compositionLocalOf { true }
+
+/** Grid precomposition (including keyboard focus search) should measure the
+ * actual cell without starting a cover request for every prefetched row.
+ * Keep the first frame eager and invalidate cells only at the viewport edges. */
+internal class NovelCoverWindow(grid: LazyGridState) {
+    private val range by derivedStateOf(structuralEqualityPolicy()) {
+        val visible = grid.layoutInfo.visibleItemsInfo
+        if (visible.isEmpty()) null else visible.first().index..visible.last().index
+    }
+
+    @Composable
+    fun includes(index: Int): Boolean = remember(this, index) {
+        derivedStateOf(structuralEqualityPolicy()) { range?.contains(index) != false }
+    }.value
+}
+
 private fun AsyncImagePainter.State.coverStatus(): CoverStatus = when (this) {
     is AsyncImagePainter.State.Success -> if (mediaCoverUsable(result.image.width, result.image.height))
         CoverStatus.READY else CoverStatus.FAILED
@@ -74,9 +95,21 @@ internal fun NovelCover(
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
     miniature: Boolean = false,
     canRetry: Boolean = false,
+    load: Boolean = true,
     onJacket: ((coil3.Image) -> Unit)? = null,
 ) {
+    if (!LocalNovelCoversAttached.current) {
+        Box(modifier.background(containerColor.copy(alpha = 1f)))
+        return
+    }
     var retry by remember(book.key, book.cover) { mutableIntStateOf(0) }
+    // Keep a frozen backdrop's settled covers. Leave prefetched cells at
+    // their measured size without constructing requests or running spinners.
+    var settled by remember(book.key, book.cover, book.url, retry) { mutableStateOf(false) }
+    if (!load && !settled && book.cover.isNotBlank()) {
+        Box(modifier.background(containerColor.copy(alpha = 1f)))
+        return
+    }
     val image = rememberNovelCoverRequest(book, refresh = retry > 0, sample = onJacket != null)
     Box(modifier.clipToBounds().background(containerColor.copy(alpha = 1f)), contentAlignment = Alignment.Center) {
         if (image == null) MissingNovelCover(book, miniature)
@@ -85,6 +118,7 @@ internal fun NovelCover(
             AsyncImage(model = image, contentDescription = null, modifier = Modifier.fillMaxSize(),
                 contentScale = contentScale, onState = { state ->
                     status = state.coverStatus()
+                    settled = state is AsyncImagePainter.State.Success || state is AsyncImagePainter.State.Error
                     if (status == CoverStatus.READY && state is AsyncImagePainter.State.Success)
                         onJacket?.invoke(state.result.image)
                 })
@@ -105,10 +139,11 @@ internal class NovelDetailCover(val pigment: State<Color?>, val draw: @Composabl
 @Composable
 internal fun rememberNovelDetailCover(book: NovelBook, cacheOnly: Boolean = false): NovelDetailCover {
     val pixels = if (LocalDensity.current.density >= 2.25f) 576 else 384
-    var retry by remember(book.key, book.cover) { mutableIntStateOf(0) }
+    val attached = LocalNovelCoversAttached.current
+    var retry by remember(book.key, book.cover, attached) { mutableIntStateOf(0) }
     val image = rememberNovelCoverRequest(book, detailWidth = pixels, refresh = !cacheOnly && retry > 0,
         sample = true, cacheOnly = cacheOnly)
-    val painter = if (image == null) null else key(book.key, image, retry) {
+    val painter = if (image == null || !attached) null else key(book.key, image, retry) {
         rememberAsyncImagePainter(model = image, contentScale = ContentScale.Fit)
     }
     val access = LocalGlassAccessibilitySettings.current

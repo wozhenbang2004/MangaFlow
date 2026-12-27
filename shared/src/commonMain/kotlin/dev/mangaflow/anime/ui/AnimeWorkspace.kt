@@ -1687,8 +1687,12 @@ private fun AnimeWorkspaceContent(
                 }
                 // Register only a visible card. Updating the target never moves focus by itself.
                 val cardRequester = remember(searchScroll) { FocusRequester() }
-                val visibleCard by remember(searchScroll, headingCount) {
-                    derivedStateOf {
+                // Read the preferred key inside each lazy row, not in the whole search pane.
+                // A keyboard return can target the right card even though the left one owns the row.
+                val returnKey = focusTarget?.first
+                val visibleCard = remember(searchScroll, headingCount, returnKey) {
+                    derivedStateOf(structuralEqualityPolicy<String?>()) {
+                        if (returnKey != null) return@derivedStateOf returnKey
                         val layout = searchScroll.layoutInfo
                         layout.visibleItemsInfo.firstOrNull {
                             it.index >= headingCount && it.offset < layout.viewportEndOffset &&
@@ -1696,8 +1700,8 @@ private fun AnimeWorkspaceContent(
                         }?.key as? String
                     }
                 }
-                val cardTarget = focusTarget ?: if (inputActive && ownsResults && search.groups.isNotEmpty())
-                    visibleCard?.let { it to cardRequester } else null
+                val cardTarget = if (inputActive && ownsResults && search.groups.isNotEmpty())
+                    visibleCard to (focusTarget?.second ?: cardRequester) else null
                 // LazyColumn pairs use the left card's key. A late exact match can
                 // move that key to a right-hand slot, where lazy key anchoring alone
                 // loses it. Capture the current work before measuring the new pairs.
@@ -1720,6 +1724,7 @@ private fun AnimeWorkspaceContent(
                 val searchFocus = LocalDesktopSearchFocus.current
                 // A short draft must never clamp the last submitted result list on either platform.
                 val visibleScroll = if (ownsResults) searchScroll else remember(term, matchingReference) { LazyListState() }
+                val artwork = rememberDiscoveryArtwork(inputActive && ownsResults, visibleScroll)
                 LazyColumn(Modifier.align(Alignment.TopCenter).widthIn(max = if (twoColumns) 1100.dp else MangaLayout.ListWidth)
                     .desktopSearchResultsGroup(inputActive, preferred = cardTarget?.second)
                     .fillMaxWidth().heightIn(max = height).motionInputGate(inputActive)
@@ -1768,7 +1773,7 @@ private fun AnimeWorkspaceContent(
                                 }, onClear = controller::clearSearchHistory,
                                 onRemove = controller::removeSearchHistory)
                         }
-                        else -> animeSearchResults(search, controller, matchingReference, inputActive,
+                        else -> animeSearchResults(search, controller, matchingReference, inputActive, artwork,
                             shares = publicShares.takeIf { shareIndex != null && !matchingReference },
                             onRetryShares = {
                                 if (inputActive && ownsInput() && watchingShares && currentQuery().trim() == submittedTitle)

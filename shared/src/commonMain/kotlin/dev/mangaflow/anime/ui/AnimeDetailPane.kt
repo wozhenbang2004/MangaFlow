@@ -1009,7 +1009,8 @@ internal fun AnimeDetailPane(
                                     sourceRecommendations?.result == null && (ownsRecommendations || checkingSources)
                                 else checkingSources
                                 var listShown by remember { mutableStateOf(false) }
-                                val restoringPosition = position.firstVisibleItemIndex > 0 || position.firstVisibleItemScrollOffset > 0
+                                val restoringPosition = !listShown &&
+                                    (position.firstVisibleItemIndex > 0 || position.firstVisibleItemScrollOffset > 0)
                                 BoxWithConstraints(Modifier.fillMaxSize()) {
                                     val columns = animeDiscoveryColumns(maxWidth, state.discoveryColumns)
                                     val gap = animeDiscoveryGap(columns)
@@ -1022,7 +1023,7 @@ internal fun AnimeDetailPane(
                                     val recommendationRows = remember(sourceRows, columns) { sourceRows.chunked(columns) }
                                     // Status and choice slots keep their indices while refreshing either section.
                                     val itemCount = 5 + relationRows.sumOf { it.second.size + 1 } + recommendationRows.size
-                                    val waitForRestore = !listShown && restoringPosition && sourceRows.isEmpty() && relatedItems.isEmpty() &&
+                                    val waitForRestore = restoringPosition && sourceRows.isEmpty() && relatedItems.isEmpty() &&
                                         position.firstVisibleItemIndex >= itemCount && (awaitingRelations || awaitingRecommendations)
                                     if (waitForRestore) {
                                         Box(Modifier.fillMaxSize().padding(horizontal = inset, vertical = 8.dp)) {
@@ -1030,6 +1031,7 @@ internal fun AnimeDetailPane(
                                         }
                                     } else {
                                         SideEffect { listShown = true }
+                                        val artwork = rememberDiscoveryArtwork(paneActive, position)
                                         LazyColumn(Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(paneActive),
                                             state = position, userScrollEnabled = paneActive,
                                             contentPadding = PaddingValues(start = inset, end = inset, bottom = listEnd)) {
@@ -1080,10 +1082,11 @@ internal fun AnimeDetailPane(
                                                     AnimeSectionTitle(label, modifier = Modifier.semantics { heading() })
                                                 }
                                                 items(rows, key = { "related:${it.first().subject.id}:${it.first().relation}" }) { row ->
+                                                    val loadArtwork = artwork.shows("related:${row.first().subject.id}:${row.first().relation}")
                                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
                                                         row.forEach { entry -> key(entry.subject.id, entry.relation) {
                                                             val edition = editions[entry.subject.id]
-                                                            AnimeRelatedEditionRow(entry, edition, paneActive,
+                                                            AnimeRelatedEditionRow(entry, edition, paneActive, loadArtwork,
                                                                 modifier = Modifier.weight(1f)) { checkpoint ->
                                                                 openEdition(entry, checkpoint, edition?.generation)
                                                             }
@@ -1148,13 +1151,14 @@ internal fun AnimeDetailPane(
                                             }
                                             if (relatedRequest != null) items(recommendationRows,
                                                 key = { row -> "source-related:${detailRelatedSourceKey(relatedRequest)}:${row.first().id}" }) { row ->
+                                                val loadArtwork = artwork.shows("source-related:${detailRelatedSourceKey(relatedRequest)}:${row.first().id}")
                                                 Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 8.dp),
                                                     horizontalArrangement = Arrangement.spacedBy(gap)) {
                                                     row.forEach { title -> key(title.sourceId, title.id) {
                                                         AnimeSourceDiscoveryCard(title,
                                                             modifier = Modifier.weight(1f).then(if (ownsRecommendations) Modifier
                                                                 else Modifier.semantics { disabled() }),
-                                                            list = columns == 1,
+                                                            list = columns == 1, loadArtwork = loadArtwork,
                                                             onOpen = {
                                                                 if (paneActive && controller.canOpenDetailSourceRelated(relatedRequest, title))
                                                                     onOpenSourceRelated(relatedRequest, title)

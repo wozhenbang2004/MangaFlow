@@ -192,6 +192,18 @@ internal fun todayAnimeEntry(
     originals: List<AnimeDownloadEntry>,
 ): TodayEntry? = if (library.readUnavailable) null else AnimeAccess(library, builtIns, listings, originals).entry(id)
 
+/** Resolve only the requested recommendation seeds, sharing one source and file snapshot. */
+internal fun todayAnimeEntries(
+    ids: Set<String>, library: AnimeLibraryState, builtIns: Map<String, String>, listings: List<LanercSourceListing>,
+    originals: List<AnimeDownloadEntry>,
+): Map<String, TodayEntry> {
+    if (library.readUnavailable || ids.isEmpty()) return emptyMap()
+    val access = AnimeAccess(library, builtIns, listings, originals)
+    return buildMap(ids.size) {
+        for (id in ids) access.entry(id)?.let { put(id, it) }
+    }
+}
+
 internal fun todayAnimeSources(builtIns: Map<String, String>, listings: List<LanercSourceListing>) =
     builtIns + listings.filter { it.enabled && it.installed && !isRetiredAnimeSource(it.id) }
         .associate { it.id to it.name } + (CLOUD_SOURCE to "网盘")
@@ -227,7 +239,7 @@ private class AnimeAccess(
         }
         if (!row.followed && progress == null) return null
         val episodes = row.catalogDetail?.takeIf { it.subject.id == id }?.episodes.orEmpty()
-        val index = episodes.indexOfFirst { it.subjectId == id && it.id == progress?.episodeId }
+        val index = if (progress == null) -1 else episodes.indexOfFirst { it.subjectId == id && it.id == progress.episodeId }
         val current = episodes.getOrNull(index)
         val next = if (current != null && progress?.completed == true) {
             episodes.asSequence().drop(index + 1).firstOrNull { it.subjectId == id && it.kind == current.kind &&

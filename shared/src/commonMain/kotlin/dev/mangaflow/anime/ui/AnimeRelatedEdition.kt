@@ -78,7 +78,7 @@ internal fun AnimeController.canResumeRelated(
 
 @Composable
 internal fun AnimeRelatedEditionRow(
-    item: AnimeRelatedSubject, edition: AnimeRelatedEdition?, active: Boolean,
+    item: AnimeRelatedSubject, edition: AnimeRelatedEdition?, active: Boolean, loadArtwork: Boolean,
     modifier: Modifier = Modifier, onOpen: (AnimeWatchProgress?) -> Unit,
 ) {
     val subject = item.subject
@@ -86,7 +86,7 @@ internal fun AnimeRelatedEditionRow(
     val status = edition?.entry?.takeIf { it.followed }?.let { animeStatusLabel(it.status) }
     val subtitle = listOfNotNull(item.relation, animeSubjectSummary(subject), status)
         .filter(String::isNotBlank).joinToString(" · ")
-    AnimeSubjectRow(subject, subtitle, modifier = modifier, onOpen = { if (active) onOpen(null) },
+    AnimeSubjectRow(subject, subtitle, modifier = modifier, onOpen = { if (active) onOpen(null) }, loadArtwork = loadArtwork,
         supporting = {
             if (edition != null && checkpoint != null) {
                 val label = if (checkpoint.localDownloadId == null) "续看" else "离线续看"

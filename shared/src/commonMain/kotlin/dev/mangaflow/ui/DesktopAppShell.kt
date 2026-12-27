@@ -791,7 +791,8 @@ internal fun SectionTabViewport(selected: Int, tabCount: Int, minimum: Dp, modif
         val density = LocalDensity.current
         val slot = rail / tabCount
         val index = selected.coerceIn(0, tabCount - 1)
-        val distance = with(density) { rail.roundToPx() - viewport.roundToPx() }
+        // A one-pixel difference from rounding must not steal a horizontal drag.
+        val distance = with(density) { rail.roundToPx() - viewport.roundToPx() }.takeIf { it > 1 } ?: 0
         // The selected label owns the only mark on a tab bar. Keep a plain, stationary
         // layout whenever all hit cells fit, including fractional desktop scaling.
         val scrollable = if (distance <= 0) Modifier else {

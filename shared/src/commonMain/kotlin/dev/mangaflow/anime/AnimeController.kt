@@ -195,6 +195,41 @@ internal data class AnimeOpeningOffer(
             playback.positionMs - targetMs in -1_000L..10_000L
 }
 
+private val animeShelfOrder = compareByDescending<AnimeLibraryEntry> { it.pinned }.thenByDescending { it.updatedAt }
+
+/** A playback checkpoint normally replaces one entry in place. Retain the stable ordering
+ * of unchanged rows. A new map order, batch update or tie needs the store's encounter order. */
+private fun orderAnimeShelf(
+    entries: Map<String, AnimeLibraryEntry>, previous: Map<String, AnimeLibraryEntry>?, ordered: List<AnimeLibraryEntry>,
+): List<AnimeLibraryEntry> {
+    fun rebuild() = entries.values.sortedWith(animeShelfOrder)
+    if (previous == null || previous.size != entries.size || ordered.size != entries.size) return rebuild()
+    val before = previous.iterator()
+    var old: AnimeLibraryEntry? = null
+    var next: AnimeLibraryEntry? = null
+    for ((id, entry) in entries) {
+        val original = before.next()
+        if (original.key != id) return rebuild()
+        if (original.value === entry) continue
+        if (old != null) return rebuild()
+        old = original.value
+        next = entry
+    }
+    val replacement = next ?: return ordered
+    val index = ordered.indexOfFirst { it === old }
+    if (index < 0) return rebuild()
+    val rows = ordered.toMutableList()
+    if (animeShelfOrder.compare(rows[index], replacement) == 0) {
+        rows[index] = replacement
+    } else {
+        rows.removeAt(index)
+        val position = rows.binarySearch(replacement, animeShelfOrder)
+        if (position >= 0) return rebuild()
+        rows.add(-position - 1, replacement)
+    }
+    return rows
+}
+
 /** Application-owned data and playback. Screens keep only disclosure, drafts and scroll state. */
 class AnimeController(private val context: PlatformContext, private val scope: CoroutineScope,
     downloadStore: () -> dev.mangaflow.anime.downloads.AnimeDownloadStore,
@@ -1228,11 +1263,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     // Settings-only commits keep the same library maps; the shelf does not need to be rebuilt.
                     val entriesChanged = previousEntries !== stored.entries
                     if (entriesChanged) {
-                        orderedEntries = stored.entries.values.sortedWith(compareByDescending<AnimeLibraryEntry> { entry -> entry.pinned }
-                            .thenByDescending { entry -> entry.updatedAt })
+                        orderedEntries = orderAnimeShelf(stored.entries, previousEntries, orderedEntries)
                     }
                     if (entriesChanged || previousDismissedResume !== stored.dismissedResume) {
-                        resumeEntry = stored.entries.values.filter { entry -> entry.resume?.let { progress ->
+                        resumeEntry = stored.entries.values.asSequence().filter { entry -> entry.resume?.let { progress ->
                             !progress.completed && progress.positionMs > 0 &&
                                 progress.updatedAt > (stored.dismissedResume[entry.subject.id] ?: -1L)
                         } == true }.maxByOrNull { entry -> entry.resume?.updatedAt ?: 0L }

@@ -66,6 +66,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -85,6 +86,44 @@ import kotlinx.coroutines.launch
 
 internal enum class MotionTabTreatment { Capsule, Soft, Underline }
 
+private class TabEdges(index: Int) {
+    val start = Animatable(index.toFloat())
+    val end = Animatable(index + 1f)
+}
+
+/** One motion owner per rail. Static rails (including direct scrubbing) draw the target synchronously. */
+@Composable
+private fun rememberTabEdges(index: Int, count: Int, animate: Boolean): TabEdges? {
+    if (!animate) return null
+    val edges = remember(count) { TabEdges(index) }
+    val latest = rememberUpdatedState(index)
+    LaunchedEffect(edges) {
+        val start = edges.start
+        val end = edges.end
+        snapshotFlow { latest.value }.collect { target ->
+            if (start.value == target.toFloat() && end.value == target + 1f &&
+                !start.isRunning && !end.isRunning) return@collect
+            val forward = target > (start.value + end.value - 1f) * .5f
+            // A reverse tap continues with the velocity of the previous gesture.
+            val startVelocity = start.velocity
+            val endVelocity = end.velocity
+            launch {
+                start.animateTo(target.toFloat(), spring(
+                    dampingRatio = if (forward) MangaMotion.TabTrailingDamping else MangaMotion.TabLeadingDamping,
+                    stiffness = if (forward) MangaMotion.TabTrailingStiffness else MangaMotion.TabLeadingStiffness,
+                ), initialVelocity = startVelocity)
+            }
+            launch {
+                end.animateTo(target + 1f, spring(
+                    dampingRatio = if (forward) MangaMotion.TabLeadingDamping else MangaMotion.TabTrailingDamping,
+                    stiffness = if (forward) MangaMotion.TabLeadingStiffness else MangaMotion.TabTrailingStiffness,
+                ), initialVelocity = endVelocity)
+            }
+        }
+    }
+    return edges
+}
+
 /** Vertical adaptation of the same Ovio two-edge motion; labels and hit cells stay stationary. */
 @Composable
 internal fun MotionNavigationColumn(
@@ -97,13 +136,11 @@ internal fun MotionNavigationColumn(
 ) {
     if (itemCount <= 0) return
     val index = selected.coerceIn(0, itemCount - 1)
-    val latest = rememberUpdatedState(index)
-    val top = remember { Animatable(index.toFloat()) }
-    val bottom = remember { Animatable(index + 1f) }
     val heights = remember(itemCount) { mutableStateMapOf<Int, Int>() }
-    val motion = LocalMotionEnabled.current
-    val colors = MaterialTheme.colorScheme
     val preferences = LocalPlatformAccessibilityPreferences.current
+    val edges = rememberTabEdges(index, itemCount,
+        selectionVisible && LocalMotionEnabled.current && !preferences.touchExploration)
+    val colors = MaterialTheme.colorScheme
     val indicator = colors.onSurface.copy(alpha = .075f)
     val mark = if (preferences.increaseContrast) colors.onSurface else colors.primary
     val solid = preferences.increaseContrast || preferences.reduceTransparency
@@ -111,27 +148,6 @@ internal fun MotionNavigationColumn(
     val routeStart = if (solid) lerp(colors.surface, mark, .17f) else mark.copy(alpha = if (dark) .18f else .13f)
     val routeEnd = if (solid) routeStart else mark.copy(alpha = if (dark) .072f else .045f)
     val rowGap = if (routeMarker) 2.dp else 6.dp
-    LaunchedEffect(motion, itemCount) {
-        snapshotFlow { latest.value }.collect { target ->
-            val down = target > (top.value + bottom.value - 1f) * .5f
-            val topVelocity = top.velocity
-            val bottomVelocity = bottom.velocity
-            launch {
-                if (!motion) top.snapTo(target.toFloat())
-                else top.animateTo(target.toFloat(), spring(
-                    dampingRatio = if (down) MangaMotion.TabTrailingDamping else MangaMotion.TabLeadingDamping,
-                    stiffness = if (down) MangaMotion.TabTrailingStiffness else MangaMotion.TabLeadingStiffness,
-                ), initialVelocity = topVelocity)
-            }
-            launch {
-                if (!motion) bottom.snapTo(target + 1f)
-                else bottom.animateTo(target + 1f, spring(
-                    dampingRatio = if (down) MangaMotion.TabLeadingDamping else MangaMotion.TabTrailingDamping,
-                    stiffness = if (down) MangaMotion.TabLeadingStiffness else MangaMotion.TabTrailingStiffness,
-                ), initialVelocity = bottomVelocity)
-            }
-        }
-    }
     Column(modifier.fillMaxWidth().padding(vertical = 3.dp).drawWithCache {
         if (!selectionVisible || heights.size != itemCount) return@drawWithCache onDrawBehind { }
         var y = 0f
@@ -153,10 +169,12 @@ internal fun MotionNavigationColumn(
             return values[from] + (values[to] - values[from]) * (value - from)
         }
         onDrawBehind {
-            val start = interpolate(top.value, starts)
-            val end = interpolate(bottom.value - 1f, ends)
+            val top = edges?.start?.value ?: index.toFloat()
+            val bottom = edges?.end?.value ?: (index + 1f)
+            val start = interpolate(top, starts)
+            val end = interpolate(bottom - 1f, ends)
             // A long jump should travel between rows, not turn into a full-column selection panel.
-            val centerSlot = (top.value + bottom.value - 1f) * .5f
+            val centerSlot = (top + bottom - 1f) * .5f
             val restingHeight = (interpolate(centerSlot, ends) - interpolate(centerSlot, starts)).coerceAtLeast(1f)
             val height = (end - start).coerceIn(restingHeight * .9f, restingHeight * 1.22f)
             val offset = ((start + end - height) / 2f).coerceIn(0f, (size.height - height).coerceAtLeast(0f))
@@ -179,7 +197,7 @@ internal fun MotionNavigationColumn(
 // Keep each frame's color read inside the affected label, outside the selectable row.
 @Composable
 private fun AnimatedTabLabel(target: Color, motion: Boolean, content: @Composable (Color) -> Unit) {
-    val ink by animateColorAsState(target, if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-label")
+    val ink = if (motion) animateColorAsState(target, tween(MangaMotion.Quick), label = "tab-label").value else target
     content(ink)
 }
 
@@ -187,16 +205,18 @@ private fun AnimatedTabLabel(target: Color, motion: Boolean, content: @Composabl
 @Composable
 internal fun rememberTabLabelPixels(
     labels: List<String>, fontSize: TextUnit, selected: FontWeight, normal: FontWeight,
+    textStyle: TextStyle = LocalTextStyle.current,
 ): List<Float> {
     val measure = rememberTextMeasurer()
-    val style = LocalTextStyle.current.copy(fontSize = fontSize)
+    val style = textStyle.copy(fontSize = fontSize)
     val widths by remember(labels, measure, style, selected, normal) {
         derivedStateOf {
             val bold = style.copy(fontWeight = selected)
             val regular = style.copy(fontWeight = normal)
             labels.map { label ->
-                maxOf(measure.measure(label, bold, maxLines = 1).size.width,
-                    measure.measure(label, regular, maxLines = 1).size.width).toFloat()
+                val width = measure.measure(label, bold, maxLines = 1).size.width
+                if (selected == normal) width.toFloat()
+                else maxOf(width, measure.measure(label, regular, maxLines = 1).size.width).toFloat()
             }
         }
     }
@@ -248,22 +268,23 @@ internal fun MotionTabs(
     val feedback = rememberFeelFeedback()
     // One travel per committed tab change. Keep preview, press and data updates independent.
     val cue = rememberPersonaCue()
-    val arrival = remember(labels.size) { Animatable(1f) }
-    val lastIndex = remember(labels.size) { intArrayOf(index) }
-    LaunchedEffect(index, selectionVisible, enabled, motion) {
-        val moved = index != lastIndex[0]
-        lastIndex[0] = index
-        if (moved && selectionVisible && motion && enabled && platformKind != PlatformKind.DESKTOP &&
-            treatment != MotionTabTreatment.Underline && !inGlassGroup) {
-            arrival.snapTo(0f)
-            arrival.animateTo(1f, tween(MangaMotion.SelectionSettle,
-                easing = androidx.compose.animation.core.LinearEasing))
-        } else arrival.snapTo(1f)
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val pageTabs = treatment == MotionTabTreatment.Underline
+    val arrival = if (desktop || !motion || pageTabs || inGlassGroup || !enabled || !selectionVisible) null else {
+        val settle = remember(labels.size) { Animatable(1f) }
+        val lastIndex = remember(labels.size) { intArrayOf(index) }
+        LaunchedEffect(index, settle) {
+            if (lastIndex[0] != index) {
+                lastIndex[0] = index
+                settle.snapTo(0f)
+                settle.animateTo(1f, tween(MangaMotion.SelectionSettle,
+                    easing = androidx.compose.animation.core.LinearEasing))
+            }
+        }
+        settle
     }
     val accessibility = if (inGlassGroup) LocalGlassAccessibilitySettings.current else null
     val surface = MaterialTheme.colorScheme.surface
-    val desktop = platformKind == PlatformKind.DESKTOP
-    val pageTabs = treatment == MotionTabTreatment.Underline
     val contactInk = if (pageTabs) foreground else MaterialTheme.colorScheme.onSurface
     val groupTint = when {
         !inGlassGroup -> indicator
@@ -292,7 +313,7 @@ internal fun MotionTabs(
         LocalInputModeManager.current.inputMode == InputMode.Touch
     val selectionInteractions = remember(labels.size) { List(labels.size) { MutableInteractionSource() } }
     val groupPresses = if (movingGroupFill) selectionInteractions.map { it.collectIsPressedAsState() } else emptyList()
-    val tabWidths = remember(labels.size) { mutableStateMapOf<Int, Int>() }
+    val tabWidths = if (compact) remember(labels.size) { mutableStateMapOf<Int, Int>() } else null
     val density = LocalDensity.current
     val wrapLabels = controlHeight != null && treatment != MotionTabTreatment.Underline &&
         itemContent == null && density.fontScale > 1.3f
@@ -305,46 +326,27 @@ internal fun MotionTabs(
             scrubPosition == null && leadingIcon == null && it.cells.size == labels.size &&
             it.pixels.size == labels.size && it.cells.all { width -> width > 0.dp }
     }
-    val labelWidths = fitted?.pixels ?: rememberTabLabelPixels(labels, fontSize, selectedFontWeight, unselectedFontWeight)
+    val fillSegment = fullWidthIndicator && !compact
+    val labelWidths = when {
+        fitted != null -> fitted.pixels
+        movingGroupFill || fillSegment && !movingGroup -> emptyList()
+        else -> rememberTabLabelPixels(labels, fontSize, selectedFontWeight, unselectedFontWeight)
+    }
     val frame = modifier.fillMaxWidth().height(height)
         .clip(if (compact) RectangleShape else RoundedCornerShape(14.dp)).background(track)
     val selectionInk = if (movingGroup) Modifier else {
-        val latest = rememberUpdatedState(index)
-        val left = remember { Animatable(index.toFloat()) }
-        val right = remember { Animatable(index + 1f) }
-        // A scrub rail owns its one settling animation; the default tabs keep the two-edge motion.
-        if (scrubPosition == null) LaunchedEffect(motion, labels.size) {
-            snapshotFlow { latest.value }.collect { target ->
-                val toRight = target > (left.value + right.value - 1f) * .5f
-                // Capture velocity before animateTo cancels its predecessor. A reverse tap continues here.
-                val leftVelocity = left.velocity
-                val rightVelocity = right.velocity
-                launch {
-                    if (!motion) left.snapTo(target.toFloat())
-                    else left.animateTo(target.toFloat(), spring(
-                        dampingRatio = if (toRight) MangaMotion.TabTrailingDamping else MangaMotion.TabLeadingDamping,
-                        stiffness = if (toRight) MangaMotion.TabTrailingStiffness else MangaMotion.TabLeadingStiffness,
-                    ), initialVelocity = leftVelocity)
-                }
-                launch {
-                    if (!motion) right.snapTo(target + 1f)
-                    else right.animateTo(target + 1f, spring(
-                        dampingRatio = if (toRight) MangaMotion.TabLeadingDamping else MangaMotion.TabTrailingDamping,
-                        stiffness = if (toRight) MangaMotion.TabLeadingStiffness else MangaMotion.TabTrailingStiffness,
-                    ), initialVelocity = rightVelocity)
-                }
-            }
-        }
+        val edges = rememberTabEdges(index, labels.size, motion && scrubPosition == null)
         Modifier.drawWithCache {
             val slot = size.width / labels.size
             val total = fitted?.cells?.sumOf { it.value.toDouble() }?.toFloat() ?: 0f
-            val slots = FloatArray(labels.size) { i ->
+            val samples = if (fillSegment) 0 else labels.size
+            val slots = FloatArray(samples) { i ->
                 if (fitted == null || total <= 0f) slot else size.width * fitted.cells[i].value / total
             }
-            if (compact && tabWidths.size != labels.size) return@drawWithCache onDrawBehind { }
+            if (tabWidths != null && tabWidths.size != labels.size) return@drawWithCache onDrawBehind { }
             var x = if (compact) 10.dp.toPx() else 0f
-            val centers = FloatArray(labels.size) { i ->
-                if (compact) {
+            val centers = FloatArray(samples) { i ->
+                if (tabWidths != null) {
                     val width = tabWidths.getValue(i).toFloat()
                     (x + width / 2f).also { x += width + 22.dp.toPx() }
                 } else (x + slots[i] / 2f).also { x += slots[i] }
@@ -355,20 +357,33 @@ internal fun MotionTabs(
                 val to = (from + 1).coerceAtMost(labels.lastIndex)
                 return values[from] + (values[to] - values[from]) * (value - from)
             }
-            val widths = FloatArray(labels.size) { i ->
+            val widths = FloatArray(samples) { i ->
                 (labelWidths[i] + (if (treatment == MotionTabTreatment.Underline) 4.dp else 24.dp).toPx()).coerceAtMost(
                     if (compact) labelWidths[i] + 24.dp.toPx() else (slots[i] - 6.dp.toPx()).coerceAtLeast(1f),
                 )
             }
             val inset = 4.dp.toPx().coerceAtMost(slot / 2f)
-            val fillSegment = fullWidthIndicator && !compact
+            val stretchLimit = if (pageTabs) 1.60f else 1.28f
+            val baseHeight = (indicatorHeight?.toPx() ?: when {
+                pageTabs -> 2.dp.toPx()
+                fillSegment -> size.height - 8.dp.toPx()
+                else -> (if (compact) 28.dp else 32.dp).toPx()
+            }).coerceAtLeast(1f)
+            val baseline = size.height - 5.dp.toPx()
+            val corner = indicatorCornerRadius?.toPx() ?: if (treatment == MotionTabTreatment.Soft) 10.dp.toPx() else null
+            val tint = when {
+                inGlassGroup && !pageTabs -> groupTint
+                treatment == MotionTabTreatment.Capsule && (underline || compact) -> foreground.copy(alpha = .065f)
+                else -> indicator
+            }
             onDrawBehind {
                 // Only the indicator follows the live drag. Labels and semantics own the settled tab.
                 val scrub = scrubPosition?.value
-                val leading = scrub ?: if (scrubPosition != null) index.toFloat() else left.value
-                val trailing = scrub?.plus(1f) ?: if (scrubPosition != null) index + 1f else right.value
                 val alpha = if (scrubPosition == null) selectionAlpha.value
                     else if (scrub != null || selectionVisible) 1f else 0f
+                if (alpha <= 0f) return@onDrawBehind
+                val leading = scrub ?: edges?.start?.value ?: index.toFloat()
+                val trailing = scrub?.plus(1f) ?: edges?.end?.value ?: (index + 1f)
                 val start = if (fillSegment) leading.coerceIn(0f, labels.size.toFloat()) * slot + inset
                     else interpolate(leading, centers) - interpolate(leading, widths) / 2f
                 val end = if (fillSegment) trailing.coerceIn(0f, labels.size.toFloat()) * slot - inset
@@ -376,24 +391,14 @@ internal fun MotionTabs(
                 val centerSlot = (leading + trailing - 1f) * .5f
                 val restingWidth = (if (fillSegment) slot - inset * 2f else interpolate(centerSlot, widths)).coerceAtLeast(1f)
                 // Long jumps keep a single travelling mark even when intermediate labels differ in width.
-                val stretchLimit = if (treatment == MotionTabTreatment.Underline) 1.60f else 1.28f
                 val width = (end - start).coerceIn(restingWidth * .76f, restingWidth * stretchLimit).coerceAtMost(size.width)
                 val x = ((start + end - width) * .5f).coerceIn(0f, (size.width - width).coerceAtLeast(0f))
                 val stretch = (width / restingWidth - 1f).coerceAtLeast(0f)
-                val h = (indicatorHeight?.toPx() ?: if (treatment == MotionTabTreatment.Underline) 2.dp.toPx()
-                    else if (fillSegment) size.height - 8.dp.toPx()
-                    else (if (compact) 28.dp else 32.dp).toPx()).coerceAtLeast(1f) *
-                    (1f - .06f * stretch).coerceAtLeast(.8f)
+                val h = baseHeight * (1f - .06f * stretch).coerceAtLeast(.8f)
                 val topLeft = Offset(if (layoutDirection == LayoutDirection.Rtl) size.width - x - width else x,
-                    if (treatment == MotionTabTreatment.Underline) size.height - h - 5.dp.toPx() else (size.height - h) / 2)
+                    if (pageTabs) baseline - h else (size.height - h) / 2)
                 val pillSize = Size(width, h)
-                val radius = CornerRadius(indicatorCornerRadius?.toPx()
-                    ?: if (treatment == MotionTabTreatment.Soft) 10.dp.toPx() else h / 2)
-                val tint = if (inGlassGroup && !pageTabs) groupTint
-                else when (treatment) {
-                    MotionTabTreatment.Underline, MotionTabTreatment.Soft -> indicator
-                    MotionTabTreatment.Capsule -> if (underline || compact) foreground.copy(alpha = .065f) else indicator
-                }
+                val radius = CornerRadius(corner ?: h / 2)
                 drawRoundRect(tint,
                     topLeft = topLeft, size = pillSize, cornerRadius = radius, alpha = alpha)
             }
@@ -424,14 +429,14 @@ internal fun MotionTabs(
                 val localFeedback = movingGroupFill || !desktop && (inGlassGroup || pageTabs)
                 val focused = enabled && localFeedback && motionFocusVisible(interaction.collectIsFocusedAsState().value)
                 val hovered = enabled && (localFeedback || inGlassGroup) && interaction.collectIsHoveredAsState().value
-                val pressAlpha = if (desktop && !inGlassGroup) null else
+                val pressAlpha = if (singleTouchFeedback || desktop && !inGlassGroup) null else
                     animateFloatAsState(if (pressed) .06f else if (hovered) .035f else 0f,
                         if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-press")
                 // Reserve both weights so selecting a compact tab cannot shift its neighbours.
                 val labelWidth = if (compact && itemContent == null) with(density) {
                     labelWidths[i].toDp()
                 } else 0.dp
-                val tab = if (compact) Modifier.onSizeChanged { tabWidths[i] = it.width }
+                val tab = if (tabWidths != null) Modifier.onSizeChanged { tabWidths[i] = it.width }
                     else Modifier.weight(fitted?.cells?.get(i)?.value ?: 1f)
                 // Focus can travel without activating a network request, changing a model
                 // or navigating away. Enter/Space keep the original selectable owner.
@@ -487,7 +492,7 @@ internal fun MotionTabs(
                     }
                 }.then(if (compact) Modifier.widthIn(min = labelWidth + 6.dp).padding(horizontal = 3.dp) else Modifier),
                     contentAlignment = Alignment.Center) {
-                    val response = if (pageTabs || inGlassGroup || desktop || !motion || !isSelected) Modifier else Modifier.graphicsLayer {
+                    val response = if (arrival == null || !isSelected) Modifier else Modifier.graphicsLayer {
                         val t = arrival.value
                         val rise = if (t < .32f) t / .32f else (1f - t) / .68f
                         val lift = rise * rise * (3f - 2f * rise)

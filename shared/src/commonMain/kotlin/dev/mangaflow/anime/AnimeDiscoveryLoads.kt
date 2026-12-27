@@ -44,7 +44,23 @@ internal class AnimeDiscoveryLoads(
     }
 
     private data class RetryRequest(val page: Long, val append: Boolean, val lastPage: Long, val error: String)
-    private class Slot(val query: AnimeDiscoveryQuery, val sources: List<SourceLoad>, val cacheEpoch: Long)
+    private class Projection(val first: List<AnimeDiscoveryItem>, val second: List<AnimeDiscoveryItem>,
+        val items: List<AnimeDiscoveryItem>)
+    private class Slot(val query: AnimeDiscoveryQuery, val sources: List<SourceLoad>, val cacheEpoch: Long) {
+        var projection: Projection? = null
+
+        // Loading, backoff and error changes keep the immutable source lists. A replacement,
+        // including one under the same remote key, must reconsider all mutual matches.
+        fun project(first: List<AnimeDiscoveryItem>, second: List<AnimeDiscoveryItem>,
+            previous: List<AnimeDiscoveryItem>): List<AnimeDiscoveryItem> {
+            val last = projection
+            if (last != null && last.first === first && last.second === second && previous === last.items)
+                return previous
+            val items = combineAnimeDiscoveryItems(first, second, previous)
+            projection = Projection(first, second, items)
+            return items
+        }
+    }
     private data class RetainedKey(val key: String, val query: AnimeDiscoveryQuery)
     private data class VisibleFeed(val query: AnimeDiscoveryQuery, val visit: Long)
     private val slots = mutableMapOf<String, Slot>()
@@ -95,6 +111,7 @@ internal class AnimeDiscoveryLoads(
 
     fun reset(key: String) {
         val previous = slots.remove(key) ?: return
+        previous.projection = null
         previous.sources.forEach { source ->
             val interrupted = source.retryRequest?.takeIf { source.job?.isActive == true }
             if (interrupted != null) {
@@ -416,10 +433,10 @@ internal class AnimeDiscoveryLoads(
         val peer = slot.sources.getOrNull(1)?.feed
         if (peer == null) {
             publishFeed(key, primary.copy(query = slot.query,
-                items = combineAnimeDiscoveryItems(primary.items, emptyList(), previous.items)))
+                items = slot.project(primary.items, emptyList(), previous.items)))
             return
         }
-        val items = combineAnimeDiscoveryItems(primary.items, peer.items, previous.items)
+        val items = slot.project(primary.items, peer.items, previous.items)
         val loading = primary.loading || peer.loading
         val sourceErrors = slot.sources.mapNotNull { source ->
             (source.feed.error ?: source.feed.moreError)?.let { source.query.provider to it }

@@ -284,12 +284,13 @@ private fun AnimeSearchReceiptTrack(
 
 internal fun LazyListScope.animeSearchResults(
     search: AnimeUnifiedSearchState, controller: AnimeController, matchingReference: Boolean, active: Boolean,
+    artwork: AnimeArtworkViewport,
     onOpenGroup: (AnimeSearchGroup) -> Unit, workActions: AnimeWorkActions,
     onShowSources: () -> Unit, pull: BottomPullLoadState, twoColumns: Boolean = false,
     shares: IndexState?, onRetryShares: () -> Unit, backdrop: HazeState,
     history: Map<String, AnimeLibraryEntry>, onResume: (AnimeLibraryEntry) -> Unit,
     onBrowseVersions: ((AnimeSearchGroup) -> Unit)? = null,
-    focusTarget: Pair<String, FocusRequester>? = null,
+    focusTarget: Pair<State<String?>, FocusRequester>? = null,
 ) {
     val groups = search.groups
     val providerNames = search.sources.associate { it.providerId to it.name }
@@ -424,12 +425,12 @@ internal fun LazyListScope.animeSearchResults(
                 icon = Icons.Outlined.Search)
         }
     }
-    val result: @Composable (AnimeSearchGroup) -> Unit = work@{ group ->
+    val result: @Composable (AnimeSearchGroup, Boolean) -> Unit = work@{ group, loadArtwork ->
         val canonical = group.subject
         val subject = remember(group, controller) { animeSearchDisplaySubject(group, controller) } ?: return@work
         val managed = canonical?.takeIf { active && !matchingReference }
         val ratings: (@Composable () -> Unit)? = if (matchingReference || canonical == null) null else
-            ({ AnimeSubjectRatings(canonical, enabled = active) })
+            ({ AnimeSubjectRatings(canonical, enabled = active && loadArtwork) })
         val original = remember(canonical, subject.title, search.query) {
             val matched = canonical?.aliases?.firstOrNull { alias ->
                 alias.contains(search.query, ignoreCase = true) && !alias.equals(subject.title, ignoreCase = true)
@@ -465,6 +466,12 @@ internal fun LazyListScope.animeSearchResults(
             versions.mapNotNull { hit -> providerNames[hit.sourceId]?.let { hit.sourceId to it } }.distinctBy { it.first }
         }
         val choose: (() -> Unit)? = if (onBrowseVersions == null || versions.isEmpty()) null else ({ onBrowseVersions(group) })
+        val target = if (focusTarget == null) Modifier else {
+            val preferred by remember(focusTarget.first, group.key) {
+                derivedStateOf(structuralEqualityPolicy<Boolean>()) { focusTarget.first.value == group.key }
+            }
+            if (preferred) Modifier.focusRequester(focusTarget.second) else Modifier
+        }
         val commands: List<DesktopMenuAction> = if (!active || platformKind != PlatformKind.DESKTOP) emptyList() else buildList {
             if (managed != null) addAll(workActions.desktopMenu(managed))
             if (choose != null) add(DesktopMenuAction("查看 ${versions.size} 个版本", icon = Icons.Outlined.Public, onClick = choose))
@@ -474,7 +481,7 @@ internal fun LazyListScope.animeSearchResults(
                 if (matchingReference) "选择这部番剧" else "查看番剧详情",
                 if (managed != null) ({ workActions.showSheet(managed) }) else choose, ratings, showSourceNames = twoColumns,
                 longClickLabel = if (managed != null) "番剧操作" else "选择番剧版本",
-                posters = posters, resumeProgress = entry?.resume,
+                posters = posters, loadArtwork = loadArtwork, resumeProgress = entry?.resume,
                 versionCount = versions.size, catalogueResult = true,
                 resumeLabel = entry?.let {
                     val action = animeContinuationLabel(it, controller)
@@ -487,23 +494,24 @@ internal fun LazyListScope.animeSearchResults(
                     failureCount > 0 -> "部分来源未响应"
                     else -> "当前来源未匹配到版本"
                 }, matchedQuery = search.query,
-                modifier = if (focusTarget != null && focusTarget.first == group.key)
-                    Modifier.focusRequester(focusTarget.second) else Modifier,
+                modifier = target,
                 onVersions = choose)
         }
     }
     if (twoColumns) {
         items((groups.size + 1) / 2, key = { row -> groups[row * 2].key }, contentType = { "anime-result-pair" }) { row ->
+            // The lazy list exposes a single key for the pair, even on an odd last row.
+            val loadArtwork = artwork.shows(groups[row * 2].key)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 for (index in row * 2..row * 2 + 1) {
                     val group = groups.getOrNull(index)
                     if (group == null) Spacer(Modifier.weight(1f)) else key(group.key) {
-                        Box(Modifier.weight(1f)) { result(group) }
+                        Box(Modifier.weight(1f)) { result(group, loadArtwork) }
                     }
                 }
             }
         }
-    } else items(groups, key = { it.key }, contentType = { "anime-search-result" }) { result(it) }
+    } else items(groups, key = { it.key }, contentType = { "anime-search-result" }) { result(it, artwork.shows(it.key)) }
     if (search.canPageSearch || search.searchLoadingMore || groups.isNotEmpty() && failureCount > 0) item(key = "search-more") {
         Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -544,6 +552,7 @@ internal fun AnimeSearchWorkRow(
     versionStatus: String? = null,
     matchedQuery: String = "",
     posters: List<AnimeCover>? = null,
+    loadArtwork: Boolean = true,
     resumeProgress: AnimeWatchProgress? = null,
     longClickLabel: String = "番剧操作",
     modifier: Modifier = Modifier,
@@ -612,15 +621,15 @@ internal fun AnimeSearchWorkRow(
     if (catalogueResult) {
         CompactSearchWorkLayout(target, cover = {
             val slot = if (LocalDensity.current.fontScale <= 1.4f) Modifier.size(72.dp, 108.dp) else Modifier.size(54.dp, 81.dp)
-            if (posters == null) AnimePoster(subject, slot)
-            else AnimePoster(posters, subject.title.ifBlank { subject.originalTitle }, slot)
+            if (posters == null) AnimePoster(subject, slot, loadArtwork = loadArtwork)
+            else AnimePoster(posters, subject.title.ifBlank { subject.originalTitle }, slot, loadArtwork = loadArtwork)
         }, identity = identity, details = details, actions = versions,
             hasContinuation = onResume != null && resumeLabel != null)
     } else {
         // The in-player rail and native version picker only need a small fixed poster.
         Row(target, verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            AnimePoster(subject, Modifier.size(54.dp, 81.dp))
+            AnimePoster(subject, Modifier.size(54.dp, 81.dp), loadArtwork = loadArtwork)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 identity()
                 details()
@@ -847,6 +856,12 @@ private fun AnimeSearchSheetHeading(title: String, subtitle: String?, dismiss: (
     }
 }
 
+// Lazy lists ask for keys repeatedly during layout. Compute the native identity once
+// per encountered version in this sheet, never across new source revisions.
+private class AnimeVersionRow(val version: AnimeSourceTitle, controller: AnimeController) {
+    val subject by lazy { controller.sourceSubject(version) }
+}
+
 @Composable
 internal fun AnimeSearchVersionSheet(
     versions: List<AnimeSourceTitle>, controller: AnimeController, sourceName: (String) -> String,
@@ -854,7 +869,8 @@ internal fun AnimeSearchVersionSheet(
 ) {
     var selected by remember { mutableStateOf<AnimeSourceTitle?>(null) }
     var currentSource by remember { mutableStateOf<String?>(null) }
-    val groups = remember(versions) { versions.groupBy { it.sourceId } }
+    val rows = remember(versions, controller) { versions.map { AnimeVersionRow(it, controller) } }
+    val groups = remember(rows) { rows.groupBy { it.version.sourceId } }
     val activeSource = currentSource?.takeIf(groups::containsKey)
     val versionsScroll = remember { mutableMapOf<String?, LazyListState>() }
     val browseByProvider = groups.size > 1
@@ -906,16 +922,20 @@ internal fun AnimeSearchVersionSheet(
             }) { wide ->
             val scope = activeSource.takeIf { wide || browseByProvider }
             key(scope) {
+                val scroll = versionsScroll.getOrPut(scope) { LazyListState() }
+                val artwork = rememberDiscoveryArtwork(selected == null, scroll)
                 AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = browseByProvider && versions.size >= 4),
-                    state = versionsScroll.getOrPut(scope) { LazyListState() },
+                    state = scroll,
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
                     if (versions.isEmpty()) item(key = "empty") { AnimeMessage("可用版本已更新，返回搜索重试") }
-                    items(if (scope == null) versions else groups[scope].orEmpty(), key = { controller.sourceSubject(it).id }) { version ->
+                    items(if (scope == null) rows else groups[scope].orEmpty(), key = { it.subject.id }) { row ->
+                        val version = row.version
                         val subtitle = listOfNotNull(version.year?.toString(),
                             version.episodeCount?.takeIf { it > 0 }?.let { "$it 集" },
                             version.updateText.takeIf(String::isNotBlank)).joinToString(" · ")
-                        AnimeSearchWorkRow(controller.sourceSubject(version), subtitle, null,
+                        AnimeSearchWorkRow(row.subject, subtitle, null,
                             listOf(version.sourceId to sourceName(version.sourceId)), selected == null, showSourceNames = wide,
+                            loadArtwork = artwork.shows(row.subject.id),
                             onOpen = { if (selected == null) { selected = version; dismiss() } }, openLabel = "打开此版本")
                     }
                 }

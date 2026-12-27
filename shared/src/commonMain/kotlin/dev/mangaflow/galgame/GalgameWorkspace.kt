@@ -711,6 +711,7 @@ internal fun GalgameWorkspace(
             if (key == option.name || key.startsWith(prefix) || origin.startsWith(prefix)) session.catalogueOrigins.remove(key)
         }
         searchPositions.forgetProvider(option)
+        if (searchPosition.firstOrigin?.startsWith(prefix) == true) searchPosition.firstOrigin = null
         if (selectedSearchId?.startsWith(prefix) == true) selectedSearchId = null
         // Keep both scopes explicit. Disabling one site should never submit a query to other sites.
     }
@@ -1021,13 +1022,13 @@ internal fun GalgameWorkspace(
     val baseFilter = libraryFilter.copy(status = null, period = GalHistoryPeriod.ALL)
     val order = if (view == GalView.RECENT && baseFilter.sort == GalLibrarySort.DEFAULT) recentScope else GalRecentScope.ALL
     val localTerm = query.trim()
-    val localResults = rememberGalLibraryMatches(items, view, baseFilter, order, localTerm)
+    val localResults = rememberGalLibraryMatches(items, view, baseFilter, order, localTerm,
+        active = active && lifecycle.isAtLeast(Lifecycle.State.STARTED))
     val matches = localResults?.games.orEmpty()
-    val statusCounts = remember(matches, view) {
-        if (view == GalView.RECENT) emptyMap() else matches.groupingBy { it.playStatus }.eachCount()
-    }
-    val selectedLibrary = remember(matches, libraryFilter.status) {
-        if (libraryFilter.status == null) matches else matches.filter { it.playStatus == libraryFilter.status }
+    val statusCounts = localResults?.statusCounts.orEmpty()
+    val selectedStatus = libraryFilter.status
+    val selectedLibrary = remember(matches, selectedStatus) {
+        if (selectedStatus == null) matches else matches.filter { it.playStatus == selectedStatus }
     }
     val period = libraryFilter.period
     val dates = if (view == GalView.RECENT && period != GalHistoryPeriod.ALL) {
@@ -1036,8 +1037,16 @@ internal fun GalgameWorkspace(
         remember(period, today, zone) { period.range(today, zone) }
     } else 1L..Long.MAX_VALUE
     val recentCounts = remember(view, selectedLibrary, dates) {
-        if (view == GalView.RECENT) GalRecentScope.entries.map { tab -> selectedLibrary.count { it.activityAt(tab) in dates } }
-        else emptyList()
+        if (view != GalView.RECENT) return@remember emptyList()
+        val counts = IntArray(GalRecentScope.entries.size)
+        for (game in selectedLibrary) {
+            val opened = game.lastOpenedAt
+            val request = game.activityAt(GalRecentScope.REQUESTS)
+            if (opened in dates) counts[GalRecentScope.OPENED.ordinal]++
+            if (request in dates) counts[GalRecentScope.REQUESTS.ordinal]++
+            if (maxOf(opened, request) in dates) counts[GalRecentScope.ALL.ordinal]++
+        }
+        counts.toList()
     }
     val filtered = remember(selectedLibrary, view, recentScope, dates) {
         if (view != GalView.RECENT || recentScope == GalRecentScope.ALL && period == GalHistoryPeriod.ALL) selectedLibrary
@@ -1054,14 +1063,20 @@ internal fun GalgameWorkspace(
         }
     }
     val libraryDisplay = remember(filtered, highlightsByPage) {
-        filtered.map { game ->
-            val known = if (game.onlineSource != null && game.onlinePage != null)
-                highlightsByPage[game.onlineSource to game.onlinePage] else null
-            if (known == null) game else game.copy(
-                cover = if (GalMetadataField.COVER in game.lockedMetadata) game.cover else game.cover ?: known.cover,
-                artwork = if (GalMetadataField.ARTWORK in game.lockedMetadata) game.artwork else game.artwork ?: known.artwork,
-            )
+        var patched: MutableList<GalGame>? = null
+        for ((index, game) in filtered.withIndex()) {
+            if (game.onlineSource == null || game.onlinePage == null) continue
+            val jacket = game.cover == null && GalMetadataField.COVER !in game.lockedMetadata
+            val scene = game.artwork == null && GalMetadataField.ARTWORK !in game.lockedMetadata
+            if (!jacket && !scene) continue
+            val known = highlightsByPage[game.onlineSource to game.onlinePage] ?: continue
+            val cover = if (jacket) known.cover else game.cover
+            val artwork = if (scene) known.artwork else game.artwork
+            if (cover == game.cover && artwork == game.artwork) continue
+            val copy = patched ?: filtered.toMutableList().also { patched = it }
+            copy[index] = game.copy(cover = cover, artwork = artwork)
         }
+        patched ?: filtered
     }
     val discover = view == GalView.DISCOVER
     val clearFilter = GalLibraryFilter(sort = libraryFilter.sort)
@@ -1073,6 +1088,7 @@ internal fun GalgameWorkspace(
         localResults?.hasVisibleMatch == true
     val showSourcePicker = sourcePickerOpen && discoveryTool == null && !downloadQueueOpen && visit == null && website == null
     val results = rememberGalCatalogue(context, catalogueScope, range, sourceList, queryText, drafting,
+        project = discover || visit != null || showSourcePicker,
         active = discover && active && !onlineInput.composing && (stageVisible || showSourcePicker) &&
             lifecycle.isAtLeast(Lifecycle.State.STARTED),
         recents = recents, highlightsBySource = highlightsBySource)
@@ -1085,7 +1101,6 @@ internal fun GalgameWorkspace(
         1 -> "${slow.first().title} 仍在响应"
         else -> "${slow.size} 个来源响应较慢"
     }
-    val onlineById = remember(groups) { groups.associateBy(GalCatalogGroup::id) }
     val lookup = remember(library, items) { library.DiscoveryLookup(items, recordsById) }
     val currentLookup by rememberUpdatedState(lookup)
     val catalogCards = if (discover)
@@ -1094,7 +1109,7 @@ internal fun GalgameWorkspace(
         catalogCards.select(discoveryFilter)
     }
     val discoverySelection = if (queryText.isEmpty()) selectedDiscoverId else selectedSearchId
-    val groupsByOrigin = remember(groups) {
+    val groupsByOrigin: Map<String, GalCatalogGroup> = if (visit == null && discoverySelection == null) emptyMap() else remember(groups) {
         buildMap {
             for (group in groups) for (origin in group.origins) {
                 if (origin.stageId !in this) put(origin.stageId, group)
@@ -1107,7 +1122,7 @@ internal fun GalgameWorkspace(
     val localStageById: Map<String, GalGame> = if (discover) emptyMap() else
         remember(stageItems) { stageItems.associateBy(GalGame::id) }
     val currentDisplay by rememberUpdatedState(localStageById)
-    val currentOnline by rememberUpdatedState(onlineById)
+    val currentCards by rememberUpdatedState(catalogCards)
     val initial = remember(stageItems, discover, searching, discoveryFilter) {
         if (discover && !searching && discoveryFilter == GalDiscoveryFilter.ALL)
             stageItems.firstOrNull { it.hasDiscoveryArt } ?: stageItems.firstOrNull()
@@ -1115,6 +1130,11 @@ internal fun GalgameWorkspace(
     }
     val selected = activeSelection?.let { catalogCards?.byId?.get(it)?.game ?: localStageById[it] } ?: initial
     val installationChecks = remember(context, lifecycle, active) { GalAppChecks(context) }
+    @Composable
+    fun stageInstallation(game: GalGame): Boolean? =
+        if (acceptsStageInput && lifecycle == Lifecycle.State.RESUMED) galInstallationState(game, installationChecks)
+        else installationChecks.cached(game)
+
     val currentShortcut by rememberUpdatedState(selected?.let { catalogCards?.byId?.get(it.id)?.quickLaunch })
     // Windows launchers are inspected only on request. Browsing a tile never changes its entry.
     val inspectionGame = (editor?.game ?: selected?.takeUnless { discover })?.takeIf {
@@ -1287,11 +1307,13 @@ internal fun GalgameWorkspace(
     fun openStageGame(game: GalGame, launch: Boolean, tab: GalDetailTab = GalDetailTab.OVERVIEW) {
         if (!ownsRows()) return
         if (!discover) {
-            val current = currentDisplay[game.id]?.takeIf { it.sameLaunchSettings(game) && it.hidden == game.hidden } ?: return
+            val current = currentDisplay[game.id]?.takeIf {
+                it.addedAt == game.addedAt && it.sameLaunchSettings(game) && it.hidden == game.hidden
+            } ?: return
             // Display-only fallback artwork must not enter the editor baseline.
             return openLocalOrDetail(currentRecords[current.id] ?: return, launch)
         }
-        val online = currentOnline[game.id]?.main?.takeIf {
+        val online = currentCards?.byId?.get(game.id)?.group?.main?.takeIf {
             sourceAllowed(it.source) && it.source == game.onlineSource && it.pageUrl == game.onlinePage
         } ?: return
         if (queryText.isNotEmpty()) selectedSearchId = online.stageId
@@ -1347,11 +1369,13 @@ internal fun GalgameWorkspace(
                 if (localSearch) input.select(localKey, libraryFilter, id)
                 else if (!discover && refined) session.refinedSelections[localKey] = libraryFilter to id
                 else if (!discover) librarySelections[localKey] = id
-                else if (queryText.isEmpty()) onlineById[id]?.main?.let { session.catalogueOrigins[catalogueKey] = it.stageId }
-                else selectedSearchId = onlineById[id]?.main?.stageId
+                else currentCards?.byId?.get(id)?.group?.main?.let { origin ->
+                    if (queryText.isEmpty()) session.catalogueOrigins[catalogueKey] = origin.stageId
+                    else selectedSearchId = origin.stageId
+                }
             },
             runningActions = runningActions,
-            catalogCards = catalogCards,
+            catalogCards = catalogCards, localSelection = !discover && selectedId != null && selectedId == selected?.id,
             discoveryFilter = discoveryFilter,
             onDiscoveryFilter = { homeFilter = it },
             onRecentGames = { if (ownsRows() && !input.open && input.term.isEmpty()) shelf = GalShelfPage.RECENT },
@@ -1366,7 +1390,7 @@ internal fun GalgameWorkspace(
                     installed.id == library.activeSaveGame || library.isStarting(installed.id) -> null
                     running?.display != null -> "回到游戏"
                     running != null || installed.id in library.activeSessions -> null
-                    galInstallationState(installed, installationChecks) == true -> installed.playLabel()
+                    stageInstallation(installed) == true -> installed.playLabel()
                     else -> null
                 }
             },
@@ -1381,8 +1405,9 @@ internal fun GalgameWorkspace(
             onDetails = { game -> openStageGame(game, launch = false) },
             onToggleFavorite = { game -> scope.launch { library.load(); save {
                 if (!ownsRows()) return@save
-                val group = currentOnline[game.id].takeIf { discover }
-                if (discover && (group == null || group.main.source != game.onlineSource || group.main.pageUrl != game.onlinePage ||
+                val group = currentCards?.byId?.get(game.id)?.group
+                if (discover && (group == null || group != catalogCards?.byId?.get(game.id)?.group ||
+                        group.main.source != game.onlineSource || group.main.pageUrl != game.onlinePage ||
                         group.origins.any { !sourceAllowed(it.source) }))
                     return@save
                 val online = group?.main
@@ -1404,7 +1429,7 @@ internal fun GalgameWorkspace(
                 if (online != null && existing == null) library.addOnline(online, favorite = true, origins = origins)
                 else {
                     val target = existing ?: currentRecords[game.id]?.takeIf {
-                        it.hidden == game.hidden && it.sameLaunchSettings(game)
+                        it.addedAt == game.addedAt && it.hidden == game.hidden && it.sameLaunchSettings(game)
                     } ?: return@save
                     if (target.favorite != game.favorite) {
                         notify("收藏状态已变化，请重新确认。")
@@ -1445,7 +1470,7 @@ internal fun GalgameWorkspace(
                     library.isStarting(game.id) -> GalStageAction("正在启动游戏", enabled = false)
                     library.activeSaveGame == game.id -> GalStageAction("正在处理存档", enabled = false)
                     game.id in library.activeSessions -> GalStageAction("正在结算游玩", enabled = false)
-                    game.androidPackageName != null && game.onlinePage != null -> when (galInstallationState(game, installationChecks)) {
+                    game.androidPackageName != null && game.onlinePage != null -> when (stageInstallation(game)) {
                         true -> GalStageAction(game.playLabel())
                         false -> GalStageAction("查看安装")
                         null -> GalStageAction("检查安装中", enabled = false)
@@ -1656,7 +1681,7 @@ internal fun GalgameWorkspace(
             }),
             onCatalog = { group ->
                 if (canChoose() && page == GalShelfPage.PICKS && library.items === items &&
-                    currentOnline[group.id] == group && group in offered && group.origins.all {
+                    currentCards?.byId?.get(group.id)?.group == group && group in offered && group.origins.all {
                         sourceAllowed(it.source) && it.source in sourceList && !currentLookup.mayContain(it)
                     }) {
                     shelf = null

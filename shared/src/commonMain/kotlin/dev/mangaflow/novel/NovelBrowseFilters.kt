@@ -77,8 +77,10 @@ internal fun rememberNovelBrowseFilter(initial: NovelBrowseFilter = NovelBrowseF
 
 internal class NovelBrowseView(
     val state: NovelBrowseState, val loaded: Int, val filter: NovelBrowseFilter,
-    val checking: Boolean = false, val recordsUnavailable: Boolean = false,
+    val checking: Boolean = false, val recordsUnavailable: Boolean = false, val updating: Boolean = false,
 )
+
+private class NovelFilterWindow(val ticket: Any, val visible: List<List<NovelBook>>)
 
 @Composable
 internal fun rememberNovelBrowseView(
@@ -86,30 +88,36 @@ internal fun rememberNovelBrowseView(
 ): NovelBrowseView {
     val rows = state.groups
     if (!filter.applied || rows.isEmpty()) return remember(state, filter) { NovelBrowseView(state, rows.size, filter) }
-    val reading = LocalNovelBrowseReading.current.takeIf { filter.needsLibrary }
+    val reading = if (filter.needsLibrary) LocalNovelBrowseReading.current else null
     val eligible = filter.eligible(reading)
     val unavailable = filter.needsLibrary && (readUnavailable || reading == null)
     val waiting = filter.needsLibrary && !libraryReady
-    // Never retain clickable rows from a former query, login or route while filtering a long visit.
-    var matches by remember(rows, filter, eligible, unavailable, waiting) {
+    // Keep the grid mounted during pagination only for an unchanged filter and
+    // membership, with a proven continuation of the exact catalogue snapshot.
+    var window by remember(filter, eligible, unavailable, waiting) { mutableStateOf<NovelFilterWindow?>(null) }
+    val indexed = rows as? NovelCatalogueRows
+    val snapshot = indexed?.ticket ?: rows
+    var matches by remember(snapshot, filter, eligible, unavailable, waiting) {
         mutableStateOf<List<List<NovelBook>>?>(when {
             unavailable -> emptyList()
             waiting || rows.size > 300 -> null
             else -> rows.filter { filter.accepts(it, eligible) }
         })
     }
-    if (matches == null && !waiting) LaunchedEffect(rows, filter, eligible) {
-        matches = withContext(Dispatchers.Default) {
-            rows.filterIndexed { index, group ->
-                if (index % 128 == 0) ensureActive()
-                filter.accepts(group, eligible)
-            }
-        }
+    val accepted = matches
+    val visible = accepted ?: window?.takeIf { it.ticket === indexed?.continuedFrom }?.visible
+    if (accepted == null && !waiting) LaunchedEffect(snapshot, filter, eligible) {
+        matches = withContext(Dispatchers.Default) { filterNovelRows(rows, filter, eligible) }
     }
+    if (accepted != null && accepted.isNotEmpty() && indexed != null) {
+        val current = remember(indexed.ticket, accepted) { NovelFilterWindow(indexed.ticket, accepted) }
+        SideEffect { window = current }
+    } else if (visible.isNullOrEmpty()) SideEffect { window = null }
     // Filtering does not request extra pages, even if it shrinks a scrolling viewport to one row.
-    return remember(state, matches, filter, unavailable) {
-        NovelBrowseView(state.copy(groups = matches.orEmpty(), canLoadOnScroll = false), rows.size,
-            filter, checking = matches == null, recordsUnavailable = unavailable)
+    return remember(state, visible, accepted == null, filter, unavailable) {
+        NovelBrowseView(state.copy(groups = visible.orEmpty(), canLoadOnScroll = false,
+            grouping = state.grouping || accepted == null, hasMore = accepted != null && state.hasMore), rows.size,
+            filter, checking = visible == null, recordsUnavailable = unavailable, updating = accepted == null)
     }
 }
 
@@ -130,6 +138,7 @@ internal fun NovelFilterSummary(
     if (!view.checking && view.loaded > 0 && view.state.groups.isEmpty()) return
     val count = when {
         view.checking -> "筛选中"
+        view.updating -> "更新中 · 已显示 ${view.state.groups.size} 本"
         else -> "${view.state.groups.size} / ${view.loaded} 本"
     }
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -151,12 +160,12 @@ internal fun NovelBrowseFilterSheet(
 ) {
     var draft by rememberNovelBrowseFilter(initial)
     val choice = draft.copy(author = draft.author.trim())
-    val reading = LocalNovelBrowseReading.current
+    val reading = if (choice.needsLibrary) LocalNovelBrowseReading.current else null
     val eligible = choice.eligible(reading)
     val valid = !choice.needsLibrary || recordsReady && reading != null
-    var count by remember(rows, choice, eligible, valid) { mutableStateOf<Int?>(null) }
+    var count by remember(rows, choice, eligible, valid) { mutableStateOf(rows.size.takeUnless { choice.applied }) }
     LaunchedEffect(rows, choice, eligible, valid) {
-        if (!valid) return@LaunchedEffect
+        if (!valid || !choice.applied) return@LaunchedEffect
         if (choice.author.isNotEmpty()) delay(120)
         count = withContext(Dispatchers.Default) {
             var index = 0

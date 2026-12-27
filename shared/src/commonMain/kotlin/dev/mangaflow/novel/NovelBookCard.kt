@@ -47,6 +47,7 @@ import dev.mangaflow.ui.searchMatchText
 internal fun NovelResumeSpotlight(
     book: NovelBook, point: NovelCheckpoint, source: String, active: Boolean,
     onOpen: () -> Unit, onResume: (NovelCheckpoint) -> Unit, modifier: Modifier = Modifier, status: String? = null,
+    loadCover: Boolean = active,
 ) {
     val time = remember(point.updatedAt) {
         if (point.updatedAt > 0L) formatInstantMillis(point.updatedAt, "MM-dd HH:mm") else null
@@ -57,7 +58,7 @@ internal fun NovelResumeSpotlight(
     key(point.location) {
         NovelBookCommands(book, active, false, onOpen, point, null, onResume, null, null) { _, _ ->
             ResumeSpotlight(book.title, origin, location, "继续阅读", { onResume(point) },
-                cover = { NovelCover(book, it) }, modifier = modifier, enabled = active,
+                cover = { NovelCover(book, it, load = loadCover) }, modifier = modifier, enabled = active,
                 secondaryLabel = "目录", onSecondary = onOpen)
         }
     }
@@ -127,7 +128,7 @@ internal fun NovelBookCard(
     wide: Boolean, active: Boolean, onOpen: () -> Unit, onResume: (NovelCheckpoint) -> Unit,
     modifier: Modifier = Modifier, highlight: String = "", accent: Boolean = false, error: Boolean = false,
     resumeSource: String? = null, action: ActionMenuEntry? = null, save: ActionMenuEntry? = null,
-    chooseBeforeResume: Boolean = false,
+    chooseBeforeResume: Boolean = false, loadCover: Boolean = active,
 ) {
     val colors = MaterialTheme.colorScheme
     val input = remember(book.key) { MutableInteractionSource() }
@@ -150,7 +151,8 @@ internal fun NovelBookCard(
             .onFocusChanged { focus = it.hasFocus }
             .novelWorkClick(input, active, "查看《${book.title}》目录", onOpen, manage)) {
             Box(Modifier.fillMaxWidth()) {
-                NovelCover(book, Modifier.fillMaxWidth().aspectRatio(2f / 3f).mangaCoverCard(10.dp, 5.dp), canRetry = active)
+                NovelCover(book, Modifier.fillMaxWidth().aspectRatio(2f / 3f).mangaCoverCard(10.dp, 5.dp),
+                    canRetry = active, load = loadCover)
                 Box(Modifier.align(Alignment.TopEnd)) { more() }
             }
             Text(searchMatchText(book.title, highlight, colors.primary), Modifier.fillMaxWidth().padding(top = 8.dp),

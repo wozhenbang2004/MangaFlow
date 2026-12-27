@@ -181,7 +181,7 @@ internal fun AnimeDiscoveryWatchShelf(
     val originals = if (offline) controller.downloads.playable.collectAsStateWithLifecycle().value else emptyList()
     val bySubject = remember(originals) { originals.groupBy { it.subject.id } }
     val scroll = scrolls.watchHistory
-    val artwork by rememberDiscoveryArtwork(active, scroll)
+    val artwork = rememberDiscoveryArtwork(active, scroll)
     val selected = scrolls.watchSubset
     val all = remember(controller, state.library, state.libraryReadUnavailable, state.libraryRestoreEpoch,
         state.detail, state.dismissedResume, state.episodeProgress, bySubject) {
@@ -268,9 +268,9 @@ internal fun AnimeDiscoveryWatchShelf(
                     DesktopContextMenuArea(commands(latest), enabled = active) {
                         ResumeSpotlight(title, listOf(whenSeen, source).filter(String::isNotBlank).joinToString(" · "),
                             animeWatchLocation(entry, progress), latest.action, onResume = { choose(latest, onResume) },
-                            cover = { modifier -> AnimeCoverImage(if ("latest:" + entry.subject.id in artwork)
-                                rememberLibraryPosters(entry) else emptyList(), title,
-                                modifier.clearAndSetSemantics { }, fade = true) },
+                            cover = { modifier -> AnimeCoverImage(rememberLibraryPosters(entry), title,
+                                modifier.clearAndSetSemantics { }, fade = true,
+                                loadArtwork = artwork.shows("latest:" + entry.subject.id)) },
                             enabled = active, progress = animeWatchFraction(progress.takeUnless { it.completed }),
                             secondaryLabel = "逐集记录", onSecondary = { choose(latest, onEpisodeHistory) })
                     }
@@ -279,7 +279,7 @@ internal fun AnimeDiscoveryWatchShelf(
                     val entry = item.entry
                     DesktopContextMenuArea(commands(item), enabled = active) {
                         AnimeDiscoveryResumeCard(entry, item.action, active, wide, solo = wide && columns == 1,
-                            loadArtwork = "resume:" + entry.subject.id in artwork,
+                            loadArtwork = artwork.shows("resume:" + entry.subject.id),
                             reflow = cardWidth < 220.dp * scale, onEpisodeHistory = { choose(item, onEpisodeHistory) },
                             onResume = { choose(item, onResume) })
                     }
@@ -462,6 +462,6 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
 
 @Composable
 private fun AnimeResumePoster(entry: AnimeLibraryEntry, title: String, modifier: Modifier, wide: Boolean, loadArtwork: Boolean) {
-    AnimeCoverImage(if (loadArtwork) rememberLibraryPosters(entry) else emptyList(), title, modifier.clearAndSetSemantics { }
-        .clip(RoundedCornerShape(if (wide) 11.dp else 9.dp)), fade = true)
+    AnimeCoverImage(rememberLibraryPosters(entry), title, modifier.clearAndSetSemantics { }
+        .clip(RoundedCornerShape(if (wide) 11.dp else 9.dp)), fade = true, loadArtwork = loadArtwork)
 }

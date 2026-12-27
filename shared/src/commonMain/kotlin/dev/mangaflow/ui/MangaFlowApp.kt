@@ -29,8 +29,6 @@ import dev.mangaflow.data.sources.BodySourceInfo
 import dev.mangaflow.account.CopyShelfSyncState
 import dev.chrisbanes.haze.HazeState
 
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -986,8 +984,12 @@ private fun <T> StateFlow<Map<String, T>>.collectWorkState(workId: String): Stat
 @Composable
 private fun <T> StateFlow<T>.collectVisibleAsState(visible: Boolean): State<T> {
     val source = this
-    val visibleFlow = remember(source, visible) { flow { if (visible) emitAll(source) } }
-    return visibleFlow.collectAsStateWithLifecycle(initialValue = source.value)
+    // Recreate the collector on return. A retained produceState would draw its old
+    // value once, before the resumed flow can deliver the current page or selection.
+    return androidx.compose.runtime.key(source) {
+        if (visible) source.collectAsStateWithLifecycle()
+        else remember { mutableStateOf(source.value) }
+    }
 }
 
 /** The title stays anchored when a tag, a page or one more provider changes the results. */
@@ -1389,13 +1391,15 @@ private fun MangaFlowContent(
             searchExpanded = true
         }
     }
+    val mangaSearchVisible = searchExpanded && !animeMode && !galMode && section != Section.NOVEL &&
+        (platformKind != PlatformKind.DESKTOP || reading == null && detail == null)
+    val browseVisible = section == Section.DISCOVER && reading == null && detail == null ||
+        tagSearchVisible || mangaSearchVisible
     val browse by androidx.compose.runtime.key(profileKey) {
         // Switching flows must install the new profile's initial state before drawing it.
-        browseActions.state.collectVisibleAsState(
-            reading == null && detail == null || tagSearchVisible ||
-                searchExpanded && platformKind != PlatformKind.DESKTOP)
+        browseActions.state.collectVisibleAsState(browseVisible)
     }
-    val copyGroupSearch = !restrictedMode && browse.searchTarget == SearchTarget.TRANSLATION_GROUP
+    val copyGroupSearch = browseVisible && !restrictedMode && browse.searchTarget == SearchTarget.TRANSLATION_GROUP
     val copyGroupTerms by model.recentCopyGroupTerms.collectVisibleAsState(copyGroupSearch && searchExpanded)
     val copyGroupEnabled = copyGroupSearch && "copy" in model.repository.enabledSources()
     val favorites by model.library.favorites.collectVisibleAsState(reading == null)
@@ -2397,7 +2401,7 @@ private fun MangaFlowContent(
             recentReadingSelection = null
             if (destination.anime != null) navigateAnime(destination.anime)
             else {
-                if (!animeMode) searchExpanded = destination.section == Section.DISCOVER && browse.isSearch
+                if (!animeMode) searchExpanded = destination.section == Section.DISCOVER && browseActions.state.value.isSearch
                 // Local tabs can switch in the input event itself. Cross-profile switches,
                 // open drawers and pending route changes still use the coordinated handoff.
                 if (desktopRoot && !floating && !animeMode && !galMode && !drawerVisible &&

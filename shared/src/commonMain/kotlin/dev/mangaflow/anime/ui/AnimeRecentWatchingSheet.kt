@@ -74,6 +74,7 @@ internal fun AnimeRecentWatchingSheet(
             val rowWidth = ((maxWidth - 24.dp - 16.dp * (columns - 1)) / columns).coerceAtLeast(0.dp)
             var lastColumns by rememberSaveable { mutableIntStateOf(columns) }
             val rows = remember(recent, columns) { recent.chunked(columns) }
+            val artwork = rememberDiscoveryArtwork(!unavailable, scroll)
             val anchor = remember(columns) {
                 if (lastColumns == columns) null
                 else (scroll.firstVisibleItemIndex * lastColumns) to scroll.firstVisibleItemScrollOffset
@@ -93,11 +94,13 @@ internal fun AnimeRecentWatchingSheet(
                     AnimeMessage("还没有观看记录", "打开一部番剧后，随时可以从这里接着看。")
                 }
                 items(rows, key = { it.first().subject.id }) { row ->
+                    val loadArtwork = artwork.shows(row.first().subject.id)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         row.forEach { entry -> key(entry.subject.id) {
                             val progress = entry.resume
                             val generation = progress?.let { queue.generation(entry.subject.id, it) }
                             AnimeLibraryWorkRow(entry, continuationLabel(entry), modifier = Modifier.weight(1f), rowWidth = rowWidth,
+                                loadArtwork = loadArtwork,
                                 historySource = progress?.let { queue.source(entry.subject.id, it, state) },
                                 onOpen = {
                                     if (acceptsCallbacks()) {

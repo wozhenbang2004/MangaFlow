@@ -232,6 +232,7 @@ internal fun AnimePlayerBrowseRail(
                     }
                 }
             } else {
+                val artwork = rememberDiscoveryArtwork(active && ownsResults, list)
                 LazyColumn(Modifier.fillMaxSize().animeSearchResults(input, active), state = list, userScrollEnabled = active,
                     contentPadding = PaddingValues(top = 4.dp, end = 6.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -276,7 +277,7 @@ internal fun AnimePlayerBrowseRail(
                                     if (ownsLiveResults() && catalogue.state.value.index.displayedItems.any { it == row }) {
                                         visit.preview(row.id)
                                     }
-                                }, openLabel = "查看作品资料，不切换播放", matchedQuery = term,
+                                }, openLabel = "查看作品资料，不切换播放", matchedQuery = term, loadArtwork = artwork.shows(row.id),
                                 modifier = if (row.id == returnId) Modifier.focusRequester(rowFocus) else Modifier)
                         }
                         if (search.index.canLoadMore || search.index.loading && search.index.page > 0) item(key = "catalogue-more") {

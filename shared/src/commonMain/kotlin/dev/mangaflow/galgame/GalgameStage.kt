@@ -260,6 +260,7 @@ private class GalTileInput(
     val cards: State<GalCatalogCards?>,
     val versions: State<(GalGame) -> Unit>,
     val favorite: State<(GalGame) -> Unit>,
+    val mediaActive: State<Boolean>,
 ) {
     var menuId by mutableStateOf<String?>(null)
     fun card(id: String) = cards.value?.byId?.get(id)
@@ -305,7 +306,7 @@ private class GalTileInput(
         if (!isHeld(key)) return false
         val pressed = pressedGame
         val accepted = game != null && pressed != null && focusedId == game.id &&
-            game.sameLaunchSettings(pressed) && game.onlinePage == pressed.onlinePage &&
+            game.addedAt == pressed.addedAt && game.sameLaunchSettings(pressed) && game.onlinePage == pressed.onlinePage &&
             game.onlineSource == pressed.onlineSource && game.hidden == pressed.hidden
         heldKey = null
         pressedGame = null
@@ -334,6 +335,7 @@ internal fun GalgameStage(
     onPlay: (GalGame) -> Unit,
     onDetails: (GalGame) -> Unit,
     catalogCards: GalCatalogCards?,
+    localSelection: Boolean,
     discoveryFilter: GalDiscoveryFilter,
     onDiscoveryFilter: (GalDiscoveryFilter) -> Unit,
     onRecentGames: () -> Unit,
@@ -487,8 +489,9 @@ internal fun GalgameStage(
         onVersions(game)
     }
     val currentFavorite = rememberUpdatedState(onToggleFavorite)
+    val mediaActive = rememberUpdatedState(active && galInForeground())
     val tileInput = remember(view, scenic, enabled, showList, showSearch, query.trim(), catalogue.range.name,
-        libraryFilter, recentScope, discoveryFilter) { GalTileInput(currentCards, currentVersions, currentFavorite) }
+        libraryFilter, recentScope, discoveryFilter) { GalTileInput(currentCards, currentVersions, currentFavorite, mediaActive) }
     var fieldFocused by remember(searchInput, showSearch) { mutableStateOf(false) }
     // An IME can consume the key-down and finish its composition before key-up.
     val searchKeys = remember(searchInput, showSearch, active, searchInput.composing) { mutableSetOf<Key>() }
@@ -748,7 +751,8 @@ internal fun GalgameStage(
                 .then(if (liveGlass) Modifier.mangaHazeSource(scene) else Modifier).background(GalNight)) {
                 val artworkFrame = if (splitCollection) Modifier.align(Alignment.CenterStart)
                     .width(previewWidth + startInset).fillMaxHeight() else Modifier.fillMaxSize()
-                GalStageBackdrop(current, tileInput, wideStage, compactLandscape, splitCollection, highContrast, artworkFrame)
+                GalStageBackdrop(current, tileInput, wideStage, compactLandscape, splitCollection, highContrast, artworkFrame,
+                    admit = hasStage)
             }
         }
 
@@ -907,7 +911,8 @@ internal fun GalgameStage(
             fun Caption(frame: Modifier, dock: Boolean = false) {
                 val card = tileInput.card(current.id)
                 val candidate = card?.quickLaunch
-                val shortcut = if (candidate == null) null else installedAction(candidate)
+                val shortcut = if (candidate == null || !mediaActive.value || !LocalGalFeatureVisible.current) null
+                    else installedAction(candidate)
                 GalStageTitle(
                     game = current,
                     gameIndex = featuredIndex,
@@ -1050,7 +1055,7 @@ internal fun GalgameStage(
                         if (showList) {
                             GalGameList(games, current.id, currentIndex, gridGutter, compactLandscape, splitCollection || selectionDock,
                                 enabled, tileInput, selectGame, recordFocus, primaryAction, stagePrimary, openDetails, frame,
-                                recentScope = recentScope.takeIf { recent })
+                                recentScope = recentScope.takeIf { recent }, explicitSelection = localSelection)
                         } else {
                             val position = catalogue.position.takeIf { discover && showSearch }
                             val state = rememberSaveable(position, saver = LazyGridState.Saver) {
@@ -1059,17 +1064,14 @@ internal fun GalgameStage(
                             val last = rememberSaveable(position) {
                                 mutableStateOf(position?.lastSelection)
                             }
-                            if (position != null) DisposableEffect(position, state) {
-                                onDispose {
-                                    position.index = state.firstVisibleItemIndex
-                                    position.offset = state.firstVisibleItemScrollOffset
-                                    position.lastSelection = last.value
-                                }
+                            if (position != null && catalogCards != null) key(position, state) {
+                                GalSearchViewport(position, state, last, catalogCards, catalogue.selectedOrigin,
+                                    waiting = catalogue.waiting > 0, enabled = enabled)
                             }
                             GalGameGrid(games, current.id, currentIndex, gridGutter, gridMinWidth, gridGap, gridHeight,
                                 state, last, enabled, tileInput, selectGame, recordFocus, openDetails,
                                 previewFirst = splitCollection || selectionDock, local = !discover,
-                                selectedOrigin = catalogue.selectedOrigin,
+                                selectedOrigin = if (discover) catalogue.selectedOrigin else current.id.takeIf { localSelection },
                                 pictureLimit = when {
                                     !discover && gridColumns == 1 && gridHeight == null -> 212.dp
                                     !discover -> null
@@ -1420,7 +1422,8 @@ private fun GalDiscoveryIndex(
                 val interaction = remember { MutableInteractionSource() }
                 val hovered by interaction.collectIsHoveredAsState()
                 var focused by remember { mutableStateOf(false) }
-                val picture = rememberGalTileCover(game, tileInput, wide = false)
+                val visible = LocalGalFeatureVisible.current
+                val picture = rememberGalTileCover(game, tileInput, wide = false, visible = visible)
                 GalPreviewRegistration(tileInput, game.id, picture.decoded)
                 GalTileActions(game, tileInput, picture, enabled, { onOpen(game) },
                     Modifier.fillMaxWidth().weight(1f)) { onHold ->
@@ -1439,7 +1442,7 @@ private fun GalDiscoveryIndex(
                         Text((index + 1).toString().padStart(2, '0'), color = if (selected) GalAccent else GalMuted,
                             style = MaterialTheme.typography.labelMedium)
                         Box(Modifier.size(36.dp, 44.dp).clip(RoundedCornerShape(6.dp)).background(GalPanel)) {
-                            GalCoverPicture(picture, game.title, miniature = true)
+                            if (visible) GalCoverPicture(picture, game.title, miniature = true, active = tileInput.mediaActive.value)
                         }
                         Column(Modifier.weight(1f)) {
                             Text(game.title, style = MaterialTheme.typography.titleSmall, color = GalInk,
@@ -1927,10 +1930,11 @@ internal fun galSceneArtworkFillsFrame(imageRatio: Float, frameRatio: Float, inP
 
 @Composable
 private fun GalStageBackdrop(game: GalGame, tileInput: GalTileInput, wide: Boolean, compactLandscape: Boolean, collectionPreview: Boolean,
-    highContrast: Boolean, modifier: Modifier) {
+    highContrast: Boolean, modifier: Modifier, admit: Boolean = true) {
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
     val context = LocalMangaContext.current
-    val picture = rememberGalTileCover(game, tileInput, wide = true)
+    val visible = LocalGalFeatureVisible.current
+    val picture = rememberGalTileCover(game, tileInput, wide = true, visible = visible)
     val source = picture.source
     val preview by remember(tileInput, game.id, picture) {
         derivedStateOf { tileInput.visibleCovers[game.id]?.takeIf(picture::accepts) }
@@ -1969,6 +1973,11 @@ private fun GalStageBackdrop(game: GalGame, tileInput: GalTileInput, wide: Boole
                     else -> BiasAlignment(0f, -.16f)
                 },
                 modifier = bounds.graphicsLayer { alpha = opacity() })
+        }
+        if (!visible) return@BoxWithConstraints
+        if (!admit || !tileInput.mediaActive.value) {
+            (picture.decoded ?: preview)?.let { Picture(it) { 1f } }
+            return@BoxWithConstraints
         }
         if (source == null) {
             val hint = preview
@@ -2261,6 +2270,7 @@ private fun GalCoverShelf(
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
     val pages = rememberPagerItems(games) { it.id }
     val pager = rememberPagerState(initialPage = selectedIndex, pageCount = pages.pageCount)
+    val viewport = rememberGalViewport(pager)
     val idOrder = remember(games) { games.map { it.id } }
     val latestOrder by rememberUpdatedState(idOrder)
     val latestSelected by rememberUpdatedState(selectedId)
@@ -2352,6 +2362,7 @@ private fun GalCoverShelf(
         val game = pages.itemAt(index, games) ?: return@HorizontalPager
         GalCover(
             game = game,
+            visible = LocalGalFeatureVisible.current && viewport.showsGalRow(game.id),
             selected = game.id == selectedId,
             enabled = enabled,
             wideTile = wideTiles,
@@ -2399,6 +2410,7 @@ private fun GalGameGrid(
     intro: (@Composable () -> Unit)? = null,
 ) {
     val compact = cardHeight != null
+    val viewport = rememberGalViewport(state)
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
     DisposableEffect(tileInput, state, selectedId) {
         val enter = {
@@ -2416,7 +2428,7 @@ private fun GalGameGrid(
     }
     // Merging a late provider may change a work ID or which tile is first. Only a new
     // user-selected origin is allowed to pull the viewport away from the current row.
-    val anchor = if (local) selectedId else selectedOrigin
+    val anchor = selectedOrigin
     LaunchedEffect(state, anchor, selectedId, selectedIndex, motion, revealSelected) {
         if (revealSelected || anchor != null && lastSelection.value != anchor) {
             withFrameNanos { }
@@ -2442,7 +2454,9 @@ private fun GalGameGrid(
             verticalArrangement = Arrangement.spacedBy(if (compact) gap else 14.dp),
         ) {
             if (intro != null) item(key = "discover:feature", span = { GridItemSpan(maxLineSpan) }) {
-                Column(Modifier.fillMaxWidth()) { intro() }
+                CompositionLocalProvider(LocalGalFeatureVisible provides viewport.showsGalRow("discover:feature")) {
+                    Column(Modifier.fillMaxWidth()) { intro() }
+                }
             }
             items(games, key = { it.id }) { game ->
                 val open = {
@@ -2450,6 +2464,7 @@ private fun GalGameGrid(
                     onDetails(game)
                 }
                 GalCover(game, previewFirst && game.id == selectedId, enabled, wideTile = false, compact = compact, tileInput = tileInput,
+                    visible = viewport.showsGalRow(game.id),
                     onSelect = { if (previewFirst && game.id != selectedId) onSelect(game.id) else open() },
                     onKeyboardFocus = { onKeyboardFocus(game.id) }, onActivate = open, pictureLimit = pictureLimit,
                     preview = previewFirst, caption = when {
@@ -2471,11 +2486,13 @@ private fun GalGameGrid(
 }
 
 @Composable
-private fun rememberGalTileCover(game: GalGame, tileInput: GalTileInput, wide: Boolean): GalCoverState {
+private fun rememberGalTileCover(game: GalGame, tileInput: GalTileInput, wide: Boolean, visible: Boolean): GalCoverState {
     val images = tileInput.card(game.id)?.images ?: remember(game.cover, game.artwork) {
         GalCoverImages(game.cover, game.artwork)
     }
-    return remember(game.id, images, wide) { GalCoverState(images, wide) }
+    // A pinned or prefetched cell may outlive its viewport. Do not let its remembered
+    // painter (including the stage's preview registration) retain the decoded bitmap.
+    return remember(game.id, game.addedAt, game.onlineSource, game.onlinePage, images, wide, visible) { GalCoverState(images, wide) }
 }
 
 /** Long press on a touch display, or use right click / Shift+F10 on the desktop. Commands
@@ -2485,7 +2502,7 @@ private fun GalTileActions(
     game: GalGame, tileInput: GalTileInput, picture: GalCoverState, enabled: Boolean,
     onOpen: () -> Unit, modifier: Modifier, content: @Composable (onHold: () -> Unit) -> Unit,
 ) {
-    var touchMenu by remember(game.id, tileInput, game.onlinePage) { mutableStateOf(false) }
+    var touchMenu by remember(game.id, game.addedAt, tileInput, game.onlinePage) { mutableStateOf(false) }
     val desktop = platformKind == PlatformKind.DESKTOP
     val actions: List<ActionMenuEntry> = if (enabled && (desktop || touchMenu)) buildList {
         add(ActionMenuEntry("作品详情", icon = Icons.Outlined.Info, onClick = onOpen))
@@ -2594,10 +2611,11 @@ private fun GalGameList(
     games: List<GalGame>, selectedId: String, selectedIndex: Int, side: Dp, compact: Boolean, previewFirst: Boolean,
     enabled: Boolean, tileInput: GalTileInput, onSelect: (String) -> Unit, onKeyboardFocus: (String) -> Unit,
     primaryAction: @Composable (GalGame) -> GalStageAction, onPlay: (GalGame) -> Unit, onDetails: (GalGame) -> Unit,
-    modifier: Modifier, recentScope: GalRecentScope?,
+    modifier: Modifier, recentScope: GalRecentScope?, explicitSelection: Boolean,
 ) {
     val today = if (recentScope != null) localToday() else null
     val state = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex)
+    val viewport = rememberGalViewport(state)
     var lastSelection by rememberSaveable { mutableStateOf<String?>(null) }
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
     DisposableEffect(tileInput, state, selectedId) {
@@ -2613,8 +2631,8 @@ private fun GalGameList(
         tileInput.enterVisible = enter
         onDispose { if (tileInput.enterVisible === enter) tileInput.enterVisible = null }
     }
-    LaunchedEffect(selectedId, selectedIndex, state, motion) {
-        if (lastSelection == selectedId) return@LaunchedEffect
+    LaunchedEffect(selectedId, selectedIndex, state, motion, explicitSelection) {
+        if (!explicitSelection || lastSelection == selectedId) return@LaunchedEffect
         withFrameNanos { }
         val layout = state.layoutInfo
         if (layout.visibleItemsInfo.none {
@@ -2637,7 +2655,8 @@ private fun GalGameList(
                 val hovered by interaction.collectIsHoveredAsState()
                 var focused by remember { mutableStateOf(false) }
                 val shape = RoundedCornerShape(if (compact) 10.dp else 15.dp)
-                val action = primaryAction(game)
+                val visible = viewport.showsGalRow(game.id)
+                val action = if (visible) primaryAction(game) else GalStageAction("查看详情", enabled = false)
                 val play: () -> Unit = {
                     onSelect(game.id)
                     if (action.enabled) onPlay(game)
@@ -2650,7 +2669,7 @@ private fun GalGameList(
                 val accessibleTitle = if (build == null) game.title else "${game.title} · $build"
                 val primary = action.label
                 val glyph = galPrimaryGlyph(primary)
-                val picture = rememberGalTileCover(game, tileInput, wide = false)
+                val picture = rememberGalTileCover(game, tileInput, wide = false, visible = visible)
                 if (previewFirst) GalPreviewRegistration(tileInput, game.id, picture.decoded)
                 Row(Modifier.fillMaxWidth().clip(shape)
                     .background(when {
@@ -2681,7 +2700,7 @@ private fun GalGameList(
                             verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(if (compact) 40.dp else 46.dp, if (compact) 48.dp else 58.dp)
                                 .clip(RoundedCornerShape(6.dp)).background(GalInk.copy(alpha = .07f))) {
-                                GalCoverPicture(picture, game.title, miniature = true)
+                                if (visible) GalCoverPicture(picture, game.title, miniature = true, active = tileInput.mediaActive.value)
                             }
                             val activity = remember(game, recentScope, today, action.sessionSummary) {
                                 if (recentScope != null && today != null) galActivityLabel(game, recentScope, compact = true,
@@ -2810,6 +2829,7 @@ private fun GalCover(
     wideTile: Boolean,
     compact: Boolean,
     tileInput: GalTileInput,
+    visible: Boolean,
     onSelect: () -> Unit,
     onKeyboardFocus: () -> Unit,
     onActivate: () -> Unit,
@@ -2824,7 +2844,7 @@ private fun GalCover(
     val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.touchExploration
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     var focused by remember { mutableStateOf(false) }
-    val picture = rememberGalTileCover(game, tileInput, wideTile)
+    val picture = rememberGalTileCover(game, tileInput, wideTile, visible)
     val imageReady = picture.decoded != null
     if (preview) GalPreviewRegistration(tileInput, game.id, picture.decoded)
     val emphasis = if (motion && !highContrast && wideTile && picture.decoded?.let {
@@ -2840,7 +2860,8 @@ private fun GalCover(
     fun Picture(frame: Modifier) {
         Box(frame.background(Color(0xFF272D39))
             .then(if (caption == null && wideTile && imageReady) Modifier.semantics { contentDescription = game.title } else Modifier)) {
-            GalCoverPicture(picture, game.title, credit = game.onlineSource?.title.orEmpty(),
+            if (visible) GalCoverPicture(picture, game.title, credit = game.onlineSource?.title.orEmpty(),
+                active = tileInput.mediaActive.value,
                 miniature = caption == null, modifier = if (emphasis != null) Modifier.graphicsLayer {
                     val zoom = 1f + .025f * emphasis.value
                     scaleX = zoom

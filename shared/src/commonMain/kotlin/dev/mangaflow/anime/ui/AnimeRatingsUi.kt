@@ -72,7 +72,6 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 
 internal data class AnimeRatingRequest(
@@ -116,25 +115,23 @@ internal fun observedAnimeRatingSnapshot(
     val host = LocalAnimeRatings.current
     val owner = host.controller
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(subject, seeds, owner, lifecycle, host.active, enabled, requestDelay) {
-        if (subject == null || owner == null || !host.active || !enabled) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            delay(requestDelay)
-            owner.retain(subject, seeds)
-            try { awaitCancellation() } finally { owner.release(subject.id) }
+    val snapshot = if (subject != null && owner != null && host.active && enabled) {
+        LaunchedEffect(subject, seeds, owner, lifecycle, requestDelay) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                delay(requestDelay)
+                owner.retain(subject, seeds)
+                try { awaitCancellation() } finally { owner.release(subject.id) }
+            }
         }
-    }
-    val updates = remember(owner, subject?.id) {
-        owner?.values?.map { values -> subject?.id?.let { values[it] } ?: AnimeRatingSnapshot() }?.distinctUntilChanged()
-            ?: flowOf(AnimeRatingSnapshot())
-    }
-    val initial = remember(owner, subject?.id) {
-        subject?.id?.let { owner?.values?.value?.get(it) } ?: AnimeRatingSnapshot()
-    }
-    val emitted by updates.collectAsStateWithLifecycle(initialValue = initial)
-    val snapshot = if (owner != null && subject != null) {
+        val updates = remember(owner, subject.id) {
+            owner.values.map { values -> values[subject.id] }.distinctUntilChanged()
+        }
+        val emitted by updates.collectAsStateWithLifecycle(initialValue = owner.values.value[subject.id])
         owner.currentSnapshot(subject)?.let { current -> if (current == emitted) emitted else current } ?: AnimeRatingSnapshot()
-    } else emitted
+    } else {
+        // Preserve already available badges for layout without keeping a hidden collector alive.
+        subject?.let { owner?.currentSnapshot(it) } ?: AnimeRatingSnapshot()
+    }
     return remember(snapshot, seeds) {
         snapshot.copy(scores = (snapshot.scores + seeds.filter { seed ->
             val check = snapshot.checks[seed.provider]

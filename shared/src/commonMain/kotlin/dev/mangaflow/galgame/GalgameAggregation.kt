@@ -10,7 +10,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal data class GalCatalogGroup(val id: String, val origins: List<GalOnlineGame>) {
     val main: GalOnlineGame get() = origins.first()
     fun stageGame(images: GalCoverImages = galCoverImages(main, origins, null), favorite: Boolean = false): GalGame =
-        main.asGame().copy(id = id, cover = images.cover, artwork = images.artwork, favorite = favorite)
+        main.asGame(id, images.cover, images.artwork, favorite)
 }
 
 /** Display grouping only. Once a link is ambiguous a later duplicate cannot make it unique. */
@@ -42,32 +42,33 @@ internal class GalWorkLinks {
 internal fun groupGalCatalog(games: List<GalOnlineGame>): List<GalCatalogGroup> {
     // All origins contribute identity evidence before duplicate stage IDs are dropped.
     val links = GalWorkLinks()
-    val normalized = games.map { game ->
-        normalizedGalVndbId(game.vndbId).also { links.observe(it, game.bangumiId) }
-    }
+    for (game in games) links.observe(game.catalogVndbId, game.bangumiId)
     val seen = mutableSetOf<String>()
     val groups = linkedMapOf<String, MutableList<GalOnlineGame>>()
-    games.forEachIndexed { index, game ->
+    for (game in games) {
         val stageId = game.stageId
-        if (!seen.add(stageId)) return@forEachIndexed
-        val id = links.key(normalized[index], game.bangumiId) ?: stageId
+        if (!seen.add(stageId)) continue
+        val id = links.key(game.catalogVndbId, game.bangumiId) ?: stageId
         groups.getOrPut(id) { mutableListOf() }.add(game)
     }
-    return groups.map { (id, rows) -> GalCatalogGroup(id, rows.sortedBy { it.source.ordinal }) }
+    return groups.map { (id, rows) ->
+        if (rows.size > 1) rows.sortBy { it.source.ordinal }
+        GalCatalogGroup(id, rows)
+    }
 }
 
 internal fun GalOnlineGame.galCatalogIdentityConflict(other: GalOnlineGame): Boolean {
-    val leftVndb = normalizedGalVndbId(vndbId)
-    val rightVndb = normalizedGalVndbId(other.vndbId)
+    val leftVndb = catalogVndbId
+    val rightVndb = other.catalogVndbId
     return (leftVndb != null && rightVndb != null && leftVndb != rightVndb) ||
         (bangumiId != null && other.bangumiId != null && bangumiId != other.bangumiId)
 }
 
 internal fun GalOnlineGame.sameGalWork(other: GalOnlineGame): Boolean {
     if (stageId == other.stageId) return pageUrl == other.pageUrl && !galCatalogIdentityConflict(other)
-    val vndb = normalizedGalVndbId(vndbId)
+    val vndb = catalogVndbId
     return !galCatalogIdentityConflict(other) &&
-        ((vndb != null && vndb == normalizedGalVndbId(other.vndbId)) || (bangumiId != null && bangumiId == other.bangumiId))
+        ((vndb != null && vndb == other.catalogVndbId) || (bangumiId != null && bangumiId == other.bangumiId))
 }
 
 private fun GalOnlineGame.titleKeys(): Set<String> = (listOf(title) + aliases).mapNotNullTo(mutableSetOf()) { name ->

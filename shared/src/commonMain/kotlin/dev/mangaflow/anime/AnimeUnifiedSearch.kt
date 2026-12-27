@@ -607,11 +607,28 @@ private fun groupAnimeWorks(
     fun normalized(title: String) = names.getOrPut(title) { animeWorkTitleKey(title) }
     val displayNames = mutableMapOf<String, Set<String>>()
     fun displayKeys(title: String) = displayNames.getOrPut(title) { animeWorkDisplayKeys(title) }
-    val oldSourceOrder = previous.flatMap { it.sources }.mapIndexed { index, title -> title.identity() to index }.toMap()
+    val titleComparison = AnimeTitleComparison()
+    val authoritative = mutableMapOf<Map<String, String>, Set<Pair<String, String>>>()
+    fun identifiers(ids: Map<String, String>): Set<Pair<String, String>> =
+        if (ids.isEmpty()) emptySet() else authoritative.getOrPut(ids) { animeAuthoritativeIds(ids) }
+    val oldSourceOrder = mutableMapOf<Triple<String, String, String>, Int>()
+    val oldBySource = mutableMapOf<Triple<String, String, String>, String>()
+    val oldBySubject = mutableMapOf<String, String>()
+    val order = mutableMapOf<String, Int>()
+    var position = 0
+    previous.forEachIndexed { index, group ->
+        order[group.key] = index
+        group.subject?.let { oldBySubject[it.id] = group.key }
+        for (source in group.sources) {
+            val identity = source.identity()
+            oldSourceOrder[identity] = position++
+            oldBySource[identity] = group.key
+        }
+    }
     // Establish known identities and their aliases before attaching title-only records.
     // Within that evidence level, an arriving duplicate must not displace an older match.
     val distinctTitles = titles.distinctBy { it.identity() }.sortedWith(
-        compareByDescending<AnimeSourceTitle> { animeAuthoritativeIds(it.externalIds).isNotEmpty() }
+        compareByDescending<AnimeSourceTitle> { identifiers(it.externalIds).isNotEmpty() }
             .thenByDescending { it.year != null }
             .thenBy { oldSourceOrder[it.identity()] ?: Int.MAX_VALUE },
     )
@@ -623,11 +640,11 @@ private fun groupAnimeWorks(
         displayKeys(name).forEach { groupsByName.getOrPut(it) { linkedSetOf() }.add(index) }
     }
     fun addIdentities(index: Int, ids: Map<String, String>) {
-        animeAuthoritativeIds(ids).forEach { identity ->
+        identifiers(ids).forEach { identity ->
             groupsById.getOrPut(identity) { linkedSetOf() }.add(index)
         }
     }
-    groups.forEachIndexed { index, group ->
+    if (distinctTitles.isNotEmpty()) groups.forEachIndexed { index, group ->
         val subject = requireNotNull(group.subject)
         addName(index, subject.title)
         addName(index, subject.originalTitle)
@@ -637,22 +654,22 @@ private fun groupAnimeWorks(
         listOfNotNull(group.subject?.title, group.subject?.originalTitle) + group.sources.map { it.title }
     fun groupIds(group: AnimeSearchGroup) =
         (listOfNotNull(group.subject?.let(::animeSubjectIds)) + group.sources.map { it.externalIds })
-            .flatMap(::animeAuthoritativeIds).toSet()
+            .flatMapTo(mutableSetOf(), ::identifiers)
     fun groupYears(group: AnimeSearchGroup) = listOfNotNull(group.subject?.year) + group.sources.mapNotNull { it.year }
     fun canShareCard(title: AnimeSourceTitle, group: AnimeSearchGroup): Boolean {
-        val titleIds = animeAuthoritativeIds(title.externalIds)
+        val titleIds = identifiers(title.externalIds)
         val identities = groupIds(group)
         if (conflictingAnimeIds(titleIds, identities)) return false
         if (title.year != null && groupYears(group).any { it != title.year }) return false
-        val sharedId = titleIds.intersect(identities).isNotEmpty()
+        val sharedId = titleIds.any { it in identities }
         val workNames = groupNames(group)
-        if (animeWorkTitlesConflict(workNames, listOf(title.title), requireMatchingEdition = !sharedId)) return false
+        if (titleComparison.conflicts(workNames, listOf(title.title), requireMatchingEdition = !sharedId)) return false
         // Multiple native catalogues from one source remain distinct below this card.
         // Full-title display grouping never creates an episode or playback binding.
-        return sharedId || workNames.any { displayKeys(it).intersect(displayKeys(title.title)).isNotEmpty() }
+        return sharedId || workNames.any { name -> displayKeys(name).any { it in displayKeys(title.title) } }
     }
     distinctTitles.forEach { title ->
-        val identified = animeAuthoritativeIds(title.externalIds).flatMap { groupsById[it].orEmpty() }
+        val identified = identifiers(title.externalIds).flatMap { groupsById[it].orEmpty() }
             .distinct().filterNot(mergedGroups::contains)
         val candidates = identified.ifEmpty { displayKeys(title.title).flatMap { groupsByName[it].orEmpty() }.distinct() }
             .filter { it !in mergedGroups && canShareCard(title, groups[it]) }
@@ -663,7 +680,7 @@ private fun groupAnimeWorks(
             !conflictingAnimeIds(candidates.flatMap { groupIds(groups[it]) }.toSet(), emptySet()) &&
             candidates.flatMap { groupYears(groups[it]) }.distinct().size <= 1 &&
             candidates.all { left -> candidates.all { right ->
-                !animeWorkTitlesConflict(groupNames(groups[left]), groupNames(groups[right]))
+                !titleComparison.conflicts(groupNames(groups[left]), groupNames(groups[right]))
             } }
         val index = if (bridge) canonical.singleOrNull() ?: candidates.first()
             else if (canonical.isEmpty()) candidates.singleOrNull() else canonical.singleOrNull()
@@ -682,9 +699,6 @@ private fun groupAnimeWorks(
     }
     // When a later response enriches a visible native card, keep its key and position.
     // If a group splits, only one successor can keep its old key.
-    val oldBySubject = previous.mapNotNull { group -> group.subject?.id?.let { it to group.key } }.toMap()
-    val oldBySource = previous.flatMap { group -> group.sources.map { it.identity() to group.key } }.toMap()
-    val order = previous.mapIndexed { index, group -> group.key to index }.toMap()
     val activeGroups = groups.filterIndexed { index, _ -> index !in mergedGroups }
     val baselineKeys = activeGroups.mapTo(mutableSetOf()) { it.key }
     fun existingCanonicalKey(group: AnimeSearchGroup) = group.subject?.id?.let(oldBySubject::get)
@@ -696,7 +710,16 @@ private fun groupAnimeWorks(
             .filter { it !in canonicalKeys && (it == group.key || it !in baselineKeys) && it !in claimed }
             .minByOrNull { order.getValue(it) }
         val key = inherited?.takeIf(claimed::add) ?: group.key
-        group.copy(key = key, sources = group.sources.sortedBy { oldSourceOrder[it.identity()] ?: Int.MAX_VALUE })
+        val sources = if (oldSourceOrder.isEmpty() || group.sources.size < 2) group.sources
+            else group.sources.sortedBy { oldSourceOrder[it.identity()] ?: Int.MAX_VALUE }
+        // Stable UI keys never authorize reusing an outdated provider object or its metadata.
+        val old = order[key]?.let { previous[it] }
+        when {
+            old != null && old.subject === group.subject && old.sources.size == sources.size &&
+                sources.indices.all { old.sources[it] === sources[it] } -> old
+            group.key == key && group.sources === sources -> group
+            else -> group.copy(key = key, sources = sources)
+        }
     }
     if (!keepPreviousOrder) return retained
     val exactQuery = normalized(query)

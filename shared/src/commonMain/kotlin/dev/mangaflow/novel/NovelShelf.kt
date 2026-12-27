@@ -152,7 +152,7 @@ internal fun NovelShelf(
         library.followHistory.values.maxOfOrNull { it.latest.at.takeIf { stamp -> stamp <= now } ?: 0L }
             ?.takeIf { it > 0L }?.let { formatInstantMillis(it, "MM-dd HH:mm") }
     }
-    val sections = remember(filter, library.following, localId) {
+    val sections = remember(filter == ShelfSection.FAILED, library.following, localId) {
         if (filter == ShelfSection.FAILED || library.following.any { it.sourceId != localId }) ShelfSection.entries
         else ShelfSection.entries.dropLast(1)
     }
@@ -169,29 +169,39 @@ internal fun NovelShelf(
             ShelfSection.FAILED -> key in failed
         }
     }
-    val counts = if (facts == null || checkingLocal) null else remember(matches, positions, read, bookmarked, library.following, offline, updated,
-        failed.keys, localId, missing, checkingLocal, sections) {
-        matches?.let { books ->
-            val totals = IntArray(sections.size)
-            for (book in books) {
+    // Follow checks update independently. Count the two changing sections from
+    // their keys instead of walking every shelf section for every reply.
+    val counts = if (facts == null || checkingLocal || matches == null) null else {
+        val matched = remember(matches, owners) {
+            if (matches === library.saved) owners.keys else matches.mapTo(mutableSetOf()) { it.key }
+        }
+        val totals = remember(matches, positions.keys, read, bookmarked.keys, library.following, offline.keys,
+            localId, missing, sections) {
+            val fixed = sections.filter { it != ShelfSection.UPDATED && it != ShelfSection.FAILED }
+            val result = IntArray(ShelfSection.entries.size)
+            for (book in matches) {
                 val key = book.key
-                sections.forEachIndexed { index, section -> if (includes(key, section)) totals[index]++ }
+                for (section in fixed) if (includes(key, section)) result[section.ordinal]++
             }
-            totals.toList()
+            result
+        }
+        remember(totals, matched, updated, failed.keys) {
+            sections.map { section ->
+                when (section) {
+                    ShelfSection.UPDATED -> updated.count { it in matched }
+                    ShelfSection.FAILED -> failed.keys.count { it in matched }
+                    else -> totals[section.ordinal]
+                }
+            }
         }
     }
-    val visible = remember(matches, filter, order,
-        positions.takeIf { filter == ShelfSection.READING || order == NovelShelfOrder.RECENT },
-        read.takeIf { filter == ShelfSection.WAITING }, bookmarked.takeIf { filter == ShelfSection.BOOKMARKS },
-        library.following.takeIf { filter == ShelfSection.FOLLOWED }, offline.takeIf { filter == ShelfSection.OFFLINE },
-        missing.takeIf { filter == ShelfSection.READING || filter == ShelfSection.WAITING || filter == ShelfSection.OFFLINE },
-        localId, checkingLocal && (filter == ShelfSection.OFFLINE || filter == ShelfSection.READING || filter == ShelfSection.WAITING),
-        updated.takeIf { filter == ShelfSection.UPDATED || order == NovelShelfOrder.UPDATED },
-        failed.keys.takeIf { filter == ShelfSection.FAILED }) {
-        val books = if (filter == ShelfSection.ALL) matches.orEmpty() else matches.orEmpty().filter { includes(it.key, filter) }
+    // All orders are stable. Switching sections or completing a local file
+    // check can reuse the same ordered shelf, including title/time ties.
+    val ordered = remember(matches, order, positions.takeIf { order == NovelShelfOrder.RECENT },
+        updated.takeIf { order == NovelShelfOrder.UPDATED }) {
+        val books = matches.orEmpty()
         when (order) {
             NovelShelfOrder.RECENT -> if (positions.isEmpty()) books else {
-                // Sort only the started titles. Preserve insertion order for the rest of a large shelf.
                 val recent = mutableListOf<Pair<NovelBook, Long>>()
                 val remaining = mutableListOf<NovelBook>()
                 for (book in books) {
@@ -211,6 +221,14 @@ internal fun NovelShelf(
                 fresh + remaining
             }
         }
+    }
+    val visible = remember(ordered, filter, positions.keys.takeIf { filter == ShelfSection.READING },
+        read.takeIf { filter == ShelfSection.WAITING }, bookmarked.keys.takeIf { filter == ShelfSection.BOOKMARKS },
+        library.following.takeIf { filter == ShelfSection.FOLLOWED }, offline.keys.takeIf { filter == ShelfSection.OFFLINE },
+        missing.takeIf { filter == ShelfSection.READING || filter == ShelfSection.WAITING || filter == ShelfSection.OFFLINE },
+        localId, checkingLocal && (filter == ShelfSection.OFFLINE || filter == ShelfSection.READING || filter == ShelfSection.WAITING),
+        updated.takeIf { filter == ShelfSection.UPDATED }, failed.keys.takeIf { filter == ShelfSection.FAILED }) {
+        if (filter == ShelfSection.ALL) ordered else ordered.filter { includes(it.key, filter) }
     }
     Column(Modifier.fillMaxSize()) {
         val targets = if (filter != ShelfSection.FAILED) emptyMap() else remember(visible, failed) {
@@ -241,6 +259,7 @@ internal fun NovelShelf(
         val positionsByFilter = key(order) { List(ShelfSection.entries.size) { rememberLazyGridState() } }
         val grid = if (terms.isEmpty()) positionsByFilter[filter.ordinal]
             else key(filter, order, terms) { rememberLazyGridState() }
+        val covers = remember(grid) { NovelCoverWindow(grid) }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             when {
                 matches == null -> QuietLoading("正在查找书架")
@@ -301,6 +320,7 @@ internal fun NovelShelf(
                             span = if (spotlight) ({ i, _ -> GridItemSpan(if (i == 0) maxLineSpan else 1) }) else null,
                             contentType = { i, _ -> if (spotlight && i == 0) "resume" else if (list) "list" else "wall" }) { index, book ->
                             val key = book.key
+                            val loadCover = active && covers.includes(index)
                             val unavailable = key in missing
                             val verifying = checkingLocal && key.sourceId == localId
                             val position = positions[key]?.takeUnless { unavailable || verifying }
@@ -324,7 +344,7 @@ internal fun NovelShelf(
                             }
                             if (spotlight && index == 0 && position != null) {
                                 NovelResumeSpotlight(book, position, sourceLabel(book.sourceId), active,
-                                    { onOpen(book) }, onResume, status = note)
+                                    { onOpen(book) }, onResume, status = note, loadCover = loadCover)
                                 return@itemsIndexed
                             }
                             val byline = listOf(sourceLabel(book.sourceId), book.author).distinct()
@@ -340,9 +360,10 @@ internal fun NovelShelf(
                                 else -> null
                             }
                             if (list) NovelShelfLine(book, byline, highlight, note, error, position, compact,
-                                active, action, onOpen, onResume)
+                                active, action, onOpen, onResume, loadCover)
                             else NovelBookCard(book, byline, note, position, wide, active, { onOpen(book) }, onResume,
-                                highlight = highlight, accent = check?.updated == true, error = error, action = action)
+                                highlight = highlight, accent = check?.updated == true, error = error, action = action,
+                                loadCover = loadCover)
                         }
                     }
                     if (platformKind == PlatformKind.DESKTOP) DesktopVerticalScrollbar(grid,
@@ -432,7 +453,7 @@ private fun NovelShelfControls(
 private fun NovelShelfLine(
     book: NovelBook, byline: String, highlight: String, note: String?, error: Boolean, position: NovelCheckpoint?,
     compact: Boolean, active: Boolean, action: ActionMenuEntry?, onOpen: (NovelBook) -> Unit,
-    onResume: (NovelCheckpoint) -> Unit,
+    onResume: (NovelCheckpoint) -> Unit, loadCover: Boolean,
 ) {
     val colors = MaterialTheme.colorScheme
     val cover = if (compact) 68.dp else 84.dp
@@ -449,7 +470,8 @@ private fun NovelShelfLine(
         CompactSearchWorkLayout(modifier = Modifier.fillMaxWidth().background(fill, RoundedCornerShape(10.dp))
             .novelWorkClick(input, active, "打开作品目录", open, manage).padding(vertical = 8.dp),
             cover = {
-                NovelCover(book, Modifier.size(cover, cover * 1.5f).mangaCoverCard(9.dp, 5.dp), canRetry = active)
+                NovelCover(book, Modifier.size(cover, cover * 1.5f).mangaCoverCard(9.dp, 5.dp),
+                    canRetry = active, load = loadCover)
             },
             identity = {
                 Text(searchMatchText(book.title, highlight, colors.primary), style = browseTitleStyle(16.sp, 21.sp),

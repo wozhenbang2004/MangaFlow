@@ -143,41 +143,65 @@ internal fun sameObservedAnimeSeason(left: String, right: String): Boolean {
     return expected == signature(right)
 }
 
-/** A generic alias must not erase a different season, film, fan edit or live-action version.
- * Shared IDs may explain an omitted format label, but never contradictory explicit labels. */
+/** These labels describe titles only, never playback identity. The comparison cache
+ * is local to one aggregation, so a source replacement always gets a fresh pass. */
+private class AnimeTitleEvidence(raw: String) {
+    val key = animeWorkTitleKey(raw)
+    val seasons = mutableSetOf<Int>()
+    val bareNames = mutableSetOf<String>()
+    val editions = mutableSetOf<String>()
+
+    init {
+        val text = normalizeNfkc(raw).lowercase()
+        autoSeasonSignature(raw)?.let { (base, season) ->
+            bareNames += base
+            seasons += season
+        }
+        for (match in animeExplicitSeason.findAll(text)) {
+            val label = match.groupValues.drop(1).firstOrNull(String::isNotBlank).orEmpty()
+            animeSeasonNumber(label)?.let { seasons += it }
+            bareNames += animeWorkTitleKey(text.removeRange(match.range))
+        }
+        for ((label, pattern) in animeEditionMarkers) if (pattern.containsMatchIn(text)) editions += label
+    }
+}
+
+internal class AnimeTitleComparison {
+    private val cache = mutableMapOf<String, AnimeTitleEvidence>()
+
+    private fun labels(names: List<String>): List<AnimeTitleEvidence> =
+        names.map { title -> cache.getOrPut(title) { AnimeTitleEvidence(title) } }
+
+    fun conflicts(left: List<String>, right: List<String>, requireMatchingEdition: Boolean = false): Boolean =
+        conflictBetween(labels(left), labels(right), requireMatchingEdition)
+}
+
 internal fun animeWorkTitlesConflict(
     left: List<String>, right: List<String>, requireMatchingEdition: Boolean = false,
+): Boolean = conflictBetween(left.map(::AnimeTitleEvidence), right.map(::AnimeTitleEvidence), requireMatchingEdition)
+
+/** A generic alias must not erase a different season, film, fan edit or live-action version.
+ * Shared IDs may explain an omitted format label, but never contradictory explicit labels. */
+private fun conflictBetween(
+    first: List<AnimeTitleEvidence>, second: List<AnimeTitleEvidence>, requireMatchingEdition: Boolean,
 ): Boolean {
-    fun seasons(names: List<String>) = names.flatMap { raw ->
-        val text = normalizeNfkc(raw).lowercase()
-        listOfNotNull(autoSeasonSignature(raw)?.second) + animeExplicitSeason.findAll(text).mapNotNull { match ->
-            animeSeasonNumber(match.groupValues.drop(1).firstOrNull(String::isNotBlank).orEmpty())
-        }.toList()
-    }.toSet()
-    val leftSeasons = seasons(left)
-    val rightSeasons = seasons(right)
+    val leftSeasons = first.flatMapTo(mutableSetOf()) { it.seasons }
+    val rightSeasons = second.flatMapTo(mutableSetOf()) { it.seasons }
     if (leftSeasons.isNotEmpty() && rightSeasons.isNotEmpty() && leftSeasons != rightSeasons) return true
-    val completeNames = left.map(::animeWorkTitleKey).toSet().intersect(right.map(::animeWorkTitleKey).toSet())
-        .filter(String::isNotBlank)
-    val bareSeasonNames = (left + right).flatMap { raw ->
-        val text = normalizeNfkc(raw).lowercase()
-        listOfNotNull(autoSeasonSignature(raw)?.first) + animeExplicitSeason.findAll(text).map { match ->
-            animeWorkTitleKey(text.removeRange(match.range))
-        }.toList()
-    }.toSet()
     // A complete supplied original title may express a sequel with a subtitle instead
     // of a season label. The bare series name obtained by removing a season is excluded.
-    val exactAlias = completeNames.any { it !in bareSeasonNames }
+    val exactAlias = if (!requireMatchingEdition) false else {
+        val complete = second.mapTo(mutableSetOf()) { it.key }
+        first.forEach { complete.removeAll(it.bareNames) }
+        second.forEach { complete.removeAll(it.bareNames) }
+        first.any { it.key.isNotBlank() && it.key in complete }
+    }
     val requireLabels = requireMatchingEdition && !exactAlias
     if (requireLabels && leftSeasons.isEmpty() != rightSeasons.isEmpty()) return true
-    fun editions(names: List<String>) = animeEditionMarkers.filter { (_, pattern) ->
-        names.any { pattern.containsMatchIn(normalizeNfkc(it).lowercase()) }
-    }.map { it.first }.toSet()
-    val leftEditions = editions(left)
-    val rightEditions = editions(right)
-    if ((leftEditions - rightEditions + (rightEditions - leftEditions)).any {
-        it == "fan-edit" || it == "live-action"
-    }) return true
+    val leftEditions = first.flatMapTo(mutableSetOf()) { it.editions }
+    val rightEditions = second.flatMapTo(mutableSetOf()) { it.editions }
+    if (("fan-edit" in leftEditions) != ("fan-edit" in rightEditions) ||
+        ("live-action" in leftEditions) != ("live-action" in rightEditions)) return true
     return leftEditions != rightEditions &&
         (requireLabels || (leftEditions.isNotEmpty() && rightEditions.isNotEmpty()))
 }

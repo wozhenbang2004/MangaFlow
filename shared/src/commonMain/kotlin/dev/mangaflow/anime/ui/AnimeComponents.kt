@@ -257,6 +257,7 @@ internal fun AnimeSubjectRow(
     trailing: (@Composable () -> Unit)? = null,
     ratings: (@Composable () -> Unit)? = null,
     onOpenLabel: String = "查看详情",
+    loadArtwork: Boolean = true,
     onLongClick: (() -> Unit)? = null,
 ) {
     val interaction = remember(subject.id) { MutableInteractionSource() }
@@ -267,7 +268,7 @@ internal fun AnimeSubjectRow(
             onLongClickLabel = if (onLongClick != null) "番剧操作" else null, onLongClick = onLongClick)
         .padding(vertical = 8.dp, horizontal = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-        AnimePoster(subject, Modifier.size(56.dp, 84.dp))
+        AnimePoster(subject, Modifier.size(56.dp, 84.dp), loadArtwork = loadArtwork)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(subject.title, style = animeWorkTitleStyle(),
                 maxLines = 2, overflow = TextOverflow.Ellipsis)

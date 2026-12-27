@@ -45,26 +45,14 @@ internal fun combineAnimeDiscoveryItems(
     secondary: List<AnimeDiscoveryItem>,
     previous: List<AnimeDiscoveryItem> = emptyList(),
 ): List<AnimeDiscoveryItem> {
-    val first = primary.distinctBy { it.key }.map(::DiscoveryWork)
-    val second = secondary.distinctBy { it.key }.map(::DiscoveryWork)
-    val firstCandidates = DiscoveryMatches(first)
-    val secondCandidates = DiscoveryMatches(second)
-    val firstChoices = first.associate { it.item.key to secondCandidates.uniquePeer(it) }
-    val secondChoices = second.associate { it.item.key to firstCandidates.uniquePeer(it) }
-    val admitted = mutableSetOf<String>()
-    val interleaved = buildList<AnimeDiscoveryItem> {
-        fun addWork(work: DiscoveryWork, peer: DiscoveryWork?, reciprocal: Map<String, DiscoveryWork?>) {
-            if (!admitted.add(work.item.key)) return
-            val counterpart = peer?.takeIf { reciprocal[it.item.key]?.item?.key == work.item.key }
-            if (counterpart == null) add(work.item.withDiscoveryScore())
-            else if (admitted.add(counterpart.item.key)) add(mergeDiscoveryWorks(work.item, counterpart.item))
-        }
-        repeat(maxOf(first.size, second.size)) { index ->
-            first.getOrNull(index)?.let { addWork(it, firstChoices[it.item.key], secondChoices) }
-            second.getOrNull(index)?.let { addWork(it, secondChoices[it.item.key], firstChoices) }
-        }
+    // The common one-provider page needs no title normalization or identity index.
+    // Still reconcile keys: a peer can disappear from a formerly combined feed.
+    val interleaved = when {
+        primary.isEmpty() || secondary.isEmpty() ->
+            primary.ifEmpty { secondary }.distinctBy { it.key }.map { it.withDiscoveryScore() }
+        else -> pairDiscoveryItems(primary, secondary)
     }
-    if (previous.isEmpty()) return interleaved
+    if (previous.isEmpty() || interleaved.isEmpty()) return interleaved
     val previousPositions = previous.mapIndexed { index, item -> item.key to index }.toMap()
     val previousKeys = buildMap<String, String> {
         for (item in previous) for (identity in item.discoveryKeys()) {
@@ -79,11 +67,34 @@ internal fun combineAnimeDiscoveryItems(
             .minByOrNull { previousPositions.getValue(it) }
         val key = retained ?: item.key
         claimed += key
-        item.copy(key = key)
+        if (key == item.key) item else item.copy(key = key)
     }
 }
 
-private class DiscoveryWork(val item: AnimeDiscoveryItem) {
+private fun pairDiscoveryItems(primary: List<AnimeDiscoveryItem>, secondary: List<AnimeDiscoveryItem>): List<AnimeDiscoveryItem> {
+    val titleComparison = AnimeTitleComparison()
+    val first = primary.distinctBy { it.key }.map { DiscoveryWork(it, titleComparison) }
+    val second = secondary.distinctBy { it.key }.map { DiscoveryWork(it, titleComparison) }
+    val firstCandidates = DiscoveryMatches(first)
+    val secondCandidates = DiscoveryMatches(second)
+    val firstChoices = first.associate { it.item.key to secondCandidates.uniquePeer(it) }
+    val secondChoices = second.associate { it.item.key to firstCandidates.uniquePeer(it) }
+    val admitted = mutableSetOf<String>()
+    return buildList {
+        fun addWork(work: DiscoveryWork, peer: DiscoveryWork?, reciprocal: Map<String, DiscoveryWork?>) {
+            if (!admitted.add(work.item.key)) return
+            val counterpart = peer?.takeIf { reciprocal[it.item.key]?.item?.key == work.item.key }
+            if (counterpart == null) add(work.item.withDiscoveryScore())
+            else if (admitted.add(counterpart.item.key)) add(mergeDiscoveryWorks(work.item, counterpart.item))
+        }
+        repeat(maxOf(first.size, second.size)) { index ->
+            first.getOrNull(index)?.let { addWork(it, firstChoices[it.item.key], secondChoices) }
+            second.getOrNull(index)?.let { addWork(it, secondChoices[it.item.key], firstChoices) }
+        }
+    }
+}
+
+private class DiscoveryWork(val item: AnimeDiscoveryItem, private val titleComparison: AnimeTitleComparison) {
     val provider = item.discoveryProvider
     val titles = (listOfNotNull(item.title, item.subject?.title, item.subject?.originalTitle, item.reference?.title) +
         item.aliases).filter(String::isNotBlank).distinct()
@@ -96,8 +107,8 @@ private class DiscoveryWork(val item: AnimeDiscoveryItem) {
             provider != AnimeDiscoveryProvider.DOUBAN && other.provider != AnimeDiscoveryProvider.DOUBAN &&
             (item.year == null || other.item.year == null || item.year == other.item.year) &&
             (item.format == null || other.item.format == null || item.format == other.item.format) &&
-            !conflictingAnimeIds(ids, other.ids) && !animeWorkTitlesConflict(titles, other.titles,
-                requireMatchingEdition = ids.intersect(other.ids).isEmpty())
+            !conflictingAnimeIds(ids, other.ids) && !titleComparison.conflicts(titles, other.titles,
+                requireMatchingEdition = ids.none { it in other.ids })
 
     fun compatibleWithoutId(other: DiscoveryWork): Boolean {
         if (!compatible(other)) return false

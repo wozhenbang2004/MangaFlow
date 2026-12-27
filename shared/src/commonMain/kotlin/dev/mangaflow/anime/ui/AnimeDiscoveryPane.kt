@@ -751,7 +751,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
     val arrival = if (atStart && key != animeDiscoveryFeedKey(AnimeDiscoveryTab.GENRES))
         rememberSceneArrival(destination, active && hasWorks) else null
     val headerArrival = arrival.takeIf { firstBatchReady }
-    val artwork by rememberDiscoveryArtwork(active, scroll)
+    val artwork = rememberDiscoveryArtwork(active, scroll)
     val featuredKeys = remember(featured) { featured.map { it.discoveryItem.key } }
     val works = remember(feed?.items, featuredKeys) {
         val items = feed?.items.orEmpty()
@@ -906,7 +906,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
             }
             if (gallery) item(key = "featured", span = { GridItemSpan(maxLineSpan) }) {
                 androidx.compose.runtime.key(pickVisit?.basis, pickVisit?.batch) {
-                    AnimeFeaturedCarousel(featured, active = active, visible = "featured" in artwork, arrival = arrival,
+                    AnimeFeaturedCarousel(featured, active = active, visible = artwork.shows("featured"), arrival = arrival,
                         selectedKey = if (pickVisit == null) scrolls.featuredKey else pickVisit.selectedKey,
                         onSelected = { selected ->
                             if (pickVisit == null) scrolls.featuredKey = selected
@@ -998,7 +998,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                     itemsIndexed(shows, key = { _, it -> it.key }, contentType = { _, _ -> "anime-work" }) { index, item ->
                         AnimeDiscoveryCard(item, feed.query, modifier = enterWork(start + index).then(cardFocus(item)),
                             list = columns == 1, showPoster = hasCalendarArtwork, fitsSecondFact = fitsSecondFact,
-                            active = active, loadArtwork = item.key in artwork, progress = item.subject?.let { partial[it.id] },
+                            active = active, loadArtwork = artwork.shows(item.key), progress = item.subject?.let { partial[it.id] },
                             onScores = onScores.takeIf { active },
                             workActions = workActions.takeIf { active },
                             onOpen = { openCard(item) })
@@ -1014,7 +1014,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                 }
                 itemsIndexed(works, key = { _, it -> it.key }, contentType = { _, _ -> "anime-work" }) { index, item ->
                     AnimeDiscoveryCard(item, feed.query, modifier = enterWork(index).then(cardFocus(item)), list = columns == 1,
-                        pickReason = pickReasons[item.key], loadArtwork = item.key in artwork,
+                        pickReason = pickReasons[item.key], loadArtwork = artwork.shows(item.key),
                         ranking = key == animeDiscoveryFeedKey(AnimeDiscoveryTab.RANKING),
                         showPoster = hasCalendarArtwork, onScores = onScores.takeIf { active }, fitsSecondFact = fitsSecondFact,
                         active = active, progress = item.subject?.let { partial[it.id] },

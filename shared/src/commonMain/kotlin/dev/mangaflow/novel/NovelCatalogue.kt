@@ -58,10 +58,11 @@ internal class NovelCatalogue(
     private var rowRevision = 0L
     private var publishedRevision = 0L
     private val projection = Mutex()
-    // Maps directly to existing groups. Only a published revision may replace the lookup.
-    private var editions: Map<NovelBookKey, List<NovelBook>> = emptyMap()
+    private var projecting: Job? = null
+
     fun groupFor(book: NovelBookKey): List<NovelBook>? {
-        val group = editions[book] ?: return null
+        val groups = state.groups
+        val group = groups.getOrNull(groups.novelRowOf(book)) ?: return null
         return group.takeIf { row -> row.all { selected[it.sourceId] == versionFor(it.sourceId) } }
     }
 
@@ -78,8 +79,13 @@ internal class NovelCatalogue(
     fun presentation(scope: Map<String, NovelSourceVersion>): NovelBrowseState {
         if (owns(scope)) return state
         val retained = retained(scope)
-        val groups = state.groups.mapNotNull { group ->
-            group.filter { it.sourceId in retained }.takeIf { it.isNotEmpty() }
+        val groups = when {
+            retained.isEmpty() -> emptyList()
+            retained.size == selected.size -> state.groups
+            else -> state.groups.mapNotNull { group ->
+                if (group.all { it.sourceId in retained }) group
+                else group.filter { it.sourceId in retained }.takeIf { it.isNotEmpty() }
+            }
         }
         return NovelBrowseState(
             groups = groups,
@@ -111,7 +117,6 @@ internal class NovelCatalogue(
         sources = providers.filter { it.id in scope }
         // Keep only still-owned editions on screen while the full merged index
         // is being rebuilt off Main. In particular, never display a prior login.
-        editions = buildMap { for (row in visible) for (book in row) put(book.key, row) }
         rowRevision++
         publish(visible)
     }
@@ -192,6 +197,8 @@ internal class NovelCatalogue(
         lifetime++
         val interrupted = requests.values.toList()
         requests.clear()
+        // Also retire the standalone catch-up projection launched on fresh/refresh.
+        projecting?.cancel()
         interrupted.forEach { it.job.cancel() }
     }
 
@@ -226,7 +233,8 @@ internal class NovelCatalogue(
             val version = selected[id]?.takeIf { it == versionFor(id) } ?: return@mapNotNull null
             val owner = Any()
             fun current() = requests[id]?.owner === owner && versionFor(id) == version
-            val prior = if (page == 0) emptyList() else pages[id]?.rows.orEmpty()
+            val previousRows = pages[id]?.rows.orEmpty()
+            val prior = if (page == 0) emptyList() else previousRows
             val firstTerm = if (page == 0) query else pages[id]?.term ?: query
             val job = launch(start = CoroutineStart.LAZY) {
                 var tryingFragments = false
@@ -254,15 +262,32 @@ internal class NovelCatalogue(
                     } else firstTerm to original
                     slow?.cancel()
                     if (!current()) return@launch
+                    // Share the published lookup only when it includes every cached
+                    // page. A concurrent reply may still be waiting for projection.
+                    val committed = if (page != 0 && publishedRevision == rowRevision)
+                        state.groups as? NovelCatalogueRows else null
                     val accepted = withContext(Dispatchers.Default) {
-                        val existing = prior.mapTo(mutableSetOf()) { it.book.key }
-                        val appended = result.books.mapNotNull { book ->
-                            book.takeIf {
-                                it.sourceId == id && it.id.isNotBlank() && it.title.isNotBlank() && existing.add(it.key)
-                            }?.let(::Candidate)
+                        val existing = mutableSetOf<NovelBookKey>()
+                        if (committed == null) for ((index, candidate) in prior.withIndex()) {
+                            if (index % 128 == 0) ensureActive()
+                            existing.add(candidate.book.key)
+                        }
+                        fun known(key: NovelBookKey) = key.sourceId == id &&
+                            (key in existing || committed != null && committed.rowOf(key) >= 0)
+                        // Reuse normalization only within the same source version and for a
+                        // complete book match. A changed jacket, chapter or URL must propagate.
+                        var acceptedCount = 0
+                        val appended = result.books.mapIndexedNotNull { index, book ->
+                            if (index % 128 == 0) ensureActive()
+                            if (book.sourceId != id || book.id.isBlank() || book.title.isBlank()) return@mapIndexedNotNull null
+                            val key = book.key
+                            if (committed != null && committed.rowOf(key) >= 0 || !existing.add(key))
+                                return@mapIndexedNotNull null
+                            val old = if (page == 0) previousRows.getOrNull(acceptedCount++) else null
+                            if (old != null && old.book == book) old else Candidate(book)
                         }
                         if (result.books.isNotEmpty() && appended.isEmpty() &&
-                            result.books.none { it.title.isNotBlank() && it.key in existing }) {
+                            result.books.none { it.title.isNotBlank() && known(it.key) }) {
                             throw SourceException("作品条目格式异常。")
                         }
                         val next = when {
@@ -271,10 +296,16 @@ internal class NovelCatalogue(
                             // Only a known book from this source plus a real advancing link can
                             // keep the manual action alive after a wholly overlapping page.
                             else -> result.confirmedNextPage?.takeIf { cursor ->
-                                cursor > page && result.books.any { it.title.isNotBlank() && it.key in existing }
+                                cursor > page && result.books.any { it.title.isNotBlank() && known(it.key) }
                             }
                         }
-                        val rows = if (appended.isEmpty()) prior else prior + appended
+                        val rows = when {
+                            appended.isEmpty() -> prior
+                            page == 0 && appended.size == previousRows.size &&
+                                appended.indices.all { appended[it] === previousRows[it] } -> previousRows
+                            prior.isEmpty() -> appended
+                            else -> prior + appended
+                        }
                         SourcePage(rows, next, page, monotonicTimeMillis(), term,
                             manualOnly = next != null && appended.isEmpty())
                     }
@@ -282,7 +313,7 @@ internal class NovelCatalogue(
                         val previous = pages.put(id, accepted)
                         failures.remove(id)
                         // Cursor and retry state still publish in finally; unchanged rows need no new grouping.
-                        if (previous?.rows !== accepted.rows) rowRevision++
+                        if (previous?.rows.orEmpty() !== accepted.rows) rowRevision++
                         projectRows()
                     }
                 } catch (failure: Exception) {
@@ -309,30 +340,37 @@ internal class NovelCatalogue(
     // the newest per-site pages instead of allocating a copy of every row per reply.
     private suspend fun projectRows(): Unit = projection.withLock {
         val revision = rowRevision
-        if (revision == publishedRevision) return@withLock
+        if (!attached || revision == publishedRevision) return@withLock
+        projecting = currentCoroutineContext()[Job]
+        try {
+            publishRows(revision)
+        } finally {
+            projecting = null
+        }
+    }
+
+    private suspend fun publishRows(revision: Long) {
         val owner = lifetime
         val lists = sources.map { pages[it.id]?.rows.orEmpty() }
         val previous = state.groups
-        val (groups, lookup) = withContext(Dispatchers.Default) {
+        val groups = withContext(Dispatchers.Default) {
             val context = coroutineContext
-            val anchors = buildMap<NovelBookKey, Int> {
+            // Ordinary pages already carry the edition index. A temporary, source-pruned
+            // presentation may lack it until the new projection is published.
+            val anchors = if (previous is NovelCatalogueRows) null else buildMap<NovelBookKey, Int> {
                 previous.forEachIndexed { index, group ->
                     if (index % 128 == 0) context.ensureActive()
                     put(group.first().key, index)
                 }
             }
-            val rows = groupNovelResults(lists, anchors, if (query.isNotBlank()) exactTitle else null)
-            val index = buildMap<NovelBookKey, List<NovelBook>>(rows.size) {
-                for ((i, row) in rows.withIndex()) {
-                    if (i % 128 == 0) context.ensureActive()
-                    for (book in row) put(book.key, row)
-                }
+            val rows = groupNovelResults(lists, if (query.isNotBlank()) exactTitle else null) { key ->
+                if (anchors != null) anchors[key]
+                else previous.novelRowOf(key).takeIf { it >= 0 && previous[it].first().key == key }
             }
-            rows to index
+            indexedNovelRows(rows, previous)
         }
         if (owner == lifetime && revision == rowRevision && publishedRevision != revision) {
             publishedRevision = revision
-            editions = lookup
             publish(groups)
         }
     }
@@ -387,15 +425,15 @@ private data class Candidate(val book: NovelBook) {
 /** Share a result row only for a display candidate. Each edition keeps its native identity. */
 private suspend fun groupNovelResults(
     lists: List<List<Candidate>>,
-    formerRepresentatives: Map<NovelBookKey, Int>,
     exactTitle: String?,
+    formerRank: (NovelBookKey) -> Int?,
 ): List<List<NovelBook>> {
     val byTitle = linkedMapOf<String, MutableList<MutableList<Candidate>>>()
     for (index in 0 until (lists.maxOfOrNull { it.size } ?: 0)) {
         if (index % 64 == 0) currentCoroutineContext().ensureActive()
         for (list in lists) {
             val candidate = list.getOrNull(index) ?: continue
-            val groups = byTitle.getOrPut(candidate.title) { mutableListOf() }
+            val groups = byTitle.getOrPut(candidate.title) { ArrayList(1) }
             val match = groups.singleOrNull { group ->
                 group.none { it.book.sourceId == candidate.book.sourceId } &&
                     (candidate.author.isBlank() || group.all { it.author.isBlank() || it.author == candidate.author })
@@ -408,8 +446,10 @@ private suspend fun groupNovelResults(
     val exact = exactTitle?.let { byTitle.remove(it) }
     val ordered = if (exact == null) byTitle.values.asSequence()
         else sequenceOf(exact) + byTitle.values.asSequence()
+    val context = currentCoroutineContext()
     return buildList(byTitle.size + (exact?.size ?: 0)) {
         for (groups in ordered) for (group in groups) {
+            if (size % 128 == 0) context.ensureActive()
             if (group.size == 1) {
                 add(listOf(group[0].book))
                 continue
@@ -418,7 +458,7 @@ private suspend fun groupNovelResults(
             var first = 0
             var earliest = Int.MAX_VALUE
             for (i in group.indices) {
-                val rank = formerRepresentatives[group[i].book.key] ?: continue
+                val rank = formerRank(group[i].book.key) ?: continue
                 if (rank < earliest) {
                     first = i
                     earliest = rank

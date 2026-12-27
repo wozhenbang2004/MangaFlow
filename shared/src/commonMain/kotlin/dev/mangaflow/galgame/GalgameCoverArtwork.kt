@@ -1,5 +1,6 @@
 package dev.mangaflow.galgame
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -123,10 +124,17 @@ internal class GalCoverState(val images: GalCoverImages, wide: Boolean) {
 internal fun GalCoverPicture(
     state: GalCoverState, title: String, modifier: Modifier = Modifier, credit: String = "",
     miniature: Boolean = false, contentScale: ContentScale = MediaJacketScale, cacheOnly: Boolean = false,
+    active: Boolean = true,
 ) {
     val url = state.source
     if (url == null) {
         MediaCoverFallback(title, MediaCoverSection.GALGAME, modifier, credit = credit, miniature = miniature)
+        return
+    }
+    if (!active) {
+        // Keep the last frame behind a dialog. An incomplete fetch or fallback chain
+        // has no work to do until the owning surface is active again.
+        state.decoded?.let { Image(it.painter, null, modifier.fillMaxSize(), contentScale = contentScale) }
         return
     }
     val context = LocalMangaContext.current

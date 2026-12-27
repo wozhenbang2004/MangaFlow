@@ -29,7 +29,7 @@ import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
-import dev.mangaflow.ui.todayAnimeEntry
+import dev.mangaflow.ui.todayAnimeEntries
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -78,16 +78,14 @@ private fun localPicks(
     val years = mutableMapOf<Int, Int>()
     val seenTopics = mutableSetOf<String>()
     val seenYears = mutableSetOf<Int>()
-    val files = originals.associateBy { it.id }
+    // Share Today's source, legacy ownership and offline generation checks across both shortlists.
+    val ids = (recent + saved).mapTo(mutableSetOf()) { it.subject.id }
+    val accessible = todayAnimeEntries(ids, library, builtIns, sources, originals)
     val used = mutableSetOf<String>()
     fun add(row: AnimeLibraryEntry, history: Boolean, points: Int) {
         val id = row.subject.id
         if (id in used) return
-        // Preserve the full legacy ownership index, cleared checkpoints, source exclusions
-        // and exact offline generation checks used by Today's catalogue.
-        val localFile = row.resume?.localDownloadId?.let(files::get)
-        val entry = todayAnimeEntry(id, library, builtIns, sources, listOfNotNull(localFile))
-            ?.takeIf { it.eligible }?.anime ?: return
+        val entry = accessible[id]?.takeIf { it.eligible }?.anime ?: return
         if (history && entry.resume == null || !history && !entry.followed) return
         used += id
         val detail = entry.catalogDetail?.subject?.takeIf { it.id == id }
@@ -151,7 +149,8 @@ internal fun AnimeDiscoveryPicks(
         basis != AnimePickBasis.SAVED && library.entries.values.any { it.resume?.localDownloadId != null }
     }
     val originals = if (offline) controller.downloads.playable.collectAsStateWithLifecycle().value else emptyList()
-    val scope = remember(visit, basis, library, listings, originals, source?.items, state.libraryReadUnavailable) { Any() }
+    val scope = remember(visit, basis, library, listings, originals, source?.items, state.libraryReadUnavailable,
+        state.libraryRestoreEpoch) { Any() }
     var result by remember(scope) { mutableStateOf<Picks?>(null) }
     LaunchedEffect(active, scope) {
         if (!active || result != null || source == null || source.items.isEmpty()) return@LaunchedEffect

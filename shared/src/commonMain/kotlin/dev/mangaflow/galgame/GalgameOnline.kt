@@ -63,11 +63,16 @@ internal data class GalOnlineGame(
     val info: GalWorkInfo = GalWorkInfo(),
     val profile: GalWorkProfile = GalWorkProfile(),
 ) {
-    val stageId: String get() = "${source.name}:$key"
-    fun asGame(): GalGame = GalGame(
-        id = stageId, title = title, cover = cover, artwork = artwork, synopsis = synopsis,
+    // Immutable provider identity is used for merging, lookup, selection and actions.
+    // A data-class copy with a changed provider, key or external id recomputes both values.
+    val stageId: String = "${source.name}:$key"
+    val catalogVndbId: String? = normalizedGalVndbId(vndbId)
+    fun asGame(
+        id: String = stageId, jacket: String? = cover, scene: String? = artwork, favorite: Boolean = false,
+    ): GalGame = GalGame(
+        id = id, title = title, cover = jacket, artwork = scene, synopsis = synopsis, favorite = favorite,
         onlineSource = source, onlinePage = pageUrl, browserPlayable = browserPlayable,
-        vndbId = normalizedGalVndbId(vndbId), bangumiId = bangumiId?.takeIf { it > 0 },
+        vndbId = catalogVndbId, bangumiId = bangumiId?.takeIf { it > 0 },
         aliases = normalizedGalAliases(aliases),
     )
 }

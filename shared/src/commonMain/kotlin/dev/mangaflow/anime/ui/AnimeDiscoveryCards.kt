@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -49,15 +50,44 @@ import kotlin.math.roundToInt
 
 internal class AnimeDiscoveryReturn(val itemKey: String, val keyboard: Boolean, val offset: Int = 0)
 
-/** A lazy grid may precompose a whole row beyond the viewport. Only displayed work
- * keys should start artwork or score work, including on a suspended activity. */
+/** Each card observes only its own visibility. Entering a new row shouldn't invalidate
+ * the metadata, menus and ratings of every row that's already on screen. */
+@Stable
+internal class AnimeArtworkViewport(val active: Boolean, private val visibleKeys: State<Set<Any>>) {
+    @Composable
+    fun shows(key: Any): Boolean {
+        val visible = remember(this, key) {
+            derivedStateOf(structuralEqualityPolicy<Boolean>()) { key in visibleKeys.value }
+        }
+        return visible.value
+    }
+}
+
 @Composable
-internal fun rememberDiscoveryArtwork(active: Boolean, grid: LazyGridState): State<Set<Any>> {
+internal fun rememberDiscoveryArtwork(active: Boolean, grid: LazyGridState): AnimeArtworkViewport {
     val foreground = active && LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
     return remember(grid, foreground) {
-        derivedStateOf(structuralEqualityPolicy<Set<Any>>()) {
-            if (!foreground) emptySet() else grid.layoutInfo.visibleItemsInfo.mapTo(mutableSetOf<Any>()) { it.key }
-        }
+        AnimeArtworkViewport(foreground, derivedStateOf(structuralEqualityPolicy<Set<Any>>()) {
+            if (!foreground) emptySet() else with(grid.layoutInfo) {
+                visibleItemsInfo.mapNotNullTo(mutableSetOf()) {
+                    if (it.offset.y < viewportEndOffset && it.offset.y + it.size.height > viewportStartOffset) it.key else null
+                }
+            }
+        })
+    }
+}
+
+@Composable
+internal fun rememberDiscoveryArtwork(active: Boolean, list: LazyListState): AnimeArtworkViewport {
+    val foreground = active && LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
+    return remember(list, foreground) {
+        AnimeArtworkViewport(foreground, derivedStateOf(structuralEqualityPolicy<Set<Any>>()) {
+            if (!foreground) emptySet() else with(list.layoutInfo) {
+                visibleItemsInfo.mapNotNullTo(mutableSetOf()) {
+                    if (it.offset < viewportEndOffset && it.offset + it.size > viewportStartOffset) it.key else null
+                }
+            }
+        })
     }
 }
 
@@ -278,7 +308,7 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
         fitsSecondFact -> item.year?.takeIf { it > 0 }?.toString() ?: length.orEmpty()
         else -> ""
     }
-    AnimeCompactCoverCard(item.key, item.title, if (loadArtwork) posters else emptyList(), gridCaption, active = active,
+    AnimeCompactCoverCard(item.key, item.title, posters, gridCaption, active = active, loadArtwork = loadArtwork,
         compactFacts = compactFacts, progress = progress,
         ratings = primaryScore?.let { score -> {
             if (list) AnimeRatingBadges(item.key, scores, Modifier.fillMaxWidth(), onExpand = showScores)
@@ -325,7 +355,8 @@ internal fun animeDiscoverySourceProviders(item: AnimeDiscoveryItem, fallback: A
 @Composable
 internal fun AnimeSourceDiscoveryCard(title: AnimeSourceTitle, modifier: Modifier = Modifier,
     list: Boolean = false, sourceLabel: String? = null,
-    cardKey: String = title.sourceId + ":" + title.id, onSources: (() -> Unit)? = null, onOpen: () -> Unit) {
+    cardKey: String = title.sourceId + ":" + title.id, onSources: (() -> Unit)? = null,
+    loadArtwork: Boolean = true, onOpen: () -> Unit) {
     val metadata = listOfNotNull(title.year?.toString(), title.ratingText.takeIf(String::isNotBlank),
         title.episodeCount?.takeIf { it > 0 }?.let { "$it 集" }).take(2).joinToString(" · ")
     val update = title.updateText.takeIf(String::isNotBlank)
@@ -338,7 +369,7 @@ internal fun AnimeSourceDiscoveryCard(title: AnimeSourceTitle, modifier: Modifie
     val posters = remember(title.coverUrl, title.sourceId) {
         buildList<AnimeCover> { addCover(title.coverUrl, title.sourceId) }
     }
-    AnimeCompactCoverCard(cardKey, title.title, posters, caption,
+    AnimeCompactCoverCard(cardKey, title.title, posters, caption, loadArtwork = loadArtwork,
         ratings = null, captionBadge = sourceBadge,
         description = listOfNotNull(title.title, sourceLabel, update?.let { "来源标注：$it" },
             metadata.takeIf(String::isNotBlank)).joinToString("，"),
@@ -375,6 +406,7 @@ private fun AnimeCompactCoverCard(key: String, title: String, posters: List<Anim
     list: Boolean, captionBadge: (@Composable () -> Unit)? = null, showPoster: Boolean = true,
     captionLines: Int = 1, rank: Int? = null, onManage: (() -> Unit)? = null,
     active: Boolean = true, compactFacts: Boolean = false, progress: AnimeWatchProgress? = null,
+    loadArtwork: Boolean = true,
     desktopActions: List<DesktopMenuAction> = emptyList(), onOpen: () -> Unit) {
     val interaction = remember(key) { MutableInteractionSource() }
     val location = remember(progress) {
@@ -408,7 +440,7 @@ private fun AnimeCompactCoverCard(key: String, title: String, posters: List<Anim
             if (rank != null) Text(rank.toString(), Modifier.widthIn(min = 25.dp).clearAndSetSemantics { },
                 style = mangaMetricValueStyle(16.sp, 21.sp), color = MaterialTheme.colorScheme.primary,
                 maxLines = 1)
-            if (showPoster) AnimePoster(posters, title, Modifier.width(58.dp).height(84.dp))
+            if (showPoster) AnimePoster(posters, title, Modifier.width(58.dp).height(84.dp), loadArtwork = loadArtwork)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(title, Modifier.clearAndSetSemantics { }, style = animeWorkTitleStyle(), maxLines = 2,
                     overflow = TextOverflow.Ellipsis)
@@ -421,7 +453,7 @@ private fun AnimeCompactCoverCard(key: String, title: String, posters: List<Anim
         val desktop = platformKind == PlatformKind.DESKTOP
         Column(click) {
             if (showPoster) Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f)) {
-                AnimePoster(posters, title, Modifier.matchParentSize(), credit = caption, retry = active)
+                AnimePoster(posters, title, Modifier.matchParentSize(), credit = caption, retry = active, loadArtwork = loadArtwork)
                 // A provider's actual place in the chart stays with the artwork, even after filtering.
                 if (rank != null) {
                     val colors = MaterialTheme.colorScheme

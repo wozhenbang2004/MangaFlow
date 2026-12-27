@@ -58,6 +58,7 @@ import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.ZoneGlyph
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
@@ -90,7 +91,9 @@ internal fun DrawerModuleTabs(
     }
     val motion = LocalMotionEnabled.current
     val ink = if (access.increaseContrast) colors.onSurface else colors.primary
-    val minimum = maxOf(48.dp, with(density) { 26.sp.toDp() } + 14.dp) * labels.size
+    val style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp, lineHeight = 16.sp)
+    val widths = rememberTabLabelPixels(labels, style.fontSize, FontWeight.SemiBold, FontWeight.Normal, style)
+    val minimum = with(density) { maxOf(44.dp, (widths.maxOrNull() ?: 0f).toDp() + 10.dp) * labels.size }
     SectionTabViewport(selected, labels.size, minimum, Modifier.fillMaxWidth().padding(vertical = 4.dp)
         .semantics { stateDescription = "内容分区" }, enabled) { width ->
         MotionTabs(selected.coerceIn(labels.indices), labels, onSelect, Modifier.width(width),
@@ -105,8 +108,7 @@ internal fun DrawerModuleTabs(
                         ZoneGlyph(choices[index].icon, current,
                             motion && !access.touchExploration && !access.increaseContrast, tint)
                     }
-                    Text(labels[index], style = MaterialTheme.typography.labelMedium,
-                        lineHeight = 16.sp, fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                    Text(labels[index], style = style, fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
                         color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             })

@@ -2,6 +2,7 @@ package dev.mangaflow.novel
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -305,6 +306,13 @@ internal fun NovelBookBackEffect(
 }
 
 @Composable
+private fun NovelWorkspaceBody(coversAttached: Boolean, modifier: Modifier, content: @Composable BoxScope.() -> Unit) {
+    CompositionLocalProvider(LocalNovelCoversAttached provides coversAttached) {
+        Box(modifier, content = content)
+    }
+}
+
+@Composable
 internal fun NovelWorkspace(
     services: NovelServices,
     tracking: NovelTrackingController,
@@ -533,12 +541,20 @@ internal fun NovelWorkspace(
     var detailResult by remember(visit) {
         mutableStateOf<Result<NovelDetail>?>(directoryMemory?.detail?.let { Result.success(it) })
     }
-    val archiveFiles = remember(library.downloads, currentKey, transfers.keys) {
-        if (currentKey == null) emptyMap() else library.downloads.asSequence().filter {
-            it.book.key == currentKey && it.downloadKey !in transfers
-        }.associateBy { it.location }
+    // The public catalogue does not read download progress. For an open
+    // book, changes to the job queue need only revisit this edition's files.
+    val storedFiles = remember(library.downloads, currentKey) {
+        if (currentKey == null) emptyList() else library.downloads.filter {
+            it.book.sourceId == currentKey.sourceId && it.book.id == currentKey.id
+        }
     }
-    val offlineVolumes = remember(archiveFiles) { archiveFiles.values.toList().offlineVolumes() }
+    val archiveFiles: Map<NovelReadingLocation, NovelDownload> =
+        if (storedFiles.isEmpty()) emptyMap() else remember(storedFiles, transfers.keys) {
+            storedFiles.asSequence().filter { it.downloadKey !in transfers }.associateBy { it.location }
+        }
+    // A connected chapter with a complete online directory needs no sorted
+    // offline catalogue. Keep its exact archive map for checkpoints and turns.
+    val offlineVolumes by remember(archiveFiles) { lazy { archiveFiles.values.toList().offlineVolumes() } }
     val onlineDetail = detailResult?.getOrNull() ?: directoryMemory?.detail
     val availableEditions = remember(current, versions, onlineDetail?.book) {
         if (current == null) emptyList() else {
@@ -555,7 +571,7 @@ internal fun NovelWorkspace(
         }
     }
     val liveEditions by rememberUpdatedState(availableEditions)
-    val usingOffline = archiveOnly || onlineDetail?.volumes.isNullOrEmpty() && offlineVolumes.isNotEmpty()
+    val usingOffline = archiveOnly || onlineDetail?.volumes.isNullOrEmpty() && archiveFiles.isNotEmpty()
     val detail = when {
         current == null -> null
         usingOffline -> NovelDetail(onlineDetail?.book ?: current.book, offlineVolumes)
@@ -584,8 +600,9 @@ internal fun NovelWorkspace(
     var chapterResult by remember(volumeVisit) {
         mutableStateOf<Result<List<NovelChapter>>?>(volumeMemory?.let { Result.success(it.chapters) })
     }
-    val offlineVolume = offlineVolumes.firstOrNull { it.id == volumeId }
     val onlineChapters = chapterResult?.getOrNull() ?: retainedChapters
+    val offlineVolume = if (usingOffline || onlineChapters.isNullOrEmpty())
+        offlineVolumes.firstOrNull { it.id == volumeId } else null
     val offlineDirectory = usingOffline || (offlineVolume != null && onlineChapters.isNullOrEmpty())
     val chapters = if (offlineDirectory) offlineVolume?.chapters.orEmpty() else onlineChapters.orEmpty()
     val directoryToken = remember(volumeVisit, chapters, offlineDirectory) { Any() }
@@ -626,13 +643,14 @@ internal fun NovelWorkspace(
     val copyRejected = copyAccess == CopySessionAccess.REJECTED
     var remoteFavorite by remember(visit, copyVersion, copyRejected) { mutableStateOf<Boolean?>(null) }
     var remoteFavoriteLoading by remember(visit, copyVersion, copyRejected) { mutableStateOf(false) }
-    val browseVisible = tabVisible && tab.feed != null && current == null && typedQuery == requestQuery
+    val browseReady = tabVisible && tab.feed != null && current == null && typedQuery == requestQuery
+    val browseVisible = browseReady && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
     val catalogueVisible = browseVisible && !readingShelf
     val showRecent by rememberUpdatedState(browseVisible && readingShelf)
     val visibleCatalogue by rememberUpdatedState(catalogue.takeIf { catalogueVisible })
     val requestedVersions by rememberUpdatedState(selectedVersions)
     fun ownsCatalogue() = visibleCatalogue === catalogue && requestedVersions == selectedVersions && catalogue.owns(selectedVersions)
-    DisposableEffect(catalogue, browseVisible) {
+    if (browseVisible) DisposableEffect(catalogue) {
         onDispose { catalogue.cancelRequests() }
     }
     val browseContext = LocalMangaContext.current
@@ -1339,8 +1357,9 @@ internal fun NovelWorkspace(
         }
     }
 
-    Box(Modifier.fillMaxSize().then(if (readingTarget != null || selection != null)
-        Modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = 1f)) else Modifier)) {
+    NovelWorkspaceBody(contentActive && lifecycleState.isAtLeast(Lifecycle.State.STARTED),
+        Modifier.fillMaxSize().then(if (readingTarget != null || selection != null)
+            Modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = 1f)) else Modifier)) {
         if (readingTarget != null) {
             val target = readingTarget
             if (opened == null) {
@@ -1768,7 +1787,7 @@ internal fun NovelWorkspace(
             }
         } else if (tab.feed != null) {
             saveable.SaveableStateProvider("browse/" + tab.name) {
-                val browse = recentShelf ?: if (catalogueVisible) catalogue.presentation(selectedVersions)
+                val browse = recentShelf ?: if (browseReady && !readingShelf) catalogue.presentation(selectedVersions)
                     else NovelBrowseState(pending = selectedVersions.keys)
                 val continueFromFeed by rememberUpdatedState<(NovelBookKey, NovelCheckpoint) -> Unit> { row, point ->
                     val key = point.book.key

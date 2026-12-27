@@ -104,15 +104,16 @@ internal fun ImageRequest.Builder.animePosterRequest(cover: AnimeCover, revision
 }
 
 @Composable
-internal fun AnimePoster(subject: AnimeSubject, modifier: Modifier = Modifier) {
+internal fun AnimePoster(subject: AnimeSubject, modifier: Modifier = Modifier, loadArtwork: Boolean = true) {
     val choices = remember(subject.coverUrl, subject.externalIds, subject.id) { buildList<AnimeCover> { addCover(subject) } }
-    AnimePoster(choices, subject.title.ifBlank { subject.originalTitle }, modifier)
+    AnimePoster(choices, subject.title.ifBlank { subject.originalTitle }, modifier, loadArtwork = loadArtwork)
 }
 
 @Composable
 internal fun AnimePoster(
     url: String, modifier: Modifier = Modifier, sourceId: String? = null,
     fallbackUrl: String? = null, title: String? = null, contentScale: ContentScale = MediaJacketScale,
+    loadArtwork: Boolean = true,
 ) {
     val choices = remember(url, sourceId, fallbackUrl) {
         buildList<AnimeCover> {
@@ -120,29 +121,38 @@ internal fun AnimePoster(
             if (fallbackUrl != null) addCover(fallbackUrl, sourceId)
         }
     }
-    AnimePoster(choices, title.orEmpty(), modifier, retry = true, contentScale = contentScale)
+    AnimePoster(choices, title.orEmpty(), modifier, retry = true, contentScale = contentScale, loadArtwork = loadArtwork)
 }
 
 @Composable
-internal fun AnimePoster(entry: AnimeLibraryEntry, modifier: Modifier = Modifier) {
-    AnimePoster(rememberLibraryPosters(entry), entry.subject.title.ifBlank { entry.subject.originalTitle }, modifier)
+internal fun AnimePoster(entry: AnimeLibraryEntry, modifier: Modifier = Modifier, loadArtwork: Boolean = true) {
+    AnimePoster(rememberLibraryPosters(entry), entry.subject.title.ifBlank { entry.subject.originalTitle }, modifier,
+        loadArtwork = loadArtwork)
 }
 
 @Composable
 internal fun AnimePoster(
     choices: List<AnimeCover>, title: String, modifier: Modifier = Modifier,
     credit: String = "", retry: Boolean = false, contentScale: ContentScale = MediaJacketScale,
+    loadArtwork: Boolean = true,
 ) {
     AnimeCoverImage(choices, title, modifier.mangaCoverCard(10.dp, shadowRadius = 6.dp),
-        credit = credit, retry = retry, contentScale = contentScale)
+        credit = credit, retry = retry, contentScale = contentScale, loadArtwork = loadArtwork)
 }
 
 @Composable
 internal fun AnimeCoverImage(
     choices: List<AnimeCover>, title: String, modifier: Modifier, credit: String = "",
     retry: Boolean = false, fade: Boolean = false, contentScale: ContentScale = MediaJacketScale,
+    loadArtwork: Boolean = true,
 ) {
     val session = remember(choices.firstOrNull()) { AnimeCoverSession() }
+    // Keep rejected choices and manual retry state when leaving the viewport, but release
+    // the image painter and any in-flight request. Never start a new request while hidden.
+    if (!loadArtwork) {
+        MediaCoverLoading(modifier)
+        return
+    }
     val cover = session.current(choices)
     val revision = session.revision
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {

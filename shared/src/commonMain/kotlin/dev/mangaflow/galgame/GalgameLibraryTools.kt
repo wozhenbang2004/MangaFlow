@@ -185,64 +185,95 @@ private fun sortedGalLibrary(
     view: GalView,
     filter: GalLibraryFilter,
     recentOrder: GalRecentScope,
+    job: Job?,
 ): List<GalGame> {
     if (view == GalView.DISCOVER) return emptyList()
-    val matched = items.filter { it.matchesLibraryFilter(view, filter) }
+    val matched = ArrayList<GalGame>()
+    for ((index, game) in items.withIndex()) {
+        if (index % 64 == 0) job?.ensureActive()
+        if (game.matchesLibraryFilter(view, filter)) matched.add(game)
+    }
     if (matched.size < 2) return matched
-    val names = matched.associate { it.id to it.title.lowercase() }
+    val names = matched.associate {
+        job?.ensureActive()
+        it.id to it.title.lowercase()
+    }
     val byName = compareBy<GalGame> { names.getValue(it.id) }
     val ordering = when (filter.sort) {
         GalLibrarySort.TITLE -> byName
-        GalLibrarySort.RECENT -> compareByDescending<GalGame> { it.lastOpenedAt }
-        GalLibrarySort.ADDED -> compareByDescending<GalGame> { it.addedAt }
-        GalLibrarySort.TIME -> compareByDescending<GalGame> { it.playtimeMillis }
-        GalLibrarySort.SCORE -> compareByDescending<GalGame> { it.personalScore ?: 0 }
+        GalLibrarySort.RECENT -> compareByDescending<GalGame> { it.lastOpenedAt }.then(byName)
+        GalLibrarySort.ADDED -> compareByDescending<GalGame> { it.addedAt }.then(byName)
+        GalLibrarySort.TIME -> compareByDescending<GalGame> { it.playtimeMillis }.then(byName)
+        GalLibrarySort.SCORE -> compareByDescending<GalGame> { it.personalScore ?: 0 }.then(byName)
         GalLibrarySort.DEFAULT -> when (view) {
-            GalView.STAGE -> compareByDescending<GalGame> { it.lastOpenedAt }.thenByDescending { it.addedAt }
-            GalView.RECENT -> compareByDescending<GalGame> { it.activityAt(recentOrder) }
+            GalView.STAGE -> compareByDescending<GalGame> { it.lastOpenedAt }.thenByDescending { it.addedAt }.then(byName)
+            GalView.RECENT -> compareByDescending<GalGame> { it.activityAt(recentOrder) }.then(byName)
             else -> byName.thenByDescending { it.hasLibraryLink }
         }
     }
-    return matched.sortedWith(ordering.then(byName).thenBy { it.id })
+    val stable = ordering.thenBy { it.id }
+    var comparisons = 0
+    matched.sortWith { left, right ->
+        if (++comparisons % 512 == 0) job?.ensureActive()
+        stable.compare(left, right)
+    }
+    return matched
 }
 
-internal class GalLibraryMatches(val games: List<GalGame>, val hasVisibleMatch: Boolean)
+internal class GalLibraryMatches(val games: List<GalGame>, val hasVisibleMatch: Boolean, view: GalView) {
+    val statusCounts: Map<GalPlayStatus, Int> = if (view == GalView.RECENT || view == GalView.DISCOVER) emptyMap()
+        else games.groupingBy { it.playStatus }.eachCount()
+}
 
 /** Sort independently of typing. Change the result holder synchronously on every scope change
  * so the last query, a hidden entry or a previous library can never supply an actionable row. */
 @Composable
 internal fun rememberGalLibraryMatches(
-    items: List<GalGame>, view: GalView, filter: GalLibraryFilter, order: GalRecentScope, term: String,
+    items: List<GalGame>, view: GalView, filter: GalLibraryFilter, order: GalRecentScope, term: String, active: Boolean,
 ): GalLibraryMatches? {
-    val small = view == GalView.DISCOVER || items.size <= 40
-    var ordered by remember(items, view, filter, order) {
-        mutableStateOf(if (small) sortedGalLibrary(items, view, filter, order) else null)
+    if (view == GalView.DISCOVER) return remember { GalLibraryMatches(emptyList(), false, view) }
+    val small = items.size <= 40
+    // Tags, runner, source and activity narrow a single sorted scope. Visibility changes
+    // replace the entire scope immediately, including any in-flight text search.
+    val base = remember(filter.visibility, filter.sort) {
+        GalLibraryFilter(visibility = filter.visibility, sort = filter.sort)
     }
-    if (ordered == null) {
-        LaunchedEffect(items, view, filter, order) {
-            ordered = withContext(Dispatchers.Default) { sortedGalLibrary(items, view, filter, order) }
-        }
-        return null
-    }
-    val rows = ordered ?: return null
-    fun scan(job: Job?): GalLibraryMatches {
-        val terms = if (term.isBlank()) emptyList() else term.split(galLibrarySearchSpace).filter(String::isNotEmpty).distinct()
-        val games = if (terms.isEmpty()) rows else rows.filter {
+    val reset = GalLibraryFilter(sort = filter.sort)
+    fun sort(job: Job?): GalLibraryMatches {
+        val rows = sortedGalLibrary(items, view, base, order, job)
+        val visible = if (base == reset) rows.isNotEmpty() else items.any {
             job?.ensureActive()
-            it.matchesLibraryTerms(terms)
+            it.matchesLibraryFilter(view, reset)
+        }
+        return GalLibraryMatches(rows, visible, view)
+    }
+    var ordered by remember(items, view, base, order) { mutableStateOf(if (small) sort(null) else null) }
+    if (active && ordered == null) LaunchedEffect(items, view, base, order) {
+        ordered = withContext(Dispatchers.Default) { sort(currentCoroutineContext().job) }
+    }
+    val scope = ordered ?: return null
+    if (term.isBlank() && filter == base) return scope
+    val terms = remember(term) {
+        if (term.isBlank()) emptyList() else term.split(galLibrarySearchSpace).filter(String::isNotEmpty).distinct()
+    }
+    fun scan(job: Job?): GalLibraryMatches {
+        val narrowed = filter != base
+        val games = scope.games.filter {
+            job?.ensureActive()
+            (!narrowed || it.matchesLibraryFilter(view, filter)) && it.matchesLibraryTerms(terms)
         }
         // Clearing filters returns to visible games only. Never reveal a hidden match via the empty state.
-        val reset = GalLibraryFilter(sort = filter.sort)
-        val visible = view != GalView.DISCOVER && (games.any { !it.hidden } || filter != reset && items.any {
-            job?.ensureActive()
-            it.matchesLibraryFilter(view, reset) && it.matchesLibraryTerms(terms)
-        })
-        return GalLibraryMatches(games, visible)
+        val visible = if (terms.isEmpty()) scope.hasVisibleMatch else
+            games.any { !it.hidden } || filter != reset && items.any {
+                job?.ensureActive()
+                it.matchesLibraryFilter(view, reset) && it.matchesLibraryTerms(terms)
+            }
+        return GalLibraryMatches(games, visible, view)
     }
-    var result by remember(items, rows, view, filter, term) {
-        mutableStateOf(if (small || term.isBlank()) scan(null) else null)
+    var result by remember(scope, filter, terms) {
+        mutableStateOf(if (small) scan(null) else null)
     }
-    if (result == null) LaunchedEffect(items, rows, view, filter, term) {
+    if (active && result == null) LaunchedEffect(scope, filter, terms) {
         result = withContext(Dispatchers.Default) { scan(currentCoroutineContext().job) }
     }
     return result

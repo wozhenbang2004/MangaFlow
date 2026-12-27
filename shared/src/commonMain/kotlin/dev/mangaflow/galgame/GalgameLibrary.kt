@@ -401,7 +401,7 @@ internal fun normalizedGalAliases(values: List<String>): List<String> = normaliz
 internal fun normalizedGalTags(values: List<String>): List<String> = normalizedGalLabels(values, 36, 32)
 
 private fun normalizedGalLabels(values: List<String>, maxLength: Int, limit: Int): List<String> =
-    values.asSequence().map { it.trim().take(maxLength) }
+    if (values.isEmpty()) emptyList() else values.asSequence().map { it.trim().take(maxLength) }
         .filter { it.isNotEmpty() && it.none(Char::isISOControl) }.distinctBy { it.lowercase() }.take(limit).toList()
 
 private fun JSONObject.galLabels(key: String): List<String> {
@@ -675,20 +675,35 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     /** Index the current immutable snapshot once. Keep the same ambiguity rules as the save path. */
     inner class DiscoveryLookup(rows: List<GalGame>, private val byId: Map<String, GalGame> = rows.associateBy(GalGame::id)) {
-        // A local-only visit does not need three extra catalogue indexes. Keep the same
-        // immutable snapshot for the initial lookup and every later edition comparison.
-        private val byPage by lazy { rows.filter { it.onlinePage != null }.groupBy { it.onlinePage } }
-        private val byReference by lazy { rows.filter { it.catalogReference != null }.groupBy { it.catalogReference?.page } }
-        private val byVndb by lazy { rows.filter { it.vndbId != null }.groupBy { it.vndbId } }
-        private val byBangumi by lazy { rows.filter { (it.bangumiId ?: 0) > 0 }.groupBy { it.bangumiId } }
+        // The common case needs only exact pages. Keep page order ahead of manual
+        // references, and avoid materialising either external index for a missing id.
+        private val pages by lazy {
+            val direct = mutableMapOf<String, MutableList<GalGame>>()
+            val references = mutableMapOf<String, MutableList<GalGame>>()
+            for (row in rows) {
+                row.onlinePage?.let { direct.getOrPut(it) { mutableListOf() }.add(row) }
+                row.catalogReference?.let { references.getOrPut(it.page) { mutableListOf() }.add(row) }
+            }
+            direct to references
+        }
+        private val byPage get() = pages.first
+        private val byReference get() = pages.second
+        private val byVndb by lazy { rows.asSequence().filter { it.vndbId != null }.groupBy { it.vndbId } }
+        private val byBangumi by lazy { rows.asSequence().filter { (it.bangumiId ?: 0) > 0 }.groupBy { it.bangumiId } }
 
         fun mayContain(game: GalOnlineGame): Boolean = game.stageId in byId || game.pageUrl in byPage || game.pageUrl in byReference ||
-            (game.vndbId != null && normalizedGalVndbId(game.vndbId) in byVndb) ||
+            (game.catalogVndbId != null && game.catalogVndbId in byVndb) ||
             (game.bangumiId != null && game.bangumiId in byBangumi)
 
-        private fun indexedMatches(game: GalOnlineGame): List<GalGame> =
-            (byVndb[normalizedGalVndbId(game.vndbId)].orEmpty() + byBangumi[game.bangumiId].orEmpty())
-                .distinctBy(GalGame::id)
+        private fun indexedMatches(game: GalOnlineGame): List<GalGame> {
+            val vn = game.catalogVndbId?.let { byVndb[it] }.orEmpty()
+            val bgm = game.bangumiId?.let { byBangumi[it] }.orEmpty()
+            return when {
+                vn.isEmpty() -> bgm
+                bgm.isEmpty() -> vn
+                else -> (vn + bgm).distinctBy(GalGame::id)
+            }
+        }
 
         fun entry(game: GalOnlineGame): GalGame? = existingEntry(game)?.takeUnless(GalGame::hidden)
 
@@ -771,7 +786,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     }
 
     private fun GalGame.isSameCatalogWork(game: GalOnlineGame): Boolean =
-        ((vndbId != null && vndbId == normalizedGalVndbId(game.vndbId)) ||
+        ((vndbId != null && vndbId == game.catalogVndbId) ||
             (bangumiId != null && bangumiId > 0 && bangumiId == game.bangumiId)) && !hasOnlineIdConflict(game)
 
     // A single subject can have several local builds. If the other catalogue
@@ -780,7 +795,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     private fun List<GalGame>.matchingCatalogEditions(game: GalOnlineGame): List<GalGame> {
         val matches = filter { it.isSameCatalogWork(game) }
         if (matches.size < 2) return matches
-        if (normalizedGalVndbId(game.vndbId) == null && matches.mapNotNull(GalGame::vndbId).distinct().size > 1)
+        if (game.catalogVndbId == null && matches.mapNotNull(GalGame::vndbId).distinct().size > 1)
             return emptyList()
         if (game.bangumiId == null && matches.mapNotNull(GalGame::bangumiId).distinct().size > 1)
             return emptyList()

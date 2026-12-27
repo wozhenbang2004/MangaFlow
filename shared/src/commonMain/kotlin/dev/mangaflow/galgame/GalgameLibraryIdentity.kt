@@ -10,7 +10,7 @@ internal data class GalVersionSelection(val id: String, val addedAt: Long) {
  * title similarity are insufficient when a second version or a private row exists. */
 internal fun GalOnlineGame.visibleLibraryMatch(items: List<GalGame>): GalGame? {
     if (title.isBlank() || !matchesCatalogPage()) return null
-    val vn = normalizedGalVndbId(vndbId)
+    val vn = catalogVndbId
     val bgm = bangumiId?.takeIf { it > 0 }
     if (vndbId != null && vn == null || bangumiId != null && bgm == null) return null
     val key = stageId
@@ -34,7 +34,7 @@ internal fun GalGame.isSameProviderWork(game: GalOnlineGame): Boolean =
         catalogReference?.let { it.source == game.source && it.page == game.pageUrl } == true) && !hasOnlineIdConflict(game)
 
 internal fun GalGame.hasOnlineIdConflict(game: GalOnlineGame): Boolean {
-    val candidateVndb = normalizedGalVndbId(game.vndbId)
+    val candidateVndb = game.catalogVndbId
     if (vndbId != null && candidateVndb != null && vndbId != candidateVndb ||
         bangumiId != null && game.bangumiId != null && bangumiId != game.bangumiId) return true
     // A manual catalogue association supersedes a previously adopted provider page.

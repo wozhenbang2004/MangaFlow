@@ -23,6 +23,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
@@ -103,6 +105,7 @@ internal fun GlassTabRail(
                     velocity = up.velocity.takeIf { it * (target - up.position) >= 0f } ?: 0f
                     lastRelease = up
                 }
+                if (!front.isRunning && front.value == target.toFloat() && velocity == 0f) return@collect
                 if (motion) {
                     launch {
                         val reversing = velocity * (target - front.value) < 0f
@@ -116,6 +119,7 @@ internal fun GlassTabRail(
     // The leading side follows raw drag samples. The trailing side catches up on a softer spring.
     LaunchedEffect(labels, motion) {
         snapshotFlow { finger ?: index.value.toFloat() }.collect { target ->
+            if (!tail.isRunning && tail.value == target) return@collect
             if (motion) {
                 val distance = target - tail.value
                 val reversal = finger != null && rate * distance < 0f
@@ -151,8 +155,9 @@ internal fun GlassTabRail(
     }
     val pressure = animateFloatAsState(pressureTarget,
         if (useLens) spring(MangaMotion.PressDamping, MangaMotion.PressStiffness) else snap(), label = "glass-tab-pressure")
-    val leading = remember(labels, shoulder) { derivedStateOf {
-        finger ?: (front.value + shoulder.value).coerceIn(0f, labels.lastIndex.toFloat())
+    val leading = remember(labels, shoulder, motion) { derivedStateOf {
+        finger ?: if (motion) (front.value + shoulder.value).coerceIn(0f, labels.lastIndex.toFloat())
+            else index.value.toFloat()
     } }
     val travel = remember(leading, tail, motion) { derivedStateOf {
         if (!motion) 0f else {
@@ -213,32 +218,44 @@ internal fun GlassTabRail(
             colors.secondary.copy(alpha = .06f), colors.tertiary.copy(alpha = .18f))) else null
     }
     Box(modifier.then(pointerLight).then(gesture)) {
-        Box(Modifier.matchParentSize().layout { measurable, bounds ->
-            val slot = bounds.maxWidth.toFloat() / labels.size
-            val stretch = abs(travel.value)
-            val extent = if (underlineWidths == null) {
-                val reach = minOf(slot * .68f, bounds.maxHeight * 1.08f)
-                (slot - 2 * GlassTabHorizontalInset.toPx()) + reach * stretch + 3.dp.toPx() * pressure.value
-            } else {
+        // A flat underline never needs to measure a lens. Interpolate its two labels directly
+        // in the draw pass so stationary lettering and tap targets don't participate in motion.
+        if (underlineWidths != null) Box(Modifier.matchParentSize().drawWithCache {
+            val slot = size.width / labels.size
+            val limit = (slot - 6.dp.toPx()).coerceAtLeast(1f)
+            val breathingRoom = 4.dp.toPx()
+            val height = underlineHeight.toPx().coerceIn(0f, size.height)
+            val baseline = (size.height - height - 5.dp.toPx()).coerceAtLeast(0f)
+            val radius = CornerRadius(height / 2f)
+            onDrawBehind {
+                val alpha = opacity.value
+                if (alpha <= 0f) return@onDrawBehind
                 val position = leading.value.coerceIn(0f, labels.lastIndex.toFloat())
                 val first = position.toInt()
                 val a = underlineWidths[first]
                 val b = underlineWidths[(first + 1).coerceAtMost(labels.lastIndex)]
-                val rest = (a + (b - a) * (position - first) + 4.dp.toPx())
-                    .coerceAtMost((slot - 6.dp.toPx()).coerceAtLeast(1f))
-                rest * (1f + .35f * stretch)
+                val rest = (a + (b - a) * (position - first) + breathingRoom).coerceAtMost(limit)
+                val delta = travel.value
+                val width = (rest * (1f + .35f * abs(delta))).coerceIn(0f, size.width)
+                val center = slot * (position + .5f - .24f * delta)
+                val left = (center - width / 2f).coerceIn(0f, size.width - width)
+                val x = if (mirrored) size.width - width - left else left
+                drawRoundRect(tint, Offset(x, baseline), Size(width, height), radius, alpha = alpha)
             }
+        }) else Box(Modifier.matchParentSize().layout { measurable, bounds ->
+            val slot = bounds.maxWidth.toFloat() / labels.size
+            val stretch = abs(travel.value)
+            val reach = minOf(slot * .68f, bounds.maxHeight * 1.08f)
+            val extent = (slot - 2 * GlassTabHorizontalInset.toPx()) + reach * stretch + 3.dp.toPx() * pressure.value
             val width = extent.roundToInt().coerceIn(0, bounds.maxWidth)
-            val height = (if (underlineWidths != null) underlineHeight.toPx()
-                else (bounds.maxHeight - 2 * GlassTabVerticalInset.toPx()) * (1f - .16f * stretch) - 2.dp.toPx() * pressure.value)
+            val height = ((bounds.maxHeight - 2 * GlassTabVerticalInset.toPx()) * (1f - .16f * stretch) - 2.dp.toPx() * pressure.value)
                 .roundToInt().coerceIn(0, bounds.maxHeight)
             val thumb = measurable.measure(Constraints.fixed(width, height))
             layout(bounds.maxWidth, bounds.maxHeight) {
-                val trail = if (underlineWidths == null) minOf(slot * .30f, bounds.maxHeight * .48f) else slot * .24f
+                val trail = minOf(slot * .30f, bounds.maxHeight * .48f)
                 val center = slot * (leading.value + .5f) - trail * travel.value
                 val x = (center - width / 2f).roundToInt().coerceIn(0, bounds.maxWidth - width)
-                val y = if (underlineWidths == null) (bounds.maxHeight - height) / 2
-                    else (bounds.maxHeight - height - 5.dp.roundToPx()).coerceAtLeast(0)
+                val y = (bounds.maxHeight - height) / 2
                 thumb.placeRelative(x, y)
             }
         }.drawWithCache {
