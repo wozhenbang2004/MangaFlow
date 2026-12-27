@@ -1,5 +1,9 @@
 package dev.mangaflow.data
 
+/** Display at the moment the upcoming chapter was requested. A resize must not
+ * invalidate completed transfers or reset their byte budget. */
+enum class ReaderOpeningLayout { SINGLE, PAIRS, COVER_ALONE }
+
 enum class ReaderNextChapterPreparationPhase { QUEUED, MANIFEST, PREPARING, READY, DEFERRED, FAILED }
 
 /** A bounded look-ahead owned by the visible chapter; never part of its current page window. */
@@ -33,4 +37,16 @@ data class ReaderNextChapterPreparation(
     val manifestActive: Boolean = false,
     /** Zero-based page at the head of this preparation window, independent of completion. */
     val landingPageIndex: Int = 0,
-)
+    /** Another original in the opening spread. Its index may precede the saved page. */
+    val openingLayout: ReaderOpeningLayout? = null,
+    val openingPartnerIndex: Int? = null,
+    val openingReadyPages: Int = 0,
+) {
+    val openingSize: Int get() = if (openingPartnerIndex == null) 1 else 2
+    val openingReady: Boolean get() = requestedPages > 0 && openingReadyPages == openingSize
+    val openingLabel: String get() {
+        val page = landingPageIndex + 1
+        val other = openingPartnerIndex?.plus(1) ?: return "第 $page 页"
+        return "第 ${minOf(page, other)}–${maxOf(page, other)} 页"
+    }
+}

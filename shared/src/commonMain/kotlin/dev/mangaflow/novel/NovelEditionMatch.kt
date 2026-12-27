@@ -75,6 +75,7 @@ private fun List<NovelVolume>.matchingVolume(key: Heading): NovelVolume {
 }
 
 private fun List<NovelChapter>.matchingChapter(key: Heading): NovelChapter {
+    if (any { it.ambiguous }) refuse("这一卷有重复且不一致的章节标识，请手动核对目录。")
     val candidate = singleOrNull { heading(it.title, false) == key }
         ?: refuse("本卷没有唯一对应的章节，请自行查看目录。")
     if (candidate.id.isBlank() || count { it.id == candidate.id } != 1 ||

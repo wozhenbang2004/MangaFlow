@@ -192,12 +192,25 @@ private fun regularChild(root: Path, relative: String): Path? = runCatching {
     current.takeIf { it != root && Files.isRegularFile(it) && Files.isReadable(it) }
 }.getOrNull()
 
+private fun checkedWindowsEntry(folderUri: String, executable: String): Path? {
+    val root = localFolder(folderUri) ?: return null
+    if (!galPlatformAvailable || root.toUri().toString().galFolderKey() != folderUri.galFolderKey()) return null
+    val relative = galRelativePath(executable) ?: return null
+    return regularChild(root, relative)?.takeIf { it.fileName.toString().endsWith(".exe", ignoreCase = true) }
+}
+
 internal actual suspend fun validGalWindowsEntry(folderUri: String, executable: String): Boolean =
+    withContext(Dispatchers.IO) { checkedWindowsEntry(folderUri, executable) != null }
+
+internal actual suspend fun galEntryProblem(context: PlatformContext, game: GalGame, runner: GalRunner): String? =
     withContext(Dispatchers.IO) {
-        val root = localFolder(folderUri) ?: return@withContext false
-        if (!galPlatformAvailable || root.toUri().toString().galFolderKey() != folderUri.galFolderKey()) return@withContext false
-        val relative = galRelativePath(executable) ?: return@withContext false
-        regularChild(root, relative)?.fileName?.toString()?.endsWith(".exe", ignoreCase = true) == true
+        if (game.saveFolderUri != null && !hasDesktopGalSaveAccess(context, game))
+            return@withContext "存档目录不可读写或位置变化，请在「管理存档」中重新选择"
+        val folder = game.folderUri ?: return@withContext "请先选择游戏目录"
+        val relative = game.executable ?: return@withContext "请指定启动文件"
+        val executable = checkedWindowsEntry(folder, relative)
+            ?: return@withContext "目录或 EXE 已移动、不可读或指向其他位置，请重新定位"
+        if (runner == GalRunner.WINDOWS_JAPANESE) japaneseGameIssue(game, executable) else null
     }
 
 private suspend fun launchWindowsGame(context: PlatformContext, game: GalGame, japaneseLocale: Boolean = false): GalLaunchResult {

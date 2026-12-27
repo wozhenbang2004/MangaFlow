@@ -52,10 +52,12 @@ internal class NoveliaSource : NovelSource {
         val chapters = mutableListOf<NovelChapter>()
         fun flush() {
             if (chapters.isEmpty()) return
+            val rows = chapters.directoryChapters().filter { seen.add(it.id) }
+            chapters.clear()
+            if (rows.isEmpty()) return
             val occurrence = (occurrences[name] ?: 0) + 1
             occurrences[name] = occurrence
-            sections += NovelVolume("section:$occurrence:$name", name, chapters.toList())
-            chapters.clear()
+            sections += NovelVolume("section:$occurrence:$name", name, rows)
         }
         for (index in 0 until toc.length()) {
             val entry = toc.optJSONObject(index) ?: continue
@@ -64,7 +66,7 @@ internal class NoveliaSource : NovelSource {
             if (chapterId.isNullOrBlank()) {
                 flush()
                 name = title.ifBlank { "正文" }
-            } else if (remoteId.matches(chapterId) && title.isNotBlank() && seen.add(chapterId)) {
+            } else if (remoteId.matches(chapterId) && title.isNotBlank()) {
                 chapters += NovelChapter(chapterId, title)
             }
         }

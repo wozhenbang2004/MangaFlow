@@ -259,6 +259,7 @@ import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.data.Chapter
 import dev.mangaflow.data.ChapterSemantics
+import dev.mangaflow.data.ReaderOpeningLayout
 import dev.mangaflow.data.ChapterVariant
 import dev.mangaflow.data.CopyCommunityRepository
 import dev.mangaflow.data.Manga
@@ -386,7 +387,7 @@ fun ReaderScreen(
     cloudOwner: String? = null,
     onConfirmedCloudChapter: (Manga, Chapter, String) -> Unit = { _, _, _ -> },
     onReadingProgress: (Manga, Chapter, Int, Int) -> Unit = { _, _, _, _ -> },
-    onNearChapterEnd: (Manga, Chapter) -> Unit = { _, _ -> },
+    onNearChapterEnd: (Manga, Chapter, ReaderOpeningLayout) -> Unit = { _, _, _ -> },
     chaptersLoading: Boolean = false,
     chaptersError: String? = null,
     onRetryChapters: () -> Unit = {},
@@ -485,6 +486,16 @@ fun ReaderScreen(
             ?: Chapter(chapterId, libraryStore.progressFor(manga.id)?.takeIf { it.chapterId == chapterId }?.chapterTitle ?: "正在阅读", 0)
     }
     val sourceIdentity = chapter.readerSourceIdentity()
+    // Keep only an identity. Going back reopens the current manifest and checkpoint,
+    // never an old URL, decoded bitmap, saved cursor or retired download generation.
+    var returnSource by remember(manga.id, initialChapterId, initialCollection?.key) {
+        mutableStateOf<ReaderSourceIdentity?>(null)
+    }
+    val returnChapter = remember(chapters, chapterId, returnSource) {
+        val origin = returnSource
+        if (origin == null || origin.chapterId == chapterId) null
+        else chapters.singleOrNull { it.id == origin.chapterId }?.takeIf { it.readerSourceIdentity() == origin }
+    }
     val chapterRead = downloadedRead?.takeIf { it.appliesTo(manga, chapter) }
     val latestChapterRead by rememberUpdatedState(chapterRead)
     val chapterDownload = remember(downloadStore, manga.id, chapterId) { downloadStore.observeChapter(manga.id, chapterId) }
@@ -494,6 +505,7 @@ fun ReaderScreen(
     val activeDownload by chapterDownload.collectAsStateWithLifecycle(initialValue = initialDownload)
     val exactDownload = chapterRead?.let { read -> activeDownload?.takeIf(read::matches) }
     val lostExactDownload = chapterRead != null && exactDownload == null
+    val manifestOwner = remember(sourceIdentity, chapterRead, lostExactDownload) { Any() }
     val localImport = manga.sourceUrl == LOCAL_SOURCE_URL
     val discussionState = if (!adultProfile) rememberChapterDiscussionState(manga, chapter, communityRepository, reviewRepository) else null
     val privateDiscussionKey = if (adultProfile && !localImport) remember(manga.id, chapter, adultSourceIds) {
@@ -510,10 +522,10 @@ fun ReaderScreen(
     var retry by remember(chapterId) { mutableIntStateOf(0) }
     var currentPageRetrySerial by remember(chapterId) { mutableIntStateOf(0) }
     var currentPageRetryIndex by remember(chapterId) { mutableIntStateOf(-1) }
-    var pages by remember(chapterId, chapterRead, lostExactDownload) { mutableStateOf<List<Page>>(emptyList()) }
-    var loading by remember(chapterId, chapterRead, lostExactDownload) { mutableStateOf(true) }
-    var error by remember(chapterId, chapterRead, lostExactDownload) { mutableStateOf<String?>(null) }
-    val chapterLoadAttempt = remember(manga.id, chapterId, chapter.sourceId, chapter.sourceMangaId,
+    var pages by remember(manifestOwner) { mutableStateOf<List<Page>>(emptyList()) }
+    var loading by remember(manifestOwner) { mutableStateOf(true) }
+    var error by remember(manifestOwner) { mutableStateOf<String?>(null) }
+    val chapterLoadAttempt = remember(manga.id, sourceIdentity,
         retry, initialCollection?.key, initialPageIndex, chapterRead, lostExactDownload) { ReaderLoadAttempt() }
     val latestChapterLoadAttempt by rememberUpdatedState(chapterLoadAttempt)
     val progressGuard = remember(chapterLoadAttempt, libraryStore) { ReaderProgressGuard(libraryStore, manga, chapter) }
@@ -522,19 +534,19 @@ fun ReaderScreen(
     var chapterSlowLoading by remember(chapterLoadAttempt) { mutableStateOf(false) }
     var chapterWaitClock by remember(chapterLoadAttempt) { mutableStateOf<TimeMark?>(null) }
     DisposableEffect(chapterLoadAttempt) { onDispose { chapterLoadAttempt.active = false } }
-    var pageIndex by remember(chapterId) { mutableIntStateOf(0) }
+    var pageIndex by remember(manifestOwner) { mutableIntStateOf(0) }
     // Pixel offsets are a resume cursor, not UI state. Publishing every scroll delta
     // here used to recompose ReaderScreen and ChapterPages for every animation frame.
-    val cursor = remember(chapterId) { ReaderCursor() }
+    val cursor = remember(manifestOwner) { ReaderCursor() }
     var targetLocation by remember(manga.id, sourceIdentity) { mutableStateOf<ReaderReturnLocation?>(null) }
     var pendingReadingJump by remember(manga.id, sourceIdentity) { mutableStateOf<ReaderPendingJump?>(null) }
     val targetPage = targetLocation?.pageIndex
     var returnLocation by remember(manga.id, sourceIdentity) { mutableStateOf<ReaderReturnLocation?>(null) }
-    var showPageNavigator by remember(chapterId) { mutableStateOf(false) }
+    var showPageNavigator by remember(manifestOwner) { mutableStateOf(false) }
     var numbersOnly by rememberSaveable(manga.id) { mutableStateOf(false) }
     var pageFocusRequest by remember(chapterId) { mutableIntStateOf(0) }
-    var showReaderActions by remember(chapterId) { mutableStateOf(false) }
-    var readerActionsPresent by remember(chapterId) { mutableStateOf(false) }
+    var showReaderActions by remember(manifestOwner) { mutableStateOf(false) }
+    var readerActionsPresent by remember(manifestOwner) { mutableStateOf(false) }
     var sourcePickerRequest by remember(manga.id) { mutableStateOf<ReaderSourcePickerRequest?>(null) }
     // The source fan leaves the actual progress-row stack (or the visible error action).
     // ChapterSourcePicker retains this screen-coordinate origin through its closing flight.
@@ -577,11 +589,11 @@ fun ReaderScreen(
         showComments = true
     }
     LaunchedEffect(commentsAvailable) { if (!commentsAvailable) showComments = false }
-    var showSpreadAdjustment by remember(chapterId) { mutableStateOf(false) }
+    var showSpreadAdjustment by remember(manifestOwner) { mutableStateOf(false) }
     var manualSingles by remember(manga.id, chapterId, presentedCollection?.key) {
         mutableStateOf(presentedCollection?.singlePages ?: libraryStore.spreadSinglesFor(manga.id, chapterId))
     }
-    var atChapterEnd by remember(chapterId, preferences.mode == ReadingMode.VERTICAL, preferences.doublePage, preferences.coverAlone, manualSingles,
+    var atChapterEnd by remember(manifestOwner, preferences.mode == ReadingMode.VERTICAL, preferences.doublePage, preferences.coverAlone, manualSingles,
         preferences.panelLayoutKey) {
         mutableStateOf(false)
     }
@@ -624,9 +636,9 @@ fun ReaderScreen(
     }
     var progressInteracting by remember(chapterId) { mutableStateOf(false) }
     val dimPreview = remember { mutableStateOf<Float?>(null) }
-    var imageVisible by remember(chapterId) { mutableStateOf(false) }
-    var recentConfirmed by remember(manga.id, chapterId) { mutableStateOf(false) }
-    var chapterVisibilityReported by remember(manga.id, chapterId) { mutableStateOf(false) }
+    var imageVisible by remember(manifestOwner) { mutableStateOf(false) }
+    var recentConfirmed by remember(manga.id, manifestOwner) { mutableStateOf(false) }
+    var chapterVisibilityReported by remember(manga.id, manifestOwner) { mutableStateOf(false) }
     var leavingReader by remember { mutableStateOf(false) }
     val nextChapter = siblings.getOrNull(chapterIndex + 1).takeIf { chapterIndex >= 0 }
     // The directory may reveal a different successor while the same last page stays visible.
@@ -638,14 +650,25 @@ fun ReaderScreen(
             readerForeground && !leavingReader && !sourcePickerBlocking && !chapterChangeRequested
     }
     val nextChapterPages = if (prefetchTarget != null) experienceBudget.nextChapterPages else 0
-    var nextChapterPrefetched by remember(manga.id, chapterId, chapter.sourceId, chapter.sourceMangaId, nextTarget) {
+    var nextChapterPrefetched by remember(manga.id, manifestOwner, nextTarget) {
         mutableStateOf(false)
+    }
+    // Leaving a collected spread restores the work's layout, not the collection's overrides.
+    val paired = if (savedPreferences.adaptiveSpreads) automaticPair else savedPreferences.doublePage
+    val opening = when {
+        !paired || savedPreferences.mode == ReadingMode.VERTICAL ||
+            PanelReadingAvailable && savedPreferences.panelEngine != PanelEngine.OFF -> ReaderOpeningLayout.SINGLE
+        savedPreferences.coverAlone -> ReaderOpeningLayout.COVER_ALONE
+        else -> ReaderOpeningLayout.PAIRS
     }
     val upcomingPreparation = nextChapterPreparation?.takeIf { state ->
         chapterRead == null && nextChapter != null && state.workId == manga.id &&
             state.currentChapterId == chapter.id && state.chapterId == nextChapter.id &&
             state.sourceMangaId == chapterSourceMangaId(manga.id, nextChapter) &&
             state.sourceId == SourceKeys.decodeChapter(state.sourceMangaId, nextChapter.id).sourceId
+    }?.let { state ->
+        if (state.openingLayout == opening || state.openingLayout == null) state
+        else state.copy(openingLayout = null, openingPartnerIndex = null, openingReadyPages = 0)
     }
     val previousChapter = siblings.getOrNull(chapterIndex - 1).takeIf { chapterIndex > 0 }
     val openPreviousChapter: (() -> Unit)? = previousChapter?.let { previous ->
@@ -674,7 +697,7 @@ fun ReaderScreen(
         if (prefetchTarget != null && nextChapterPages > 0 && nextChapter != null &&
             !nextChapterPrefetched && chapterId == chapter.id && !chapterChangeRequested && !leavingReader) {
             nextChapterPrefetched = true
-            nearChapterEnd(manga, nextChapter)
+            nearChapterEnd(manga, nextChapter, opening)
         }
     }
     val scope = rememberCoroutineScope()
@@ -909,7 +932,7 @@ fun ReaderScreen(
     val latestVisibleRepairPages by rememberUpdatedState(visibleRepairPages)
     val verifiedSourceSwitch by rememberUpdatedState(onVerifiedSourceSwitch)
     DisposableEffect(repairs) { onDispose { repairs.close() } }
-    LaunchedEffect(repairs, readerForeground) { if (!readerForeground) repairs.pause() }
+    SideEffect { repairs.setForeground(readerForeground) }
     LaunchedEffect(repairs, experienceBudget.recovery) {
         if (experienceBudget.recovery.sourceLocked || !experienceBudget.recovery.autoRepair && !experienceBudget.recovery.autoSwitch)
             repairs.suspendAutomatic()
@@ -958,6 +981,7 @@ fun ReaderScreen(
         sourceArrival.snapTo(if (!desktop && sourceArrivalPending) 0f else 1f)
     }
     LaunchedEffect(sourceIdentity, imageVisible, loading, error, motionEnabled) {
+        if (imageVisible && !loading && error == null && chapter.id == chapterId) returnSource = sourceIdentity
         if ((!desktop && !motionEnabled) || error != null) {
             sourceArrival.snapTo(1f)
             sourceArrivalPending = false
@@ -1061,6 +1085,13 @@ fun ReaderScreen(
         cursor.scrollOffset = 0
         automaticPair = wantsPair
     }
+    fun preserveSpreadPosition() {
+        if (preferences.mode == ReadingMode.VERTICAL || !preferences.doublePage ||
+            preferences.panelEngine != PanelEngine.OFF || targetLocation != null ||
+            !modeHandoff.matches(pages, headers) || latestReadingIdentity != (manga.id to sourceIdentity)) return
+        val page = modeHandoff.settledPage?.invoke() ?: return
+        modeHandoff.landing = ReaderModeLanding(preferences.mode, true, page)
+    }
     fun updatePreferences(requested: ReaderPreferences) {
         val newlyAutomatic = requested.adaptiveSpreads && !preferences.adaptiveSpreads && presentedCollection == null
         if (newlyAutomatic) automaticPair = wantsPair
@@ -1077,6 +1108,8 @@ fun ReaderScreen(
                 modeHandoff.settledPage?.invoke()?.let { ReaderModeLanding(next.mode, next.doublePage, it) }
             } else null
         }
+        if (next.mode == preferences.mode && next.doublePage == preferences.doublePage &&
+            next.coverAlone != preferences.coverAlone) preserveSpreadPosition()
         // Persist only settings the user actually changed, never the collection's temporary layout.
         val saved = savedPreferences.copy(
             mode = if (next.mode != preferences.mode) next.mode else savedPreferences.mode,
@@ -1112,9 +1145,9 @@ fun ReaderScreen(
     var detectedSingles by remember(measurements, detectSpreads) {
         mutableStateOf(if (detectSpreads) measurements.additionalSingles(pages) else emptySet())
     }
-    val newWidePages by remember(showSpreadAdjustment, detectSpreads, measurements, detectedSingles, manualSingles) {
+    val newWidePages by remember(showSpreadAdjustment, showReaderActions, detectSpreads, measurements, detectedSingles, manualSingles) {
         derivedStateOf {
-            if (showSpreadAdjustment && detectSpreads)
+            if ((showSpreadAdjustment || showReaderActions) && detectSpreads)
                 (measurements.additionalSingles(pages) - detectedSingles - manualSingles).sorted()
             else emptyList()
         }
@@ -1385,7 +1418,7 @@ fun ReaderScreen(
             cursor.panelIndex = savedLocation?.takeIf { it.panelLayout == preferences.panelLayoutKey }
                 ?.panelIndex?.coerceAtLeast(0) ?: 0
             if (collection != null) collectionPositionApplied = true
-            cursor.spreadResume = savedLocation?.takeIf { initialCollection == null && it.pageCount > 0 && it.scrollOffset == 0 &&
+            cursor.spreadResume = savedLocation?.takeIf { presentedCollection == null && it.pageCount > 0 && it.scrollOffset == 0 &&
                 preferences.mode != ReadingMode.VERTICAL && preferences.doublePage &&
                 preferences.panelEngine == PanelEngine.OFF }?.let { ReaderSpreadResume(it.pageIndex) }
             pages = loaded
@@ -1394,7 +1427,11 @@ fun ReaderScreen(
             restartPending = false
             if (opened == null) actionReceipt = ReaderCommandReceipt(ReaderCommandKind.ISSUE, "无法读取进度，本话暂不保存")
         } catch (cancelled: CancellationException) {
-            throw cancelled
+            // A shared manifest can be invalidated independently of this active screen.
+            // A genuine exit, stop or superseding request must still propagate cancellation.
+            currentCoroutineContext().ensureActive()
+            if (chapterId == requestedChapterId && latestChapterLoadAttempt === requestedAttempt && requestedAttempt.acceptsResult)
+                error = "章节请求已中断，请重新读取"
         } catch (failure: Exception) {
             if (latestChapterLoadAttempt === requestedAttempt && requestedAttempt.acceptsResult)
                 error = failure.message ?: "章节暂时无法读取"
@@ -1656,6 +1693,18 @@ fun ReaderScreen(
             when {
                 loading || error != null -> if (chapterWaitVisible) ReaderImageRecovery(
                     index = null, failure = error.orEmpty(), pending = loading,
+                    chapterTitle = chapter.title,
+                    returnChapter = returnChapter?.title?.ifBlank { "刚才阅读的章节" },
+                    onReturnChapter = returnChapter?.let { origin -> {
+                        if (chapterWaitVisible && !sourceLoading && !chapterChangeRequested &&
+                            chapterId == chapter.id && latestChapterLoadAttempt === chapterLoadAttempt &&
+                            chapterLoadAttempt.active && returnSource == origin.readerSourceIdentity()) {
+                            chapterLoadAttempt.stopped = true
+                            onCancelSourceSelection()
+                            chapterChangeRequested = true
+                            chapterId = origin.id
+                        }
+                    } },
                     slow = chapterSlowLoading, stage = chapterLoadStage,
                     sourceName = currentSourceName.orEmpty(), attempt = chapterLoadAttempt,
                     startedAt = chapterWaitClock ?: chapterLoadAttempt.startedAt,
@@ -2441,7 +2490,9 @@ fun ReaderScreen(
                                                 }
                                             }
                                             if (canCorrectSpread) {
-                                                CompactMenuAction(Icons.Rounded.Tune, "校正双页", enabled = showReaderActions) {
+                                                val pairLabel = if (newWidePages.isEmpty()) "校正双页"
+                                                    else "校正双页 · ${newWidePages.size} 张宽幅图"
+                                                CompactMenuAction(Icons.Rounded.Tune, pairLabel, enabled = showReaderActions) {
                                                     showReaderActions = false
                                                     showSpreadAdjustment = true
                                                 }
@@ -2600,10 +2651,12 @@ fun ReaderScreen(
         manualSingles = manualSingles,
         detectedSingles = detectedSingles,
         newWidePages = newWidePages,
-        onApplyWidePages = {
+        tracker = preparationTracker, replaced = repairState.replacements.keys,
+        onApplyWidePages = { shown ->
             if (detectSpreads && active && !leavingReader && !chapterChangeRequested && chapterId == chapter.id) {
                 val currentWide = measurements.additionalSingles(pages)
-                detectedSingles = detectedSingles + newWidePages.filter { it in currentWide }
+                preserveSpreadPosition()
+                detectedSingles = detectedSingles + shown.filter { it in currentWide }
             }
         },
         backdrop = readerBackdrop,
@@ -2618,6 +2671,7 @@ fun ReaderScreen(
             if (!active || leavingReader || chapterChangeRequested ||
                 chapterId != chapter.id || page !in pages.indices) return@correction
             cursor.scrollOffset = 0
+            preserveSpreadPosition()
             manualSingles = if (single) manualSingles + page else manualSingles - page
             if (preview == null) {
                 libraryStore.saveSpreadSingles(manga.id, chapterId, manualSingles)
@@ -2635,6 +2689,7 @@ fun ReaderScreen(
         onClearCorrections = if (presentedCollection == null && active && !leavingReader &&
             !chapterChangeRequested && chapterId == chapter.id) ({
             cursor.scrollOffset = 0
+            preserveSpreadPosition()
             manualSingles = emptySet()
             libraryStore.saveSpreadSingles(manga.id, chapterId, emptySet())
         }) else null,
@@ -3797,9 +3852,9 @@ private fun readerDirectionalPages(
 internal data class ReaderNextChapterTarget(val chapterId: String, val sourceId: String, val sourceMangaId: String)
 
 private data class ReaderSourceIdentity(val logicalId: String, val chapterId: String,
-    val sourceId: String, val sourceMangaId: String)
+    val sourceId: String, val sourceMangaId: String, val sourceChapterId: String)
 
-private fun Chapter.readerSourceIdentity() = ReaderSourceIdentity(logicalId.ifBlank { id }, id, sourceId, sourceMangaId)
+private fun Chapter.readerSourceIdentity() = ReaderSourceIdentity(logicalId.ifBlank { id }, id, sourceId, sourceMangaId, sourceChapterId)
 
 private data class ReaderSourcePickerRequest(val chapter: Chapter, val retrySlot: ReaderSourceRetrySlot? = null)
 private data class ReaderSourceRetrySlot(
@@ -6845,7 +6900,9 @@ private fun ReaderSpreadDialog(
     manualSingles: Set<Int>,
     detectedSingles: Set<Int>,
     newWidePages: List<Int>,
-    onApplyWidePages: () -> Unit,
+    tracker: ReaderPreparationTracker,
+    replaced: Set<Int>,
+    onApplyWidePages: (List<Int>) -> Unit,
     backdrop: HazeState,
     onCoverChange: (Boolean) -> Unit,
     onCorrection: (page: Int, single: Boolean) -> Unit,
@@ -6857,10 +6914,11 @@ private fun ReaderSpreadDialog(
         val availableHeight = LocalMangaWindow.current.panelHeight
         ReaderDialogSurface(Modifier.padding(horizontal = 16.dp).widthIn(max = 520.dp).fillMaxWidth(), backdrop) {
             Column(Modifier.heightIn(max = availableHeight).padding(horizontal = 18.dp)) {
-                ReaderPanelHeading("错页校正", "关闭校正", onDismiss)
+                ReaderPanelHeading("校正双页", "关闭校正", onDismiss)
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
                     .padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SpreadCorrectionPreview(pages, groups, currentPage, preferences, detectedSingles, manualSingles) { page, single ->
+                    SpreadCorrectionPreview(pages, groups, currentPage, preferences, detectedSingles, manualSingles,
+                        tracker, replaced) { page, single ->
                         onCorrection(page, single)
                         onDismiss()
                     }
@@ -6869,9 +6927,11 @@ private fun ReaderSpreadDialog(
                         val suffix = if (newWidePages.size > 3) " 等" else ""
                         Text("按原图尺寸识别出宽幅画面 · 第 $examples 页$suffix",
                             color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = { onApplyWidePages(); onDismiss() },
-                            modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text("将 ${newWidePages.size} 张宽幅图独立显示")
+                        key(tracker, newWidePages) {
+                            TextButton(onClick = { onApplyWidePages(newWidePages); onDismiss() },
+                                modifier = Modifier.heightIn(min = 48.dp)) {
+                                Text("将 ${newWidePages.size} 张宽幅图独立显示")
+                            }
                         }
                     }
                     ReaderToggle("封面独页", preferences.coverAlone) { onCoverChange(it); onDismiss() }

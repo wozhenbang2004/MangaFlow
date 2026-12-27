@@ -46,7 +46,7 @@ internal val GalRunner.inKayo: Boolean get() = when (this) {
     else -> false
 }
 
-internal fun GalGame.playLabel(): String = when (val route = resolveGalRunner(this)) {
+internal fun GalGame.playLabel(): String = if (needsRunnerSetup()) "选择运行方式" else when (val route = resolveGalRunner(this)) {
     GalRunner.AUTO -> if (hasWindowsFolder) "选择启动文件" else "开始游戏"
     GalRunner.ANDROID_APP -> "打开安卓版"
     GalRunner.KIRIKIRI_NATIVE -> if (androidEdition?.needsKiri16 == true) "准备 16 KiB 吉里吉里" else "开始游戏"

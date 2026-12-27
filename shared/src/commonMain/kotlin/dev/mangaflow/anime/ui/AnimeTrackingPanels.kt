@@ -469,11 +469,24 @@ private fun animeNumbers(numbers: Set<Double>): String =
 private fun AnimePlaybackChoice.previousLocation(): String {
     val origin = if (handoff) "其他设备" else animeSourceName(previousSourceId).ifBlank { "上次观看" }
     val duration = previousDurationMs.takeIf { it > 0L }?.let { " / " + animeTime(it) }.orEmpty()
-    return "$origin · ${animeTime(previousPositionMs)}$duration"
+    return (if (liveSwitch) "选线时 · " else "") + "$origin · ${animeTime(previousPositionMs)}$duration"
 }
 
 private fun AnimePlaybackChoice.targetVersion() =
-    listOf(option.sourceName, option.episode.edition).filter(String::isNotBlank).distinct().joinToString(" · ")
+    listOf(option.sourceName, option.episode.group, option.episode.edition)
+        .filter(String::isNotBlank).distinct().joinToString(" · ")
+
+private fun AnimePlaybackChoice.resumeTitle() = when {
+    liveSwitch -> "换线后从哪里继续？"
+    handoff -> "从其他设备接着看？"
+    else -> "从哪里继续？"
+}
+
+private fun AnimePlaybackChoice.resumeHint() = if (liveSwitch)
+    "以确认时的播放位置为准。不同线路的剪辑可能有偏差。"
+else "不同线路的片头或剪辑可能有差异，原时间点可能偏移。"
+
+private fun AnimePlaybackChoice.resumeAction() = if (liveSwitch) "接着当前进度" else "从 ${animeTime(previousPositionMs)} 继续"
 
 @Composable
 internal fun AnimeResumePanel(choice: AnimePlaybackChoice?, backdrop: HazeState,
@@ -488,26 +501,27 @@ internal fun AnimeResumePanel(choice: AnimePlaybackChoice?, backdrop: HazeState,
                 DesktopResumeChoice(shown, choice != null, { onChoose(shown, it) }, onDismiss)
             } else Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                val position = animeTime(shown.previousPositionMs)
-                Text(if (shown.handoff) "从其他设备接着看？" else "从哪里继续？", style = MaterialTheme.typography.titleLarge)
+                Text(shown.resumeTitle(), style = MaterialTheme.typography.titleLarge)
                 Text(animeEpisodeLabel(shown.episode), style = MaterialTheme.typography.titleSmall)
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
                     .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .045f)).padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     AnimeQuietLabel(shown.previousLocation())
-                    Text("本机 · ${shown.targetVersion()}", style = MaterialTheme.typography.bodyMedium)
+                    Text("切换到 · ${shown.targetVersion()}", style = MaterialTheme.typography.bodyMedium)
                 }
-                Text("不同线路的片头或剪辑可能有差异，原时间点可能偏移。",
+                Text(shown.resumeHint(),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 MotionButton(onClick = { onChoose(shown, true) }, enabled = choice != null,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                    Text("从 $position 继续")
+                    Text(shown.resumeAction())
                 }
                 MotionTextButton(onClick = { onChoose(shown, false) }, enabled = choice != null,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
                     Text("从头播放")
                 }
-                MotionTextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) { Text("取消") }
+                MotionTextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+                    Text(if (shown.liveSwitch) "留在当前线路" else "取消")
+                }
             }
         }
     }
@@ -518,7 +532,6 @@ internal fun AnimeResumePanel(choice: AnimePlaybackChoice?, backdrop: HazeState,
 private fun DesktopResumeChoice(choice: AnimePlaybackChoice, active: Boolean, onChoose: (Boolean) -> Unit, onDismiss: () -> Unit) {
     val focus = remember { FocusRequester() }
     val explore = LocalPlatformAccessibilityPreferences.current.touchExploration
-    val position = animeTime(choice.previousPositionMs)
     val scroll = rememberScrollState()
     val colors = MaterialTheme.colorScheme
     LaunchedEffect(active, explore) {
@@ -531,7 +544,7 @@ private fun DesktopResumeChoice(choice: AnimePlaybackChoice, active: Boolean, on
         Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(start = 18.dp, end = 14.dp, top = 10.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (choice.handoff) "从其他设备接着看？" else "从哪里继续？",
+                Text(choice.resumeTitle(),
                     Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                 MotionIconButton(onDismiss, Modifier.size(34.dp), enabled = active, tooltip = "取消") {
                     Icon(Icons.Outlined.Close, "取消", Modifier.size(17.dp))
@@ -540,10 +553,10 @@ private fun DesktopResumeChoice(choice: AnimePlaybackChoice, active: Boolean, on
             Text(animeEpisodeLabel(choice.episode), style = MaterialTheme.typography.titleSmall)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 Icon(Icons.Outlined.SwapHoriz, null, Modifier.size(17.dp), tint = colors.primary)
-                Text(choice.previousLocation() + "\n本机 · " + choice.targetVersion(),
+                Text(choice.previousLocation() + "\n切换到 · " + choice.targetVersion(),
                     style = MaterialTheme.typography.bodyMedium)
             }
-            Text("不同线路的片头和剪辑可能不同，续播位置可能偏移。",
+            Text(choice.resumeHint(),
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                 MotionTextButton({ onChoose(false) }, enabled = active) { Text("从头播放") }
@@ -551,7 +564,7 @@ private fun DesktopResumeChoice(choice: AnimePlaybackChoice, active: Boolean, on
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)) {
                     Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("从 $position 继续")
+                    Text(choice.resumeAction())
                 }
             }
         }

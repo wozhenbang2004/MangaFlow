@@ -29,7 +29,9 @@ private enum class JapaneseLocaleTool(
 
 private data class SelectedLocaleTool(val tool: JapaneseLocaleTool, val executable: Path)
 
-internal fun launchJapaneseGalGame(game: GalGame, executable: Path): GalLaunchResult {
+private fun japaneseCommand(
+    game: GalGame, executable: Path, ready: (String, List<String>) -> GalLaunchResult?,
+): GalLaunchResult? {
     val selected = localeToolFromUri(game.localeLauncherUri)
         ?: return GalLaunchResult(GalLaunchStatus.SETUP_REQUIRED,
             "请在作品详情选择本机已配置的 LEProc.exe 或 LRProc.exe。")
@@ -53,19 +55,27 @@ internal fun launchJapaneseGalGame(game: GalGame, executable: Path): GalLaunchRe
     val command = if (tool == JapaneseLocaleTool.EMULATOR)
         listOf(selected.executable.toString(), "-runas", profile, executable.toString())
     else listOf(selected.executable.toString(), profile, executable.toString())
-    return try {
-        ProcessBuilder(command)
-            .directory(executable.parent.toFile())
-            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-            .redirectError(ProcessBuilder.Redirect.DISCARD)
-            .start()
-        GalLaunchResult(GalLaunchStatus.HANDED_OFF, "已将日语转区启动交给 " + tool.title + "。")
-    } catch (_: IOException) {
-        GalLaunchResult(GalLaunchStatus.FAILED, "无法启动 " + tool.title + "，请检查安装和游戏目录。")
-    } catch (_: SecurityException) {
-        GalLaunchResult(GalLaunchStatus.FAILED, "Windows 未授予转区启动权限。")
-    }
+    return ready(tool.title, command)
 }
+
+internal fun japaneseGameIssue(game: GalGame, executable: Path): String? =
+    japaneseCommand(game, executable) { _, _ -> null }?.message
+
+internal fun launchJapaneseGalGame(game: GalGame, executable: Path): GalLaunchResult =
+    checkNotNull(japaneseCommand(game, executable) { title, command ->
+        try {
+            ProcessBuilder(command)
+                .directory(executable.parent.toFile())
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+            GalLaunchResult(GalLaunchStatus.HANDED_OFF, "已将日语转区启动交给 " + title + "。")
+        } catch (_: IOException) {
+            GalLaunchResult(GalLaunchStatus.FAILED, "无法启动 " + title + "，请检查安装和游戏目录。")
+        } catch (_: SecurityException) {
+            GalLaunchResult(GalLaunchStatus.FAILED, "Windows 未授予转区启动权限。")
+        }
+    })
 
 private fun localeToolFromUri(raw: String?): SelectedLocaleTool? = runCatching {
     if (raw == null) return null

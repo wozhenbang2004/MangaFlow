@@ -46,19 +46,27 @@ private class NarrationRequest(val revision: Int, val block: Int, val offset: In
 // A speed change or a quick chapter switch must wait for that release.
 private val novelVoiceGate = Mutex()
 
-internal class NovelSpeech {
+internal class NovelSentence(val block: Int, val start: Int, val end: Int)
+
+internal class NovelSpeech(initialSpeed: Int) {
     private var sessionJob: Job? = null
     private var request by mutableStateOf<NarrationRequest?>(null)
     private var position: NarrationRequest? = null
-    var speed by mutableIntStateOf(0)
+    var speed by mutableIntStateOf(initialSpeed.coerceIn(-1, 2))
         private set
     val playing get() = request != null
     val rateLabel get() = when (speed) { 1 -> "1.25×"; 2 -> "1.5×"; -1 -> "0.8×"; else -> "1×" }
     val action get() = if (playing) "暂停朗读" else "从当前位置朗读"
-    var highlighted by mutableIntStateOf(-1)
+    var sentence by mutableStateOf<NovelSentence?>(null)
+        private set
+    val highlighted get() = sentence?.block ?: -1
+    var finishedAt by mutableIntStateOf(-1)
         private set
 
+    fun dismissEnd() { finishedAt = -1 }
+
     fun toggle(block: Int, revision: Int, offset: Int) {
+        dismissEnd()
         if (playing) pause()
         else request = NarrationRequest(revision, block, offset)
     }
@@ -74,7 +82,7 @@ internal class NovelSpeech {
     fun pause() {
         request = null
         position = null
-        highlighted = -1
+        sentence = null
         // ON_PAUSE may be the final callback before composition is suspended.
         // Release the voice without waiting for another frame.
         sessionJob?.cancel()
@@ -111,14 +119,14 @@ internal class NovelSpeech {
                                 val end = sentenceEnd(text, start)
                                 val line = text.substring(start, end).trim()
                                 if (line.isNotEmpty()) {
-                                    val sentence = start
+                                    val first = start
                                     voice.speak(line) {
                                         checkOwner()
-                                        position = NarrationRequest(revision, index, sentence)
-                                        highlighted = index
+                                        position = NarrationRequest(revision, index, first)
+                                        sentence = NovelSentence(index, first, end)
                                         // Only the platform's acknowledgement advances progress. An
                                         // interrupted sentence is replayed from this same point.
-                                        follow(index, sentence)
+                                        follow(index, first)
                                     }
                                 }
                                 start = end
@@ -126,10 +134,8 @@ internal class NovelSpeech {
                         }
                     }
                 }
-                if (request === current) {
-                    position = null
-                    showPlatformMessage(context, "本章朗读结束")
-                }
+                checkOwner()
+                finishedAt = revision
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {

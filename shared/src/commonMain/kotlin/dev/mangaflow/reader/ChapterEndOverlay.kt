@@ -6,6 +6,7 @@ import dev.mangaflow.ui.mangaFontFamily
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -43,6 +44,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
@@ -75,6 +79,29 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.sin
+
+/** Ready originals elsewhere in the window do not imply that the first spread is usable. */
+private fun ReaderNextChapterPreparation.openingCaption(hint: String): String {
+    if (requestedPages > 0 && openingLayout == null)
+        return "原图已备 $originalReadyPages/$requestedPages · $hint"
+    if (requestedPages > 0) {
+        val place = if (landingPageIndex > 0) "续读$openingLabel" else openingLabel
+        return when {
+            openingReady -> "$place · 原图已备"
+            phase == ReaderNextChapterPreparationPhase.FAILED -> "$place · 打开时重试"
+            phase == ReaderNextChapterPreparationPhase.DEFERRED -> "$place · 打开时读取"
+            openingSize > requestedPages -> "$place · 预读上限 $requestedPages 页"
+            openingSize == 2 -> "$place · 已备 $openingReadyPages/2"
+            else -> "$place · 正在准备"
+        }
+    }
+    return when (phase) {
+        ReaderNextChapterPreparationPhase.FAILED -> "预读未完成 · 打开时重试"
+        ReaderNextChapterPreparationPhase.DEFERRED -> "预读暂缓 · 仍可打开"
+        ReaderNextChapterPreparationPhase.MANIFEST -> "正在准备目录 · $hint"
+        else -> hint
+    }
+}
 
 /** A compact next-chapter action floats over the existing last image. */
 @Composable
@@ -119,14 +146,12 @@ internal fun ChapterEndFooter(
         val caption = when {
             emphasizeHint -> title
             pulling || preparing == null -> hint
-            preparing.phase == ReaderNextChapterPreparationPhase.FAILED -> "预读未完成 · 打开时重试"
-            preparing.phase == ReaderNextChapterPreparationPhase.DEFERRED -> "预读暂缓 · 仍可打开"
-            preparing.requestedPages > 0 && preparing.landingPageIndex > 0 ->
-                "续读第 ${preparing.landingPageIndex + 1} 页 · 原图已备 ${preparing.originalReadyPages}/${preparing.requestedPages}"
-            preparing.requestedPages > 0 -> "原图已备 ${preparing.originalReadyPages}/${preparing.requestedPages} · $hint"
-            preparing.phase == ReaderNextChapterPreparationPhase.MANIFEST -> "正在准备目录 · $hint"
-            else -> hint
+            else -> preparing.openingCaption(hint)
         }
+        // Reserve a fixed baseline, including when the manifest is still pending.
+        val progress = animateFloatAsState(if (preparing != null && preparing.requestedPages > 0)
+            (preparing.originalReadyPages.toFloat() / preparing.requestedPages).coerceIn(0f, 1f) else 0f,
+            if (motion) tween(MangaMotion.Quick) else snap(), label = "next-originals")
         LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), role = GlassSurfaceRole.READING_DOCK,
             preferSource = true, cornerRadius = 22.dp, trackPointer = action != null,
             materialExpansion = { if (motion && onNext != null) pull.progress.coerceIn(0f, 1f) else 0f }) {
@@ -141,7 +166,15 @@ internal fun ChapterEndFooter(
                         color = if (armed) accent else foreground.copy(alpha = .72f))
                 }
                 Column(
-                    Modifier.weight(1f).graphicsLayer {
+                    Modifier.weight(1f).drawBehind {
+                        if (!pulling && !pull.loading && preparing != null && preparing.requestedPages > 0) {
+                            val thickness = 2.dp.toPx().coerceAtMost(size.height)
+                            val radius = CornerRadius(thickness / 2f)
+                            val anchor = androidx.compose.ui.geometry.Offset(0f, size.height - thickness)
+                            drawRoundRect(foreground.copy(alpha = .12f), anchor, Size(size.width, thickness), radius)
+                            drawRoundRect(accent, anchor, Size(size.width * progress.value, thickness), radius)
+                        }
+                    }.graphicsLayer {
                         val distance = if (motion && onNext != null) 3.dp.toPx() * pull.progress.coerceIn(0f, 1f) else 0f
                         val shift = if (pull.towardStart) distance else -distance
                         translationX = if (pull.horizontal) shift else 0f
@@ -161,7 +194,14 @@ internal fun ChapterEndFooter(
                 if (action != null) key(previous, onNext != null, actionChapter.logicalId,
                     actionChapter.id, actionChapter.sourceId, actionChapter.sourceMangaId) {
                     val label = if (onNext == null) "重试目录" else chapter
-                    val description = if (title != null) "$label，$title" else label
+                    val description = buildString {
+                        append(label)
+                        if (title != null) append("，$title")
+                        if (preparing != null && preparing.requestedPages > 0) {
+                            append("，").append(preparing.openingCaption(hint))
+                            append("，共已备 ${preparing.originalReadyPages} 张原图，计划 ${preparing.requestedPages} 张")
+                        }
+                    }
                     MotionButton(
                         onClick = action, enabled = !pull.loading,
                         modifier = (if (iconOnly) Modifier.size(48.dp) else Modifier.heightIn(min = 48.dp))

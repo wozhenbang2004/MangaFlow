@@ -41,10 +41,15 @@ internal actual suspend fun readGalPspShortcut(context: PlatformContext, uri: St
         GalPspShortcut(document.toString(), name.substringBeforeLast('.').trim().take(200).ifBlank { "PSP 游戏" })
     }
 
+internal fun validGalPspFile(context: PlatformContext, game: GalGame): Uri? =
+    pspDocumentUri(context, game.pspDocumentUri)?.takeIf {
+        pspDocumentName(context, it) != null && pspDocumentReadable(context, it)
+    }
+
 internal suspend fun launchGalPspGame(context: PlatformContext, game: GalGame): GalLaunchResult =
     withContext(Dispatchers.IO) {
-        val document = pspDocumentUri(context, game.pspDocumentUri)
-        if (document == null || pspDocumentName(context, document) == null || !pspDocumentReadable(context, document)) {
+        val document = validGalPspFile(context, game)
+        if (document == null) {
             return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "游戏文件已移动或授权失效，请重新选择 PSP 游戏文件。")
         }
         // PPSSPP receives the SAF URI in the intent data on both first launch and onNewIntent.

@@ -467,6 +467,7 @@ internal fun ReaderSeekBar(
     currentPage: Int? = null,
     collections: Set<PageSpread> = emptySet(),
     paragraphCount: Int? = null,
+    inspectionUnit: String? = null,
     spreads: List<PageSpread> = emptyList(),
     previewContent: (@Composable (Int) -> Unit)? = null,
 ) {
@@ -538,9 +539,9 @@ internal fun ReaderSeekBar(
     } ?: "${(fraction * 100f).roundToInt()}%"
     val originIndex = currentPage ?: value.roundToInt()
     val compareToCurrent = inspect || engaged && currentPage != null
-    val previewStatus = remember(previewIndex, pair, originals, collections, lastHoverIndex, compareToCurrent, originIndex, pageCount) {
+    val previewStatus = remember(previewIndex, pair, originals, collections, lastHoverIndex, compareToCurrent, originIndex, pageCount, inspectionUnit) {
         val offset = if (pair?.contains(originIndex) == true) 0 else (pair?.first ?: previewIndex) - originIndex
-        val unit = if (pageCount == null) "段" else "页"
+        val unit = inspectionUnit ?: if (pageCount == null) "段" else "页"
         val relative = when {
             !compareToCurrent -> null
             offset == 0 -> "当前位置"

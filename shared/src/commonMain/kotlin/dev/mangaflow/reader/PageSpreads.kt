@@ -3,6 +3,7 @@ package dev.mangaflow.reader
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.unit.IntSize
 import dev.mangaflow.data.Page
+import dev.mangaflow.data.ReaderOpeningLayout
 
 internal fun wideReaderImage(width: Int, height: Int): Boolean =
     width > 0 && height > 0 && width.toFloat() / height >= 1.25f
@@ -52,16 +53,51 @@ internal inline fun spreadWindow(
     val result = ArrayList<PageSpread>(minOf(limit, pages.size))
     var index = firstPage
     while (index in pages.indices && result.size < limit) {
-        val first = pages[index]
-        val second = pages.getOrNull(index + 1)
-        if (second != null && !(index == 0 && coverAlone) && !single(index) && !single(index + 1) &&
-            !wideReaderImage(first.width, first.height) && !wideReaderImage(second.width, second.height)) {
-            result += PageSpread(index, index + 1)
-            index += 2
-        } else {
-            result += PageSpread(index)
-            index++
-        }
+        val pair = startsReaderPair(pages, index, coverAlone, single)
+        result += PageSpread(index, if (pair) index + 1 else null)
+        index += if (pair) 2 else 1
     }
     return result
+}
+
+private inline fun startsReaderPair(
+    pages: List<Page>, index: Int, coverAlone: Boolean, single: (Int) -> Boolean,
+): Boolean {
+    val second = pages.getOrNull(index + 1) ?: return false
+    if (index == 0 && coverAlone || single(index) || single(index + 1)) return false
+    val first = pages[index]
+    return !wideReaderImage(first.width, first.height) && !wideReaderImage(second.width, second.height)
+}
+
+/** The same partition as the foreground pager, without allocating all earlier spreads. */
+internal fun openingSpread(
+    pages: List<Page>, landing: Int, layout: ReaderOpeningLayout, singles: Set<Int>,
+): PageSpread {
+    if (layout == ReaderOpeningLayout.SINGLE) return PageSpread(landing)
+    val coverAlone = layout == ReaderOpeningLayout.COVER_ALONE
+    var index = 0
+    while (index <= landing) {
+        val pair = startsReaderPair(pages, index, coverAlone) { it in singles }
+        if (index == landing || pair && index + 1 == landing)
+            return PageSpread(index, if (pair) index + 1 else null)
+        index += if (pair) 2 else 1
+    }
+    return PageSpread(landing)
+}
+
+/** The explicit page limit counts originals, even when there is only room for half a pair.
+ * Resume at the saved page first, then its companion, then read ahead and fill from behind. */
+internal fun PageSpread.upcomingOriginals(
+    landing: Int, pageCount: Int, limit: Int,
+): IntArray {
+    val count = minOf(pageCount, limit)
+    val indices = IntArray(count)
+    var next = 0
+    if (next < count) indices[next++] = landing
+    if (next < count && second != null) indices[next++] = if (first == landing) second else first
+    var after = last + 1
+    while (next < count && after < pageCount) indices[next++] = after++
+    var before = first - 1
+    while (next < count) indices[next++] = before--
+    return indices
 }

@@ -13,36 +13,44 @@ internal data class GalCatalogGroup(val id: String, val origins: List<GalOnlineG
         main.asGame().copy(id = id, cover = images.cover, artwork = images.artwork, favorite = favorite)
 }
 
-internal fun groupGalCatalog(games: List<GalOnlineGame>): List<GalCatalogGroup> {
-    // Normalize once per incoming row. Both maps keep null for an ambiguous association,
-    // even if a later row repeats one of the competing IDs. As before, all origins contribute
-    // identity evidence before duplicate stage IDs are dropped.
-    val vndbByBangumi = mutableMapOf<Int, String?>()
-    val bangumiByVndb = mutableMapOf<String, Int?>()
-    val normalized = games.map { game ->
-        val vndb = normalizedGalVndbId(game.vndbId)
-        val bangumi = game.bangumiId
+/** Display grouping only. Once a link is ambiguous a later duplicate cannot make it unique. */
+internal class GalWorkLinks {
+    private val vndbByBangumi = mutableMapOf<Int, String?>()
+    private val bangumiByVndb = mutableMapOf<String, Int?>()
+
+    fun observe(vndb: String?, bangumi: Int?) {
         if (vndb != null && bangumi != null) {
             if (bangumi !in vndbByBangumi) vndbByBangumi[bangumi] = vndb
             else if (vndbByBangumi[bangumi] != vndb) vndbByBangumi[bangumi] = null
             if (vndb !in bangumiByVndb) bangumiByVndb[vndb] = bangumi
             else if (bangumiByVndb[vndb] != bangumi) bangumiByVndb[vndb] = null
         }
-        vndb
+    }
+
+    fun key(normalized: String?, bangumi: Int?): String? {
+        val vndb = normalized ?: bangumi?.let(vndbByBangumi::get)
+        val ambiguous = vndb != null && vndb in bangumiByVndb && bangumiByVndb[vndb] == null
+        return when {
+            vndb != null && ambiguous && bangumi != null -> "work:$vndb:bgm:$bangumi"
+            vndb != null && !ambiguous -> "work:$vndb"
+            bangumi != null -> "work:bgm:$bangumi"
+            else -> null
+        }
+    }
+}
+
+internal fun groupGalCatalog(games: List<GalOnlineGame>): List<GalCatalogGroup> {
+    // All origins contribute identity evidence before duplicate stage IDs are dropped.
+    val links = GalWorkLinks()
+    val normalized = games.map { game ->
+        normalizedGalVndbId(game.vndbId).also { links.observe(it, game.bangumiId) }
     }
     val seen = mutableSetOf<String>()
     val groups = linkedMapOf<String, MutableList<GalOnlineGame>>()
     games.forEachIndexed { index, game ->
         val stageId = game.stageId
         if (!seen.add(stageId)) return@forEachIndexed
-        val vndb = normalized[index] ?: game.bangumiId?.let(vndbByBangumi::get)
-        val ambiguous = vndb != null && vndb in bangumiByVndb && bangumiByVndb[vndb] == null
-        val id = when {
-            vndb != null && ambiguous && game.bangumiId != null -> "work:$vndb:bgm:${game.bangumiId}"
-            vndb != null && !ambiguous -> "work:$vndb"
-            game.bangumiId != null -> "work:bgm:${game.bangumiId}"
-            else -> stageId
-        }
+        val id = links.key(normalized[index], game.bangumiId) ?: stageId
         groups.getOrPut(id) { mutableListOf() }.add(game)
     }
     return groups.map { (id, rows) -> GalCatalogGroup(id, rows.sortedBy { it.source.ordinal }) }

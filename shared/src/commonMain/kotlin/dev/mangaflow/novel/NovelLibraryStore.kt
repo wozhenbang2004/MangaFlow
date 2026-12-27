@@ -435,12 +435,17 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
-    suspend fun downloaded(key: NovelChapterKey, expected: NovelDownload? = null): NovelDocument? = withContext(Dispatchers.IO) {
+    suspend fun downloaded(
+        key: NovelChapterKey, expected: NovelDownload? = null, readingLocator: String? = null,
+    ): NovelDocument? = withContext(Dispatchers.IO) {
         awaitLoaded()
         writer.withLock {
             val archive = archives[key]
             check(expected == null || archive?.entry === expected) { "离线版本已变化，请返回下载页重新选择。" }
             if (archive == null) return@withLock null
+            // A listing can reuse the same native id at a new address. The saved body still
+            // belongs to its own offline entry and must not be attributed to the new listing.
+            if (readingLocator != null && archive.entry.chapter.locator != readingLocator) return@withLock null
             val before = mutableState.value.damaged
             // A quick open validates sizes only for images. It must not clear
             // a digest mismatch found by the user's full check.

@@ -9,7 +9,8 @@ internal data class AnimeSubtitleChoice(val label: String?, private val language
         return tracks.singleOrNull { track ->
             track.kind == AnimeTrackKind.SUBTITLE && track.label.trim() == label &&
                 track.language?.trim()?.lowercase() == language
-        }?.takeIf { candidate -> tracks.count { it.kind == candidate.kind && it.id == candidate.id } == 1 }
+        }?.takeIf { candidate -> candidate.id.isNotBlank() &&
+            tracks.count { it.kind == candidate.kind && it.id == candidate.id } == 1 }
     }
 
     companion object {

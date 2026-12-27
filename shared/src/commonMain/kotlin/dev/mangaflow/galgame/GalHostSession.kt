@@ -53,6 +53,12 @@ internal fun hasLiveGalHost(gameId: String): Boolean = synchronized(receiptLock)
     liveHosts.values.any { it.gameId == gameId }
 }
 
+// A host may have completed between the last UI refresh and the removal transaction.
+internal fun hasPendingGalHost(context: PlatformContext, gameId: String): Boolean = synchronized(receiptLock) {
+    liveHosts.values.any { it.gameId == gameId } ||
+        !preferences(context, RECEIPTS).getStringSet("pending/$gameId").isNullOrEmpty()
+}
+
 /** Drivers report a presented game frame and foreground activity separately from opening a host. */
 internal class GalHostSession(context: PlatformContext, val gameId: String, editionId: String, core: String,
     evidenceGroup: String? = null, directoryBinding: String? = null) {

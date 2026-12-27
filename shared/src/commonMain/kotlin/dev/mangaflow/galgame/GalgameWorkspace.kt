@@ -485,6 +485,9 @@ internal fun GalgameWorkspace(
     var launching by remember { mutableStateOf<Pair<String, GalRunner>?>(null) }
     var launchIssue by remember { mutableStateOf<GalLaunchIssue?>(null) }
     var windowsEntryChoice by remember { mutableStateOf<GalWindowsEntryChoice?>(null) }
+    val reviewAccount = accountRevision
+    var appReview by remember(library, reviewAccount) { mutableStateOf<GalAppLinkReview?>(null) }
+    DisposableEffect(library, reviewAccount) { onDispose { appReview?.result?.cancel() } }
     var runtimePanelOpen by remember { mutableStateOf(false) }
     var runtimeEntry by remember { mutableStateOf<GalGame?>(null) }
     var appPickerOpen by remember { mutableStateOf(false) }
@@ -555,7 +558,7 @@ internal fun GalgameWorkspace(
     val storageOpen = rootNavigation.storageRequested
     val toolsClosed = gameSurface == null && !importing && batchReview == null && editor == null && launchIssue == null && windowsEntryChoice == null &&
         !sourcePickerOpen && discoveryTool == null && !runtimePanelOpen && !appPickerOpen && !libraryToolsOpen &&
-        !downloadQueueOpen && website == null
+        !downloadQueueOpen && website == null && appReview == null
     val canOpenDetail = toolsClosed && !recentPanel
     val baseAvailable = canOpenDetail && selectedOnlineDetail == null
     val stageVisible = baseAvailable && !storageOpen
@@ -702,13 +705,13 @@ internal fun GalgameWorkspace(
         false
     }
 
-    suspend fun resolveWindowsEntry(game: GalGame, chosen: String? = null): GalGame? {
+    suspend fun resolveWindowsEntry(game: GalGame, chosen: String? = null, decision: GalSaveLinkDecision? = null): GalGame? {
         val uri = checkNotNull(game.folderUri)
         // The picker already scanned this folder. Recheck just the chosen path here. The launcher
         // opens only a verified regular child again, even if the directory changes during persistence.
         if (chosen != null && validGalWindowsEntry(uri, chosen)) {
             currentCoroutineContext().ensureActive()
-            return checkNotNull(library.rememberWindowsEntry(game, chosen)) {
+            return checkNotNull(library.rememberWindowsEntry(game, chosen, decision)) {
                 "这部游戏的目录已变化，请重新选择作品。"
             }
         }
@@ -740,20 +743,25 @@ internal fun GalgameWorkspace(
 
     val workspaceActive by rememberUpdatedState(active)
     fun play(
-        game: GalGame, runner: GalRunner = resolveGalRunner(game),
-        windowsEntry: String? = null, showWindowsChoices: Boolean = false,
+        game: GalGame, requested: GalRunner? = null,
+        windowsEntry: String? = null, showWindowsChoices: Boolean = false, decision: GalSaveLinkDecision? = null,
     ) {
         if (working || !workspaceActive || library.isStarting(game.id)) return
         if (library.runningGame(game.id)?.display != null) {
             playingId = game.id
             return
         }
-        if (library.activeSaveGame == game.id || game.id in library.activeSessions) {
+        if (library.activeSaveGame == game.id || game.id in library.activeSessions || hasLiveGalHost(game.id)) {
             notify("游戏正在运行或正在处理存档。")
             return
         }
         launchIssue = null
         windowsEntryChoice = null
+        val runner = requested ?: resolveGalRunner(game)
+        if (requested == null && game.needsRunnerSetup(runner)) {
+            editor = GalEditor(game)
+            return
+        }
         val onlineSource = game.onlineSource
         val onlinePage = game.onlinePage?.let { url -> onlineSource?.let { galProviderPage(it, url) } }
         if (runner == GalRunner.AUTO && onlinePage != null && game.browserPlayable && game.folderUri == null) {
@@ -767,13 +775,13 @@ internal fun GalgameWorkspace(
         working = true
         launching = game.title to runner
         scope.launch {
+            var target = game
+            var route = runner
             try {
-                var target = game
-                var route = runner
                 if (game.hasWindowsFolder) {
                     if (windowsEntry != null || showWindowsChoices ||
                         galRelativePath(game.executable)?.endsWith(".exe", ignoreCase = true) != true) {
-                        target = resolveWindowsEntry(game, windowsEntry) ?: return@launch
+                        target = resolveWindowsEntry(game, windowsEntry, decision) ?: return@launch
                     }
                     if (route == GalRunner.AUTO || windowsEntry != null) route = resolveGalRunner(target)
                 }
@@ -808,7 +816,7 @@ internal fun GalgameWorkspace(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                launchIssue = GalLaunchIssue(game, runner, GalLaunchResult(GalLaunchStatus.FAILED,
+                launchIssue = GalLaunchIssue(target, route, GalLaunchResult(GalLaunchStatus.FAILED,
                     failure.message?.take(240) ?: "启动失败。请检查游戏目录和运行方式。"))
             } finally {
                 launching = null
@@ -930,10 +938,26 @@ internal fun GalgameWorkspace(
         }
     }
 
+    // Ask before registering an APK upgrade. No library, download or save lock is held here.
+    suspend fun reviewApp(app: GalAppShortcut): GalSaveLinkDecision? {
+        val review = library.reviewAppUpgrade(app) ?: return null
+        if (!workspaceActive || appReview != null || reviewAccount !== touchGalSessionChanges.value)
+            throw CancellationException("当前无法核对应用版本")
+        appReview = review
+        return try {
+            val decision = review.result.await()
+            if (!workspaceActive || reviewAccount !== touchGalSessionChanges.value || appReview !== review)
+                throw CancellationException("应用版本核对已过期")
+            decision
+        } finally {
+            if (appReview === review) appReview = null
+        }
+    }
+
     val apkPicker = rememberOpenDocumentPicker { uri ->
         if (uri != null) addAndroidEntry {
             val app = readGalApkShortcut(context, uri)
-            val game = library.registerAndroidApp(null, app)
+            val game = library.registerAndroidApp(null, app, reviewApp(app))
             if (!isGalAppShortcutInstalled(context, game.androidPackageName, game.androidSigningKey, game.androidVersionCode) &&
                 !openGalInspectedApk(context, app)) notify("已入库。系统暂时无法打开 APK 安装器。")
             game
@@ -1100,9 +1124,13 @@ internal fun GalgameWorkspace(
             inspectionOwner?.locationIssue = "上次读取目录失败，请检查读取授权或重新定位目录。"
             return@LaunchedEffect
         }
-        if (inspectionOwner == null || editor?.page == GalEditorPage.OVERVIEW) {
+        val inspected = game.copy(engine = folder.engine, kirikiriWebCompatible = folder.kirikiriWebCompatible,
+            androidEdition = folder.androidEdition)
+        if (game.needsSaveLinkDecision(inspected)) {
+            inspectionOwner?.locationIssue = "检测到运行环境变化，原设置已保留。保存修改时请核对存档关联。"
+        } else if (inspectionOwner == null || editor?.page == GalEditorPage.OVERVIEW) {
             try {
-                library.updateAndroidInspection(game.id, folder)
+                library.updateAndroidInspection(game, folder)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -1231,9 +1259,11 @@ internal fun GalgameWorkspace(
         library.load()
         val app = readGalApkShortcut(context, file)
         if (library.downloads.gameState(key)?.file != file) return
+        val decision = reviewApp(app)
+        if (library.downloads.gameState(key)?.file != file) return
         currentCoroutineContext().ensureActive()
         withContext(NonCancellable) {
-            val game = library.registerAndroidApp(owner, app)
+            val game = library.registerAndroidApp(owner, app, decision)
             save { library.downloads.noteAndroidGame(key, file, game.id) }
         }
         currentCoroutineContext().ensureActive()
@@ -1665,7 +1695,7 @@ internal fun GalgameWorkspace(
     }
 
     if (appPickerOpen) GalInstalledAppPicker(onDismiss = { appPickerOpen = false }, busy = working, onSelect = { app ->
-        addAndroidEntry { library.registerAndroidApp(null, app) }
+        addAndroidEntry { library.registerAndroidApp(null, app, reviewApp(app)) }
     })
 
     editor?.let { current -> key(current.game.id) {
@@ -1689,7 +1719,7 @@ internal fun GalgameWorkspace(
             val mode = galEntryMode(storedGame, library, installationChecks)
             CompositionLocalProvider(LocalGalWebsiteOpener provides ::openWebsite) {
                 GalLocalOverview(storedGame, library, mode, working || library.activeSaveGame == storedGame.id,
-                    current.inputs.record,
+                    current.inputs.record, current.inputs.locationIssue,
                     onlineEnabled = storedGame.sourcesAvailable(enabledSources),
                     onDismiss = { editor = null },
                     onEdit = { editor = GalEditor(storedGame, steamOnly = current.steamOnly, page = GalEditorPage.EDIT_FROM_OVERVIEW) },
@@ -1750,7 +1780,7 @@ internal fun GalgameWorkspace(
             onPickArt = { current.inputs.pickingArtwork = it; imagePicker.launch(arrayOf("image/*")) },
             onPickLocale = { current.inputs.pickingLocale = true; localePicker.launch(null) },
             onOverview = { if (!working && storedGame != null) showOverview(storedGame) },
-            onSave = { draft ->
+            onSave = { draft, decision ->
                 val game = draft.game.copy(title = draft.title.trim(),
                     executable = galRelativePath(draft.executable), steamId = draft.steam.trim().toIntOrNull(),
                     runner = draft.runner, cover = draft.cover, artwork = draft.artwork,
@@ -1779,13 +1809,21 @@ internal fun GalgameWorkspace(
                                 notify("请先退出游戏并等待存档处理完成，再修改启动位置或方式。")
                                 return@launch
                             }
+                            val folder = game.folderUri
+                            val exe = game.executable
+                            if (game.hasWindowsFolder && folder != null && exe != null && existing?.sameFolderEntry(game) != true &&
+                                !validGalWindowsEntry(folder, exe)) {
+                                notify("未能读取该目录内的 EXE。请核对相对路径或重新查找启动文件。")
+                                return@launch
+                            }
+                            if (editor?.inputs !== draft.inputs || !workspaceActive) return@launch
                             if (existing != null && platformKind == PlatformKind.ANDROID) {
                                 val prior = existing.requestedRunner?.takeIf { it.inKayo } ?: resolveGalRunner(existing)
                                 if (prior.inKayo && (existing.folderUri != game.folderUri || prior != resolveGalRunner(game)))
                                     protectGalCoreSwitch(context, existing.copy(runner = prior))
                             }
                             if (save { library.save(game, expected = existing, inserting = !initiallyStored,
-                                    inspected = draft.folder != null) } && editor?.inputs === draft.inputs) {
+                                    inspected = draft.folder != null, decision = decision) } && editor?.inputs === draft.inputs) {
                                 if (!stored) {
                                     selectView(GalView.STAGE)
                                     session.filters.getValue(GalView.STAGE).value = GalLibraryFilter()
@@ -1809,7 +1847,7 @@ internal fun GalgameWorkspace(
                     }
                 }
             },
-            onRemove = {
+            onRemove = { reviewed ->
                 if (current.game.id in library.activeSessions || library.isStarting(current.game.id) ||
                     current.game.id == library.activeSaveGame || hasLiveGalHost(current.game.id)) {
                     notify("请先退出游戏，等待存档处理完成。")
@@ -1824,7 +1862,7 @@ internal fun GalgameWorkspace(
                         }
                         current.inputs.committing = true
                         try {
-                            if (save { library.remove(current.original) } && editor?.inputs === current.inputs) {
+                            if (save { library.remove(reviewed) } && editor?.inputs === current.inputs) {
                                 librarySelections.filterValues { it == current.game.id }.keys.forEach { librarySelections.remove(it) }
                                 session.refinedSelections.filterValues { it.second == current.game.id }.keys.forEach {
                                     session.refinedSelections.remove(it)
@@ -1849,7 +1887,10 @@ internal fun GalgameWorkspace(
 
     windowsEntryChoice?.let { choice ->
         GalWindowsEntryPicker(choice, onDismiss = { windowsEntryChoice = null },
-            onRetry = { play(choice.game, showWindowsChoices = true) }, onPlay = { file -> play(choice.game, windowsEntry = file) }, onLocate = {
+            onRetry = { play(choice.game, showWindowsChoices = true) },
+            onPlay = { file, decision ->
+                if (windowsEntryChoice === choice) play(choice.game, windowsEntry = file, decision = decision)
+            }, onLocate = {
                 windowsEntryChoice = null
                 editor = GalEditor(choice.game)
                 chooseFolder()
@@ -1874,7 +1915,16 @@ internal fun GalgameWorkspace(
         val alternatives = remember(issue) { galRunnersForGame(issue.game).filter { it != issue.runner } }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (issue.game.hasWindowsFolder) {
-                MotionButton(onClick = { play(issue.game, showWindowsChoices = true) }) { Text("查找启动文件") }
+                if (issue.runner == GalRunner.WINDOWS_JAPANESE && issue.result.status == GalLaunchStatus.SETUP_REQUIRED) {
+                    MotionButton(onClick = {
+                        launchIssue = null
+                        editor = GalEditor(issue.game, runner = GalRunner.WINDOWS_JAPANESE)
+                    }) { Text("配置日语启动工具") }
+                } else MotionButton(onClick = { play(issue.game, showWindowsChoices = true) }) { Text("查找启动文件") }
+                MotionTextButton(onClick = {
+                    launchIssue = null
+                    editor = GalEditor(issue.game, page = GalEditorPage.OVERVIEW)
+                }) { Text("查看作品与存档") }
                 MotionTextButton(onClick = {
                     launchIssue = null
                     editor = GalEditor(issue.game)
@@ -1924,6 +1974,11 @@ internal fun GalgameWorkspace(
                 })
         }
     }
+    appReview?.let { review ->
+        LaunchedEffect(active, review) { if (!active) review.result.cancel() }
+        if (active) GalSaveLinkPanel(review.before, review.after, launching = false,
+            onCancel = { review.result.cancel() }, onDecide = { review.result.complete(it) })
+    }
     if (storageOpen && active && gameSurface == null) {
         GalStoragePanel(library, canManage = baseAvailable && !working,
             onDismiss = rootNavigation::dismissStorage,
@@ -1940,9 +1995,10 @@ internal fun GalgameWorkspace(
 @Composable
 private fun GalWindowsEntryPicker(
     choice: GalWindowsEntryChoice, onDismiss: () -> Unit, onRetry: () -> Unit,
-    onPlay: (String) -> Unit, onLocate: () -> Unit,
+    onPlay: (String, GalSaveLinkDecision?) -> Unit, onLocate: () -> Unit,
 ) {
     var selection by remember(choice) { mutableStateOf<String?>(null) }
+    var reviewing by remember(choice) { mutableStateOf<String?>(null) }
     var filter by remember(choice) { mutableStateOf("") }
     val matches = remember(choice, filter) {
         if (filter.isBlank()) choice.paths else choice.paths.filter { it.contains(filter.trim(), ignoreCase = true) }
@@ -1955,8 +2011,13 @@ private fun GalWindowsEntryPicker(
                 MotionButton(onClick = onLocate) { Text("重新定位游戏目录") }
             } else {
                 MotionTextButton(onClick = onLocate) { Text("重新定位游戏目录") }
-                MotionButton(onClick = { visibleChoice?.let(onPlay) }, enabled = visibleChoice != null) {
-                    Text("记住并开始游戏")
+                val review = visibleChoice != null && choice.game.needsSaveLinkDecision(choice.game.copy(executable = visibleChoice))
+                MotionButton(onClick = {
+                    if (visibleChoice != null) {
+                        if (review) reviewing = visibleChoice else onPlay(visibleChoice, null)
+                    }
+                }, enabled = visibleChoice != null) {
+                    Text(if (review) "核对存档并启动" else "记住并开始游戏")
                 }
             }
         }
@@ -1979,6 +2040,13 @@ private fun GalWindowsEntryPicker(
         }
         GalEntryOptions(matches, selection, choice.suggested, choice.occupied, enabled = true) { selection = it }
     }
+    reviewing?.let { file ->
+        GalSaveLinkPanel(choice.game, choice.game.copy(executable = file), launching = true,
+            onCancel = { reviewing = null }, onDecide = { decision ->
+                if (reviewing == file && file == visibleChoice) onPlay(file, decision)
+                reviewing = null
+            })
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -2000,14 +2068,16 @@ private fun GalgameEditor(
     onPickArt: (ArtTarget) -> Unit,
     onPickLocale: () -> Unit,
     onOverview: () -> Unit,
-    onSave: (GalEditor) -> Unit,
-    onRemove: () -> Unit,
+    onSave: (GalEditor, GalSaveLinkDecision?) -> Unit,
+    onRemove: (GalGame) -> Unit,
 ) {
     val stored = storedGame != null
     val initiallyStored = remember(draft.inputs) { stored }
     val initial = remember(draft.inputs) { storedGame ?: draft.original }
     var discardToOverview by remember(draft.game.id) { mutableStateOf<Boolean?>(null) }
-    var deleteConfirmation by remember(draft.game.id) { mutableStateOf(false) }
+    var removal by remember(draft.inputs) { mutableStateOf<GalGame?>(null) }
+    val deleteConfirmation = removal != null
+    var linkReview by remember(draft.inputs) { mutableStateOf<Pair<GalGame, GalEditor>?>(null) }
     var coverUrl by draft.inputs.cover
     var artworkUrl by draft.inputs.artwork
     var editingUrls by draft.inputs.editingUrls
@@ -2029,11 +2099,12 @@ private fun GalgameEditor(
         preview.androidEdition, draft.executable) { reviewGalLocation(draft, preview, storedGame, peers) }
     val editConflict = initiallyStored != stored || storedGame?.sameEditorFields(draft.original) == false
     val canSave = !busy && !editConflict && draft.title.isNotBlank() && location.pathIssue == null && location.conflict == null &&
+        (selectedRunner != GalRunner.WINDOWS_JAPANESE || preview.localeLauncherUri != null || storedGame?.sameLaunchSettings(preview) == true) &&
         (stored || preview.folderUri != null || availableRunners.isNotEmpty() || preview.onlinePage != null)
     val urlsPending = coverUrl.isNotBlank() || artworkUrl.isNotBlank()
     fun leave(toOverview: Boolean) {
         if (busy) return
-        if (deleteConfirmation) deleteConfirmation = false
+        if (deleteConfirmation) removal = null
         else if (urlsPending || draft.hasChanges(initial)) discardToOverview = toOverview
         else if (toOverview) onOverview() else onDismiss()
     }
@@ -2120,7 +2191,7 @@ private fun GalgameEditor(
                 draft.game.onlinePage.takeIf { draft.game.onlineSource == GalSource.KUNGAL })
         }
 
-        if (stored) MotionTextButton(onClick = { deleteConfirmation = true }, enabled = !busy && !editConflict) { Text("移除游戏记录") }
+        if (storedGame != null) MotionTextButton(onClick = { removal = storedGame }, enabled = !busy && !editConflict) { Text("移除游戏记录") }
     }
 
     GalPanel(if (stored) "编辑作品" else "确认导入", { leave(toOverview = false) }, dismissEnabled = !busy,
@@ -2131,7 +2202,9 @@ private fun GalgameEditor(
             if (!deleteConfirmation) {
                 MotionButton(onClick = {
                     val changed = withImageUrls()
-                    if (changed != null) onSave(changed) else PlatformNotices.show("图片网址无效，请修正或取消换图。")
+                    if (changed == null) PlatformNotices.show("图片网址无效，请修正或取消换图。")
+                    else if (storedGame != null && storedGame.needsSaveLinkDecision(preview)) linkReview = storedGame to changed
+                    else onSave(changed, null)
                 }, enabled = canSave) {
                     Text(when {
                         busy -> "处理中…"
@@ -2143,11 +2216,18 @@ private fun GalgameEditor(
             }
         }) {
         if (deleteConfirmation) {
-            Text("从游戏库移除《${draft.original.title}》的记录？本地文件会保留。")
-            if (editConflict) Text("游戏库已变化，请重新打开作品。", color = MaterialTheme.colorScheme.error)
+            val reviewed = removal ?: return@GalPanel
+            val pending = reviewed.id in library.pendingHostWrites
+            val unsaved = reviewed.id in library.failedPlaytimes
+            val stale = editConflict || reviewed != storedGame
+            Text("从游戏库移除《${reviewed.title}》？游玩记录和笔记将一并移除，游戏文件和存档会保留。")
+            Text("累计游玩 ${galTrackedTime(reviewed.playtimeMillis)}", style = MaterialTheme.typography.bodyMedium)
+            if (stale) Text("记录已有变化，请返回核对后重新确认。", color = MaterialTheme.colorScheme.error)
+            if (pending) GalLastHostDetails(reviewed, library)
+            if (unsaved) GalLastPlaySummary(reviewed, library, !busy)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MotionTextButton(onClick = { deleteConfirmation = false }) { Text("返回") }
-                MotionButton(onClick = onRemove, enabled = !busy && !editConflict) { Text("移除记录") }
+                MotionTextButton(onClick = { removal = null }, enabled = !busy) { Text("返回") }
+                MotionButton(onClick = { onRemove(reviewed) }, enabled = !busy && !stale && !pending && !unsaved) { Text("移除记录") }
             }
             return@GalPanel
         }
@@ -2191,14 +2271,17 @@ private fun GalgameEditor(
         }
         if (availableRunners.isNotEmpty()) {
             Text("启动方式", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
-            if (availableRunners.size == 1 && selectedRunner != GalRunner.AUTO) Text(selectedRunner.displayTitle())
+            val unavailable = draft.runner != GalRunner.AUTO && draft.runner !in availableRunners
+            if (unavailable) Text("原运行方式已不可用，请重新选择。", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error)
+            if (!unavailable && availableRunners.size == 1 && selectedRunner != GalRunner.AUTO) Text(selectedRunner.displayTitle())
             else FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (draft.runner != GalRunner.AUTO && availableRunners.any { it.inKayo })
                     MotionTextButton(onClick = { onChange(draft.copy(runner = GalRunner.AUTO)) }) { Text("恢复自动选择") }
                 if (selectedRunner == GalRunner.AUTO) Text("选择外部运行器后保存即可启用。", style = MaterialTheme.typography.bodySmall)
                 availableRunners.forEach { runner ->
-                    ManagementResultFilter(runner.displayTitle(), selectedRunner == runner, !busy) {
-                        if (selectedRunner != runner) onChange(draft.copy(runner = runner))
+                    ManagementResultFilter(runner.displayTitle(), !unavailable && selectedRunner == runner, !busy) {
+                        if (unavailable || selectedRunner != runner) onChange(draft.copy(runner = runner))
                     }
                 }
             }
@@ -2220,6 +2303,13 @@ private fun GalgameEditor(
             Text("日语启动工具 · $launcherName", style = MaterialTheme.typography.bodySmall)
             MotionTextButton(onClick = onPickLocale, enabled = !busy) { Text("选择 LEProc.exe 或 LRProc.exe") }
         }
+    }
+    linkReview?.let { (before, changed) ->
+        GalSaveLinkPanel(before, preview, launching = false, onCancel = { linkReview = null }, onDecide = { decision ->
+            if (canSave && linkReview?.second === changed && storedGame?.sameSaveLink(before) == true) onSave(changed, decision)
+            else PlatformNotices.show("入口或存档设置已变化，请重新核对。")
+            linkReview = null
+        })
     }
     discardToOverview?.let { toOverview ->
         GalDiscardChanges("作品资料", onCancel = { discardToOverview = null }, onDiscard = {

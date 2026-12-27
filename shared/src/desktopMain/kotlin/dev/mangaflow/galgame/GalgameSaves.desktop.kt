@@ -99,13 +99,23 @@ internal actual suspend fun restoreGalSaveBackup(
 internal fun desktopGalSnapshots(context: PlatformContext, id: String): GalSaveSnapshots =
     GalSaveSnapshots(Files.createDirectories(Path.of(context.dataRoot)).toRealPath(), id)
 
-private fun desktopGalSaveFolder(context: PlatformContext, game: GalGame, value: String? = game.saveFolderUri): Path {
+internal fun hasDesktopGalSaveAccess(context: PlatformContext, game: GalGame): Boolean = try {
+    desktopGalSaveFolder(context, game, checkOnly = true)
+    true
+} catch (_: Exception) {
+    false
+}
+
+private fun desktopGalSaveFolder(
+    context: PlatformContext, game: GalGame, value: String? = game.saveFolderUri, checkOnly: Boolean = false,
+): Path {
     val selected = value?.let { runCatching { Path.of(URI(it)).toAbsolutePath().normalize() }.getOrNull() }
         ?: throw IllegalArgumentException("请先选择游戏的存档目录。")
     check(Files.isDirectory(selected, NOFOLLOW_LINKS) && selected.toRealPath() == selected &&
         Files.isReadable(selected) && Files.isWritable(selected)
     ) { "存档目录不可读写，或指向了另一处位置。请重新选择。" }
-    val appDir = Files.createDirectories(Path.of(context.dataRoot)).toRealPath()
+    val root = Path.of(context.dataRoot)
+    val appDir = (if (checkOnly) root else Files.createDirectories(root)).toRealPath()
     val home = Path.of(System.getProperty("user.home")).toRealPath()
     val commonRoots = listOf("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ProgramFiles").mapNotNull { key ->
         System.getenv(key)?.let { runCatching { Path.of(it).toRealPath() }.getOrNull() }

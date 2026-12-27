@@ -64,6 +64,21 @@ data class AnimeDetail(
 ) {
     // Availability, menus and drive rows all read the immutable catalogue by episode identity.
     internal val episodesById by lazy { episodes.associateBy { it.id } }
+
+    /** Never step past an ambiguous or foreign row to find a more convenient successor. */
+    internal fun nextForPlayback(current: AnimeEpisode): AnimeEpisode? {
+        if (current.subjectId != subject.id) return null
+        fun unique(row: AnimeEpisode) = episodesById.size == episodes.size || episodes.singleOrNull { it.id == row.id } != null
+        val index = episodes.indexOfFirst { it.id == current.id }
+        if (index < 0 || !unique(current)) return null
+        val here = episodes[index]
+        if (here.subjectId != subject.id || here.kind != current.kind || here.number.compareTo(current.number) != 0) return null
+        for (position in index + 1 until episodes.size) {
+            val next = episodes[position]
+            if (next.kind == current.kind) return next.takeIf { it.subjectId == subject.id && unique(it) }
+        }
+        return null
+    }
 }
 
 data class AnimeSourceTitle(
@@ -275,6 +290,7 @@ data class AnimePlaybackChoice(
     val previousSourceId: String,
     val handoff: Boolean = false,
     val previousDurationMs: Long = 0L,
+    val liveSwitch: Boolean = false,
 )
 
 data class AnimePlaybackTarget(

@@ -214,6 +214,35 @@ private fun AnimePlaybackObservation(observations: State<AnimePlayerState>, cont
     content(observations.value)
 }
 
+/** Keep the ticking label in its own restart scope. The two decisions are independent:
+ * watching the credits can still lead to autoplay, and cancelling autoplay keeps the skip. */
+@Composable
+private fun AnimeBoundaryActions(countdown: State<Int?>, next: AnimeEpisode?, skipping: Boolean, held: Boolean,
+    room: Dp, fontScale: Float, onKeep: () -> Unit, onToggleAdvance: () -> Unit) {
+    val seconds = countdown.value ?: return
+    val compact = room < 304.dp * fontScale
+    val showNext = !held && room >= 364.dp * fontScale
+    val padding = PaddingValues(horizontal = 9.dp)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        val label = when {
+            skipping && compact && next != null -> "$seconds 秒"
+            skipping && showNext && next != null -> "$seconds 秒后跳片尾 · ${animeEpisodeLabel(next)}"
+            skipping -> "$seconds 秒后跳片尾"
+            held -> "$seconds 秒后停播"
+            compact -> "$seconds 秒后播下集"
+            next != null -> "$seconds 秒后 · ${animeEpisodeLabel(next)}"
+            else -> return@Row
+        }
+        AnimeGlassLabel(label, Modifier.padding(start = 14.dp, end = 3.dp)
+            .widthIn(max = (if (skipping && !showNext) 96.dp else 170.dp) * fontScale),
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (skipping) MotionTextButton(onClick = onKeep, modifier = Modifier.heightIn(min = 48.dp),
+            contentPadding = padding) { AnimeGlassLabel("保留片尾", maxLines = 1) }
+        if (next != null) MotionTextButton(onClick = onToggleAdvance, modifier = Modifier.heightIn(min = 48.dp),
+            contentPadding = padding) { AnimeGlassLabel(if (held) "恢复连播" else "取消连播", maxLines = 1) }
+    }
+}
+
 // Effects are owned by the window UI thread. An outgoing pane can dispose after its replacement.
 private val animeWindowTitleOwners = mutableMapOf<(String?) -> Unit, Any>()
 
@@ -352,6 +381,16 @@ internal fun AnimePlayerPane(
         local?.containsKey(candidate.id) != true && controller.episodeAvailability(candidate.id, state) == AnimeEpisodeAvailability.UPCOMING
     val nextUpcoming = remember(next, state, local, playback.ended) { upcoming(next) }
     val previousUpcoming = remember(previous, state, local) { upcoming(previous) }
+    val consecutiveNext = remember(episode, next, detail, queueCurrent, series, local) {
+        next?.takeIf { candidate ->
+            when {
+                episode == null || detail == null || detail.nextForPlayback(episode) != candidate -> false
+                detail.isLocalVideo -> queueCurrent && controller.playingLocalQueue?.consecutive(episode, candidate) == true
+                series != null -> local?.containsKey(candidate.id) == true && series.canAdvance(candidate, detail.episodes)
+                else -> true
+            }
+        }
+    }
     val failureSource = if (target != null) target.sourceId else state.selectedPlaybackOption?.sourceId
     val renewableShare = failureSource == CLOUD_SHARE_SOURCE && episode != null && controller.canRenewQuarkVideo(episode)
     val playerFailure = when {
@@ -527,8 +566,11 @@ internal fun AnimePlayerPane(
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val safeInsets = screenFitContentInsets()
-    val topInset = safeInsets.asPaddingValues().calculateTopPadding()
-    val bottomInset = safeInsets.asPaddingValues().calculateBottomPadding()
+    val insetPadding = safeInsets.asPaddingValues()
+    val topInset = insetPadding.calculateTopPadding()
+    val bottomInset = insetPadding.calculateBottomPadding()
+    val horizontalInsets = insetPadding.calculateLeftPadding(LayoutDirection.Ltr) +
+        insetPadding.calculateRightPadding(LayoutDirection.Ltr)
     var headerHeight by remember(density, topInset) { mutableStateOf(56.dp + topInset) }
     var footerHeight by remember(density) { mutableStateOf(56.dp) }
     val canControl = showingCurrentPlayback && !blockingResolution && failure == null &&
@@ -1315,29 +1357,69 @@ internal fun AnimePlayerPane(
                         .padding(start = 12.dp, end = 12.dp, top = protectionTop).widthIn(max = 360.dp))
                 }
                 val ending by controller.endingOffer.collectAsStateWithLifecycle()
-                val offer = ending?.takeIf {
-                    canShowProtection && protectionNotice == null && seekable &&
-                        subject?.id == it.subjectId && state.selectedEpisodeId == it.episodeId &&
-                        videoWidth >= 220.dp * quietFontScale &&
-                        (if (centralTransport && chromeMounted) readingsHeight else readingsRoom) >=
-                            resolutionTop - statusTop + 48.dp * quietFontScale
+                val openingOffer by controller.openingOffer.collectAsStateWithLifecycle()
+                val hold by controller.advanceHold.collectAsStateWithLifecycle()
+                val held = hold == playback.sessionGeneration
+                val actionRoom = videoWidth - horizontalInsets - (if (showVideoReadings &&
+                    videoWidth >= 630.dp * quietFontScale) 346.dp else 0.dp)
+                val canShowActions = canShowProtection && protectionNotice == null && seekable && !locked &&
+                    !awaitingVideo && !playback.playbackSuppressed && actionRoom >= 220.dp * quietFontScale &&
+                    (if (centralTransport && chromeMounted) readingsHeight else readingsRoom) >=
+                        resolutionTop - statusTop + 48.dp * quietFontScale
+                val offer = ending?.takeIf { canShowActions && subject?.id == it.subjectId &&
+                    state.selectedEpisodeId == it.episodeId && playback.sessionGeneration == it.sessionGeneration &&
+                    playback.timelineGeneration == it.timelineGeneration }
+                val replay = openingOffer?.takeIf { canShowActions && subject?.id == it.subjectId &&
+                    state.selectedEpisodeId == it.episodeId && playback.sessionGeneration == it.sessionGeneration &&
+                    playback.timelineGeneration == it.timelineGeneration }
+                val autoNext = consecutiveNext?.takeIf {
+                    canShowActions && state.settings.autoPlayNext && !state.sleepAtEpisodeEnd &&
+                        !nextUpcoming && pendingHandoff == null && offeredPosition == null
                 }
                 // Clock ticks only change the button text. Mount the overlay on the window boundary.
-                val countdown = remember(observations, offer) {
-                    derivedStateOf(structuralEqualityPolicy()) { offer?.countdown(observations.value) }
+                val countdown = remember(observations, offer, autoNext, media, playback.timelineGeneration) {
+                    derivedStateOf<Int?>(structuralEqualityPolicy()) {
+                        if (offer == null && autoNext == null) return@derivedStateOf null
+                        val live = observations.value
+                        when {
+                            !playback.owns(live) -> null
+                            offer != null -> offer.countdown(live)
+                            autoNext != null -> live.animeEndCountdown()
+                            else -> null
+                        }
+                    }
                 }
                 val showEnding by remember(countdown) {
                     derivedStateOf(structuralEqualityPolicy()) { countdown.value != null }
                 }
-                if (offer != null && showEnding) {
+                val showOpening by remember(observations, replay) {
+                    derivedStateOf(structuralEqualityPolicy()) { replay?.matches(observations.value) == true }
+                }
+                val nextAction = autoNext?.takeIf { showEnding && controller.canOfferAutoAdvance(playback.sessionGeneration) }
+                val showCountdown = showEnding && (offer != null || nextAction != null)
+                if (showCountdown || showOpening) {
                     AnimePlaybackSurface(controlBackdrop, Modifier.align(Alignment.TopEnd)
                         .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Horizontal))
                         .padding(top = resolutionTop, end = 12.dp), cornerRadius = 22.dp) {
-                        MotionTextButton(onClick = { controller.keepCurrentEnding(offer) },
-                            modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 14.dp)) {
-                            countdown.value?.let { seconds ->
-                                AnimeGlassLabel("${seconds} 秒后跳过 · 保留片尾", maxLines = 1)
-                            }
+                        if (showCountdown) AnimeBoundaryActions(countdown, nextAction, offer != null, held,
+                            room = actionRoom, fontScale = quietFontScale,
+                            onKeep = {
+                                val live = player.state.value
+                                if (offer != null && ownsSeek(live) && !seekEdit.busy && playback.owns(live))
+                                    controller.keepCurrentEnding(offer)
+                            },
+                            onToggleAdvance = {
+                                val live = player.state.value
+                                if (nextAction != null && ownsSeek(live) && !seekEdit.busy && playback.owns(live) &&
+                                    (controller.advanceHold.value == playback.sessionGeneration) == held)
+                                    controller.holdAutoAdvance(live, !held, nextAction)
+                            })
+                        else if (replay != null) MotionTextButton(onClick = {
+                            val live = player.state.value
+                            if (controller.openingOffer.value == replay && replay.matches(live) && !seekEdit.busy &&
+                                playback.owns(live) && ownsSeek(live)) movePlayhead(live, live.positionMs, 0L, null, null)
+                        }, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 14.dp)) {
+                            AnimeGlassLabel("已跳过片头 · 重看片头", maxLines = 1)
                         }
                     }
                 } else if (desktop && protectionNotice == null && active && !locked && !obscured && !panelPresent && !holdingFast &&

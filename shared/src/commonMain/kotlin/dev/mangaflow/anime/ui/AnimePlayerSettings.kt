@@ -181,6 +181,18 @@ internal fun AnimePlayerSettings(
     val currentMedia = playback.takeIf {
         target == null && state.selectedEpisodeId != null && it.episodeId == state.selectedEpisodeId && it.assetKey != null
     }
+    val trackKind = when (section) {
+        AnimePlayerPanel.AUDIO -> AnimeTrackKind.AUDIO
+        AnimePlayerPanel.SUBTITLES -> AnimeTrackKind.SUBTITLE
+        else -> null
+    }
+    val announcedTracks = remember(trackKind, currentMedia?.tracks) {
+        if (trackKind == null) emptyList() else currentMedia?.tracks.orEmpty().filter { it.kind == trackKind }
+    }
+    val selectableTracks = remember(announcedTracks) {
+        val counts = announcedTracks.groupingBy { it.id }.eachCount()
+        announcedTracks.filter { it.id.isNotBlank() && counts[it.id] == 1 }
+    }
     val customSkips = remember(state.library, state.detail?.subject?.id, localVideo) {
         if (localVideo) null else state.library.firstOrNull { it.subject.id == state.detail?.subject?.id }?.episodeSkips
     }
@@ -513,6 +525,19 @@ internal fun AnimePlayerSettings(
                             item { AnimePlayerSettingsSection("连续播放") }
                             item { SettingsToggle("自动播放下一集", state.settings.autoPlayNext, Icons.Outlined.PlayCircleOutline,
                                 onCheckedChange = { enabled -> controller.updatePlaybackSettings { it.copy(autoPlayNext = enabled) } }) }
+                            if (state.settings.autoPlayNext && currentMedia != null && !state.sleepAtEpisodeEnd &&
+                                currentMedia.phase == AnimePlayerPhase.READY) item {
+                                val hold by controller.advanceHold.collectAsStateWithLifecycle()
+                                val held = hold == currentMedia.sessionGeneration
+                                SettingsToggle("仅本集播完后停止", held, Icons.Outlined.Pause,
+                                    enabled = visible && !state.resolving && state.pendingPlayback == null &&
+                                        !currentMedia.awaitingSeek) { stop ->
+                                    if (stillVisible && controller.advanceHold.value == hold) {
+                                        error = if (controller.holdAutoAdvance(currentMedia, stop)) null
+                                        else "当前播放已变化，请重新选择。"
+                                    }
+                                }
+                            }
                             item { AnimePlayerSettingLink(Icons.Outlined.DataUsage, "播放准备",
                                 "当前缓冲、下一集与增强片段") { show(AnimePlayerPanel.PREPARATION) } }
                             item { SettingsToggle("失败后尝试已确认的来源", state.settings.automaticSourceRecovery, Icons.Outlined.SwapHoriz,
@@ -673,7 +698,6 @@ internal fun AnimePlayerSettings(
                         }
                         AnimePlayerPanel.AUDIO, AnimePlayerPanel.SUBTITLES -> {
                             val kind = if (section == AnimePlayerPanel.AUDIO) AnimeTrackKind.AUDIO else AnimeTrackKind.SUBTITLE
-                            val tracks = currentMedia?.tracks.orEmpty().filter { it.kind == kind }
                             if (kind == AnimeTrackKind.AUDIO && AnimePlayerCapability.VOLUME in capabilities) item {
                                 AnimeSectionTitle("播放音量", (playback.volume * 100).roundToInt().toString() + "%")
                                 MotionSlider(playback.volume, onValueChange = controller.player::setVolume,
@@ -691,21 +715,24 @@ internal fun AnimePlayerSettings(
                                     AnimeSubtitleContinuity(controller, currentMedia, visible && !state.resolving &&
                                         state.pendingPlayback == null) { error = it }
                                 }
-                                if (kind == AnimeTrackKind.SUBTITLE && tracks.isNotEmpty() || automaticAudio) item {
+                                if (kind == AnimeTrackKind.SUBTITLE && announcedTracks.isNotEmpty() || automaticAudio) item {
                                     AnimeSelection(if (kind == AnimeTrackKind.SUBTITLE) "关闭字幕" else "自动选择",
                                         selected = if (automaticAudio) trackChoices?.audio == AnimeTrackMenuChoice.Automatic
-                                            else tracks.none { it.selected },
+                                            else announcedTracks.none { it.selected },
                                         onClick = { chooseTrack(kind, null) })
                                 }
+                                if (selectableTracks.size != announcedTracks.size) item {
+                                    AnimeQuietLabel("部分轨道缺少唯一标识，暂时无法单独选择。")
+                                }
                                 val fixedAudio = (trackChoices?.audio as? AnimeTrackMenuChoice.Fixed)?.trackId
-                                items(tracks, key = { it.id }) { track ->
+                                items(selectableTracks, key = { it.id }) { track ->
                                     AnimeSelection(track.label, track.language?.takeUnless { language ->
                                         language == "und" || track.label.split(" · ").contains(language)
                                     },
                                         selected = if (automaticAudio) fixedAudio == track.id else track.selected,
                                         onClick = { chooseTrack(kind, track.id) })
                                 }
-                                if (tracks.isEmpty()) item { AnimeQuietLabel("当前资源尚未提供可选择的轨道。") }
+                                if (announcedTracks.isEmpty()) item { AnimeQuietLabel("当前资源尚未提供可选择的轨道。") }
                             } else if (kind == AnimeTrackKind.SUBTITLE) item { AnimeQuietLabel("当前播放器没有可选字幕。") }
                         }
                         AnimePlayerPanel.SPEED -> {
@@ -806,6 +833,11 @@ internal fun AnimePlayerSettings(
                         AnimePlayerPanel.NEXT_PREPARATION -> {
                             item { SettingsToggle("提前准备下一集", state.settings.prepareNextEpisode, Icons.Outlined.DownloadForOffline,
                                 onCheckedChange = { enabled -> controller.updatePlaybackSettings { it.copy(prepareNextEpisode = enabled) } }) }
+                            if (state.settings.prepareNextEpisode && currentMedia != null) item {
+                                val hold by controller.advanceHold.collectAsStateWithLifecycle()
+                                if (state.sleepAtEpisodeEnd || hold == currentMedia.sessionGeneration)
+                                    AnimeQuietLabel("已设置本集播完后停止，暂停准备下一集。")
+                            }
                             state.nextEpisodePreparation?.let { preparation -> item {
                                 AnimeSectionTitle("当前准备", state.detail?.episodes?.firstOrNull {
                                     it.id == preparation.episodeId }?.let(::animeEpisodeLabel))
@@ -964,21 +996,34 @@ private fun AnimeSubtitleContinuity(controller: AnimeController, shown: AnimePla
     val saved by controller.subtitleChoice.collectAsStateWithLifecycle()
     val expected = saved
     val current = remember(shown.phase, shown.capabilities, shown.tracks) { AnimeSubtitleChoice.current(shown) }
-    if (expected == null && shown.tracks.none { it.kind == AnimeTrackKind.SUBTITLE }) return
+    val hasSubtitles = shown.tracks.any { it.kind == AnimeTrackKind.SUBTITLE }
+    if (expected == null && !hasSubtitles) return
+    val match = remember(expected, shown.tracks) { expected?.match(shown.tracks) }
     val canChange = active && shown.phase == AnimePlayerPhase.READY && (current != null || expected != null)
     Column(Modifier.fillMaxWidth()) {
         SettingsToggle("本次连播沿用字幕选择", expected != null, Icons.Outlined.Subtitles, enabled = canChange) { enabled ->
             onError(if (controller.retainSubtitles(shown, expected, enabled)) null else "字幕轨道已变化，请重新选择。")
         }
         AnimeQuietLabel(when {
+            shown.phase != AnimePlayerPhase.READY -> "开播后可选择连播时使用的字幕。"
+            expected != null && !hasSubtitles -> "当前视频暂无可选字幕，下次切集或换源仍会沿用你的选择。"
+            expected?.disabled == true && current != expected -> "已记住关闭字幕，当前视频仍在显示字幕。"
             expected?.disabled == true -> "本番切集或换源时关闭字幕，手动改选后取消沿用。"
+            expected != null && match == null -> "未找到语言和名称都匹配的唯一字幕「${expected.label}」，保留当前选择。"
             expected != null && expected != current -> "已记住「${expected.label}」，当前视频未选用这条字幕。"
             expected != null -> "本番切集或换源时沿用「${expected.label}」，手动改选后取消沿用。"
-            shown.phase != AnimePlayerPhase.READY -> "开播后可选择连播时使用的字幕。"
             current == null -> "当前字幕缺少明确的语言或唯一名称，仅可单集选择。"
             current.disabled -> "开启后，本番切集或换源时继续关闭字幕。"
             else -> "本番切集或换源时，仅沿用语言和名称都匹配的唯一字幕。"
         }, Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+        if (hasSubtitles && expected != null && current != expected && (expected.disabled || match != null)) {
+            MotionTextButton(onClick = {
+                val applied = controller.subtitleChoice.value == expected && controller.chooseSubtitle(shown, match?.id)
+                onError(if (applied) null else "字幕轨道已变化，请重新选择。")
+            }, enabled = canChange, modifier = Modifier.heightIn(min = 44.dp)) {
+                Text(if (expected.disabled) "现在关闭字幕" else "使用已记住的字幕")
+            }
+        }
     }
 }
 

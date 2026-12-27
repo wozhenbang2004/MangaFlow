@@ -68,6 +68,8 @@ internal fun GalLastPlaySummary(game: GalGame, library: GalGameLibrary, enabled:
     } else library.lastPlayLabel(game)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 }
 
+private data class GalFolderChange(val owner: GalGame, val target: String?)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Boolean, initiallyExpanded: Boolean = false) {
@@ -75,12 +77,13 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
     val starting = library.isStarting(game.id)
-    val running = game.id in library.activeSessions
+    val running = game.id in library.activeSessions || hasLiveGalHost(game.id)
     val automaticBackupRunning = running && library.activeSaveGame == game.id
     var mutating by remember(game.id) { mutableStateOf(false) }
     val allowed = enabled && !mutating && !starting && !running && library.activeSaveGame == null
     var backupsExpanded by rememberSaveable(game.id) { mutableStateOf(initiallyExpanded) }
     var folderOwner by remember(game.id) { mutableStateOf<GalGame?>(null) }
+    var folderChange by remember(game.id, game.addedAt) { mutableStateOf<GalFolderChange?>(null) }
     var importOwner by remember(game.id) { mutableStateOf<GalGame?>(null) }
     var exportOwner by remember(game.id) { mutableStateOf<Pair<GalGame, String>?>(null) }
     var feedback by remember(game.id) { mutableStateOf("") }
@@ -150,7 +153,7 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     val folderPicker = rememberFolderPicker { uri ->
         val owner = folderOwner
         folderOwner = null
-        if (uri != null && owner != null) perform("已保存存档目录。") { library.setSaveFolder(owner, uri) }
+        if (uri != null && owner != null && allowed) folderChange = GalFolderChange(owner, uri)
     }
     val import = rememberGalBackupImportPicker { uri ->
         val owner = importOwner
@@ -185,7 +188,41 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     }, enabled = !mutating && library.activeSaveGame != game.id) { Text(if (backupsExpanded) "收起存档管理" else "管理存档") }
     if (!backupsExpanded) return
     val selectedFolder = game.saveFolderUri
-    if (selectedFolder != null) Text(selectedFolder, style = MaterialTheme.typography.bodySmall)
+    if (selectedFolder != null) Text(galFolderLabel(selectedFolder), style = MaterialTheme.typography.bodySmall)
+    folderChange?.let { change ->
+        val owner = change.owner
+        val target = change.target
+        val stale = !owner.sameSaveLink(game)
+        val shared = remember(change, library.items) {
+            val next = owner.copy(saveFolderUri = target)
+            target != null && library.items.orEmpty().any { it.id != owner.id && next.sharesSaveTree(it) }
+        }
+        GalPanel(if (target == null) "解除存档关联" else "核对存档目录", { folderChange = null }, maximumWidth = 510.dp) {
+            Text(owner.title, style = MaterialTheme.typography.titleMedium)
+            owner.saveFolderUri?.let { Text("原目录 · ${galFolderLabel(it)}", style = MaterialTheme.typography.bodyMedium) }
+            target?.let { Text("所选目录 · ${galFolderLabel(it)}", style = MaterialTheme.typography.bodyMedium) }
+            Text(when {
+                target == null && owner.autoSnapshotOnExit -> "同时关闭退出时自动备份。原文件和已有备份会保留。"
+                target == null -> "仅解除关联，原文件和已有备份会保留。"
+                owner.autoSnapshotOnExit -> "退出游戏时将自动备份所选目录。原文件不会迁移。"
+                else -> "请确认这是此版本的专用存档目录。关联不会移动文件或恢复备份。"
+            }, style = MaterialTheme.typography.bodySmall)
+            if (shared) Text("此目录与其他版本的存档位置重叠。恢复时可能同时影响其他版本。",
+                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            if (stale) Text("版本或存档设置已变化，请返回重新选择。", color = MaterialTheme.colorScheme.error)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MotionButton(onClick = { folderChange = null }) { Text("返回") }
+                MotionTextButton(onClick = {
+                    if (folderChange === change) {
+                        folderChange = null
+                        perform(if (target == null) "已解除存档关联，文件已保留。" else "已保存存档目录。") {
+                            library.setSaveFolder(owner, target)
+                        }
+                    }
+                }, enabled = allowed && !stale) { Text(if (target == null) "确认解除" else "确认关联") }
+            }
+        }
+    }
     recovery?.let {
         Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
         MotionTextButton(onClick = { filter = 2; page = 0 }, enabled = !reading && !mutating) { Text("查看恢复前备份") }
@@ -194,6 +231,8 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         MotionTextButton(onClick = { folderOwner = game; folderPicker.launch(null) }, enabled = allowed) {
             Text(if (selectedFolder == null) "选择专用存档目录" else "更换存档目录")
         }
+        if (selectedFolder != null) MotionTextButton(onClick = { folderChange = GalFolderChange(game, null) },
+            enabled = allowed && recovery == null && !reading) { Text("解除关联") }
         MotionTextButton(onClick = { perform("存档已备份。") { library.createSaveBackup(game) } },
             enabled = allowed && selectedFolder != null && recovery == null) { Text("备份当前存档") }
         MotionTextButton(onClick = { importOwner = game; import.launch() }, enabled = allowed) { Text("导入存档 ZIP") }

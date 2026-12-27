@@ -99,7 +99,7 @@ internal class LinovelSource : NovelSource {
             val title = anchor.ownText().ifBlank(anchor::text).trim()
             if (title.isBlank()) return@mapNotNull null
             NovelChapter(chapterId, title, url.encodedPath, anchor.isNovelLocked())
-        }.distinctBy { it.id }
+        }.directoryChapters()
 
     private fun chapterId(bookId: String, path: String): String? =
         Regex("^/book/$bookId/([1-9][0-9]{0,9})\\.html$").matchEntire(path)?.groupValues?.get(1)
@@ -232,7 +232,7 @@ internal class SfNovelSource : NovelSource {
             val title = anchor.text().trim()
             if (title.isBlank()) return@mapNotNull null
             NovelChapter(chapterId, title, "$chapterId", anchor.isNovelLocked())
-        }.distinctBy { it.id }
+        }.directoryChapters()
 
     override suspend fun read(bookId: String, chapter: NovelChapter): NovelDocument {
         val book = bookUrl(bookId)

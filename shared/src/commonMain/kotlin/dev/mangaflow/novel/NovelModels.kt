@@ -46,7 +46,24 @@ internal data class NovelPage(
 )
 internal data class NovelDetail(val book: NovelBook, val volumes: List<NovelVolume>)
 internal data class NovelVolume(val id: String, val title: String, val chapters: List<NovelChapter>)
-internal data class NovelChapter(val id: String, val title: String, val locator: String = id, val locked: Boolean = false)
+internal data class NovelChapter(
+    val id: String, val title: String, val locator: String = id, val locked: Boolean = false,
+    // Only the live directory owns this evidence. It must not change saved keys or the LAN format.
+    val ambiguous: Boolean = false,
+)
+
+/** Identical links are common on mobile/desktop sites. Conflicting links must not become
+ * a unique match merely because the visible catalogue uses one row per id. */
+internal fun List<NovelChapter>.directoryChapters(): List<NovelChapter> {
+    val byId = linkedMapOf<String, NovelChapter>()
+    for (row in this) {
+        val previous = byId[row.id]
+        if (previous == null) byId[row.id] = row
+        else if (previous != row && !previous.ambiguous) byId[row.id] = previous.copy(ambiguous = true)
+    }
+    return byId.values.toList()
+}
+
 internal data class NovelDocument(val blocks: List<NovelBlock>)
 
 internal sealed interface NovelBlock {

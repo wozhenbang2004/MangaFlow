@@ -102,7 +102,7 @@ private fun recordedLegacyGalFolder(context: PlatformContext, folder: Path): Boo
     return false
 }
 
-internal fun managedGalgameFolder(context: PlatformContext, uri: String): Path? = runCatching {
+internal fun managedGalgameFolder(context: PlatformContext, uri: String, migrate: Boolean = true): Path? = runCatching {
     val root = galAndroidInstalls(context)
     val folder = Paths.get(URI(uri))
     if (folder == root || !folder.startsWith(root) || folder.normalize() != folder ||
@@ -112,7 +112,7 @@ internal fun managedGalgameFolder(context: PlatformContext, uri: String): Path? 
     if (galPreparedRoot(root, install.toUri().toString()) == null) return null
     val receipt = managedInstallReceipts(context).getString(install.fileName.toString(), null)
     if (receipt != null) return folder.takeIf { receipt == folder.toString() }
-    if (!recordedLegacyGalFolder(context, folder)) return null
+    if (!migrate || !recordedLegacyGalFolder(context, folder)) return null
     recordGalManagedFolder(context, root, folder)
     folder
 }.getOrNull()

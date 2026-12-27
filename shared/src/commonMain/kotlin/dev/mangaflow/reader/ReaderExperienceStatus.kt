@@ -1455,6 +1455,9 @@ private fun NextChapterDetails(next: ReaderNextChapterPreparation) {
             next.manifestActive -> "读取目录中"; next.manifestQueued -> "目录请求排队"
             else -> nextChapterPhaseLabel(next.phase)
         }, stateColor)
+        if (next.requestedPages > 0 && next.openingLayout != null) StatusToken(Icons.Outlined.PhotoSizeSelectLarge,
+            next.openingLabel, "已备 ${next.openingReadyPages}/${next.openingSize}",
+            if (next.openingReady) status.success else status.neutral)
         StatusToken(Icons.Outlined.Download, "下一话已备原图",
             if (next.requestedPages > 0) "${next.originalReadyPages}/${next.requestedPages}" else "—",
             if (next.originalReadyPages > 0) status.success else status.neutral)
@@ -1468,6 +1471,9 @@ private fun NextChapterDetails(next: ReaderNextChapterPreparation) {
             iconColor = if (next.downloadingPages > 0) status.activity else status.neutral)
         StatusCounter(Icons.Outlined.PhotoSizeSelectLarge, next.checkingPages.toLong(), "本地核验中",
             iconColor = if (next.checkingPages > 0) status.activity else status.neutral)
+    }
+    if (next.requestedPages in 1 until next.openingSize) {
+        StatusExplanation("下一话从跨页打开。按当前上限先准备续读页，另一页在打开时读取。", error = false)
     }
     next.reason?.let { StatusExplanation(it, error = next.phase == ReaderNextChapterPreparationPhase.FAILED) }
 }

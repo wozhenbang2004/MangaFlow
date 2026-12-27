@@ -46,13 +46,15 @@ internal class ReaderPageRepairStore(context: PlatformContext) {
     }
 
     /** Compare the exact reviewed relation, so a late confirmation never overwrites a newer edit. */
-    fun save(value: ReaderPageAlignment, expectedRevision: Long?): ReaderPageAlignment = synchronized(lock) {
+    fun save(value: ReaderPageAlignment, expected: ReaderPageAlignment?): ReaderPageAlignment = synchronized(lock) {
         val observed = readRecord()
         val before = confirmedRecord(observed)
         val root = root(before)
         val key = key(value.workId, value.primaryChapterId, value.primaryIndex)
         val previous = root.optJSONObject(key)?.let(::decode)
-        check(previous?.revision == expectedRevision) { "这一页的对齐已变化，请重新确认。" }
+        // A restore can bring in a different alignment with the same numeric revision.
+        // Never treat an existing but unreadable entry as a new, unclaimed page.
+        check(previous == expected && (previous != null || !root.has(key))) { "这一页的对齐已变化，请重新确认。" }
         val saved = value.copy(revision = (before.revision ?: 0L).let {
             check(it < Long.MAX_VALUE) { "对齐版本已达到存储上限。" }; it + 1L
         })
@@ -66,7 +68,7 @@ internal class ReaderPageRepairStore(context: PlatformContext) {
         val before = confirmedRecord(observed)
         val root = root(before)
         val key = key(value.workId, value.primaryChapterId, value.primaryIndex)
-        if (root.optJSONObject(key)?.let(::decode)?.revision != value.revision) return@synchronized false
+        if (root.optJSONObject(key)?.let(::decode) != value) return@synchronized false
         root.remove(key)
         persist(observed, before, before.copy(content = root.toString()), "撤回未能保存，请重试。")
         true

@@ -129,7 +129,10 @@ internal fun ReaderPageRepairDialog(
                 BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
                 val wideDesktop = desktop && maxWidth >= 660.dp * window.fontScale
                 Column(Modifier.fillMaxSize()) {
-                    ReaderPanelHeading("对齐 · 原页 ${content.primaryIndex + 1}", "关闭单页对齐", controller::dismiss)
+                    if (content.phase == ReaderRepairPhase.SAVING)
+                        Text("正在保存第 ${content.primaryIndex + 1} 页的对齐", Modifier.padding(vertical = 12.dp),
+                            style = MaterialTheme.typography.titleMedium)
+                    else ReaderPanelHeading("对齐 · 原页 ${content.primaryIndex + 1}", "关闭单页对齐", controller::dismiss)
                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                         val wide = maxWidth >= 660.dp * window.fontScale
                         val imageHeight = (maxHeight - (if (wideDesktop) 150.dp else if (wide) 174.dp else 202.dp) * window.fontScale)
@@ -227,6 +230,8 @@ internal fun ReaderPageRepairDialog(
                         })
                     Text(when {
                         !targetMatchesPreview -> "先打开输入的备用页，再确认画面。"
+                        referenceIndex != content.primaryIndex ->
+                            "当前参考第 ${referenceIndex + 1} 页。确认后只替换原第 ${content.primaryIndex + 1} 页。"
                         content.estimateFromNearby -> "根据前后已对齐的页码推算，请核对画面。"
                         else -> "请核对两张图，确认后只替换这一页。"
                     },
@@ -245,12 +250,15 @@ internal fun ReaderPageRepairDialog(
                                 Icon(Icons.Outlined.Refresh, null, Modifier.size(17.dp))
                                 Spacer(Modifier.width(5.dp)); Text("重试")
                             }
-                        MotionTextButton(controller::confirm,
-                            enabled = selection != null && content.phase == ReaderRepairPhase.READY && targetMatchesPreview) {
-                            if (content.phase == ReaderRepairPhase.SAVING) MotionBusyIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
-                            else Icon(Icons.Outlined.Check, null, Modifier.size(17.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text(if (desktop) "确认替换此页" else "补这一页")
+                        // Changing the comparison cancels a held pointer or keyboard confirm.
+                        key(content.primaryIndex, referenceIndex, content.variant.storageId, content.targetIndex, content.preview) {
+                            MotionTextButton({ controller.confirm(content) },
+                                enabled = selection != null && content.phase == ReaderRepairPhase.READY && targetMatchesPreview) {
+                                if (content.phase == ReaderRepairPhase.SAVING) MotionBusyIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+                                else Icon(Icons.Outlined.Check, null, Modifier.size(17.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(if (desktop) "确认替换此页" else "补这一页")
+                            }
                         }
                     }
                     }

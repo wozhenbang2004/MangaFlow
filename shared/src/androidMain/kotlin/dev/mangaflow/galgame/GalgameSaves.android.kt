@@ -114,6 +114,13 @@ private fun ContentResolver.hasSaveGrant(tree: Uri) = persistedUriPermissions.an
     it.uri == tree && it.isReadPermission && it.isWritePermission
 }
 
+internal fun hasAndroidGalSaveAccess(context: PlatformContext, game: GalGame): Boolean = try {
+    androidGalSaveFolder(context, game)
+    true
+} catch (_: Exception) {
+    false
+}
+
 private fun androidGalSaveFolder(context: PlatformContext, game: GalGame): AndroidGalSaveFolder {
     val tree = androidGalSaveTree(game)
     val resolver = context.contentResolver

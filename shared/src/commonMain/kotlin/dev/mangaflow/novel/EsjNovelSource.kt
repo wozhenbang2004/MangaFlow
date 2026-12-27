@@ -147,10 +147,12 @@ internal class EsjNovelSource : NovelSource {
         val chapters = mutableListOf<NovelChapter>()
         fun flush() {
             if (chapters.isEmpty()) return
+            val rows = chapters.directoryChapters().filter { seen.add(it.id) }
+            chapters.clear()
+            if (rows.isEmpty()) return
             val occurrence = (occurrences[name] ?: 0) + 1
             occurrences[name] = occurrence
-            result += NovelVolume("section:$occurrence:$name", name, chapters.toList())
-            chapters.clear()
+            result += NovelVolume("section:$occurrence:$name", name, rows)
         }
         fun walk(node: Element) {
             when (node.tagName()) {
@@ -177,7 +179,7 @@ internal class EsjNovelSource : NovelSource {
                     if (match.groupValues[1] != bookId) return
                     val chapterId = match.groupValues[2]
                     val title = node.attr("data-title").trim().ifBlank { node.text().trim() }
-                    if (title.isNotEmpty() && seen.add(chapterId)) {
+                    if (title.isNotEmpty()) {
                         chapters += NovelChapter(chapterId, title)
                     }
                 }

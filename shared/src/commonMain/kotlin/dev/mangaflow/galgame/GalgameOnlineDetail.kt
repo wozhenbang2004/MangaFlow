@@ -115,7 +115,7 @@ internal fun galEntryMode(game: GalGame, library: GalGameLibrary, checks: GalApp
         library.isStarting(game.id) -> GalEntryMode.STARTING
         library.activeSaveGame == game.id -> GalEntryMode.SAVING
         game.id in library.activeSessions -> GalEntryMode.FINISHING
-        !game.hasGalLaunchTarget() && !game.browserPlayable -> GalEntryMode.CONFIGURE
+        game.needsRunnerSetup() || !game.hasGalLaunchTarget() && !game.browserPlayable -> GalEntryMode.CONFIGURE
         else -> when (galInstallationState(game, checks)) {
             null -> GalEntryMode.CHECKING
             false -> GalEntryMode.MISSING

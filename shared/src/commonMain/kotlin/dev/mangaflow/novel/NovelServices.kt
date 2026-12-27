@@ -187,16 +187,17 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     }
 
     suspend fun chapters(book: NovelBook, volume: NovelVolume): List<NovelChapter> = withContext(Dispatchers.IO) {
-        source(book.sourceId).chapters(book.id, volume).distinctBy(NovelChapter::id)
+        source(book.sourceId).chapters(book.id, volume).directoryChapters()
     }
 
     suspend fun read(book: NovelBook, chapter: NovelChapter, volumeId: String): NovelDocument =
-        library.downloaded(NovelChapterKey(book.key, volumeId, chapter.id)) ?: withContext(Dispatchers.IO) {
-            if (chapter.locked) throw NovelAccessException("这章需要在来源完成授权后阅读。")
-            source(book.sourceId).read(book.id, chapter).also {
-                require(it.blocks.isNotEmpty()) { "来源未返回可读正文。" }
+        library.downloaded(NovelChapterKey(book.key, volumeId, chapter.id), readingLocator = chapter.locator)
+            ?: withContext(Dispatchers.IO) {
+                if (chapter.locked) throw NovelAccessException("这章需要在来源完成授权后阅读。")
+                source(book.sourceId).read(book.id, chapter).also {
+                    require(it.blocks.isNotEmpty()) { "来源未返回可读正文。" }
+                }
             }
-        }
 
     fun saveProgress(
         session: NovelReadingSession, book: NovelBook, volumeId: String, chapter: NovelChapter,

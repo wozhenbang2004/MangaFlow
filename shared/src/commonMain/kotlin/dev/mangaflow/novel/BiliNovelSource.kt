@@ -134,10 +134,12 @@ internal class BiliNovelSource : NovelSource {
         val chapters = mutableListOf<NovelChapter>()
         fun flush() {
             if (chapters.isEmpty()) return
+            val rows = chapters.directoryChapters().filter { seen.add(it.id) }
+            chapters.clear()
+            if (rows.isEmpty()) return
             val occurrence = (occurrences[name] ?: 0) + 1
             occurrences[name] = occurrence
-            sections += NovelVolume("section:$occurrence:$name", name, chapters.toList())
-            chapters.clear()
+            sections += NovelVolume("section:$occurrence:$name", name, rows)
         }
         for (item in document.select(".chapter-bar, .chapter-li.jsChapter")) {
             if (item.hasClass("chapter-bar")) {
@@ -151,7 +153,7 @@ internal class BiliNovelSource : NovelSource {
             val match = chapterPath.matchEntire(target.encodedPath) ?: continue
             val title = anchor.text().trim()
             val chapterId = match.groupValues[2]
-            if (match.groupValues[1] != bookId || title.isEmpty() || !seen.add(chapterId)) continue
+            if (match.groupValues[1] != bookId || title.isEmpty()) continue
             chapters += NovelChapter(chapterId, title)
         }
         flush()

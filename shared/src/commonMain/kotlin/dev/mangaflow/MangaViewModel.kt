@@ -17,6 +17,9 @@ import dev.mangaflow.data.ReaderSourceStandbyAvailability
 import dev.mangaflow.data.ReaderSourceStandbyAvailabilityPhase
 import dev.mangaflow.data.ReaderNextChapterPreparation
 import dev.mangaflow.data.ReaderNextChapterPreparationPhase
+import dev.mangaflow.data.ReaderOpeningLayout
+import dev.mangaflow.reader.openingSpread
+import dev.mangaflow.reader.upcomingOriginals
 import dev.mangaflow.reader.prepareReaderSourcePage
 import dev.mangaflow.reader.readerManifestFingerprint
 import dev.mangaflow.platform.monotonicTimeMillis
@@ -479,6 +482,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private data class NextChapterIntent(val epoch: Long, val workId: String, val currentId: String,
         val currentOwner: String, val targetId: String, val targetOwner: String)
     private var chapterPrefetchIntent: NextChapterIntent? = null
+    private var chapterPrefetchLayout = ReaderOpeningLayout.SINGLE
     private var chapterPrefetchImageRevision = 0L
     private var chapterPrefetchImageRestarts = 0
     // A cancelled replacement may itself still be waiting for an older native task.
@@ -3632,7 +3636,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             chapterSourceMangaId(intent.workId, it) == intent.targetOwner }?.let {
             // Entry revalidates the reader's immediate successor, installed source and owner;
             // replacement work joins all retiring generations before acquiring its budget.
-            prefetchNextChapter(reading.manga, it)
+            prefetchNextChapter(reading.manga, it, chapterPrefetchLayout)
         }
     }
 
@@ -3654,7 +3658,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     }
 
     /** Only a visible chapter can request its immediate reader-sequence successor. */
-    fun prefetchNextChapter(manga: Manga, chapter: Chapter) {
+    fun prefetchNextChapter(manga: Manga, chapter: Chapter, layout: ReaderOpeningLayout) {
         if (manga.sourceUrl == LOCAL_SOURCE_URL) return
         val session = _reading.value ?: return
         val visible = visibleReading ?: return
@@ -3662,8 +3666,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val current = session.chapters.firstOrNull { it.id == visible.second.id } ?: return
         val siblings = ChapterSemantics.readingSequence(session.chapters, current,
             catalogComplete = !session.chaptersLoading && session.chaptersError == null)
-        val next = siblings.getOrNull(siblings.indexOfFirst { it.id == current.id } + 1) ?: return
-        if (next.id != chapter.id) return
+        val position = siblings.indexOfFirst { it.id == current.id }
+        if (position < 0 || chapterSourceMangaId(manga.id, current) != chapterSourceMangaId(manga.id, visible.second)) return
+        val next = siblings.getOrNull(position + 1) ?: return
+        if (next.id != chapter.id || next.logicalId != chapter.logicalId ||
+            chapterSourceMangaId(manga.id, next) != chapterSourceMangaId(manga.id, chapter)) return
         if (downloads.entries.value.any { it.manga.id == manga.id && it.chapter.id == chapter.id &&
                 it.status == DownloadStatus.COMPLETED }) return
         val owner = chapterSourceMangaId(manga.id, chapter)
@@ -3701,6 +3708,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             return
         }
         chapterPrefetchIntent = accepted
+        chapterPrefetchLayout = layout
         chapterPrefetchImageRevision = imageRevision
         val key = accepted
         if (chapterPrefetchKey == key && chapterPrefetchJob?.isActive == true) return
@@ -3785,7 +3793,12 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                                 reason = "下一话目录准备等待超时")
                             return@collectLatest
                         } catch (cancel: CancellationException) {
-                            throw cancel
+                            currentCoroutineContext().ensureActive()
+                            if (!currentSession()) throw cancel
+                            _nextChapterPreparation.value = initial.copy(
+                                phase = ReaderNextChapterPreparationPhase.DEFERRED,
+                                reason = "下一话目录请求已中断，打开时重新读取")
+                            return@collectLatest
                         } catch (_: Exception) {
                             currentCoroutineContext().ensureActive()
                             if (!currentSession()) throw CancellationException("下一话准备已更新")
@@ -3805,9 +3818,14 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         }
                         // Match ReaderScreen's restore rule. On a reread the first visible page can be
                         // far from page zero. Keep the same number of tickets and the same byte cap.
-                        val landing = withContext(Dispatchers.IO) {
-                            library.progressFor(manga.id, chapter.id)?.pageIndex ?: 0
-                        }.coerceIn(0, upcoming.lastIndex)
+                        val (landing, opening) = withContext(Dispatchers.IO) {
+                            val index = (library.progressFor(manga.id, chapter.id)?.pageIndex ?: 0)
+                                .coerceIn(0, upcoming.lastIndex)
+                            val singles = if (layout == ReaderOpeningLayout.SINGLE) emptySet()
+                                else library.spreadSinglesFor(manga.id, chapter.id)
+                            index to openingSpread(upcoming, index, layout, singles)
+                        }
+                        val partner = opening.second?.let { if (it == landing) opening.first else it }
                         if (!currentSession()) throw CancellationException("下一话准备已更新")
                         val headers = repository.imageHeaders(owner, chapter.id).toMap()
                         val window = PrefetchByteBudget(limit)
@@ -3823,22 +3841,42 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                             var recoveries = 0
                             var retryAt = 0L
                         }
-                        val remaining = upcoming.size - landing
-                        val pages = List(minOf(pageLimit, upcoming.size)) { offset ->
-                            val index = if (offset < remaining) landing + offset else landing - 1 - (offset - remaining)
-                            NextPage(upcoming[index], window.child())
-                        }
+                        val pages = opening.upcomingOriginals(landing, upcoming.size, pageLimit)
+                            .map { NextPage(upcoming[it], window.child()) }
                         var windowLive = true
                         fun publish() {
                             if (!windowLive || !currentSession()) return
-                            val pending = pages.filterNot { it.done }
-                            val observations = pages.associateWith { it.work.snapshot() }
-                            val activity = observations.values.toList()
-                            val active = activity.count { it.admitted && !it.settled }
-                            val queued = pending.count { item -> observations.getValue(item).let { !it.admitted || it.settled } }
-                            val ready = pages.count { it.ready == true }
-                            val failed = pages.count { it.done && it.ready != true && it.failure != null }
-                            val deferred = pages.count { it.done && it.ready != true && it.failure == null }
+                            // Each sample reads one snapshot per page. An unbounded chapter
+                            // should not allocate multiple whole-chapter maps on the UI thread.
+                            var active = 0
+                            var queued = 0
+                            var ready = 0
+                            var failed = 0
+                            var deferred = 0
+                            var resolving = 0
+                            var downloading = 0
+                            var checking = 0
+                            var received = 0L
+                            var openingReady = 0
+                            for ((sequence, item) in pages.withIndex()) {
+                                val transfer = item.work.snapshot()
+                                received += transfer.receivedBytes
+                                if (transfer.admitted && !transfer.settled) {
+                                    active++
+                                    when (transfer.stage) {
+                                        PrefetchStage.RESOLVING -> resolving++
+                                        PrefetchStage.DOWNLOADING -> downloading++
+                                        PrefetchStage.CHECKING -> checking++
+                                        else -> Unit
+                                    }
+                                } else if (!item.done) queued++
+                                if (item.ready == true) {
+                                    ready++
+                                    if (sequence == 0 || sequence == 1 && partner != null) openingReady++
+                                } else if (item.done) {
+                                    if (item.failure != null) failed++ else deferred++
+                                }
+                            }
                             val phase = when {
                                 ready == pages.size -> ReaderNextChapterPreparationPhase.READY
                                 active > 0 -> ReaderNextChapterPreparationPhase.PREPARING
@@ -3847,13 +3885,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                                 else -> ReaderNextChapterPreparationPhase.DEFERRED
                             }
                             _nextChapterPreparation.value = initial.copy(phase = phase, totalPages = upcoming.size, landingPageIndex = landing,
+                                openingLayout = layout, openingPartnerIndex = partner, openingReadyPages = openingReady,
                                 requestedPages = pages.size, originalReadyPages = ready, queuedPages = queued,
-                                activePages = active,
-                                resolvingPages = activity.count { it.admitted && !it.settled && it.stage == PrefetchStage.RESOLVING },
-                                downloadingPages = activity.count { it.admitted && !it.settled && it.stage == PrefetchStage.DOWNLOADING },
-                                checkingPages = activity.count { it.admitted && !it.settled && it.stage == PrefetchStage.CHECKING },
-                                failedPages = failed, deferredPages = deferred,
-                                receivedBytes = activity.sumOf { it.receivedBytes },
+                                activePages = active, resolvingPages = resolving, downloadingPages = downloading,
+                                checkingPages = checking, failedPages = failed, deferredPages = deferred,
+                                receivedBytes = received,
                                 reason = when {
                                     queued > 0 && active == 0 -> "等待当前页或可用准备资源"
                                     failed > 0 -> pages.firstOrNull { it.failure != null }?.failure
@@ -4591,7 +4627,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     /** Visibility is also needed by source selection and prefetch when saving is paused. */
     fun onChapterVisible(manga: Manga, chapter: Chapter) {
         val session = _reading.value?.takeIf { it.manga.id == manga.id } ?: return
-        if (visibleReading?.second?.id != chapter.id) {
+        val previous = visibleReading?.second
+        if (previous == null || previous.id != chapter.id || previous.sourceId != chapter.sourceId ||
+            previous.sourceChapterId != chapter.sourceChapterId || previous.sourceMangaId != chapter.sourceMangaId) {
             if (visibleReading != null) {
                 cancelSourceSelection()
                 cancelReaderSourceStandbys()

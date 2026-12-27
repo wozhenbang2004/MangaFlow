@@ -37,6 +37,8 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
     private var point by mutableStateOf(NovelCursorValue(block, offset))
     private var reveal by mutableStateOf(if (offset > 0) NovelReveal(point, 0, false) else null)
     private var moved by mutableStateOf(false)
+    var reviewing by mutableStateOf(false)
+        private set
     private var reported: NovelCursorValue? = null
     private val layouts = mutableStateMapOf<Int, TextLayoutResult>()
     var headingHeight by mutableIntStateOf(0)
@@ -45,14 +47,30 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
 
     fun measured(index: Int, layout: TextLayoutResult) { layouts[index] = layout }
     fun forget(index: Int) { layouts.remove(index) }
+    fun layout(index: Int) = layouts[index]
 
-    fun move(index: Int, offset: Int = 0) {
+    suspend fun linePosition(index: Int, offset: Int): Int? {
+        val layout = layouts[index] ?: withTimeoutOrNull(1_500L) {
+            snapshotFlow { layouts[index] }.filterNotNull().first()
+        } ?: return null
+        val line = layout.getLineForOffset(offset)
+        return layout.getLineTop(line).roundToInt() + if (index == 0) headingHeight else 0
+    }
+
+    fun move(index: Int, offset: Int = 0, preview: Boolean = false, restoring: Boolean = false) {
         val next = NovelCursorValue(index, offset)
         reveal = null
-        if (next != point) {
-            moved = true
-            point = next
+        // Searching and locating an illustration are temporary. The original is flushed before
+        // a trip. Only real input, an explicit position choice or a started sentence adopts it.
+        when {
+            restoring && reviewing -> reviewing = false
+            preview -> if (next != point) reviewing = true
+            reviewing || next != point -> {
+                moved = true
+                reviewing = false
+            }
         }
+        point = next
     }
 
     fun viewport(list: LazyListState, index: Int) {
@@ -68,8 +86,11 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
     }
 
     fun report(send: (Int, Int, NovelSaveIssue?) -> Boolean, confirm: Boolean = false, retry: NovelSaveIssue? = null) {
-        if (retry == null && (!moved && !confirm || point == reported)) return
-        if (send(block, offset, retry)) reported = point
+        if (retry == null && (reviewing || !moved && !confirm || point == reported)) return
+        if (send(block, offset, retry)) {
+            reported = point
+            if (retry != null) reviewing = false
+        }
     }
 
     @Composable
@@ -92,7 +113,7 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
             if (!eligible) return@LaunchedEffect
             snapshotFlow {
                 point.takeIf { list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.isScrollInProgress &&
-                    (moved || allowEntrySave) }
+                    !reviewing && (moved || allowEntrySave) }
             }.collectLatest { observed ->
                 if (observed == null) return@collectLatest
                 val initial = !moved

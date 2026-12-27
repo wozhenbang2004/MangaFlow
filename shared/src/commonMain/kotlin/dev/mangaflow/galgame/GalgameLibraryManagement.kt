@@ -32,7 +32,7 @@ private enum class GalManagementList(val title: String) {
 
 private class ManagedGame(val game: GalGame, val week: Long, val runner: GalRunner) {
     val local = game.folderUri != null || game.androidPackageName != null || game.pspDocumentUri != null
-    val needsSetup = local && (runner == GalRunner.AUTO || game.runner != GalRunner.AUTO && game.runner != runner)
+    val needsSetup = local && (runner == GalRunner.AUTO || game.needsRunnerSetup(runner))
 }
 
 private class GalManagementIndex(games: List<GalGame>, val dates: List<LocalDate>) {
@@ -59,8 +59,20 @@ private class GalManagementIndex(games: List<GalGame>, val dates: List<LocalDate
     val played = rows.filter { it.week > 0L }.sortedByDescending { it.week }
 
     // Group for display only. Never use title similarity to share launch settings or saves.
-    val editions = local.filter { it.game.vndbId != null || it.game.bangumiId != null }
-        .groupBy { it.game.vndbId to it.game.bangumiId }.values.filter { it.size > 1 }.flatten()
+    val editionLabels = mutableMapOf<String, String>()
+    val editions = buildList<ManagedGame> {
+        val links = GalWorkLinks()
+        val identified = local.filter { it.game.vndbId != null || it.game.bangumiId != null }
+        for (row in identified) links.observe(row.game.vndbId, row.game.bangumiId)
+        val groups = identified.groupBy { links.key(it.game.vndbId, it.game.bangumiId) ?: "vndb:${it.game.vndbId}" }
+        for (group in groups.values) {
+            if (group.size < 2) continue
+            group.forEachIndexed { index, row ->
+                editionLabels[row.game.id] = "同作版本 ${index + 1}/${group.size}"
+                add(row)
+            }
+        }
+    }
 }
 
 @Composable
@@ -159,10 +171,10 @@ internal fun GalLibraryManagement(
         })
     }
     val hint = when (section) {
-        GalManagementList.LOCAL -> "根据已登记的运行方式列出，启动时会再次核对入口。"
+        GalManagementList.LOCAL -> "按登记的运行方式列出。可检查本页入口，点选对应版本修复。"
         GalManagementList.SETUP -> "尚未选定入口，或已选运行器与当前配置不符。"
         GalManagementList.UNLINKED -> "包括网页游戏和未关联本机文件的记录。可在作品详情中编辑。"
-        GalManagementList.EDITIONS -> "仅归组已登记的 VNDB、Bangumi 标识完全相同的版本，各自保留存档与进度。"
+        GalManagementList.EDITIONS -> "按当前列表中无冲突的 VNDB 或 Bangumi 标识归组，每个版本独立管理入口与记录。"
         GalManagementList.SAVES -> "仅列出目录版游戏。请在对应版本中选择专用存档目录。"
         GalManagementList.ATTENTION -> "在对应版本中查看自动备份或游玩记录的写入情况。"
         GalManagementList.WEEK -> "按本机记录的游玩时长排序。"
@@ -171,7 +183,9 @@ internal fun GalLibraryManagement(
         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
     val last = ((shown.size - 1) / 5).coerceAtLeast(0)
     val current = page.coerceIn(0, last)
-    for (row in shown.subList(current * 5, minOf(shown.size, current * 5 + 5))) key(row.game.id) {
+    val rows = shown.subList(current * 5, minOf(shown.size, current * 5 + 5))
+    val checks = GalEntryCheckButton(library, rows.filter { it.local }.map { it.game }, enabled, page = true)
+    for (row in rows) key(row.game.id) {
         val game = row.game
         val issue = when (game.id) {
             in failures -> "自动备份失败"
@@ -181,6 +195,7 @@ internal fun GalLibraryManagement(
         }
         val detail = listOfNotNull(
             "已隐藏".takeIf { game.hidden },
+            if (section == GalManagementList.EDITIONS) list.editionLabels[game.id] else null,
             if (section == GalManagementList.EDITIONS) game.onlineSource?.title else null,
             game.engine.takeUnless { it == GalEngine.UNKNOWN }?.title,
             if (row.needsSetup) "待配置" else row.runner.takeUnless { it == GalRunner.AUTO }?.title,
@@ -196,6 +211,7 @@ internal fun GalLibraryManagement(
                 if (issue != null) Text(issue, color = colors.error, style = MaterialTheme.typography.labelMedium)
                 if (detail.isNotBlank()) Text(detail, color = colors.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                GalEntryCheckResult(checks, game)
             }
             Icon(Icons.Outlined.ChevronRight, "查看此版本", Modifier.size(18.dp))
         }

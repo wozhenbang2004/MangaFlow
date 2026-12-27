@@ -268,12 +268,15 @@ internal fun galRunnersForGame(game: GalGame): List<GalRunner> {
 
 internal fun resolveGalRunner(game: GalGame): GalRunner {
     val choices = galRunnersForGame(game)
-    return game.runner.takeIf {
-        it in choices && (it != GalRunner.WINDOWS_JAPANESE || game.localeLauncherUri != null)
-    } ?: choices.firstOrNull {
+    // Keep an explicit locale choice visible while its launcher is still being selected.
+    return game.runner.takeIf { it in choices } ?: choices.firstOrNull {
         it != GalRunner.ENGINEHOST && it != GalRunner.WINLATOR && it != GalRunner.HITODE
     } ?: GalRunner.ENGINEHOST.takeIf { it in choices } ?: GalRunner.AUTO
 }
+
+internal fun GalGame.needsRunnerSetup(route: GalRunner = resolveGalRunner(this)): Boolean =
+    runner == GalRunner.WINDOWS_JAPANESE && localeLauncherUri == null ||
+        runner != GalRunner.AUTO && route != GalRunner.AUTO && runner != route
 
 internal fun GalRunner.displayTitle(): String = title
 
@@ -556,31 +559,52 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
-    suspend fun rememberWindowsEntry(game: GalGame, executable: String): GalGame? {
-        val path = galWindowsGameCandidates(listOf(executable)).singleOrNull() ?: return null
-        var saved: GalGame? = null
-        mutate { entries ->
-            val entry = entries.firstOrNull { it.id == game.id } ?: return@mutate entries
-            if (!entry.sameLaunchSettings(game)) return@mutate entries
-            val updated = entry.copy(executable = path)
-            check(canChangeLaunchTarget(entry, updated)) { "请先退出游戏并等待存档处理完成。" }
-            check(entry.sameFolderEntry(updated) || updated.folderConflict(entries) == null) {
-                "这个启动文件已经关联其他作品，请重新选择。"
+    // The save guard may read a SAF provider. Release it before writing the library.
+    // The write transaction checks both sides of the decision again.
+    private suspend fun prepareLink(target: GalGame, decision: GalSaveLinkDecision) {
+        withSaveOperation(decision.before) { current ->
+            val folder = current.confirmedSaveLink(target, decision)
+            galSaveRecoveryWarning(context, current)?.let { throw GalLibraryConflict(it) }
+            if (folder != null) {
+                val verified = try {
+                    prepareGalSaveFolder(context, target, folder)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    throw GalLibraryConflict("原存档目录不可用或与新入口冲突。请检查权限，或解除关联后重新选择。")
+                }
+                if (verified != folder) throw GalLibraryConflict("原存档目录已指向其他位置，请重新选择。")
             }
-            saved = updated
-            entries.map { if (it.id == game.id) updated else it }
         }
-        return saved
+    }
+
+    suspend fun rememberWindowsEntry(game: GalGame, executable: String, decision: GalSaveLinkDecision?): GalGame? {
+        val path = galWindowsGameCandidates(listOf(executable)).singleOrNull() ?: return null
+        val updated = game.copy(executable = path)
+        save(updated, expected = game, decision = decision)
+        return items.orEmpty().firstOrNull {
+            it.sameEditorFields(updated) && it.saveFolderUri == game.saveFolderUri.takeUnless { decision?.keep == false }
+        }
     }
 
     fun newGame(title: String) = GalGame(randomUuid(), title.take(200), addedAt = wallTimeMillis())
 
     fun canChangeLaunchTarget(stored: GalGame, update: GalGame): Boolean =
         (!isStarting(stored.id) && stored.id !in activeSessions && stored.id != activeSaveGame && !hasLiveGalHost(stored.id)) ||
-            update.sameLaunchSettings(stored)
+            update.sameLaunchSettings(stored) && update.sameSaveEnvironment(stored)
 
     suspend fun save(game: GalGame, expected: GalGame? = null, inserting: Boolean = false,
-        inspected: Boolean = false) = mutate { current ->
+        inspected: Boolean = false, decision: GalSaveLinkDecision? = null) {
+        if (decision != null) prepareLink(game, decision)
+        saveEntry(game, expected, inserting, inspected, decision)
+        if (decision != null) {
+            lastPlays.remove(game.id)
+            autoSnapshotFailures = autoSnapshotFailures - game.id
+        }
+    }
+
+    private suspend fun saveEntry(game: GalGame, expected: GalGame?, inserting: Boolean, inspected: Boolean,
+        decision: GalSaveLinkDecision?) = mutate { current ->
         val prior = current.firstOrNull { it.id == game.id }
         if (inserting && prior != null) throw GalLibraryConflict("游戏库已有此记录，请重新打开作品。")
         if (expected != null && prior?.sameEditorFields(expected) != true)
@@ -598,6 +622,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             androidSigningKey = galAndroidSigningKey(game.androidSigningKey).takeIf { packageName != null },
             pspDocumentUri = galPspDocumentUri(game.pspDocumentUri),
         )
+        val linked = prior?.confirmedSaveLink(updated, decision)
         if (prior == null) current + updated
         else current.map { entry ->
             if (entry.id == game.id) check(canChangeLaunchTarget(entry, updated)) {
@@ -611,8 +636,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 manualPlaytimeMillis = entry.manualPlaytimeMillis, requestMinutes = entry.requestMinutes,
                 requestToken = entry.requestToken,
                 lastHostSession = entry.lastHostSession, lastHostMillis = entry.lastHostMillis, hostCounters = entry.hostCounters,
-                saveFolderUri = entry.saveFolderUri,
-                autoSnapshotOnExit = entry.autoSnapshotOnExit,
+                saveFolderUri = linked,
+                autoSnapshotOnExit = linked != null && entry.autoSnapshotOnExit,
                 favorite = entry.favorite,
                 playStatus = entry.playStatus,
                 customTags = entry.customTags,
@@ -785,12 +810,16 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             val alreadyInstalled = current.filter { it.folderUri?.galFolderKey() == folderKey }.findOnline(online)
             alreadyInstalled.requireVisibleOnlineRecord()
             if (alreadyInstalled != null) {
-                registered = alreadyInstalled.withOnlineDetails(online).withGalFolder(folder)
+                val linked = alreadyInstalled.withOnlineDetails(online)
+                val refreshed = linked.withGalFolder(folder)
+                registered = if (alreadyInstalled.needsSaveLinkDecision(refreshed)) linked else refreshed
                 check(canChangeLaunchTarget(alreadyInstalled, registered)) { "请先退出游戏并等待存档处理完成。" }
                 return@mutate current.map { if (it.id == alreadyInstalled.id) registered else it }
             }
-            val original = current.filterNot { it.hasLocalLaunchTarget }.findOnline(online)
-            original.requireVisibleOnlineRecord()
+            val matched = current.filterNot { it.hasLocalLaunchTarget }.findOnline(online)
+            matched.requireVisibleOnlineRecord()
+            // An unattended archive registration cannot decide which saves an existing record should use.
+            val original = matched?.takeIf { it.saveFolderUri == null }
             val base = original?.withOnlineDetails(online) ?: online.newOnlineEntry(current)
             registered = base.withGalFolder(folder).copy(runner = runner)
             check(registered.folderConflict(current) == null) { "此入口已属于另一部作品，请在游戏库核对。" }
@@ -799,26 +828,45 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         return registered
     }
 
-    suspend fun registerAndroidApp(online: GalOnlineGame?, app: GalAppShortcut): GalGame {
+    private fun List<GalGame>.matchingApp(app: GalAppShortcut): GalGame? {
+        val matches = filter { it.androidPackageName == app.packageName }
+        return matches.firstOrNull { it.androidSigningKey == app.signingKey }
+            ?: matches.singleOrNull()?.takeIf { it.androidSigningKey == null }
+    }
+
+    private fun GalGame.withAppVersion(app: GalAppShortcut) = copy(androidSigningKey = app.signingKey,
+        androidVersionCode = listOfNotNull(androidVersionCode, app.versionCode).maxOrNull())
+
+    fun reviewAppUpgrade(app: GalAppShortcut): GalAppLinkReview? {
+        val prior = items.orEmpty().matchingApp(app) ?: return null
+        val updated = prior.withAppVersion(app)
+        if (!prior.needsSaveLinkDecision(updated)) return null
+        prior.requireVisibleOnlineRecord()
+        return GalAppLinkReview(prior, updated)
+    }
+
+    suspend fun registerAndroidApp(online: GalOnlineGame?, app: GalAppShortcut, decision: GalSaveLinkDecision?): GalGame {
         val packageName = checkNotNull(galAndroidPackageName(app.packageName)) { "Android 应用包名无效。" }
         val signingKey = checkNotNull(galAndroidSigningKey(app.signingKey)) { "无法确认 Android 应用签名。" }
+        if (decision != null) prepareLink(decision.after, decision)
         lateinit var registered: GalGame
         mutate { current ->
-            val packageMatches = current.filter { it.androidPackageName == packageName }
-            val shortcut = packageMatches.firstOrNull { it.androidSigningKey == signingKey }
-                ?: packageMatches.singleOrNull()?.takeIf { it.androidSigningKey == null }
+            val shortcut = current.matchingApp(app)
+            if (decision != null && shortcut == null) throw GalLibraryConflict("应用记录已变化，请重新选择。")
             if (shortcut != null) {
                 if (online != null) shortcut.requireVisibleOnlineRecord()
                 val canAddDetails = online != null && (shortcut.isSameProviderWork(online) || shortcut.isSameCatalogWork(online) ||
                     (shortcut.onlinePage == null && shortcut.vndbId == null && shortcut.bangumiId == null))
                 val entry = if (canAddDetails && online != null) shortcut.withOnlineDetails(online) else shortcut
-                registered = entry.copy(androidSigningKey = signingKey, androidVersionCode =
-                    listOfNotNull(entry.androidVersionCode, app.versionCode).maxOrNull())
+                val updated = entry.withAppVersion(app)
+                val linked = shortcut.confirmedSaveLink(updated, decision)
+                registered = updated.copy(saveFolderUri = linked, autoSnapshotOnExit = linked != null && entry.autoSnapshotOnExit)
                 check(canChangeLaunchTarget(shortcut, registered)) { "请先退出游戏并等待存档处理完成，再更换应用版本。" }
                 return@mutate current.map { if (it.id == shortcut.id) registered else it }
             }
-            val original = online?.let { current.filterNot { it.hasLocalLaunchTarget }.findOnline(it) }
-            original.requireVisibleOnlineRecord()
+            val matched = online?.let { current.filterNot { it.hasLocalLaunchTarget }.findOnline(it) }
+            matched.requireVisibleOnlineRecord()
+            val original = matched?.takeIf { it.saveFolderUri == null }
             val base = when {
                 online == null -> newGame(app.title)
                 original == null -> online.newOnlineEntry(current)
@@ -983,11 +1031,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
-    suspend fun updateAndroidInspection(id: String, folder: GalFolder) = mutate { current ->
+    suspend fun updateAndroidInspection(expected: GalGame, folder: GalFolder) = mutate { current ->
         current.map { entry ->
-            if (entry.id != id || entry.folderUri != folder.uri) entry
-            else entry.copy(engine = folder.engine, kirikiriWebCompatible = folder.kirikiriWebCompatible,
+            if (entry.id != expected.id || entry.folderUri != folder.uri || !entry.sameSaveLink(expected)) return@map entry
+            val refreshed = entry.copy(engine = folder.engine, kirikiriWebCompatible = folder.kirikiriWebCompatible,
                 androidEdition = folder.androidEdition)
+            if (entry.needsSaveLinkDecision(refreshed) || !canChangeLaunchTarget(entry, refreshed)) entry else refreshed
         }
     }
 
@@ -1006,7 +1055,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     // Reserve the edition and its save tree before the first suspend point, including
     // Android's handover snapshot. Recheck foreground ownership before invoking the OS.
     suspend fun startGame(game: GalGame, route: GalRunner, canLaunch: suspend () -> Boolean): GalLaunchResult? {
-        check(game.id !in activeSessions && game.id != activeSaveGame && !isStarting(game.id)) {
+        check(game.id !in activeSessions && game.id != activeSaveGame && !isStarting(game.id) && !hasLiveGalHost(game.id)) {
             "游戏正在启动、运行或处理存档。"
         }
         val registered = CompletableDeferred<Unit>()
@@ -1016,6 +1065,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             writeLock.withLock {
                 val stored = items.orEmpty().firstOrNull { it.id == game.id }
                 check(stored != null && stored.sameLaunchSettings(game) && stored.addedAt == game.addedAt &&
+                    stored.sameSaveEnvironment(game) && stored.autoSnapshotOnExit == game.autoSnapshotOnExit &&
                     stored.saveFolderUri == game.saveFolderUri && stored.hidden == game.hidden) {
                     "游戏位置或启动选项已变化，请重新选择作品。"
                 }
@@ -1212,8 +1262,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     suspend fun setSaveFolder(expected: GalGame, uri: String?) = withSaveOperation(expected) { game ->
         val id = game.id
+        if (uri == null && game.saveFolderUri != null) galSaveRecoveryWarning(context, game)?.let { error(it) }
         val folder = uri?.let { prepareGalSaveFolder(context, game, it) }
         mutate { current ->
+            check(current.any { it.id == id && it.sameSaveLink(expected) } && !hasLiveGalHost(id)) {
+                "版本或存档设置已变化，请重新确认。"
+            }
             requireIdleSaveTree(game.copy(saveFolderUri = folder))
             current.map { entry ->
                 if (entry.id != id) entry else entry.copy(saveFolderUri = folder,
@@ -1221,6 +1275,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             }
         }
         autoSnapshotFailures = autoSnapshotFailures - id
+        if (folder != game.saveFolderUri) lastPlays.remove(id)
     }
 
     suspend fun setAutoSnapshotOnExit(expected: GalGame, enabled: Boolean) = withSaveOperation(expected) { game ->
@@ -1228,9 +1283,14 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         check(platformKind == PlatformKind.DESKTOP && galSaveBackupsAvailable) { "此设备暂不支持退出时自动备份。" }
         if (enabled) {
             val folder = checkNotNull(game.saveFolderUri) { "请先选择专用存档目录。" }
-            prepareGalSaveFolder(context, game, folder)
+            check(prepareGalSaveFolder(context, game, folder) == folder) { "存档目录位置已变化，请重新选择。" }
         }
-        mutate { current -> current.map { if (it.id == id) it.copy(autoSnapshotOnExit = enabled) else it } }
+        mutate { current ->
+            check(current.any { it.id == id && it.sameSaveLink(expected) } && !hasLiveGalHost(id)) {
+                "版本或存档设置已变化，请重新确认。"
+            }
+            current.map { if (it.id == id) it.copy(autoSnapshotOnExit = enabled) else it }
+        }
         autoSnapshotFailures = autoSnapshotFailures - id
     }
 
@@ -1294,7 +1354,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 "游戏正在启动或运行，请先退出游戏并等待存档写回。"
             }
             val current = checkNotNull(items.orEmpty().firstOrNull { it.id == id }) { "找不到此游戏。" }
-            check(current.sameEditorFields(expected) && current.saveFolderUri == expected.saveFolderUri) {
+            check(current.sameSaveLink(expected)) {
                 "游戏版本或存档目录已变化，请重新确认恢复位置。"
             }
             requireIdleSaveTree(current)
@@ -1314,19 +1374,24 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     suspend fun remove(expected: GalGame) {
         val id = expected.id
+        if (expected !in items.orEmpty()) throw GalLibraryConflict("记录已变化，请重新核对后再移除。")
+        // collectGalHostReceipts calls recordHosts → mutate. Never collect under writeLock.
+        if (platformKind == PlatformKind.ANDROID && !syncHostHistory(id))
+            throw GalLibraryConflict("尚有会话未写入。请先重试同步游玩记录。")
         mutate { current ->
             val entry = current.firstOrNull { it.id == id }
-            if (entry == null || !entry.sameEditorFields(expected) || !entry.sameRecordFields(expected))
-                throw GalLibraryConflict("游戏库记录已变化，请重新打开作品后确认移除。")
+            if (entry != expected)
+                throw GalLibraryConflict("游玩记录或作品设置已变化，请核对后重新确认移除。")
             check(!isStarting(id) && id !in activeSessions && id != activeSaveGame && !hasLiveGalHost(id)) {
                 "请先退出游戏，等待存档处理完成。"
             }
-            check(id !in failedPlaytimes) { "请先在存档管理中重试保存游玩时长。" }
+            if (id in failedPlaytimes || id in pendingHostWrites ||
+                platformKind == PlatformKind.ANDROID && hasPendingGalHost(context, id))
+                throw GalLibraryConflict("仍有游玩记录未保存，请先退出游戏并重试写入。")
             current.filterNot { it.id == id }
         }
         autoSnapshotFailures = autoSnapshotFailures - id
         lastPlays.remove(id)
-        if (id in pendingHostWrites) pendingHostWrites = pendingHostWrites - id
     }
 
     private suspend fun mutate(transform: (List<GalGame>) -> List<GalGame>) = writeLock.withLock {

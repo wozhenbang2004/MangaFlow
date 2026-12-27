@@ -111,7 +111,7 @@ internal class WenkuNovelSource(websiteAccounts: NovelWebsiteAccounts? = null) :
         var volumeId = "toc:0"
         var chapters = mutableListOf<NovelChapter>()
         fun finishVolume() {
-            if (chapters.isNotEmpty()) volumes += NovelVolume(volumeId, title, chapters.distinctBy { it.id })
+            if (chapters.isNotEmpty()) volumes += NovelVolume(volumeId, title, chapters.directoryChapters())
         }
         for (row in table.select("tr")) {
             val heading = row.selectFirst("td.vcss")

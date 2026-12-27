@@ -184,6 +184,76 @@ private fun executableInTree(context: PlatformContext, tree: Uri, relative: Stri
         ?.use { it.moveToFirst() && it.getString(0) != DocumentsContract.Document.MIME_TYPE_DIR } == true
 }.getOrDefault(false)
 
+/** Explicit library check only. Never take a new grant, install a core, or hand a URI to an app. */
+internal actual suspend fun galEntryProblem(context: PlatformContext, game: GalGame, runner: GalRunner): String? =
+    withContext(Dispatchers.IO) {
+        if (game.saveFolderUri != null && !hasAndroidGalSaveAccess(context, game))
+            return@withContext "存档目录不可读写，请到「管理存档」重新授权"
+        if ((runner == GalRunner.KIRIKIRI_WEB || runner == GalRunner.RENPY || runner == GalRunner.LOCAL_HTML) &&
+            android.webkit.WebView.getCurrentWebViewPackage() == null) return@withContext "请启用系统 WebView"
+        if (runner == GalRunner.ANDROID_APP) {
+            val installed = isGalAppShortcutInstalled(context, game.androidPackageName, game.androidSigningKey, game.androidVersionCode)
+            return@withContext if (installed) null else "未找到签名、版本和启动入口均匹配的应用，请检查安装"
+        }
+        if (runner == GalRunner.PPSSPP) return@withContext when {
+            Uri.parse(game.pspDocumentUri.orEmpty()).authority != LOCAL_STORAGE_PROVIDER ->
+                "文件来自其他提供方，请在启动时核对授权"
+            validGalPspFile(context, game) == null -> "文件不可读，请重新选择 PSP 文件"
+            installedGalPspRuntime(context)?.launchAvailable != true -> "请安装或更新 PPSSPP"
+            else -> null
+        }
+        val uri = game.folderUri ?: return@withContext "请先关联游戏目录"
+        val tree = Uri.parse(uri)
+        if (tree.scheme == "file") {
+            if (managedGalgameFolder(context, uri, migrate = false) == null)
+                return@withContext "未核实托管安装，请在编辑作品中重新识别"
+        } else {
+            if (tree.authority != LOCAL_STORAGE_PROVIDER) return@withContext "其他提供方的目录请在启动时核对授权"
+            val id = treeId(tree)
+            if (id == null || context.contentResolver.persistedUriPermissions.none { it.uri == tree && it.isReadPermission } ||
+                treeFolderName(context, tree, id) == null) return@withContext "游戏目录已移动或授权失效，请重新定位"
+        }
+        val folder = GalFolder(uri, game.title, game.engine, emptyList(), null, null)
+        when (runner) {
+            GalRunner.WINLATOR, GalRunner.ENGINEHOST -> {
+                val path = sharedGamePath(context, tree) ?: return@withContext "此运行器需要真实的本机游戏目录"
+                if (runner == GalRunner.WINLATOR) {
+                    validateGalWindowsLaunch(context, game, runner)?.let { return@withContext it }
+                } else {
+                    val paths = treeId(tree)?.let { collectGameDocuments(context, tree, it).map(GameDocument::path) }
+                        ?: managedGalPaths(path)
+                    if (detectGalEngine(paths) != game.engine) return@withContext "引擎文件有变化，请重新识别发行版"
+                }
+                if (androidGalInstalledRuntime(context, runner)?.launchAvailable != true)
+                    "请安装或启用 ${runner.title} 的外部入口" else null
+            }
+            GalRunner.KIRIKIRI_NATIVE, GalRunner.ONS_NATIVE -> {
+                val core = GalNativeCore.entries.first { it.runner == runner }
+                core.deviceIssue() ?: when {
+                    !hasGalNativeCore(context, core) -> "请在运行器管理中准备 ${runner.title}"
+                    inspectGalNativeRunner(context, folder) != runner -> "未找到匹配的引擎文件，请重新识别发行版"
+                    else -> null
+                }
+            }
+            GalRunner.KIRIKIRI_WEB -> when {
+                !isGalgameWebCoreInstalled(context) -> "请在运行器管理中准备吉里吉里 Web 核心"
+                !androidKirikiriWebDataAvailable(context, uri) -> "未确认可用的 data.xp3，请重新识别发行版"
+                else -> null
+            }
+            GalRunner.RENPY -> {
+                val version = inspectGalRenpyEdition(context, folder)
+                if (version == null || version != game.androidEdition?.renpyVersion)
+                    "Ren’Py 版本不匹配，请重新识别发行版" else null
+            }
+            GalRunner.LOCAL_HTML -> {
+                val release = inspectGalLocalHtml(context, folder)
+                if (release?.identity == null || release.identity != game.androidEdition?.htmlIdentity ||
+                    release.entry != game.androidEdition?.htmlEntry) "网页游戏入口或内容已变化，请重新识别发行版" else null
+            }
+            else -> "请重新选择运行方式"
+        }
+    }
+
 internal actual suspend fun launchGalGame(
     context: PlatformContext,
     game: GalGame,

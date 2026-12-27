@@ -388,7 +388,7 @@ internal fun GalLocationFields(
     if (review.moved) {
         val prior = draft.original
         Text("原目录 · ${prior.locationDetail()}", style = small, color = colors.onSurfaceVariant)
-        Text(if (prior.saveFolderUri != null) "保留本作的游玩记录与原存档目录。存档如已迁移，请在作品详情中重新关联。"
+        Text(if (prior.saveFolderUri != null) "保存前会核对是否沿用原存档目录。已有文件和游玩记录会保留。"
             else "保留本作的游玩记录和备份关联。移动游戏时请单独核对存档文件。", style = small)
     }
     draft.inputs.locationIssue?.let { Text(it, color = colors.error, style = small) }

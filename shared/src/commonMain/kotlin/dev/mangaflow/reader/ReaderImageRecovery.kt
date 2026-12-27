@@ -3,6 +3,8 @@ package dev.mangaflow.reader
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.height
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.MoreHoriz
@@ -259,7 +262,7 @@ internal const val LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE = "本地原图不可用�
 /** Do not present transport URLs, request keys or raw exception chains as reading UI. */
 internal fun readerPageErrorLabel(raw: String): String = when {
     raw == LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE -> raw
-    raw == "已停止等待" -> raw
+    raw == "已停止等待" || raw == "章节请求已中断，请重新读取" -> raw
     // A transport error can already have been reduced to a safe caption. Preserve
     // that diagnosis through the second pass, without exposing arbitrary messages.
     raw == "来源暂时限制访问" || raw == "图片地址可能已失效" || raw == "安全连接未能建立" ||
@@ -328,6 +331,9 @@ internal fun ReaderImageRecovery(
     foreground: Color = MaterialTheme.colorScheme.onSurface,
     onStop: () -> Unit = {},
     onRepairPage: (() -> Unit)? = null,
+    chapterTitle: String? = null,
+    returnChapter: String? = null,
+    onReturnChapter: (() -> Unit)? = null,
 ) {
     // Multiple editions from one provider must be selected explicitly, not guessed.
     val expanded = !pending || slow
@@ -341,8 +347,10 @@ internal fun ReaderImageRecovery(
     val hasMore = alternatives.size > direct.size
     val desktop = platformKind == PlatformKind.DESKTOP
     var moreAnchor by remember { mutableStateOf<Rect?>(null) }
+    val scroll = if (index == null) Modifier.verticalScroll(rememberScrollState()) else Modifier
     Column(modifier.widthIn(max = if (desktop) 420.dp else 300.dp)
         .animateContentSize(tween(if (LocalMotionEnabled.current) MangaMotion.Quick else 0))
+        .then(scroll)
         .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
         val liveTransfer = transferProgress?.takeIf { pending && attempt.acceptsResult }
@@ -364,7 +372,8 @@ internal fun ReaderImageRecovery(
                 color = foreground, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            val location = if (index == null) "当前章节" else if (pageCount > 0) "第 ${index + 1} / $pageCount 页"
+            val location = if (index == null) chapterTitle?.takeIf { it.isNotBlank() } ?: "当前章节"
+                else if (pageCount > 0) "第 ${index + 1} / $pageCount 页"
                 else "第 ${index + 1} 页"
             Text(listOf(location, sourceName).filter { it.isNotBlank() }.joinToString(" · "),
                 modifier = Modifier.weight(1f, fill = false), fontSize = 11.sp,
@@ -402,6 +411,14 @@ internal fun ReaderImageRecovery(
                     Spacer(Modifier.width(5.dp))
                     Text("停止等待", fontSize = 12.sp, color = foreground)
                 }
+            }
+        }
+        if (expanded && index == null && returnChapter != null && onReturnChapter != null) {
+            MotionTextButton(onClick = onReturnChapter) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, Modifier.size(16.dp), tint = foreground)
+                Spacer(Modifier.width(6.dp))
+                Text("返回 $returnChapter", color = foreground, fontSize = 13.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         if (expanded && alternatives.isNotEmpty()) {

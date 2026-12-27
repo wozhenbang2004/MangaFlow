@@ -40,6 +40,7 @@ internal fun GalLocalOverview(
     mode: GalEntryMode,
     busy: Boolean,
     record: GalRecordState,
+    locationIssue: String?,
     onlineEnabled: Boolean,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
@@ -110,14 +111,21 @@ internal fun GalLocalOverview(
                     library.items?.any { it == game } == true
             }
         }
-        if (game.folderUri != null) {
+        if (game.folderUri != null || game.pspDocumentUri != null || game.androidPackageName != null) {
             Text("启动位置",
                 style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
-            Text(game.locationDetail(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(game.androidPackageName ?: if (game.pspDocumentUri != null) "本机 PSP 文件" else game.locationDetail(),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             game.executable?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-            MotionTextButton(onClick = onRelocate, enabled = enabled && !library.isStarting(game.id) &&
-                game.id !in library.activeSessions && !hasLiveGalHost(game.id)) {
-                Text(if (game.hasWindowsFolder) "重新定位游戏目录" else "重新授权或定位目录")
+            if (locationIssue != null) Text(locationIssue, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error)
+            val idle = enabled && !library.isStarting(game.id) && game.id !in library.activeSessions && !hasLiveGalHost(game.id)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                val checks = GalEntryCheckButton(library, listOf(game), idle)
+                if (game.folderUri != null) MotionTextButton(onClick = onRelocate, enabled = idle && !checks.running) {
+                    Text(if (game.hasWindowsFolder) "重新定位游戏目录" else "重新授权或定位目录")
+                }
+                GalEntryCheckResult(checks, game)
             }
         }
         if (game.requestedRunner != null || game.lastHostSession != null || game.id in library.pendingHostWrites)

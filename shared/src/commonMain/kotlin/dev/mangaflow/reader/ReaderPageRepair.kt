@@ -39,6 +39,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -81,7 +82,7 @@ internal data class ReaderRepairSelection(
     val headers: Map<String, String> = emptyMap(),
     val preview: ReaderRepairPreview? = null,
     val reason: String? = null,
-    val expectedRevision: Long? = null,
+    val reviewed: ReaderPageAlignment? = null,
     val environment: String = "",
     val pendingTarget: PendingReaderRepairTarget? = null,
     val estimateFromNearby: Boolean = false,
@@ -136,6 +137,8 @@ internal class ReaderPageRepairController(
     private var revision = 0L
     private var lastSwitchAt: Long? = null
     private var closed = false
+    private val foreground = MutableStateFlow(true)
+    private val saving get() = mutableState.value.selection?.phase == ReaderRepairPhase.SAVING
     private var selectionLease: (() -> Unit)? = null
 
     fun updatePresentation(updated: Chapter, width: Int, height: Int) {
@@ -163,19 +166,22 @@ internal class ReaderPageRepairController(
         selectionLease?.invoke(); selectionLease = null
     }
     fun dismiss() {
+        if (saving) return
         revision++; job?.cancel(); job = null
         mutableState.value = mutableState.value.copy(selection = null, busy = false)
     }
     fun selectionClosed() {
         if (mutableState.value.selection == null) { selectionLease?.invoke(); selectionLease = null }
     }
-    fun pause() {
-        if (closed) return
+    fun setForeground(active: Boolean) {
+        if (closed || foreground.value == active) return
+        foreground.value = active
+        if (active || saving) return
         revision++; job?.cancel(); job = null; attempted.clear()
         mutableState.value = mutableState.value.copy(busy = false, switchReady = null,
             selection = mutableState.value.selection?.let { selection ->
-                selection.copy(phase = if (selection.preview != null) ReaderRepairPhase.READY else ReaderRepairPhase.DEFERRED,
-                    reason = if (selection.preview != null) null else "准备已暂停，可重试")
+                if (selection.phase == ReaderRepairPhase.ERROR || selection.phase == ReaderRepairPhase.READY) selection
+                else selection.copy(phase = ReaderRepairPhase.DEFERRED, reason = "准备已暂停，可重试")
             })
     }
     fun suspendAutomatic() {
@@ -194,8 +200,28 @@ internal class ReaderPageRepairController(
             mutableState.value = mutableState.value.copy(primaryReferences = mutableState.value.primaryReferences + (index to resource))
     }
 
-    /** Recheck account, route and manifest authority while overlays are retained. */
-    fun inspectOwnership() {
+    /** A cache miss supplies no new evidence. When a different immutable manifest
+     * is available, verify all pages off Main and recheck ownership on return. */
+    private suspend fun targetCurrent(
+        variant: ChapterVariant, expectedEnvironment: String, expectedManifest: String,
+        reviewed: List<Page>? = null,
+    ): Boolean {
+        val owner = SourceKeys.manga(variant.sourceId, variant.mangaId)
+        val id = variant.storageId
+        val cached = repository.cachedPages(owner, id)
+        if (cached != null && cached !== reviewed &&
+            withContext(Dispatchers.Default) { readerManifestFingerprint(cached) } != expectedManifest) return false
+        if (saving) foreground.first { it }
+        if (!valid() || chapter.variants.none { it.storageId == id }) return false
+        val latest = repository.cachedPages(owner, id)
+        if (latest != null && latest !== cached && latest !== reviewed) return false
+        val headers = runCatching { repository.imageHeaders(owner, id) }.getOrNull() ?: return false
+        return expectedEnvironment == environment(variant.sourceId, owner, id, headers)
+    }
+
+    /** Verify a shared backup once per sample, even after many pages were repaired.
+     * A comparison that finishes late cannot remove a newer manual replacement. */
+    suspend fun inspectOwnership() {
         if (closed) return
         if (!valid()) {
             revision++; job?.cancel(); leases.values.forEach { it() }; leases.clear()
@@ -203,18 +229,25 @@ internal class ReaderPageRepairController(
             mutableState.value = ReaderRepairState(reason = "来源或目录已变化，请重新打开这一章")
             return
         }
-        val stale = mutableState.value.replacements.filterValues { replacement ->
-            val owner = SourceKeys.manga(replacement.variant.sourceId, replacement.variant.mangaId)
-            chapter.variants.none { it.storageId == replacement.variant.storageId } ||
-                replacement.alignment.targetEnvironment != environment(replacement.variant.sourceId, owner,
-                replacement.variant.storageId, repository.imageHeaders(owner, replacement.variant.storageId)) ||
-                repository.cachedPages(owner, replacement.variant.storageId)?.let(::readerManifestFingerprint)
-                    ?.let { it != replacement.alignment.targetManifest } == true
-        }.keys
+        val observed = mutableState.value.replacements
+        if (observed.isEmpty()) return
+        val invalid = mutableSetOf<Int>()
+        val groups = observed.entries.groupBy { (_, replacement) ->
+            val a = replacement.alignment
+            Triple(a.targetVariantId, a.targetEnvironment, a.targetManifest)
+        }
+        for ((key, entries) in groups) {
+            if (!targetCurrent(entries.first().value.variant, key.second, key.third))
+                entries.forEach { invalid += it.key }
+        }
+        if (closed || !valid()) return
+        val current = mutableState.value
+        val stale = invalid.filter { observed[it] === current.replacements[it] }
         if (stale.isNotEmpty()) {
             stale.forEach { leases.remove(it)?.invoke(); attempted.remove(it) }
-            mutableState.value = mutableState.value.copy(replacements = mutableState.value.replacements - stale,
-                switchReady = null, reason = "备用版本已更新，已恢复原页，请重新对齐")
+            mutableState.value = current.copy(replacements = current.replacements - stale,
+                switchReady = current.switchReady?.takeUnless { it.alignment.primaryIndex in stale },
+                reason = "备用版本已更新，已恢复原页，请重新对齐")
         }
     }
 
@@ -287,14 +320,19 @@ internal class ReaderPageRepairController(
                     }
                     val page = pages.getOrNull(saved.targetIndex) ?: return@automaticRetry null
                     val prepared = prepare(variant, page, headers, retryImage)
-                    if (repository.cachedPages(owner, variant.storageId)?.let(::readerManifestFingerprint)
-                            ?.let { it != saved.targetManifest } == true) {
-                        mutableState.value = mutableState.value.copy(reason = "备用目录已更新，请重新对齐这一页")
+                    if (generation != revision || !failureWindow.isFailed(index)) return@automaticRetry null
+                    // A successful original, undo or restore during a slow backup request wins.
+                    val confirmed = withContext(Dispatchers.IO) { store.read(workId, saved.primaryChapterId, index) }
+                    if (confirmed != saved || generation != revision || policy.state.value.recovery.sourceLocked)
+                        return@automaticRetry null
+                    if (!targetCurrent(variant, saved.targetEnvironment, saved.targetManifest, pages)) {
+                        if (generation == revision) mutableState.value = mutableState.value.copy(reason = "备用目录已更新，请重新对齐这一页")
                         return@automaticRetry null
                     }
                     ReaderPageReplacement(saved, variant, page, headers, prepared.page)
                 } ?: return@launch
-                if (generation != revision || !valid() || policy.state.value.recovery.sourceLocked) return@launch
+                if (generation != revision || !valid() || !failureWindow.isFailed(index) ||
+                    policy.state.value.recovery.sourceLocked) return@launch
                 if (policy.state.value.recovery.autoRepair) applyReplacement(index, replacement)
                 offerSwitch(index, replacement)
             } catch (timeout: TimeoutCancellationException) {
@@ -338,7 +376,7 @@ internal class ReaderPageRepairController(
 
     private fun select(index: Int, variant: ChapterVariant, forceRefresh: Boolean,
         preferredTarget: Int?, requiredTargetEnvironment: String? = null) {
-        if (!valid() || index !in primaryPages.indices || chapter.variants.none { it.storageId == variant.storageId }) return
+        if (saving || !valid() || index !in primaryPages.indices || chapter.variants.none { it.storageId == variant.storageId }) return
         val generation = ++revision
         job?.cancel()
         selectionLease?.invoke()
@@ -384,13 +422,15 @@ internal class ReaderPageRepairController(
                 val target = retainedTarget?.coerceIn(pages.indices) ?: compatible[index]?.targetIndex
                     ?: estimate ?: approximateReaderPage(index, primaryPages.size, pages.size)
                 mutableState.value = mutableState.value.copy(selection = ReaderRepairSelection(index, variant,
-                    ReaderRepairPhase.IMAGE, pages, target, headers, expectedRevision = saved?.revision,
+                    ReaderRepairPhase.IMAGE, pages, target, headers, reviewed = saved,
                     environment = resolvedEnvironment, estimateFromNearby = estimate != null))
                 loadSelection(generation, retryImage = forceRefresh)
             } catch (timeout: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive(); selectionFailure(generation, "备用目录准备超时", false)
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Throwable) { selectionFailure(generation, readerPrefetchErrorLabel(failure), !isReaderPrefetchFailure(failure)) }
+            } catch (cancel: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                selectionFailure(generation, "备用目录请求已中断，请重新读取", false)
+            } catch (failure: Throwable) { selectionFailure(generation, readerPrefetchErrorLabel(failure), !isReaderPrefetchFailure(failure)) }
         }
     }
 
@@ -405,7 +445,7 @@ internal class ReaderPageRepairController(
 
     fun moveTo(index: Int) {
         val selection = mutableState.value.selection ?: return
-        if (selection.pages.isEmpty() || !valid()) return
+        if (saving || selection.pages.isEmpty() || !valid()) return
         val target = index.coerceIn(selection.pages.indices)
         val generation = ++revision
         job?.cancel()
@@ -423,8 +463,10 @@ internal class ReaderPageRepairController(
                 selection = selection.copy(preview = prepared, phase = ReaderRepairPhase.READY))
         } catch (timeout: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive(); selectionFailure(generation, "备用页准备超时", false)
-        } catch (cancel: CancellationException) { throw cancel }
-        catch (failure: Throwable) { selectionFailure(generation, readerPrefetchErrorLabel(failure), !isReaderPrefetchFailure(failure)) }
+        } catch (cancel: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            selectionFailure(generation, "备用图片请求已中断，请重新读取", false)
+        } catch (failure: Throwable) { selectionFailure(generation, readerPrefetchErrorLabel(failure), !isReaderPrefetchFailure(failure)) }
     }
 
     private fun selectionFailure(generation: Long, reason: String, deferred: Boolean) {
@@ -433,9 +475,19 @@ internal class ReaderPageRepairController(
             phase = if (deferred) ReaderRepairPhase.DEFERRED else ReaderRepairPhase.ERROR, reason = reason))
     }
 
+    /** A storage commit is synchronous once admitted. A temporary pause waits for
+     * foreground ownership instead of dropping the result of a completed write. */
+    private suspend fun ownsCommit(generation: Long): Boolean {
+        foreground.first { it }
+        if (generation != revision || closed || !saving) return false
+        if (valid()) return true
+        inspectOwnership()
+        return false
+    }
+
     /** The user confirms only this artwork pair. Neighbouring page numbers are never inferred. */
-    fun confirm() {
-        val selection = mutableState.value.selection ?: return
+    fun confirm(selection: ReaderRepairSelection) {
+        if (mutableState.value.selection !== selection) return
         val prepared = selection.preview ?: return
         if (selection.phase != ReaderRepairPhase.READY || !valid()) return
         val generation = ++revision
@@ -443,21 +495,28 @@ internal class ReaderPageRepairController(
         mutableState.value = mutableState.value.copy(selection = selection.copy(phase = ReaderRepairPhase.SAVING))
         job = scope.launch {
             try {
-                val owner = SourceKeys.manga(selection.variant.sourceId, selection.variant.mangaId)
                 val (original, backup) = withContext(Dispatchers.Default) {
                     primaryManifest to readerManifestFingerprint(selection.pages)
                 }
-                if (generation != revision || !valid()) return@launch
-                check(chapter.variants.any { it.storageId == selection.variant.storageId }) { "备用章节已变化，请重新选择。" }
-                check(selection.environment == environment(selection.variant.sourceId, owner, selection.variant.storageId,
-                    repository.imageHeaders(owner, selection.variant.storageId))) { "来源状态已变化，请重新选择。" }
-                val current = repository.cachedPages(owner, selection.variant.storageId) ?: selection.pages
-                check(current === selection.pages || readerManifestFingerprint(current) == backup) { "备用目录已更新，请重新对齐。" }
-                val saved = withContext(Dispatchers.IO) { store.save(ReaderPageAlignment(workId,
-                    chapter.logicalId.ifBlank { chapter.id }, chapter.id, original, primaryEnvironment,
-                    selection.primaryIndex, selection.variant.storageId, backup,
-                    selection.environment, selection.targetIndex), selection.expectedRevision) }
-                if (generation != revision || !valid()) return@launch
+                if (!ownsCommit(generation)) return@launch
+                check(targetCurrent(selection.variant, selection.environment, backup, selection.pages)) {
+                    "备用版本或线路已变化，请重试并重新核对。"
+                }
+                if (!ownsCommit(generation)) return@launch
+                val candidate = ReaderPageAlignment(workId, chapter.logicalId.ifBlank { chapter.id }, chapter.id,
+                    original, primaryEnvironment, selection.primaryIndex, selection.variant.storageId, backup,
+                    selection.environment, selection.targetIndex)
+                val saved = withContext(Dispatchers.IO) { store.save(candidate, selection.reviewed) }
+                if (!ownsCommit(generation)) return@launch
+                val persisted = withContext(Dispatchers.IO) {
+                    store.read(workId, saved.primaryChapterId, saved.primaryIndex)
+                }
+                if (!ownsCommit(generation)) return@launch
+                check(persisted == saved) { "已保存的对齐刚刚发生变化，请重新核对。" }
+                check(targetCurrent(selection.variant, selection.environment, backup, selection.pages)) {
+                    "已记录本次对齐，备用来源已变化，暂不替换原页"
+                }
+                if (!ownsCommit(generation)) return@launch
                 applyReplacement(selection.primaryIndex, ReaderPageReplacement(saved, selection.variant,
                     selection.pages[selection.targetIndex], selection.headers, prepared.page))
                 selectionLease?.invoke(); selectionLease = null
@@ -465,11 +524,14 @@ internal class ReaderPageRepairController(
                 onManualResult(ReaderCommandReceipt(ReaderCommandKind.REPAIR,
                     "已替换第 ${selection.primaryIndex + 1} 页 · ${selection.variant.sourceName.ifBlank { selection.variant.sourceId }}"))
             } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { selectionFailure(generation, failure.message ?: "对齐未能保存", false) }
+            catch (failure: Exception) {
+                if (ownsCommit(generation)) selectionFailure(generation, failure.message ?: "对齐未能保存", false)
+            }
         }
     }
 
     fun undo(index: Int) {
+        if (saving) return
         val replacement = mutableState.value.replacements[index] ?: return
         val generation = ++revision
         job?.cancel()
@@ -493,17 +555,12 @@ internal class ReaderPageRepairController(
         }
     }
 
-    fun consumeSwitch(index: Int): ReaderPageReplacement? {
+    suspend fun consumeSwitch(index: Int): ReaderPageReplacement? {
         val ready = mutableState.value.switchReady ?: return null
-        val config = policy.state.value.recovery
         if (ready.alignment.primaryIndex != index) return null
-        val owner = SourceKeys.manga(ready.variant.sourceId, ready.variant.mangaId)
-        val validTarget = valid() && failureWindow.shouldSwitch(index, config) &&
-            chapter.variants.any { it.storageId == ready.variant.storageId } &&
-            ready.alignment.targetEnvironment == environment(ready.variant.sourceId, owner, ready.variant.storageId,
-                repository.imageHeaders(owner, ready.variant.storageId)) &&
-            repository.cachedPages(owner, ready.variant.storageId)?.let(::readerManifestFingerprint)
-                ?.let { it == ready.alignment.targetManifest } != false
+        val current = targetCurrent(ready.variant, ready.alignment.targetEnvironment, ready.alignment.targetManifest)
+        if (mutableState.value.switchReady !== ready) return null
+        val validTarget = current && failureWindow.shouldSwitch(index, policy.state.value.recovery)
         mutableState.value = mutableState.value.copy(switchReady = null,
             reason = if (validTarget) mutableState.value.reason else "备用版本或线路已变化，请重新对齐")
         if (!validTarget) return null
