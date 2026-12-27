@@ -80,6 +80,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
+import dev.mangaflow.ui.FeaturedCoverColors
+import dev.mangaflow.ui.discoveryPaper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -1473,12 +1479,25 @@ private fun NovelDiscoverArtwork(
     val alternate = point.versionLabel(current, names)
     val colors = MaterialTheme.colorScheme
     val feedback = rememberFeelFeedback()
+    val accessibility = LocalGlassAccessibilitySettings.current
+    val sample = !accessibility.increaseContrast && !accessibility.reduceTransparency && book.cover.isNotBlank()
+    val artworkKey = remember(book.key, book.cover) { "novel:$selectedKey\n${book.cover}" }
+    val decoded = remember(artworkKey, sample) { mutableStateOf<coil3.Image?>(null) }
+    var hue by remember(artworkKey, sample) { mutableStateOf(if (sample) FeaturedCoverColors.get(artworkKey) else null) }
+    val jacket = decoded.value
+    LaunchedEffect(artworkKey, jacket) {
+        if (jacket != null) {
+            hue = withContext(Dispatchers.Default) { FeaturedCoverColors.extract(artworkKey, jacket) }
+            decoded.value = null
+        }
+    }
     val touch = remember(selectedKey) { MutableInteractionSource() }
     val titleTouch = remember(selectedKey) { MutableInteractionSource() }
     val titleHovered by titleTouch.collectIsHoveredAsState()
     val titleFocused by titleTouch.collectIsFocusedAsState()
     val choose: (String) -> Unit = { target ->
-        if (target == selectedKey) onOpen(target)
+        if (!active) Unit
+        else if (target == selectedKey) onOpen(target)
         else {
             onSelect(target)
             feedback.perform(FeelEvent.Selection)
@@ -1500,7 +1519,7 @@ private fun NovelDiscoverArtwork(
             else -> false
         }
     }
-    val coverGesture = if (LocalTouchExplorationEnabled.current) Modifier else
+    val coverGesture = if (!active || LocalTouchExplorationEnabled.current) Modifier else
         Modifier.pointerInput(selectedKey, rtl) {
             var distance = 0f
             val threshold = 24.dp.toPx()
@@ -1531,7 +1550,11 @@ private fun NovelDiscoverArtwork(
     val save = LocalNovelBrowseReading.current?.saveAction(book, names[book.sourceId] ?: book.sourceId)
     val open = { onOpen(selectedKey) }
     NovelBookCommands(book, active, true, open, point, alternate, { onResume(book, it) }, change, save) { manage, more ->
-        Row(Modifier.fillMaxWidth().heightIn(min = frame.height).sceneArrival(arrival, 2, 10.dp),
+        val inset = if (compact) 12.dp else frame.gap
+        Row(Modifier.fillMaxWidth().heightIn(min = frame.height).sceneArrival(arrival, 2, 10.dp)
+            .clip(RoundedCornerShape(if (compact) 16.dp else 20.dp))
+            .discoveryPaper(hue)
+            .padding(horizontal = inset, vertical = if (compact) 10.dp else 14.dp),
             horizontalArrangement = Arrangement.spacedBy(frame.gap), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(artworkHeight * (2f / 3f), artworkHeight)
                 .then(coverGesture).then(arrows)
@@ -1547,7 +1570,10 @@ private fun NovelDiscoverArtwork(
                 }
                 .mangaCoverCard(9.dp, 12.dp)) {
                 MotionSwap(book, Modifier.fillMaxSize(), scaleContent = false) { artwork ->
-                    NovelCover(artwork, Modifier.fillMaxSize(), canRetry = active && artwork.key == book.key)
+                    NovelCover(artwork, Modifier.fillMaxSize(), canRetry = active && artwork.key == book.key,
+                        onJacket = if (sample && artwork.key == book.key && artwork.cover == book.cover) ({ image ->
+                            if (hue == null) decoded.value = image
+                        }) else null)
                 }
                 Box(Modifier.align(Alignment.TopEnd)) { more() }
             }
@@ -1571,23 +1597,23 @@ private fun NovelDiscoverArtwork(
                 Row(Modifier.fillMaxWidth().padding(top = leading), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     key(selectedKey, point?.location) {
-                        MotionButton(onClick = { if (point == null) onOpen(selectedKey) else onResume(book, point) },
+                        MotionButton(onClick = { if (point == null) onOpen(selectedKey) else onResume(book, point) }, enabled = active,
                             modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp),
                             contentPadding = PaddingValues(horizontal = if (compact) 14.dp else 20.dp, vertical = 8.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary)) {
                             Text(if (point == null) "查看详情" else if (compact) "续读" else "继续阅读", maxLines = 1)
                         }
-                        if (point != null && !compact) MotionTextButton({ onOpen(selectedKey) },
+                        if (point != null && !compact) MotionTextButton({ onOpen(selectedKey) }, enabled = active,
                             contentPadding = PaddingValues(horizontal = 6.dp)) { Text("详情", maxLines = 1) }
                     }
                 }
-                if (!frame.sideIndex) NovelPreviewPager(groups, index, choose)
+                if (!frame.sideIndex) NovelPreviewPager(groups, index, active, choose)
             }
             if (frame.sideIndex) {
                 Column(Modifier.width(frame.indexWidth).focusGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     groups.forEachIndexed { i, group ->
                         key(group.first().key) {
-                            NovelDiscoverChoice(group.first(), i, i == index, names, group.resumePoint(positions), choose)
+                            NovelDiscoverChoice(group.first(), i, i == index, names, group.resumePoint(positions), active, choose)
                         }
                     }
                 }
@@ -1598,7 +1624,7 @@ private fun NovelDiscoverArtwork(
 
 /** Give each recommendation a full touch target without repeating the current book's text or artwork. */
 @Composable
-private fun NovelPreviewPager(groups: List<List<NovelBook>>, index: Int, choose: (String) -> Unit) {
+private fun NovelPreviewPager(groups: List<List<NovelBook>>, index: Int, active: Boolean, choose: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     Row(Modifier.widthIn(max = 208.dp).fillMaxWidth().focusGroup()) {
         groups.forEachIndexed { i, group ->
@@ -1612,7 +1638,7 @@ private fun NovelPreviewPager(groups: List<List<NovelBook>>, index: Int, choose:
                 hovered -> colors.onSurfaceVariant
                 else -> colors.onSurface.copy(alpha = .28f)
             }
-            Box(Modifier.weight(1f).height(44.dp).clickable(input, indication = null, role = Role.Button,
+            Box(Modifier.weight(1f).height(44.dp).clickable(input, indication = null, role = Role.Button, enabled = active,
                 onClickLabel = if (current) "查看详情" else "预览") { choose(novelResultKey(book)) }
                 .semantics {
                     contentDescription = "第 ${i + 1} 本，${book.title}"
@@ -1628,7 +1654,7 @@ private fun NovelPreviewPager(groups: List<List<NovelBook>>, index: Int, choose:
 @Composable
 private fun NovelDiscoverChoice(
     book: NovelBook, index: Int, current: Boolean, names: Map<String, String>,
-    progress: NovelCheckpoint?, choose: (String) -> Unit,
+    progress: NovelCheckpoint?, active: Boolean, choose: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember(book.key) { MutableInteractionSource() }
@@ -1644,7 +1670,7 @@ private fun NovelDiscoverChoice(
     val bounds = Modifier.fillMaxWidth().heightIn(min = 54.dp)
     Row(bounds.background(colors.primary.copy(alpha = highlight.value), RoundedCornerShape(12.dp))
         .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-            onClickLabel = if (current) "查看详情" else "预览", onClick = { choose(novelResultKey(book)) })
+            enabled = active, onClickLabel = if (current) "查看详情" else "预览", onClick = { choose(novelResultKey(book)) })
         .motionPress(interaction).semantics(mergeDescendants = true) {
             selected = current
         }.padding(horizontal = 10.dp, vertical = 6.dp),

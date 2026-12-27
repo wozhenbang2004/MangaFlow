@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -38,6 +39,7 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.platform.localToday
+import kotlinx.datetime.LocalDate
 
 @Composable
 internal fun TodayFootprint(
@@ -55,6 +57,7 @@ internal fun TodayFootprint(
     val scroll = rememberScrollState()
     var selectedYear by rememberSaveable { mutableIntStateOf(today.year) }
     var selectedMonth by rememberSaveable { mutableIntStateOf(0) }
+    var selectedDay by rememberSaveable { mutableIntStateOf(0) }
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         if (archive == null) {
@@ -64,7 +67,13 @@ internal fun TodayFootprint(
         val index = archive.years.indexOfFirst { it.year == selectedYear }.coerceAtLeast(0)
         val year = archive.years[index]
         val month = selectedMonth.takeIf { year.year == selectedYear && it in 1..12 } ?: 0
-        val period = year.months.getOrNull(month - 1) ?: year.all
+        val overview = year.months.getOrNull(month - 1) ?: year.all
+        val day = if (month == 0 || selectedDay == 0) null else
+            overview.daily.keys.firstOrNull { it.dayOfMonth == selectedDay }
+        val details = remember(state, day) { mutableStateOf<FootprintPeriod?>(null) }
+        LaunchedEffect(details) {
+            if (day != null) details.value = footprintDay(entries, activity, day, novelDays)
+        }
         val wide = maxWidth >= 720.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         val side = if (wide) 28.dp else 16.dp
         val hasActivity = archive.years.any { it.all.duration > 0L || it.all.visitCount > 0 }
@@ -80,26 +89,44 @@ internal fun TodayFootprint(
         }
         Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = side, end = side, top = 8.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)) {
-            FootprintChart(year, month, period, wide,
+            FootprintChart(year, month, overview, wide,
                 earlier = archive.years.getOrNull(index + 1)?.year,
                 later = archive.years.getOrNull(index - 1)?.year,
                 currentMonth = if (year.year == today.year) today.monthNumber else 12,
-                onYear = { selectedYear = it; selectedMonth = 0 },
-                onMonth = { selectedMonth = it })
-            val scope = if (month == 0) "全年" else "$month 月"
-            if (period.byKind.isNotEmpty()) FootprintBreakdown(scope, period)
-            if (wide && period.leaders.isNotEmpty() && period.visits.isNotEmpty()) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-                    Column(Modifier.weight(1f)) { ReadingLeaders(scope, period, onOpen) }
-                    Column(Modifier.weight(1f)) { LastVisits(scope, period, onOpen) }
-                }
-            } else {
-                if (period.leaders.isNotEmpty()) ReadingLeaders(scope, period, onOpen)
-                if (period.visits.isNotEmpty()) LastVisits(scope, period, onOpen)
+                onYear = { selectedYear = it; selectedMonth = 0; selectedDay = 0 },
+                onMonth = { selectedMonth = it; selectedDay = 0 })
+            if (month != 0 && overview.daily.isNotEmpty()) {
+                FootprintDates(LocalDate(year.year, month, 1), overview.daily, day) { selectedDay = it?.dayOfMonth ?: 0 }
             }
-            if (hasActivity && period.duration == 0L && period.visitCount == 0) {
-                Text("这段时间没有记录，可切换月份或年份。", style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val scope = when {
+                day != null -> "$month 月 ${day.dayOfMonth} 日"
+                month == 0 -> "全年"
+                else -> "$month 月"
+            }
+            val period = if (day == null) overview else details.value
+            // Keep the previous height, never the old rows, while the new date is projected.
+            var occupied by remember(state, month, wide) { mutableIntStateOf(0) }
+            if (period == null) {
+                val reserved = with(LocalDensity.current) { occupied.toDp() }
+                Box(Modifier.fillMaxWidth().heightIn(min = reserved), contentAlignment = Alignment.TopCenter) {
+                    if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.size(22.dp))
+                }
+            } else Column(Modifier.fillMaxWidth().onSizeChanged { occupied = it.height },
+                verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                if (period.byKind.isNotEmpty()) FootprintBreakdown(scope, period)
+                if (wide && period.leaders.isNotEmpty() && period.visits.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                        Column(Modifier.weight(1f)) { ReadingLeaders(scope, period, onOpen) }
+                        Column(Modifier.weight(1f)) { LastVisits(scope, period, onOpen) }
+                    }
+                } else {
+                    if (period.leaders.isNotEmpty()) ReadingLeaders(scope, period, onOpen)
+                    if (period.visits.isNotEmpty()) LastVisits(scope, period, onOpen)
+                }
+                if (hasActivity && period.duration == 0L && period.visitCount == 0) {
+                    Text("这段时间没有记录，可切换月份或年份。", style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
             FootprintTotals(archive.cumulative)
         }
@@ -301,7 +328,7 @@ private fun SectionHeading(title: String) {
         fontWeight = FontWeight.SemiBold)
 }
 
-private fun footprintDuration(millis: Long): String {
+internal fun footprintDuration(millis: Long): String {
     val minutes = millis / 60_000L
     return when {
         millis <= 0L -> "0 分钟"

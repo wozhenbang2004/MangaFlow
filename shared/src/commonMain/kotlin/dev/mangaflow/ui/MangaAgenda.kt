@@ -75,7 +75,7 @@ private class ComicAgenda(
     val context: PlatformContext, val model: MangaViewModel, val followed: List<FollowedComic>,
     val sources: List<BodySourceRegistryEntry>, val revision: Long, val restore: Long,
 ) {
-    var part by mutableStateOf(AgendaPart(checking = true, message = "正在读取漫画记录"))
+    var part by mutableStateOf(readingAgenda("正在读取漫画记录"))
         private set
     private val records = linkedMapOf<String, ComicStatus>()
     private var loaded = false
@@ -119,13 +119,8 @@ private class ComicAgenda(
                 followed.mapNotNull { item ->
                     currentCoroutineContext().ensureActive()
                     if (saved[item.work.id]?.sourceId != item.work.sourceId) return@mapNotNull null
-                    val target = try {
-                        item.target(context, model, sources, choices[item.work.id] ?: UnifiedWorkSettings())
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        null
-                    } ?: return@mapNotNull null
+                    val target = item.target(context, model, sources, choices[item.work.id] ?: UnifiedWorkSettings())
+                        ?: return@mapNotNull null
                     try {
                         ComicStatus(target, mangaAgendaSnapshot(context, target.key, item.owner, target.label))
                     } catch (cancelled: CancellationException) {
@@ -136,12 +131,14 @@ private class ComicAgenda(
                 }
             }
             existing.associateByTo(records) { it.target.key }
-            part = status()
+            val unread = existing.count { it.failed }
+            part = if (unread == 0) status() else status().copy(
+                readFailed = true, message = "$unread 部漫画的本机追更记录读取失败")
             loaded = true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            part = AgendaPart(message = "漫画追更记录读取失败，请重试", failed = followed.size)
+            part = AgendaPart(message = "漫画追更记录读取失败，请重试", readFailed = true)
         }
     }
 

@@ -20,6 +20,7 @@ import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.platform.monotonicTimeMillis
+import dev.mangaflow.platform.wallTimeMillis
 import java.io.File
 import jdk.jfr.Enabled
 import jdk.jfr.Event
@@ -100,6 +101,7 @@ private class DesktopAnimePlayer(
     private var appliedBufferTarget: Pair<MPVHandle, BufferTarget>? = null
     private val frameWindow = AnimePlaybackFrameWindow()
     private data class RenderFrame(val generation: Long, val serial: Int, val size: IntSize)
+    private class WatchOutput(val frame: RenderFrame?, val videoPts: Double?, val endedAt: Long)
     private data class TrackSelection(val session: Long, val audio: String?, val subtitle: String?)
     private var rendererTracks: TrackSelection? = null
     private var publishedFrame: RenderFrame? = null
@@ -510,6 +512,9 @@ private class DesktopAnimePlayer(
                         val fps = handle.getPropertyDoubleOrNull("container-fps")?.takeIf { it.isFinite() && it > 0 }
                         val frame = if (engine.value is WindowsVulkanMpvPlayer) null
                             else try { readRenderedFrame(handle) } catch (_: LinkageError) { null }
+                        val videoPts = if (frame == null && engine.value is WindowsVulkanMpvPlayer)
+                            handle.getPropertyDoubleOrNull("video-pts")?.takeIf { it.isFinite() } else null
+                        val output = WatchOutput(frame, videoPts, wallTimeMillis())
                         val statistics = AnimeNativeVideoStatistics(
                             sampledAtMillis = monotonicTimeMillis(),
                             hardwareDecoder = handle.getPropertyString("hwdec-current")?.takeIf { it.isNotBlank() },
@@ -539,9 +544,7 @@ private class DesktopAnimePlayer(
                                 ?.takeIf { it.isFinite() && it >= 0.0 }?.let { (it * 1_000).toLong() },
                             isLoading = handle.getPropertyBooleanOrNull("demuxer-cache-idle")?.not(),
                         )
-                        val videoPts = if (frame == null && engine.value is WindowsVulkanMpvPlayer)
-                            handle.getPropertyDoubleOrNull("video-pts")?.takeIf { it.isFinite() } else null
-                        Triple(Triple(fps, statistics, buffers), frame, videoPts)
+                        Triple(fps, statistics, buffers) to output
                     }.getOrNull()
                 }
                 val backend = engine.value
@@ -555,9 +558,10 @@ private class DesktopAnimePlayer(
                 val refreshHz = context.playbackDisplayRefreshHz?.invoke()
                 if (sample != null) {
                     val (fps, drops, buffers) = sample.first
-                    val frame = sample.second
+                    val output = sample.second
+                    val frame = output.frame
                     val flowing = videoRenderingActive.value && state.value.isPlaying && !state.value.playbackSuppressed
-                    val watched = watchDelta(drops.sampledAtMillis, frame, sample.third, flowing)
+                    val watched = watchDelta(drops.sampledAtMillis, frame, output.videoPts, flowing)
                     val previous = publishedFrame
                     if (flowing && frame != null && previous != null && previous.generation == frame.generation && previous.size == frame.size)
                         publishedFrameCount += (frame.serial - previous.serial) and 0xFFFF
@@ -575,7 +579,7 @@ private class DesktopAnimePlayer(
                     publish(generation) { it.copy(sourceFps = fps, droppedFrames = drops.outputDroppedFrames,
                         nativeVideoStatistics = drops.copy(confirmedSpatialOutputSize = resolution),
                         displayRefreshHz = refreshHz, bufferMetrics = buffers,
-                        visibleWatchMillis = if (watched > 0) (it.visibleWatchMillis ?: 0L) + watched else it.visibleWatchMillis,
+                        visibleWatch = AnimeVisibleWatch.advance(it.visibleWatch, watched, drops.sampledAtMillis, output.endedAt),
                         frameMetrics = frames) }
                     if (flowing) {
                         val playback = state.value

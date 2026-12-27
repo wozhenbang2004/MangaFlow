@@ -1,6 +1,6 @@
 package dev.mangaflow.anime.ui
 
-import androidx.compose.animation.animateColorAsState
+import dev.mangaflow.ui.discoveryPaper
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -37,14 +37,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -579,12 +577,6 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
     val hue = rememberAnimePosterTint(cover?.url.orEmpty(), cover?.sourceId, decoded)
     val reportTint by rememberUpdatedState(onTint)
     LaunchedEffect(entry.key, cover, hue) { hue?.let(reportTint) }
-    val paperTarget = hue?.takeUnless { solidCaption }?.let {
-        lerp(colors.surfaceContainerLow, it, .13f)
-    } ?: colors.surfaceContainerLow
-    val paletteMotion = motion && !solidCaption
-    val paper = animateColorAsState(paperTarget, if (paletteMotion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing)
-        else snap(), label = "featured-paper")
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val short = frame.height < 184.dp * scale
     val provider = item.discoveryProvider?.let(::animeDiscoveryProviderLabel) ?: animeProviderName(entry.sourceId)
@@ -599,11 +591,7 @@ private fun AnimeFeaturedCard(entry: AnimeFeaturedEntry, frame: DiscoveryFrame, 
             item.popularity?.takeIf { it > 0L }?.let { "人气 ${animeCompactCount(it)}" },
         ).joinToString(" · ").takeIf(String::isNotEmpty)
         ?: item.subject?.description?.trim()?.takeIf(String::isNotEmpty)
-    val surface = colors.surfaceContainerLow
-    Row(modifier.drawWithCache {
-        val fill = Brush.horizontalGradient(listOf(paper.value, surface))
-        onDrawBehind { drawRect(fill) }
-    }.combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
+    Row(modifier.discoveryPaper(hue).combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
         enabled = enabled, onClickLabel = "查看详情", onClick = onOpen,
         onLongClickLabel = "番剧操作".takeIf { onManage != null }, onLongClick = onManage)
         .semantics(mergeDescendants = true) { contentDescription = description }

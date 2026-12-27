@@ -19,7 +19,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.MangaViewModel
-import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.DownloadStore
@@ -39,10 +38,12 @@ internal fun AgendaPanel(
     model: MangaViewModel, entries: List<TodayEntry>, loading: Boolean, wide: Boolean, agenda: TodayAgenda,
     onOpen: (AgendaEvent) -> Unit,
 ) {
-    val context = LocalMangaContext.current
     val plan = agenda.plan
     val parts = agenda.parts
+    val unavailable = agenda.unavailable
+    val unread = parts.filterValues { it.readFailed }.keys
     val ready = !loading && plan.ready
+    val canEdit = ready && (!plan.alert || unread.isEmpty() && parts.values.none { it.reading })
     val visible = agenda.visible
     val events = agenda.events
     val today = agenda.today
@@ -52,7 +53,7 @@ internal fun AgendaPanel(
     var mode by remember { mutableStateOf(AgendaMode.BROWSE) }
     var query by remember { mutableStateOf("") }
     val colors = MaterialTheme.colorScheme
-    val scope = rememberCoroutineScope()
+    val scope = agenda.editScope
     val accepts = LocalMotionSheetAcceptsCallbacks.current
     val position = key(mode) { rememberLazyListState() }
     val eventsByDay = remember(events) { events.groupBy { it.day } }
@@ -62,13 +63,17 @@ internal fun AgendaPanel(
         events.asReversed().asSequence().filter { it.day < date && it.type == AgendaType.UPDATE }.take(4).toList()
     }
     val checking = parts.values.any { it.checking }
+    val complete = ready && !checking && unread.isEmpty()
+    val automatic = remember(events, today) { automaticReminderDays(events) }
     val enableAlerts = rememberAgendaPermission { allowed ->
-        if (allowed && accepts()) scope.launch { plan.reminders(true, events) }
-        else if (!allowed) plan.notice = "未获得通知权限，可稍后在系统设置中为 Kayo 开启。"
+        if (!accepts()) return@rememberAgendaPermission
+        if (!allowed) plan.notice = "未获得通知权限，可稍后在系统设置中为 Kayo 开启。"
+        else if (!complete) plan.notice = "请等日程载入完成后再开启提醒。"
+        else if (!plan.alert) scope.launch { plan.reminders(true, automatic, visible.keys) }
     }
-    LaunchedEffect(ready, eventsByDay.keys, plan.alert, checking) {
-        if (ready && !checking && plan.alert) {
-            try { updateReminderDays(context, events) }
+    LaunchedEffect(complete, automatic, visible.keys, plan.alert) {
+        if (complete && plan.alert) {
+            try { plan.updateReminderDays(automatic, visible.keys) }
             catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) { plan.notice = "提醒日期未能保存，请检查存储空间。" }
         }
@@ -86,7 +91,9 @@ internal fun AgendaPanel(
         if (accepts()) onOpen(row)
     }
     val cancel: (AgendaEvent) -> Unit = { row ->
-        if (plan.plans[row.owner] == row.day && accepts()) scope.launch { plan.change(row.owner, null) }
+        if (canEdit && plan.plans[row.owner] == row.day && accepts()) scope.launch {
+            plan.change(row.owner, null, visible.keys, automatic)
+        }
     }
     val matches = if (mode == AgendaMode.PICK) rememberReadingMatches(entries,
         remember(query) { readingTerms(query) }, keepPrevious = false) { it.terms } else null
@@ -127,6 +134,14 @@ internal fun AgendaPanel(
                     }
                 }
             }
+            if (unread.isNotEmpty()) item("read-failure") {
+                val missing = unread.joinToString("、") { it.label }
+                Text("${missing}的日程未完整载入。" +
+                    (if (plan.alert) "已保留原提醒日期，重新载入后可修改安排。" else "重新载入后可开启提醒。") +
+                    (if (mode != AgendaMode.SOURCES && unread.any { it !in unavailable }) "请到「追更与提醒」重试。" else ""),
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall,
+                    color = colors.error)
+            }
             when (mode) {
                 AgendaMode.BROWSE -> {
                     item("calendar") {
@@ -145,11 +160,15 @@ internal fun AgendaPanel(
                         }
                     }
                     if (dayEvents.isEmpty()) item("nothing") {
-                        Text(if (checking || !ready) "正在整理日程…" else "这天还没有安排",
+                        Text(when {
+                            checking || !ready -> "正在整理日程…"
+                            unread.isNotEmpty() -> "已载入的日程中暂无当天安排"
+                            else -> "这天还没有安排"
+                        },
                             Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.bodyMedium,
                             color = colors.onSurfaceVariant)
                     }
-                    agendaRows("selected", dayEvents, visible, plan.sending, action, cancel)
+                    agendaRows("selected", dayEvents, visible, !canEdit || plan.sending, action, cancel)
                     item("controls") {
                         val followed = parts.values.sumOf { it.tracked }
                         val failures = parts.values.sumOf { it.failed }
@@ -157,6 +176,7 @@ internal fun AgendaPanel(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                             Text(when {
                                 checking -> "正在检查更新 · 查看进度"
+                                unread.any { it !in unavailable } -> "日程记录读取失败 · 前往重试"
                                 failures > 0 -> "$failures 项待重试 · 查看追更"
                                 followed > 0 -> "追更 $followed 部 · 检查更新与提醒"
                                 else -> "管理追更和日程提醒"
@@ -165,11 +185,11 @@ internal fun AgendaPanel(
                     }
                     if (next.isNotEmpty()) {
                         item("next") { AgendaSection("接下来") }
-                        agendaRows("upcoming", next, visible, plan.sending, action, cancel)
+                        agendaRows("upcoming", next, visible, !canEdit || plan.sending, action, cancel)
                     }
                     if (prior.isNotEmpty()) {
                         item("recent") { AgendaSection("此前更新") }
-                        agendaRows("previous", prior, visible, plan.sending, action, cancel)
+                        agendaRows("previous", prior, visible, !canEdit || plan.sending, action, cancel)
                     }
                 }
                 AgendaMode.PICK -> {
@@ -203,11 +223,11 @@ internal fun AgendaPanel(
                                 }) { Text(if (tracked) "取消追更" else "追更") }
                             }
                             MotionTextButton(onClick = {
-                                scope.launch {
-                                    plan.change(item.key, date)
+                                if (canEdit && accepts()) scope.launch {
+                                    plan.change(item.key, date, visible.keys, automatic)
                                     if (plan.plans[item.key] == date) { mode = AgendaMode.BROWSE; query = "" }
                                 }
-                            }, enabled = item.eligible && plan.ready && canAdd && old != date && !plan.sending) {
+                            }, enabled = item.eligible && canEdit && canAdd && old != date && !plan.sending) {
                                 Text(when (old) { null -> "安排"; date -> "已安排"; else -> "改期" })
                             }
                         }
@@ -228,8 +248,9 @@ internal fun AgendaPanel(
                         else "使用 Kayo 时，8–21 时之间在应用内提醒当天安排，每天一次。",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         MotionTextButton(onClick = {
-                            if (plan.alert) scope.launch { plan.reminders(false, events) } else enableAlerts()
-                        }, enabled = ready && !plan.sending && (plan.alert || !checking)) {
+                            if (plan.alert) scope.launch { plan.reminders(false, automatic, visible.keys) }
+                            else if (complete) enableAlerts()
+                        }, enabled = !plan.sending && (plan.alert || complete)) {
                             Text(if (plan.alert) "关闭日程提醒" else "开启日程提醒")
                         }
                     }
@@ -254,11 +275,12 @@ private fun AgendaSourceRow(kind: TodayKind, part: AgendaPart) {
             Text("${kind.label} · ${part.tracked} 部", style = MaterialTheme.typography.titleSmall)
             Text(part.message ?: if (part.tracked == 0) "还没有可检查的作品" else "${part.events.size} 条记录",
                 Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall,
-                color = if (part.failed > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                color = if (part.readFailed || part.failed > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (part.checking) MotionBusyIndicator(Modifier.padding(end = 12.dp).size(18.dp), strokeWidth = 2.dp)
         else part.refresh?.let { refresh ->
             MotionTextButton(onClick = refresh) { Text(when {
+                part.readFailed -> "重新读取"
                 part.failed == 0 -> "检查更新"
                 kind == TodayKind.GAME -> "重试并继续"
                 else -> "重试"

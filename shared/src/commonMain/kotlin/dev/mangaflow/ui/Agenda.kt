@@ -14,6 +14,7 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
@@ -32,10 +33,18 @@ internal data class AgendaEvent(
 internal data class AgendaPart(
     val events: List<AgendaEvent> = emptyList(), val tracked: Int = 0, val checking: Boolean = false,
     val message: String? = null, val failed: Int = 0, val refresh: (() -> Unit)? = null,
+    // A failed provider check can retain a complete local snapshot. An unread
+    // journal or catalogue cannot authorize replacing the worker's saved dates.
+    val readFailed: Boolean = false, val reading: Boolean = false,
 )
+
+internal fun readingAgenda(message: String, tracked: Int = 0) =
+    AgendaPart(tracked = tracked, checking = true, message = message, reading = true)
 
 private const val PLAN_STORE = "personal_agenda_v1"
 private const val PLAN_ROWS = "plans"
+private const val AUTOMATIC_DAYS = "automatic_days"
+private const val REMINDER_DAYS = "days"
 private val plannerLock = Mutex()
 @Composable
 internal expect fun rememberAgendaPermission(result: (Boolean) -> Unit): () -> Unit
@@ -87,7 +96,12 @@ internal class AgendaPlan(private val context: PlatformContext) {
         ready = true
     }
 
-    suspend fun change(id: String, day: LocalDate?) {
+    // The worker still reads the union, so an existing installation can deliver
+    // scheduled dates before the first visit to the upgraded calendar.
+    private fun reminderDays(rows: Map<String, LocalDate>, visible: Set<String>, automatic: Set<String>) =
+        automatic + reminderDates(rows.asSequence().filter { it.key in visible }.map { it.value })
+
+    suspend fun change(id: String, day: LocalDate?, visible: Set<String>, automatic: Set<String>) {
         if (!ready) return
         val expected = plans[id]
         operation({
@@ -95,7 +109,19 @@ internal class AgendaPlan(private val context: PlatformContext) {
             if (latest[id] != expected) return@operation latest to false
             val revised = if (day == null) latest - id else latest + (id to day)
             val values = revised.mapTo(mutableSetOf()) { (owner, date) -> "$date|$owner" }
-            check(storage.edit().putStringSet(PLAN_ROWS, values).commit())
+            val store = storage
+            val editor = store.edit().putStringSet(PLAN_ROWS, values)
+            if (store.getBoolean("alerts", false)) {
+                // During refresh, automatic events can be incomplete. Keep the last
+                // published schedule. In the legacy single-bucket format, subtract
+                // old plans and retain known automatic events on those same dates.
+                val retained = store.getStringSet(AUTOMATIC_DAYS)
+                    ?: (store.getStringSet(REMINDER_DAYS).orEmpty() - reminderDates(latest.values.asSequence()))
+                val preserved = retained + automatic
+                editor.putStringSet(AUTOMATIC_DAYS, preserved)
+                    .putStringSet(REMINDER_DAYS, reminderDays(revised, visible, preserved))
+            }
+            check(editor.commit())
             revised to true
         }) {
             plans = it.first
@@ -107,11 +133,27 @@ internal class AgendaPlan(private val context: PlatformContext) {
         }
     }
 
-    suspend fun reminders(enabled: Boolean, events: List<AgendaEvent>) {
+    suspend fun updateReminderDays(automatic: Set<String>, visible: Set<String>) {
+        withContext(Dispatchers.IO) {
+            plannerLock.withLock {
+                val store = storage
+                if (!store.getBoolean("alerts", false)) return@withLock
+                // A delayed refresh must never overwrite a plan changed since composition.
+                val days = reminderDays(readPlans(), visible, automatic)
+                if (store.getStringSet(AUTOMATIC_DAYS) != automatic || store.getStringSet(REMINDER_DAYS) != days)
+                    check(store.edit().putStringSet(AUTOMATIC_DAYS, automatic)
+                        .putStringSet(REMINDER_DAYS, days).commit())
+            }
+        }
+    }
+
+    suspend fun reminders(enabled: Boolean, automatic: Set<String>, visible: Set<String>) {
         if (!ready) return
         operation({
             withContext(NonCancellable) {
-                if (enabled) check(storage.edit().putStringSet("days", reminderDates(events)).commit())
+                val store = storage
+                if (enabled) check(store.edit().putStringSet(AUTOMATIC_DAYS, automatic)
+                    .putStringSet(REMINDER_DAYS, reminderDays(readPlans(), visible, automatic)).commit())
                 val result = scheduleAgendaReminders(context, enabled)
                 if (result == null || !enabled) {
                     check(storage.edit().putBoolean("alerts", enabled).commit())
@@ -134,13 +176,33 @@ internal fun rememberAgendaPlan(): AgendaPlan {
 }
 
 @Composable
-private fun rememberAgendaParts(model: MangaViewModel, groups: Map<TodayKind, List<TodayEntry>>): Map<TodayKind, AgendaPart> {
-    val comics = rememberMangaAgenda(model, groups[TodayKind.MANGA].orEmpty())
-    val anime = rememberAnimeAgenda(model, groups[TodayKind.ANIME].orEmpty())
-    val novels = if (platformKind != PlatformKind.IOS)
-        rememberNovelAgenda(model, groups[TodayKind.NOVEL].orEmpty()) else null
-    val games = if (dev.mangaflow.galgame.galPlatformAvailable)
-        rememberGameAgenda(model, groups[TodayKind.GAME].orEmpty()) else null
+private fun rememberAgendaPart(
+    unavailable: Boolean, read: @Composable () -> AgendaPart,
+): AgendaPart {
+    if (unavailable) return AgendaPart(message = "请在顶部重新载入作品库", readFailed = true)
+    var attempt by remember { mutableIntStateOf(0) }
+    val snapshot = key(attempt) { read() }
+    // A retry here only re-reads this journal. Never turn a failed local read
+    // into consent for a full online refresh.
+    return if (snapshot.readFailed) snapshot.copy(refresh = { attempt++ }) else snapshot
+}
+
+@Composable
+private fun rememberAgendaParts(
+    model: MangaViewModel, groups: Map<TodayKind, List<TodayEntry>>, unavailable: Set<TodayKind>,
+): Map<TodayKind, AgendaPart> {
+    val comics = rememberAgendaPart(TodayKind.MANGA in unavailable) {
+        rememberMangaAgenda(model, groups[TodayKind.MANGA].orEmpty())
+    }
+    val anime = rememberAgendaPart(TodayKind.ANIME in unavailable) {
+        rememberAnimeAgenda(model, groups[TodayKind.ANIME].orEmpty())
+    }
+    val novels = if (platformKind != PlatformKind.IOS) rememberAgendaPart(TodayKind.NOVEL in unavailable) {
+        rememberNovelAgenda(model, groups[TodayKind.NOVEL].orEmpty())
+    } else null
+    val games = if (dev.mangaflow.galgame.galPlatformAvailable) rememberAgendaPart(TodayKind.GAME in unavailable) {
+        rememberGameAgenda(model, groups[TodayKind.GAME].orEmpty())
+    } else null
     return buildMap {
         put(TodayKind.MANGA, comics)
         put(TodayKind.ANIME, anime)
@@ -173,14 +235,18 @@ internal class TodayAgenda(
     val visible: Map<String, TodayEntry>,
     val events: List<AgendaEvent>,
     val today: LocalDate,
+    val unavailable: Set<TodayKind>,
+    // A committed edit must still reach the shared plan when switching to the overview.
+    val editScope: CoroutineScope,
 )
 
 @Composable
 internal fun rememberTodayAgenda(
     model: MangaViewModel, entries: List<TodayEntry>, groups: Map<TodayKind, List<TodayEntry>>, fullCalendar: Boolean,
+    unavailable: Set<TodayKind>,
 ): TodayAgenda {
     val plan = rememberAgendaPlan()
-    val parts = rememberAgendaParts(model, groups)
+    val parts = rememberAgendaParts(model, groups, unavailable)
     val visible = remember(entries) { entries.filter { it.eligible }.associateBy { it.key } }
     // Handle an open sheet crossing midnight, resume from sleep and time-zone changes.
     val today by produceState(localToday()) {
@@ -193,24 +259,17 @@ internal fun rememberTodayAgenda(
     val events = remember(parts.values.map { it.events }, plan.plans, visible, day) {
         agendaEvents(parts, plan.plans, visible, day)
     }
-    return TodayAgenda(plan, parts, visible, events, today)
+    return TodayAgenda(plan, parts, visible, events, today, unavailable, rememberCoroutineScope())
 }
 
 /** Only calendar dates leave the agenda. Background notices never contain a title or source. */
-private fun reminderDates(events: List<AgendaEvent>): Set<String> {
+internal fun automaticReminderDays(events: List<AgendaEvent>): Set<String> =
+    reminderDates(events.asSequence().filter { it.type != AgendaType.PLAN }.map { it.day })
+
+private fun reminderDates(dates: Sequence<LocalDate>): Set<String> {
     val today = localToday()
     val end = today.plusDays(366)
-    return events.asSequence().map { it.day }.filter { it in today..end }.map { it.toString() }.toSet()
-}
-
-internal suspend fun updateReminderDays(context: PlatformContext, events: List<AgendaEvent>) {
-    val days = reminderDates(events)
-    withContext(Dispatchers.IO) {
-        plannerLock.withLock {
-            val store = preferences(context, PLAN_STORE)
-            if (store.getStringSet("days") != days) check(store.edit().putStringSet("days", days).commit())
-        }
-    }
+    return dates.filter { it in today..end }.map { it.toString() }.toSet()
 }
 
 internal suspend fun showDueAgendaReminder(context: PlatformContext, show: () -> Boolean): Boolean =
@@ -221,7 +280,7 @@ internal suspend fun showDueAgendaReminder(context: PlatformContext, show: () ->
             val now = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
             val day = now.date.toString()
             if (now.hour in 8..21 && store.getString("sent") != day &&
-                day in store.getStringSet("days", emptySet()).orEmpty() && show()) {
+                day in store.getStringSet(REMINDER_DAYS, emptySet()).orEmpty() && show()) {
                 store.edit().putString("sent", day).commit()
             }
             true

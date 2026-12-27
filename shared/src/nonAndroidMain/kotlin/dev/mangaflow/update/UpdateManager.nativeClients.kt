@@ -54,9 +54,14 @@ actual class UpdateManager private constructor(private val context: PlatformCont
         started = true
         job = scope.launch {
             val retained = try { withContext(Dispatchers.IO) { readCheckpoint() } }
+                catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) {
                     _state.value = _state.value.copy(phase = UpdatePhase.ERROR, message = "更新下载计划未能恢复，请重新检查更新")
                     job = null
+                    // A broken local checkpoint cannot authorize a transfer or
+                    // suppress the next normal discovery check indefinitely.
+                    if (automatic && platformKind == PlatformKind.DESKTOP && updateCheckDue(_state.value.lastChecked))
+                        check(false)
                     return@launch
                 }
             if (retained != null) {
@@ -132,17 +137,23 @@ actual class UpdateManager private constructor(private val context: PlatformCont
             val previousDelta = incrementalPlan
             val previousInstaller = before.release.takeIf { before.phase == UpdatePhase.READY && previousDelta == null }
             try {
-                val route = retainedRoute?.takeIf { needsIncrementalPlan }
+                // An automatic continuation retains its original authorization.
+                // An explicit retry follows the user's latest update route.
+                val route = retainedRoute?.takeIf { needsIncrementalPlan && !manual }
                     ?: DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES)
                 val client = NetworkClient(callTimeoutMillis = 20L * 60 * 1_000, route = route)
                 taskClient = client
                 activeClient = client
                 var releaseMetadata = ""
+                var latestWithoutInstaller: String? = null
                 val release = withContext(Dispatchers.IO) {
                     val suffixes = releaseAssetSuffixes()
                     val latest = JSONObject(fetchReleaseMetadata(client, MANIFEST_URL))
                     val selected = windowsInstaller(latest, suffixes)?.let { latest to it } ?: run {
                         // Android publishes first; Windows assets may still be building for that tag.
+                        latestWithoutInstaller = latest.optString("tag_name").takeIf {
+                            it.matches(Regex("v[0-9]+[.][0-9]+[.][0-9]+"))
+                        }
                         val recent = JSONArray(fetchReleaseMetadata(client,
                             "https://api.github.com/repos/$REPOSITORY/releases?per_page=8"))
                         (0 until recent.length()).asSequence().mapNotNull { recent.optJSONObject(it) }
@@ -162,6 +173,9 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                         digest, asset.optLong("size"), 0, commit)
                 }
                 val installed = versionOrder(platformVersion(context))
+                val pendingVersion = latestWithoutInstaller?.takeIf {
+                    versionOrder(it.removePrefix("v")) > maxOf(installed, release.versionCode)
+                }
                 val known = before.release
                 if (known != null && known.versionCode > installed && known.versionCode > release.versionCode) {
                     _state.value = before.copy(message = "发布页暂未同步，已保留 ${known.versionName} 的更新")
@@ -173,7 +187,12 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                 val next = when {
                     release.versionCode <= installed -> {
                         incrementalPlan = null
-                        UpdateState(UpdatePhase.CURRENT, message = "已是最新版本", lastChecked = now)
+                        val message = when {
+                            pendingVersion != null -> "$pendingVersion 暂无可用的 Windows 安装包 · 当前可下载 v${release.versionName}"
+                            installed > release.versionCode -> "本机版本较新 · 当前可下载 v${release.versionName}"
+                            else -> "已是最新 Windows 版本 · v${release.versionName}"
+                        }
+                        UpdateState(UpdatePhase.CURRENT, message = message, lastChecked = now)
                     }
                     withContext(Dispatchers.IO) { hasCompleteInstaller(release) } -> {
                         incrementalPlan = null
@@ -213,8 +232,11 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                 }
                 prefs.edit().putLong("last_check", now).putLong("last_offered", release.versionCode).apply()
                 if (!samePackage) retainedRoute = null
+                else if (manual && needsIncrementalPlan) retainedRoute = route
                 needsIncrementalPlan = false
-                _state.value = next
+                _state.value = if (pendingVersion != null && next.phase == UpdatePhase.AVAILABLE)
+                    next.copy(message = "${next.message} · $pendingVersion 暂无 Windows 安装包")
+                else next
             } catch (cancelled: CancellationException) { throw cancelled
             } catch (failure: Exception) {
                 incrementalPlan = previousDelta
@@ -273,7 +295,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
             if (job?.isActive != true && _state.value.phase == UpdatePhase.AVAILABLE) resumeAfterCheck(release, true)
             return
         }
-        val route = try { retainedRoute ?: DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES) }
+        val route = try { DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES) }
         catch (failure: DownloadRouteException) { fail(failure.message ?: "下载线路不可用"); return }
         download(route)
     }

@@ -1,5 +1,16 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.unit.LayoutDirection
+import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -60,6 +71,24 @@ internal fun discoveryFrame(contentWidth: Dp, availableHeight: Dp, fontScale: Fl
         else -> 25.sp
     }
     return DiscoveryFrame(compact, sideIndex, height, jacket, index, gap, title)
+}
+
+/** The decoded jacket is the only colour input. Tint never participates in text layout. */
+@Composable
+internal fun Modifier.discoveryPaper(hue: Color?): Modifier {
+    val access = LocalGlassAccessibilitySettings.current
+    val allowTint = !access.increaseContrast && !access.reduceTransparency
+    val surface = MaterialTheme.colorScheme.surfaceContainerLow
+    val target = if (allowTint && hue != null) lerp(surface, hue, .14f) else surface
+    val paper = animateColorAsState(target,
+        if (allowTint && LocalMotionEnabled.current) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing)
+        else snap(), label = "discovery-paper")
+    return drawWithCache {
+        val start = paper.value
+        val stops = if (layoutDirection == LayoutDirection.Rtl) listOf(surface, start) else listOf(start, surface)
+        val fill = Brush.horizontalGradient(stops)
+        onDrawBehind { drawRect(fill) }
+    }
 }
 
 /** A section starts with its content label. Counts and actions share one baseline region. */

@@ -233,7 +233,7 @@ internal fun rememberGameAgenda(model: MangaViewModel, entries: List<TodayEntry>
     if (!galPlatformAvailable || entries.isEmpty()) return AgendaPart()
     val context = LocalMangaContext.current
     val library = model.galLibrary.value
-    val rows = library.items ?: return AgendaPart(message = "游戏库暂不可用")
+    val rows = library.items ?: return AgendaPart(message = "游戏库暂不可用", readFailed = true)
     val active = remember(entries) { entries.filter {
         it.eligible && it.game?.let { game ->
             !game.hidden && (game.favorite || game.playStatus == GalPlayStatus.WANT_TO_PLAY)
@@ -254,7 +254,7 @@ internal fun rememberGameAgenda(model: MangaViewModel, entries: List<TodayEntry>
     val owner = remember(context, library, rows, active, permissions) { Any() }
     var ticket by remember(owner) { mutableStateOf<Any?>(null) }
     var result by remember(owner) {
-        mutableStateOf(AgendaPart(checking = true, message = "正在读取本机发售记录"))
+        mutableStateOf(readingAgenda("正在读取本机发售记录"))
     }
     LaunchedEffect(owner, ticket) {
         try {
@@ -264,7 +264,7 @@ internal fun rememberGameAgenda(model: MangaViewModel, entries: List<TodayEntry>
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            result = AgendaPart(tracked = result.tracked, message = "游戏库或来源已变化，请重新核对", failed = 1)
+            result = AgendaPart(tracked = result.tracked, message = "请重新读取游戏库与发售记录", readFailed = true)
         }
     }
     val shown = result

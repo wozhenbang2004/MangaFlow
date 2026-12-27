@@ -24,21 +24,31 @@ import dev.mangaflow.storage.ReadingBackupPart
 import dev.mangaflow.ui.motion.MotionSwitchThumb
 import dev.mangaflow.ui.motion.motionPress
 
-internal fun LibraryBackupInfo.initialSelection(): Set<ReadingBackupPart> =
-    available.filterTo(mutableSetOf()) { !empty(it) && !it.scriptSource }
-
 private val ReadingBackupPart.scriptSource: Boolean get() =
     this == ReadingBackupPart.MANGA_SOURCES || this == ReadingBackupPart.ANIME_SOURCES
 
-internal fun LibraryBackupInfo.needsReview(parts: Set<ReadingBackupPart>): Boolean =
-    parts.any { empty(it) || it.scriptSource }
+// Neither counts nor a different default, warning or accent should reveal whether a
+// cross-profile store contains records. The warning is the same for every backup.
+private fun LibraryBackupInfo.discloseEmpty(part: ReadingBackupPart) = !part.includesAllProfiles && empty(part)
 
 private fun LibraryBackupInfo.describe(part: ReadingBackupPart): String = when (part) {
-    ReadingBackupPart.MANGA -> "收藏 $favorites · 历史 $history · 画面 $bookmarks · 阅读时长"
+    ReadingBackupPart.MANGA -> "全部分区 · 收藏、历史、画面、时长及阅读偏好"
     ReadingBackupPart.ANIME -> "追番 $animeEntries 部 · 播放进度与设置"
     ReadingBackupPart.NOVEL -> "书架 $novelSaved · 历史 $novelHistory · 书签 $novelBookmarks"
-    ReadingBackupPart.MANGA_SOURCES -> "$mangaSources 个源 · 替换本机脚本"
+    ReadingBackupPart.MANGA_SOURCES -> "全部分区 · 替换本机漫画源脚本"
     ReadingBackupPart.ANIME_SOURCES -> "$animeSources 个源 · 自定义参数可能需重新填写"
+}
+
+@Composable
+internal fun BackupExportPermission(
+    remote: Boolean, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit,
+) {
+    Text("备份包含漫画、追番、轻小说记录及来源脚本。漫画资料和漫画源涉及全部分区，可能包含受限分区的内容。",
+        style = MaterialTheme.typography.bodyMedium)
+    BackupChoiceRow(if (remote) "同意上传全部分区" else "同意导出全部分区",
+        if (remote) "备份为明文 JSON。有权读取远端文件的人可查看全部内容。"
+        else "备份为明文 JSON。持有文件的人可查看全部内容，请保存在私有目录。",
+        checked, caution = true, enabled = enabled, onChange = onChange)
 }
 
 @Composable
@@ -50,22 +60,23 @@ internal fun BackupRestoreChoices(
     if (review) {
         Text("将覆盖 " + selected.joinToString("、") { it.title },
             style = MaterialTheme.typography.titleSmall)
-        val empty = selected.filter { info.empty(it) }
+        val empty = selected.filter { info.discloseEmpty(it) }
         if (empty.isNotEmpty()) Text(empty.joinToString("、") { it.title } +
             " 没有作品或来源。继续会清除对应的本机记录。", color = colors.error, style = MaterialTheme.typography.bodyMedium)
         if (selected.any { it.scriptSource }) Text("来源可能含可执行脚本。仅在信任备份提供者时恢复，已有来源和私密参数可能被替换。",
             color = colors.error, style = MaterialTheme.typography.bodyMedium)
         return
     }
-    Text("仅覆盖所选项目，保留下载文件和登录状态。", color = colors.onSurfaceVariant,
+    Text("仅覆盖所选项目，保留下载文件和登录状态。涉及全部分区的项目隐藏数量，空备份也会清除所选记录。", color = colors.onSurfaceVariant,
         style = MaterialTheme.typography.bodySmall)
     if (info.unavailable.isNotEmpty()) Text("以下项目未通过校验，已跳过 " +
         info.unavailable.joinToString("、") { it.title }, style = MaterialTheme.typography.bodySmall, color = colors.error)
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         info.available.forEach { part ->
-            val empty = info.empty(part)
+            val empty = info.discloseEmpty(part)
             BackupChoiceRow(part.title, if (empty) "未收录作品或来源 · 选中后会清除本机记录" else info.describe(part),
-                checked = part in selected, caution = empty || part.scriptSource, enabled = enabled) { checked ->
+                checked = part in selected, caution = empty || part.scriptSource || part.includesAllProfiles,
+                enabled = enabled) { checked ->
                 onChange(if (checked) selected + part else selected - part)
             }
         }

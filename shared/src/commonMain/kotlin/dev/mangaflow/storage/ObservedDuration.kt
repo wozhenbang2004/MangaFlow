@@ -30,9 +30,30 @@ internal fun addObservedDuration(
         updated[key] = old + minOf(end - start, Long.MAX_VALUE - old)
         end = start
     }
-    if (updated.size <= MAX_OBSERVED_DAYS) return updated
-    return updated.keys.sortedDescending().take(MAX_OBSERVED_DAYS).associateWith { updated.getValue(it) }
+    return updated.retainedDays()
 }
+
+/** A queued session snapshot subsumes prior snapshots. Consume only the per-day
+ * increases since its last successful write, capped by the accepted total delta. */
+internal fun mergeObservedDays(
+    stored: Map<String, Long>, observed: Map<String, Long>, saved: Map<String, Long>, increment: Long,
+): Map<String, Long> {
+    if (increment <= 0L || observed.isEmpty()) return stored
+    val result = stored.toMutableMap()
+    var remaining = increment
+    for ((day, total) in observed) {
+        val delta = (total - (saved[day] ?: 0L)).coerceIn(0L, remaining)
+        if (delta == 0L) continue
+        val old = result[day] ?: 0L
+        result[day] = old + minOf(delta, Long.MAX_VALUE - old)
+        remaining -= delta
+        if (remaining == 0L) break
+    }
+    return result.retainedDays()
+}
+
+private fun Map<String, Long>.retainedDays(): Map<String, Long> =
+    if (size <= MAX_OBSERVED_DAYS) this else keys.sortedDescending().take(MAX_OBSERVED_DAYS).associateWith { getValue(it) }
 
 /** Incomplete old records contribute only to the cumulative counters. */
 internal fun readObservedDays(json: JSONObject?, total: Long): Map<String, Long> {

@@ -117,10 +117,14 @@ internal fun ApplicationOperations.clearStorageCache(
     }
 }
 
-internal fun ApplicationOperations.exportReadingBackup(library: LibraryStore): ApplicationOperationHandle<String> =
-    submit(UserOperationKeys.BACKUP, ApplicationOperationKind.BACKUP_EXPORT, "准备阅读备份") {
+internal fun ApplicationOperations.exportReadingBackup(
+    library: LibraryStore, allProfilesConfirmed: Boolean,
+): ApplicationOperationHandle<String> {
+    require(allProfilesConfirmed)
+    return submit(UserOperationKeys.BACKUP, ApplicationOperationKind.BACKUP_EXPORT, "准备阅读备份") {
         library.exportBackup()
     }
+}
 
 internal fun ApplicationOperations.inspectReadingBackup(
     context: PlatformContext, library: LibraryStore, uri: String,
@@ -134,9 +138,10 @@ internal fun ApplicationOperations.inspectReadingBackup(
 }
 
 internal fun ApplicationOperations.restoreReadingBackup(
-    library: LibraryStore, payload: String, selected: Set<ReadingBackupPart>,
+    library: LibraryStore, payload: String, selected: Set<ReadingBackupPart>, allProfilesConfirmed: Boolean,
 ): ApplicationOperationHandle<String> {
     val accepted = selected.toSet()
+    require(accepted.isNotEmpty() && (allProfilesConfirmed || accepted.none { it.includesAllProfiles }))
     return submit(UserOperationKeys.BACKUP, ApplicationOperationKind.BACKUP_RESTORE,
         "恢复阅读记录") { library.restoreBackup(payload, accepted) }
 }
@@ -145,8 +150,9 @@ internal fun ApplicationOperations.restoreReadingBackup(
 internal fun ApplicationOperations.webDav(
     library: LibraryStore, store: WebDavBackupStore,
     action: String, draft: WebDavOperationDraft?, route: DownloadRouteSnapshot,
-    replaceRemote: Boolean = false,
+    replaceRemote: Boolean, allProfilesConfirmed: Boolean,
 ): ApplicationOperationHandle<InspectedReadingBackup?> {
+    require(action != "upload" || allProfilesConfirmed)
     val kind = when (action) {
         "upload" -> ApplicationOperationKind.WEBDAV_UPLOAD
         "download" -> ApplicationOperationKind.WEBDAV_READ

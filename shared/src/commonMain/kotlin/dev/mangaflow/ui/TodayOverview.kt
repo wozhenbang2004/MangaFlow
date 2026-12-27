@@ -4,6 +4,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Close
+import dev.mangaflow.data.hexString
+import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.sha256
+import dev.mangaflow.platform.storage.preferences
+import dev.mangaflow.ui.platform.localToday
 import dev.mangaflow.ui.motion.MotionIconButton
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -35,42 +41,80 @@ private data class Overview(
     val recent: List<TodayEntry>,
     val updates: List<TodayEntry>,
     val suggestions: List<TodayPick>,
+    val muteKeys: Map<String, String>,
 )
 
-private suspend fun overview(entries: List<TodayEntry>): Overview {
+private suspend fun overview(entries: List<TodayEntry>, skipped: Set<String>): Overview {
     val available = entries.filter { it.eligible && it.recommendable }
     val ongoing = available.filter { it.lastAt > 0 && (it.resume || it.kind == TodayKind.GAME) }
-    val suggestions = todayPicks(entries)
-    val lead = ongoing.firstOrNull() ?: suggestions.firstOrNull()?.entry ?: available.firstOrNull()
+    val ranked = todayPicks(entries)
+    val keys = ranked.associate { it.entry.key to sha256(it.entry.key.encodeToByteArray()).hexString() }
+    val suggestions = ranked.filterNot { keys[it.entry.key].orEmpty() in skipped }
+    val lead = ongoing.firstOrNull() ?: suggestions.firstOrNull()?.entry ?: available.firstOrNull {
+        it.lastAt > 0L && it.key !in keys
+    }
     val recent = ongoing.drop(1).take(4)
     val used = recent.mapTo(mutableSetOf()) { it.key }
     if (lead != null) used += lead.key
     val updates = available.filter { it.updated && it.key !in used }.sortedByDescending { it.updatedAt }.take(6)
     updates.forEach { used += it.key }
-    return Overview(lead, recent, updates, suggestions.filterNot { it.entry.key in used }.take(36))
+    return Overview(lead, recent, updates, suggestions.filterNot { it.entry.key in used }.take(36), keys)
 }
 
 @Composable
 internal fun TodayOverview(
-    entries: List<TodayEntry>, position: LazyGridState, wide: Boolean,
+    entries: List<TodayEntry>, liveRows: Map<String, TodayEntry>, position: LazyGridState, wide: Boolean,
     loading: Boolean, open: (TodayEntry) -> Unit, onAll: () -> Unit,
     findTitle: (TodayEntry) -> Unit, relay: @Composable () -> Unit,
     agenda: TodayAgenda, onAgenda: () -> Unit, openEvent: (AgendaEvent) -> Unit,
     downloads: Map<TodayKind, Int>, onDownloads: (TodayKind) -> Unit,
 ) {
-    val state = remember(entries, agenda.today) { mutableStateOf<Overview?>(null) }
-    LaunchedEffect(state) { state.value = withContext(Dispatchers.Default) { overview(entries) } }
-    val panel = state.value ?: return
+    val context = LocalMangaContext.current
+    val day = agenda.today.toString()
+    val prefs = remember(context) { preferences(context, "today_recommendations") }
+    var skipped by remember(prefs, day) {
+        mutableStateOf(if (prefs.getString("date", null) == day) prefs.getStringSet("skip").orEmpty().toSet()
+            else emptySet())
+    }
+    fun skip(ids: Set<String>) {
+        if (day != localToday().toString()) return
+        skipped = ids
+        // Keep one day of opaque identifiers on this device. Never change the library or its progress.
+        prefs.edit().putString("date", day).putStringSet("skip", ids).apply()
+    }
+    val state = remember(day) { mutableStateOf<Overview?>(null) }
+    var revision by remember(state) { mutableIntStateOf(0) }
+    LaunchedEffect(state, entries, revision) {
+        val initial = skipped
+        state.value = withContext(Dispatchers.Default) { overview(entries, initial) }
+    }
+    val calculated = state.value ?: return
+    // A slower section joining should not blank the already rendered home page.
+    // Immediately discard rows that became hidden or whose checkpoint changed.
+    val panel = remember(liveRows, calculated) {
+        fun stillVisible(work: TodayEntry) = liveRows[work.key] == work
+        if (calculated.lead?.let(::stillVisible) != false && calculated.recent.all(::stillVisible) &&
+            calculated.updates.all(::stillVisible) && calculated.suggestions.all { stillVisible(it.entry) })
+            calculated else null
+    } ?: return
     val lead = panel.lead
     val due = agenda.events
     val preview = remember(due, wide) {
         due.asSequence().distinctBy { it.owner }.take(if (wide) 4 else 3).associateBy { it.owner }
     }
     val updates = panel.updates.filterNot { it.key in preview }
-    val pool = panel.suggestions.filterNot { it.entry.key in preview }
+    val pool = remember(panel, skipped, preview) {
+        panel.suggestions.filterNot { it.entry.key in preview || panel.muteKeys[it.entry.key].orEmpty() in skipped }
+    }
+    val canRestore = panel.muteKeys.values.any { it in skipped }
+    val restore: () -> Unit = {
+        skip(emptySet())
+        revision++
+    }
     val batch = if (wide) 6 else 4
-    var offset by remember(pool) { mutableIntStateOf(0) }
+    var offset by remember(panel) { mutableIntStateOf(0) }
     val shown = if (pool.size <= batch) pool else List(batch) { pool[(offset + it) % pool.size] }
+    val lastOpened = remember(entries) { entries.asSequence().filter { it.lastAt > 0L }.take(6).toList() }
     TodayGrid(wide, position) {
         if (lead != null) item("lead", span = { GridItemSpan(maxLineSpan) }) { TodayLead(lead, wide, open, findTitle) }
         if (due.isNotEmpty()) {
@@ -97,9 +141,16 @@ internal fun TodayOverview(
         }
         if (lead == null) {
             item("relay", span = { GridItemSpan(maxLineSpan) }) { relay() }
-            if (entries.isNotEmpty()) {
+            if (canRestore) item("restore", span = { GridItemSpan(maxLineSpan) }) {
+                MotionTextButton(onClick = restore) { Text("恢复今天略过的推荐") }
+            }
+            if (lastOpened.isNotEmpty()) {
                 section("最近打开", onAll)
-                items(entries.take(6), key = { it.key }) { TodayLine(it, null, open, findTitle) }
+                items(lastOpened, key = { it.key }) { TodayLine(it, null, open, findTitle) }
+            } else if (entries.isNotEmpty()) item("library", span = { GridItemSpan(maxLineSpan) }) {
+                MotionTextButton(onClick = onAll, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text("查看全部收藏与历史")
+                }
             } else if (!loading) item("empty", span = { GridItemSpan(maxLineSpan) }) {
                 TodayEmpty("还没有收藏或进度", "收藏一部作品，或从任一专区开始阅读、观看或游玩。")
             }
@@ -122,8 +173,14 @@ internal fun TodayOverview(
             if (pool.size <= batch) section("为你推荐")
             else section("为你推荐", { offset = (offset + batch) % pool.size }, "换一批")
             items(shown, key = { "suggest:" + it.entry.key }, contentType = { "work" }) {
-                TodayLine(it.entry, it.reason, open, findTitle)
+                val id = panel.muteKeys[it.entry.key]
+                TodayLine(it.entry, it.reason, open, findTitle, skip = if (id == null) null else ({
+                    skip((skipped + id).toList().takeLast(128).toSet())
+                }))
             }
+        }
+        if (canRestore) item("restore", span = { GridItemSpan(maxLineSpan) }) {
+            MotionTextButton(onClick = restore, modifier = Modifier.fillMaxWidth()) { Text("恢复今天略过的推荐") }
         }
         if (panel.recent.isEmpty()) item("all", span = { GridItemSpan(maxLineSpan) }) {
             MotionTextButton(onClick = onAll, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
@@ -247,7 +304,7 @@ private fun TodayLead(entry: TodayEntry, wide: Boolean, open: (TodayEntry) -> Un
 
 @Composable
 internal fun TodayLine(entry: TodayEntry, reason: String?, open: (TodayEntry) -> Unit,
-    findTitle: ((TodayEntry) -> Unit)? = null) {
+    findTitle: ((TodayEntry) -> Unit)? = null, skip: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     val detail = when {
         !entry.eligible -> entry.action
@@ -270,6 +327,10 @@ internal fun TodayLine(entry: TodayEntry, reason: String?, open: (TodayEntry) ->
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (skip != null) MotionIconButton(onClick = skip, modifier = Modifier.size(44.dp),
+            tooltip = "今天不再推荐这部作品") {
+            Icon(Icons.Outlined.Close, "今天不再推荐这部作品", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
         }
     }
 }

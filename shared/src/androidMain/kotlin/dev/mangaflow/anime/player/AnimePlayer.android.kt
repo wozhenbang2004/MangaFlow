@@ -1931,6 +1931,7 @@ internal class AndroidAnimePlayer(
             mutableState.value = state.value.copy(preparedVideoRetainedBytes = 0L)
         }
         val now = SystemClock.elapsedRealtime()
+        val observedAt = wallTimeMillis()
         val nativePosition = exo.currentPosition.takeIf { it >= 0L }
         val position = nativePosition ?: state.value.positionMs
         val outputFrames = outputFrameReleases.get()
@@ -1988,7 +1989,7 @@ internal class AndroidAnimePlayer(
                 else previous.completedReplayTimeline,
                 durationMs = exo.duration.takeIf { it != C.TIME_UNSET && it >= 0 } ?: -1L,
                 bufferedMs = exo.bufferedPosition.takeIf { it != C.TIME_UNSET && it >= 0 } ?: -1L,
-                bufferMetrics = loadControls[exo]?.metrics(wallTimeMillis(), exo.isLoading, exo.playbackParameters.speed),
+                bufferMetrics = loadControls[exo]?.metrics(observedAt, exo.isLoading, exo.playbackParameters.speed),
                 speed = exo.playbackParameters.speed,
                 volume = exo.volume.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: previous.volume,
                 isBuffering = exo.playbackState == Player.STATE_BUFFERING,
@@ -2008,8 +2009,7 @@ internal class AndroidAnimePlayer(
                 droppedFrames = counters?.droppedBufferCount?.toLong(),
                 frameMetrics = frameMetrics,
                 videoDecoder = videoDecoders[exo],
-                visibleWatchMillis = if (watchDelta > 0L) (previous.visibleWatchMillis ?: 0L) + watchDelta
-                    else previous.visibleWatchMillis,
+                visibleWatch = AnimeVisibleWatch.advance(previous.visibleWatch, watchDelta, now, observedAt),
                 videoEnhancement = previous.videoEnhancement.let { last ->
                     val enhancement = if (enhancementActive) last else last.withoutLiveSample()
                     if (enhancement.phase in setOf(AnimeVideoEnhancementPhase.OFF,

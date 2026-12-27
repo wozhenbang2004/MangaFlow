@@ -25,6 +25,7 @@ internal data class FootprintPeriod(
     val leaders: List<FootprintBook>,
     val byKind: Map<TodayKind, Long>,
     val visits: Map<TodayKind, FootprintVisits>,
+    val daily: Map<LocalDate, Long>,
 ) {
     val visitCount get() = visits.values.sumOf { it.count }
 }
@@ -69,7 +70,7 @@ private class PeriodBuilder {
             prior = day
         }
         val leaders = books.values.sortedByDescending { it.duration }.take(3)
-        return FootprintPeriod(duration, dates.size, longest, peak, books.size, leaders, kinds.toMap(), visits.toMap())
+        return FootprintPeriod(duration, dates.size, longest, peak, books.size, leaders, kinds.toMap(), visits.toMap(), dates.toMap())
     }
 }
 
@@ -81,6 +82,38 @@ private class YearBuilder {
         action(all)
         action(months[day.monthNumber - 1])
     }
+}
+
+private fun TodayEntry.observed(novelDays: Map<String, Map<String, Long>>): Map<String, Long> = when {
+    anime != null -> anime.visibleWatchDays
+    game != null -> game.playDays
+    novel != null && resume -> novelDays[novel.key.homeResumeKey()].orEmpty()
+    else -> emptyMap()
+}
+
+// A day needs only one key per work, not an eagerly materialized second library per date.
+internal suspend fun footprintDay(
+    entries: List<TodayEntry>, activity: List<ReadingActivity>, day: LocalDate,
+    novelDays: Map<String, Map<String, Long>>,
+): FootprintPeriod = withContext(Dispatchers.Default) {
+    val visible = mutableMapOf<Pair<String, String>, TodayEntry>()
+    val result = PeriodBuilder()
+    val key = day.toString()
+    val now = wallTimeMillis()
+    val zone = TimeZone.currentSystemDefault()
+    for ((index, entry) in entries.withIndex()) {
+        if (index % 64 == 0) currentCoroutineContext().ensureActive()
+        entry.manga?.let { visible[it.sourceId to it.id] = entry }
+        entry.observed(novelDays)[key]?.takeIf { it > 0L }?.let { result.read(entry, day, it) }
+        if (entry.lastAt in 1L..now && Instant.fromEpochMilliseconds(entry.lastAt).toLocalDateTime(zone).date == day)
+            result.visit(entry)
+    }
+    for (record in activity) {
+        currentCoroutineContext().ensureActive()
+        val entry = visible[record.manga.sourceId to record.manga.id] ?: continue
+        record.days[key]?.takeIf { it > 0L }?.let { result.read(entry, day, it) }
+    }
+    result.finish()
 }
 
 /**
@@ -116,9 +149,7 @@ internal suspend fun footprintArchive(
     for ((index, entry) in entries.withIndex()) {
         if (index % 64 == 0) currentCoroutineContext().ensureActive()
         entry.manga?.let { visible[it.sourceId to it.id] = entry }
-        entry.anime?.let { recordDays(entry, it.visibleWatchDays) }
-        entry.game?.let { recordDays(entry, it.playDays) }
-        entry.novel?.takeIf { entry.resume }?.let { recordDays(entry, novelDays[it.key.homeResumeKey()].orEmpty()) }
+        recordDays(entry, entry.observed(novelDays))
         if (entry.kind == TodayKind.ANIME || entry.kind == TodayKind.GAME) addTotal(entry.kind, entry.durationMillis)
         if (entry.lastAt !in 1L..now) continue
         val date = Instant.fromEpochMilliseconds(entry.lastAt).toLocalDateTime(zone).date

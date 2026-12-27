@@ -110,8 +110,9 @@ private suspend fun AnimeMetadataRepository.scheduleDirectory(
     } else cachedDetail(reference)?.takeIf {
         it.subject.canonicalBangumiId() == reference.canonicalBangumiId()
     }?.episodes
-} catch (_: Exception) {
+} catch (failure: Exception) {
     currentCoroutineContext().ensureActive()
+    if (!online) throw failure
     null
 }
 
@@ -196,7 +197,7 @@ internal fun rememberAnimeAgenda(model: MangaViewModel, entries: List<TodayEntry
     var retry by remember(context, model, active, today) { mutableStateOf(emptySet<String>()) }
     var canCheck by remember(context, model, active, today) { mutableStateOf(false) }
     var result by remember(context, model, active, today) {
-        mutableStateOf(AgendaPart(tracked = active.size, checking = true, message = "正在读取本机目录"))
+        mutableStateOf(readingAgenda("正在读取本机目录", active.size))
     }
     LaunchedEffect(context, model, active, today, request) {
         try {
@@ -210,7 +211,7 @@ internal fun rememberAnimeAgenda(model: MangaViewModel, entries: List<TodayEntry
             throw cancelled
         } catch (_: Exception) {
             canCheck = true
-            result = result.copy(checking = false, failed = active.size, message = "暂时无法读取排期，请稍后重试")
+            result = result.copy(checking = false, reading = false, readFailed = true, message = "暂时无法读取本机排期，请重试")
         }
     }
     return result.copy(refresh = if (!canCheck) null else ({

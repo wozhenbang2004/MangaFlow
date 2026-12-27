@@ -104,7 +104,8 @@ internal fun TodayHub(
     val groups = remember(entries) { entries.filter { it.eligible }.groupBy { it.kind } }
     val shown = page
     val agenda = if (shown == TodayPage.NOW || shown == TodayPage.AGENDA)
-        rememberTodayAgenda(model, entries, groups, fullCalendar = shown == TodayPage.AGENDA) else null
+        rememberTodayAgenda(model, entries, groups, fullCalendar = shown == TodayPage.AGENDA,
+            unavailable = catalog.unavailable) else null
     val latestAgenda by rememberUpdatedState(agenda)
     val downloads = if (page == TodayPage.NOW) rememberTodayDownloads(model, groups, animeSources) else emptyMap()
     val latestDownloads by rememberUpdatedState(downloads)
@@ -267,7 +268,7 @@ internal fun TodayHub(
                     }
                 }
                 when (shown) {
-                    TodayPage.NOW -> TodayOverview(entries, todayPosition, wide, loading, open,
+                    TodayPage.NOW -> TodayOverview(entries, liveRows, todayPosition, wide, loading, open,
                         onAll = { navigate(TodayPage.WORKS) }, findTitle = { selected ->
                             val title = current[selected.key]?.takeIf { it.title == selected.title }?.title
                             if (!title.isNullOrBlank() && pending == null && accepting()) {
@@ -290,6 +291,14 @@ internal fun TodayHub(
                         TodayFootprint(model, entries, Modifier.fillMaxWidth(), open)
                     }
                     TodayPage.WORKS -> {
+                        val tabs = remember(kinds) { listOf("全部") + kinds.map { it.label } }
+                        val kind = kinds.getOrNull(scope - 1)
+                        val selectScope: (Int) -> Unit = { next ->
+                            if (active && accepting() && scope != next) {
+                                if (search?.kinds?.size == 1) request = null
+                                scope = next
+                            }
+                        }
                         Spacer(Modifier.height(6.dp))
                         Row(Modifier.fillMaxWidth().padding(horizontal = gutter),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -298,13 +307,28 @@ internal fun TodayHub(
                                 query = it.take(160)
                             }, if (wide) "搜本机收藏与历史 · 书名、作者、拼音" else "搜本机作品",
                                 requester, Modifier.weight(1f), active = active)
+                            if (short) Box {
+                                var expanded by remember { mutableStateOf(false) }
+                                MotionTextButton(onClick = { expanded = !expanded }, enabled = active,
+                                    modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = "搜索范围，当前" + tabs[scope] },
+                                    contentPadding = PaddingValues(horizontal = 6.dp)) {
+                                    Text(tabs[scope], maxLines = 1)
+                                }
+                                AnchoredActionMenu(expanded && active, tabs.mapIndexed { index, label ->
+                                    ActionMenuEntry(label, selected = index == scope) { selectScope(index) }
+                                }, { expanded = false }, backdrop)
+                            }
+                            val buttonWidth = if (wide) 120.dp else 84.dp
                             if (online == null) {
                                 MotionButton(onClick = submit, enabled = active && query.trim().length in 1..120,
-                                    contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.widthIn(min = 84.dp).heightIn(min = 44.dp)) {
-                                    Text("联网搜")
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.width(buttonWidth).heightIn(min = 44.dp).semantics {
+                                        contentDescription = "联网搜索" + (kind?.label ?: "全部专区")
+                                    }) {
+                                    Text(if (wide) "联网搜 · " + tabs[scope] else "联网搜", maxLines = 1)
                                 }
                             } else MotionTextButton(onClick = { request = null }, enabled = active,
-                                modifier = Modifier.widthIn(min = 84.dp).heightIn(min = 44.dp)) { Text("仅本机") }
+                                modifier = Modifier.width(buttonWidth).heightIn(min = 44.dp)) { Text("仅本机", maxLines = 1) }
                         }
                         LaunchedEffect(focusTicket) {
                             if (focusTicket != 0 && pending == null && accepting()) {
@@ -316,17 +340,11 @@ internal fun TodayHub(
                         val terms = remember(query) { readingTerms(query) }
                         val matches = rememberReadingMatches(entries, terms, keepPrevious = false) { it.terms }
                         val results = matches.orEmpty()
-                        val tabs = remember(kinds) { listOf("全部") + kinds.map { it.label } }
-                        val kind = kinds.getOrNull(scope - 1)
                         val filtered = remember(results, kind) {
                             if (kind == null) results else results.filter { it.kind == kind }
                         }
-                        if (!short || scope != 0 || online != null) CollectionTabs(tabs, scope, {
-                            if (scope != it) {
-                                if (search?.kinds?.size == 1) request = null
-                                scope = it
-                            }
-                        }, Modifier.fillMaxWidth().padding(horizontal = gutter), enabled = active)
+                        if (!short) CollectionTabs(tabs, scope, selectScope,
+                            Modifier.fillMaxWidth().padding(horizontal = gutter), enabled = active)
                         if (query.trim().length > 120) Text("联网查询最多 120 字", Modifier.padding(horizontal = gutter),
                             style = MaterialTheme.typography.bodySmall, color = colors.error)
                         WorkCenter(model, filtered, entries, workPosition, wide, loading || matches == null,

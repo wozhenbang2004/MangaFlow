@@ -9,6 +9,7 @@ import dev.mangaflow.anime.player.AnimePlayerCapability
 import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.anime.player.AnimePlayerRequest
 import dev.mangaflow.anime.player.AnimePlayerState
+import dev.mangaflow.anime.player.AnimeVisibleWatch
 import dev.mangaflow.anime.player.AnimeNativeVideoStatistics
 import dev.mangaflow.anime.player.AnimePlayerOptions
 import dev.mangaflow.anime.player.AnimePreparedVideoRequest
@@ -537,6 +538,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         var standbyAddressScheduled: Boolean = false,
     ) {
         var originalFallbackRequest: Long? = null
+        var queuedWatch: AnimeVisibleWatch? = null
+        var writingWatch = false
         val sustainedHealth = SustainedLineWatch()
         val failedNextAddresses = mutableListOf<NextAddressFailure>()
         fun interruptHealthObservation() {
@@ -7754,16 +7757,31 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun checkpointWatchTime(owner: ActivePlayback, snapshot: AnimePlayerState, force: Boolean) {
         if (owner.asset.sourceId == LOCAL_VIDEO_SOURCE) return
-        val observed = snapshot.visibleWatchMillis ?: return
-        if (!belongsTo(owner, snapshot) || library.state.value.readUnavailable) return
-        val elapsed = observed - owner.requestedWatchMillis
+        val observed = snapshot.visibleWatch ?: return
+        val current = library.state.value
+        if (!belongsTo(owner, snapshot) || current.readUnavailable || current.restoreEpoch != owner.libraryEpoch ||
+            current.clearedHistoryAt[owner.watchTime.subjectId] != owner.watchTime.clearedAt) return
+        val elapsed = observed.millis - owner.requestedWatchMillis
         if (elapsed <= 0L || !force && elapsed < ANIME_WATCH_CHECKPOINT_MS) return
-        owner.requestedWatchMillis = observed
+        owner.requestedWatchMillis = observed.millis
+        // One writer per session. If a pause and a handoff race a slow save, keep
+        // the newest cumulative observation, including all of its earlier days.
+        owner.queuedWatch = observed
+        if (owner.writingWatch) return
+        owner.writingWatch = true
         scope.launch {
-            try { library.recordVisibleWatchTime(owner.watchTime, observed) }
-            catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) {
-                if (active?.detail?.subject?.id == owner.detail.subject.id) notice("观看时长暂未保存。")
+            try {
+                while (true) {
+                    val sample = owner.queuedWatch ?: break
+                    owner.queuedWatch = null
+                    try { library.recordVisibleWatchTime(owner.watchTime, sample) }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (_: Exception) {
+                        if (active === owner && owner.queuedWatch == null) notice("观看时长暂未保存。")
+                    }
+                }
+            } finally {
+                owner.writingWatch = false
             }
         }
     }

@@ -15,6 +15,7 @@ import dev.mangaflow.MangaViewModel
 import dev.mangaflow.anime.ui.AnimePoster
 import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.galgame.GalOnlineThumb
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.novel.NovelCover
@@ -142,16 +143,33 @@ private class OnlineSection(val kind: TodayKind) {
             }
             // Changing settings may revoke a source mid-request. Drop the old
             // results and require another tap before sending a term elsewhere.
+            val connection = ExperiencePolicyStore.get(context).usage
+                .map { it.resources.networkAvailable == false }.distinctUntilChanged()
             var started = false
-            combine(routing.state, availability) { _, _ -> sources.all { it.current() } }
-                .distinctUntilChanged().flowOn(Dispatchers.IO).collectLatest { valid ->
-                    val first = !started
-                    started = true
-                    if (first && valid) fetch(sources) else {
+            var revoked = false
+            var interrupted = false
+            combine(routing.state, availability, connection) { _, _, offline ->
+                sources.all { it.current() } to offline
+            }.distinctUntilChanged().flowOn(Dispatchers.IO).collectLatest { (valid, offline) ->
+                // collectLatest cancels pending transfers first. Keep successful visible rows,
+                // but never send a previous term again just because connectivity came back.
+                if (!valid) revoked = true
+                when {
+                    revoked -> {
                         successful.clear()
                         group = OnlineGroup(kind, emptyList(), false, "来源或线路已变化，请重新搜索")
                     }
+                    offline && (group.loading || interrupted) -> {
+                        interrupted = true
+                        group = group.copy(loading = false, error = "网络已断开，可先查看本机内容")
+                    }
+                    interrupted -> group = group.copy(error = "联网后点重试可补齐结果")
+                    !started -> {
+                        started = true
+                        fetch(sources)
+                    }
                 }
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

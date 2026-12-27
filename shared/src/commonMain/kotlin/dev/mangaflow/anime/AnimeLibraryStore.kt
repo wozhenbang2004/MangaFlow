@@ -3,6 +3,8 @@ package dev.mangaflow.anime
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.anime.player.AnimeVideoEnhancementMode
+import dev.mangaflow.anime.player.AnimeVisibleWatch
+import dev.mangaflow.storage.mergeObservedDays
 import dev.mangaflow.anime.cloud.CloudPreference
 import dev.mangaflow.sync.LanLibrarySnapshot
 import dev.mangaflow.sync.LanReadingBook
@@ -42,6 +44,7 @@ internal data class AnimeUndo(
 internal class AnimeWatchTimeCursor(val subjectId: String, val restoreEpoch: Long, val clearedAt: Long?) {
     // Advanced only by the atomic library writer, after a successful disk write.
     var savedThroughMillis = 0L
+    var savedDays: Map<String, Long> = emptyMap()
 }
 
 internal data class AnimeLibraryState(
@@ -231,22 +234,24 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         }
     }
 
-    suspend fun recordVisibleWatchTime(cursor: AnimeWatchTimeCursor, observedThroughMillis: Long) {
+    suspend fun recordVisibleWatchTime(cursor: AnimeWatchTimeCursor, observed: AnimeVisibleWatch) {
         awaitLoaded()
         writer.withLock {
             val before = mutableState.value
             if (before.readUnavailable || before.restoreEpoch != cursor.restoreEpoch ||
                 before.clearedHistoryAt[cursor.subjectId] != cursor.clearedAt ||
-                observedThroughMillis <= cursor.savedThroughMillis) return@withLock
+                observed.millis <= cursor.savedThroughMillis) return@withLock
             val entry = before.entries[cursor.subjectId] ?: return@withLock
-            val elapsed = observedThroughMillis - cursor.savedThroughMillis
+            val elapsed = observed.millis - cursor.savedThroughMillis
             val increment = minOf(elapsed, Long.MAX_VALUE - entry.visibleWatchMillis)
-            val updated = entry.copy(visibleWatchMillis = entry.visibleWatchMillis + increment,
-                visibleWatchDays = dev.mangaflow.storage.addObservedDuration(entry.visibleWatchDays, increment))
             // Disk publication and cursor consumption must not separate on cancellation.
-            withContext(NonCancellable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                val days = observed.days()
+                val updated = entry.copy(visibleWatchMillis = entry.visibleWatchMillis + increment,
+                    visibleWatchDays = mergeObservedDays(entry.visibleWatchDays, days, cursor.savedDays, increment))
                 persist(before.copy(entries = before.entries + (cursor.subjectId to updated)))
-                cursor.savedThroughMillis = observedThroughMillis
+                cursor.savedThroughMillis = observed.millis
+                cursor.savedDays = days
             }
         }
     }

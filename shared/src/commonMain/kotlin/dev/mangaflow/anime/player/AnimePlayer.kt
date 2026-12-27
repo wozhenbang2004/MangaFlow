@@ -8,6 +8,7 @@ import dev.mangaflow.anime.AnimePlaybackAsset
 import dev.mangaflow.enhancement.engine.EngineModel
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.sha256
+import dev.mangaflow.storage.addObservedDuration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -282,6 +283,35 @@ data class AnimePlayerOptions(
     }
 }
 
+/** Immutable cumulative sample. StateFlow may conflate intermediate samples, so the
+ * current one must also account for every earlier fragment of this session. */
+class AnimeVisibleWatch private constructor(
+    internal val millis: Long,
+    private val tick: Long,
+    private val endedAt: Long,
+    private val previousMillis: Long,
+    private val previousDays: Map<String, Long>,
+) {
+    internal fun days(): Map<String, Long> =
+        addObservedDuration(previousDays, millis - previousMillis, endedAt)
+
+    internal companion object {
+        fun advance(before: AnimeVisibleWatch?, delta: Long, tick: Long, endedAt: Long): AnimeVisibleWatch? {
+            if (delta <= 0L) return before
+            if (before == null) return AnimeVisibleWatch(delta, tick, endedAt, 0L, emptyMap())
+            val elapsed = before.millis + delta
+            // Steady playback does no calendar lookup or collection allocation. Use a
+            // consistent wall-clock origin despite rounding between the two clocks.
+            val expectedEnd = before.endedAt + delta
+            if (tick - before.tick == delta && endedAt - expectedEnd in -2L..2L)
+                return AnimeVisibleWatch(elapsed, tick, expectedEnd, before.previousMillis, before.previousDays)
+            // A stall, seek, pause or clock change closes the old interval at its own
+            // last output sample, even if the next sample is on a different day.
+            return AnimeVisibleWatch(elapsed, tick, endedAt, before.millis, before.days())
+        }
+    }
+}
+
 data class AnimePlayerState(
     val sessionGeneration: Long = 0L,
     /** Seek invalidates prepared frames and measurements without changing the saved episode identity. */
@@ -340,8 +370,7 @@ data class AnimePlayerState(
     val bufferMetrics: AnimeBufferMetrics? = null,
     /** Measured bounds of the playback surface in pixels, including any letterboxing. */
     val playbackViewportSize: IntSize? = null,
-    /** Cumulative elapsed visible video playback in this session; null without native observations. */
-    val visibleWatchMillis: Long? = null,
+    internal val visibleWatch: AnimeVisibleWatch? = null,
     /** Cumulative upstream bytes for this online media session. Local cache hits are excluded. */
     val receivedNetworkBytes: Long? = null,
     /** Policy actually sent to this session, independent of optional diagnostics and render receipts. */
@@ -357,6 +386,8 @@ data class AnimePlayerState(
     /** Requested positions paint immediately. Checkpoints wait for the native command. */
     internal val awaitingSeek: Boolean = false,
 ) {
+    /** Cumulative elapsed visible video playback in this session; null without native observations. */
+    val visibleWatchMillis: Long? get() = visibleWatch?.millis
     val ended: Boolean get() = phase == AnimePlayerPhase.ENDED
     val isPlaying: Boolean get() = phase == AnimePlayerPhase.READY && playWhenReady && !isBuffering
     val bufferedAheadMs: Long get() = if (bufferedMs < 0) -1L else (bufferedMs - positionMs).coerceAtLeast(0L)
@@ -492,7 +523,7 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
             videoEnhancement = AnimeVideoEnhancementState(options.videoEnhancement,
                 if (options.videoEnhancement == AnimeVideoEnhancementMode.OFF) AnimeVideoEnhancementPhase.OFF
                 else AnimeVideoEnhancementPhase.WAITING),
-            visibleWatchMillis = previous.visibleWatchMillis.takeIf { sameSession },
+            visibleWatch = previous.visibleWatch.takeIf { sameSession },
             completedReplayTimeline = previous.completedReplayTimeline.takeIf { sameSession },
             lastUserSeekPositionMs = previous.lastUserSeekPositionMs.takeIf { sameSession },
         )

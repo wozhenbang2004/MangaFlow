@@ -30,6 +30,7 @@ import coil3.request.crossfade
 import dev.mangaflow.experience.sourceNetwork
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
+import dev.mangaflow.ui.platform.softwareBitmap
 import dev.mangaflow.ui.MediaCoverFallback
 import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.MediaCoverRetry
@@ -66,15 +67,20 @@ internal fun NovelCover(
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
     miniature: Boolean = false,
     canRetry: Boolean = false,
+    onJacket: ((coil3.Image) -> Unit)? = null,
 ) {
     var retry by remember(book.key, book.cover) { mutableIntStateOf(0) }
-    val image = rememberNovelCoverRequest(book, refresh = retry > 0)
+    val image = rememberNovelCoverRequest(book, refresh = retry > 0, sample = onJacket != null)
     Box(modifier.clipToBounds().background(containerColor.copy(alpha = 1f)), contentAlignment = Alignment.Center) {
         if (image == null) MissingNovelCover(book, miniature)
         else key(book.key, image, retry) {
             var status by remember { mutableStateOf(CoverStatus.LOADING) }
             AsyncImage(model = image, contentDescription = null, modifier = Modifier.fillMaxSize(),
-                contentScale = contentScale, onState = { status = it.coverStatus() })
+                contentScale = contentScale, onState = { state ->
+                    status = state.coverStatus()
+                    if (status == CoverStatus.READY && state is AsyncImagePainter.State.Success)
+                        onJacket?.invoke(state.result.image)
+                })
             when (status) {
                 CoverStatus.LOADING -> MediaCoverLoading()
                 CoverStatus.FAILED -> MissingNovelCover(book, miniature,
@@ -114,14 +120,14 @@ internal fun rememberNovelDetailCover(book: NovelBook): @Composable (Modifier) -
 @Composable
 private fun rememberNovelCoverRequest(
     book: NovelBook, animate: Boolean = LocalMotionEnabled.current, detailWidth: Int? = null,
-    refresh: Boolean = false,
+    refresh: Boolean = false, sample: Boolean = false,
 ): ImageRequest? {
     val context = LocalMangaContext.current
     val url = remember(book.sourceId, book.cover) { novelCoverUrl(book) }
     val origin = remember(book.sourceId, book.url, url) {
         if (url?.startsWith("https://") == true) novelCoverOrigin(book) else null
     }
-    return remember(context, book.key, origin, url, animate, detailWidth, refresh) {
+    return remember(context, book.key, origin, url, animate, detailWidth, refresh, sample) {
         url?.let { address ->
             val cacheKey = "novel-cover:${novelResultKey(book)}:$address"
             ImageRequest.Builder(imagePlatformContext(context)).data(address).sourceNetwork(novelRouteId(book.sourceId))
@@ -133,6 +139,7 @@ private fun rememberNovelCoverRequest(
                         memoryCachePolicy(CachePolicy.WRITE_ONLY)
                         diskCachePolicy(CachePolicy.WRITE_ONLY)
                     } else placeholderMemoryCacheKey(cacheKey)
+                    if (sample) softwareBitmap()
                     if (detailWidth != null) size(detailWidth, detailWidth * 3 / 2)
                     if (address.startsWith("https://")) {
                         httpHeaders(NetworkHeaders.Builder().apply {

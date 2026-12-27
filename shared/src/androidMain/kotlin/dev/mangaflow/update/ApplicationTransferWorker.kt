@@ -25,12 +25,14 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import dev.mangaflow.net.DownloadProxyEndpoint
 import dev.mangaflow.net.DownloadProxyType
+import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRouteMode
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.checked
 import dev.mangaflow.reader.panels.PanelRuntimeId
 import dev.mangaflow.reader.panels.PanelRuntimeStore
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
@@ -43,6 +45,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import org.json.JSONException
 
 /** Only the two existing user-requested binary transfers use this host. */
 internal enum class ApplicationTransferKind { UPDATE, RUNTIME }
@@ -77,8 +80,31 @@ internal object AndroidTransferIntents {
         val saved = file(context, kind, owner)
         val backup = File(saved.baseFile.path + ".bak")
         if (!saved.baseFile.exists() && !backup.exists()) return@synchronized null
-        require(maxOf(saved.baseFile.length(), backup.length()) in 1..1_048_576L) { "后台任务记录大小无效" }
+        // A malformed APK receipt identifies no eligible worker. Leave it in place
+        // until a fresh explicit request atomically replaces it. Actual storage
+        // failures must still propagate, especially on pause and execution claims.
+        if (maxOf(saved.baseFile.length(), backup.length()) > 1_048_576L) {
+            if (kind == ApplicationTransferKind.UPDATE) return@synchronized null
+            throw IllegalArgumentException("后台任务记录大小无效")
+        }
         val bytes = saved.readFully()
+        try {
+            decode(bytes, kind, owner)
+        } catch (failure: Exception) {
+            if (kind == ApplicationTransferKind.UPDATE &&
+                (failure is JSONException || failure is IllegalArgumentException || failure is DownloadRouteException)) null
+            else throw failure
+        }
+    }
+
+    // Check absence and publish it under the same lock as pause, replacement and ID rotation.
+    fun readQueuedUpdate(context: Context, workId: String): ApplicationTransferIntent? = synchronized(lock) {
+        read(context, ApplicationTransferKind.UPDATE, "apk").also {
+            if (it == null) UpdateManager.get(context).publishQueueFailure(workId, storageError = false)
+        }
+    }
+
+    private fun decode(bytes: ByteArray, kind: ApplicationTransferKind, owner: String): ApplicationTransferIntent {
         require(bytes.size in 1..1_048_576) { "后台任务记录大小无效" }
         val json = JSONObject(bytes.toString(Charsets.UTF_8))
         require(json.getInt("schema") == 1 && json.getString("kind") == kind.name && json.getString("owner") == owner)
@@ -87,7 +113,7 @@ internal object AndroidTransferIntents {
         val proxy = route.optJSONObject("proxy")?.let {
             DownloadProxyEndpoint(it.getString("host"), it.getInt("port"), DownloadProxyType.valueOf(it.getString("type")))
         }
-        ApplicationTransferIntent(id, kind, owner,
+        return ApplicationTransferIntent(id, kind, owner,
             DownloadRouteSnapshot(DownloadRouteMode.valueOf(route.getString("mode")), proxy,
                 if (route.has("relay")) route.getJSONObject("relay").let {
                     RelayRouteBinding(it.getString("package"), it.getString("certificate"), it.getString("grantId"))
@@ -142,14 +168,17 @@ internal object AndroidTransferIntents {
     }
 
     /** Restoring a paused/failed task never turns it into an automatic network request. */
-    fun schedule(context: Context, expected: ApplicationTransferIntent): ApplicationTransferIntent? = synchronized(scheduleLock) {
+    fun schedule(context: Context, expected: ApplicationTransferIntent,
+        onRotation: (ApplicationTransferIntent) -> Unit = {}): ApplicationTransferIntent? = synchronized(scheduleLock) {
         val current = read(context, expected.kind, expected.owner) ?: return@synchronized null
         if (current.workId != expected.workId || !current.resumable) return@synchronized null
         val manager = WorkManager.getInstance(context)
         val existing = manager.getWorkInfoById(UUID.fromString(current.workId)).get(20, TimeUnit.SECONDS)
         if (existing != null && !existing.state.isFinished) return@synchronized current
-        val task = if (existing == null) current else update(context, current) {
-            if (it.resumable) it.copy(workId = UUID.randomUUID().toString(), status = ApplicationTransferStatus.QUEUED) else it
+        val task = if (existing == null) current else synchronized(lock) {
+            update(context, current) {
+                if (it.resumable) it.copy(workId = UUID.randomUUID().toString(), status = ApplicationTransferStatus.QUEUED) else it
+            }?.also { if (it.resumable) onRotation(it) }
         } ?: return@synchronized null
         if (!task.resumable) return@synchronized null
         val request = OneTimeWorkRequestBuilder<ApplicationTransferWorker>().setId(UUID.fromString(task.workId))
@@ -205,11 +234,33 @@ internal object AndroidTransferIntents {
 
 /** OS-owned execution and notification wrap the same verified managers used by the UI. */
 class ApplicationTransferWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
+    private val openUpdates by lazy { runCatching { updateSettingsIntent(applicationContext) }.getOrNull() }
+
     override suspend fun doWork(): Result = coroutineScope {
         val kind = inputData.getString("kind")?.let { ApplicationTransferKind.valueOf(it) } ?: return@coroutineScope Result.failure()
         val owner = inputData.getString("owner") ?: return@coroutineScope Result.failure()
-        val task = AndroidTransferIntents.read(applicationContext, kind, owner)
-            ?.takeIf { it.workId == id.toString() && it.resumable } ?: return@coroutineScope Result.success()
+        val workId = id.toString()
+        val apk = kind == ApplicationTransferKind.UPDATE && owner == "apk"
+        fun storageFailure(failure: IOException): Result {
+            if (!apk) throw failure
+            val retry = runAttemptCount < 2
+            UpdateManager.get(applicationContext).publishQueueFailure(workId, storageError = true, retry = retry)
+            return if (retry) Result.retry() else Result.failure()
+        }
+        // The record can disappear after foreground admission but before the claim.
+        fun finishObsolete(): Result {
+            if (apk) try {
+                AndroidTransferIntents.readQueuedUpdate(applicationContext, workId)
+            } catch (failure: IOException) { return storageFailure(failure) }
+            return Result.success()
+        }
+        val task = try {
+            if (apk) AndroidTransferIntents.readQueuedUpdate(applicationContext, workId)
+            else AndroidTransferIntents.read(applicationContext, kind, owner)
+        } catch (failure: IOException) {
+            return@coroutineScope storageFailure(failure)
+        } ?: return@coroutineScope Result.success()
+        if (task.workId != workId || !task.resumable) return@coroutineScope Result.success()
         try { setForeground(foreground(task)) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
@@ -222,7 +273,8 @@ class ApplicationTransferWorker(context: Context, parameters: WorkerParameters) 
                 reason += "；任务状态未能保存"
                 runCatching { AndroidTransferIntents.read(applicationContext, kind, owner) }.getOrNull()
             }
-            if (next == null || next.workId != task.workId ||
+            if (next == null) return@coroutineScope finishObsolete()
+            if (next.workId != task.workId ||
                 next.status in setOf(ApplicationTransferStatus.PAUSED, ApplicationTransferStatus.COMPLETED) ||
                 next.status == ApplicationTransferStatus.FAILED && (retry || next.message != reason))
                 return@coroutineScope Result.success()
@@ -252,7 +304,8 @@ class ApplicationTransferWorker(context: Context, parameters: WorkerParameters) 
         }
         try {
             when (execution.await()) {
-                ApplicationTransferResult.COMPLETED, ApplicationTransferResult.OBSOLETE -> Result.success()
+                ApplicationTransferResult.COMPLETED -> Result.success()
+                ApplicationTransferResult.OBSOLETE -> finishObsolete()
                 ApplicationTransferResult.RETRY -> Result.retry()
                 ApplicationTransferResult.FAILED -> Result.failure()
             }
@@ -282,6 +335,9 @@ class ApplicationTransferWorker(context: Context, parameters: WorkerParameters) 
             .setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle(if (task.kind == ApplicationTransferKind.UPDATE) "应用更新" else "可选运行库")
             .setContentText(description).setOnlyAlertOnce(true).setOngoing(true)
             .apply {
+                if (task.kind == ApplicationTransferKind.UPDATE) {
+                    openUpdates?.let { setContentIntent(it) }
+                }
                 if (update != null && update.phase == UpdatePhase.DOWNLOADING && update.total > 0) {
                     setProgress(100, (update.progress * 100).toInt(), update.downloaded == 0L)
                 }

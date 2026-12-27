@@ -83,7 +83,7 @@ private suspend fun novelAgendaSnapshot(
 ): AgendaPart = withContext(Dispatchers.IO) {
     novelAgendaWriter.withLock {
         val shelf = services.library.state.value
-        if (shelf.readUnavailable) return@withLock AgendaPart(message = "书架暂不可用")
+        if (shelf.readUnavailable) return@withLock AgendaPart(message = "书架暂不可用", readFailed = true)
         val checks = services.following.value
         val books = services.trackedBooks(shelf)
         val complete = services.canCheckAgenda(books, owners)
@@ -190,7 +190,7 @@ internal fun rememberNovelAgenda(model: MangaViewModel, entries: List<TodayEntry
     }
     val context = applicationContext(LocalMangaContext.current)
     val day = localToday()
-    var result by remember(context, model, owners, day) { mutableStateOf(AgendaPart(checking = true, message = "正在读取小说书架")) }
+    var result by remember(context, model, owners, day) { mutableStateOf(readingAgenda("正在读取小说书架")) }
     LaunchedEffect(context, model, owners, day) {
         try {
             val services = withContext(Dispatchers.IO) { model.services.novels }
@@ -203,7 +203,7 @@ internal fun rememberNovelAgenda(model: MangaViewModel, entries: List<TodayEntry
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    AgendaPart(message = "未能读取本机追更记录，请检查存储空间")
+                    AgendaPart(message = "未能读取本机追更记录，请检查存储空间", readFailed = true)
                 }
                 result = if (!allowed) snapshot else snapshot.copy(refresh = {
                     refreshNovelAgenda(model, context, services, owners)
@@ -212,7 +212,7 @@ internal fun rememberNovelAgenda(model: MangaViewModel, entries: List<TodayEntry
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            result = result.copy(checking = false, message = "暂时无法读取本机追更记录")
+            result = result.copy(checking = false, reading = false, readFailed = true, message = "暂时无法读取本机追更记录")
         }
     }
     return result

@@ -84,7 +84,10 @@ data class ReaderBookmark(
 
 enum class ReadingBackupPart(val title: String) {
     MANGA("漫画书架与偏好"), ANIME("追番记录与设置"), NOVEL("轻小说记录"),
-    MANGA_SOURCES("漫画源"), ANIME_SOURCES("番剧源"),
+    MANGA_SOURCES("漫画源"), ANIME_SOURCES("番剧源");
+
+    // These stores are shared by all manga profiles. The on-disk backup has no profile filter.
+    internal val includesAllProfiles: Boolean get() = this == MANGA || this == MANGA_SOURCES
 }
 
 /** Only app-authored messages may reach the operation receipt. Never include a path, URL or raw exception. */
