@@ -8,10 +8,7 @@ import dev.mangaflow.platform.*
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.animateFloatAsState
@@ -23,8 +20,6 @@ import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -49,8 +44,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items as groupItems
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -206,17 +199,9 @@ internal fun CatalogReadingOverview(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (available.size > 2) {
             val labels = remember(available) { available.keys.toList() }
-            LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                groupItems(labels, key = { if (it == null) "all" else "group:$it" }) { group ->
-                    val chosen = group == selected
-                    TextButton(onClick = { selected = group },
-                        modifier = Modifier.heightIn(min = 48.dp).semantics { stateDescription = if (chosen) "已选中" else "未选中" },
-                        contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text(group?.let(::chapterGroupLabel) ?: "全部分组", maxLines = 1,
-                            color = if (chosen) colors.primary else colors.onSurfaceVariant,
-                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
-                    }
-                }
+            androidx.compose.runtime.key(labels) {
+                FittedChoiceTabs(labels.map { it?.let(::chapterGroupLabel) ?: "全部分组" },
+                    labels.indexOf(selected), { selected = labels[it] }, true, Modifier.fillMaxWidth(), height = 48.dp)
             }
         }
         Text(mangaNumberText("已读完 ${shown.finished} / ${shown.total} 章"), style = MaterialTheme.typography.titleMedium,
@@ -1289,124 +1274,25 @@ private fun detailCatalogGridUnits(chapters: Int, volumes: Int): Int {
     return chapters / a * volumes
 }
 
-/** The selected group keeps its anchor while other groups reveal inside this control row. */
+/** The group selector shares its baseline with directory and download controls.
+ * Never move the chapter or hide a choice while a source refresh changes counts. */
 @Composable
 private fun ChapterGroups(
-    groups: Map<String, Int>,
-    total: Int,
-    selected: String?,
-    active: Boolean,
-    onSelect: (String?) -> Unit,
-    modifier: Modifier = Modifier,
+    groups: Map<String, Int>, total: Int, selected: String?, active: Boolean,
+    onSelect: (String?) -> Unit, modifier: Modifier = Modifier,
 ) {
-    val allChoices = remember(groups, total) {
-        buildList<Pair<String?, Int>> {
-            add(null to total)
-            groups.forEach { (name, count) -> add(name to count) }
-        }
-    }
-    var expanded by remember { mutableStateOf(false) }
-    var closeAfterChoice by remember { mutableStateOf(false) }
-    val presence = remember { MutableTransitionState(false) }
-    presence.targetState = expanded && active
-    val present = presence.currentState || presence.targetState || !presence.isIdle
-    // A selected row must survive its own exit; excluding the new selection
-    // during the fold otherwise reorders the strip underneath the user's tap.
-    var choices by remember { mutableStateOf(allChoices.filter { it.first != selected }) }
-    val motion = LocalMotionEnabled.current
-    val scroll = rememberScrollState()
-    val interaction = remember { MutableInteractionSource() }
-    val selectedLabel = selected?.let(::chapterGroupLabel) ?: "全部"
-    val turn by animateFloatAsState(if (expanded) 180f else 0f,
-        if (motion) tween(MangaMotion.Content) else snap(), label = "chapter-group-disclosure")
-    BackHandler(active && expanded) { closeAfterChoice = false; expanded = false }
-    LaunchedEffect(active) { if (!active) { closeAfterChoice = false; expanded = false } }
-    LaunchedEffect(present, allChoices, selected) {
-        if (!present) {
-            choices = allChoices.filter { it.first != selected }
-            scroll.scrollTo(0)
-        }
-    }
-    LaunchedEffect(closeAfterChoice, selected, motion) {
-        if (closeAfterChoice) {
-            if (motion) delay(MangaMotion.Quick.toLong())
-            expanded = false
-            closeAfterChoice = false
-        }
-    }
-    Row(modifier.fillMaxWidth().heightIn(min = 44.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        // Leave room for the scrollable choices alongside the download actions on narrow phones.
-        val selector = if (present && platformKind == PlatformKind.ANDROID) Modifier.weight(1f, fill = false)
-            else Modifier
-        Row(selector.heightIn(min = 44.dp).widthIn(min = 44.dp, max = 176.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
-                onClickLabel = if (expanded) "收起章节分组" else "展开章节分组",
-                onClick = {
-                    closeAfterChoice = false
-                    if (!expanded && !present) choices = allChoices.filter { it.first != selected }
-                    expanded = !expanded
-                })
-            .motionPress(interaction, enabled = active, pressedScale = .98f)
-            .semantics {
-                contentDescription = "章节分组，当前$selectedLabel"
-                stateDescription = if (expanded) "已展开" else "已收起"
-            }.padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            MotionTabContent(selected = selectedLabel,
-                contentKey = { it }, order = { value ->
-                    allChoices.indexOfFirst { (name, _) -> (name?.let(::chapterGroupLabel) ?: "全部") == value }
-                }, fillContent = false, modifier = Modifier.weight(1f, fill = false)) { label ->
-                Text(label, color = DetailSecondary, fontSize = 12.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Icon(Icons.Outlined.ExpandMore, null, Modifier.size(14.dp).graphicsLayer { rotationZ = turn },
-                tint = DetailMuted)
-        }
-        AnimatedVisibility(presence,
-            modifier = Modifier.weight(1f),
-            enter = fadeIn(tween(if (motion) MangaMotion.Quick else 0)) +
-                expandHorizontally(tween(if (motion) MangaMotion.Content else 0,
-                    easing = MangaMotion.EnterEasing), expandFrom = Alignment.Start),
-            exit = fadeOut(tween(if (motion) MangaMotion.Quick else 0)) +
-                shrinkHorizontally(tween(if (motion) MangaMotion.Content else 0,
-                    easing = MangaMotion.ExitEasing), shrinkTowards = Alignment.Start)) {
-            Row(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(start = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                choices.forEach { (name, count) ->
-                    androidx.compose.runtime.key(name) {
-                        val label = name?.let(::chapterGroupLabel) ?: "全部"
-                        val rowInteraction = remember { MutableInteractionSource() }
-                        val chosen = selected == name
-                        val choiceBackground by animateColorAsState(
-                            if (chosen) DetailForeground.copy(alpha = .075f) else Color.Transparent,
-                            if (motion) tween(MangaMotion.Quick) else snap(), label = "chapter-choice-background")
-                        val choiceColor by animateColorAsState(if (chosen) DetailForeground else DetailSecondary,
-                            if (motion) tween(MangaMotion.Quick) else snap(), label = "chapter-choice-label")
-                        Row(Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp))
-                            .background(choiceBackground)
-                            .selectable(selected = chosen, enabled = active && expanded, role = Role.Tab,
-                                interactionSource = rowInteraction, indication = null, onClick = {
-                                    onSelect(name)
-                                    if (motion && !chosen) closeAfterChoice = true
-                                    else { closeAfterChoice = false; expanded = false }
-                                })
-                            .motionPress(rowInteraction, enabled = active && expanded, pressedScale = .985f)
-                            .semantics { contentDescription = "$label，$count 章" }
-                            .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Text(label, color = choiceColor, fontSize = 12.sp,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(count.toString(), color = DetailMuted, fontSize = 11.sp)
-                        }
-                    }
-                }
-            }
-        }
+    val ids = remember(groups) { listOf<String?>(null) + groups.keys }
+    val labels = remember(ids) { ids.map { it?.let(::chapterGroupLabel) ?: "全部" } }
+    val sizes = remember(groups, total) { ids.map { id -> id?.let(groups::get) ?: total } }
+    val current = ids.indexOf(selected)
+    val choose: (Int) -> Unit = { if (active) onSelect(ids[it]) }
+    androidx.compose.runtime.key(ids) {
+        if (ids.size > 12) {
+            ChoiceMenu(labels, current, choose, active, modifier,
+                captions = labels.mapIndexed { i, name -> "$name，${sizes[i]} 章" },
+                accent = DetailForeground, muted = DetailSecondary)
+        } else CollectionTabs(labels, current, choose, modifier, active, counts = sizes, unit = "章",
+            accent = DetailForeground, muted = DetailSecondary)
     }
 }
 

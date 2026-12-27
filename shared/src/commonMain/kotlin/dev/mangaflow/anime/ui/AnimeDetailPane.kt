@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
@@ -118,6 +117,8 @@ import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DesktopSearchFocus
 import dev.mangaflow.ui.DesktopSectionTabs
 import dev.mangaflow.ui.SectionTabViewport
+import dev.mangaflow.ui.ChoiceMenu
+import dev.mangaflow.ui.FittedChoiceTabs
 import dev.mangaflow.ui.desktopTabContentWidth
 import dev.mangaflow.ui.rememberSearchReceipt
 import dev.mangaflow.ui.requestSearchFocus
@@ -880,8 +881,9 @@ internal fun AnimeDetailPane(
                             Modifier.widthIn(max = 340.dp * fontScale).fillMaxWidth().then(arrivals), minimumWidth = minimum)
                         else LiquidGlassSurface(backdrop, Modifier.widthIn(max = 320.dp * fontScale.coerceAtMost(1.4f)).fillMaxWidth(),
                             cornerRadius = 24.dp, role = GlassSurfaceRole.NAVIGATION, elevation = 1.dp) {
-                            SectionTabViewport(detailTab, detailTabs.size, animeTabWidth(detailTabs, padding = 18.dp),
-                                Modifier.fillMaxWidth(), enabled = interactive) { railWidth ->
+                            SectionTabViewport(detailTab, detailTabs, animeTabWidth(detailTabs, padding = 18.dp),
+                                Modifier.fillMaxWidth(), enabled = interactive, choose = ::selectDetailTab,
+                                overflowHeight = 48.dp) { railWidth ->
                                 MotionTabs(detailTab, detailTabs, ::selectDetailTab,
                                     modifier = Modifier.width(railWidth).then(arrivals), controlHeight = 48.dp,
                                     fontSize = 13.sp, fullWidthIndicator = true, enabled = interactive,
@@ -2292,7 +2294,6 @@ private fun AnimeEpisodeRanges(
     val groupSize = groupHeight * columns
     val rangeCount = (episodes.size + groupSize - 1) / groupSize
     val motion = LocalMotionEnabled.current && !LocalTouchExplorationEnabled.current
-    val feedback = rememberFeelFeedback()
     var jump by remember(position) { mutableStateOf<Job?>(null) }
     DisposableEffect(position, episodes, columns, prefix, active) { onDispose { jump?.cancel() } }
     val selected by remember(position, prefix) {
@@ -2302,52 +2303,48 @@ private fun AnimeEpisodeRanges(
             (visibleIndex - prefix).coerceAtLeast(0) / groupHeight
         }
     }
-    val rangePosition = rememberLazyListState()
-    LaunchedEffect(selected, rangeCount, active) {
-        if (active && selected in 0 until rangeCount &&
-            rangePosition.layoutInfo.visibleItemsInfo.none { it.index == selected }) {
-            rangePosition.scrollToItem(selected)
-        }
-    }
-    LazyRow(Modifier.fillMaxWidth().motionInputGate(active), state = rangePosition,
-        contentPadding = PaddingValues(start = horizontal, end = horizontal, bottom = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(rangeCount, key = { index -> episodes[index * groupSize].id }) { index ->
+    if (rangeCount == 0) return
+    val labels = remember(episodes, groupSize) {
+        List(rangeCount) { index ->
             val first = episodes[index * groupSize]
             val last = episodes[minOf(episodes.size, (index + 1) * groupSize) - 1]
-            val label = if (first.id == last.id) animeEpisodeNumber(first.number)
-                else "${animeEpisodeNumber(first.number)}–${animeEpisodeNumber(last.number)}"
-            val interaction = remember { MutableInteractionSource() }
-            val colors = MaterialTheme.colorScheme
-            val current = index == selected
-            val fill = animateFloatAsState(if (current) 1f else 0f,
-                if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
-                label = "episode-range-selection")
-            Box(Modifier.clip(RoundedCornerShape(12.dp))
-                .drawBehind { drawRect(colors.primaryContainer, alpha = fill.value) }
-                .clickable(enabled = active, role = Role.Button, onClickLabel = "跳到第 $label 集",
-                    interactionSource = interaction, indication = null,
-                    onClick = {
-                        jump?.cancel()
-                        val target = prefix + index * groupHeight
-                        val distance = abs(target - position.firstVisibleItemIndex)
-                        if (distance > 0 || position.firstVisibleItemScrollOffset != 0) {
-                            if (motion && !current) feedback.perform(FeelEvent.Selection)
-                            val nearby = distance <= position.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1) * 2
-                            if (inline) position.requestScrollToItem(target)
-                            else jump = scope.launch {
-                                if (motion && nearby) position.animateScrollToItem(target)
-                                else position.scrollToItem(target)
-                            }
-                        }
-                    })
-                .motionPress(interaction, enabled = active).heightIn(min = 44.dp)
-                .semantics { this.selected = current }.padding(horizontal = 12.dp),
-                contentAlignment = Alignment.Center) {
-                Text(label, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    color = if (current) colors.onPrimaryContainer else colors.onSurfaceVariant)
+            when {
+                first.number <= 0 || last.number <= 0 || !first.number.isFinite() || !last.number.isFinite() -> "第 ${index + 1} 组"
+                first.id == last.id -> animeEpisodeNumber(first.number)
+                first.number == last.number -> "第 ${index + 1} 组"
+                else -> "${animeEpisodeNumber(first.number)}–${animeEpisodeNumber(last.number)}"
             }
         }
+    }
+    val range = selected.coerceIn(labels.indices)
+    fun go(index: Int) {
+        if (!active || index !in labels.indices) return
+        jump?.cancel()
+        val target = prefix + index * groupHeight
+        val distance = abs(target - position.firstVisibleItemIndex)
+        if (distance == 0 && position.firstVisibleItemScrollOffset == 0) return
+        val nearby = distance <= position.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1) * 2
+        if (inline) position.requestScrollToItem(target)
+        else jump = scope.launch {
+            if (motion && nearby) position.animateScrollToItem(target)
+            else position.scrollToItem(target)
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().motionInputGate(active)
+        .padding(start = horizontal, end = horizontal, bottom = 2.dp)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val arrows = rangeCount > 4 && maxWidth >= 244.dp * scale && maxWidth < 86.dp * scale * rangeCount
+        if (arrows) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            MotionIconButton({ go(range - 1) }, enabled = active && range > 0,
+                modifier = Modifier.size(44.dp), tooltip = "上一组剧集") {
+                Icon(Icons.Outlined.ChevronLeft, "上一组剧集", Modifier.size(18.dp))
+            }
+            ChoiceMenu(labels, range, ::go, active, Modifier.weight(1f))
+            MotionIconButton({ go(range + 1) }, enabled = active && range < labels.lastIndex,
+                modifier = Modifier.size(44.dp), tooltip = "下一组剧集") {
+                Icon(Icons.Outlined.ChevronRight, "下一组剧集", Modifier.size(18.dp))
+            }
+        } else FittedChoiceTabs(labels, range, ::go, active, Modifier.fillMaxWidth())
     }
 }
 

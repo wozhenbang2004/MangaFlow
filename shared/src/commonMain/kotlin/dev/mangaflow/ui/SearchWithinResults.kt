@@ -2,9 +2,6 @@ package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.ExpandLess
@@ -45,7 +42,6 @@ import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.ui.motion.MotionBottomSheet
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.storage.ReadingProgress
 import kotlinx.coroutines.Dispatchers
@@ -378,23 +374,16 @@ internal fun SearchWithinResults(
         LaunchedEffect(focus) { focus.requestFocus() }
         MotionTabContent(pickingField, Modifier.fillMaxWidth(), contentKey = { it },
             order = { if (it) 1 else 0 }, fillContent = false, soft = true) { choosing ->
-            BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                val width = maxOf(maxWidth, (if (choosing) 284.dp else 224.dp) * scale)
-                Box(Modifier.horizontalScroll(rememberScrollState())) {
-                    if (choosing) MotionTabs(field.ordinal, ResultField.entries.map { it.label }, {
-                        if (pickingField) {
-                            field = ResultField.entries[it]
-                            pickingField = false
-                        }
-                    }, modifier = Modifier.width(width), enabled = pickingField,
-                        treatment = MotionTabTreatment.Underline, controlHeight = 48.dp)
-                    else MotionTabs(group.ordinal, ResultGroup.entries.map { it.label }, {
-                        if (!pickingField) group = ResultGroup.entries[it]
-                    }, modifier = Modifier.width(width), enabled = !pickingField,
-                        treatment = MotionTabTreatment.Soft, controlHeight = 48.dp)
+            val bounds = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            if (choosing) FittedChoiceTabs(ResultField.entries.map { it.label }, field.ordinal, {
+                if (pickingField) {
+                    field = ResultField.entries[it]
+                    pickingField = false
                 }
-            }
+            }, enabled = pickingField, modifier = bounds, height = 48.dp, treatment = MotionTabTreatment.Underline)
+            else FittedChoiceTabs(ResultGroup.entries.map { it.label }, group.ordinal, {
+                if (!pickingField) group = ResultGroup.entries[it]
+            }, enabled = !pickingField, modifier = bounds, height = 48.dp)
         }
         if (rememberDelayedBusy(pending)) Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
             MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -404,8 +393,8 @@ internal fun SearchWithinResults(
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 492.dp).weight(1f, fill = false).navigationBarsPadding(),
             state = scroll, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
             if (completions.isNotEmpty()) item(contentType = "title-completions") {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("补全", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                     for (name in completions) androidx.compose.runtime.key(name) {
                         MotionTextButton(onClick = {

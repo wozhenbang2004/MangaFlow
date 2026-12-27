@@ -5,7 +5,9 @@ import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.experience.ContentCachePreferences
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.DownloadRouteException
+import dev.mangaflow.net.DownloadRoutingSettings
 import dev.mangaflow.net.networkFailureKind
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -14,12 +16,16 @@ import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.normalizeNfkc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
@@ -28,11 +34,63 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** A returning root can recover its last settled page without keeping its
+ * composition, requests, image painters or inactive source results alive.
+ * Issued and consumed on Main. Nothing in this slot goes to saved state. */
+internal class NovelCatalogueReturn(
+    private val scope: CoroutineScope,
+    private val policy: ExperiencePolicyStore,
+    private val routes: Flow<DownloadRoutingSettings>,
+    private val login: Flow<Long>,
+) {
+    private class Visit(val owner: String, val rows: NovelCatalogue, val expires: Long, val policy: ContentCachePreferences)
+    private var last: Visit? = null
+    private var expiry: Job? = null
+
+    fun leave(owner: String, catalogue: NovelCatalogue?, versions: Map<String, NovelSourceVersion>) {
+        expiry?.cancel()
+        last = null
+        expiry = null
+        if (catalogue == null || !catalogue.owns(versions) || policy.usage.value.resources.memoryPressure == true) return
+        val preferences = policy.overrides.value.contentCache
+        val (snapshot, lifetime) = catalogue.detached(preferences) ?: return
+        val saved = Visit(owner, snapshot, monotonicTimeMillis() + lifetime, preferences)
+        last = saved
+        expiry = scope.launch {
+            try {
+                withTimeoutOrNull(lifetime) {
+                    // Route fingerprints are computed only on route/login changes,
+                    // never on each device resource sample.
+                    val ownership = combine(routes, login) { _, _ -> snapshot.isCurrent() }
+                    combine(policy.overrides, policy.usage, ownership) { settings, usage, current ->
+                        settings.contentCache != preferences || usage.resources.memoryPressure == true || !current
+                    }.first { it }
+                }
+            } finally {
+                if (last === saved) last = null
+            }
+        }
+    }
+
+    fun take(owner: String, term: String, feed: NovelFeed, versions: Map<String, NovelSourceVersion>): NovelCatalogue? {
+        val saved = last?.takeIf { it.owner == owner } ?: return null
+        last = null
+        expiry?.cancel()
+        expiry = null
+        return saved.rows.takeIf {
+            monotonicTimeMillis() < saved.expires && saved.policy == policy.overrides.value.contentCache &&
+                policy.usage.value.resources.memoryPressure != true && it.query == term && it.feed == feed &&
+                it.owns(versions) && it.isCurrent()
+        }
+    }
+}
 
 /** The visible workspace owns catalogue operations. Each source owns its own cursor and request. */
 internal class NovelCatalogue(
     val query: String,
-    private val feed: NovelFeed,
+    val feed: NovelFeed,
     private val providers: List<NovelSource>,
     private val versionFor: (String) -> NovelSourceVersion,
 ) {
@@ -59,6 +117,15 @@ internal class NovelCatalogue(
     private var publishedRevision = 0L
     private val projection = Mutex()
     private var projecting: Job? = null
+    // The first frame and the subsequent request effect inspect the same
+    // source change. Keep just that one strictly pruned interim presentation.
+    private class Preview(
+        val before: NovelBrowseState, val scope: Map<String, NovelSourceVersion>, val visible: NovelBrowseState,
+    )
+    private var preview: Preview? = null
+
+    val cachedBooks get() = pages.values.sumOf { it.rows.size }
+    fun hasStaleSource(live: Map<String, NovelSourceVersion>) = versions.any { (id, version) -> live[id] != version }
 
     fun groupFor(book: NovelBookKey): List<NovelBook>? {
         val groups = state.groups
@@ -70,6 +137,40 @@ internal class NovelCatalogue(
         private set
 
     fun owns(scope: Map<String, NovelSourceVersion>) = selected == scope
+    fun isCurrent() = selected.all { (id, version) -> versionFor(id) == version }
+
+    fun detached(policy: ContentCachePreferences): Pair<NovelCatalogue, Long>? {
+        if (policy.freshMillis(cacheKind) <= 0 || publishedRevision != rowRevision ||
+            state.groups.isEmpty() || !isCurrent()) return null
+        val now = monotonicTimeMillis()
+        val successful = pages.filterKeys { it in selected }
+        val failed = failures.filterKeys { it in selected }
+        // Don't create a process-sized history of deep paginated searches.
+        if (successful.isEmpty() || successful.values.sumOf { it.rows.size } > 800) return null
+        var lifetime = minOf(90_000L, policy.memoryIdleMinutes.takeIf { it > 0 }?.times(60_000L) ?: Long.MAX_VALUE)
+        for (page in successful.values) {
+            lifetime = minOf(lifetime, minOf(300_000L, policy.freshMillis(cacheKind)) - (now - page.loadedAt))
+        }
+        for (failure in failed.values) {
+            lifetime = minOf(lifetime, minOf(30_000L, policy.freshMillis(cacheKind, failure = true)) - (now - failure.failedAt))
+        }
+        if (lifetime <= 0L) return null
+        val copy = NovelCatalogue(query, feed, providers, versionFor)
+        copy.selected = selected
+        copy.versions.putAll(selected)
+        copy.sources = sources
+        copy.pages.putAll(successful)
+        copy.failures.putAll(failed)
+        copy.publish(state.groups)
+        copy.state = copy.state.copy(pending = selected.keys - successful.keys - failed.keys)
+        return copy to lifetime
+    }
+
+    private val cacheKind get() = when {
+        query.isNotEmpty() -> ContentCacheKind.SEARCH
+        feed == NovelFeed.POPULAR -> ContentCacheKind.RANKING
+        else -> ContentCacheKind.DISCOVERY
+    }
 
     private fun retained(scope: Map<String, NovelSourceVersion>) =
         selected.filter { (id, version) -> scope[id] == version }.keys
@@ -78,13 +179,17 @@ internal class NovelCatalogue(
     // request effect. An unrelated route change must not blank the grid.
     fun presentation(scope: Map<String, NovelSourceVersion>): NovelBrowseState {
         if (owns(scope)) return state
+        preview?.takeIf { it.before === state && it.scope == scope }?.let { return it.visible }
         val retained = retained(scope)
         val groups = when {
             retained.isEmpty() -> emptyList()
             retained.size == selected.size -> state.groups
             else -> state.groups.mapNotNull { group ->
-                if (group.all { it.sourceId in retained }) group
-                else group.filter { it.sourceId in retained }.takeIf { it.isNotEmpty() }
+                when {
+                    group.size == 1 -> group.takeIf { it.first().sourceId in retained }
+                    group.all { it.sourceId in retained } -> group
+                    else -> group.filter { it.sourceId in retained }.takeIf { it.isNotEmpty() }
+                }
             }
         }
         return NovelBrowseState(
@@ -96,7 +201,7 @@ internal class NovelCatalogue(
             loadingPages = state.loadingPages.filterKeys { it in retained },
             supplemental = state.supplemental.intersect(retained),
             slow = state.slow.intersect(retained),
-        )
+        ).also { preview = Preview(state, scope, it) }
     }
 
     // One query can visit several source selections. Keep inactive pages in this
@@ -125,11 +230,7 @@ internal class NovelCatalogue(
         val unchanged = if (attached) retained(scope) else emptySet()
         select(scope)
         attached = true
-        val kind = when {
-            query.isNotEmpty() -> ContentCacheKind.SEARCH
-            feed == NovelFeed.POPULAR -> ContentCacheKind.RANKING
-            else -> ContentCacheKind.DISCOVERY
-        }
+        val kind = cacheKind
         val freshFor = minOf(5 * 60_000L, policy.freshMillis(kind))
         val retryAfter = minOf(30_000L, policy.freshMillis(kind, failure = true))
         launch { projectRows() }
@@ -151,6 +252,7 @@ internal class NovelCatalogue(
     }
 
     suspend fun refresh() = supervisorScope {
+        if (state.refreshing || state.groups.isEmpty() && requests.isNotEmpty()) return@supervisorScope
         // Display the last valid rows while the fresh first pages are in flight.
         // Invalidated requests can neither publish nor remove their replacements.
         invalidateRequests()
@@ -376,6 +478,7 @@ internal class NovelCatalogue(
     }
 
     private fun publish(groups: List<List<NovelBook>> = state.groups) {
+        preview = null
         val displayed = pages.filterKeys { it in selected }
         val available = displayed.filter { (id, page) -> page.next != null && id !in requests && id !in failures }.values
         state = NovelBrowseState(

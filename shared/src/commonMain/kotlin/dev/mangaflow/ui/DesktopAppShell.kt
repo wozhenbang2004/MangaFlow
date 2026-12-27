@@ -15,7 +15,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
@@ -783,46 +782,29 @@ internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (
     }
 }
 
-/** Hit areas stay in place as pages change. A narrow pane reveals the selected cell. */
+/** Keep each area's own full-size tab presentation. A constrained header always
+ * exposes the active destination and the complete list from the same anchor.
+ * Leave horizontal gestures to the page, including on large type and split screens. */
 @Composable
-internal fun SectionTabViewport(selected: Int, tabCount: Int, minimum: Dp, modifier: Modifier, enabled: Boolean = true,
-    centerSelection: Boolean = false, cells: List<Dp>? = null, content: @Composable (Dp) -> Unit) {
-    if (tabCount <= 0) return
-    val motion = LocalMotionEnabled.current
+internal fun SectionTabViewport(
+    selected: Int, labels: List<String>, minimum: Dp, modifier: Modifier, enabled: Boolean = true,
+    choose: (Int) -> Unit, captions: List<String> = labels,
+    overflowInk: Color = MaterialTheme.colorScheme.onSurface,
+    overflowHeight: Dp = 44.dp, symbol: (@Composable (Int) -> Unit)? = null,
+    content: @Composable (Dp) -> Unit,
+) {
+    if (labels.isEmpty()) return
+    val density = LocalDensity.current
     BoxWithConstraints(modifier) {
         val viewport = if (constraints.hasBoundedWidth) maxWidth else minimum
-        val rail = maxOf(minimum, viewport)
-        val density = LocalDensity.current
-        val slot = rail / tabCount
-        val index = selected.coerceIn(0, tabCount - 1)
-        // A one-pixel difference from rounding must not steal a horizontal drag.
-        val distance = with(density) { rail.roundToPx() - viewport.roundToPx() }.takeIf { it > 1 } ?: 0
-        // The selected label owns the only mark on a tab bar. Keep a plain, stationary
-        // layout whenever all hit cells fit, including fractional desktop scaling.
-        val scrollable = if (distance <= 0) Modifier else {
-            val widths = cells?.takeIf { it.size == tabCount }
-            val start = widths?.take(index)?.fold(0.dp) { sum, width -> sum + width } ?: (slot * index)
-            val end = start + (widths?.get(index) ?: slot)
-            val leading = with(density) { start.roundToPx() }
-            val trailing = with(density) { end.roundToPx() - viewport.roundToPx() }
-            // Place a restored/resize selection in view on its very first frame. Keep one
-            // scroll owner between taps so drag, keyboard and accessibility focus agree.
-            val scroll = remember(viewport, rail, density, tabCount, centerSelection, widths) {
-                val initial = if (centerSelection || trailing > leading) (leading + trailing) / 2 else trailing
-                ScrollState(initial.coerceIn(0, distance))
-            }
-            LaunchedEffect(scroll, index, enabled, motion) {
-                if (!enabled) return@LaunchedEffect
-                val desired = if (centerSelection || trailing > leading) (leading + trailing) / 2
-                    else scroll.value.coerceIn(trailing, leading)
-                val target = desired.coerceIn(0, distance)
-                if (target != scroll.value) {
-                    if (motion) scroll.animateScrollTo(target) else scroll.scrollTo(target)
-                }
-            }
-            Modifier.fillMaxWidth().horizontalScroll(scroll, enabled = enabled)
+        val fits = with(density) { minimum.roundToPx() <= viewport.roundToPx() + 1 }
+        if (fits) {
+            Box(Modifier.width(viewport).focusGroup()) { content(viewport) }
+        } else {
+            ChoiceMenu(labels, selected, choose, enabled, Modifier.fillMaxWidth().focusGroup(),
+                captions = captions, height = overflowHeight, accent = overflowInk, muted = overflowInk,
+                symbol = symbol)
         }
-        Box(scrollable.focusGroup()) { content(if (distance > 0) rail else viewport) }
     }
 }
 

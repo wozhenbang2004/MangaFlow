@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -226,13 +227,46 @@ internal class GalLibraryMatches(val games: List<GalGame>, val hasVisibleMatch: 
         else games.groupingBy { it.playStatus }.eachCount()
 }
 
+/** Keep only one sorted scope and its most recent refinement per fixed destination.
+ * The main thread publishes completed work. Nothing here owns a job, UI or painter. */
+internal class GalLibrarySnapshot(val items: List<GalGame>) {
+    val byId by lazy { items.associateBy(GalGame::id) }
+    private val panes = mutableMapOf<GalView, GalLibraryPane>()
+
+    fun pane(view: GalView, base: GalLibraryFilter, order: GalRecentScope): GalLibraryPane =
+        panes[view]?.takeIf { it.base == base && it.order == order } ?: GalLibraryPane(base, order)
+
+    fun retain(view: GalView, pane: GalLibraryPane) {
+        panes[view] = pane
+    }
+}
+
+internal class GalLibraryPane(val base: GalLibraryFilter, val order: GalRecentScope) {
+    var ordered: GalLibraryMatches? = null
+    private var narrowed: GalLibraryMatches? = null
+    private var revision: Any? = null
+    private var filter: GalLibraryFilter? = null
+
+    fun match(request: Any, options: GalLibraryFilter) =
+        narrowed?.takeIf { revision === request && options == filter }
+
+    fun rememberResult(request: Any, options: GalLibraryFilter, rows: GalLibraryMatches) {
+        revision = request
+        filter = options
+        narrowed = rows
+    }
+}
+
 /** Sort independently of typing. Change the result holder synchronously on every scope change
  * so the last query, a hidden entry or a previous library can never supply an actionable row. */
 @Composable
 internal fun rememberGalLibraryMatches(
-    items: List<GalGame>, view: GalView, filter: GalLibraryFilter, order: GalRecentScope, term: String, active: Boolean,
+    snapshot: GalLibrarySnapshot, view: GalView, filter: GalLibraryFilter, order: GalRecentScope,
+    input: GalSearchInput, active: Boolean,
 ): GalLibraryMatches? {
     if (view == GalView.DISCOVER) return remember { GalLibraryMatches(emptyList(), false, view) }
+    val items = snapshot.items
+    val term = input.term.trim()
     val small = items.size <= 40
     // Tags, runner, source and activity narrow a single sorted scope. Visibility changes
     // replace the entire scope immediately, including any in-flight text search.
@@ -248,36 +282,50 @@ internal fun rememberGalLibraryMatches(
         }
         return GalLibraryMatches(rows, visible, view)
     }
-    var ordered by remember(items, view, base, order) { mutableStateOf(if (small) sort(null) else null) }
-    if (active && ordered == null) LaunchedEffect(items, view, base, order) {
+    val pane = remember(snapshot, view, base, order) { snapshot.pane(view, base, order) }
+    var ordered by remember(pane) { mutableStateOf(pane.ordered ?: if (small && active) sort(null) else null) }
+    if (active && ordered == null) LaunchedEffect(pane) {
         ordered = withContext(Dispatchers.Default) { sort(currentCoroutineContext().job) }
     }
     val scope = ordered ?: return null
+    SideEffect {
+        pane.ordered = scope
+        snapshot.retain(view, pane)
+    }
     if (term.isBlank() && filter == base) return scope
     val terms = remember(term) {
         if (term.isBlank()) emptyList() else term.split(galLibrarySearchSpace).filter(String::isNotEmpty).distinct()
     }
+    // Appending to a committed AND query can only remove matches. A deletion, IME
+    // substitution, different filter or unfinished predecessor must use the full scope.
+    val previous = input.refines?.let { pane.match(it, filter) }
+    val candidates = previous?.games ?: scope.games
+    val mayNeedVisibleScan = filter != reset && previous?.hasVisibleMatch != false
     fun scan(job: Job?): GalLibraryMatches {
-        val narrowed = filter != base
-        val games = scope.games.filter {
+        val narrowed = previous == null && filter != base
+        val games = candidates.filter {
             job?.ensureActive()
             (!narrowed || it.matchesLibraryFilter(view, filter)) && it.matchesLibraryTerms(terms)
         }
         // Clearing filters returns to visible games only. Never reveal a hidden match via the empty state.
         val visible = if (terms.isEmpty()) scope.hasVisibleMatch else
-            games.any { !it.hidden } || filter != reset && items.any {
+            games.any { !it.hidden } || mayNeedVisibleScan && items.any {
                 job?.ensureActive()
                 it.matchesLibraryFilter(view, reset) && it.matchesLibraryTerms(terms)
             }
         return GalLibraryMatches(games, visible, view)
     }
-    var result by remember(scope, filter, terms) {
-        mutableStateOf(if (small) scan(null) else null)
+    val revision = input.revision
+    val immediate = small || candidates.size <= 40 && !mayNeedVisibleScan
+    var result by remember(scope, filter, revision) {
+        mutableStateOf(pane.match(revision, filter) ?: if (immediate && active) scan(null) else null)
     }
-    if (active && result == null) LaunchedEffect(scope, filter, terms) {
+    if (active && result == null) LaunchedEffect(scope, filter, revision) {
         result = withContext(Dispatchers.Default) { scan(currentCoroutineContext().job) }
     }
-    return result
+    val ready = result ?: return null
+    SideEffect { pane.rememberResult(revision, filter, ready) }
+    return ready
 }
 
 internal fun GalGame.libraryBuildLabel(): String? = listOfNotNull(

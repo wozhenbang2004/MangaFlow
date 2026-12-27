@@ -6,6 +6,8 @@ import androidx.compose.foundation.pager.PagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
@@ -13,6 +15,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.structuralEqualityPolicy
@@ -60,6 +64,63 @@ internal fun State<Set<Any>>.showsGalRow(id: String): Boolean =
 
 // A nested poster pager can have a full local viewport while the outer header is off screen.
 internal val LocalGalFeatureVisible = compositionLocalOf { true }
+
+// Keep an edition identity, not a LazyListState with its last layout and image requests.
+// A library edit can insert or reorder rows while a details screen covers the browser.
+internal class GalLocalPosition(val filter: GalLibraryFilter, val privatePane: Boolean) {
+    var first: GalVersionSelection? = null
+    var offset = 0
+    var selected: GalVersionSelection? = null
+}
+
+@Composable
+internal fun rememberGalLocalPosition(
+    input: GalSearchInput, pane: String, filter: GalLibraryFilter, view: GalView,
+): GalLocalPosition {
+    val query = input.term.isNotBlank()
+    val refined = filter.hasRefinements(view)
+    val revision = input.revision
+    val position = remember(input, pane, filter, revision) { input.position(pane, filter, query, refined) }
+    SideEffect { input.retain(pane, query, refined, revision, position) }
+    return position
+}
+
+/** Restore before first measure. Ongoing gestures remain entirely owned by the lazy layout.
+ * Only ordinary panes have a process fallback, consisting of two numbers, never a private id. */
+@Composable
+internal fun <T : Any> rememberGalLocalViewport(
+    position: GalLocalPosition, games: List<GalGame>, indices: Map<String, Int>, selectedIndex: Int,
+    create: (Int, Int) -> T, location: (T) -> Pair<Int, Int>,
+): Pair<T, MutableState<String?>> {
+    fun initial(fallback: List<Int>? = null): T {
+        val first = position.first
+        if (first != null) {
+            val index = indices[first.id]
+            if (index != null && first.matches(games[index])) return create(index, position.offset)
+        } else if (fallback != null && fallback.size == 2 && fallback[0] in games.indices && fallback[1] >= 0) {
+            return create(fallback[0], fallback[1])
+        }
+        return create(selectedIndex, 0)
+    }
+    val state = if (position.privatePane) remember(position) { initial() }
+    else rememberSaveable(position, saver = listSaver<T, Int>(
+        save = { location(it).toList() }, restore = { initial(it) },
+    )) { initial() }
+    val last = remember(position) {
+        mutableStateOf(position.selected?.takeIf { it.matches(games[selectedIndex]) }?.id)
+    }
+    val rows by rememberUpdatedState(games)
+    val selected by rememberUpdatedState(games[selectedIndex])
+    DisposableEffect(position, state) {
+        onDispose {
+            val (index, offset) = location(state)
+            position.first = rows.getOrNull(index)?.let(::GalVersionSelection)
+            position.offset = offset
+            position.selected = selected.takeIf { it.id == last.value }?.let(::GalVersionSelection)
+        }
+    }
+    return state to last
+}
 
 /** A partial first response can clamp the saved grid index to the end of a short page.
  * Restore once by the original provider key, never by title. A gesture or a fresh selection

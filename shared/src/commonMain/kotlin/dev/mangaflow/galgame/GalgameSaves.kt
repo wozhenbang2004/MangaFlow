@@ -35,9 +35,13 @@ internal class GalWindowLink(
 
 /** A local minute clock. It observes the process without scheduling any storage writes. */
 @Composable
-internal fun rememberGalElapsed(elapsed: () -> Long): String {
+internal fun rememberGalElapsed(elapsed: () -> Long): String = rememberGalElapsed(elapsed, active = true)
+
+@Composable
+internal fun rememberGalElapsed(elapsed: () -> Long, active: Boolean): String {
     var duration by remember(elapsed) { mutableStateOf(elapsed().coerceAtLeast(0L)) }
-    LaunchedEffect(elapsed) {
+    if (active && galInForeground()) LaunchedEffect(elapsed) {
+        duration = elapsed().coerceAtLeast(0L)
         while (isActive) {
             delay(60_000L - duration % 60_000L)
             duration = elapsed().coerceAtLeast(0L)

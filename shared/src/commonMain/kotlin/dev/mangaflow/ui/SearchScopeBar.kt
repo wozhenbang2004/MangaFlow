@@ -15,12 +15,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
+import dev.mangaflow.data.copyGenreDisplayKey
+import dev.mangaflow.data.copyGenreLookupKey
+import dev.mangaflow.ui.motion.motionInputGate
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -126,12 +133,6 @@ internal fun SearchScopeBar(
         Icons.AutoMirrored.Outlined.Label) +
         if (translationGroupAvailable) listOf(Icons.Outlined.Translate) else emptyList()
     val selectedPaths = remember(selectedTags) { selectedTags.mapTo(mutableSetOf()) { it.path } }
-    val tagChoices = remember(availableTags) {
-        availableTags.distinctBy { it.path }.map { tag ->
-            tag to (listOf(tag.name, tag.path) + tag.aliases)
-                .map { simplifiedTagQuery(normalizeNfkc(it)).lowercase() }.distinct()
-        }
-    }
     var tagsExpanded by rememberSaveable(target, tagsOnly) { mutableStateOf(false) }
     var eventTab by rememberSaveable(target, tagsOnly) { mutableStateOf(false) }
     var showTagSources by rememberSaveable(target, tagsOnly) { mutableStateOf(false) }
@@ -139,6 +140,14 @@ internal fun SearchScopeBar(
     val themeScroll = rememberScrollState()
     val eventScroll = rememberScrollState()
     val showChoices = target == SearchTarget.TAG && (choicesExpanded ?: (tagsExpanded || selectedTags.isEmpty()))
+    // Leave title/author searches free of provider-directory work. While the sheet
+    // is alive an unchanged catalogue is indexed once, independent of the prefix.
+    var directory by remember(availableTags) { mutableStateOf<SearchTagDirectory?>(null) }
+    LaunchedEffect(showChoices, availableTags) {
+        if (showChoices && directory == null) {
+            directory = withContext(Dispatchers.Default) { buildTagDirectory(availableTags) }
+        }
+    }
     fun expandChoices(expanded: Boolean) {
         tagsExpanded = expanded
         onChoicesExpandedChange?.invoke(expanded)
@@ -153,20 +162,24 @@ internal fun SearchScopeBar(
         onTag(tag)
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (!tagsOnly && showScope) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        MotionTabs(targets.indexOf(target).coerceAtLeast(0), labels, {
-            if (targets[it] == SearchTarget.TAG) releaseInput()
-            onTarget(targets[it])
-        },
-            modifier = Modifier.width(44.dp * targets.size),
-            controlHeight = 44.dp, indicatorHeight = 34.dp, indicatorCornerRadius = 10.dp,
-            fullWidthIndicator = true, treatment = MotionTabTreatment.Soft,
-            fontSize = 11.sp, itemContent = { index, _, color ->
-                Icon(icons[index], if (targets[index] == SearchTarget.TRANSLATION_GROUP)
-                    "汉化组，输入汉化组名称搜索拷贝作品" else labels[index], Modifier.size(17.dp), tint = color)
-            })
-
+        if (!tagsOnly && showScope) {
+            val chooseTarget: (Int) -> Unit = { index ->
+                if (targets[index] == SearchTarget.TAG) releaseInput()
+                onTarget(targets[index])
+            }
+            val selectedTarget = targets.indexOf(target).coerceAtLeast(0)
+            SectionTabViewport(selectedTarget, labels, 44.dp * targets.size,
+                Modifier.widthIn(max = 44.dp * targets.size).fillMaxWidth(), choose = chooseTarget,
+                symbol = { index -> Icon(icons[index], null, Modifier.padding(end = 5.dp).size(17.dp)) }) { width ->
+                MotionTabs(selectedTarget, labels, chooseTarget,
+                    modifier = Modifier.width(width),
+                    controlHeight = 44.dp, indicatorHeight = 34.dp, indicatorCornerRadius = 10.dp,
+                    fullWidthIndicator = true, treatment = MotionTabTreatment.Soft,
+                    fontSize = 11.sp, tooltips = labels, itemContent = { index, _, color ->
+                        Icon(icons[index], if (targets[index] == SearchTarget.TRANSLATION_GROUP)
+                            "汉化组，输入汉化组名称搜索拷贝作品" else labels[index], Modifier.size(17.dp), tint = color)
+                    })
+            }
         }
         if (target != SearchTarget.TITLE && showScope && !desktopPicker) {
             Text(if (target == SearchTarget.TRANSLATION_GROUP) "汉化组搜索使用拷贝来源。"
@@ -177,20 +190,25 @@ internal fun SearchScopeBar(
             Row(Modifier.fillMaxWidth().heightIn(min = if (desktop) 36.dp else 44.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f, fill = !desktopPicker).horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (!desktop || selectedPaths.size > 1) Row(verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier.semantics(mergeDescendants = true) {
-                                contentDescription = "已选 ${selectedPaths.size} 个标签"
-                            }) {
-                            Icon(Icons.Outlined.Check, null, Modifier.size(12.dp), tint = colors.onSurfaceVariant)
-                            Text(selectedPaths.size.toString(), style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant)
-                        }
-                        selectedTags.distinctBy { it.path }.forEach { tag ->
-                            SearchTagChoice(tag, selected = true, remove = true) { chooseTag(tag) }
+                    val tags = remember(selectedTags) { selectedTags.distinctBy { it.path } }
+                    BoxWithConstraints(Modifier.weight(1f, fill = !desktopPicker)) {
+                        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                        if (tags.size > 1 && maxWidth < (32 + 108 * tags.size).dp * scale) {
+                            var open by remember(tags) { mutableStateOf(false) }
+                            MotionTextButton({ open = !open }, modifier = Modifier.heightIn(min = 44.dp)
+                                .semantics { contentDescription = "已选 ${tags.size} 个标签，展开后可逐个移除" }) {
+                                Text("已选 ${tags.size}", Modifier.weight(1f, fill = false), maxLines = 1,
+                                    style = MaterialTheme.typography.labelLarge, overflow = TextOverflow.Ellipsis)
+                                Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(16.dp))
+                            }
+                            AnchoredActionMenu(open, tags.map { tag ->
+                                ActionMenuEntry("移除 · ${tag.name}", icon = Icons.Outlined.Close) { chooseTag(tag) }
+                            }, { open = false }, alignToStart = true)
+                        } else FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            tags.forEach { tag -> key(tag.path) {
+                                SearchTagChoice(tag, selected = true, remove = true) { chooseTag(tag) }
+                            } }
                         }
                     }
                     if (target == SearchTarget.TAG) {
@@ -244,30 +262,33 @@ internal fun SearchScopeBar(
                         }
                     }
                 }
+                val catalogue = directory
                 val terms = remember(query) { readingTerms(simplifiedTagQuery(query)) }
                 val prefixes = remember(terms) { terms.map { if (isReadingPinyin(it)) "\n$it" else null } }
-                val pinyin = if (prefixes.any { it != null }) {
-                    val state = remember(tagChoices) { mutableStateOf<List<String>?>(null) }
-                    LaunchedEffect(state) {
-                        state.value = withContext(Dispatchers.Default) {
-                            readingPinyinIndex(tagChoices.map { it.second.joinToString("\n") })
+                val transliterate = prefixes.any { it != null }
+                var pinyin by remember(catalogue) { mutableStateOf<List<String>?>(null) }
+                LaunchedEffect(catalogue, showChoices, transliterate) {
+                    if (showChoices && catalogue != null && transliterate && pinyin == null) {
+                        pinyin = withContext(Dispatchers.Default) {
+                            readingPinyinIndex(catalogue.entries.map { it.names.joinToString("\n") })
                         }
                     }
-                    state.value
-                } else null
-                val (themes, events) = remember(tagChoices, query, pinyin) {
-                    val resolvedPath = if (terms.isEmpty()) null else dev.mangaflow.data.copyTagForName(query, availableTags)?.path
-                    val matches = tagChoices.filterIndexed { i, (tag, names) ->
-                        tag.path == resolvedPath || terms.indices.all { j ->
-                            names.any { terms[j] in it } ||
-                                (pinyin != null && prefixes[j]?.let { it in pinyin[i] } == true)
-                        }
-                    }.map { it.first }
-                    val (conventions, genres) = matches.partition(::searchConventionTag)
-                    genres to conventions.sortedWith(compareByDescending<MangaTag> { copyEventNumber(it) }
-                        .thenBy { it.path })
                 }
-                val hasEvents = remember(tagChoices) { tagChoices.any { searchConventionTag(it.first) } }
+                val phonetic = if (transliterate) pinyin else null
+                var matches by remember(catalogue) { mutableStateOf<SearchTagMatches?>(null) }
+                LaunchedEffect(catalogue, showChoices, query, phonetic) {
+                    if (showChoices && catalogue != null && terms.isNotEmpty()) {
+                        matches = withContext(Dispatchers.Default) {
+                            catalogue.find(query, terms, prefixes, phonetic)
+                        }
+                    }
+                }
+                val rendered = if (terms.isEmpty()) catalogue?.all else matches
+                val current = rendered != null && (terms.isEmpty() || rendered.query == query)
+                val waiting = !current || transliterate && phonetic == null
+                val themes = rendered?.themes.orEmpty()
+                val events = rendered?.events.orEmpty()
+                val hasEvents = catalogue?.all?.events?.isNotEmpty() == true
                 val autoEvent = when {
                     query.isBlank() || choseTabForQuery -> eventTab
                     themes.isEmpty() && events.isNotEmpty() -> true
@@ -280,13 +301,12 @@ internal fun SearchScopeBar(
                     if (translationGroupAvailable) choices.flatMap { it.providerPaths.keys }.distinct() else emptyList()
                 }
                 if (hasEvents || origins.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    if (hasEvents) MotionTabs(if (showEvents) 1 else 0,
+                    if (hasEvents) FittedChoiceTabs(
                         if (query.isBlank()) listOf("题材", "展会") else listOf("题材 ${themes.size}", "展会 ${events.size}"),
-                        onSelect = {
+                        selected = if (showEvents) 1 else 0, enabled = showChoices, choose = {
                             choseTabForQuery = true
                             eventTab = it == 1
-                        }, modifier = Modifier.weight(1f).widthIn(max = 208.dp), controlHeight = 48.dp, indicatorHeight = 34.dp,
-                        treatment = MotionTabTreatment.Soft, fullWidthIndicator = true, fontSize = 12.sp)
+                        }, modifier = Modifier.widthIn(max = 208.dp).weight(1f, fill = false), height = 48.dp, fontSize = 12.sp)
                     if (!hasEvents) Spacer(Modifier.weight(1f))
                     if (origins.isNotEmpty()) MotionTextButton(onClick = { showTagSources = !showTagSources }) {
                         Text(if (showTagSources) "收起来源" else "标签来源", fontSize = 11.sp)
@@ -312,7 +332,7 @@ internal fun SearchScopeBar(
                             }
                         }
                         when {
-                            tagsLoading && choices.isEmpty() -> Row(Modifier.heightIn(min = 44.dp),
+                            (tagsLoading || waiting) && choices.isEmpty() -> Row(Modifier.heightIn(min = 44.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 MotionBusyIndicator(Modifier.size(16.dp).semantics { contentDescription = "正在读取标签" },
                                     color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
@@ -320,11 +340,13 @@ internal fun SearchScopeBar(
                             choices.isEmpty() -> if (tagsError == null) Text(
                                 if (query.isBlank()) "暂无可选标签" else if (showEvents) "没有匹配的展会" else "没有匹配的题材",
                                 color = colors.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.padding(vertical = 8.dp))
-                            else -> FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            else -> FlowRow(Modifier.fillMaxWidth().motionInputGate(current && showChoices),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 choices.forEach { tag ->
                                     key(tag.path) {
                                         SearchTagChoice(tag, tag.path in selectedPaths,
-                                            includeProvenance = translationGroupAvailable, showOrigins = showTagSources) { chooseTag(tag) }
+                                            includeProvenance = translationGroupAvailable, showOrigins = showTagSources,
+                                            enabled = current && showChoices) { if (current && showChoices) chooseTag(tag) }
                                     }
                                 }
                             }
@@ -348,6 +370,50 @@ internal fun SearchScopeBar(
 }
 
 private val CopyEventName = Regex("C\\s*(\\d{1,4})", RegexOption.IGNORE_CASE)
+private class IndexedSearchTag(val tag: MangaTag, val names: List<String>, val event: Boolean)
+private class SearchTagMatches(val query: String, val themes: List<MangaTag>, val events: List<MangaTag>)
+private class SearchTagDirectory(
+    val entries: List<IndexedSearchTag>, val all: SearchTagMatches, val pathsByName: Map<String, String>,
+) {
+    suspend fun find(query: String, terms: List<String>, prefixes: List<String?>, pinyin: List<String>?): SearchTagMatches {
+        val context = currentCoroutineContext()
+        val resolvedPath = pathsByName[copyGenreLookupKey(query)]
+        val themes = mutableListOf<MangaTag>()
+        val events = mutableListOf<MangaTag>()
+        entries.forEachIndexed { i, entry ->
+            context.ensureActive()
+            if (entry.tag.path == resolvedPath || terms.indices.all { j ->
+                entry.names.any { terms[j] in it } ||
+                    (pinyin != null && prefixes[j]?.let { it in pinyin[i] } == true)
+            }) {
+                if (entry.event) events.add(entry.tag) else themes.add(entry.tag)
+            }
+        }
+        return SearchTagMatches(query, themes, events)
+    }
+}
+
+private suspend fun buildTagDirectory(tags: List<MangaTag>): SearchTagDirectory {
+    val context = currentCoroutineContext()
+    val names = mutableMapOf<String, String>()
+    val paths = mutableSetOf<String>()
+    val themes = mutableListOf<IndexedSearchTag>()
+    val events = mutableListOf<IndexedSearchTag>()
+    for (tag in tags) {
+        context.ensureActive()
+        names.getOrPut(copyGenreDisplayKey(tag.name)) { tag.path }
+        if (!paths.add(tag.path)) continue
+        val search = (listOf(tag.name, tag.path) + tag.aliases)
+            .map { simplifiedTagQuery(normalizeNfkc(it)).lowercase() }.distinct()
+        val event = searchConventionTag(tag)
+        val entry = IndexedSearchTag(tag, search, event)
+        if (event) events.add(entry) else themes.add(entry)
+    }
+    // Keep the same ordering for every prefix and for its phonetic projection.
+    events.sortWith(compareByDescending<IndexedSearchTag> { copyEventNumber(it.tag) }.thenBy { it.tag.path })
+    return SearchTagDirectory(themes + events, SearchTagMatches("", themes.map { it.tag }, events.map { it.tag }), names)
+}
+
 private fun copyEventNumber(tag: MangaTag): Int? =
     CopyEventName.matchEntire(tag.name.trim())?.groupValues?.get(1)?.toIntOrNull()
 
@@ -386,8 +452,7 @@ internal fun RecentCopyGroupSearches(terms: List<String>, query: String, onChoos
                 Icon(Icons.Outlined.DeleteOutline, "清除最近搜过的汉化组", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
         }
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             terms.forEach { term ->
                 val current = term == query.trim()
                 MotionTextButton(onClick = { keyboard?.hide(); focus.clearFocus(force = true); onChoose(term) },
@@ -404,16 +469,16 @@ internal fun RecentCopyGroupSearches(terms: List<String>, query: String, onChoos
 
 @Composable
 private fun SearchTagChoice(tag: MangaTag, selected: Boolean, remove: Boolean = false,
-    includeProvenance: Boolean = false, showOrigins: Boolean = false, onClick: () -> Unit) {
+    includeProvenance: Boolean = false, showOrigins: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     val interaction = remember(tag.path) { MutableInteractionSource() }
     val origins = if (includeProvenance && !remove) tag.providerPaths.keys else emptySet()
     val copyCount = tag.count?.takeIf { it >= 0 && "copy" in origins }
     Box(Modifier.heightIn(min = if (desktop) 36.dp else 48.dp)
-        .toggleable(selected, interactionSource = interaction, indication = null, role = Role.Checkbox,
+        .toggleable(selected, interactionSource = interaction, indication = null, role = Role.Checkbox, enabled = enabled,
             onValueChange = { onClick() })
-        .motionPress(interaction, pressedScale = .97f)
+        .motionPress(interaction, enabled = enabled, pressedScale = .97f)
         .semantics(mergeDescendants = true) {
             contentDescription = listOfNotNull(if (remove) "移除${tag.name}标签" else tag.name,
                 origins.takeIf { it.isNotEmpty() }?.joinToString("、", prefix = "支持来源 ") { sourceDisplayName(it) },

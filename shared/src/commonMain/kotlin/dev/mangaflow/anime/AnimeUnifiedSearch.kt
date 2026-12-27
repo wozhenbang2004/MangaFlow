@@ -45,7 +45,7 @@ data class AnimeSearchGroup(
 /** A single in-memory return point for a temporarily unmounted search. Native URLs never enter saved state. */
 internal class AnimeSearchReturn(
     val visit: Pair<Long, Long>, val reference: AnimeSourceTitle?, val referenceDraft: String,
-    val query: String, val group: AnimeSearchGroup?, val keyboard: Boolean,
+    val query: String, val group: AnimeSearchGroup?, val keyboard: Boolean, val rowOffset: Int?,
 )
 
 internal data class AnimeSearchIndex(
@@ -117,6 +117,7 @@ internal class AnimeUnifiedSearch(
     private val repository: AnimeSourceRepository,
     private val douban: DoubanAnimeRepository,
     private val sourceOrder: (String) -> Double,
+    private var observed: Boolean = true,
 ) {
     private data class Route(val snapshot: DownloadRouteSnapshot?, val error: String? = null) {
         fun requireAvailable() = snapshot ?: throw DownloadRouteException(error ?: "网络线路不可用。")
@@ -139,6 +140,38 @@ internal class AnimeUnifiedSearch(
     private var groupingReplacement = 0L
     private var firstPageIndexSubject: AnimeSubject? = null
     private var generation = 0L
+    // Route and revision invalidations still retire stale results while a search is
+    // hidden. Only the visible query may start their replacements or late aliases.
+    private var pendingIndex: Boolean? = null
+    private val pendingSources = linkedSetOf<String>()
+    private var pendingAliases = false
+
+    internal fun setObserved(value: Boolean) {
+        if (observed == value) return
+        observed = value
+        if (!value || mutableState.value.query.isBlank()) return
+        reconcile()
+        startPendingReads()
+        if (pendingAliases) retryAvailableAliases()
+        // Hidden result arrivals only update their independent rows and cursors.
+        // Materialize one current grouping when the original query is shown again.
+        val latest = mutableState.value
+        if (latest.grouping && groupingJob?.isActive != true)
+            publish(latest, regroup = true, replacesItems = true)
+    }
+
+    private fun startPendingReads() {
+        if (pendingIndex == null && pendingSources.isEmpty()) return
+        val refresh = pendingIndex
+        val ids = pendingSources.toList()
+        pendingIndex = null
+        pendingSources.clear()
+        if (refresh != null) requestIndex(forceRefresh = refresh)
+        if (ids.isNotEmpty()) {
+            val available = repository.providers.associateBy { it.id }
+            ids.forEach { id -> available[id]?.let { requestSource(it) } }
+        }
+    }
 
     fun search(query: String, indexOnly: Boolean, provider: AnimeDiscoveryProvider = AnimeDiscoveryProvider.DOUBAN,
         resubmit: Boolean = true) {
@@ -151,6 +184,9 @@ internal class AnimeUnifiedSearch(
             groupingJob?.cancel()
             sourceJobs.values.forEach { it.cancel() }
             sourceJobs.clear()
+            pendingIndex = null
+            pendingSources.clear()
+            pendingAliases = false
             sourceTerms.clear()
             firstPageAttempts.clear()
             aliasRetries.clear()
@@ -160,6 +196,9 @@ internal class AnimeUnifiedSearch(
             mutableState.value = AnimeUnifiedSearchState(query = query, indexOnly = indexOnly, catalogProvider = provider)
         } else if (indexOnly != current.indexOnly) publish(current.copy(indexOnly = indexOnly), regroup = true, replacesItems = true)
         reconcile()
+        // A deliberate submit can precede composition. Restored references wait for
+        // their own visible panel, including when a detail closes in the background.
+        if (resubmit) startPendingReads()
         // Only a deliberate repeat retries failed or empty reads. Restoring a
         // selection preserves completed pages and never advances another provider.
         if (resubmit && query == current.query && provider == current.catalogProvider && indexOnly == current.indexOnly) {
@@ -207,16 +246,23 @@ internal class AnimeUnifiedSearch(
                 retained[provider.id]?.takeIf { provider.id !in refreshed }
                     ?: AnimeSourceResult(provider.id, provider.name)
             }), regroup = true, replacesItems = true)
-        if (refreshIndex) requestIndex(forceRefresh = changedIndexRoute)
-        providers.filter { (provider, _) -> provider.id in refreshed }.forEach { (provider, _) -> requestSource(provider) }
+        if (refreshIndex) pendingIndex = changedIndexRoute
+        pendingSources.removeAll(removed)
+        pendingSources.addAll(refreshed)
+        if (observed) startPendingReads()
     }
 
-    fun loadMore() {
+    fun loadMore(shown: AnimeUnifiedSearchState = mutableState.value) {
         val state = mutableState.value
-        if (state.index.canLoadMore) requestIndex()
+        if (!observed || state.query != shown.query || state.indexOnly != shown.indexOnly ||
+            state.catalogProvider != shown.catalogProvider) return
+        val ready = shown.sources.filter { it.canLoadMoreSearch }.associateBy { it.providerId }
+        if (state.index === shown.index && state.index.canLoadMore) requestIndex()
         if (state.indexOnly) return
-        val ready = state.sources.filter { it.canLoadMoreSearch }.mapTo(mutableSetOf()) { it.providerId }
-        repository.providers.filter { it.id in ready }.forEach(::requestSource)
+        // Another result may have completed during a wheel gesture. Advance only
+        // cursors represented by the exact rows that triggered this request.
+        val pages = state.sources.filter { ready[it.providerId] === it }.mapTo(mutableSetOf()) { it.providerId }
+        if (pages.isNotEmpty()) repository.providers.filter { it.id in pages }.forEach(::requestSource)
     }
 
     fun retryIndex() {
@@ -317,9 +363,7 @@ internal class AnimeUnifiedSearch(
                 }
                 publish(live.copy(index = index), regroup = index.displayedItems != live.index.displayedItems,
                     replacesItems = live.index.displayedItems.isNotEmpty())
-                if (aliases != null) firstPageAttempts.keys.toList().forEach { sourceId ->
-                    repository.provider(sourceId)?.let(::retryWithIndexTerms)
-                }
+                if (aliases != null) retryAvailableAliases()
             } catch (failure: Exception) {
                 // Cancellation of this job belongs to a new query. A still-active owner
                 // whose child stopped needs a terminal state instead of an endless spinner.
@@ -338,19 +382,30 @@ internal class AnimeUnifiedSearch(
 
     private fun requestSource(provider: AnimeProvider) = requestSource(provider, emptyList())
 
+    private fun retryAvailableAliases() {
+        pendingAliases = !observed && firstPageAttempts.isNotEmpty()
+        if (!observed || firstPageAttempts.isEmpty()) return
+        repository.providers.filter { it.id in firstPageAttempts }.forEach(::retryWithIndexTerms)
+    }
+
     // Publish the source's first page while the index is still loading. A confirmed
     // alternate title can recover an empty first page or a page with only other works.
     private fun retryWithIndexTerms(provider: AnimeProvider) {
         if (provider.id in aliasRetries) return
         val attempted = firstPageAttempts[provider.id] ?: return
+        if (!observed) {
+            pendingAliases = true
+            return
+        }
         val previous = mutableState.value.sources.firstOrNull { it.providerId == provider.id } ?: return
         if (previous.error != null || previous.loading || previous.loadingMore) return
+        val newTerms = mutableState.value.index.searchTerms.filter { it !in attempted }
+        if (newTerms.isEmpty()) return
         if (previous.items.isNotEmpty()) {
             val subject = firstPageIndexSubject ?: return
             if (previous.items.any { autoPlaySubjectCandidate(subject, it) }) return
         }
-        val newTerms = mutableState.value.index.searchTerms.filter { it !in attempted }
-        if (newTerms.isNotEmpty()) requestSource(provider, newTerms)
+        requestSource(provider, newTerms)
     }
 
     private fun requestSource(provider: AnimeProvider, newTerms: List<String>, forceRefresh: Boolean = false) {
@@ -404,42 +459,25 @@ internal class AnimeUnifiedSearch(
                 }
                 val (matchedTerm, found) = searchAnimeVariants(terms.filterNot { it in attempted }, read = ::read)
                 if (!current()) return@launch
-                check(found.all { it.sourceId == provider.id && (it.sourceRevision == null || it.sourceRevision == key.revision) }) {
-                    "来源返回的条目身份已变化，请重试。"
-                }
+                val merged = if (found.isEmpty()) SearchPage(previous.items, added = false, changed = false)
+                    else withContext(Dispatchers.Default) {
+                        mergeSearchPage(previous.items, found, provider.id, key.revision)
+                    }
+                if (!current()) return@launch
                 if (lateRetry) aliasRetries.remove(provider.id)
                 if (lateRetry && found.isEmpty() && (previous.items.isNotEmpty() || previous.error != null)) {
                     publishSource(previous)
                     return@launch
                 }
                 if (page == 1 && !keepCursor && found.isNotEmpty()) sourceTerms[provider.id] = matchedTerm
-                val itemsByIdentity = previous.items.associateByTo(linkedMapOf()) { it.id to it.url }
-                val added = found.any { (it.id to it.url) !in itemsByIdentity }
-                for (incoming in found) {
-                    val identity = incoming.id to incoming.url
-                    val existing = itemsByIdentity[identity]
-                    // A later alias/page may enrich the same native catalogue. Retain its
-                    // position and other results instead of discarding the newer evidence.
-                    itemsByIdentity[identity] = incoming.copy(
-                        coverUrl = incoming.coverUrl.ifBlank { existing?.coverUrl.orEmpty() },
-                        year = incoming.year ?: existing?.year,
-                        episodeCount = incoming.episodeCount ?: existing?.episodeCount,
-                        externalIds = existing?.externalIds.orEmpty() + incoming.externalIds
-                            .mapValues { it.value.trim() }.filterValues(String::isNotBlank),
-                        updateText = incoming.updateText.ifBlank { existing?.updateText.orEmpty() },
-                        ratingText = incoming.ratingText.ifBlank { existing?.ratingText.orEmpty() },
-                        sourceRevision = key.revision,
-                    )
-                }
-                val items = itemsByIdentity.values.toList()
-                if (added && !keepCursor) overlappingPages.remove(provider.id)
+                if (merged.added && !keepCursor) overlappingPages.remove(provider.id)
                 // A provider may return one overlapping page when new episodes shift its results.
                 val hasMore = if (keepCursor) previous.hasMore else provider.supportsSearchPagination &&
-                    found.isNotEmpty() && page < Int.MAX_VALUE && (added || overlappingPages.add(provider.id))
-                publishSource(previous.copy(items = items, page = if (keepCursor) previous.page else page,
+                    found.isNotEmpty() && page < Int.MAX_VALUE && (merged.added || overlappingPages.add(provider.id))
+                publishSource(previous.copy(items = merged.items, page = if (keepCursor) previous.page else page,
                     hasMore = hasMore, error = if (keepCursor) previous.error else null,
                     fromSearchCache = previous.fromSearchCache || fromCache),
-                    regroup = items != previous.items, replacesItems = previous.items.isNotEmpty())
+                    regroup = merged.changed, replacesItems = previous.items.isNotEmpty())
             } catch (failure: Exception) {
                 if (failure is CancellationException && !isActive) throw failure
                 if (current()) {
@@ -483,11 +521,11 @@ internal class AnimeUnifiedSearch(
             return
         }
         mutableState.value = state.copy(grouping = true)
-        if (groupingJob?.isActive == true) return
+        if (!observed || groupingJob?.isActive == true) return
         // Source and catalogue responses may arrive during a full title match. Keep one worker and
         // pick up the newest snapshot without starting overlapping CPU work for every verified row.
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            while (true) {
+            while (observed) {
                 val revision = groupingRevision
                 val input = mutableState.value
                 val groups = withContext(Dispatchers.Default) {
@@ -586,6 +624,37 @@ internal suspend fun searchAnimeVariants(terms: List<String>, target: AnimeSubje
     firstResult?.let { return it }
     failure?.let { throw it }
     return terms.firstOrNull().orEmpty() to emptyList()
+}
+
+private class SearchPage(val items: List<AnimeSourceTitle>, val added: Boolean, val changed: Boolean)
+
+/** Keep native identities and order stable when a later page or alternate title enriches a row.
+ * This worker owns no mutable cursor. Only the original request can publish the resulting list. */
+private fun mergeSearchPage(previous: List<AnimeSourceTitle>, found: List<AnimeSourceTitle>,
+    providerId: String, revision: String): SearchPage {
+    val byIdentity = previous.associateByTo(linkedMapOf()) { it.id to it.url }
+    var added = false
+    for (incoming in found) {
+        check(incoming.sourceId == providerId && (incoming.sourceRevision == null || incoming.sourceRevision == revision)) {
+            "来源返回的条目身份已变化，请重试。"
+        }
+        val identity = incoming.id to incoming.url
+        val existing = byIdentity[identity]
+        if (existing == null) added = true
+        byIdentity[identity] = incoming.copy(
+            coverUrl = incoming.coverUrl.ifBlank { existing?.coverUrl.orEmpty() },
+            year = incoming.year ?: existing?.year,
+            episodeCount = incoming.episodeCount ?: existing?.episodeCount,
+            externalIds = existing?.externalIds.orEmpty() + incoming.externalIds
+                .mapValues { it.value.trim() }.filterValues(String::isNotBlank),
+            updateText = incoming.updateText.ifBlank { existing?.updateText.orEmpty() },
+            ratingText = incoming.ratingText.ifBlank { existing?.ratingText.orEmpty() },
+            sourceRevision = revision,
+        )
+    }
+    val items = byIdentity.values.toList()
+    val changed = added || previous != items
+    return SearchPage(if (changed) items else previous, added, changed)
 }
 
 internal fun groupAnimeSearch(

@@ -31,7 +31,7 @@ import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.gestures.stopScroll
-import androidx.compose.foundation.horizontalScroll
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -1686,18 +1686,38 @@ private fun DetailTags(manga: Manga, modifier: Modifier = Modifier, onArtwork: B
         }.distinctBy { it.first }
     }
     if (tags.isEmpty()) return
-    val labels: @Composable () -> Unit = {
-        tags.take(maximumVisible.coerceAtLeast(1)).forEachIndexed { index, (tag, topic) ->
-            DetailTag(tag, index, onArtwork, enabled, largeTouchTarget = largeTouchTarget,
+    val limit = minOf(tags.size, maximumVisible.coerceAtLeast(1))
+    val tall = largeTouchTarget || platformKind != PlatformKind.DESKTOP
+    val labels: @Composable (Int) -> Unit = { count ->
+        tags.take(count).forEachIndexed { index, (tag, topic) ->
+            DetailTag(tag, index, onArtwork, enabled, largeTouchTarget = tall,
                 onClick = if (topic) onTag?.let { action -> { action(tag) } } else null)
         }
-        if (tags.size > maximumVisible && onMore != null) DetailTag("+${tags.size - maximumVisible}",
-            maximumVisible, onArtwork, enabled, largeTouchTarget = largeTouchTarget, onClickLabel = "查看全部标签", onClick = onMore)
+        if (tags.size > count && onMore != null) DetailTag(if (count == 0) "标签 ${tags.size}" else "+${tags.size - count}",
+            count, onArtwork, enabled, largeTouchTarget = tall, onClickLabel = "查看全部标签", onClick = onMore)
     }
-    if (wrap) FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalArrangement = Arrangement.spacedBy(1.dp)) { labels() }
-    else Row(modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = if (onArtwork) 0.dp else 3.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) { labels() }
+    if (wrap || onMore == null) FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(1.dp)) { labels(limit) }
+    else BoxWithConstraints(modifier.fillMaxWidth().padding(top = if (onArtwork) 0.dp else 3.dp)) {
+        val density = LocalDensity.current
+        val style = MaterialTheme.typography.labelMedium
+        val weight = style.fontWeight ?: FontWeight.Normal
+        val names = remember(tags, limit) { tags.take(limit).map { it.first } + "+${tags.size}" }
+        val widths = rememberTabLabelPixels(names, style.fontSize, weight, weight, style)
+        val minimum = if (tall) 48.dp else 32.dp
+        fun width(index: Int) = maxOf(minimum, with(density) { widths[index].toDp() } + 17.dp)
+        var used = 0.dp
+        var count = 0
+        for (index in 0 until limit) {
+            val after = used + width(index) + if (index == 0) 0.dp else 6.dp
+            val reserve = if (index + 1 == tags.size) 0.dp else 6.dp + width(limit)
+            if (after + reserve > maxWidth) break
+            used = after
+            count++
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically) { labels(count) }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

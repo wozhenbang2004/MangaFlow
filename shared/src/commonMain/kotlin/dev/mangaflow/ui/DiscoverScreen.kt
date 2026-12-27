@@ -11,7 +11,7 @@ import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -409,8 +409,8 @@ fun DiscoverScreen(
     val browse = if (!state.isSearch) state else backgroundState
     val browseKey = browseContentKey(browse)
     val featuredIds = rememberFeaturedIds(browse, adultProfile)
-    var sceneSelections by rememberSaveable(adultProfile) { mutableStateOf(arrayListOf<String>()) }
-    val positions = rememberSaveable(saver = BrowsePositionsSaver) { LinkedHashMap<String, LazyGridState>() }
+    val positions = if (adultProfile) remember { LinkedHashMap<String, MangaBrowsePosition>() }
+        else rememberSaveable(saver = BrowsePositionsSaver) { LinkedHashMap() }
     var actionsManga by remember { mutableStateOf<Manga?>(null) }
     var ratingsManga by remember { mutableStateOf<Manga?>(null) }
     val sourceFan = remember { MetricSourceFanState() }
@@ -464,13 +464,6 @@ fun DiscoverScreen(
                 featuredIds = featuredIds,
                 favorites = favorites,
                 history = history, onContinue = onContinue, onChapterHistory = onChapterHistory, isFavorite = isFavorite,
-                stageSelection = sceneSelections.chunked(2).firstOrNull { it.firstOrNull() == paneKey }?.getOrNull(1),
-                onSelectFeatured = { id ->
-                    if (selectedPane) {
-                        val retained = sceneSelections.chunked(2).filterNot { it.firstOrNull() == paneKey }
-                        sceneSelections = ArrayList(listOf(paneKey, id) + retained.take(23).flatten())
-                    }
-                },
                 columns = (if (pane.mode == DiscoveryMode.LATEST) updateColumns else discoverColumns).let {
                     if (platformKind == PlatformKind.DESKTOP) it.coerceIn(0, 8) else it.coerceIn(1, 4)
                 },
@@ -1327,14 +1320,12 @@ private enum class DiscoveryShelf(val label: String) {
 @Composable
 private fun DiscoveryPane(
     state: BrowseState,
-    positions: LinkedHashMap<String, LazyGridState>,
+    positions: LinkedHashMap<String, MangaBrowsePosition>,
     repository: MangaRepository,
     featuredIds: List<String>,
     favorites: List<Manga>,
     history: List<ReadingProgress>, onContinue: ((ReadingProgress) -> Unit)?,
     onChapterHistory: ((ReadingProgress) -> Unit)?, isFavorite: (Manga) -> Boolean,
-    stageSelection: String?,
-    onSelectFeatured: (String) -> Unit,
     columns: Int,
     onColumnsChange: (Int) -> Unit,
     backdrop: HazeState,
@@ -1359,12 +1350,17 @@ private fun DiscoveryPane(
 ) {
     val paneKey = browseContentKey(state)
     var layoutPresent by remember(paneKey) { mutableStateOf(false) }
-    val returningToPane = remember(paneKey) { paneKey in positions }
-    val retainedGrid = remember(paneKey) {
-        val saved = positions.remove(paneKey) ?: LazyGridState()
+    val returningToPane = remember(positions, paneKey) { paneKey in positions }
+    val place = remember(positions, paneKey) {
+        val saved = positions.remove(paneKey) ?: MangaBrowsePosition()
         positions[paneKey] = saved
         while (positions.size > 24) positions.remove(positions.keys.first())
         saved
+    }
+    val retainedGrid = remember(place) { LazyGridState(place.index, place.offset) }
+    DisposableEffect(place, retainedGrid) {
+        place.visible = retainedGrid
+        onDispose { place.detach(retainedGrid) }
     }
     val loadingGrid = remember(paneKey) { LazyGridState() }
     // Hydrate disk snapshots before a short loading layout can clamp the saved position.
@@ -1447,7 +1443,7 @@ private fun DiscoveryPane(
                 unified.canAssociateWorkSource(book, book.sourceId)
         }.map { it.manga }.distinctBy(Manga::id).take(12).toList()
     } else emptyList()
-    var requestedShelf by rememberSaveable(paneKey, adultProfile) { mutableStateOf(DiscoveryShelf.TODAY) }
+    var requestedShelf by place.shelf
     val mixedSources = when {
         !adultProfile -> false
         booksBySource.isNotEmpty() -> booksBySource.size > 1
@@ -1513,9 +1509,9 @@ private fun DiscoveryPane(
     val resuming = shelf == DiscoveryShelf.READING
     // During hydration an unavailable shelf may reappear. Keep its requested selection until
     // the user chooses a different one, and keep each shelf's page independent of the others.
-    var pickedId by rememberSaveable(paneKey, adultProfile) { mutableStateOf<String?>(null) }
-    var readingId by rememberSaveable(paneKey, adultProfile) { mutableStateOf<String?>(null) }
-    var pickPage by rememberSaveable(paneKey) { mutableStateOf(0) }
+    var pickedId by place.picked
+    var readingId by place.reading
+    var pickPage by place.batch
     val pageCount = ((picks.size + 3) / 4).coerceAtLeast(1)
     val currentPickPage = pickPage.coerceIn(0, pageCount - 1)
     val featured = when {
@@ -1571,11 +1567,14 @@ private fun DiscoveryPane(
         (maxHeight - topPadding - shelfHeight - reasonHeight).coerceAtLeast(1.dp), fontScale)
     val selection = when (shelf) {
         DiscoveryShelf.CATALOG -> null
-        DiscoveryShelf.TODAY -> stageSelection
+        DiscoveryShelf.TODAY -> place.featured.value
         DiscoveryShelf.PICKS -> pickedId
         DiscoveryShelf.READING -> readingId
     }
     val selectedFeature = featured.firstOrNull { it.id == selection } ?: featured.firstOrNull()
+    val onSelectFeatured: (String) -> Unit = { id ->
+        if (active && !layoutPresent && featured.any { it.id == id }) place.featured.value = id
+    }
     val selectFeature: (String) -> Unit = { id ->
         if (active && !layoutPresent && id != selectedFeature?.id && featured.any { it.id == id }) {
             when (shelf) {
@@ -1609,7 +1608,6 @@ private fun DiscoveryPane(
     val wideCards = desktop && !ranking && columns != 1 && cellWidth >= maxOf(292.dp, 112.dp + 122.dp * fontScale)
     val decodeSize = if (desktop && !ranking && columns != 1) LocalDensity.current.coverDecodeSize(
         if (wideCards) 96.dp else cellWidth, if (wideCards) 96f / 140f else 2f / 3f) else null
-    val scrollSectionActions = sectionWidth < 132.dp
     val showCategoryLabel = indexed || androidManga && sectionWidth >= 330.dp && fontScale <= 1.3f
     // Put the larger gap below each book's caption, keeping the section heading close to its first row.
     val afterCover = when {
@@ -1684,16 +1682,15 @@ private fun DiscoveryPane(
                 }
             }
             // A low strip of ink groups the three utility glyphs. Their touch targets stay full height.
-            Row(Modifier.then(if (scrollSectionActions) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
-                .drawBehind {
-                    if (!desktop) {
+            FlowRow(Modifier.drawBehind {
+                    if (!desktop && size.height <= 48.dp.toPx()) {
                         val h = minOf(size.height, 32.dp.toPx())
                         val insetX = minOf(size.width / 2f, 2.dp.toPx())
                         drawRoundRect(toolsBackground, Offset(insetX, (size.height - h) / 2f),
                             Size(size.width - insetX * 2f, h), CornerRadius(h / 2f))
                     }
                 },
-                verticalAlignment = Alignment.CenterVertically) {
+                itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
                 BrowseCacheStatus(state, backdrop, active)
                 DiscoveryLayoutControl(columns, visibleColumns, backdrop, active, onColumnsChange,
                     onPresenceChange = { layoutPresent = it })
@@ -2643,22 +2640,17 @@ internal fun DiscoveryLayoutControl(
     DisposableEffect(Unit) { onDispose { reportPresence(false) } }
     val cellWidth = 44.dp * density.fontScale.coerceIn(1f, 1.35f)
     val fullWidth = with(density) { (cellWidth * choices.size + 8.dp).roundToPx() }
-    val minimumWidth = with(density) { (cellWidth + 8.dp).roundToPx() }
-    var placement by remember { mutableStateOf<LayoutMenuPlacement?>(null) }
-    val scroll = rememberScrollState()
-    LaunchedEffect(expanded, scroll.maxValue) {
-        // Selection moves inside the retained strip; it must not jump its
-        // scroll origin while the new indicator is travelling or folding away.
-        if (expanded) scroll.scrollTo(with(density) { (cellWidth * selected).roundToPx() }
-            .coerceIn(0, scroll.maxValue))
-    }
-    val position = remember(density, fullWidth, minimumWidth, desktop) {
+    val hostWidth = LocalMangaWindow.current.width
+    var placement by remember(hostWidth, fullWidth) { mutableStateOf<LayoutMenuPlacement?>(null) }
+    val useMenu = hostWidth < cellWidth * choices.size + 32.dp || density.fontScale > 1.35f ||
+        placement?.let { it.width < fullWidth } == true
+    val position = remember(density, fullWidth) {
         val gap = with(density) { 4.dp.roundToPx() }
         val margin = with(density) { 12.dp.roundToPx() }
         object : PopupPositionProvider {
             override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize,
                 layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
-                val marginX = minOf(margin, ((windowSize.width - minimumWidth) / 2).coerceAtLeast(0))
+                val marginX = minOf(margin, ((windowSize.width - fullWidth) / 2).coerceAtLeast(0))
                 val available = (windowSize.width - 2 * marginX).coerceAtLeast(1)
                 val left = (anchorBounds.left - gap - marginX).coerceIn(0, available)
                 val right = (windowSize.width - marginX - anchorBounds.right - gap).coerceIn(0, available)
@@ -2667,10 +2659,11 @@ internal fun DiscoveryLayoutControl(
                 val end = if (ltr) right else left
                 val below = windowSize.height - margin - anchorBounds.bottom - gap
                 val above = anchorBounds.top - gap - margin
-                val side = if (maxOf(start, end) < minimumWidth) {
+                // Use the space above or below the trigger before splitting any option.
+                val side = if (maxOf(start, end) < fullWidth) {
                     if (below >= popupContentSize.height || below >= above) LayoutMenuSide.BELOW else LayoutMenuSide.ABOVE
                 } else {
-                    val preferStart = start >= fullWidth || start >= end || !desktop && start >= minimumWidth
+                    val preferStart = start >= fullWidth
                     if (preferStart == ltr) LayoutMenuSide.LEFT else LayoutMenuSide.RIGHT
                 }
                 val room = when (side) {
@@ -2727,7 +2720,15 @@ internal fun DiscoveryLayoutControl(
                 }
             }
         }
-        if (present) Popup(popupPositionProvider = position,
+        if (useMenu) {
+            val entries = choices.mapIndexed { index, choice ->
+                ActionMenuEntry(labels[index], selected = choice == columns,
+                    icon = if (choice == 1) Icons.Outlined.ViewList else Icons.Outlined.GridView) {
+                    if (enabled && choice != columns) onChange(choice)
+                }
+            }
+            AnchoredActionMenu(expanded && enabled, entries, { expanded = false }, backdrop = backdrop)
+        } else if (present) Popup(popupPositionProvider = position,
             onDismissRequest = { closeAfterChoice = null; expanded = false },
             properties = PopupProperties(focusable = expanded && enabled)) {
             val bounds = placement
@@ -2758,7 +2759,7 @@ internal fun DiscoveryLayoutControl(
                         layout(constraints.maxWidth, constraints.maxHeight) {
                             placeable.placeRelative(if (horizontal && opensToStart) constraints.maxWidth - railWidth else 0, 0)
                         }
-                    }.width(panelWidth).height(44.dp).horizontalScroll(scroll).padding(horizontal = 4.dp),
+                    }.width(panelWidth).height(44.dp).padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         MotionTabs(
                             selected = choices.indexOf(displayedChoice).coerceAtLeast(0),
@@ -3338,13 +3339,56 @@ private val SearchPositionsSaver = listSaver<LinkedHashMap<String, MangaSearchPo
     } },
 )
 
-private val BrowsePositionsSaver = listSaver<LinkedHashMap<String, LazyGridState>, Any>(
-    save = { positions -> positions.entries.flatMap { (key, state) ->
-        listOf(key, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
+/** A closed pane keeps only its coordinates and small identifiers. Retaining its
+ * LazyGridState would also retain measured rows, prefetch handles and item providers. */
+private class MangaBrowsePosition(
+    private var savedIndex: Int = 0, private var savedOffset: Int = 0,
+    initialShelf: DiscoveryShelf = DiscoveryShelf.TODAY, featuredId: String? = null,
+    pickedId: String? = null, readingId: String? = null, pickPage: Int = 0,
+) {
+    var visible: LazyGridState? = null
+    val index get() = visible?.firstVisibleItemIndex ?: savedIndex
+    val offset get() = visible?.firstVisibleItemScrollOffset ?: savedOffset
+    val shelf = mutableStateOf(initialShelf)
+    val featured = mutableStateOf(featuredId)
+    val picked = mutableStateOf(pickedId)
+    val reading = mutableStateOf(readingId)
+    val batch = mutableStateOf(pickPage)
+
+    fun detach(grid: LazyGridState) {
+        if (grid !== visible) return
+        savedIndex = grid.firstVisibleItemIndex
+        savedOffset = grid.firstVisibleItemScrollOffset
+        visible = null
+    }
+}
+
+private val BrowsePositionsSaver = listSaver<LinkedHashMap<String, MangaBrowsePosition>, Any>(
+    save = { positions -> buildList {
+        add(2)
+        for ((key, state) in positions) {
+            add(key)
+            add(state.index)
+            add(state.offset)
+            add(state.shelf.value.name)
+            add(state.featured.value.orEmpty())
+            add(state.picked.value.orEmpty())
+            add(state.reading.value.orEmpty())
+            add(state.batch.value)
+        }
     } },
-    restore = { saved -> LinkedHashMap<String, LazyGridState>().apply {
-        saved.chunked(3).forEach { entry ->
-            if (entry.size == 3) put(entry[0] as String, LazyGridState(entry[1] as Int, entry[2] as Int))
+    restore = { saved -> LinkedHashMap<String, MangaBrowsePosition>().apply {
+        val extended = saved.firstOrNull() == 2
+        val stride = if (extended) 8 else 3
+        saved.drop(if (extended) 1 else 0).chunked(stride).takeLast(24).forEach { entry ->
+            if (entry.size != stride) return@forEach
+            val key = entry[0] as? String ?: return@forEach
+            val index = (entry[1] as? Int)?.coerceAtLeast(0) ?: return@forEach
+            val offset = (entry[2] as? Int)?.coerceAtLeast(0) ?: return@forEach
+            fun id(slot: Int) = (entry.getOrNull(slot) as? String)?.takeIf { it.isNotEmpty() }
+            val shelf = DiscoveryShelf.entries.firstOrNull { it.name == id(3) } ?: DiscoveryShelf.TODAY
+            put(key, MangaBrowsePosition(index, offset, shelf, id(4), id(5), id(6),
+                (entry.getOrNull(7) as? Int)?.coerceAtLeast(0) ?: 0))
         }
     } },
 )

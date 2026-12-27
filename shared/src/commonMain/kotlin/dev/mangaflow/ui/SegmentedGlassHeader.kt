@@ -45,9 +45,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.background
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -138,24 +137,37 @@ internal fun PageTitleHeader(
         val gapCount = if (leading != null) 3 else 2
         val reservedSummary = if (quiet && summary != null) minOf(maxWidth * .25f, 126.dp) else 0.dp
         val menuWidth = if (showMenu) 44.dp else 0.dp
-        val actionsRoom = (maxWidth - menuWidth - leadingWidth - reservedSummary - gap * gapCount)
-            .coerceAtLeast(44.dp)
-        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(gap)) {
-            if (showMenu) {
-                if (quiet) QuietNavigationSlot(content = navigation)
-                else HeaderGlassSurface(backdrop, Modifier.size(44.dp), preferSource = false, ink = NavigationMenuInk) { navigation() }
-            }
-            if (leading != null) leading()
-            if (summary != null) Box(Modifier.weight(1f)) { summary() }
-            else Spacer(Modifier.weight(1f))
+        val available = maxWidth - menuWidth - leadingWidth - reservedSummary - gap * gapCount
+        // Keep navigation and the download filter at their top anchors. When there
+        // is not even one complete command slot, give actions the following line.
+        val separate = actions != null && available < 56.dp
+        val actionWidth = if (separate) maxWidth else available.coerceAtLeast(0.dp)
+        val tools: @Composable () -> Unit = {
             if (actions != null) {
-                if (quiet) Row(Modifier.widthIn(max = actionsRoom).horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically) { actions() }
-                else HeaderGlassSurface(backdrop, Modifier.widthIn(max = actionsRoom), quietShadow = true, preferSource = false) {
-                    Row(Modifier.horizontalScroll(rememberScrollState())) { actions() }
+                val commands: @Composable () -> Unit = {
+                    FlowRow(Modifier.widthIn(max = actionWidth), horizontalArrangement = Arrangement.End,
+                        itemVerticalAlignment = Alignment.CenterVertically) { actions() }
                 }
+                if (quiet) commands()
+                else HeaderGlassSurface(backdrop, Modifier.widthIn(max = actionWidth), quietShadow = true,
+                    preferSource = false) { commands() }
             }
+        }
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                verticalAlignment = if (leading == null) Alignment.CenterVertically else Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(gap)) {
+                if (showMenu) {
+                    if (quiet) QuietNavigationSlot(content = navigation)
+                    else HeaderGlassSurface(backdrop, Modifier.size(44.dp), preferSource = false, ink = NavigationMenuInk) { navigation() }
+                }
+                if (leading != null) leading()
+                if (summary != null) Box(Modifier.weight(1f)) { summary() }
+                else Spacer(Modifier.weight(1f))
+                if (!separate) tools()
+            }
+            if (separate) tools()
         }
     }
 }

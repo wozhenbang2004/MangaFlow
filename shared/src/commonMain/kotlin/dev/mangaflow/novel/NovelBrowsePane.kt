@@ -189,7 +189,7 @@ import kotlinx.coroutines.flow.first
 /** An edition owns its own cursor, even when its neighbours share a title and author. */
 internal class NovelBrowseReading(
     val positions: Map<NovelBookKey, NovelCheckpoint>,
-    val saved: Set<NovelBookKey> = emptySet(),
+    val saved: Map<NovelBookKey, NovelBook> = emptyMap(),
     val savedBooks: List<NovelBook> = emptyList(),
     val add: ((NovelBook) -> Unit)? = null,
     val resume: (NovelBookKey, NovelCheckpoint) -> Unit,
@@ -243,6 +243,17 @@ internal const val NovelRecentLimit = 12
 
 private val NovelHeaderInset = 8.dp
 private fun showNovelSourceName(usableWidth: Dp, scale: Float) = usableWidth >= 668.dp * scale
+
+/** The saved flag belongs to the same tab/book as its viewport. Keep the
+ * first mounted clock alive, but never replay it over a restored list. */
+@Composable
+internal fun rememberNovelArrival(identity: Any, active: Boolean): State<Float>? {
+    var seen by rememberSaveable(identity) { mutableStateOf(false) }
+    val firstVisit = remember(identity) { !seen }
+    if (!firstVisit) return null
+    if (active && !seen) SideEffect { seen = true }
+    return rememberSceneArrival(identity, active)
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -314,7 +325,8 @@ internal fun NovelWorkspaceHeader(
             actionsWidth = minOf(actionRoom, actionsWidth), actionsReserve = reserve,
             quietShadow = true, tabInk = tabInk, centeredTabs = true, actions = controls,
         ) {
-            SectionTabViewport(tab.ordinal, labels.size, minimum, Modifier.fillMaxWidth(), centerSelection = true) { width ->
+            SectionTabViewport(tab.ordinal, labels, minimum, Modifier.fillMaxWidth(),
+                choose = { onTab(NovelTab.entries[it]) }) { width ->
                 BrowseTabs(tab.ordinal, labels, backdrop, modifier = Modifier.width(width)) { onTab(NovelTab.entries[it]) }
             }
         }
@@ -494,6 +506,11 @@ internal fun NovelBrowsePane(
     val selectedBook = chosenSearchBook ?: anchor?.selection
     val live = NovelBrowseScene(visit, term, selectedSources, readingShelf, view, selectedBook)
     val scene = if (editing) remember(tab, navigationRequest, searchPositions) { live } else live
+    // Keep the real page behind an opening editor. When returning directly
+    // to an expanded editor there is no previous page to freeze. Avoid
+    // mounting a second grid of these same hits behind the glass.
+    var hasBackdrop by remember(tab, navigationRequest, searchPositions) { mutableStateOf(!editing) }
+    if (!editing && !hasBackdrop) SideEffect { hasBackdrop = true }
     val hasShelves = tab == NovelTab.DISCOVER && !scene.searching
     // Keep recent filtered visits independent of both search surfaces and of each other.
     val recentVisits = rememberSaveable { arrayListOf<String>() }
@@ -503,7 +520,7 @@ internal fun NovelBrowsePane(
         recentVisits.add(visit)
         if (recentVisits.size > 6) positions.removeState(recentVisits.removeAt(0))
     }
-    val arrival = rememberSceneArrival(tab, active)
+    val arrival = rememberNovelArrival(tab, active)
     val finishEditing: () -> Unit = {
         if (editing) {
             keyboard?.hide()
@@ -665,8 +682,11 @@ internal fun NovelBrowsePane(
                         },
                         onPresenceChange = {},
                     )
-                    if (!scene.readingShelf) MotionIconButton(onRefresh, Modifier.size(44.dp), tooltip = "刷新") {
-                        Icon(Icons.Outlined.Refresh, "刷新轻小说", Modifier.size(20.dp))
+                    if (!scene.readingShelf) MotionIconButton(onRefresh, Modifier.size(44.dp),
+                        enabled = browseActive && !state.refreshing && (state.groups.isNotEmpty() || state.pending.isEmpty()),
+                        tooltip = if (state.refreshing) "正在刷新" else "刷新") {
+                        if (state.refreshing && browseActive) MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 1.6.dp)
+                        else Icon(Icons.Outlined.Refresh, "刷新轻小说", Modifier.size(20.dp))
                     }
                 },
             )
@@ -717,7 +737,9 @@ internal fun NovelBrowsePane(
                     .graphicsLayer { alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
                     .motionInputGate(browseActive))
             Box(Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop).navigationBarsPadding().motionInputGate(browseActive)) {
-                if (scene.readingShelf && scene.state.groups.isEmpty()) {
+                if (editing && !hasBackdrop) {
+                    Spacer(Modifier.fillMaxSize())
+                } else if (scene.readingShelf && scene.state.groups.isEmpty()) {
                     when {
                         !libraryReady -> QuietLoading("正在读取上次阅读位置")
                         readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
@@ -735,7 +757,8 @@ internal fun NovelBrowsePane(
                             NovelBrowseResults(scene.view, names, scene.searching, !scene.searching && tab == NovelTab.POPULAR, columns,
                                 returned = returned,
                                 panelActive = browseActive, readingShelf = scene.readingShelf,
-                                searchAnchor = anchor, onChooseEdition = { if (browseActive) chooseEdition(it) },
+                                searchAnchor = anchor.takeIf { scene.searching && !editing },
+                                onChooseEdition = { if (browseActive) chooseEdition(it) },
                                 onOpen = { if (browseActive) openGroup(it) },
                                 onResume = { book, point -> if (browseActive) resumeResult(book, point) },
                                 onLoadMore = { if (browseActive) onLoadMore(it) }, onSources = { if (browseActive) sourcesOpen = true },
@@ -847,7 +870,7 @@ internal fun NovelBrowsePane(
     if (active && filterOpen) {
         NovelBrowseFilterSheet(state.groups, filter, backdrop, libraryReady && !readUnavailable,
             onApply = ::applyFilter, onDismiss = { filterOpen = false })
-    } else if (sourcesOpen) {
+    } else if (active && sourcesOpen) {
         val searching = editing || searchActive
         NovelSourceSheet(
             if (searching) "搜索" else tab.label,
@@ -862,7 +885,8 @@ internal fun NovelBrowsePane(
             book = primary, sources = editionGroup, sourceLabel = { names[it] ?: it }, backdrop = backdrop,
             progress = resumeFrom.positions,
             notes = remember(editionGroup, resumeFrom.saved) {
-                editionGroup.filter { it.key in resumeFrom.saved }.associate { it.key to "已在书架" }
+                editionGroup.filter { resumeFrom.saved[it.key]?.sameDownloadEdition(it) == true }
+                    .associate { it.key to "已在书架" }
             },
             ownsSelection = { active && editionOwner == primary.key && term == resultQuery.trim() },
             onDismiss = {
@@ -1331,10 +1355,12 @@ private fun NovelBrowseResults(
             searchFocus.results = enter
             onDispose { if (searchFocus.results === enter) searchFocus.results = null }
         }
-        LaunchedEffect(focusRequest) {
-            if (focusRequest > 0 && desktop && !compact) {
-                withFrameNanos {}
-                focusVisible()
+        LaunchedEffect(focusRequest, windowFocused, panelActive) {
+            if (focusRequest > 0 && desktop && !compact && panelActive && windowFocused) {
+                for (attempt in 0..2) {
+                    withFrameNanos {}
+                    if (list.isScrollInProgress || focusVisible()) break
+                }
                 onFocusHandled(focusRequest)
             }
         }
@@ -1717,9 +1743,12 @@ private fun NovelResumeButton(point: NovelCheckpoint, onResume: () -> Unit) {
 
 /** Prefer the displayed edition. Label a different version before allowing one-tap continuation. */
 private fun List<NovelBook>.resumePoint(positions: Map<NovelBookKey, NovelCheckpoint>): NovelCheckpoint? {
-    positions[first().key]?.let { return it }
+    val primary = first()
+    positions[primary.key]?.takeIf { primary.sameDownloadEdition(it.book) }?.let { return it }
     if (size < 2 || positions.isEmpty()) return null
-    return asSequence().drop(1).mapNotNull { positions[it.key] }.maxByOrNull { it.updatedAt }
+    return asSequence().drop(1).mapNotNull { edition ->
+        positions[edition.key]?.takeIf { edition.sameDownloadEdition(it.book) }
+    }.maxByOrNull { it.updatedAt }
 }
 
 private fun NovelCheckpoint?.versionLabel(group: List<NovelBook>, names: Map<String, String>): String? =

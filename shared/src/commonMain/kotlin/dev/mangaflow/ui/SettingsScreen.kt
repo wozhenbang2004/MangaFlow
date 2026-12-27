@@ -990,13 +990,22 @@ fun SettingsScreen(
             val pixels = rememberTabLabelPixels(labels, 14.sp, FontWeight.SemiBold, FontWeight.Normal)
             val widest = with(LocalDensity.current) { (pixels.maxOrNull() ?: 0f).toDp() }
             val minimum = maxOf(44.dp, widest + 14.dp) * labels.size
-            SectionTabViewport(settingsCategory, labels.size, minimum,
+            val selectCategory: (Int) -> Unit = { foundSetting = null; selectSettingsCategory(it) }
+            SectionTabViewport(settingsCategory, labels, minimum,
                 Modifier.padding(end = 48.dp).widthIn(max = 640.dp).fillMaxWidth()
                     .graphicsLayer { alpha = 1f - (reveal?.value ?: 0f) }
                     .then(if (android) Modifier else Modifier.sceneArrival(settingsScene, 0, (-7).dp))
-                    .padding(horizontal = 14.dp, vertical = 6.dp)) { rail ->
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                enabled = screenActive, choose = selectCategory, overflowHeight = maxOf(46.dp, 30.dp * scale),
+                captions = labels.mapIndexed { index, name ->
+                    if (index == 2 && dataAlert != null) "$name · $dataAlert" else name
+                }, symbol = { index ->
+                    if (dataAlert != null && index == 2) Icon(Icons.Outlined.Info, dataAlert,
+                        Modifier.padding(end = 6.dp).size(15.dp),
+                        tint = if (backupFeedback?.kind == PreferenceNoticeKind.ERROR) colors.error else colors.primary)
+                }) { rail ->
                 val showAlertIcon = rail >= (widest + 26.dp) * labels.size
-                MotionTabs(settingsCategory, labels, onSelect = { foundSetting = null; selectSettingsCategory(it) },
+                MotionTabs(settingsCategory, labels, onSelect = selectCategory, enabled = screenActive,
                     modifier = Modifier.width(rail), track = colors.surfaceContainerHigh,
                     indicator = colors.surface, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
                     controlHeight = maxOf(46.dp, 30.dp * scale), selectionBackdrop = sourceBackdrop,

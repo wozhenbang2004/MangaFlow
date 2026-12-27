@@ -6,6 +6,16 @@ enum class AnimeDiscoveryOrder { RANK, POPULARITY, SCORE, TRENDING, NEWEST }
 enum class AnimeDiscoveryFormat { SERIES, MOVIE, SPECIAL, SHORT }
 enum class AnimeSeason(val startMonth: Int) { WINTER(1), SPRING(4), SUMMER(7), FALL(10) }
 
+/** In-process public catalogue positions only. Never retain UI owners, private shelves,
+ * network tickets, keyboard requesters or a platform scroll state in the application. */
+internal class AnimeDiscoveryReturn(val itemKey: String, val keyboard: Boolean, val offset: Int = 0)
+internal class AnimeCataloguePosition(val index: Int, val offset: Int, val target: AnimeDiscoveryReturn?)
+internal class AnimeCatalogueMemory {
+    val positions = linkedMapOf<Pair<String, AnimeDiscoveryQuery?>, AnimeCataloguePosition>()
+    val visited = mutableSetOf<String>()
+    var featuredKey: String? = null
+}
+
 internal fun animeDiscoveryOrders(provider: AnimeDiscoveryProvider): List<AnimeDiscoveryOrder> = when (provider) {
     AnimeDiscoveryProvider.DOUBAN -> listOf(AnimeDiscoveryOrder.POPULARITY, AnimeDiscoveryOrder.SCORE, AnimeDiscoveryOrder.NEWEST)
     AnimeDiscoveryProvider.BANGUMI -> listOf(AnimeDiscoveryOrder.RANK, AnimeDiscoveryOrder.POPULARITY, AnimeDiscoveryOrder.SCORE)

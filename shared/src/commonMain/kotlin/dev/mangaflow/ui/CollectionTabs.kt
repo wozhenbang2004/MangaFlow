@@ -1,6 +1,23 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -37,31 +54,58 @@ internal fun ChoiceMenu(
 ) {
     if (labels.isEmpty()) return
     var open by remember(labels, enabled, prefixCount) { mutableStateOf(false) }
+    val trigger = remember { FocusRequester() }
+    var restore by remember(labels, enabled, prefixCount) { mutableStateOf(false) }
+    var present by remember { mutableStateOf(false) }
+    // A command can transfer focus to a new route or a text field. Only an
+    // explicit keyboard dismissal should return it to the previous trigger.
+    LaunchedEffect(open, present, restore, enabled) {
+        if (restore && enabled && !open && !present) {
+            trigger.requestFocus()
+            restore = false
+        }
+    }
+    val turn = animateFloatAsState(if (open) 180f else 0f,
+        if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(), label = "choice-chevron")
     val current = selected in prefixCount..labels.lastIndex
     val name = if (current) labels[selected] else if (prefixCount == 0) "选择" else "更多"
     val ink = if (current) accent else muted
     val description = if (current) captions.getOrNull(selected) ?: name else "更多选项"
     Box(modifier, contentAlignment = Alignment.CenterStart) {
-        MotionTextButton({ open = !open }, Modifier.heightIn(min = height).semantics {
-            contentDescription = description
-            stateDescription = if (open) "选项已展开" else "选项已收起"
-        }, enabled = enabled, contentPadding = PaddingValues(horizontal = 6.dp)) {
+        MotionTextButton({ restore = false; open = !open },
+            Modifier.heightIn(min = height).focusRequester(trigger).onPreviewKeyEvent { event ->
+                if (enabled && !open && event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed &&
+                    !event.isShiftPressed && event.key == Key.DirectionDown && event.type == KeyEventType.KeyDown) {
+                    restore = false
+                    open = true
+                    true
+                } else false
+            }.semantics {
+                contentDescription = description
+                stateDescription = if (open) "选项已展开" else "选项已收起"
+            }, enabled = enabled, contentPadding = PaddingValues(horizontal = 6.dp)) {
             if (current && symbol != null) symbol(selected)
             Text(name, Modifier.weight(1f, fill = false), color = ink, fontSize = 14.sp,
                 fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp), tint = ink)
+            Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp).graphicsLayer { rotationZ = turn.value }, tint = ink)
         }
         val latestLabels by rememberUpdatedState(labels)
         val currentIndex by rememberUpdatedState(selected)
         val pick by rememberUpdatedState(onSelect)
         val available by rememberUpdatedState(enabled)
-        val entries = labels.indices.drop(prefixCount).map { index ->
-            ActionMenuEntry(captions.getOrNull(index) ?: labels[index], selected = index == selected) {
-                if (available && latestLabels == labels && currentIndex != index) pick(index)
+        // Nothing in an unopened selector needs the complete list of menu nodes.
+        if (open || present) {
+            val entries = remember(labels, captions, selected, prefixCount) {
+                labels.indices.drop(prefixCount).map { index ->
+                    ActionMenuEntry(captions.getOrNull(index) ?: labels[index], selected = index == selected) {
+                        if (available && latestLabels == labels && currentIndex != index) pick(index)
+                    }
+                }
             }
+            AnchoredActionMenu(open, entries, { open = false }, alignToStart = true,
+                onPresenceChange = { present = it }, onKeyboardDismiss = { open = false; restore = true })
         }
-        AnchoredActionMenu(open, entries, { open = false }, alignToStart = true)
     }
 }
 

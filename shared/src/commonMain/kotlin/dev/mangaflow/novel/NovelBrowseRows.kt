@@ -68,7 +68,7 @@ private class NovelFilteredRows(
 }
 
 internal suspend fun filterNovelRows(
-    rows: List<List<NovelBook>>, filter: NovelBrowseFilter, eligible: Set<NovelBookKey>?,
+    rows: List<List<NovelBook>>, filter: NovelBrowseFilter, eligible: NovelEligibleEditions?,
 ): List<List<NovelBook>> {
     val context = currentCoroutineContext()
     val indices = IntArray(rows.size)

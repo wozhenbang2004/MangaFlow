@@ -8,7 +8,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -24,18 +23,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -122,9 +120,9 @@ internal fun LandscapeRouteDock(
             val showInlineActions = fitsInline && moduleInline + actionInline + gap <= maxWidth
             val wideLabelsBelow = fitsBelow &&
                 modules.fold(0.dp) { sum, item -> sum + belowWidth(item) } + minActions + gap <= maxWidth
-            val scrolling = RouteTarget * (modules.size + actions.size) + gap > maxWidth
-            val track = if (scrolling) Modifier.horizontalScroll(rememberScrollState()) else Modifier
-            Row(Modifier.fillMaxWidth().height(RouteTarget).then(track), verticalAlignment = Alignment.CenterVertically) {
+            if (RouteTarget * (modules.size + actions.size) + gap > maxWidth) {
+                CompactDockRoutes(modules, actions, maxWidth, horizontal = true, caption, overArtwork)
+            } else Row(Modifier.fillMaxWidth().height(RouteTarget), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
                     modules.forEach { item -> key(item.key) {
                         val width = when {
@@ -137,16 +135,16 @@ internal fun LandscapeRouteDock(
                             fitsBelow && labelWidths.getValue(item.label) + 8.dp <= width -> DockCaption.Below
                             else -> DockCaption.None
                         }
-                        DockRoute(item, true, width, format, caption, overArtwork, scrolling)
+                        DockRoute(item, true, width, format, caption, overArtwork)
                     } }
                 }
                 if (gap > 0.dp) {
                     Spacer(Modifier.width(gap))
-                    if (!scrolling) Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.weight(1f))
                 }
                 actions.forEach { item -> key(item.key) {
                     DockRoute(item, false, if (showInlineActions) inlineWidth(item) else RouteTarget,
-                        if (showInlineActions) DockCaption.Inline else DockCaption.None, caption, overArtwork, scrolling)
+                        if (showInlineActions) DockCaption.Inline else DockCaption.None, caption, overArtwork)
                 } }
             }
         } else {
@@ -155,14 +153,14 @@ internal fun LandscapeRouteDock(
             val height = maxHeight
             val column: @Composable (List<LandscapeRouteItem>, List<LandscapeRouteItem>) -> Unit = { routes, utilities ->
                 val gap = if (routes.isNotEmpty() && utilities.isNotEmpty()) GroupGap else 0.dp
-                val scrolling = RouteTarget * (routes.size + utilities.size) + gap > height
-                val track = if (scrolling) Modifier.verticalScroll(rememberScrollState()) else Modifier
                 Box(Modifier.width(RouteLane).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                    Column(track, horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (RouteTarget * (routes.size + utilities.size) + gap > height) {
+                        CompactDockRoutes(routes, utilities, height, horizontal = false, caption, overArtwork)
+                    } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         val cell: @Composable (LandscapeRouteItem, Boolean) -> Unit = { item, primary ->
                             val showLabel = fitsBelow && labelWidths.getValue(item.label) + 4.dp <= RouteLane
                             DockRoute(item, primary, RouteLane, if (showLabel) DockCaption.Below else DockCaption.None,
-                                caption, overArtwork, scrolling)
+                                caption, overArtwork)
                         }
                         Column(Modifier.selectableGroup()) { routes.forEach { item -> key(item.key) { cell(item, true) } } }
                         if (gap > 0.dp) Spacer(Modifier.height(gap))
@@ -176,6 +174,45 @@ internal fun LandscapeRouteDock(
             } else column(modules, actions)
         }
     }
+}
+
+/** Keep Back and the selected destination reachable in split windows. The remaining
+ * routes open on one fixed target instead of borrowing a horizontal or vertical swipe. */
+@Composable
+private fun CompactDockRoutes(
+    modules: List<LandscapeRouteItem>, actions: List<LandscapeRouteItem>, extent: Dp,
+    horizontal: Boolean, caption: TextStyle, overArtwork: Boolean,
+) {
+    val all = modules + actions
+    val capacity = with(LocalDensity.current) { (extent.roundToPx() / RouteTarget.roundToPx().coerceAtLeast(1)).coerceAtLeast(1) }
+    val priority = all.sortedBy { if (it.key == "back") 0 else if (it.selected) 1 else 2 }
+    val shown = if (capacity >= all.size) all else priority.take(capacity - 1)
+    val overflow = all.filterNot { it in shown }
+    val width = if (horizontal) RouteTarget else RouteLane
+    val controls: @Composable () -> Unit = {
+        all.forEach { route ->
+            if (route in shown) key(route.key) {
+                DockRoute(route, route in modules, width, DockCaption.None, caption, overArtwork)
+            }
+        }
+        if (overflow.isNotEmpty()) {
+            var expanded by remember(overflow.map { it.key }, horizontal) { mutableStateOf(false) }
+            val active = overflow.firstOrNull { it.selected }
+            val title = active?.let { "更多导航，当前为${it.label}" } ?: "更多导航"
+            val button = LandscapeRouteItem("overflow", title, Icons.Outlined.MoreHoriz, active != null) { expanded = !expanded }
+            Box {
+                DockRoute(button, false, width, DockCaption.None, caption, overArtwork)
+                val entries = overflow.map { route ->
+                    ActionMenuEntry(route.label, icon = route.icon, selected = route.selected.takeIf { route in modules },
+                        onClick = route.onClick)
+                }
+                AnchoredActionMenu(expanded, entries, { expanded = false })
+            }
+        }
+    }
+    if (horizontal) Row(Modifier.fillMaxWidth().height(RouteTarget), horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically) { controls() }
+    else Column(horizontalAlignment = Alignment.CenterHorizontally) { controls() }
 }
 
 /** A local shadow keeps navigation legible on bright artwork without a full-width backing. */
@@ -195,7 +232,7 @@ private fun Modifier.artworkInkGround(paper: Color): Modifier = drawWithCache {
 @Composable
 private fun DockRoute(
     item: LandscapeRouteItem, primary: Boolean, width: Dp, format: DockCaption, caption: TextStyle,
-    overArtwork: Boolean, scrolling: Boolean,
+    overArtwork: Boolean,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val feedback = rememberFeelFeedback()
@@ -204,8 +241,6 @@ private fun DockRoute(
     val keyboard = rememberKeyboardNavigation()
     val access = LocalPlatformAccessibilityPreferences.current
     val showFocus = focused && (keyboard() || access.touchExploration)
-    val bringIntoView = remember { BringIntoViewRequester() }
-    if (scrolling && focused) LaunchedEffect(bringIntoView) { bringIntoView.bringIntoView() }
     val activate = {
         feedback.perform(FeelEvent.Selection)
         item.onClick()
@@ -224,7 +259,7 @@ private fun DockRoute(
     val mark = animateFloatAsState(if (item.selected) 1f else 0f,
         if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(), label = "route-selection")
     val shape = RoundedCornerShape(9.dp)
-    Box(Modifier.width(width).height(RouteTarget).bringIntoViewRequester(bringIntoView).then(hit)
+    Box(Modifier.width(width).height(RouteTarget).then(hit)
         .semantics {
             contentDescription = item.label
             if (!primary && item.selected) selected = true
@@ -237,8 +272,12 @@ private fun DockRoute(
         val iconSize = if (primary) 19.dp else 17.dp
         val body = Modifier.motionPress(interaction, pressedScale = MangaMotion.IconPressScale,
             showKeyboardFocus = false, feedbackInk = ink).then(ground)
-            .background(ink.copy(alpha = (if (hovered) .08f else 0f) + .10f * mark.value), shape)
-            .then(if (showFocus) Modifier.border(2.dp, ink, shape) else Modifier)
+            .background(ink.copy(alpha = (if (hovered) .08f else 0f) + .18f * mark.value), shape)
+            .then(when {
+                showFocus -> Modifier.border(2.dp, ink, shape)
+                item.selected -> Modifier.border(1.dp, ink.copy(alpha = if (opaque) 1f else .54f), shape)
+                else -> Modifier
+            })
         val glyph: @Composable () -> Unit = { Icon(item.icon, null, Modifier.size(iconSize), tint = ink) }
         val title: @Composable () -> Unit = {
             Text(item.label, Modifier.clearAndSetSemantics { }, color = ink, style = caption,
@@ -256,10 +295,6 @@ private fun DockRoute(
                 title()
             }
             DockCaption.None -> Box(body.size(29.dp), contentAlignment = Alignment.Center) { glyph() }
-        }
-        if (mark.value > 0f) Box(Modifier.align(Alignment.BottomCenter).size(16.dp, 4.dp)
-            .then(if (overArtwork) Modifier.artworkInkGround(paper) else Modifier), contentAlignment = Alignment.Center) {
-            Box(Modifier.size(13.dp, 2.dp).background(ink.copy(alpha = mark.value), RoundedCornerShape(1.dp)))
         }
         DesktopIconTooltip(item.label.takeIf { format == DockCaption.None }, interaction, enabled = true)
     }

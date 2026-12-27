@@ -49,6 +49,18 @@ internal enum class NovelSourceCount(val label: String) {
     ANY("不限"), SINGLE("单来源"), MULTIPLE("多来源")
 }
 
+/** One lookup over the existing indices. A reused public ID with a conflicting
+ * provider UUID is neither the saved edition nor a safe resume target. */
+internal data class NovelEligibleEditions(
+    val saved: Map<NovelBookKey, NovelBook> = emptyMap(),
+    val positions: Map<NovelBookKey, NovelCheckpoint> = emptyMap(),
+) {
+    operator fun contains(book: NovelBook): Boolean {
+        val own = saved[book.key] ?: positions[book.key]?.book ?: return false
+        return own.sameDownloadEdition(book)
+    }
+}
+
 /** Filter whole rows only. A match never changes the representative or transfers its cursor. */
 internal data class NovelBrowseFilter(
     val library: NovelLibraryChoice = NovelLibraryChoice.ANY,
@@ -62,20 +74,19 @@ internal data class NovelBrowseFilter(
         sources.label.takeIf { sources != NovelSourceCount.ANY }, author.takeIf { it.isNotBlank() }?.let { "作者 · $it" })
         .joinToString("  ·  ")
 
-    // A paragraph adjustment does not change membership of the resumable shelf.
-    fun eligible(reading: NovelBrowseReading?): Set<NovelBookKey>? = when (library) {
+    fun eligible(reading: NovelBrowseReading?): NovelEligibleEditions? = when (library) {
         NovelLibraryChoice.ANY -> null
-        NovelLibraryChoice.RESUME -> reading?.positions?.keys.orEmpty()
-        NovelLibraryChoice.SAVED -> reading?.saved.orEmpty()
+        NovelLibraryChoice.RESUME -> NovelEligibleEditions(positions = reading?.positions.orEmpty())
+        NovelLibraryChoice.SAVED -> NovelEligibleEditions(saved = reading?.saved.orEmpty())
     }
 
-    fun accepts(group: List<NovelBook>, eligible: Set<NovelBookKey>?): Boolean {
+    fun accepts(group: List<NovelBook>, eligible: NovelEligibleEditions?): Boolean {
         // NovelCatalogue permits at most one edition per source in a row.
         if (sources == NovelSourceCount.SINGLE && group.size != 1 ||
             sources == NovelSourceCount.MULTIPLE && group.size < 2) return false
         if (author.isEmpty() && topic.isEmpty() && eligible == null) return true
         // The same native edition must satisfy all selected conditions.
-        return group.any { book -> (eligible == null || book.key in eligible) &&
+        return group.any { book -> (eligible == null || book in eligible) &&
             (topic.isEmpty() || book.topics.any { it.equals(topic, ignoreCase = true) }) &&
             (author.isEmpty() || book.author.contains(author, ignoreCase = true)) }
     }

@@ -1328,9 +1328,10 @@ internal fun AnimeSourcesPanel(
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     val selected = pages.indexOf(tools)
                                     val minimum = maxOf(48.dp, 26.dp * scale + 14.dp) * pages.size + 8.dp
-                                    SectionTabViewport(selected, pages.size, minimum, Modifier.weight(1f),
-                                        enabled = visible, centerSelection = true) { width ->
-                                        MotionTabs(selected, labels, onSelect = { if (visible && isPickerCurrent()) tools = pages[it] },
+                                    val choose: (Int) -> Unit = { if (visible && isPickerCurrent()) tools = pages[it] }
+                                    SectionTabViewport(selected, labels, minimum, Modifier.weight(1f),
+                                        enabled = visible, choose = choose, overflowHeight = 48.dp) { width ->
+                                        MotionTabs(selected, labels, onSelect = choose,
                                             modifier = Modifier.width(width), controlHeight = 48.dp,
                                             enabled = visible, treatment = MotionTabTreatment.Soft)
                                     }

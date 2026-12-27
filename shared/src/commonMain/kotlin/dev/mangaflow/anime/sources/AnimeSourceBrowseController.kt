@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 data class AnimeBrowseSource(
@@ -100,11 +101,20 @@ class AnimeSourceBrowseController(
     val state: StateFlow<AnimeSourceBrowseState> = mutableState.asStateFlow()
     // Retain the existing observation API; source-specific sections are the authoritative home state.
     private val mutableLatest = MutableStateFlow(AnimeSourceLatestState())
+    private var latestSections = emptyList<List<LanercBrowseSection>>()
     val latest: StateFlow<AnimeSourceLatestState> = mutableLatest.asStateFlow()
     private val mutableHomeFeeds = MutableStateFlow<Map<String, AnimeSourceHomeFeed>>(emptyMap())
     val homeFeeds: StateFlow<Map<String, AnimeSourceHomeFeed>> = mutableHomeFeeds.asStateFlow()
 
     private var activated = false
+    private var visible = false
+    // Empty pages and failures are settled results. Only interrupted initial reads need
+    // resuming. Appends remain user-controlled and keep the last completed page.
+    private data class PendingReads(
+        val categories: Boolean = true, val home: Boolean = true,
+        val firstPage: Boolean = true, val related: Boolean = false,
+    )
+    private var pendingReads: PendingReads? = null
     private var sourceGeneration = 0L
     private var homeGeneration = 0L
     private var categoryGeneration = 0L
@@ -119,7 +129,7 @@ class AnimeSourceBrowseController(
     private val feedRoutes = mutableMapOf<String, DownloadRouteSnapshot?>()
     private val feedGenerations = mutableMapOf<String, Long>()
     private val feedRequests = mutableMapOf<String, HomeFeedRequest>()
-    private class HomeAdmission(var foreground: Boolean, var force: Boolean)
+    private class HomeAdmission(var foreground: Boolean, var force: Boolean, var shared: Boolean)
 
     private data class HomeFeedRequest(
         val admission: HomeAdmission,
@@ -168,6 +178,43 @@ class AnimeSourceBrowseController(
         visitSource(selected, available)
     }
 
+    internal fun setVisible(value: Boolean) = command {
+        if (visible == value) return@command
+        visible = value
+        if (!value) {
+            val before = mutableState.value
+            val awaitingCategory = before.categoriesLoading && before.categoryKey != null && before.page == 0
+            pendingReads = PendingReads(
+                categories = (before.categoriesLoading && before.categories.isEmpty()) || awaitingCategory,
+                home = before.homeLoading && before.home.isEmpty(),
+                firstPage = (before.loading && before.page == 0) || awaitingCategory,
+                related = before.relatedLoading && before.related.isEmpty(),
+            )
+            stopDirectoryReads()
+            mutableState.value = before.copy(categoriesLoading = false, homeLoading = false,
+                loading = false, loadingMore = false, relatedLoading = false)
+        } else if (!activated) {
+            val available = availableSources()
+            visitSource(available.firstOrNull { it.id == mutableState.value.sourceId }
+                ?: preferredSource(available), available)
+        } else resumeDirectoryReads()
+    }
+
+    private fun resumeDirectoryReads() {
+        if (!visible || !activated) return
+        val reads = pendingReads ?: return
+        val selected = selection() ?: return
+        if (!current(selected)) return
+        pendingReads = null
+        val shown = mutableState.value
+        val category = shown.categoryKey
+        val validateQuery = reads.categories && category != null && "categories" in selected.source.capabilities
+        if (reads.categories) loadCategories(selected, readPage = reads.firstPage && validateQuery)
+        if (reads.home && category == null && "latest" !in selected.source.capabilities) loadHome(selected)
+        if (reads.firstPage && !validateQuery && (category != null || "latest" in selected.source.capabilities)) loadPage(1)
+        if (reads.related) shown.selectedTitle?.let { loadRelated(selected, it) }
+    }
+
     fun selectSource(id: String) = selectSource(id, null)
 
     internal fun selectSource(id: String, revision: String?) = command {
@@ -213,9 +260,14 @@ class AnimeSourceBrowseController(
     /** Refresh replaces the first page only after success; failed refreshes retain useful content. */
     fun refresh() = command {
         val selection = selection() ?: return@command
-        loadCategories(selection)
-        loadHome(selection, force = true)
-        if ("latest" in selection.source.capabilities || mutableState.value.categoryKey != null) loadPage(1, force = true)
+        if (!current(selection)) return@command
+        val filtered = mutableState.value.categoryKey != null
+        val validateQuery = filtered && "categories" in selection.source.capabilities
+        loadCategories(selection, readPage = validateQuery)
+        if (!validateQuery) {
+            if (filtered || "latest" in selection.source.capabilities) loadPage(1, force = true)
+            else loadHome(selection, force = true)
+        }
     }
 
     fun loadMore() = command { loadNextPage() }
@@ -251,6 +303,7 @@ class AnimeSourceBrowseController(
 
     fun retryRelated() = command {
         val selection = selection() ?: return@command
+        if (!current(selection)) return@command
         val title = mutableState.value.selectedTitle ?: return@command
         loadRelated(selection, title)
     }
@@ -314,14 +367,13 @@ class AnimeSourceBrowseController(
     }
 
     private fun current(selection: Selection): Boolean =
-        sourceGeneration == selection.generation && mutableState.value.sourceId == selection.source.id &&
+        visible && sourceGeneration == selection.generation && mutableState.value.sourceId == selection.source.id &&
             mutableState.value.sourceRevision == selection.source.revision &&
             browseRoute == selection.route &&
             routeFor(selection.source.id) == selection.route &&
             availableSources().any { it == selection.source }
 
-    private fun switchSource(source: AnimeBrowseSource?, keepQuery: Boolean = false) {
-        val before = mutableState.value
+    private fun stopDirectoryReads() {
         sourceGeneration++
         homeGeneration++
         categoryGeneration++
@@ -331,6 +383,28 @@ class AnimeSourceBrowseController(
         categoryJob?.cancel()
         pageJob?.cancel()
         relatedJob?.cancel()
+        homeJob = null
+        categoryJob = null
+        pageJob = null
+        relatedJob = null
+        // awaitHomeFeed uses an application-owned Deferred. Cancelling just the waiter
+        // would keep fetching after every source switch. Keep true shared reads alive.
+        // Once published the only remaining work is writing the public cache.
+        feedRequests.filter { (id, request) ->
+            !request.admission.shared && mutableHomeFeeds.value[id]?.loading == true
+        }.forEach { (id, request) ->
+            feedGenerations[id] = (feedGenerations[id] ?: 0L) + 1L
+            feedRequests.remove(id)
+            request.job.cancel()
+            mutableHomeFeeds.value[id]?.takeIf { it.loading || it.queued }?.let {
+                publishFeed(it.copy(loading = false, queued = false))
+            }
+        }
+    }
+
+    private fun switchSource(source: AnimeBrowseSource?, keepQuery: Boolean = false) {
+        val before = mutableState.value
+        stopDirectoryReads()
         browseRoute = source?.id?.let(::routeFor)
         mutableState.value = AnimeSourceBrowseState(
             sources = before.sources, sourceId = source?.id, sourceRevision = source?.revision,
@@ -338,17 +412,14 @@ class AnimeSourceBrowseController(
             filters = if (keepQuery) before.filters else emptyMap(),
             recentSourceIds = before.recentSourceIds,
         )
-        if (!activated) return
-        val selection = selection() ?: return
-        loadCategories(selection)
-        loadHome(selection)
-        if ("latest" in selection.source.capabilities || mutableState.value.categoryKey != null) loadPage(1)
+        pendingReads = PendingReads()
+        resumeDirectoryReads()
     }
 
     private fun changeCategory(key: String?) {
         val selection = selection() ?: return
         val before = mutableState.value
-        if (before.categoryKey == key) return
+        if (!current(selection) || before.categoryKey == key) return
         if (key != null && ("searchFiltered" !in selection.source.capabilities || before.categories.none { it.key == key })) return
         resetPage()
         mutableState.value = mutableState.value.copy(categoryKey = key, filters = emptyMap())
@@ -379,7 +450,6 @@ class AnimeSourceBrowseController(
                 }
                 currentCoroutineContext().ensureActive()
                 if (current(selection) && request == homeGeneration) {
-                    sections.forEach { checkCards(selection.source, it.items) }
                     mutableState.value = mutableState.value.copy(home = sections, homeLoading = false, homeError = null)
                 }
             } catch (failure: Exception) {
@@ -390,8 +460,10 @@ class AnimeSourceBrowseController(
         }
     }
 
-    private fun loadCategories(selection: Selection) {
+    private fun loadCategories(selection: Selection, readPage: Boolean = false) {
         if ("categories" !in selection.source.capabilities) return
+        val query = mutableState.value
+        val originalPage = pageGeneration
         val request = ++categoryGeneration
         categoryJob?.cancel()
         mutableState.value = mutableState.value.copy(categoriesLoading = true, categoryError = null)
@@ -415,8 +487,11 @@ class AnimeSourceBrowseController(
                     if (selected != null && category == null) {
                         changeCategory(null)
                         mutableState.value = mutableState.value.copy(categoryError = "来源分类已变化，已移除失效分类及其筛选。")
-                    } else if (filtersChanged) loadPage(1)
+                    } else if (filtersChanged || originalPage == pageGeneration && selected != null && selected == query.categoryKey &&
+                        before.filters == query.filters && (readPage || before.page == 0 && !before.loading &&
+                            before.error == null)) loadPage(1, force = readPage)
                     if (mutableState.value.categoryKey == null && "homeSections" !in selection.source.capabilities &&
+                        "latest" !in selection.source.capabilities &&
                         "searchFiltered" in selection.source.capabilities) categories.firstOrNull()?.let { changeCategory(it.key) }
                 }
             } catch (failure: Exception) {
@@ -439,7 +514,7 @@ class AnimeSourceBrowseController(
         val before = mutableState.value
         val category = before.categoryKey
         val filters = before.filters.toMap()
-        val native = "latest" in selection.source.capabilities
+        val native = category == null && "latest" in selection.source.capabilities
         if (!native && (category == null || "searchFiltered" !in selection.source.capabilities)) return
         val append = page > 1
         val request = ++pageGeneration
@@ -475,9 +550,18 @@ class AnimeSourceBrowseController(
                 }
                 currentCoroutineContext().ensureActive()
                 if (ownsPage()) {
-                    checkCards(selection.source, cards)
-                    val existing = if (append) mutableState.value.items else emptyList()
-                    val merged = (existing + cards).distinctBy { it.id }
+                    val existing = if (append) before.items else emptyList()
+                    // The shared first page is already identity-checked and deduplicated
+                    // before either the disk snapshot or the network feed is published.
+                    val merged = if (latestProvider != null && page == 1) cards else withContext(Dispatchers.Default) {
+                        checkCards(selection.source, cards)
+                        val seen = HashSet<String>(existing.size + cards.size)
+                        buildList<AnimeSourceTitle>(existing.size + cards.size) {
+                            for (item in existing) if (seen.add(item.id)) add(item)
+                            for (item in cards) if (seen.add(item.id)) add(item)
+                        }
+                    }
+                    if (!ownsPage()) return@launch
                     mutableState.value = mutableState.value.copy(items = merged, page = page,
                         // These source contracts expose a page list, not an authoritative total.
                         // A changing catalogue can repeat IDs without exhausting later pages.
@@ -562,9 +646,14 @@ class AnimeSourceBrowseController(
     private fun publishLatest() {
         val feeds = mutableHomeFeeds.value.values.filter { it.source.videoSource }
         val complete = feeds.isNotEmpty() && feeds.all { it.fetchedAt != null && !it.loading && it.error == null }
+        // A queue/error change leaves the immutable section snapshots intact.
+        val sections = feeds.map { it.sections }
+        val unchanged = sections.size == latestSections.size && sections.indices.all { sections[it] === latestSections[it] }
+        val items = if (unchanged) mutableLatest.value.items else sections.asSequence()
+            .flatten().flatMap { it.items.asSequence() }.distinctBy { it.sourceId to it.id }.toList()
+        latestSections = sections
         mutableLatest.value = AnimeSourceLatestState(
-            items = feeds.flatMap { feed -> feed.sections.flatMap { it.items } }
-                .distinctBy { it.sourceId to it.id },
+            items = items,
             loading = feeds.any { it.loading },
             error = feeds.firstOrNull { it.error != null }?.let { "${it.source.name}：${it.error}" },
             fetchedAt = if (complete) feeds.mapNotNull { it.fetchedAt }.minOrNull() else null,
@@ -581,11 +670,15 @@ class AnimeSourceBrowseController(
         force: Boolean,
         onSnapshot: (List<LanercBrowseSection>) -> Unit,
     ): List<LanercBrowseSection> = coroutineScope {
-        val request = homeFeed(source, force, foreground = true)
+        val request = homeFeed(source, force, foreground = true, directoryOnly = true)
         val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+            var last: List<LanercBrowseSection>? = null
             homeFeeds.collect { feeds ->
                 val feed = feeds[source.id]
-                if (feed != null && feed.source == source && feed.fetchedAt != null) onSnapshot(feed.sections)
+                if (feed != null && feed.source == source && feed.fetchedAt != null && feed.sections !== last) {
+                    last = feed.sections
+                    onSnapshot(feed.sections)
+                }
             }
         }
         try {
@@ -597,7 +690,7 @@ class AnimeSourceBrowseController(
 
     /** Home and the selected source browser share the same first-page request and cache. */
     private fun homeFeed(source: AnimeBrowseSource, force: Boolean = false,
-        foreground: Boolean = false): Deferred<Result<List<LanercBrowseSection>>> {
+        foreground: Boolean = false, directoryOnly: Boolean = false): Deferred<Result<List<LanercBrowseSection>>> {
         val id = source.id
         val route = routeFor(id)
         val before = mutableHomeFeeds.value[id]
@@ -611,13 +704,14 @@ class AnimeSourceBrowseController(
         if (running != null) {
             if (foreground) running.admission.foreground = true
             if (force) running.admission.force = true
+            if (!directoryOnly) running.admission.shared = true
             return running.job
         }
         val cached = requireNotNull(mutableHomeFeeds.value[id])
         if (!force && isFresh(cached)) return CompletableDeferred(Result.success(cached.sections))
         val request = (feedGenerations[id] ?: 0L) + 1L
         feedGenerations[id] = request
-        val admission = HomeAdmission(foreground, force)
+        val admission = HomeAdmission(foreground, force, shared = !directoryOnly)
         val cacheGeneration = homeCache.generation
         publishFeed(cached.copy(loading = true, error = null, queued = false))
         val deferred = scope.async(Dispatchers.Main.immediate, start = CoroutineStart.LAZY) {
@@ -647,7 +741,7 @@ class AnimeSourceBrowseController(
                 // Each source has one home request shared by the feed and selected browser.
                 // Moving it to the foreground extends that request instead of restarting it.
                 if (!ownsFeed()) throw CancellationException("Anime home source changed")
-                val sections = if (admission.foreground) loadSections() else coroutineScope {
+                val loaded = if (admission.foreground) loadSections() else coroutineScope {
                     val remote = async { loadSections() }
                     val withinBudget = withTimeoutOrNull(BACKGROUND_HOME_TIMEOUT_MILLIS) { remote.await() }
                     withinBudget ?: if (admission.foreground) remote.await()
@@ -655,7 +749,13 @@ class AnimeSourceBrowseController(
                 }
                 currentCoroutineContext().ensureActive()
                 if (!ownsFeed()) throw CancellationException("Anime home source changed")
-                sections.forEach { checkCards(source, it.items) }
+                val sections = withContext(Dispatchers.Default) {
+                    loaded.map { section ->
+                        checkCards(source, section.items)
+                        section.copy(items = section.items.distinctBy { it.id })
+                    }
+                }
+                if (!ownsFeed()) throw CancellationException("Anime home source changed")
                 if (sections.all { it.items.isEmpty() } &&
                     mutableHomeFeeds.value[id]?.sections?.any { it.items.isNotEmpty() } == true)
                     throw LanercCapabilityException("来源暂未返回条目，已保留上次列表。")

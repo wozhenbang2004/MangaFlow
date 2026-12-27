@@ -84,6 +84,7 @@ import coil3.decode.DataSource
 import coil3.request.crossfade
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.anime.AnimeDiscoveryItem
+import dev.mangaflow.anime.AnimeDiscoveryReturn
 import dev.mangaflow.anime.AnimeSourceScore
 import dev.mangaflow.anime.discoveryProvider
 import dev.mangaflow.platform.*

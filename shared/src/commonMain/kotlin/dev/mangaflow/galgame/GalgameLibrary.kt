@@ -1,5 +1,6 @@
 package dev.mangaflow.galgame
 
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -575,6 +576,9 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         private set
     var items by mutableStateOf<List<GalGame>?>(null)
         private set
+    // One index per immutable library publication. Old jobs may only populate the
+    // snapshot they captured, never the replacement installed by an edit or restore.
+    val browseSnapshot by derivedStateOf { GalLibrarySnapshot(items.orEmpty()) }
     var loaded by mutableStateOf(false)
         private set
     val unreadable: Boolean get() = loaded && items == null

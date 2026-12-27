@@ -3339,10 +3339,11 @@ private fun MangaFlowContent(
                                 }
                             }
                             val toolbar: @Composable (@Composable () -> Unit) -> Unit = { actions ->
-                            Row(Modifier.padding(horizontal = 4.dp).height(44.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                actions()
-                            }
+                                androidx.compose.foundation.layout.FlowRow(Modifier.padding(horizontal = 4.dp),
+                                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End,
+                                    itemVerticalAlignment = Alignment.CenterVertically) {
+                                    actions()
+                                }
                             }
                             val rootCapturesBackground = current.section == Section.SETTINGS ||
                                 current.section == Section.ACCOUNT && restrictedMode

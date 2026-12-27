@@ -7,13 +7,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -130,38 +128,62 @@ internal fun SearchSourceMarks(
         return
     }
     if (onSource != null) {
-        val labelWidth = 112.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-        Row(modifier.heightIn(min = minimum).horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(if (labelEachSource) 6.dp else 2.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            grouped.forEach { sourceMatches ->
-                val source = sourceMatches.first()
-                key(source.sourceId) {
-                    val name = source.sourceName.ifBlank { sourceDisplayName(source.sourceId) }
-                    val interaction = remember { MutableInteractionSource() }
-                    val linkedOnly = source.sourceId !in directSources
-                    val description = when {
-                        linkedOnly -> "$name，已核对同一作品"
-                        sourceMatches.size > 1 -> "$name，${sourceMatches.size} 条搜索结果"
-                        tagSearch -> "$name，标签命中"
-                        else -> name
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val labelWidth = 112.dp * scale
+        BoxWithConstraints(modifier.heightIn(min = minimum)) {
+            val gap = if (labelEachSource) 6.dp else 2.dp
+            val slot = if (labelEachSource) labelWidth + 56.dp else maxOf(minimum, 40.dp + 16.dp * scale)
+            val moreWidth = maxOf(minimum, 36.dp * scale)
+            val shown = when {
+                grouped.size == 1 || !constraints.hasBoundedWidth -> grouped.size
+                slot * grouped.size + gap * (grouped.size - 1) <= maxWidth -> grouped.size
+                else -> ((maxWidth - moreWidth) / (slot + gap)).toInt().coerceIn(0, grouped.size - 1)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
+                grouped.take(shown).forEach { sourceMatches ->
+                    val source = sourceMatches.first()
+                    key(source.sourceId) {
+                        val name = source.sourceName.ifBlank { sourceDisplayName(source.sourceId) }
+                        val interaction = remember { MutableInteractionSource() }
+                        val linkedOnly = source.sourceId !in directSources
+                        val description = when {
+                            linkedOnly -> "$name，已核对同一作品"
+                            sourceMatches.size > 1 -> "$name，${sourceMatches.size} 条搜索结果"
+                            tagSearch -> "$name，标签命中"
+                            else -> name
+                        }
+                        Row(Modifier.heightIn(min = minimum).widthIn(min = minimum, max = slot).clip(RoundedCornerShape(7.dp))
+                            .clickable(interactionSource = interaction, indication = null, role = Role.Button,
+                                onClickLabel = if (sourceMatches.size > 1) "选择正文条目" else "打开正文来源",
+                                onClick = { onSource(sourceMatches) })
+                            .motionPress(interaction, pressedScale = .96f)
+                            .clearAndSetSemantics { contentDescription = description }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            ChapterSourceLogo(source.sourceId, name, Modifier.size(15.dp), muted = true)
+                            if (labelEachSource) Text(name, Modifier.weight(1f, fill = false).widthIn(max = labelWidth),
+                                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (linkedOnly) Icon(Icons.Outlined.Link, null, Modifier.size(12.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (sourceMatches.size > 1) Text(sourceMatches.size.toString(),
+                                style = mangaMetricValueStyle(12.sp, 16.sp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
-                    Row(Modifier.heightIn(min = minimum).widthIn(min = minimum).clip(RoundedCornerShape(7.dp))
-                        .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-                            onClickLabel = if (sourceMatches.size > 1) "选择正文条目" else "打开正文来源",
-                            onClick = { onSource(sourceMatches) })
-                        .motionPress(interaction, pressedScale = .96f)
-                        .clearAndSetSemantics { contentDescription = description }
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        ChapterSourceLogo(source.sourceId, name, Modifier.size(15.dp), muted = true)
-                        if (labelEachSource) Text(name, Modifier.widthIn(max = labelWidth),
-                            style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (linkedOnly) Icon(Icons.Outlined.Link, null, Modifier.size(12.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (sourceMatches.size > 1) Text(sourceMatches.size.toString(),
-                            style = mangaMetricValueStyle(12.sp, 16.sp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (shown < grouped.size) {
+                    val more = remember { MutableInteractionSource() }
+                    val additional = grouped.size - shown
+                    Box(Modifier.heightIn(min = minimum).widthIn(min = moreWidth)
+                        .clip(RoundedCornerShape(7.dp))
+                        .clickable(interactionSource = more, indication = null, role = Role.Button,
+                            onClickLabel = "选择正文来源", onClick = { onSource(grouped.flatten()) })
+                        .motionPress(more, pressedScale = .97f)
+                        .clearAndSetSemantics { contentDescription = "查看全部 ${grouped.size} 个正文来源" },
+                        contentAlignment = Alignment.Center) {
+                        Text(if (shown == 0) "${grouped.size} 个来源" else "+$additional",
+                            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -200,9 +222,8 @@ internal fun SearchSourceSummary(
     val busy = sources.values.any { it.loading }
     val desktop = platformKind == PlatformKind.DESKTOP
     val meter = desktop && sources.size > 1
-    Row(modifier.heightIn(min = 28.dp).horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically) {
+    FlowRow(modifier.heightIn(min = 28.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
+        itemVerticalAlignment = Alignment.CenterVertically) {
         if (meter) {
             val returned = sources.values.count { !it.loading }
             val amount = animateFloatAsState(returned.toFloat() / sources.size,

@@ -17,10 +17,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -40,10 +42,10 @@ import dev.mangaflow.ui.motion.GlyphMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
-import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.readingTerms
 import dev.mangaflow.ui.screenFitSceneInsets
+import dev.mangaflow.ui.tryAttachedFocus
 
 @Composable
 internal fun NovelPersonalPane(
@@ -61,6 +63,7 @@ internal fun NovelPersonalPane(
     navigation: @Composable () -> Unit,
     library: NovelLibraryState,
     libraryReady: Boolean,
+    shelfIndex: NovelShelfIndex?,
     resumableBooks: Map<NovelBookKey, NovelCheckpoint>,
     downloads: Map<NovelChapterKey, NovelDownloadJob>,
     transfersLoading: Boolean,
@@ -96,7 +99,7 @@ internal fun NovelPersonalPane(
     }
     val inset = MangaLayout.sidePadding(LocalMangaWindow.current.width)
     val backdrop = rememberHazeState()
-    val arrival = rememberSceneArrival(tab, active)
+    val arrival = rememberNovelArrival(tab, active)
     val terms = remember(query) { readingTerms(query.orEmpty()) }
     val hasUpdates = remember(library.following, localSourceId) { library.following.any { it.sourceId != localSourceId } }
     val checking = remember(following, library.following) { following.any { it.key in library.following && it.value.checking } }
@@ -141,13 +144,16 @@ internal fun NovelPersonalPane(
         var appliedFocus by rememberSaveable { mutableIntStateOf(0) }
         if (query != null) key(historyBook) {
             val requester = remember { FocusRequester() }
-            val canFocus by rememberUpdatedState(active)
-            LaunchedEffect(focusRequest) {
-                if (focusRequest == 0 || appliedFocus == focusRequest) return@LaunchedEffect
-                appliedFocus = focusRequest
-                if (!canFocus) return@LaunchedEffect
-                withFrameNanos { }
-                if (canFocus) requester.requestFocus()
+            val canFocus = active && LocalWindowInfo.current.isWindowFocused
+            LaunchedEffect(focusRequest, canFocus) {
+                if (!canFocus || focusRequest == 0 || appliedFocus == focusRequest) return@LaunchedEffect
+                repeat(2) {
+                    withFrameNanos { }
+                    if (requester.tryAttachedFocus()) {
+                        appliedFocus = focusRequest
+                        return@LaunchedEffect
+                    }
+                }
             }
             ReadingQueryField(query, { onQuery(it) }, when {
                 tab == NovelTab.SHELF -> "查找书名、作者、来源或续读章节"
@@ -160,23 +166,27 @@ internal fun NovelPersonalPane(
             NovelImportStrip(imports, active, library, onOpenBook,
                 Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset))
         }
+        val content = rememberSaveableStateHolder()
         Box(Modifier.weight(1f).widthIn(max = contentLimit).fillMaxWidth().mangaHazeSource(backdrop)
             .sceneArrival(arrival, 2), contentAlignment = Alignment.Center) {
-            when {
-                !libraryReady -> QuietLoading("正在读取轻小说记录")
-                library.readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
-                tab == NovelTab.SHELF -> NovelShelf(library, resumableBooks, following, localSourceId,
-                    sourceLabel, terms, inset, backdrop, active, clear, onImport, canImport,
-                    imports.revision.takeUnless { imports.running },
-                    onOpenBook, onResume, onRetryFollowing, onRepairLocal.takeIf { canImport }, onDiscover)
-                tab == NovelTab.HISTORY -> NovelHistory(library, resumableBooks, sourceLabel, terms, inset,
-                    clear, onOpenBook, onOpenBookmark, onOpenChapterHistory, onResume, onRemoveHistory,
-                    onRemoveBookmark, historyBook, onHistoryBook, collectionQuery, active, backdrop)
-                tab == NovelTab.DOWNLOADS -> NovelOfflinePane(library.downloads, library.damaged, downloads, transfersLoading,
-                    transferNotice, resumableBooks, library.chapterProgress, sourceLabel, terms, inset, clear, onOpenBook,
-                    onResume, onOpenDownload, onRemoveDownload, onInspectDownloads, onRepairDownloads,
-                    onChangeDownloads, onRestartDownloads, backdrop, active, imports.revision,
-                    library.saved, onRestoreShelf, onRepairLocal.takeIf { canImport })
+            if (!libraryReady || tab == NovelTab.SHELF && shelfIndex == null) QuietLoading("正在读取轻小说记录")
+            else if (library.readUnavailable) EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
+            else content.SaveableStateProvider(tab.name) {
+                when {
+                    tab == NovelTab.SHELF && shelfIndex != null ->
+                        NovelShelf(library, shelfIndex, resumableBooks, following, localSourceId,
+                            sourceLabel, terms, inset, backdrop, active, clear, onImport, canImport,
+                            imports.revision.takeUnless { imports.running },
+                            onOpenBook, onResume, onRetryFollowing, onRepairLocal.takeIf { canImport }, onDiscover)
+                    tab == NovelTab.HISTORY -> NovelHistory(library, resumableBooks, sourceLabel, terms, inset,
+                        clear, onOpenBook, onOpenBookmark, onOpenChapterHistory, onResume, onRemoveHistory,
+                        onRemoveBookmark, historyBook, onHistoryBook, collectionQuery, active, backdrop)
+                    tab == NovelTab.DOWNLOADS -> NovelOfflinePane(library.downloads, library.damaged, downloads, transfersLoading,
+                        transferNotice, resumableBooks, library.chapterProgress, sourceLabel, terms, inset, clear, onOpenBook,
+                        onResume, onOpenDownload, onRemoveDownload, onInspectDownloads, onRepairDownloads,
+                        onChangeDownloads, onRestartDownloads, backdrop, active, imports.revision,
+                        library.saved, onRestoreShelf, onRepairLocal.takeIf { canImport })
+                }
             }
         }
     }

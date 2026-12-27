@@ -45,14 +45,12 @@ import dev.mangaflow.enhancement.enhancementModelSelectionPolicy
 import dev.mangaflow.enhancement.engine.*
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
-import dev.mangaflow.ui.SectionTabViewport
+import dev.mangaflow.ui.FittedChoiceTabs
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.platform.releasePickedDocuments
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import kotlinx.coroutines.CancellationException
@@ -307,11 +305,7 @@ internal fun EnhancementModelList(
     if (choices.isNotEmpty()) {
         val local = choices.count { it.selectionId != null }
         val labels = listOf("全部 ${choices.size}", "本机 $local", "未安装 ${choices.size - local}")
-        SectionTabViewport(modelFilter, labels.size, 258.dp * LocalDensity.current.fontScale.coerceAtLeast(1f),
-            Modifier.fillMaxWidth()) { rail ->
-            MotionTabs(modelFilter, labels, onSelect = { modelFilter = it }, modifier = Modifier.width(rail),
-                controlHeight = 44.dp, treatment = MotionTabTreatment.Soft)
-        }
+        FittedChoiceTabs(labels, modelFilter, { modelFilter = it }, true, Modifier.fillMaxWidth())
     }
     if (canExpand && suggested.isEmpty()) EnhancementQuiet(when {
         mangaTier && presetTier == QualityTier.LIGHT -> "轻量档默认使用内置 1× 线条增强。"

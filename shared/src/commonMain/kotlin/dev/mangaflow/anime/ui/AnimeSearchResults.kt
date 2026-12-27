@@ -18,7 +18,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -48,7 +47,6 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
@@ -74,6 +72,7 @@ import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopMenuAction
 import dev.mangaflow.ui.CompactSearchWorkLayout
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.MediaSearchDraft
 import dev.mangaflow.ui.SearchProviderLine
 import dev.mangaflow.ui.catalogueRowFeedback
@@ -883,33 +882,17 @@ internal fun AnimeSearchVersionSheet(
         AnimeSearchSheetHeading("选择要打开的版本", if (browseByProvider) "${groups.size} 个来源 · ${versions.size} 个版本" else null, dismiss)
         AnimePaneLayout(Modifier.fillMaxWidth().heightIn(max = 460.dp), showSidebar = groups.size > 1,
             selectionKey = activeSource, compactHeader = {
-                if (browseByProvider) LazyRow(Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val providers = listOf<String?>(null) + groups.keys
-                    items(providers, key = { it?.let { provider -> "provider:$provider" } ?: "all-versions" }) { id ->
-                        val name = id?.let(sourceName) ?: "全部"
-                        val current = activeSource == id
-                        val count = if (id == null) versions.size else groups[id].orEmpty().size
-                        val colors = MaterialTheme.colorScheme
-                        val interaction = remember { MutableInteractionSource() }
-                        Box(Modifier.heightIn(min = 48.dp).semantics { this.selected = current }
-                            .clickable(enabled = selected == null, role = Role.Tab, interactionSource = interaction,
-                                indication = null, onClick = { currentSource = id })
-                            .motionPress(interaction, selected == null, pressedScale = .97f),
-                            contentAlignment = Alignment.Center) {
-                            val ink = if (current) colors.primary else colors.onSurfaceVariant
-                            Row(Modifier.background(ink.copy(alpha = if (current) .11f else .045f), RoundedCornerShape(9.dp))
-                                .padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                // Reserve the check for every provider. Changing tabs keeps their hit areas fixed.
-                                Box(Modifier.size(14.dp)) {
-                                    if (current) Icon(Icons.Outlined.Check, null, Modifier.fillMaxSize(), tint = ink)
-                                }
-                                Text(name, style = MaterialTheme.typography.labelLarge, color = ink)
-                                Text(count.toString(), style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFeatureSettings = "tnum"), color = ink)
-                            }
-                        }
+                if (browseByProvider) {
+                    val providers = remember(groups) { listOf<String?>(null) + groups.keys }
+                    val labels = providers.map { it?.let(sourceName) ?: "全部" }
+                    val counts = remember(groups, versions.size) {
+                        providers.map { id -> if (id == null) versions.size else groups[id].orEmpty().size }
+                    }
+                    key(providers) {
+                        CollectionTabs(labels, providers.indexOf(activeSource),
+                            { index -> if (selected == null) currentSource = providers[index] },
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp), enabled = selected == null,
+                            counts = counts, unit = "个版本")
                     }
                 }
             }, sidebar = {

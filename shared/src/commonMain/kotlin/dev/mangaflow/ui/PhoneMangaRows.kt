@@ -7,17 +7,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.SkipNext
@@ -103,42 +100,13 @@ internal fun PhoneSearchActions(
     onSource: ((List<Manga>) -> Unit)?, resume: (@Composable () -> Unit)?,
     namedSearchSources: Boolean = false,
 ) {
-    val groups = remember(direct, aligned) {
-        (direct + aligned).distinctBy(::federatedMangaIdentity).groupBy { it.sourceId }
-    }
-    val directSources = remember(direct) { direct.mapTo(mutableSetOf()) { it.sourceId } }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (groups.isEmpty() || onSource == null) {
+        if (direct.isEmpty() && aligned.isEmpty() || onSource == null) {
             MangaBrowseSource(manga, Modifier.weight(1f))
-        } else Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically) {
-            for ((source, entries) in groups) key(source) {
-                val name = entries.first().sourceName.ifBlank { sourceDisplayName(source) }
-                val linked = source !in directSources
-                val action = when {
-                    linked -> "查看$name 的同作品来源"
-                    entries.size > 1 -> "选择$name 的 ${entries.size} 个结果"
-                    tagSearch -> "打开$name 的标签命中结果"
-                    else -> "打开$name 的搜索结果"
-                }
-                val touch = remember { MutableInteractionSource() }
-                Row(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
-                    .clickable(interactionSource = touch, indication = null, role = Role.Button,
-                        onClickLabel = action, onClick = { onSource(entries) })
-                    .motionPress(touch, pressedScale = .96f)
-                    .semantics(mergeDescendants = true) { contentDescription = action }
-                    .padding(end = if (namedSearchSources) 8.dp else 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ChapterSourceLogo(source, name, Modifier.size(if (namedSearchSources) 14.dp else 17.dp), muted = true)
-                    if (namedSearchSources || groups.size <= 2) Text(name, Modifier.widthIn(max = 78.dp), maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (linked) Icon(Icons.Outlined.Link, null, Modifier.size(12.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (entries.size > 1) Text(entries.size.toString(), style = mangaMetricValueStyle())
-                }
-            }
+        } else {
+            val showNames = namedSearchSources || direct.size + aligned.size <= 2
+            SearchSourceMarks(direct, Modifier.weight(1f), onSource, aligned, tagSearch, labelEachSource = showNames)
         }
         resume?.invoke()
     }

@@ -67,9 +67,15 @@ internal fun NovelResumeSpotlight(
 /** Saving always targets the labelled representative, never an alternative with a reading position. */
 internal fun NovelBrowseReading.saveAction(book: NovelBook, source: String): ActionMenuEntry? {
     val save = add ?: return null
-    val held = book.key in saved
-    return ActionMenuEntry((if (held) "已在书架" else "加入书架") + " · " + source,
-        enabled = !held, icon = Icons.Outlined.BookmarkAdd) { if (!held) save(book) }
+    val held = saved[book.key]
+    val label = when {
+        held == null -> "加入书架"
+        held.sameDownloadEdition(book) -> "已在书架"
+        else -> "书架保留旧版"
+    }
+    return ActionMenuEntry("$label · $source", enabled = held == null, icon = Icons.Outlined.BookmarkAdd) {
+        if (held == null) save(book)
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)

@@ -48,8 +48,6 @@ import dev.mangaflow.typography.MangaFontScene
 import kotlinx.coroutines.flow.collect
 import kotlin.math.roundToInt
 
-internal class AnimeDiscoveryReturn(val itemKey: String, val keyboard: Boolean, val offset: Int = 0)
-
 /** Each card observes only its own visibility. Entering a new row shouldn't invalidate
  * the metadata, menus and ratings of every row that's already on screen. */
 @Stable
@@ -92,9 +90,12 @@ internal fun rememberDiscoveryArtwork(active: Boolean, list: LazyListState): Ani
 }
 
 /** Root-retained positions belong to the visible feed, never to an unrelated search request. */
-internal class AnimeDiscoveryScrolls {
-    private val grids = linkedMapOf<Any, LazyGridState>()
-    var featuredKey: String? = null
+internal class AnimeDiscoveryScrolls(private val memory: AnimeCatalogueMemory) {
+    private val grids = linkedMapOf<Pair<String, AnimeDiscoveryQuery?>, LazyGridState>()
+    var featuredKey: String?
+        get() = memory.featuredKey
+        set(value) { memory.featuredKey = value }
+    val visited get() = memory.visited
     // A nested detail-to-tag visit may open another work before the first grid returns.
     val returnTargets = mutableMapOf<LazyGridState, AnimeDiscoveryReturn>()
     // Both private shelves share the workspace's back/leave guard. No pick, topic or batch
@@ -123,11 +124,24 @@ internal class AnimeDiscoveryScrolls {
     }
     val watchHistory = LazyGridState()
     fun grid(key: String, query: AnimeDiscoveryQuery? = null): LazyGridState {
-        val identity = if (query == null) key else key to query
-        val state = grids.remove(identity) ?: LazyGridState()
+        val identity = key to query
+        val state = grids.remove(identity) ?: memory.positions.remove(identity)?.let { saved ->
+            LazyGridState(saved.index, saved.offset).also { restored ->
+                saved.target?.let { returnTargets[restored] = it }
+            }
+        } ?: LazyGridState()
         grids[identity] = state
         while (grids.size > 48) grids.remove(grids.keys.first())?.let { returnTargets.remove(it) }
+        while (grids.size + memory.positions.size > 48) memory.positions.remove(memory.positions.keys.first())
         return state
+    }
+
+    fun retainPositions() {
+        grids.forEach { (key, grid) ->
+            memory.positions[key] = AnimeCataloguePosition(grid.firstVisibleItemIndex,
+                grid.firstVisibleItemScrollOffset, returnTargets[grid])
+        }
+        while (memory.positions.size > 48) memory.positions.remove(memory.positions.keys.first())
     }
 }
 

@@ -94,8 +94,12 @@ internal fun DrawerModuleTabs(
     val style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp, lineHeight = 16.sp)
     val widths = rememberTabLabelPixels(labels, style.fontSize, FontWeight.SemiBold, FontWeight.Normal, style)
     val minimum = with(density) { maxOf(44.dp, (widths.maxOrNull() ?: 0f).toDp() + 10.dp) * labels.size }
-    SectionTabViewport(selected, labels.size, minimum, Modifier.fillMaxWidth().padding(vertical = 4.dp)
-        .semantics { stateDescription = "内容分区" }, enabled) { width ->
+    SectionTabViewport(selected, labels, minimum, Modifier.fillMaxWidth().padding(vertical = 4.dp)
+        .semantics { stateDescription = "内容分区" }, enabled, choose = onSelect,
+        overflowInk = ink, overflowHeight = height, symbol = { index ->
+            ZoneGlyph(choices[index].icon, true, false, ink)
+            Spacer(Modifier.width(6.dp))
+        }) { width ->
         MotionTabs(selected.coerceIn(labels.indices), labels, onSelect, Modifier.width(width),
             track = lerp(colors.surface, colors.onSurface, if (access.increaseContrast) .16f else .055f),
             foreground = ink, muted = if (access.increaseContrast) ink else colors.onSurfaceVariant,

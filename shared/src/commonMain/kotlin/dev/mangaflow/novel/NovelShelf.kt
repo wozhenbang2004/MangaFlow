@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.FileOpen
-import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.ViewList
@@ -58,7 +57,22 @@ import dev.mangaflow.ui.motion.paneChange
 import dev.mangaflow.ui.rememberReadingMatches
 import dev.mangaflow.ui.searchMatchText
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.CoroutineContext
+
+/** Only immutable captures may enter the worker. A changed visit or filter
+ * cancels its predecessor instead of publishing results for a stale scope. */
+@Composable
+internal fun <T : Any> rememberNovelProjection(
+    size: Int, vararg keys: Any?, calculate: (CoroutineContext?) -> T,
+): T? {
+    val result = remember(*keys) { mutableStateOf(if (size <= 256) calculate(null) else null) }
+    if (result.value == null) LaunchedEffect(result) {
+        result.value = withContext(Dispatchers.Default) { calculate(coroutineContext) }
+    }
+    return result.value
+}
 
 private enum class ShelfSection(val label: String) {
     ALL("全部"), READING("续读"), WAITING("待开始"), FOLLOWED("追更"), UPDATED("有更新"),
@@ -67,6 +81,29 @@ private enum class ShelfSection(val label: String) {
 
 private enum class NovelShelfOrder(val label: String) {
     RECENT("最近阅读"), ADDED("最近加入"), TITLE("书名顺序"), UPDATED("有更新优先")
+}
+
+/** One snapshot for catalogue membership, local copy checks and the shelf's
+ * exact follow owners. It survives a book visit, never a library restore. */
+internal class NovelShelfIndex(
+    val owners: Map<NovelBookKey, NovelBook>, val local: Set<NovelBookKey>,
+)
+
+@Composable
+internal fun rememberNovelShelfIndex(library: NovelLibraryState, localId: String): NovelShelfIndex? {
+    val books = library.saved
+    return rememberNovelProjection(books.size, books, localId, library.restoreEpoch) { worker ->
+        val local = mutableSetOf<NovelBookKey>()
+        val owners = buildMap<NovelBookKey, NovelBook>(books.size) {
+            for ((index, book) in books.withIndex()) {
+                if (index % 128 == 0) worker?.ensureActive()
+                val key = book.key
+                put(key, book)
+                if (key.sourceId == localId) local.add(key)
+            }
+        }
+        NovelShelfIndex(owners, local)
+    }
 }
 
 private class ShelfFacts(library: NovelLibraryState) {
@@ -82,19 +119,15 @@ private class ShelfFacts(library: NovelLibraryState) {
  * The default wall can show books and their latest positions before these counts are ready. */
 @Composable
 private fun rememberShelfFacts(library: NovelLibraryState): ShelfFacts? {
-    val facts = remember(library.progress, library.chapterProgress, library.downloads, library.bookmarks) {
-        val size = library.progress.size + library.chapterProgress.size + library.downloads.size + library.bookmarks.size
-        mutableStateOf(if (size <= 256) ShelfFacts(library) else null)
+    val size = library.progress.size + library.chapterProgress.size + library.downloads.size + library.bookmarks.size
+    return rememberNovelProjection(size, library.progress, library.chapterProgress, library.downloads, library.bookmarks) {
+        ShelfFacts(library)
     }
-    if (facts.value == null) LaunchedEffect(facts) {
-        facts.value = withContext(Dispatchers.Default) { ShelfFacts(library) }
-    }
-    return facts.value
 }
 
 @Composable
 internal fun NovelShelf(
-    library: NovelLibraryState, positions: Map<NovelBookKey, NovelCheckpoint>,
+    library: NovelLibraryState, shelf: NovelShelfIndex, positions: Map<NovelBookKey, NovelCheckpoint>,
     following: Map<NovelBookKey, NovelFollowResult>, localId: String, sourceLabel: (String) -> String,
     terms: List<String>, inset: Dp, backdrop: HazeState, active: Boolean,
     clear: () -> Unit, onImport: () -> Unit, canImport: Boolean, importRevision: Int?,
@@ -124,9 +157,7 @@ internal fun NovelShelf(
     val read = facts?.read.orEmpty()
     val bookmarked = facts?.bookmarked.orEmpty()
     val context = LocalMangaContext.current
-    val localKeys = remember(library.saved, localId) {
-        library.saved.asSequence().filter { it.sourceId == localId }.map { it.key }.toSet()
-    }
+    val localKeys = shelf.local
     var checkedLocal by remember(context, localKeys, importRevision) { mutableStateOf<Set<NovelBookKey>?>(null) }
     val checkingLocal = localKeys.isNotEmpty() && checkedLocal == null
     val missing = checkedLocal.orEmpty()
@@ -136,13 +167,14 @@ internal fun NovelShelf(
             LocalNovelSource(context).missingCopies(localKeys)
         }.getOrDefault(localKeys)
     }
+    fun positionFor(book: NovelBook) = positions[book.key]?.takeIf { book.sameDownloadEdition(it.book) }
     val highlight = remember(terms) { terms.joinToString(" ") }
     val matches = rememberReadingMatches(library.saved, terms, positions, keepPrevious = false) {
-        it.searchFields(sourceLabel(it.sourceId), positions[it.key]?.chapter)
+        it.searchFields(sourceLabel(it.sourceId), positionFor(it)?.chapter)
     }
     // Per-book checks publish several intermediate states. Only a change to the
     // relevant membership set should move a tile or re-sort a large collection.
-    val owners = remember(library.saved, library.restoreEpoch) { library.saved.associateBy { it.key } }
+    val owners = shelf.owners
     val checks = remember(following, owners, library.following, library.restoreEpoch) {
         following.filter { (key, result) -> key in library.following && owners[key] === result.observed }
     }
@@ -161,7 +193,8 @@ internal fun NovelShelf(
     fun includes(key: NovelBookKey, section: ShelfSection): Boolean {
         return when (section) {
             ShelfSection.ALL -> true
-            ShelfSection.READING -> key in positions && key !in missing && !(checkingLocal && key.sourceId == localId)
+            ShelfSection.READING -> owners[key]?.let { positionFor(it) } != null && key !in missing &&
+                !(checkingLocal && key.sourceId == localId)
             ShelfSection.WAITING -> key !in read && key !in missing && !(checkingLocal && key.sourceId == localId)
             ShelfSection.FOLLOWED -> key.sourceId != localId && key in library.following
             ShelfSection.UPDATED -> key in updated
@@ -174,20 +207,21 @@ internal fun NovelShelf(
     // Follow checks update independently. Count the two changing sections from
     // their keys instead of walking every shelf section for every reply.
     val counts = if (facts == null || checkingLocal || matches == null) null else {
-        val matched = remember(matches, owners) {
-            if (matches === library.saved) owners.keys else matches.mapTo(mutableSetOf()) { it.key }
-        }
-        val totals = remember(matches, positions.keys, read, bookmarked.keys, library.following, offline.keys,
-            localId, missing, sections) {
+        val countsBySection = rememberNovelProjection(matches.size, matches, positions, read, bookmarked.keys,
+            library.following, offline.keys, localId, missing, sections) { worker ->
             val fixed = sections.filter { it != ShelfSection.UPDATED && it != ShelfSection.FAILED }
             val result = IntArray(ShelfSection.entries.size)
-            for (book in matches) {
+            val subset = if (matches === library.saved) null else mutableSetOf<NovelBookKey>()
+            for ((index, book) in matches.withIndex()) {
+                if (index % 128 == 0) worker?.ensureActive()
                 val key = book.key
+                subset?.add(key)
                 for (section in fixed) if (includes(key, section)) result[section.ordinal]++
             }
-            result
+            result to (subset ?: owners.keys)
         }
-        remember(totals, matched, updated, failed.keys) {
+        if (countsBySection == null) null else remember(countsBySection, updated, failed.keys) {
+            val (totals, matched) = countsBySection
             sections.map { section ->
                 when (section) {
                     ShelfSection.UPDATED -> updated.count { it in matched }
@@ -199,39 +233,69 @@ internal fun NovelShelf(
     }
     // All orders are stable. Switching sections or completing a local file
     // check can reuse the same ordered shelf, including title/time ties.
-    val ordered = remember(matches, order, positions.takeIf { order == NovelShelfOrder.RECENT },
-        updated.takeIf { order == NovelShelfOrder.UPDATED }) {
-        val books = matches.orEmpty()
+    val books = matches.orEmpty()
+    val natural = order == NovelShelfOrder.ADDED || order == NovelShelfOrder.RECENT && positions.isEmpty()
+    val sorted = if (natural) books else rememberNovelProjection(books.size, books, order,
+        positions.takeIf { order == NovelShelfOrder.RECENT }, updated.takeIf { order == NovelShelfOrder.UPDATED }) { worker ->
+        var operations = 0
+        fun checkpoint() {
+            if (operations++ % 256 == 0) worker?.ensureActive()
+        }
         when (order) {
-            NovelShelfOrder.RECENT -> if (positions.isEmpty()) books else {
+            NovelShelfOrder.RECENT -> {
                 val recent = mutableListOf<Pair<NovelBook, Long>>()
                 val remaining = mutableListOf<NovelBook>()
                 for (book in books) {
-                    val point = positions[book.key]
+                    checkpoint()
+                    val point = positionFor(book)
                     if (point != null) recent.add(book to point.updatedAt) else remaining.add(book)
                 }
-                recent.sortByDescending { it.second }
+                recent.sortWith { a, b ->
+                    checkpoint()
+                    b.second.compareTo(a.second)
+                }
                 buildList(books.size) {
                     recent.forEach { add(it.first) }
                     addAll(remaining)
                 }
             }
             NovelShelfOrder.ADDED -> books
-            NovelShelfOrder.TITLE -> books.sortedWith { a, b -> a.title.compareTo(b.title, ignoreCase = true) }
+            NovelShelfOrder.TITLE -> books.sortedWith { a, b ->
+                checkpoint()
+                a.title.compareTo(b.title, ignoreCase = true)
+            }
             NovelShelfOrder.UPDATED -> if (updated.isEmpty()) books else {
-                val (fresh, remaining) = books.partition { it.key in updated }
+                val (fresh, remaining) = books.partition {
+                    checkpoint()
+                    it.key in updated
+                }
                 fresh + remaining
             }
         }
     }
-    val visible = remember(ordered, filter, positions.keys.takeIf { filter == ShelfSection.READING },
+    // Individual follow replies can reorder the same collection in quick
+    // succession. Leave its grid in place while the new order is computed.
+    // Changes to membership, search or restore never reuse that prior order.
+    val ordered = if (order != NovelShelfOrder.UPDATED || books.size <= 256) sorted else {
+        var previous by remember(books, terms, library.restoreEpoch) {
+            mutableStateOf<List<NovelBook>?>(null, referentialEqualityPolicy())
+        }
+        if (sorted != null) SideEffect { previous = sorted }
+        sorted ?: previous
+    }
+    val selected = if (ordered == null || filter == ShelfSection.ALL) ordered else
+        rememberNovelProjection(ordered.size, ordered, filter, positions.takeIf { filter == ShelfSection.READING },
         read.takeIf { filter == ShelfSection.WAITING }, bookmarked.keys.takeIf { filter == ShelfSection.BOOKMARKS },
         library.following.takeIf { filter == ShelfSection.FOLLOWED }, offline.keys.takeIf { filter == ShelfSection.OFFLINE },
         missing.takeIf { filter == ShelfSection.READING || filter == ShelfSection.WAITING || filter == ShelfSection.OFFLINE },
         localId, checkingLocal && (filter == ShelfSection.OFFLINE || filter == ShelfSection.READING || filter == ShelfSection.WAITING),
-        updated.takeIf { filter == ShelfSection.UPDATED }, failed.keys.takeIf { filter == ShelfSection.FAILED }) {
-        if (filter == ShelfSection.ALL) ordered else ordered.filter { includes(it.key, filter) }
+        updated.takeIf { filter == ShelfSection.UPDATED }, failed.keys.takeIf { filter == ShelfSection.FAILED }) { worker ->
+        ordered.filterIndexed { i, book ->
+            if (i % 128 == 0) worker?.ensureActive()
+            includes(book.key, filter)
+        }
     }
+    val visible = selected.orEmpty()
     Column(Modifier.fillMaxSize()) {
         val targets = if (filter != ShelfSection.FAILED) emptyMap() else remember(visible, failed) {
             visible.mapNotNull { book -> failed[book.key]?.let { book.key to it } }.toMap()
@@ -265,7 +329,7 @@ internal fun NovelShelf(
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             when {
                 matches == null -> QuietLoading("正在查找书架")
-                facts == null && (filter == ShelfSection.OFFLINE || filter == ShelfSection.BOOKMARKS ||
+                selected == null || facts == null && (filter == ShelfSection.OFFLINE || filter == ShelfSection.BOOKMARKS ||
                     filter == ShelfSection.WAITING) -> QuietLoading("正在整理书架记录")
                 visible.isEmpty() && matches.isEmpty() -> NovelNoMatches(clear)
                 visible.isEmpty() && checkingLocal && (filter == ShelfSection.OFFLINE || filter == ShelfSection.READING ||
@@ -314,7 +378,7 @@ internal fun NovelShelf(
                     val first = visible.first().key
                     val spotlight = terms.isEmpty() && order == NovelShelfOrder.RECENT &&
                         (filter == ShelfSection.ALL || filter == ShelfSection.READING) &&
-                        first in positions && first !in missing && first !in failed && first !in updated &&
+                        positionFor(visible.first()) != null && first !in missing && first !in failed && first !in updated &&
                         !(checkingLocal && first.sourceId == localId)
                     LazyVerticalGrid(GridCells.Fixed(columns), modifier = Modifier.fillMaxSize().paneChange(filter),
                         state = grid, contentPadding = PaddingValues(horizontal = inset, vertical = 12.dp),
@@ -327,7 +391,7 @@ internal fun NovelShelf(
                             val loadCover = active && covers.includes(index)
                             val unavailable = key in missing
                             val verifying = checkingLocal && key.sourceId == localId
-                            val position = positions[key]?.takeUnless { unavailable || verifying }
+                            val position = positionFor(book)?.takeUnless { unavailable || verifying }
                             val followed = key in library.following
                             val check = checks[key]
                             val count = offline[key] ?: 0
@@ -386,54 +450,33 @@ private fun NovelShelfControls(
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = inset)) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val full = maxWidth >= (sections.size * 56 + 180).dp * scale + (if (retries > 0) 44.dp else 0.dp)
-        val layoutButton = maxWidth >= (if (retries > 0) 408.dp else 364.dp) * scale
+        val retry = "重试 $retries 本检查失败的作品".takeIf { retries > 0 }
+        val retryButton = maxWidth >= 88.dp + 112.dp * scale
+        val layoutButton = maxWidth >= 320.dp * scale + (if (retry != null && retryButton) 44.dp else 0.dp)
         val orderLabel = maxWidth >= 680.dp * scale
-        val spare = maxWidth - 88.dp - (if (layoutButton) 44.dp else 0.dp) - (if (retries > 0) 44.dp else 0.dp)
-        val quick = when {
-            full -> sections
-            spare >= 370.dp * scale -> listOf(ShelfSection.ALL, ShelfSection.READING, ShelfSection.WAITING,
-                ShelfSection.FOLLOWED, ShelfSection.UPDATED)
-            spare >= 296.dp * scale -> listOf(ShelfSection.ALL, ShelfSection.READING, ShelfSection.WAITING,
-                ShelfSection.UPDATED)
-            spare < 180.dp * scale -> listOf(ShelfSection.ALL, ShelfSection.READING)
-            else -> listOf(ShelfSection.ALL, ShelfSection.READING, ShelfSection.WAITING)
-        }
-        // Keep "全部" available even when a less common condition is selected from the menu.
-        val shown = if (selected in quick) quick else quick.dropLast(1) + selected
-        val totals = counts?.let { all -> shown.map { all[sections.indexOf(it)] } }
-        var filtering by remember(active, full) { mutableStateOf(false) }
-        var sorting by remember(active, layoutButton) { mutableStateOf(false) }
+        val labels = remember(sections) { sections.map { it.label } }
+        var sorting by remember(active, layoutButton, retryButton) { mutableStateOf(false) }
         val layoutLabel = if (list) "切换到封面墙" else "切换到图文列表"
         val layoutIcon = if (list) Icons.Outlined.GridView else Icons.Outlined.ViewList
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            val labels = shown.map { it.label }
-            val compact = !full && spare < 74.dp * scale * shown.size
-            CollectionTabs(labels.map { if (compact && it == ShelfSection.FAILED.label) "失败" else it },
-                shown.indexOf(selected), { onFilter(shown[it]) }, Modifier.weight(1f), counts = totals,
-                unit = "本", descriptions = labels, enabled = active && !filtering && !sorting)
-            if (retries > 0) {
-                val retry = "重试 $retries 本检查失败的作品"
+            // One measured prefix and one overflow menu. A rare filter never
+            // replaces a different quick tab under the pointer.
+            CollectionTabs(labels, sections.indexOf(selected), { onFilter(sections[it]) }, Modifier.weight(1f),
+                counts = counts, unit = "本", enabled = active && !sorting)
+            if (retryButton && retry != null) {
                 MotionIconButton(onRetry, Modifier.size(44.dp), enabled = active, tooltip = retry) {
                     Icon(Icons.Outlined.Refresh, retry, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.error)
                 }
-            }
-            if (!full) Box {
-                val label = "书架筛选 · ${selected.label}"
-                MotionIconButton({ filtering = true }, Modifier.size(44.dp), enabled = active, tooltip = label) {
-                    Icon(Icons.Outlined.FilterList, label, Modifier.size(20.dp),
-                        tint = if (selected != ShelfSection.ALL) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-                }
-                AnchoredActionMenu(filtering, if (filtering) sections.mapIndexed { index, section ->
-                    val title = counts?.let { "${section.label} · ${it[index]} 本" } ?: section.label
-                    ActionMenuEntry(title, selected = selected == section) { onFilter(section) }
-                } else emptyList(), onDismiss = { filtering = false }, backdrop = backdrop)
             }
             if (layoutButton) MotionIconButton(onLayout, Modifier.size(44.dp), enabled = active, tooltip = layoutLabel) {
                 Icon(layoutIcon, layoutLabel, Modifier.size(20.dp))
             }
             Box {
-                val description = if (layoutButton) "书架排序 · ${order.label}" else "排序和布局 · ${order.label}"
+                val description = when {
+                    retry != null && !retryButton -> "重试、排序和布局 · ${order.label}"
+                    layoutButton -> "书架排序 · ${order.label}"
+                    else -> "排序和布局 · ${order.label}"
+                }
                 if (orderLabel) MotionTextButton({ sorting = true }, enabled = active,
                     contentPadding = PaddingValues(horizontal = 6.dp)) {
                     Icon(Icons.AutoMirrored.Outlined.Sort, null, Modifier.size(18.dp))
@@ -443,6 +486,8 @@ private fun NovelShelfControls(
                     Icon(Icons.AutoMirrored.Outlined.Sort, description, Modifier.size(20.dp))
                 }
                 AnchoredActionMenu(sorting, if (sorting) buildList {
+                    if (retry != null && !retryButton)
+                        add(ActionMenuEntry(retry, icon = Icons.Outlined.Refresh, onClick = onRetry))
                     for (option in NovelShelfOrder.entries) {
                         add(ActionMenuEntry(option.label, selected = option == order) { onOrder(option) })
                     }

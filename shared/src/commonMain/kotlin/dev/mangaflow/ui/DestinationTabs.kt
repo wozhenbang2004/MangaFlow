@@ -106,7 +106,10 @@ internal fun DestinationTabs(
         val rail = cell * choices.size
         val viewport = minOf(rail, maxWidth)
         if (viewport <= 0.dp) return@BoxWithConstraints
-        SectionTabViewport(index, choices.size, rail, Modifier.width(viewport), enabled = enabled) { width ->
+        SectionTabViewport(index, labels, rail, Modifier.width(viewport), enabled = enabled, choose = onSelect,
+            overflowInk = foreground, overflowHeight = if (stacked) height else 48.dp, symbol = { position ->
+                Icon(choices[position].icon, null, Modifier.padding(end = DestinationGap).size(DestinationGlyph), tint = foreground)
+            }) { width ->
             MotionTabs(index, labels, onSelect, Modifier.width(width).focusGroup(), enabled = enabled,
                 track = track, foreground = foreground, muted = if (access.increaseContrast) foreground else muted,
                 indicator = foreground, treatment = MotionTabTreatment.Underline, indicatorHeight = 2.dp,

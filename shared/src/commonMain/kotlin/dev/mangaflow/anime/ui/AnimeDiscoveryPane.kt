@@ -838,7 +838,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
     catalogueHeader: (@Composable (Dp) -> Unit)? = null,
     contentTopPadding: Dp = 0.dp, calendarDate: LocalDate? = null,
     pickVisit: AnimePickVisit? = null, pickReasons: Map<String, String> = emptyMap()) {
-    val retainedScroll = pickVisit?.grid ?: scrolls.grid(key, feed?.query)
+    val retainedScroll = pickVisit?.grid ?: remember(scrolls, key, feed?.query) { scrolls.grid(key, feed?.query) }
     // The query's completed page range is restored by AnimeDiscoveryLoads before this state is used.
     // A temporary empty/loading layout must not clamp that saved position to its single status row.
     val loadingScroll = remember(key, feed?.query) { LazyGridState() }
@@ -857,7 +857,9 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
     val atStart = remember(destination) {
         retainedScroll.firstVisibleItemIndex == 0 && retainedScroll.firstVisibleItemScrollOffset == 0
     }
-    val arrival = if (atStart && key != animeDiscoveryFeedKey(AnimeDiscoveryTab.GENRES))
+    val firstVisit = remember(scrolls, destination) { destination !in scrolls.visited }
+    if (firstVisit && active && hasWorks && pickVisit == null) SideEffect { scrolls.visited.add(destination) }
+    val arrival = if (firstVisit && atStart && key != animeDiscoveryFeedKey(AnimeDiscoveryTab.GENRES))
         rememberSceneArrival(destination, active && hasWorks) else null
     val headerArrival = arrival.takeIf { firstBatchReady }
     val artwork = rememberDiscoveryArtwork(active, scroll)
@@ -1546,7 +1548,7 @@ private fun AnimeDesktopWeekdays(today: LocalDate, selected: Int?, enabled: Bool
 }
 
 @Composable
-private fun AnimeWeeklyDays(today: LocalDate, selectedDay: Int?, active: Boolean, onSelect: (Int) -> Unit) {
+private fun AnimeWeeklyDays(today: LocalDate, selectedDay: Int?, active: Boolean, onSelect: (Int?) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val todayIndex = today.dayOfWeek.isoDayNumber - 1
     val weekStart = today.animeWeekStart()
@@ -1580,15 +1582,16 @@ private fun AnimeWeeklyDays(today: LocalDate, selectedDay: Int?, active: Boolean
             AnimeBroadcastRail(labels, selectedIndex, selectedDay != null, maxWidth, weekStart to selectedDay,
                 enabled = active, onSelect = selectDay, height = height, itemContent = dayCell)
         } else {
-            // If all seven minimum hit targets can't fit, let users reveal any day without
-            // selecting intermediate days. Only this overflow branch owns horizontal panning.
-            SectionTabViewport(selectedIndex, days.size, minimum, Modifier.fillMaxWidth(),
-                enabled = active, centerSelection = true) { width ->
-                MotionTabs(selectedIndex, labels, selectDay, modifier = Modifier.width(width).motionInputGate(active),
-                    controlHeight = height, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
-                    track = colors.surfaceContainerHigh.copy(alpha = .9f),
-                    enabled = active, selectionVisible = selectedDay != null, itemContent = dayCell)
+            // With no day filter the rail points at today for orientation only. The compact
+            // picker must still allow choosing today, and distinguish it from the full week.
+            val choices = remember(days, todayIndex) {
+                listOf("本周全部") + days.mapIndexed { index, date ->
+                    "${animeWeekdays[index]} · ${date.monthNumber}月${date.dayOfMonth}日" +
+                        if (index == todayIndex) " · 今天" else ""
+                }
             }
+            ChoiceMenu(choices, selectedDay ?: 0, { if (active) onSelect(it.takeUnless { day -> day == 0 }) },
+                active, Modifier.fillMaxWidth(), height = height)
         }
     }
 }
@@ -1616,8 +1619,9 @@ private fun AnimeRankingTabs(title: String, labels: List<String>, selected: Int,
     val ink = if (primary) colors.primary else colors.onSurface
     val minimum = animeTabWidth(labels, 14.sp)
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-        SectionTabViewport(selected, labels.size, minimum,
-            Modifier.widthIn(max = 440.dp * scale).fillMaxWidth().semantics { paneTitle = title }, enabled) { width ->
+        SectionTabViewport(selected, labels, minimum,
+            Modifier.widthIn(max = 440.dp * scale).fillMaxWidth().semantics { paneTitle = title }, enabled,
+            choose = onSelect, overflowInk = ink, overflowHeight = maxOf(44.dp, 30.dp * scale)) { width ->
             MotionTabs(selected, labels, onSelect, Modifier.width(width),
                 treatment = if (primary) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
                 controlHeight = maxOf(44.dp, 30.dp * scale), fontSize = 14.sp, enabled = enabled,

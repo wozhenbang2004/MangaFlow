@@ -28,7 +28,9 @@ internal class AnimeSourceHomeCache(private val context: PlatformContext) {
                     val section = rows.getJSONObject(index)
                     val items = section.getJSONArray("items")
                     LanercBrowseSection(section.getString("key"), section.getString("title"),
-                        (0 until items.length()).map { decodeCachedAnimeSourceTitle(source.id, source.revision, items.getJSONObject(it)) })
+                        (0 until items.length()).map {
+                            decodeCachedAnimeSourceTitle(source.id, source.revision, items.getJSONObject(it))
+                        }.distinctBy { it.id })
                 }
                 require("latest" !in source.capabilities || sections.single().key == "latest")
                 AnimeSourceHomeFeed(source, sections, fetchedAt = fetchedAt)

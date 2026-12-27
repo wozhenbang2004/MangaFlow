@@ -250,9 +250,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private val douban = DoubanAnimeRepository(context)
     private val sources = AnimeSourceRepository(context)
     private val lineHealth = AnimeLineHealthStore(context, scope)
-    private val unifiedSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder)
+    private val unifiedSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder, observed = false)
     // Looking up a catalogue reference must not cancel title sources or steal their page cursors.
-    private val referenceSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder)
+    private val referenceSearch = AnimeUnifiedSearch(scope, metadata, sources, douban, ::searchSourceOrder, observed = false)
+    private var observedReference: Boolean? = null
+    internal fun observeCatalogueSearch(reference: Boolean?) {
+        observedReference = reference
+        unifiedSearch.setObserved(applicationForeground && reference == false)
+        referenceSearch.setObserved(applicationForeground && reference == true)
+    }
     internal val searchState = unifiedSearch.state
     internal var searchReturn: AnimeSearchReturn? = null
     internal fun searchStateFor(reference: Boolean) = if (reference) referenceSearch.state else searchState
@@ -272,6 +278,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private val discovery = AnimeDiscoveryRepository(context)
     private val discoveryTags = AnimeTagDirectoryRepository(context)
     val sourceBrowse = AnimeSourceBrowseController(context, scope, sources)
+    internal var catalogueMemory = AnimeCatalogueMemory()
+        private set
+    private var directoryVisible = false
+    internal fun setDirectoryVisible(visible: Boolean) {
+        directoryVisible = visible
+        sourceBrowse.setVisible(visible && applicationForeground)
+    }
     internal val discussion by lazy { AnimeDiscussionController(context, scope, discovery, metadata) }
     private val tracking = AnimeTrackingRepository(context)
     private val trackingWebsiteLock = StorageLock()
@@ -1269,6 +1282,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     if (stored.restoreEpoch != restoreEpoch) {
                         restoreEpoch = stored.restoreEpoch
                         searchReturn = null
+                        catalogueMemory = AnimeCatalogueMemory()
                         reconcileSearch()
                         pendingPlaybackSourcePreferences.clear()
                         ++detailGeneration
@@ -1471,7 +1485,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val engine = searchEngine(snapshot.indexOnly, snapshot.catalogProvider)
         val current = engine.state.value
         if (current.query == snapshot.query && current.catalogProvider == snapshot.catalogProvider &&
-            current.indexOnly == snapshot.indexOnly) engine.loadMore()
+            current.indexOnly == snapshot.indexOnly) engine.loadMore(snapshot)
     }
 
     internal fun retrySearchIndex(snapshot: AnimeUnifiedSearchState) {
@@ -7783,6 +7797,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     fun setForeground(value: Boolean) {
         applicationForeground = value
+        observeCatalogueSearch(observedReference)
+        // A detached player may stay in front while the catalogue window is hidden.
+        sourceBrowse.setVisible(directoryVisible && value)
         updatePlaybackForeground()
     }
 

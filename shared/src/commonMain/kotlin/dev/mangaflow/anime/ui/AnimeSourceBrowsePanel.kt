@@ -1,15 +1,11 @@
 package dev.mangaflow.anime.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
@@ -23,11 +19,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,7 +42,6 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.motion.*
 import dev.mangaflow.ui.platform.PlatformNotices
-import kotlinx.coroutines.launch
 
 private fun AnimeSourceBrowseState.sameCatalogue(shown: AnimeSourceBrowseState) =
     sourceId == shown.sourceId && sourceRevision == shown.sourceRevision && categoryKey == shown.categoryKey &&
@@ -134,22 +130,8 @@ internal fun AnimeSourceBrowsePane(controller: AnimeController, backdrop: HazeSt
                 AnimeCatalogueChoices(sections, state.categoryKey, contentActive, Modifier.padding(horizontal = 12.dp)) {
                     if (contentActive && owner.state.value.sameCatalogue(state)) owner.selectCategory(it)
                 }
-                if (applied.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        items(applied, key = { it.first }) { (key, text) ->
-                            MotionTextButton({ applyFilters(state.filters - key) }, enabled = contentActive,
-                                modifier = Modifier.widthIn(max = 216.dp).heightIn(min = 44.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                Text(text, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Icon(Icons.Outlined.Close, "移除条件", Modifier.padding(start = 4.dp).size(16.dp))
-                            }
-                        }
-                    }
-                    if (applied.size > 1) MotionTextButton({ applyFilters(emptyMap()) }, enabled = contentActive,
-                        modifier = Modifier.heightIn(min = 44.dp)) { Text("清空") }
-                }
+                if (applied.isNotEmpty()) AnimeAppliedCatalogueFilters(applied, contentActive,
+                    remove = { applyFilters(state.filters - it) }, clear = { applyFilters(emptyMap()) })
             }
         }
         if (source == null && state.sources.isEmpty()) AnimeMessage("暂无可浏览的片源", "可以在侧边栏管理片源。")
@@ -159,26 +141,27 @@ internal fun AnimeSourceBrowsePane(controller: AnimeController, backdrop: HazeSt
             order = { (_, snapshot) -> if (snapshot.selectedTitle == null) 0 else 1 }, modifier = Modifier.weight(1f).motionInputGate(contentActive)) { (shownSource, snapshot) ->
             val title = snapshot.selectedTitle
             val current = contentActive && state.sameCatalogue(snapshot)
-            val openTitle: (AnimeSourceTitle) -> Unit = chooseTitle@{ candidate ->
+            val openTitle: (AnimeSourceTitle) -> Boolean = chooseTitle@{ candidate ->
                 val live = owner.state.value
                 if (!current || !live.sameCatalogue(snapshot) || candidate.sourceId != live.sourceId ||
-                    candidate.sourceRevision != live.sourceRevision) return@chooseTitle
+                    candidate.sourceRevision != live.sourceRevision) return@chooseTitle false
                 val present = when {
                     title != null -> candidate in live.related
                     live.categoryKey != null || "latest" in shownSource.capabilities -> candidate in live.items
                     else -> live.home.any { candidate in it.items }
                 }
-                if (!present) return@chooseTitle
+                if (!present) return@chooseTitle false
                 if (!shownSource.videoSource && candidate.sourceId in setOf("anime-douban", "anime-lanerc-douban"))
                     onChooseTitle(candidate, false)
                 else if (shownSource.videoSource && "related" !in shownSource.capabilities) onChooseTitle(candidate, true)
                 else owner.openTitle(candidate)
+                true
             }
             if (title != null) AnimeSourcePreview(title, shownSource.name, shownSource.videoSource,
                 "related" in shownSource.capabilities, snapshot,
                 columns, scrolls, contentBottomPadding, current, onChooseTitle = { chosen, video ->
                     if (current && owner.state.value.sameCatalogue(snapshot) && chosen == title) onChooseTitle(chosen, video)
-                }, onOpen = openTitle, onRetry = {
+                }, onOpen = { openTitle(it) }, onRetry = {
                     if (current && owner.state.value.sameCatalogue(snapshot)) owner.retryRelated()
                 })
             else AnimeSourceCatalogue(snapshot, columns, scrolls, contentBottomPadding, current, onOpen = openTitle,
@@ -202,7 +185,7 @@ internal fun AnimeSourceBrowsePane(controller: AnimeController, backdrop: HazeSt
 
 @Composable
 private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?, scrolls: AnimeDiscoveryScrolls,
-    contentBottomPadding: Dp, active: Boolean, onOpen: (AnimeSourceTitle) -> Unit,
+    contentBottomPadding: Dp, active: Boolean, onOpen: (AnimeSourceTitle) -> Boolean,
     onRetry: (AnimeBrowseRetry) -> Unit, onReset: () -> Unit, onMore: () -> Unit) {
     val source = state.sources.firstOrNull { it.id == state.sourceId && it.revision == state.sourceRevision }
     val latest = source?.capabilities?.contains("latest") == true
@@ -215,14 +198,75 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
             state.filters.entries.sortedBy { it.key }.forEach { part(it.key); part(it.value) }
         }
     }
-    val scroll = remember(scrollKey, scrolls) { scrolls.grid(scrollKey) }
+    val retained = remember(scrollKey, scrolls) { scrolls.grid(scrollKey) }
+    val paged = latest || state.categoryKey != null
+    val home = remember(state.home, paged) {
+        if (paged) emptyList() else state.home.map { it.items }
+    }
+    val hasCards = if (paged) state.items.isNotEmpty() else home.any { it.isNotEmpty() }
+    // During a filter switch, a one-row loader must not measure a saved deep grid.
+    val scroll = if (hasCards) retained else remember(scrollKey) { LazyGridState() }
+    val keyboard = rememberKeyboardNavigation()
+    var returning by remember(active, retained) {
+        mutableStateOf(if (active) scrolls.returnTargets[retained] else null)
+    }
+    val target = returning
+    val requester = remember(target) { FocusRequester() }
+    fun focusFor(key: String): Modifier =
+        if (target?.keyboard == true && target.itemKey == key) Modifier.focusRequester(requester) else Modifier
+    fun openCard(title: AnimeSourceTitle, key: String) {
+        if (!active) return
+        val offset = scroll.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }?.offset?.y ?: 0
+        if (onOpen(title)) scrolls.returnTargets[retained] = AnimeDiscoveryReturn(key, keyboard(), offset)
+    }
+    if (target != null && hasCards && LocalWindowInfo.current.isWindowFocused) {
+        val minimum = with(LocalDensity.current) { 48.dp.roundToPx() }
+        LaunchedEffect(target, scroll, state.items, home, state.categoryError, state.error, state.homeError) {
+            fun visible(): Boolean {
+                val layout = scroll.layoutInfo
+                val item = layout.visibleItemsInfo.firstOrNull { it.key == target.itemKey } ?: return false
+                val end = minOf(item.offset.y + item.size.height, layout.viewportEndOffset)
+                return end - maxOf(item.offset.y, 0) >= minOf(minimum, item.size.height)
+            }
+            withFrameNanos { }
+            if (scrolls.returnTargets[retained] !== target) return@LaunchedEffect
+            if (!scroll.isScrollInProgress && !visible()) {
+                var prefix = if (state.categoryError == null) 0 else 1
+                val index = if (paged) {
+                    if (state.error != null) prefix++
+                    state.items.indexOfFirst { target.itemKey == it.sourceId + ":" + it.id }
+                        .takeIf { it >= 0 }?.plus(prefix)
+                } else {
+                    if (state.homeError != null) prefix++
+                    home.indices.firstNotNullOfOrNull { section ->
+                        prefix++
+                        val rows = home[section]
+                        val row = rows.indexOfFirst { target.itemKey == "section:$section:${it.sourceId}:${it.id}" }
+                        val found = row.takeIf { it >= 0 }?.plus(prefix)
+                        prefix += rows.size
+                        found
+                    }
+                }
+                if (index != null) {
+                    val offset = target.offset.coerceIn(0, (scroll.layoutInfo.viewportEndOffset - minimum).coerceAtLeast(0))
+                    scroll.scrollToItem(index, -offset)
+                    withFrameNanos { }
+                }
+            }
+            if (scrolls.returnTargets[retained] === target) {
+                if (target.keyboard && keyboard() && !scroll.isScrollInProgress && visible())
+                    runCatching { requester.requestFocus() }
+                scrolls.returnTargets.remove(retained)
+                returning = null
+            }
+        }
+    }
     val artwork = rememberDiscoveryArtwork(active, scroll)
     val desktop = platformKind == PlatformKind.DESKTOP
-    val paging = active && state.hasMore && !state.loading && !state.loadingMore && state.error == null &&
+    val paging = active && target == null && state.hasMore && !state.loading && !state.loadingMore && state.error == null &&
         state.moreError == null && state.items.isNotEmpty()
     val pull = rememberBottomPullLoadState(key = scrollKey, enabled = paging && !desktop, loading = state.loadingMore,
         canScrollForward = { scroll.canScrollForward }, onLoadMore = onMore, actionLabel = "加载更多番剧")
-    val home = remember(state.home) { state.home.map { section -> section.items.distinctBy { it.sourceId to it.id } } }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val columns = animeDiscoveryColumns(maxWidth, preferred)
         val inset = animeDiscoveryInset(maxWidth, preferred, columns)
@@ -231,7 +275,7 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
             scroll.isScrollInProgress && scroll.lastScrolledForward && !scroll.lastScrolledBackward &&
                 (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - columns - 1
         }, onMore = onMore)
-        LazyVerticalGrid(GridCells.Fixed(columns), state = scroll, modifier = Modifier.fillMaxSize()
+        LazyVerticalGrid(GridCells.Fixed(columns), state = scroll, userScrollEnabled = active, modifier = Modifier.fillMaxSize()
             .then(if (desktop) Modifier else Modifier.bottomPullLoad(pull)),
             contentPadding = PaddingValues(start = inset, end = inset, top = 8.dp, bottom = contentBottomPadding),
             horizontalArrangement = Arrangement.spacedBy(animeDiscoveryGap(columns)), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -239,7 +283,7 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
                 AnimeDiscoveryInlineStatus(state.categoryError, { onRetry(AnimeBrowseRetry.CATEGORIES) },
                     retryLabel = "重试分类")
             }
-            if (latest || state.categoryKey != null) {
+            if (paged) {
                 if (state.error != null) item(key = "error", span = { GridItemSpan(maxLineSpan) }) {
                     AnimeDiscoveryInlineStatus(if (state.items.isEmpty()) "暂时无法读取片源目录" else "更新失败，保留上次结果",
                         { onRetry(AnimeBrowseRetry.PAGE) }, detail = state.error, networkRetry = active)
@@ -251,8 +295,9 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
                         action = "清空筛选".takeIf { state.filters.isNotEmpty() }, onAction = onReset)
                 }
                 else items(state.items, key = { it.sourceId + ":" + it.id }) { title ->
-                    AnimeSourceDiscoveryCard(title, list = columns == 1,
-                        loadArtwork = artwork.shows(title.sourceId + ":" + title.id), onOpen = { onOpen(title) })
+                    val key = title.sourceId + ":" + title.id
+                    AnimeSourceDiscoveryCard(title, focusFor(key), list = columns == 1,
+                        loadArtwork = artwork.shows(key), onOpen = { openCard(title, key) })
                 }
                 if (state.loading && state.items.isNotEmpty()) item(key = "refresh", span = { GridItemSpan(maxLineSpan) }) {
                     AnimeQuietLabel("更新中")
@@ -283,8 +328,9 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
                         AnimeDiscoverySectionHeading(section.title, "", refreshing = state.homeLoading)
                     }
                     items(home[index], key = { "section:$index:${it.sourceId}:${it.id}" }) { title ->
-                        AnimeSourceDiscoveryCard(title, list = columns == 1,
-                            loadArtwork = artwork.shows("section:$index:${title.sourceId}:${title.id}"), onOpen = { onOpen(title) })
+                        val key = "section:$index:${title.sourceId}:${title.id}"
+                        AnimeSourceDiscoveryCard(title, focusFor(key), list = columns == 1, cardKey = key,
+                            loadArtwork = artwork.shows(key), onOpen = { openCard(title, key) })
                     }
                 }
             }
@@ -478,47 +524,48 @@ private fun AnimeCatalogueChoices(options: List<Pair<String?, String>>, selected
     modifier: Modifier = Modifier, onSelect: (String?) -> Unit) {
     if (options.isEmpty()) return
     val index = remember(options, selected) { options.indexOfFirst { it.first == selected } }
-    val list = rememberLazyListState(initialFirstVisibleItemIndex = index.coerceAtLeast(0))
-    val scope = rememberCoroutineScope()
-    val palette = MaterialTheme.colorScheme
-    LaunchedEffect(index, options, active) {
-        if (active && index >= 0) {
-            withFrameNanos { }
-            val layout = list.layoutInfo
-            val item = layout.visibleItemsInfo.firstOrNull { it.index == index }
-            if (!list.isScrollInProgress && (item == null || item.offset < 0 || item.offset + item.size > layout.viewportEndOffset))
-                list.scrollToItem(index)
-        }
+    val labels = remember(options) { options.map { it.second } }
+    val choose: (Int) -> Unit = { position ->
+        if (active && index != position && position in options.indices) onSelect(options[position].first)
     }
-    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        LazyRow(Modifier.weight(1f).selectableGroup(), state = list, userScrollEnabled = active,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(options.size) { position ->
-                val option = options[position]
-                val chosen = index == position
-                Box(Modifier.widthIn(min = 48.dp, max = 208.dp).heightIn(min = 44.dp)
-                    .selectable(chosen, enabled = active, role = Role.Tab, onClick = { if (!chosen) onSelect(option.first) }),
-                    contentAlignment = Alignment.Center) {
-                    Text(option.second, Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        style = MaterialTheme.typography.labelLarge, color = if (chosen) palette.primary else palette.onSurfaceVariant,
-                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (chosen) Spacer(Modifier.align(Alignment.BottomCenter).size(20.dp, 3.dp)
-                        .background(palette.primary, RoundedCornerShape(4.dp)))
+    key(options) {
+        // Bound text measurement for providers with long tag catalogues. Every option
+        // stays reachable in a vertical menu, with the selected value on its trigger.
+        if (labels.size > 20) ChoiceMenu(labels, index, choose, active, modifier.fillMaxWidth())
+        else CollectionTabs(labels, index, choose, modifier.fillMaxWidth(), enabled = active)
+    }
+}
+
+@Composable
+private fun AnimeAppliedCatalogueFilters(
+    applied: List<Pair<String, String>>, active: Boolean, remove: (String) -> Unit, clear: () -> Unit,
+) {
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        val compact = applied.size > 1 && maxWidth < (130.dp * applied.size + 72.dp) * scale
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (compact) Box(Modifier.weight(1f)) {
+                var open by remember(applied, active) { mutableStateOf(false) }
+                MotionTextButton({ open = true }, enabled = active, modifier = Modifier.heightIn(min = 44.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    Text("${applied.first().second} · 共 ${applied.size} 项", Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Outlined.ExpandMore, "逐项移除筛选条件", Modifier.size(18.dp))
+                }
+                AnchoredActionMenu(open, if (!open) emptyList() else applied.map { (key, label) ->
+                    ActionMenuEntry("移除 · $label") { if (active) remove(key) }
+                }, { open = false }, alignToStart = true)
+            } else applied.forEach { (key, text) ->
+                MotionTextButton({ remove(key) }, enabled = active,
+                    modifier = Modifier.weight(1f, fill = false).widthIn(max = 216.dp * scale).heightIn(min = 44.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text(text, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Outlined.Close, "移除条件", Modifier.padding(start = 4.dp).size(16.dp))
                 }
             }
-        }
-        if (platformKind == PlatformKind.DESKTOP && (list.canScrollBackward || list.canScrollForward)) {
-            fun step(forward: Boolean) {
-                val visible = list.layoutInfo.visibleItemsInfo
-                val first = visible.firstOrNull()?.index ?: return
-                val stepSize = (visible.size - 1).coerceAtLeast(1)
-                val to = (if (forward) first + stepSize else first - stepSize).coerceIn(options.indices)
-                scope.launch { list.scrollToItem(to) }
-            }
-            MotionIconButton({ step(false) }, enabled = active && list.canScrollBackward, modifier = Modifier.size(44.dp),
-                tooltip = "上一组选项") { Icon(Icons.Outlined.ChevronLeft, "上一组选项", Modifier.size(16.dp)) }
-            MotionIconButton({ step(true) }, enabled = active && list.canScrollForward, modifier = Modifier.size(44.dp),
-                tooltip = "下一组选项") { Icon(Icons.Outlined.ChevronRight, "下一组选项", Modifier.size(16.dp)) }
+            if (applied.size > 1) MotionTextButton(clear, enabled = active,
+                modifier = Modifier.heightIn(min = 44.dp)) { Text("清空") }
         }
     }
 }

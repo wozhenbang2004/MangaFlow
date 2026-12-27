@@ -1,8 +1,6 @@
 package dev.mangaflow.enhancement.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.Icon
@@ -44,10 +42,9 @@ internal fun enhancementMetricIcon(metric: EnhancementMetric): ImageVector = whe
 /** Readings have no click action. Configuration and diagnostic navigation have their own controls. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun EnhancementReadouts(readouts: List<EnhancementReadout>, quiet: Boolean, modifier: Modifier = Modifier,
-    singleLine: Boolean = false) {
+internal fun EnhancementReadouts(readouts: List<EnhancementReadout>, quiet: Boolean, modifier: Modifier = Modifier) {
     val ink = MaterialTheme.colorScheme.onSurface.copy(alpha = if (quiet) .7f else .88f)
-    FlowRow(if (singleLine) modifier.horizontalScroll(rememberScrollState()) else modifier,
+    FlowRow(modifier,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)) {
         readouts.forEach { reading ->
@@ -57,7 +54,6 @@ internal fun EnhancementReadouts(readouts: List<EnhancementReadout>, quiet: Bool
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Icon(enhancementMetricIcon(reading.metric), null, Modifier.size(13.dp), tint = ink)
                 Text(reading.value, Modifier.weight(1f, fill = false),
-                    maxLines = if (singleLine) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"), color = ink)
             }
         }

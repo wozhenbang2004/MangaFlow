@@ -143,7 +143,6 @@ import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
-import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
@@ -271,7 +270,7 @@ internal fun NovelDetailPane(
     val sourceName = sourceLabel(book.sourceId)
     val cover = rememberNovelDetailCover(book, cacheOnly = archiveMode)
     val owner = remember(book.key) { "novel:${book.key.homeResumeKey()}" }
-    val arrival = rememberSceneArrival(owner, canRestoreFocus && !sourceSheetOpen)
+    val arrival = rememberNovelArrival(owner, canRestoreFocus && !sourceSheetOpen)
     val volumes = remember(detail.volumes) {
         val native = detail.volumes.distinctBy(NovelVolume::id)
         val names = native.groupingBy { it.title.trim() }.eachCount()

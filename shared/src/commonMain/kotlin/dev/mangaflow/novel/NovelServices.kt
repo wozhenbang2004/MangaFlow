@@ -3,6 +3,7 @@ package dev.mangaflow.novel
 import dev.mangaflow.account.CopyAccountRepository
 import dev.mangaflow.data.CopyAnonymousIdentityStore
 import dev.mangaflow.experience.ContentCacheKind
+import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.experience.contentCachePreferences
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
@@ -16,7 +17,9 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -38,6 +41,14 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         cachePreferences = { cachePolicy() },
     )
     val websiteAccounts = NovelWebsiteAccounts.get(context)
+    val catalogueReturn by lazy {
+        NovelCatalogueReturn(scope, ExperiencePolicyStore.get(context), DownloadRoutingStore.get(context).state,
+            websiteAccounts.wenkuRevision)
+    }
+    // Public Copy results use the anonymous contract. Only Wenku attaches a
+    // website session to a catalogue, independent of the cloud shelf.
+    fun catalogueVersion(id: String) = NovelSourceVersion(DownloadRoutingStore.sourceRevision(novelRouteId(id)),
+        if (id == "wenku8") websiteAccounts.wenkuRevision.value else 0L)
     val local = LocalNovelSource(context)
     val importWorker by lazy { NovelImportWorker(this, scope) }
     val online: List<NovelSource> = listOf(
@@ -142,8 +153,24 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
 
     // The reader can close before its final position reaches disk. Keep the same in-flight
     // cursor on all reading surfaces. Only mounted personal views need per-chapter previews.
-    val displayProgress = combine(library.state, pending) { _, _ -> currentProgress() }.distinctUntilChanged()
-    val displayLibrary = combine(library.state, pending) { _, _ -> readingSnapshot() }.distinctUntilChanged()
+    val displayProgress = combine(library.state, pending) { _, _ -> currentProgress() }
+        .distinctUntilChanged().flowOn(Dispatchers.Default).conflate()
+    val displayLibrary = combine(library.state, pending) { _, _ -> readingSnapshot() }
+        .distinctUntilChanged().flowOn(Dispatchers.Default).conflate()
+
+    // Reopening a collection can race the reader's final queued write. Large
+    // overlays are produced once by the flow, without first copying all chapters
+    // on the UI thread or presenting the pre-write position as current.
+    fun initialLibrary(): NovelLibraryState? {
+        if (pending.value.isEmpty()) return library.state.value
+        val stored = library.state.value
+        return if (stored.chapterProgress.size + stored.progress.size <= 256) readingSnapshot() else null
+    }
+
+    fun initialProgress(): List<NovelCheckpoint>? {
+        if (pending.value.isEmpty()) return library.state.value.let { if (it.readUnavailable) emptyList() else it.progress }
+        return if (library.state.value.progress.size <= 256) currentProgress() else null
+    }
 
     // Never overlay an outgoing visit on the freshly restored shelf while the writer drains.
     private fun List<Save>.currentFor(stored: NovelLibraryState): List<Save> {
