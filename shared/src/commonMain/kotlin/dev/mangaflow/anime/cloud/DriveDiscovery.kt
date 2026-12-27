@@ -1,6 +1,7 @@
 package dev.mangaflow.anime.cloud
 
 import dev.mangaflow.anime.AnimeDetail
+import dev.mangaflow.anime.AnimeDriveSelection
 import dev.mangaflow.anime.AnimeLibraryStore
 import dev.mangaflow.anime.sources.AnimeMetadataCache
 import dev.mangaflow.anime.sources.animeHash
@@ -126,7 +127,12 @@ internal class DriveDiscovery(
         Unit
     }
 
-    override suspend fun confirm(detail: AnimeDetail, episodeId: String, asset: MediaAsset) {
+    override suspend fun confirm(detail: AnimeDetail, episodeId: String, asset: MediaAsset) =
+        confirmPlaybackFile(detail, episodeId, asset, null)
+
+    internal suspend fun confirmPlaybackFile(detail: AnimeDetail, episodeId: String, asset: MediaAsset,
+        selected: AnimeDriveSelection?) {
+        selected?.checkCurrent(library.state.value)
         val file = asset.file
         val account = account(file.accountId)
         require(file.isVideo && file.path.within(account.root) &&
@@ -137,7 +143,8 @@ internal class DriveDiscovery(
             val parent = file.path.substringBeforeLast('/').ifEmpty { "/" }
             folders.edit().putString(account.locatorKey(digest), parent).apply()
         }
-        library.confirmCloudMapping(detail.subject, episodeId, digest)
+        check(this.account(file.accountId) == account) { "网盘账号已变化，请重新选择文件。" }
+        library.confirmCloudMapping(detail.subject, episodeId, digest, selected)
         val search = synchronized(registry) { searches[detail.subject.id] } ?: return
         withContext(Dispatchers.Default) {
             search.merge.withLock {

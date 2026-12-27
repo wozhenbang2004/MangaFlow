@@ -46,13 +46,22 @@ internal actual suspend fun galManagedFiles(context: PlatformContext, visibleGam
 internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory =
     withContext(Dispatchers.IO) { desktopGalSnapshots(context, gameId).list() }
 
+internal actual suspend fun readGalSaveContents(context: PlatformContext, game: GalGame): GalSaveContents =
+    withContext(Dispatchers.IO) {
+        val source = desktopGalSaveFolder(context, game, checkOnly = true)
+        check(Files.notExists(desktopRestoreStage(source), NOFOLLOW_LINKS)) { "请先核对上次未完成的恢复。" }
+        copyDesktopSave(source, null).reviewedContents()
+    }
+
 internal actual suspend fun createGalSaveBackup(
-    context: PlatformContext, game: GalGame, processExitCode: Int?,
+    context: PlatformContext, game: GalGame, processExitCode: Int?, reviewed: GalSaveContents?,
 ): GalSaveBackup =
     withContext(Dispatchers.IO) {
         val source = desktopGalSaveFolder(context, game)
         desktopGalSnapshots(context, game.id).create(preRestore = false, edition = game.saveEdition(),
-            localBinding = game.saveBinding(), processExitCode = processExitCode) { copyDesktopSave(source, it) }
+            localBinding = game.saveBinding(), processExitCode = processExitCode) { target ->
+            copyDesktopSave(source, target).also { it.verifyUpload(reviewed) }
+        }
     }
 
 internal actual suspend fun compareGalSaveBackup(
@@ -92,6 +101,10 @@ internal actual suspend fun restoreGalSaveBackup(
             localBinding = game.saveBinding()) { destination ->
             copyDesktopSave(target, destination).also { it.verifyCurrent(review) }
         }
+        val (record, saved) = snapshots.payload(protection.id)
+        check(record == protection && copyDesktopSave(saved, null).reviewedContents() == review.current) {
+            "「恢复前」备份校验失败，当前存档未改动。"
+        }
         currentCoroutineContext().ensureActive()
         Files.move(target, oldFolder, ATOMIC_MOVE)
         try {
@@ -110,6 +123,19 @@ internal actual suspend fun restoreGalSaveBackup(
                 throw IOException("恢复未完成。请保留存档旁的 ${staging.fileName} 目录，核对其中的 previous 和「恢复前」备份。", failure)
             }
             throw IOException("无法替换存档目录。原始存档已放回，请退出游戏后重试。", failure)
+        }
+        // Do not roll back over a directory that may already contain newer writes.
+        // Keep previous and the safety snapshot until the final tree is verified.
+        keepStaging = true
+        try {
+            check(copyDesktopSave(target, null).reviewedContents() == review.selected)
+            // A runner may retain a writable handle across a directory rename.
+            check(copyDesktopSave(oldFolder, null).reviewedContents() == review.current)
+            keepStaging = false
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            throw IOException("存档已替换，但最终校验未通过。原目录与「恢复前」备份已保留，请先核对。", failure)
         }
         protection
     } finally {

@@ -577,7 +577,7 @@ private fun AnimeWorkspaceContent(
         if (active && navigationRequest == consumedNavigationRequest) currentDestinationChange(displayedDestination)
     }
     val rootActive = active && route.depth == 0 && !searchMounted && !overlayVisible
-    LaunchedEffect(active, route.key, page, directoryOpen) {
+    LaunchedEffect(active, route.key, page, directoryOpen, state.libraryRestoreEpoch) {
         searchVersionChoice = null
         searchProgressVisible = false
         recentWatchingOpen = false

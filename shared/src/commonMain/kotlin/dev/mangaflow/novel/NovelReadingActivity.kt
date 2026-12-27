@@ -46,7 +46,7 @@ internal class NovelReadingActivity(
 ) {
     private sealed interface Change
     private class Read(
-        val book: NovelBookKey?, val intervals: List<NovelObservedInterval>, val restoreEpoch: Long,
+        val location: NovelReadingLocation?, val intervals: List<NovelObservedInterval>, val observed: NovelReadingBaseline,
     ) : Change
     private class Forget(val books: Set<NovelBookKey>) : Change
 
@@ -129,10 +129,12 @@ internal class NovelReadingActivity(
                 is Forget -> for (book in change.books) erase(book.homeResumeKey())
                 is Read -> {
                     val snapshot = library.state.value
-                    val owner = change.book?.takeIf { book ->
-                        !snapshot.readUnavailable && snapshot.restoreEpoch == change.restoreEpoch &&
-                            snapshot.progress.any { it.book.key == book }
-                    }?.homeResumeKey()
+                    // The activity writer is a second queue. A position can be removed
+                    // and re-created under the same native ID while this batch waits.
+                    val owner = change.location?.takeIf { location ->
+                        !snapshot.readUnavailable && change.observed.current(snapshot, location) &&
+                            snapshot.progress.any { it.book.key == location.owner }
+                    }?.owner?.homeResumeKey()
                     // Accumulate one small batch before copying up to two years of stored days.
                     var elapsed = 0L
                     var voiced = 0L
@@ -195,8 +197,8 @@ internal class NovelReadingActivity(
         }
     }
 
-    fun add(book: NovelBookKey?, intervals: List<NovelObservedInterval>, restoreEpoch: Long) {
-        if (intervals.isNotEmpty()) changes.trySend(Read(book, intervals, restoreEpoch))
+    fun add(location: NovelReadingLocation?, intervals: List<NovelObservedInterval>, observed: NovelReadingBaseline) {
+        if (intervals.isNotEmpty()) changes.trySend(Read(location, intervals, observed))
     }
 
     fun forget(books: Set<NovelBookKey>) {

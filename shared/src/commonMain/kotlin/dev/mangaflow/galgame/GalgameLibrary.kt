@@ -1148,6 +1148,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     }
 
     private val starting = mutableStateMapOf<String, CompletableDeferred<Unit>>()
+    // Monotonic within this library instance. Previews are never saved/restored.
+    // Advancing on reservation also catches a launch that failed after hand-off.
+    private val saveRevisions = mutableStateMapOf<String, Long>()
+    private fun invalidateSaveReview(id: String) {
+        saveRevisions[id] = (saveRevisions[id] ?: 0L) + 1L
+    }
     private val settlement = mutableMapOf<String, Job>()
     fun isStarting(id: String) = id in starting
 
@@ -1171,6 +1177,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             "游戏正在启动、运行或处理存档。"
         }
         val registered = CompletableDeferred<Unit>()
+        invalidateSaveReview(game.id)
         starting[game.id] = registered
         try {
             fun sameTarget(stored: GalGame) = stored.sameLaunchSettings(game) && stored.addedAt == game.addedAt &&
@@ -1519,34 +1526,50 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         snapshot
     }
 
-    private fun savePeers(game: GalGame) = items.orEmpty().asSequence()
-        .filter { it.id != game.id && game.sharesSaveTree(it) }.map { it.saveBinding() }.toSet()
+    private fun saveActivity(game: GalGame) = GalSaveActivity(saveRevisions[game.id] ?: 0L,
+        items.orEmpty().asSequence().filter { it.id != game.id && game.sharesSaveTree(it) }
+            .associate { it.saveBinding() to (saveRevisions[it.id] ?: 0L) })
+
+    private fun inspectSaveActivity(game: GalGame): GalSaveActivity {
+        // Never hold the save lock during a user preview, including a large SAF walk.
+        check(game in items.orEmpty() && !isStarting(game.id) && game.id !in activeSessions &&
+            activeSaveGame == null && !hasLiveGalHost(game.id)) { "版本或运行状态已变化，请重新核对。" }
+        requireIdleSaveTree(game)
+        return saveActivity(game)
+    }
+
+    internal fun saveReviewCurrent(game: GalGame, activity: GalSaveActivity?): Boolean = try {
+        activity != null && inspectSaveActivity(game) == activity
+    } catch (_: IllegalStateException) {
+        false
+    }
+
+    internal suspend fun reviewSaveUpload(game: GalGame): GalUploadReview {
+        val activity = inspectSaveActivity(game)
+        val current = readGalSaveContents(context, game)
+        check(activity == inspectSaveActivity(game)) { "版本或运行状态已变化，请重新核对。" }
+        return GalUploadReview(current, activity)
+    }
 
     suspend fun compareSaveBackup(game: GalGame, backup: GalSaveBackup): GalRestoreReview {
-        // A read-only preview must not mark the game as mutating or block an active session's exit.
-        fun requireAvailable() {
-            check(game in items.orEmpty() && !isStarting(game.id) && game.id !in activeSessions &&
-                activeSaveGame == null && !hasLiveGalHost(game.id)) { "版本或运行状态已变化，请重新核对。" }
-            requireIdleSaveTree(game)
-        }
-        requireAvailable()
+        val activity = inspectSaveActivity(game)
         val comparison = compareGalSaveBackup(context, game, backup)
-        requireAvailable()
-        return comparison.copy(peers = savePeers(game))
+        check(activity == inspectSaveActivity(game)) { "版本或运行状态已变化，请重新核对。" }
+        return comparison.copy(activity = activity)
     }
 
     suspend fun restoreSaveBackup(
         confirmedGame: GalGame, confirmed: GalSaveBackup, reviewed: GalSaveInventory, comparison: GalRestoreReview,
     ): GalSaveBackup =
-        withSaveOperation(confirmedGame) { current ->
+        withSaveOperation(confirmedGame, checkNotNull(comparison.activity)) { current ->
             check(current.saveFolderUri != null && current == confirmedGame) {
                 "游戏版本或存档目录已变化，请重新确认恢复位置。"
             }
             check(confirmed in reviewed.backups && readGalSaveBackups(context, current.id) == reviewed) {
                 "备份列表已变化，请重新比较后再恢复。"
             }
-            check(comparison.current != comparison.selected && savePeers(current) == comparison.peers) {
-                "存档内容相同或关联目录已变化，请重新核对。"
+            check(comparison.current != comparison.selected) {
+                "存档内容相同，无需恢复。"
             }
             restoreGalSaveBackup(context, current, confirmed, comparison)
         }
@@ -1557,7 +1580,9 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     suspend fun importSaveBackup(game: GalGame, uri: String): GalSaveBackup =
         withSaveOperation(game) { importGalSaveBackup(context, it, uri) }
 
-    internal suspend fun <T> withSaveOperation(expected: GalGame, operation: suspend (GalGame) -> T): T = saveLock.withLock {
+    internal suspend fun <T> withSaveOperation(
+        expected: GalGame, reviewed: GalSaveActivity? = null, operation: suspend (GalGame) -> T,
+    ): T = saveLock.withLock {
         val id = expected.id
         val game = writeLock.withLock {
             check(!isStarting(id) && id !in activeSessions && !hasLiveGalHost(id)) {
@@ -1568,6 +1593,9 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 "游戏版本或存档目录已变化，请重新确认恢复位置。"
             }
             requireIdleSaveTree(current)
+            check(reviewed == null || current == expected && saveActivity(current) == reviewed) {
+                "版本、运行状态或关联存档已变化，请重新核对。"
+            }
             current
         }
         runSaveOperation(id) { operation(game) }
@@ -1578,6 +1606,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         try {
             return operation()
         } finally {
+            invalidateSaveReview(id)
             activeSaveGame = null
         }
     }

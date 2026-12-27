@@ -20,6 +20,7 @@ import dev.mangaflow.data.Chapter
 import dev.mangaflow.data.Manga
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.storage.ChapterProgress
 import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.ReaderCheckpoint
 import dev.mangaflow.ui.LocalMangaWindow
@@ -30,12 +31,16 @@ import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.recentReadingLocation
 
+/** An in-memory, explicitly chosen position on this exact open chapter. */
+internal class ReaderReentry(val checkpoint: ReaderCheckpoint, val position: ChapterProgress)
+
 /** Owned by a single chapter load, never shared by a replacement source or a new reader. */
 internal class ReaderProgressGuard(
     private val library: LibraryStore, private var manga: Manga, private var chapter: Chapter,
 ) {
     private var expected: ReaderCheckpoint? = null
     private var keepStored = false
+    private var awaitInteraction = false
     private var promoted by mutableStateOf(false)
     private var review by mutableStateOf<Review?>(null)
     val pending get() = review != null
@@ -49,8 +54,9 @@ internal class ReaderProgressGuard(
     private class Review(val existing: ReaderCheckpoint, val page: Int, val count: Int, val panel: Int, val offset: Int,
         val repeated: Boolean, val retry: (ReaderCheckpoint) -> Unit)
 
-    fun begin(checkpoint: ReaderCheckpoint?) {
+    fun begin(checkpoint: ReaderCheckpoint?, reentry: Boolean = false) {
         promoted = false
+        awaitInteraction = reentry
         expected = checkpoint
     }
 
@@ -68,6 +74,7 @@ internal class ReaderProgressGuard(
     ) {
         if (count <= 0 || page !in 0 until count || keepStored || pending) return
         val original = expected ?: return
+        if (awaitInteraction && !updateRecent) return
         if (!updateRecent && original.recent?.chapterId == chapter.id && !original.chapterMatchesRecent()) return
         fun commit(baseline: ReaderCheckpoint) {
             // Reviewing and explicitly adopting a location is deliberate navigation, even if
@@ -77,6 +84,7 @@ internal class ReaderProgressGuard(
                 expected = baseline)
             if (result.saved) {
                 expected = result.checkpoint
+                awaitInteraction = false
                 if (updateRecent || review != null) promoted = true
                 review = null
             } else {
@@ -90,10 +98,35 @@ internal class ReaderProgressGuard(
 
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
-    fun ReviewDialog(visible: Boolean, backdrop: HazeState, current: () -> Boolean) {
+    fun ReviewDialog(
+        visible: Boolean, backdrop: HazeState, current: () -> Boolean,
+        openPageCount: Int, onReenter: (ReaderReentry) -> Unit,
+    ) {
         val shown = review ?: return
         val active by rememberUpdatedState(visible)
         val owner by rememberUpdatedState(current)
+        val pageCount by rememberUpdatedState(openPageCount)
+        val reenter by rememberUpdatedState(onReenter)
+        val stored = shown.existing
+        val chapterPosition = stored.chapter
+        val recentPosition = stored.recent?.takeIf { it.chapterId == stored.chapterId && !stored.chapterMatchesRecent() }
+            ?.let { stored.location(preferRecent = true) }
+        fun canOpen(position: ChapterProgress): Boolean = pageCount == shown.count &&
+            position.pageCount == pageCount && position.pageIndex in 0 until pageCount
+
+        fun open(position: ChapterProgress) {
+            if (!active || !owner() || review !== shown || !canOpen(position)) return
+            val latest = library.readerCheckpoint(manga.id, chapter.id) ?: return
+            if (latest != stored) {
+                review = Review(latest, shown.page, shown.count, shown.panel, shown.offset, true, shown.retry)
+                return
+            }
+            // Retire this guard before the old pager/strip/panel disposes and flushes its last cursor.
+            keepStored = true
+            review = null
+            reenter(ReaderReentry(stored, position))
+        }
+
         fun keep() {
             if (active && owner() && review === shown) {
                 keepStored = true
@@ -124,12 +157,22 @@ internal class ReaderProgressGuard(
                         ReviewComparison(left = {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text("已保存", style = MaterialTheme.typography.labelLarge, color = colors.primary)
-                                val saved = shown.existing.chapter
-                                Text(if (saved == null) "本话暂无记录" else chapter.title + " · 第 ${saved.pageIndex + 1L} 页" +
-                                    locationNote(saved.panelIndex, saved.scrollOffset))
-                                val recent = shown.existing.recent
-                                Text(if (recent == null) "暂无续读记录" else "续读 · " + recentReadingLocation(recent),
-                                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                val saved = chapterPosition
+                                if (saved == null) Text("本话暂无记录")
+                                else if (canOpen(saved)) MotionTextButton(onClick = { open(saved) }) {
+                                    Text("跳到本话第 ${saved.pageIndex + 1L} 页" + locationNote(saved.panelIndex, saved.scrollOffset))
+                                } else Text(chapter.title + " · 第 ${saved.pageIndex + 1L} 页" + locationNote(saved.panelIndex, saved.scrollOffset))
+                                val recent = stored.recent
+                                if (recentPosition != null && canOpen(recentPosition)) {
+                                    MotionTextButton(onClick = { open(recentPosition) }) {
+                                        Text("跳到续读第 ${recentPosition.pageIndex + 1L} 页" +
+                                            locationNote(recentPosition.panelIndex, recentPosition.scrollOffset))
+                                    }
+                                } else if (!stored.chapterMatchesRecent()) {
+                                    Text(if (recent == null) "暂无续读记录" else "续读 · " + recentReadingLocation(recent),
+                                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                } else Text("续读位置相同", style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant)
                             }
                         }, right = {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -138,7 +181,7 @@ internal class ReaderProgressGuard(
                                     locationNote(shown.panel, shown.offset))
                             }
                         })
-                        Text("保留原记录后，本话将暂停保存，重新打开时恢复。采用本次位置会同时更新本话和续读记录。",
+                        Text("保留原记录会暂停保存，重新打开本话后恢复。采用本次位置会同时更新本话和续读记录。",
                             style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End)) {
                             MotionTextButton(::keep, modifier = Modifier.focusRequester(safe)) { Text("保留原记录") }

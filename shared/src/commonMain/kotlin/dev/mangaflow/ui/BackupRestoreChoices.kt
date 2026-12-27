@@ -21,6 +21,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.storage.LibraryBackupInfo
+import dev.mangaflow.storage.WebDavOverwriteReview
+import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.storage.ReadingBackupPart
 import dev.mangaflow.storage.ReadingBackupReview
 import dev.mangaflow.ui.motion.MotionSwitchThumb
@@ -124,6 +126,55 @@ internal fun BackupRestoreChoices(
 private fun ReadingBackupPart.emptyNotice(): String =
     if (this == ReadingBackupPart.ANIME_SOURCES) "将清空本机脚本包 · 保留内置选择"
     else "备份没有记录 · 将清除对应的本机记录"
+
+/** State exactly what will be removed by replacing the file. Keep private profile counts hidden. */
+@Composable
+internal fun WebDavOverwriteComparison(review: WebDavOverwriteReview) {
+    val colors = MaterialTheme.colorScheme
+    val remote = review.existing
+    val local = review.incoming
+    val before = remote.available + remote.unavailable
+    val removed = before - review.selected
+    val time = remote.createdAt.takeIf { it > 0L }?.let { formatInstantMillis(it, "yyyy-MM-dd HH:mm") }
+    val captured = local.createdAt.takeIf { it > 0L }?.let { formatInstantMillis(it, "HH:mm:ss") }
+    Text(time?.let { "远端备份 · $it" } ?: "远端备份 · 时间未知", style = MaterialTheme.typography.titleSmall)
+    Text("上传本机${captured?.let { " $it " }.orEmpty()}生成的快照。之后的进度请另行备份。", style = MaterialTheme.typography.bodySmall,
+        color = colors.onSurfaceVariant)
+    if (removed.isNotEmpty()) Text("覆盖后远端文件将不再包含" + removed.joinToString("、") { it.title } + "。",
+        color = colors.error, style = MaterialTheme.typography.bodyMedium)
+    ReadingBackupPart.entries.filter { it in before || it in review.selected }.forEach { part ->
+        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val unknown = part in remote.unavailable
+            val omitted = part !in review.selected
+            val empty = !omitted && local.discloseEmpty(part)
+            Text(part.title, style = MaterialTheme.typography.titleSmall)
+            if (part.includesAllProfiles) {
+                val message = when {
+                    omitted -> "移除远端项目"
+                    unknown -> "远端项目无法读取，将被替换"
+                    part !in before -> "新增本机全部分区"
+                    else -> "用本机全部分区替换远端项目"
+                }
+                Text("$message · 数量已隐藏", style = MaterialTheme.typography.bodySmall,
+                    color = if (unknown || omitted) colors.error else colors.onSurfaceVariant)
+            } else ReviewComparison(left = {
+                val content = when {
+                    unknown -> "内容无法读取"
+                    part !in before -> "未包含"
+                    else -> remote.describe(part)
+                }
+                RestoreValue("远端当前", content, unknown, Modifier.fillMaxWidth())
+            }, right = {
+                val content = when {
+                    omitted -> "将移除"
+                    empty -> "本机没有记录，将覆盖为空"
+                    else -> local.describe(part)
+                }
+                RestoreValue("覆盖后", content, omitted || empty, Modifier.fillMaxWidth())
+            })
+        }
+    }
+}
 
 @Composable
 private fun RestoreComparison(part: ReadingBackupPart, info: LibraryBackupInfo, local: String?) {

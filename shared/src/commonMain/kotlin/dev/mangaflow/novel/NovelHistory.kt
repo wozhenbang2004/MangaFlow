@@ -483,8 +483,8 @@ private fun HistoryTimeline.RecordCommands(
     var anchored by remember(point, active, library.restoreEpoch) { mutableStateOf(false) }
     fun capture(trigger: Boolean) {
         if (!active) return
-        captured = NovelHistorySelection(point, library.chapterProgress.filter { point.book.sameReadingEdition(it.book) },
-            library.restoreEpoch)
+        captured = NovelHistorySelection(point, library.chapterProgress.filter { point.book.ownsHistoryRecord(it.book) },
+            library.restoreEpoch, library.positionRevisions)
         anchored = trigger
     }
     val target = captured

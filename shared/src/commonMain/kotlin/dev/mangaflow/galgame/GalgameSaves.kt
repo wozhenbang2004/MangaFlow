@@ -115,10 +115,15 @@ internal data class GalSaveContents(
     val files: Int, val bytes: Long, val payload: String, val directories: Int, val layout: String,
 )
 
+// In-memory only. A game can start, finish and leave identical files between two
+// taps. A preview also belongs to every edition sharing that save tree.
+internal data class GalSaveActivity(val generation: Long, val peers: Map<String, Long>)
+internal data class GalUploadReview(val current: GalSaveContents, val activity: GalSaveActivity)
+
 internal data class GalRestoreReview(
     val current: GalSaveContents, val selected: GalSaveContents,
     val added: Int, val updated: Int, val removed: Int,
-    val peers: Set<String> = emptySet(),
+    val activity: GalSaveActivity? = null,
 )
 
 internal expect val galSaveBackupsAvailable: Boolean
@@ -136,8 +141,9 @@ internal expect fun rememberGalBackupImportPicker(onResult: (String?) -> Unit): 
 internal expect suspend fun prepareGalSaveFolder(context: PlatformContext, game: GalGame, uri: String): String
 internal expect suspend fun galSaveRecoveryWarning(context: PlatformContext, game: GalGame): String?
 internal expect suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory
+internal expect suspend fun readGalSaveContents(context: PlatformContext, game: GalGame): GalSaveContents
 internal expect suspend fun createGalSaveBackup(
-    context: PlatformContext, game: GalGame, processExitCode: Int? = null,
+    context: PlatformContext, game: GalGame, processExitCode: Int? = null, reviewed: GalSaveContents? = null,
 ): GalSaveBackup
 internal expect suspend fun compareGalSaveBackup(context: PlatformContext, game: GalGame, confirmed: GalSaveBackup): GalRestoreReview
 internal expect suspend fun restoreGalSaveBackup(

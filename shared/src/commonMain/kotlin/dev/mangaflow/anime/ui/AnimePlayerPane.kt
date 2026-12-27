@@ -330,7 +330,7 @@ internal fun AnimePlayerPane(
         target == null && !state.resolving && state.pendingPlayback == null && detail?.subject?.id == offer.subjectId &&
             state.selectedEpisodeId == offer.episodeId && playback.episodeId == offer.episodeId &&
             playback.assetKey == offer.assetId && playback.sessionGeneration == offer.session &&
-            playback.phase == AnimePlayerPhase.READY
+            (playback.phase == AnimePlayerPhase.READY || playback.ended)
     }
     val resumeOffer = offeredPosition?.takeIf { offer ->
         target == null && !state.resolving && detail?.subject?.id == offer.subjectId &&
@@ -785,13 +785,13 @@ internal fun AnimePlayerPane(
             interact()
         }
     }
-    fun chooseHandoff(offer: AnimeHandoffOffer, useSaved: Boolean) {
+    fun chooseHandoff(offer: AnimeHandoffOffer, action: AnimeHandoffAction) {
         val current = player.state.value
         if (!ownsSeek(current) || !playback.owns(current) || seekEdit.busy || !showChrome) return
-        controller.chooseHandoff(offer, current, useSaved)
+        controller.chooseHandoff(offer, current, action)
         val after = player.state.value
         val targetMs = offer.positionMs
-        if (useSaved && targetMs != null && playback.sameMedia(after) &&
+        if (action == AnimeHandoffAction.SEEK && targetMs != null && playback.sameMedia(after) &&
             after.timelineGeneration == current.timelineGeneration + 1 &&
             after.lastUserSeekPositionMs == targetMs && after.phase != AnimePlayerPhase.ERROR)
             lastSeek = AnimeSeekReturn(current.positionMs, targetMs, after.timelineGeneration, monotonicTimeMillis())
@@ -2463,6 +2463,63 @@ private fun AnimePlayerTimeline(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun AnimeHandoffControls(offer: AnimeHandoffOffer, observations: State<AnimePlayerState>, width: Dp,
+    choose: (AnimeHandoffOffer, AnimeHandoffAction) -> Unit) {
+    // The timeline already displays the local clock. Reading it here would recompose
+    // the entire choice row on every player tick.
+    val duration by remember(observations) { derivedStateOf { observations.value.durationMs } }
+    val seeking by remember(observations) { derivedStateOf { observations.value.awaitingSeek } }
+    val position = offer.positionMs
+    val fits = position != null && position in 1L until duration
+    val origin = if (offer.change == AnimeHandoffChange.VERSION) "另一版本" else "接力"
+    val message = when {
+        offer.kept -> "已保留原记录 · 本集暂停保存"
+        position != null && !fits -> "$origin ${animeTime(position)} 超出片长或片长未知 · 暂停保存"
+        position != null -> {
+            val cut = offer.durationMs?.takeIf { kotlin.math.abs(it - duration) > 1_000L }
+            if (cut == null) "$origin · 请核对版本，本集暂停保存"
+            else "$origin 片长 ${animeTime(cut)}，剪辑可能不同 · 暂停保存"
+        }
+        offer.change == AnimeHandoffChange.DIFFERENT_EPISODE -> {
+            val next = offer.otherEpisode?.let(::animeEpisodeLabel) ?: "另一集"
+            val clock = offer.otherPositionMs?.let { " ${animeTime(it)}" }.orEmpty()
+            "暂停保存 · 续播已改为 $next$clock"
+        }
+        offer.change == AnimeHandoffChange.UNVERIFIED -> "集数或类型不符 · 本集暂停保存"
+        offer.change == AnimeHandoffChange.WATCHED -> "本集已标为看完 · 暂停保存"
+        offer.change == AnimeHandoffChange.UNWATCHED -> "已取消看完标记 · 暂停保存"
+        offer.change == AnimeHandoffChange.DRIVE_FILE -> "本集网盘对应已变更 · 暂停保存"
+        else -> "续播位置已清除 · 本集暂停保存"
+    }
+    val actions: @Composable () -> Unit = {
+        FlowRow {
+            val action: @Composable (String, AnimeHandoffAction) -> Unit = { label, value ->
+                MotionTextButton(onClick = { choose(offer, value) }, enabled = !seeking,
+                    modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    AnimeGlassLabel(label, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            if (offer.kept) action("重新选择", AnimeHandoffAction.REVIEW)
+            else {
+                action("保留记录", AnimeHandoffAction.KEEP)
+                action("存本机位置", AnimeHandoffAction.LOCAL)
+                if (position != null && fits) action("接回 ${animeTime(position)}", AnimeHandoffAction.SEEK)
+            }
+        }
+    }
+    val inline = width >= (if (offer.kept) 292.dp else if (fits) 524.dp else 418.dp)
+    if (inline) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        AnimeGlassLabel(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        actions()
+    } else {
+        AnimeGlassLabel(message, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        actions()
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome, observations: State<AnimePlayerState>,
     previous: AnimeEpisode?, next: AnimeEpisode?, onEpisode: (AnimeEpisode) -> Unit,
     onToggle: () -> Unit, onInteraction: () -> Unit,
@@ -2472,7 +2529,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
     seekPreview: AnimeTimelineEdit, timelineInteractive: Boolean,
     workspaceNotice: String?, onDismissNotice: () -> Unit,
     resumeOffer: AnimeResumeOffer?, onResume: (AnimeResumeOffer) -> Unit,
-    handoff: AnimeHandoffOffer?, onHandoff: (AnimeHandoffOffer, Boolean) -> Unit,
+    handoff: AnimeHandoffOffer?, onHandoff: (AnimeHandoffOffer, AnimeHandoffAction) -> Unit,
     nextPreparation: AnimeNextEpisodePreparation?, centralTransport: Boolean, canControl: Boolean, desktop: Boolean,
     sourceName: String?, onSources: (() -> Unit)?, onSubtitles: (() -> Unit)?,
     fullscreen: Boolean, onFullscreen: () -> Unit, onWatching: (() -> Unit)?, watchingFocus: FocusRequester,
@@ -2486,10 +2543,11 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
     val trackOutline = if (LocalClearVideoGlass.current) Color.White else Color.Unspecified
     BoxWithConstraints(modifier) {
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val wide = maxWidth / fontScale >= 380.dp
-        val namedSource = onSources != null && sourceName != null && maxWidth / fontScale >= (if (desktop) 608.dp else 520.dp)
+        val textWidth = maxWidth / fontScale
+        val wide = textWidth >= 380.dp
+        val namedSource = onSources != null && sourceName != null && textWidth >= (if (desktop) 608.dp else 520.dp)
         val previousButton = !centralTransport && canControl && previous != null &&
-            (if (desktop) maxWidth / fontScale >= 428.dp && !state.ended else wide)
+            (if (desktop) textWidth >= 428.dp && !state.ended else wide)
         val playButton = !centralTransport && canControl
         val nextButton = playButton && next != null && !state.ended && maxWidth >= 132.dp
         val iconSlots = 1 + listOf(previousButton, playButton, nextButton, onWatching != null, onSubtitles != null,
@@ -2545,34 +2603,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
         }
         Column {
             if (handoff != null && canControl) {
-                val position = handoff.positionMs
-                val fits by remember(handoff, observations) {
-                    derivedStateOf { position != null && position in 1L until observations.value.durationMs }
-                }
-                val message = when {
-                    position == null -> "接力记录已更新，本机进度暂停保存"
-                    !fits -> "本片无法定位到 ${animeTime(position)}，已保留原进度"
-                    else -> "本机暂停保存，请核对版本后选择进度"
-                }
-                val actions: @Composable () -> Unit = {
-                    FlowRow {
-                        MotionTextButton(onClick = { onHandoff(handoff, false) }, modifier = Modifier.heightIn(min = 44.dp),
-                            contentPadding = PaddingValues(horizontal = 6.dp)) {
-                            AnimeGlassLabel("改用本机", style = MaterialTheme.typography.labelMedium)
-                        }
-                        if (position != null && fits) MotionTextButton(onClick = { onHandoff(handoff, true) },
-                            modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 6.dp)) {
-                            AnimeGlassLabel("接回 ${animeTime(position)}", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                }
-                if (wide) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    AnimeGlassLabel(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 2)
-                    actions()
-                } else {
-                    AnimeGlassLabel(message, style = MaterialTheme.typography.bodySmall, maxLines = 2)
-                    actions()
-                }
+                AnimeHandoffControls(handoff, observations, textWidth, onHandoff)
             } else if (resumeOffer != null && canSeek) Row(Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically) {
                 AnimeGlassLabel("新片源的时间轴尚未确认", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,

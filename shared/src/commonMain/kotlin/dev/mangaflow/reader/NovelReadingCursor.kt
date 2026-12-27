@@ -108,12 +108,12 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
         reveal = NovelReveal(point, revision, follow = false, screenY = if (visible) y else info.beforeContentPadding)
     }
 
-    fun report(send: (Int, Int, NovelSaveIssue?) -> Boolean, confirm: Boolean = false, retry: NovelSaveIssue? = null) {
-        if (retry == null && (reviewing || !moved && !confirm || point == reported)) return
-        if (send(block, offset, retry)) {
-            reported = point
-            if (retry != null) reviewing = false
-        }
+    fun report(send: (Int, Int, NovelSaveIssue?) -> Boolean, confirm: Boolean = false, retry: NovelSaveIssue? = null): Boolean {
+        if (retry == null && (reviewing || !moved && !confirm || point == reported)) return false
+        if (!send(block, offset, retry)) return false
+        reported = point
+        if (retry != null) reviewing = false
+        return true
     }
 
     @Composable
@@ -195,22 +195,27 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
 @Composable
 internal fun NovelSavePanel(
     issue: NovelSaveIssue?, chapter: String, block: Int, offset: Int, length: Int, onRetry: (NovelSaveIssue) -> Unit,
-    onDirectory: () -> Unit, onClose: () -> Unit,
+    onDirectory: () -> Unit, onClose: () -> Unit, onUseSaved: ((NovelSaveIssue) -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val changed = issue?.changed
+    val saving = issue?.let { shown -> key(shown) { shown.saving.collectAsState().value } } == true
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(issue?.message ?: "阅读进度已保存", Modifier.semantics { heading() },
+        Text(if (saving) "正在保存当前页面…" else issue?.message ?: "阅读进度已保存", Modifier.semantics { heading() },
             style = MaterialTheme.typography.titleMedium)
-        if (issue != null) key(issue, block, offset) {
+        if (issue != null && !saving) key(issue, block, offset) {
             val label = novelParagraphPosition(block, offset, length)
             if (changed != null) {
                 val recent = changed.recent
                 val saved = changed.chapter
                 ReviewComparison(left = {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("已保存", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+                        Text(when {
+                            issue.otherVolume -> "最近阅读 · 其他卷"
+                            recent != null && !issue.recentHere -> "最近阅读 · 同卷其他章"
+                            else -> "最近阅读"
+                        }, style = MaterialTheme.typography.labelLarge, color = colors.primary)
                         Text(recent?.let { it.chapter.title + " · " + it.paragraphPosition() } ?: "暂无续读记录",
                             style = MaterialTheme.typography.bodyMedium)
                         if (saved != recent) Text("本章 · " + (saved?.paragraphPosition() ?: "无记录"),
@@ -222,16 +227,33 @@ internal fun NovelSavePanel(
                         Text("$chapter · $label", style = MaterialTheme.typography.bodyMedium)
                     }
                 })
-                Text("自动保存已暂停。保存当前页面会更新最近阅读与本章进度。返回目录可保留现有记录。",
-                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                val explanation = when {
+                    issue.refusal != null -> issue.refusal + " 已保护原记录，请返回目录核对版本与章节。"
+                    issue.storageFailure -> "请检查设备存储空间。重试保存会更新最近阅读与本章进度。"
+                    recent == null && saved == null -> "记录已移除。保存当前页面会重新创建最近阅读与本章进度。"
+                    onUseSaved == null && (issue.recentHere || saved != null) ->
+                        "无法核实本章保存的段落，已暂停自动保存。保存当前页面会更新最近阅读与本章进度。"
+                    else -> "自动保存已暂停。保存当前页面会更新最近阅读与本章进度。"
+                }
+                Text(explanation, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                if (onUseSaved != null) {
+                    MotionButton(onClick = { onUseSaved(issue) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (issue.recentHere) "跳到最近阅读位置" else "跳到本章已存位置")
+                    }
+                    Text("只在本章定位，继续阅读后才更新进度。", color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall)
+                }
             } else {
                 Text("$chapter · $label", style = MaterialTheme.typography.bodyMedium)
                 Text("自动保存已暂停，请检查设备存储空间后重试。", color = colors.onSurfaceVariant)
             }
-            MotionButton(onClick = { onRetry(issue) }, modifier = Modifier.fillMaxWidth()) {
-                Text(if (changed != null) "保存当前页面" else "重试保存")
+            if (changed == null) MotionButton(onClick = { onRetry(issue) }, modifier = Modifier.fillMaxWidth()) {
+                Text("重试保存")
+            } else if (issue.refusal == null) MotionTextButton(onClick = { onRetry(issue) }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (issue.storageFailure) "重试保存当前页面" else "保存当前页面")
             }
-            if (changed != null) MotionTextButton(onClick = onDirectory, modifier = Modifier.fillMaxWidth()) {
+            if (changed != null) MotionTextButton(onClick = { if (!issue.saving.value) onDirectory() },
+                modifier = Modifier.fillMaxWidth()) {
                 Text("保留现有记录，返回目录")
             }
         }

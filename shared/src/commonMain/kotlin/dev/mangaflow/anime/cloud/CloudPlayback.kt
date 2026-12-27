@@ -78,7 +78,11 @@ private suspend fun CloudDriveProvider.subtitleTickets(
 }
 
 internal class CloudMedia private constructor(private val context: PlatformContext, val accounts: DriveAccounts) {
-    val discovery: CloudDiscovery = DriveDiscovery(context, accounts)
+    private val driveDiscovery = DriveDiscovery(context, accounts)
+    val discovery: CloudDiscovery = driveDiscovery
+    suspend fun confirmPlaybackFile(detail: AnimeDetail, asset: MediaAsset, selected: AnimeDriveSelection) =
+        driveDiscovery.confirmPlaybackFile(detail, selected.episode.id, asset, selected)
+
     val index = AuthorizedIndex(context)
     val copies = CloudImports(context, accounts)
     val transfers = ShareTransfers(context, accounts)

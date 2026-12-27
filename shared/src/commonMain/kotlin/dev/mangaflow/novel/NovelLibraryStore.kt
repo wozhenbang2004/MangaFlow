@@ -138,6 +138,8 @@ internal data class NovelLibraryState(
     // restored records happen to be identical, including an empty chapter cursor.
     val restoreEpoch: Long = 0L,
     val followHistory: Map<NovelBookKey, NovelFollowHistory> = emptyMap(),
+    // Per-position acceptance is local to this process. Never part of the JSON or LAN journal.
+    val positionRevisions: NovelPositionRevisions = NovelPositionRevisions.empty,
 )
 
 internal data class NovelLibraryBackupCounts(val saved: Int, val history: Int, val bookmarks: Int)
@@ -155,9 +157,24 @@ private fun NovelLibraryState.readingCounts(): NovelLibraryBackupCounts {
 // A removal is scoped to both projections as they were shown to the reader.
 internal class NovelHistorySelection(
     val recent: NovelCheckpoint, val chapters: List<NovelCheckpoint>, val restoreEpoch: Long,
+    private val positions: NovelPositionRevisions,
 ) {
     val book get() = recent.book
+
+    fun unchanged(current: NovelPositionRevisions): Boolean {
+        if (current === positions) return true
+        if (current.recent[book.key] != positions.recent[book.key]) return false
+        return chapters.all { point ->
+            val location = point.location
+            current.chapters[location] == positions.chapters[location]
+        }
+    }
 }
+
+// A legacy recent entry can be read using the compatible edition lookup. It cannot
+// authorize removing other, explicitly identified releases under a recycled public ID.
+internal fun NovelBook.ownsHistoryRecord(other: NovelBook): Boolean =
+    (remoteUuid.isNotBlank() || other.remoteUuid.isBlank()) && sameReadingEdition(other)
 
 /** One process-owned library. An offline chapter becomes visible only after its entire generation is saved. */
 internal class NovelLibraryStore private constructor(context: PlatformContext) {
@@ -166,7 +183,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     private val offlineRoot = StorageFile(application.filesDir, "novel-offline")
     private val ready = CompletableDeferred<Unit>()
     private val writer = Mutex()
-    private val queuedPositions = MutableStateFlow(0)
+    // A fast turn can enqueue several positions for one location before the writer runs.
+    private val queuedPositions = MutableStateFlow<Map<NovelReadingLocation, Int>>(emptyMap())
     private val inspection = Mutex()
     private val mutableState = MutableStateFlow(NovelLibraryState())
     val state: StateFlow<NovelLibraryState> = mutableState.asStateFlow()
@@ -244,10 +262,10 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         // Exit checkpoints need the writer themselves. Wait outside it, then recheck
         // under the lock in case another position was queued while we waited.
         while (true) {
-            queuedPositions.first { it == 0 }
+            queuedPositions.first { it.isEmpty() }
             writer.withLock {
                 requireReadable()
-                if (queuedPositions.value == 0) return mutableState.value.readingRecords()
+                if (queuedPositions.value.isEmpty()) return mutableState.value.readingRecords()
             }
         }
     }
@@ -263,11 +281,14 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
 
     // The displayed exit position can be queued before it reaches the writer.
     // A review must not authorize replacing it just because disk still looks unchanged.
-    internal fun reservePositionWrite(): () -> Unit {
+    internal fun reservePositionWrite(location: NovelReadingLocation): () -> Unit {
         val released = atomic(false)
-        queuedPositions.update { it + 1 }
+        queuedPositions.update { counts -> counts + (location to ((counts[location] ?: 0) + 1)) }
         return {
-            if (released.compareAndSet(false, true)) queuedPositions.update { it - 1 }
+            if (released.compareAndSet(false, true)) queuedPositions.update { counts ->
+                val remaining = counts.getValue(location) - 1
+                if (remaining == 0) counts - location else counts + (location to remaining)
+            }
         }
     }
 
@@ -282,7 +303,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         ReadingBackupGuard(ReadingBackupPart.NOVEL,
             "书架 ${counts.saved} · 历史 ${counts.history} · 书签 ${counts.bookmarks}") {
             // Download completion, verification and removal change a separate projection.
-            queuedPositions.value == 0 && mutableState.value.readingRecords() == reviewed
+            queuedPositions.value.isEmpty() && mutableState.value.readingRecords() == reviewed
         }
     }
 
@@ -325,12 +346,28 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         writer.withLock {
             if (lanRevision != expected.revision || !scopeIsCurrent()) return@withLock false
             val before = mutableState.value
-            val after = projectNovelReading(before, expected, books, next, sources)
+            val after = projectNovelReading(before, expected, books, next, sources).acceptedPositions(before)
+            // A reviewed choice must see a local exit checkpoint already in flight. Return
+            // the lock to the progress writer and let the controller recapture the candidates.
+            // An unrelated chapter, hidden source or shelf-only change must not block a merge.
+            val prior = before.positionRevisions
+            val accepted = after.positionRevisions
+            if (prior !== accepted && queuedPositions.value.keys.any { location ->
+                    prior.recent[location.owner] != accepted.recent[location.owner] ||
+                        prior.chapters[location] != accepted.chapters[location]
+                }) return@withLock false
             if (!scopeIsCurrent()) return@withLock false
             if (before != after || lanLedger != ledger)
                 persist(after, archives, ledger, notifyLan = false, discardMissingDays = true)
             true
         }
+    }
+
+    // Called under writer only for a LAN projection or explicit history removal. Ordinary
+    // progress writes must retain their markers so a rapid chapter turn can follow its own queue.
+    private fun NovelLibraryState.acceptedPositions(before: NovelLibraryState): NovelLibraryState {
+        val accepted = before.positionRevisions.accepted(before, this, lanRevision + 1L)
+        return if (accepted === positionRevisions) this else copy(positionRevisions = accepted)
     }
 
     // A catalogue card is less complete than an opened edition. Check under
@@ -438,7 +475,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         // LAN projection, restore and deletion all take this lock. A delayed reading
         // event must not overwrite a newly chosen branch, or resurrect a deletion.
         val current = before.baseline(point.location)
-        if (!current.unchanged(expected)) throw NovelPositionChanged(current)
+        if (!current.unchanged(expected) || current.refusal(point.book, point.location, point.chapter) != null)
+            throw NovelPositionChanged(current)
         before.checkLocalWrite(point.book, point.chapter)
         val chapters = listOf(point) + before.chapterProgress.filterNot {
             it.book.key == point.book.key && it.volumeId == point.volumeId && it.chapter.id == point.chapter.id
@@ -449,12 +487,14 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
 
     suspend fun removeProgress(expected: NovelHistorySelection) = change(expected.restoreEpoch, discardMissingDays = true) { before ->
         val key = expected.book.key
-        check(before.progress.firstOrNull { it.book.key == key } == expected.recent &&
-            before.chapterProgress.filter { expected.book.sameReadingEdition(it.book) } == expected.chapters) {
+        check(expected.unchanged(before.positionRevisions) &&
+            before.progress.firstOrNull { it.book.key == key } == expected.recent &&
+            before.chapterProgress.filter { expected.book.ownsHistoryRecord(it.book) } == expected.chapters) {
             "本书的阅读记录已变化，请重新选择。"
         }
         before.copy(progress = before.progress.filterNot { it.book.key == key },
-            chapterProgress = before.chapterProgress.filterNot { expected.book.sameReadingEdition(it.book) })
+            chapterProgress = before.chapterProgress.filterNot { expected.book.ownsHistoryRecord(it.book) })
+            .acceptedPositions(before)
     }
 
     suspend fun removeBookmark(expected: NovelBookmark, restoreEpoch: Long) = change(restoreEpoch) { before ->

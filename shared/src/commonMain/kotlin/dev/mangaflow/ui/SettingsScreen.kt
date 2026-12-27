@@ -189,6 +189,7 @@ import dev.mangaflow.storage.ReadingMode
 import dev.mangaflow.storage.ReaderTheme
 import dev.mangaflow.storage.WebDavBackupConfig
 import dev.mangaflow.storage.WebDavBackupStore
+import dev.mangaflow.storage.WebDavOverwriteReview
 import dev.mangaflow.storage.WallpaperStore
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -314,6 +315,7 @@ fun SettingsScreen(
     var pendingWebDavRestore by remember { mutableStateOf<PendingLibraryRestore?>(null) }
     val webDavStore = remember(context.applicationContext) { WebDavBackupStore.get(context.applicationContext) }
     val webDavConfig by webDavStore.config.collectAsStateWithLifecycle()
+    val webDavRevision by webDavStore.connectionRevision.collectAsStateWithLifecycle()
     val wallpaperStore = remember(context.applicationContext) { WallpaperStore.get(context.applicationContext) }
     val wallpaper by wallpaperStore.state.collectAsStateWithLifecycle()
     var showWebDav by remember { mutableStateOf(false) }
@@ -500,7 +502,7 @@ fun SettingsScreen(
                 operations.consumeResult(operation.id)
             }
             ApplicationOperationKind.WEBDAV_UPLOAD -> operations.result<Any?>(operation.id)?.let {
-                deliver(BackupNotice("阅读备份已上传"))
+                deliver(BackupNotice("阅读备份已上传，远端内容已核对"))
                 operations.consumeResult(operation.id)
             }
             ApplicationOperationKind.WEBDAV_SAVE -> operations.result<Any?>(operation.id)?.let {
@@ -519,7 +521,7 @@ fun SettingsScreen(
         receivedBackupOperation = operation.id
     }
 
-    fun runWebDav(action: String, draft: WebDavBackupDraft? = null, replaceRemote: Boolean = false,
+    fun runWebDav(action: String, draft: WebDavOperationDraft? = null, overwrite: WebDavOverwriteReview? = null,
         confirmed: Boolean = false, selected: Set<ReadingBackupPart> = emptySet()) {
         if (backupBusy != null || !screenActive) return
         if (action == "upload" && (!confirmed || selected.isEmpty() || webDavConnectionOnly || !showWebDav)) return
@@ -528,9 +530,8 @@ fun SettingsScreen(
         try {
             val route = if (action == "upload" || action == "download") routeStore.snapshot(DownloadCategory.WEBDAV)
                 else DownloadRouteSnapshot(DownloadRouteMode.SYSTEM)
-            val accepted = draft?.let { WebDavOperationDraft(it.endpoint, it.username, it.password, it.remotePath) }
-            val operation = operations.webDav(libraryStore, webDavStore, action, accepted, route,
-                replaceRemote, confirmed, selected)
+            val operation = operations.webDav(libraryStore, webDavStore, action, draft, route,
+                overwrite, confirmed, selected)
             if (!operation.accepted) webDavNotice = BackupNotice("已有备份操作，请稍后重试", PreferenceNoticeKind.ERROR)
         } catch (_: Exception) {
             webDavNotice = BackupNotice("备份线路不可用，请检查连接设置", PreferenceNoticeKind.ERROR)
@@ -1152,7 +1153,13 @@ fun SettingsScreen(
             }
         },
         onSave = { runWebDav("save", it) },
-        onUpload = { draft, replace, confirmed, parts -> runWebDav("upload", draft, replace, confirmed, parts) },
+        revision = webDavRevision,
+        onCompare = { draft, parts ->
+            val route = routeStore.snapshot(DownloadCategory.WEBDAV)
+            val target = draft.transferTarget(webDavStore, route)
+            webDavStore.reviewOverwrite(libraryStore, parts, target)
+        },
+        onUpload = { draft, overwrite, parts -> runWebDav("upload", draft, overwrite, true, parts) },
         onDownload = { runWebDav("download", it) },
         onClear = { runWebDav("clear") },
     )
@@ -1257,13 +1264,6 @@ private val backupNoticeSaver = listSaver<BackupNotice?, String>(
     } },
 )
 
-private data class WebDavBackupDraft(
-    val endpoint: String,
-    val username: String,
-    val password: String,
-    val remotePath: String,
-)
-
 /** Keep the action row visible. The scrollbar follows the measured body without stretching short forms. */
 @Composable
 internal fun PreferenceDialogBody(
@@ -1301,9 +1301,11 @@ private fun WebDavBackupDialog(
     onDismiss: () -> Unit,
     onCancel: () -> Unit,
     onClosed: () -> Unit,
-    onSave: (WebDavBackupDraft) -> Unit,
-    onUpload: (WebDavBackupDraft, Boolean, Boolean, Set<ReadingBackupPart>) -> Unit,
-    onDownload: (WebDavBackupDraft) -> Unit,
+    onSave: (WebDavOperationDraft) -> Unit,
+    revision: Long,
+    onCompare: suspend (WebDavOperationDraft, Set<ReadingBackupPart>) -> WebDavOverwriteReview,
+    onUpload: (WebDavOperationDraft, WebDavOverwriteReview?, Set<ReadingBackupPart>) -> Unit,
+    onDownload: (WebDavOperationDraft) -> Unit,
     onClear: () -> Unit,
     connectionOnly: Boolean = false,
 ) {
@@ -1314,7 +1316,7 @@ private fun WebDavBackupDialog(
     var editing by remember { mutableStateOf(!config.configured) }
     var advanced by remember { mutableStateOf(false) }
     var savingRequested by remember { mutableStateOf(false) }
-    var pendingUpload by remember(visible, connectionOnly) { mutableStateOf<WebDavBackupDraft?>(null) }
+    var pendingUpload by remember(visible, connectionOnly) { mutableStateOf<WebDavOperationDraft?>(null) }
     val overviewScroll = rememberScrollState()
     val active = visible && busy == null
     val enabled = active && endpoint.isNotBlank() && remotePath.isNotBlank()
@@ -1328,7 +1330,7 @@ private fun WebDavBackupDialog(
             savingRequested = false
         }
     }
-    val draft = { WebDavBackupDraft(endpoint, username, password, remotePath) }
+    val draft = { WebDavOperationDraft(endpoint, username, password, remotePath, revision) }
     val resetDraft = {
         endpoint = config.endpoint; username = config.username; password = ""
         remotePath = config.remotePath; editing = false; advanced = false
@@ -1366,39 +1368,11 @@ private fun WebDavBackupDialog(
                     }
                     val upload = pendingUpload
                     if (upload != null) {
-                        var parts by remember(upload) { mutableStateOf(ReadingBackupPart.entries.toSet()) }
-                        val selected = parts
-                        var allowReplace by remember(upload, active, selected) { mutableStateOf(false) }
-                        var confirmed by remember(upload, active, selected) { mutableStateOf(false) }
-                        val replaceRemote = allowReplace
-                        PreferenceDialogBody(Modifier.weight(1f, fill = false)) {
-                            Text("服务器", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                            Text(upload.endpoint, style = MaterialTheme.typography.bodyMedium)
-                            Text("远端文件", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                            Text(upload.remotePath, style = MaterialTheme.typography.bodyMedium)
-                            BackupExportPermission(true, selected, confirmed, active, { parts = it }) { confirmed = it }
-                            val warning = when {
-                                !replaceRemote -> "仅新建文件。遇到同名备份时停止上传。"
-                                selected.size < ReadingBackupPart.entries.size -> "会替换整个文件，未选项目将从远端备份移除。建议另存。"
-                                else -> "会替换远端当前版本，请先确认备份内容。"
-                            }
-                            BackupChoiceRow("允许覆盖同名文件", warning, replaceRemote, caution = true,
-                                enabled = active && selected.isNotEmpty()) { allowReplace = it }
-                        }
-                        Row(Modifier.fillMaxWidth().padding(top = 8.dp),
-                            horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = dismissStep) { Text("取消") }
-                            key(upload, selected, replaceRemote, confirmed) {
-                                Button(onClick = {
-                                    if (active && pendingUpload === upload && replaceRemote == allowReplace && confirmed &&
-                                        selected.isNotEmpty() && parts == selected) {
-                                        pendingUpload = null
-                                        onUpload(upload, replaceRemote, confirmed, selected)
-                                    }
-                                }, enabled = active && pendingUpload === upload && confirmed && selected.isNotEmpty(),
-                                    colors = if (replaceRemote) ButtonDefaults.buttonColors(containerColor = colors.error,
-                                        contentColor = colors.onError) else ButtonDefaults.buttonColors()) {
-                                    Text(if (replaceRemote) "覆盖上传" else "新建上传")
+                        key(upload, active, revision) {
+                            WebDavUploadBody(upload, revision, active, actionsScrollWithForm, onCompare, dismissStep) { reviewed, selection ->
+                                if (active && pendingUpload === upload && upload.revision == revision) {
+                                    pendingUpload = null
+                                    onUpload(upload, reviewed, selection)
                                 }
                             }
                         }

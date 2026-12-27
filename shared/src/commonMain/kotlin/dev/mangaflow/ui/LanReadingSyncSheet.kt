@@ -51,8 +51,6 @@ import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionTabTreatment
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -130,19 +128,25 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
     var showScope by remember { mutableStateOf(false) }
     var showConflicts by remember { mutableStateOf(reviewFirst) }
     val pairing = state.pairing
-    val reviewing = showConflicts && state.conflicts.isNotEmpty() && pairing == null
+    val hasReview = state.conflicts.isNotEmpty() && pairing == null
+    val reviewing = showConflicts && hasReview
     val list = rememberLazyListState()
-    val conflictsList = rememberLazyListState()
-    var area by remember(reviewing) { mutableStateOf<LanReviewArea?>(null) }
-    var query by remember(reviewing) { mutableStateOf("") }
-    var deletionsOnly by remember(reviewing) { mutableStateOf(false) }
+    val conflictsList = key(hasReview) { rememberLazyListState() }
+    var area by remember(hasReview) { mutableStateOf<LanReviewArea?>(null) }
+    var query by remember(hasReview) { mutableStateOf("") }
+    var deletionsOnly by remember(hasReview) { mutableStateOf(false) }
     val visibleConflicts = remember(state.conflicts, reviewing, area, query, deletionsOnly) {
         if (!reviewing) emptyList() else {
-            val text = query.trim()
-            state.conflicts.filter { conflict ->
+            val words = query.trim().split(' ', '　', '\t').filter { it.isNotBlank() }.distinct()
+            if (area == null && !deletionsOnly && words.isEmpty()) state.conflicts
+            else state.conflicts.filter { conflict ->
                 (area == null || area == conflict.area) && (!deletionsOnly || conflict.hasDeletion) &&
-                    (text.isEmpty() || conflict.title.contains(text, true) || conflict.kind.contains(text, true) ||
-                        conflict.choices.any { it.device.contains(text, true) || it.position.contains(text, true) })
+                    words.all { word ->
+                        conflict.title.contains(word, true) || conflict.kind.contains(word, true) ||
+                            conflict.area.label.contains(word, true) || conflict.choices.any {
+                                it.device.contains(word, true) || it.position.contains(word, true) || it.details.contains(word, true)
+                            }
+                    }
             }
         }
     }
@@ -152,9 +156,9 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
     }
     var inspecting by remember { mutableStateOf<String?>(null) }
     var removing by remember(inspecting) { mutableStateOf(false) }
-    // Keep the draft above lazy item disposal. Leaving the review tab discards it.
-    var expanded by remember(reviewing, area, query, deletionsOnly) { mutableStateOf<String?>(null) }
-    var draft by remember(expanded) { mutableStateOf<LanReviewDraft?>(null) }
+    // Returning from the device tab restores the comparison and filters, never a pending decision.
+    var expanded by remember(hasReview, area, query, deletionsOnly) { mutableStateOf<String?>(null) }
+    var draft by remember(reviewing, expanded) { mutableStateOf<LanReviewDraft?>(null) }
     LaunchedEffect(state.conflicts, expanded) {
         if (expanded != null && state.conflicts.none { it.key == expanded }) expanded = null
     }
@@ -184,14 +188,12 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
                     Icon(Icons.Outlined.Close, "关闭", Modifier.size(18.dp))
                 }
             }
-            if (pairing == null && state.conflicts.isNotEmpty()) {
-                val tabs = listOf("设备", "待确认 ${state.conflicts.size}")
-                val tab = if (reviewing) 1 else 0
-                val select: (Int) -> Unit = { showConflicts = it == 1 }
-                if (desktop) DesktopSectionTabs(tab, tabs, onSelect = select,
+            if (hasReview) {
+                CollectionTabs(listOf("设备", "待确认"), if (reviewing) 1 else 0,
+                    onSelect = { if (accepting()) showConflicts = it == 1 },
+                    counts = listOf(paired.size, state.conflicts.size),
+                    descriptions = listOf("已配对设备", "待确认记录"), unit = "",
                     modifier = Modifier.widthIn(max = 340.dp).fillMaxWidth())
-                else MotionTabs(tab, tabs, onSelect = select, modifier = Modifier.fillMaxWidth(),
-                    controlHeight = 44.dp, fullWidthIndicator = true, treatment = MotionTabTreatment.Soft)
             }
             // Also reachable after a peer has resolved the last remaining conflict.
             state.conflictNotice?.let { notice ->
@@ -205,7 +207,7 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
                     }
                 }
             }
-            AccountReviewList(Modifier.fillMaxWidth().weight(1f, fill = false),
+            AccountReviewList(Modifier.fillMaxWidth().weight(1f, fill = hasReview),
                 state = if (reviewing) conflictsList else list, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 val pairingCard: LazyListScope.() -> Unit = {
                     if (pairing != null) item(key = "pairing:${pairing.session}") {
@@ -325,12 +327,31 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
                 }
                 if (reviewing) item(key = "conflicts-title") {
                     LanReviewTools(state.conflicts, visibleConflicts, area, query, deletionsOnly,
-                        enabled = state.resolvingKey == null, changeArea = { area = it },
-                        changeQuery = { query = it }, toggleDeletions = { deletionsOnly = !deletionsOnly })
+                        enabled = state.resolvingKey == null,
+                        changeArea = { next ->
+                            if (next != area && accepting()) {
+                                area = next
+                                conflictsList.requestScrollToItem(0)
+                            }
+                        },
+                        changeQuery = { if (accepting()) query = it },
+                        toggleDeletions = {
+                            if (accepting()) {
+                                deletionsOnly = !deletionsOnly
+                                conflictsList.requestScrollToItem(0)
+                            }
+                        })
                 }
                 if (reviewing && visibleConflicts.isEmpty()) item(key = "no-conflicts-matched") {
                     EmptyMessage("没有符合筛选条件的记录", "可以查看其他专区，或清除当前条件。",
-                        "查看全部") { area = null; query = ""; deletionsOnly = false }
+                        "查看全部") {
+                        if (accepting()) {
+                            area = null
+                            query = ""
+                            deletionsOnly = false
+                            conflictsList.requestScrollToItem(0)
+                        }
+                    }
                 }
                 if (reviewing) items(visibleConflicts, key = { "conflict:${it.key}" }) { conflict ->
                     val open = expanded == conflict.key
@@ -390,7 +411,7 @@ private fun LanReviewTools(
             counts = scopes.map { if (it == null) all.size else counts[it] ?: 0 }, unit = "条")
         if (all.size > 4 || query.isNotEmpty()) CatalogueKeywordField(query,
             { changeQuery(it.take(96).trimEnd { c -> c.isHighSurrogate() }) },
-            "查找作品、设备或进度", enabled)
+            "作品、设备或进度，可用空格组合", enabled)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("$workCount 部作品  ·  ${shown.size} 条记录", Modifier.weight(1f),
                 style = MaterialTheme.typography.titleSmall)

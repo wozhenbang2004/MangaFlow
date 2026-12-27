@@ -24,8 +24,11 @@ internal actual suspend fun galManagedFiles(context: PlatformContext, visibleGam
 internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory =
     GalSaveInventory(emptyList(), unreadable = 0)
 
+internal actual suspend fun readGalSaveContents(context: PlatformContext, game: GalGame): GalSaveContents =
+    error("此平台暂不支持 Galgame 存档备份。")
+
 internal actual suspend fun createGalSaveBackup(
-    context: PlatformContext, game: GalGame, processExitCode: Int?,
+    context: PlatformContext, game: GalGame, processExitCode: Int?, reviewed: GalSaveContents?,
 ): GalSaveBackup =
     error("此平台暂不支持 Galgame 存档备份。")
 

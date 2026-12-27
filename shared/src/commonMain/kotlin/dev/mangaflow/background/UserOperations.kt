@@ -15,6 +15,8 @@ import dev.mangaflow.storage.ReadingBackupReview
 import dev.mangaflow.storage.ReadingBackupPart
 import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.WebDavBackupStore
+import dev.mangaflow.storage.WebDavOverwriteReview
+import dev.mangaflow.storage.WebDavTransferSnapshot
 import dev.mangaflow.storage.StoredCacheItem
 import dev.mangaflow.storage.StorageCacheStore
 import dev.mangaflow.ui.platform.readDocumentText
@@ -51,9 +53,18 @@ internal class InspectedReadingBackup(
     val payload: String, val info: LibraryBackupInfo, val webDavRevision: Long? = null,
 )
 internal class ExportedReadingBackup(val payload: String, val partial: Boolean)
-internal data class WebDavOperationDraft(
-    val endpoint: String, val username: String, val password: String, val remotePath: String,
-)
+internal class WebDavOperationDraft(
+    val endpoint: String, val username: String, val password: String, val remotePath: String, val revision: Long,
+) {
+    suspend fun transferTarget(store: WebDavBackupStore, route: DownloadRouteSnapshot): WebDavTransferSnapshot {
+        val snapshot = store.captureTransfer(route, revision)
+        val config = snapshot.config
+        if (endpoint != config.endpoint || username != config.username || remotePath != config.remotePath ||
+            password.isNotEmpty() && password != snapshot.password)
+            throw dev.mangaflow.storage.ReadingBackupFailure("备份目标已变化，请先保存连接后重新选择。")
+        return snapshot
+    }
+}
 
 /** Confirmed intent is copied before submission; these workers never capture a composable. */
 internal fun ApplicationOperations.importLocal(
@@ -159,10 +170,11 @@ internal fun ApplicationOperations.restoreReadingBackup(
 internal fun ApplicationOperations.webDav(
     library: LibraryStore, store: WebDavBackupStore,
     action: String, draft: WebDavOperationDraft?, route: DownloadRouteSnapshot,
-    replaceRemote: Boolean, confirmed: Boolean, selected: Set<ReadingBackupPart>,
+    overwrite: WebDavOverwriteReview?, confirmed: Boolean, selected: Set<ReadingBackupPart>,
 ): ApplicationOperationHandle<InspectedReadingBackup?> {
-    val revision = store.connectionRevision.value
+    val revision = draft?.revision ?: store.connectionRevision.value
     val selectedParts = selected.toSet()
+    require(overwrite == null || (action == "upload" && overwrite.selected == selectedParts))
     require(action != "upload" || (confirmed && selectedParts.isNotEmpty()))
     val kind = when (action) {
         "upload" -> ApplicationOperationKind.WEBDAV_UPLOAD
@@ -176,14 +188,22 @@ internal fun ApplicationOperations.webDav(
             return@submit null
         }
         val accepted = requireNotNull(draft)
-        val saved = store.saveAtRevision(accepted.endpoint, accepted.username, accepted.remotePath,
-            accepted.password.takeIf { it.isNotEmpty() }, revision)
-        if (action == "save") return@submit null
-        val snapshot = store.captureTransfer(route, saved.second)
+        if (action == "upload") {
+            val snapshot = accepted.transferTarget(store, route)
+            val payload = overwrite?.payload ?: library.exportBackup(selectedParts)
+            store.upload(payload, snapshot, overwrite)
+            return@submit null
+        }
         when (action) {
-            "upload" -> { store.upload(library.exportBackup(selectedParts), snapshot, replaceRemote); null }
-            "download" -> store.download(snapshot).let { payload ->
+            "download" -> {
+                val snapshot = accepted.transferTarget(store, route)
+                val payload = store.download(snapshot)
                 InspectedReadingBackup(payload, library.inspectBackup(payload), snapshot.revision)
+            }
+            "save" -> {
+                store.saveAtRevision(accepted.endpoint, accepted.username, accepted.remotePath,
+                    accepted.password.takeIf { it.isNotEmpty() }, revision)
+                null
             }
             else -> error("未知 WebDAV 操作")
         }

@@ -667,6 +667,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         var standbyAddressScheduled: Boolean = false,
     ) {
         var originalFallbackRequest: Long? = null
+        var openingConflict: Long? = null
+        var keptHandoffVersion: Long? = null
+        var handoffSeek: PendingHandoffSeek? = null
         var queuedWatch: AnimeVisibleWatch? = null
         var writingWatch = false
         var subtitleChoiceHandled = false
@@ -695,6 +698,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private data class HandoffRequest(
         val epoch: Long, val version: Long, val progress: AnimeWatchProgress? = null,
     )
+    private fun AnimeLibraryState.positionRead(episode: AnimeEpisode) =
+        HandoffRequest(restoreEpoch, handoffVersion(episode.subjectId, episode.id))
+    private data class PendingHandoffSeek(val offer: AnimeHandoffOffer, val timeline: Long)
     private data class LiveLineSwitch(val owner: ActivePlayback, val timeline: Long, val durationMs: Long)
     private data class PendingPlayback(
         val detail: AnimeDetail, val episode: AnimeEpisode, val option: AnimeEpisodeOption,
@@ -714,6 +720,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val quarkFile: CloudFile? = null,
         val handoff: HandoffRequest? = null,
         val liveSwitch: LiveLineSwitch? = null,
+        // Reading a position pins its version, without implying the user accepted a handoff.
+        val readPosition: HandoffRequest? = null,
     )
     private data class StalledStartup(val owner: ActivePlayback, val timeline: Long,
         val resolveGeneration: Long, val originResponded: Boolean)
@@ -812,6 +820,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val settings: AnimePlaybackSettings,
         val budget: AnimePreparationBudget,
         val progress: AnimeWatchProgress?,
+        val handoffVersion: Long,
         val driveOwner: CloudAccount?,
         val unavailablePrimary: PreparationTarget? = null,
     ) {
@@ -923,7 +932,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun driveSelection(episode: AnimeEpisode, files: List<MediaAsset>): MediaAsset? {
         val matching = files.filter { it.episodeId == episode.id && cloud?.account(it.file.accountId) != null }
-        matching.firstOrNull { it.confirmed }?.let { return it }
+        // The directory can briefly show the last projection while a LAN assignment
+        // is being applied. Never replace a known file with an ordinal match.
+        val digest = library.state.value.confirmedCloudMappings[episode.subjectId]?.get(episode.id)
+        if (digest != null) return matching.firstOrNull { item ->
+            item.confirmed && !item.file.directory && cloud?.account(item.file.accountId)?.let {
+                portableMediaKey(it, item.file) == digest
+            } == true
+        }
+        if (matching.any { it.confirmed }) return null
         val playing = active?.takeIf { it.detail.subject.id == episode.subjectId }?.asset ?: return null
         val previous = playing.driveFile ?: return null
         matching.singleOrNull { it.file.key == previous.key }?.let { return it }
@@ -982,8 +999,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (!retry || restoring) resetPlaybackRecoveryWindow()
         val generation = resolveGeneration
         val visit = detailGeneration
-        val epoch = library.state.value.restoreEpoch
-        val saved = checkpoint ?: library.progressFor(episode.subjectId, episode.id)
+        val opening = library.state.value
+        val epoch = opening.restoreEpoch
+        val selection = AnimeDriveSelection(opening, episode)
+        val saved = opening.ownedProgress(episode.subjectId, episode.id) ?: checkpoint?.takeIf {
+            opening.ownedProgress(episode.subjectId, it.episodeId) == it && episodeForCheckpoint(detail, it) == episode
+        }
         val label = expectedAccount?.label ?: "网盘"
         pendingDriveAttempt = request
         mutableState.update { it.copy(resolving = true, sourceError = null, playbackRecoveryStopReason = null,
@@ -995,6 +1016,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             try {
                 library.awaitLoaded()
                 if (!current()) return@launch
+                selection.checkCurrent(library.state.value)
                 val item = selected ?: (if (retry) null else driveSelection(episode)) ?: run {
                     val results = driveSearch.value?.takeIf { !retry && it.first == episode.subjectId }?.second
                         ?: media.discovery.watch(detail, refresh = retry).also { driveSearch.value = episode.subjectId to it }
@@ -1011,6 +1033,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     driveSelection(episode, snapshot.items)
                 }
                 if (!current()) return@launch
+                selection.checkCurrent(library.state.value)
                 if (item == null) {
                     if (!retry && readyOnlineFallback(episode)) {
                         notice("网盘暂未找到本集，已切换到在线片源")
@@ -1021,10 +1044,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }
                 val account = media.account(item.file.accountId) ?: throw DriveAuthRequired()
                 check(expectedAccount == null || account == expectedAccount) { "网盘账号已变化，请重新选择本集文件" }
+                if (item.confirmed && item.episodeId == episode.id)
+                    check(!item.file.directory && opening.confirmedCloudMappings[episode.subjectId]?.get(episode.id) ==
+                        portableMediaKey(account, item.file)) { "本集网盘对应已变化，请重新选择文件。" }
                 pendingDriveAttempt = request.copy(item = item, account = account)
                 val copied = if (!transcode && allowAutomaticCopy && account.autoImport)
                     media.copies.save(item, expectedAccount = account) else item
                 if (!current()) return@launch
+                selection.checkCurrent(library.state.value)
                 val chosen = if (copied.file != item.file) copied.copy(confirmed = false) else copied
                 pendingDriveAttempt = request.copy(item = chosen, account = account)
                 check(media.account(account.id) == account) { "网盘账号已变化，请重新选择本集文件" }
@@ -1038,10 +1065,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 fun checkTicket() = check(opened.account == account && media.account(account.id) == account &&
                     opened.asset.route == media.route()) { "网盘账号或网络路线已变化，请重新选择本集文件" }
                 checkTicket()
-                if (!chosen.confirmed || chosen.episodeId != episode.id)
-                    media.discovery.confirm(detail, episode.id, chosen)
+                selection.checkCurrent(library.state.value)
+                val confirming = !chosen.confirmed || chosen.episodeId != episode.id
+                if (confirming) media.confirmPlaybackFile(detail, chosen, selection)
                 if (!current()) return@launch
                 checkTicket()
+                selection.checkCurrent(library.state.value, checkFiles = !confirming)
                 val drive = DriveAttempt(episode, chosen.copy(episodeId = episode.id, confirmed = true), account, cache,
                     transcode, subtitleKeys = request.subtitleKeys)
                 val previous = active?.takeIf { it.detail.subject.id == episode.subjectId }
@@ -1063,7 +1092,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 startPlayback(PendingPlayback(detail, episode, opened.option, opened.asset, position, generation,
                     sourceRevision = account.id, useSourceStart = false, bypassMediaCache = transcode || !cache,
                     playWhenReady = request.restorePlaying ?: if (retry) true else live?.playWhenReady ?: true,
-                    drive = drive, handoff = request.restoreRequest), rememberPrevious = !restoring,
+                    drive = drive, handoff = request.restoreRequest, readPosition = opening.positionRead(episode)),
+                    rememberPrevious = !restoring,
                     explicitEnhancementPolicy = previousPolicy)
                 if (!current()) return@launch
                 if (restoring) rollback = null
@@ -1115,11 +1145,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val option = AnimeEpisodeOption(CLOUD_SHARE_SOURCE, provider, source, line, confirmed = true)
         val previous = active?.takeIf { it.detail.subject.id == episode.subjectId && it.episode.id == episode.id }
         val live = previous?.let { owner -> playerInstance?.state?.value?.takeIf { belongsTo(owner, it) && !it.ended } }
+        val positionState = library.state.value
         val position = live?.takeIf { it.positionMs > 0L || it.phase == AnimePlayerPhase.READY }?.positionMs
-            ?: library.progressFor(episode.subjectId, episode.id)?.takeUnless { it.completed }?.positionMs ?: 0L
+            ?: positionState.ownedProgress(episode.subjectId, episode.id)?.takeUnless { it.completed }?.positionMs ?: 0L
         startPlayback(PendingPlayback(detail, episode, option, asset, position, generation,
             playWhenReady = live?.takeIf { it.phase == AnimePlayerPhase.READY }?.playWhenReady ?: true,
-            useSourceStart = false, bypassMediaCache = true, quarkFile = video.file))
+            useSourceStart = false, bypassMediaCache = true, quarkFile = video.file,
+            readPosition = positionState.positionRead(episode)))
     }
 
     internal fun canRenewQuarkVideo(episode: AnimeEpisode): Boolean {
@@ -1289,28 +1321,20 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         catalogueMemory = AnimeCatalogueMemory()
                         reconcileSearch()
                         pendingPlaybackSourcePreferences.clear()
-                        ++detailGeneration
-                        cancelPendingResume()
-                        cancelSourceAggregation()
-                        detailJob?.cancel()
-                        cancelDetailInformation()
-                        cancelDetailScores()
-                        boundCatalogJob?.cancel()
-                        nativeMetadataJob?.cancel()
-                        cancelNativeMetadataResolution()
-                        cancelDetailRelated()
-                        relatedSourceSnapshots.clear()
-                        relatedEvidence.clear()
-                        nativeDiscussionOwner = null
-                        discussion.open(null)
-                        retryNativeReference = null
-                        stopPlayback(discardCheckpoint = true)
+                        // The old detail also owns source previews, pending catalogue writes,
+                        // and downloaded file choices. None can inherit the new library epoch.
+                        val playing = active != null
+                        val hadDetail = mutableState.value.detail != null
+                        // A manually opened file keeps an independent bookmark outside this backup.
+                        val localFile = active?.asset?.sourceId == LOCAL_VIDEO_SOURCE
+                        exitDetail(discardCheckpoint = !localFile)
+                        driveSearch.value = null
                         recentPlaybackSources.clear()
                         reviewSnapshots.clear()
-                        mutableState.update { it.copy(reviews = emptyList(), detailLoading = false, detailInformationLoading = false,
-                            detailScores = emptyList(), detailScoreChecks = emptyMap(),
-                            nativeMetadataSearch = null, nativeMetadataError = null, related = AnimeRelatedState(),
-                            detailError = if (it.detail != null) "本机记录已恢复，请重新打开番剧以读取恢复后的关联。" else null) }
+                        mutableState.update { it.copy(reviews = emptyList()) }
+                        if (localFile) notice("番剧记录已恢复，旧播放已停止。可从本地视频继续。")
+                        else if (playing) notice("番剧记录已恢复，旧播放已停止。可从观看历史继续。")
+                        else if (hadDetail) notice("番剧记录已恢复，请重新选择作品。")
                     }
                     if (sourceHeightChanged) {
                         active?.interruptHealthObservation()
@@ -1362,8 +1386,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         prepareDetailOpeningAddresses()
                     }
                     val next = preparationTarget ?: failedPreparationTarget
-                    val changedResume = next != null && refreshProgress &&
-                        stored.ownedProgress(next.subjectId, next.episodeId) != next.progress
+                    val changedResume = next != null && (stored.handoffVersion(next.subjectId, next.episodeId) != next.handoffVersion ||
+                        refreshProgress && stored.ownedProgress(next.subjectId, next.episodeId) != next.progress)
                     if (preparationChanged || changedResume || next != null &&
                         (active?.let(::handoffCurrent) != true || recoveryScopeChanged && next.spare)) {
                         clearPreparation()
@@ -1883,7 +1907,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         rows.firstOrNull { it.id == row.localDownloadId && it.completedGeneration != null &&
             it.status == AnimeDownloadStatus.COMPLETED && it.subject.id == subjectId &&
             it.episode.subjectId == subjectId && it.episode.id == row.episodeId &&
-            it.assetId == row.assetId && it.sourceId == row.sourceId }
+            it.assetId == row.assetId && it.sourceId == row.sourceId &&
+            (row.subjectId == subjectId || row.subjectId.isBlank() &&
+                library.state.value.legacyProgressOwners[row.episodeId] == subjectId) &&
+            (row.episodeKind == null || row.episodeKind == it.episode.kind) &&
+            (row.episodeNumber == null || row.episodeNumber == it.episode.number) }
 
     internal fun historyDownloadGeneration(subjectId: String, row: AnimeWatchProgress,
         rows: List<AnimeDownloadEntry>? = null): String? =
@@ -2147,13 +2175,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         // Reuse the immutable directory index on source/score updates. A duplicated or foreign
         // ID is not a missing row and must never fall through to an ordinal remap.
         detail.episodesById[checkpoint.episodeId]?.let { row ->
-            return row.takeIf { detail.ownsResumeEpisode(checkpoint.subjectId, checkpoint.episodeId) }
+            return row.takeIf { checkpoint.matchesEpisode(it) && detail.ownsResumeEpisode(checkpoint.subjectId, checkpoint.episodeId) }
         }
+        // A peer's official Bangumi episode id is not interchangeable with a nearby
+        // episode of the same number. Douban's local catalogue ids can differ by source.
+        if (checkpoint.isHandoff && detail.subject.canonicalBangumiId() != null) return null
         val number = checkpoint.episodeNumber?.takeIf { it.isFinite() && it > 0.0 } ?: return null
         if (checkpoint.episodeKind != AnimeEpisodeKind.MAIN) return null
         val regular = detail.episodes.filter { it.subjectId == checkpoint.subjectId && it.kind == AnimeEpisodeKind.MAIN }
-        val absolute = regular.filter { it.number == number }
-        return if (absolute.isNotEmpty()) absolute.singleOrNull() else regular.singleOrNull { it.numberInSubject == number }
+        return regular.singleOrNull { it.number == number || it.numberInSubject == number }
+            ?.takeIf { detail.ownsResumeEpisode(checkpoint.subjectId, it.id) }
     }
 
     private fun savedResumeInput(subjectId: String, episodeId: String): SavedResumeInput? {
@@ -3687,11 +3718,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         job.start()
     }
 
-    fun closeDetail() {
+    fun closeDetail() = exitDetail(discardCheckpoint = false)
+
+    private fun exitDetail(discardCheckpoint: Boolean) {
         retryNativeReference = null
         relatedSourceSnapshots.clear()
         relatedEvidence.clear()
-        closePlayback()
+        stopPlayback(discardCheckpoint)
         nativeDiscussionOwner = null
         nativeMetadataJob?.cancel()
         cancelNativeMetadataResolution()
@@ -6915,9 +6948,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         live != null && live.lastReadyTimeline == snapshot.timelineGeneration)
                         live.lastReadyPositionMs else snapshot.positionMs
                 }
-                val previous = library.progressFor(detail.subject.id, episodeId)
-                    ?: playbackIntent?.takeIf { it.subjectId == detail.subject.id && it.episodeId == episodeId }
-                        ?.resumeCheckpoint?.takeIf { library.progressFor(detail.subject.id, it.episodeId) == it }
+                val positionState = library.state.value
+                val previous = positionState.ownedProgress(detail.subject.id, episodeId)?.takeIf {
+                    it.matchesEpisode(episode, legacyOwnerVerified = true)
+                } ?: playbackIntent?.takeIf { it.subjectId == detail.subject.id && it.episodeId == episodeId }
+                    ?.resumeCheckpoint?.takeIf { positionState.ownedProgress(detail.subject.id, it.episodeId) == it &&
+                        episodeForCheckpoint(detail, it)?.id == episodeId }
                 val recovery = recoveryFor(episode)
                 // After the chosen line fails, the spare was selected automatically. Its
                 // cut needs the same verification as a spare picked during normal recovery.
@@ -6955,6 +6991,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     automaticIntent = resolvingAutomatically,
                     bypassMediaCache = startupRefresh != null && samePlaybackLine(resolvedOption, startupRefresh.option),
                     preferredHeight = preferredHeight, preservedTimeline = preserved,
+                    readPosition = positionState.positionRead(episode),
                     pendingRecoverySeek = unconfirmed?.let { recoveryPointFor(it, resolvedOption) })
                 if (manualOption != null && !spare && startupRefresh == null && position > 0L &&
                     (live != null || previous?.isHandoff != true && previous?.localDownloadId == null) &&
@@ -7410,6 +7447,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 choice.asset.episodeId == choice.episode.id && choice.asset.subjectId == choice.detail.subject.id &&
                 choice.option.catalog.id == file.accountId && choice.sourceRevision == file.accountId &&
                 drive.account != null && drive.account == cloud?.account(file.accountId) &&
+                !file.directory && drive.account.id == file.accountId &&
+                library.state.value.confirmedCloudMappings[choice.detail.subject.id]?.get(choice.episode.id) ==
+                    portableMediaKey(drive.account, file) &&
                 choice.asset.route == playbackHistoryRoute(CLOUD_SOURCE) &&
                 mutableState.value.detail?.ownsResumeEpisode(choice.detail.subject.id, choice.episode.id) == true
         }
@@ -7455,7 +7495,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             val row = request.progress
             check(stored.restoreEpoch == request.epoch && version == request.version &&
                 (row == null || (!stored.readUnavailable && stored.ownedProgress(id, row.episodeId) == row &&
-                    (row.episodeId == episode || episodeForCheckpoint(choice.detail, row)?.id == episode)))) {
+                    (if (row.episodeId == episode) row.matchesEpisode(choice.episode)
+                    else episodeForCheckpoint(choice.detail, row)?.id == episode)))) {
                 "接力记录已变化，请重新选择剧集。"
             }
             return false
@@ -7466,6 +7507,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             stored.ownedProgress(id, row.episodeId) == row && episodeForCheckpoint(choice.detail, row)?.id == episode
         } ?: return false
         if (saved.completed || saved.positionMs <= 0L || saved.subjectId != id ||
+            saved.episodeId == episode && !saved.matchesEpisode(choice.episode) ||
             !saved.isHandoff && saved.localDownloadId == null) return false
         // The peer sent no stream identity. A matching episode number or runtime cannot prove
         // an identical cut. Never transfer an offline playhead to a stream without a choice either.
@@ -7499,8 +7541,21 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
         val old = active
         val libraryState = library.state.value
+        check(choice.detail.isLocalVideo || mutableState.value.libraryRestoreEpoch == libraryState.restoreEpoch) {
+            "观看记录已恢复，请重新打开番剧。"
+        }
+        choice.readPosition?.let { read ->
+            check(libraryState.positionRead(choice.episode) == read) {
+                "本集的接力记录已变化，原进度已保留。请重新选集。"
+            }
+        }
         val sameEpisode = old?.takeIf { it.detail.subject.id == choice.detail.subject.id &&
-            it.episode.id == choice.episode.id && it.libraryEpoch == libraryState.restoreEpoch }
+            it.episode.id == choice.episode.id && it.episode.kind == choice.episode.kind &&
+            it.episode.number == choice.episode.number && it.libraryEpoch == libraryState.restoreEpoch }
+        val storedPosition = if (choice.detail.isLocalVideo) null else
+            libraryState.ownedProgress(choice.detail.subject.id, choice.episode.id)
+        val conflictingEpisode = storedPosition != null &&
+            !storedPosition.matchesEpisode(choice.episode, legacyOwnerVerified = true)
         if ((choice.handoff != null || choice.localMedia == null && rememberPrevious && sameEpisode == null) &&
             checkHandoffStart(choice, libraryState)) return
         val engine = player
@@ -7544,8 +7599,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         mutableAdvanceHold.value = if (sameEpisode != null && belongsTo(sameEpisode, oldSnapshot) &&
             sameEpisode.playerGeneration == mutableAdvanceHold.value &&
             sameEpisode.episode.kind == choice.episode.kind) oldSnapshot.sessionGeneration + 1 else null
-        val requestedPosition = continuingSnapshot?.positionMs ?: choice.positionMs
-        val position = if (requestedPosition > 0 || !choice.useSourceStart) requestedPosition
+        val requestedPosition = if (conflictingEpisode && sameEpisode == null) 0L
+            else continuingSnapshot?.positionMs ?: choice.positionMs
+        val position = if (requestedPosition > 0 || !choice.useSourceStart || conflictingEpisode) requestedPosition
             else choice.asset.startPositionMs?.coerceAtLeast(0) ?: 0L
         val labelledAsset = choice.asset.copy(subjectId = choice.detail.subject.id,
             subjectTitle = choice.detail.subject.title, episodeTitle = choice.episode.title)
@@ -7554,7 +7610,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
         val offlineHandoff = if (choice.offlineSeries != null && requestedPosition == 0L &&
             sameEpisode?.localMedia?.downloadId != choice.localMedia?.downloadId)
-            libraryState.ownedProgress(choice.detail.subject.id, choice.episode.id)?.takeIf {
+            storedPosition?.takeIf {
                 !it.completed && it.subjectId == choice.detail.subject.id && it.positionMs > 0L &&
                     (it.isHandoff || it.assetId != choice.asset.id || it.sourceId != choice.asset.sourceId ||
                         it.localDownloadId != null && it.localDownloadId != choice.localMedia?.downloadId)
@@ -7567,7 +7623,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             openedAt = monotonicTimeMillis(),
             watchTime = AnimeWatchTimeCursor(choice.detail.subject.id, libraryState.restoreEpoch,
                 libraryState.clearedHistoryAt[choice.detail.subject.id]),
-            handoffVersion = if (offlineHandoff != null) -1L else sameEpisode?.handoffVersion ?:
+            handoffVersion = if (offlineHandoff != null || conflictingEpisode && sameEpisode == null) -1L else sameEpisode?.handoffVersion ?:
                 libraryState.handoffVersion(choice.detail.subject.id, choice.episode.id),
             // Editing a credits marker must not immediately finish the video under the editor.
             skips = libraryState.entries[choice.detail.subject.id]?.episodeSkips?.takeUnless { choice.detail.isLocalVideo }
@@ -7594,6 +7650,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }.orEmpty(),
             healthNetwork = healthNetwork,
             healthPreferredHeight = choice.preferredHeight ?: mutableState.value.settings.preferredSourceHeight)
+        active?.keptHandoffVersion = sameEpisode?.keptHandoffVersion
+        active?.openingConflict = if (offlineHandoff != null || conflictingEpisode && sameEpisode == null)
+            libraryState.handoffVersion(choice.detail.subject.id, choice.episode.id) else sameEpisode?.openingConflict
         updateHandoffOffer(libraryState)
         if (downloadsOwner.isInitialized()) downloads.protectPlayback(active?.localMedia?.downloadId)
         active?.let { owner ->
@@ -7964,19 +8023,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun currentHandoff(owner: ActivePlayback, stored: AnimeLibraryState): AnimeHandoffOffer? {
         if (owner.detail.isLocalVideo || stored.readUnavailable || owner.libraryEpoch != stored.restoreEpoch) return null
-        val id = owner.detail.subject.id
-        val episode = owner.episode.id
-        val version = stored.handoffVersion(id, episode)
-        if (version == owner.handoffVersion) return null
-        val record = stored.ownedProgress(id, episode)?.takeIf { row ->
-            row.subjectId == id && row.episodeId == episode && !row.completed && row.positionMs > 0L &&
-                (stored.entries[id]?.resume?.episodeId == episode || owner.handoffVersion == -1L)
-        }
-        return AnimeHandoffOffer(id, episode, owner.asset.id, owner.playerGeneration, version, record?.positionMs)
+        return stored.playerHandoff(owner.detail, owner.episode, owner.asset.id, owner.playerGeneration,
+            owner.handoffVersion, owner.keptHandoffVersion, owner.openingConflict)
     }
 
     private fun updateHandoffOffer(stored: AnimeLibraryState) {
         val offer = active?.let { currentHandoff(it, stored) }
+        active?.let { owner -> if (owner.handoffSeek?.offer != offer) owner.handoffSeek = null }
         if (offer != null) {
             active?.pendingRecoverySeek = null
             mutableResumeOffer.value = null
@@ -7986,31 +8039,78 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     /** Only an explicit choice for the displayed session can restart writes after a peer update. */
     internal fun chooseHandoff(offer: AnimeHandoffOffer, shown: AnimePlayerState, useSaved: Boolean) {
+        chooseHandoff(offer, shown, if (useSaved) AnimeHandoffAction.SEEK else AnimeHandoffAction.LOCAL)
+    }
+
+    internal fun chooseHandoff(offer: AnimeHandoffOffer, shown: AnimePlayerState, action: AnimeHandoffAction) {
         val owner = active ?: return
         val engine = playerInstance ?: return
         val live = engine.state.value
         val screen = mutableState.value
         if (mutableHandoffOffer.value != offer || currentHandoff(owner, library.state.value) != offer ||
             !belongsTo(owner, shown) || !belongsTo(owner, live) || shown.timelineGeneration != live.timelineGeneration ||
-            live.awaitingSeek || live.inPictureInPicture || live.phase != AnimePlayerPhase.READY ||
+            live.awaitingSeek || live.inPictureInPicture || live.phase != AnimePlayerPhase.READY && !live.ended ||
             screen.resolving || screen.pendingPlayback != null || screen.playbackTarget != null ||
             screen.detail?.subject?.id != offer.subjectId || screen.selectedEpisodeId != offer.episodeId) return
-        if (useSaved) {
+        if (action == AnimeHandoffAction.KEEP || action == AnimeHandoffAction.REVIEW) {
+            owner.keptHandoffVersion = offer.version.takeIf { action == AnimeHandoffAction.KEEP }
+            owner.handoffSeek = null
+            updateHandoffOffer(library.state.value)
+            return
+        }
+        if (offer.kept || owner.handoffSeek != null) return
+        if (action == AnimeHandoffAction.SEEK) {
             val position = offer.positionMs?.takeIf { it in 1L until live.durationMs } ?: return
             engine.seekTo(position)
             val after = engine.state.value
             if (active !== owner || !belongsTo(owner, after) || after.timelineGeneration != live.timelineGeneration + 1 ||
                 after.lastUserSeekPositionMs != position || after.phase == AnimePlayerPhase.ERROR) return
-            owner.openingSkipped = true
+            owner.handoffSeek = PendingHandoffSeek(offer, after.timelineGeneration)
+            finishHandoffSeek(owner, after)
+            return
         }
+        if (!hasPlaybackOutput(live) || live.isBuffering && !live.ended) {
+            notice("画面尚未就绪，已保留原记录。")
+            return
+        }
+        acceptHandoff(owner, offer, live)
+    }
+
+    /** An optimistic seek can be cancelled, superseded, or fail while opening the new
+     * segment. Leave writes paused until this very timeline acknowledges the choice. */
+    private fun finishHandoffSeek(owner: ActivePlayback, snapshot: AnimePlayerState) {
+        val seek = owner.handoffSeek ?: return
+        val position = seek.offer.positionMs ?: return
+        if (snapshot.timelineGeneration != seek.timeline || snapshot.userSeekTimeline != seek.timeline ||
+            snapshot.lastUserSeekPositionMs != position || snapshot.phase == AnimePlayerPhase.ERROR ||
+            currentHandoff(owner, library.state.value) != seek.offer) {
+            owner.handoffSeek = null
+            return
+        }
+        if (snapshot.awaitingSeek || snapshot.isBuffering || snapshot.phase == AnimePlayerPhase.OPENING ||
+            snapshot.phase == AnimePlayerPhase.READY && !hasPlaybackOutput(snapshot)) return
+        owner.handoffSeek = null
+        if (snapshot.phase != AnimePlayerPhase.READY || snapshot.positionMs - position !in -1_000L..3_000L) {
+            notice("没有定位到所选时间，已保留原记录。")
+            return
+        }
+        owner.openingSkipped = true
+        acceptHandoff(owner, seek.offer, snapshot)
+    }
+
+    private fun acceptHandoff(owner: ActivePlayback, offer: AnimeHandoffOffer, snapshot: AnimePlayerState) {
+        if (active !== owner || !belongsTo(owner, snapshot) || currentHandoff(owner, library.state.value) != offer) return
         owner.handoffVersion = offer.version
+        owner.openingConflict = null
+        owner.keptHandoffVersion = null
+        owner.endedSaved = false
         owner.preservedTimeline = null
         owner.pendingRecoverySeek = null
         lastCheckpointAt = 0L
         lastSavedPosition = -1L
         lastSavedPhase = null
         updateHandoffOffer(library.state.value)
-        checkpoint(owner, engine.state.value, force = true)
+        checkpoint(owner, snapshot, force = true)
     }
 
     private fun belongsTo(owner: ActivePlayback, snapshot: AnimePlayerState) =
@@ -8103,14 +8203,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             snapshot.phase != AnimePlayerPhase.READY && snapshot.phase != AnimePlayerPhase.ENDED &&
             !(snapshot.phase == AnimePlayerPhase.ERROR && owner.playbackStarted && snapshot.positionMs > 0L)) return
         val captured = progress(owner, snapshot)
-        val expectedVersion = owner.handoffVersion
+        val observed = library.observePlayback(owner.libraryEpoch, owner.handoffVersion)
         scope.launch {
             try {
-                library.checkpoint(owner.detail.subject, captured) {
-                    val current = library.state.value
-                    current.restoreEpoch == owner.libraryEpoch &&
-                        current.handoffVersion(owner.detail.subject.id, owner.episode.id) == expectedVersion
-                }
+                library.checkpoint(owner.detail.subject, captured, observed) { true }
             } catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) {
                 if (active?.detail?.subject?.id == owner.detail.subject.id) notice("上一段观看位置暂未保存。")
@@ -8252,6 +8348,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     !snapshot.isBuffering && active?.let { belongsTo(it, snapshot) } == true
                 val owner = active ?: return@collect
                 if (!belongsTo(owner, snapshot)) return@collect
+                if (owner.handoffSeek != null && engine.state.value === snapshot) finishHandoffSeek(owner, snapshot)
                 // A queued skip can lose its turn to a pause or seek. Only the player's
                 // actual timeline change consumes the one-time skip.
                 if (snapshot.endingSkipFromTimeline == snapshot.timelineGeneration - 1L) owner.endingSkipped = true
@@ -8407,7 +8504,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 val screen = mutableState.value
                 if (snapshot.isPlaying && !snapshot.awaitingSeek && !snapshot.playbackSuppressed &&
                     screen.playbackTarget == null && screen.pendingPlayback == null && !screen.resolving &&
-                    owner.libraryEpoch == library.state.value.restoreEpoch) {
+                    handoffCurrent(owner)) {
                     val settings = screen.settings
                     // Honour deliberate visits to the opening or credits (including Undo).
                     // A natural arrival at the credits after a mid-episode seek still skips.
@@ -8522,8 +8619,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             owner.lastReadyTimeline == snapshot.timelineGeneration && snapshot.positionMs > 0L
         if (!belongsTo(owner, snapshot) || !hasPlaybackOutput(snapshot) || !maySavePlaybackPosition(owner, snapshot) ||
             snapshot.phase != AnimePlayerPhase.READY && snapshot.phase != AnimePlayerPhase.ENDED && !interrupted) return
-        val now = wallTimeMillis()
-        if (!force && now - lastCheckpointAt < 5_000L) return
+        val now = monotonicTimeMillis()
+        if (!force && lastSavedPosition >= 0L && now - lastCheckpointAt < 5_000L) return
         val completed = confirmedEpisodeEnd(owner, snapshot)
         val ended = completed && !owner.endedSaved
         // Do not mark an optimistic, still-buffering local seek as written. Paused
@@ -8543,13 +8640,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             return
         }
         val progress = progress(owner, snapshot)
-        val expectedVersion = owner.handoffVersion
+        val observed = library.observePlayback(owner.libraryEpoch, owner.handoffVersion)
         scope.launch {
             try {
-                val saved = library.checkpoint(owner.detail.subject, progress) {
-                    val current = library.state.value
-                    playbackEpochs[owner.detail.subject.id] == owner.epoch && current.restoreEpoch == owner.libraryEpoch &&
-                        current.handoffVersion(owner.detail.subject.id, owner.episode.id) == expectedVersion
+                val saved = library.checkpoint(owner.detail.subject, progress, observed) {
+                    playbackEpochs[owner.detail.subject.id] == owner.epoch
                 }
                 if (ended && saved) owner.endedSaved = true
             } catch (cancel: CancellationException) { throw cancel }
@@ -8604,7 +8699,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val settings = mutableState.value.settings
         val next = nextEpisode(owner) ?: return
         val subjectId = owner.detail.subject.id
-        val progress = library.progressFor(subjectId, next.id)
+        val preparing = library.state.value
+        val progress = preparing.ownedProgress(subjectId, next.id)
+        val handoffVersion = preparing.handoffVersion(subjectId, next.id)
         val explicit = explicitPlaybackSource(subjectId)
         // Match playEpisode: a newly pinned online source takes priority over continuing a drive.
         val continueDrive = owner.asset.driveFile != null && explicit == null
@@ -8621,7 +8718,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val failures = owner.failedNextAddresses
         // A catalogue refreshing or an address timeout must not give the same failed line
         // unlimited new preparation attempts during this viewing.
-        fun sameConditions(target: PreparationTarget) = target.episodeId == next.id &&
+        fun sameConditions(target: PreparationTarget) = target.episodeId == next.id && target.handoffVersion == handoffVersion &&
             target.timelineGeneration == timelineGeneration && target.network == network && target.explicitSourceId == explicit &&
             target.settings.sameNextPreparation(settings) &&
             (if (drive != null) target.driveOwner == driveOwner && target.revision == driveOwner?.id &&
@@ -8662,7 +8759,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val route = playbackHistoryRoute(option.sourceId) ?: return
         val budget = preparationBudget(settings)
         val target = PreparationTarget(subjectId, next.id, option, revision, route,
-            settings.preferredSourceHeight, timelineGeneration, explicit, network, settings, budget, progress, driveOwner,
+            settings.preferredSourceHeight, timelineGeneration, explicit, network, settings, budget, progress, handoffVersion, driveOwner,
             if (retry != null) retry.unavailablePrimary else failures.firstOrNull()?.target)
         val generation = resolveGeneration
         preparationTarget = target
@@ -8950,12 +9047,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun preparationStillCurrent(target: PreparationTarget, retainingOffline: Boolean = false): Boolean {
         val budget = preparationBudget()
+        val stored = library.state.value
         return target.budget.nextEpisodeLeadMs == budget.nextEpisodeLeadMs &&
             target.budget.nextEpisodeDurationMs == budget.nextEpisodeDurationMs &&
             (target.budget.nextEpisodeBytes == budget.nextEpisodeBytes ||
                 retainingOffline && budget.nextEpisodeBytes == 0L && target.settings.nextEpisodeCacheMiB == null) &&
             mutableState.value.detail?.subject?.id == target.subjectId && mutableState.value.settings.prepareNextEpisode &&
-            library.progressFor(target.subjectId, target.episodeId) == target.progress &&
+            stored.handoffVersion(target.subjectId, target.episodeId) == target.handoffVersion &&
+            stored.ownedProgress(target.subjectId, target.episodeId) == target.progress &&
             mutableState.value.settings.sameNextPreparation(target.settings) &&
             mutableState.value.settings.preferredSourceHeight == target.preferredHeight &&
             (!target.spare || mutableState.value.settings.let { it.automaticSourceRecovery && it.automaticRecoveryAttempts > 0 }) &&
@@ -10162,7 +10261,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         expectedOriginal: String? = continuation?.playback?.offlineSeries?.original?.completedGeneration,
         fromEpisode: ActivePlayback? = null, following: OfflineContinuation? = null,
         selectedVideo: SelectedVideo? = null) {
-        val epoch = libraryRestoreEpoch
+        val openingLibrary = library.state.value
+        val epoch = openingLibrary.restoreEpoch
         val openingTimeline = fromEpisode?.let { playerInstance?.state?.value?.timelineGeneration }
         fun stillSwitchingEpisode(): Boolean {
             if (fromEpisode == null) return true
@@ -10179,8 +10279,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     selectedVideo.visit.session == now.session && selectedVideo.visit.timeline == now.timeline &&
                     selectedVideo.queue.file(selectedVideo.episode.id)?.key == id
             }
-            if (following != null) return epoch == libraryRestoreEpoch &&
-                offlineContinuation(following.next.subject.id, following.previous, downloads.state.value.entries) == following
+            if (epoch != libraryRestoreEpoch) return false
+            if (following != null) return offlineContinuation(following.next.subject.id, following.previous,
+                downloads.state.value.entries) == following
             return fallback == null || fallback.resume?.let {
                 historyChoiceCurrent(fallback.subject.id, it, epoch) &&
                     historyDownloadGeneration(fallback.subject.id, it) == expectedOriginal
@@ -10250,6 +10351,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         row.completedGeneration?.let(original.localMedia::matchesManualOriginal) == true
                 }) { "离线文件已变化，请重新选择剧集。" }
                 check(currentRecord()) { "观看记录已变化，请重新选择。" }
+                if (openedFile == null) {
+                    val current = library.state.value
+                    val work = offline.subject.id
+                    val episode = offline.episode.id
+                    check(current.restoreEpoch == epoch &&
+                        current.handoffVersion(work, episode) == openingLibrary.handoffVersion(work, episode)) {
+                        "本集的接力记录已变化，原进度已保留。请重新选集。"
+                    }
+                }
                 val catalogue = cached?.takeIf { it.subject.id == offline.subject.id &&
                     it.episodes.singleOrNull { episode -> episode.id == offline.episode.id }?.let { episode ->
                         saved?.represents(episode) ?: (episode.subjectId == offline.subject.id)
@@ -10309,6 +10419,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 startPlayback(PendingPlayback(detail, offline.episode, option, offline.asset, position, request,
                     playWhenReady = continuingSnapshot?.playWhenReady ?: continuation?.playWhenReady ?: true,
                     localMedia = offline.localMedia, offlineSeries = series,
+                    readPosition = if (openedFile == null) openingLibrary.positionRead(offline.episode) else null,
                     useSourceStart = continuation == null && previous?.completed != true),
                     rememberPrevious = continuation == null,
                     inheritEnhancementSession = continuationSession,

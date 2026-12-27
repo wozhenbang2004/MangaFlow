@@ -732,6 +732,21 @@ internal fun NovelWorkspace(
     }
     val browseContext = LocalMangaContext.current
     val activeNow by rememberUpdatedState(active)
+    // remember(restoreEpoch) retires the old surface and all of its callbacks. Keep only
+    // the generation across that boundary so a background restore can be explained on return.
+    var readerEpoch by remember(services) { mutableStateOf<Long?>(null) }
+    SideEffect {
+        if (readingTarget != null) readerEpoch = restoreEpoch
+        else if (readerEpoch == restoreEpoch) readerEpoch = null
+    }
+    LaunchedEffect(restoreEpoch, pageActive, lifecycleState) {
+        if (pageActive && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+            readerEpoch != null && readerEpoch != restoreEpoch) {
+            readerEpoch = null
+            val next = if (library.progress.isEmpty()) "暂无续读记录。" else "可从历史重新打开。"
+            showPlatformMessage(browseContext, "轻小说记录已从备份恢复，原阅读页已关闭。$next")
+        }
+    }
     var landing by remember(current) { mutableStateOf(current?.landing) }
     var matchedChapter by remember(directoryToken) { mutableStateOf<String?>(null) }
     var noticeTarget by remember(current) { mutableStateOf(current?.notice) }
@@ -877,6 +892,17 @@ internal fun NovelWorkspace(
     }
     val opened = documentResult?.getOrNull()
     val needsRestart = !restartChapter && opened?.warning != null
+    val saveIssue = opened?.session?.let { session -> key(session) { session.issue.collectAsState().value } }
+    LaunchedEffect(opened?.session, library.positionRevisions, saveIssue) {
+        val session = opened?.session ?: return@LaunchedEffect
+        // Detect a handoff even with a stationary page or a sleeping reader. A pending
+        // adjacent turn, including a "restart chapter" review, cannot adopt the new branch.
+        session.checkAdoption(services.library.state.value)
+        if (session.issue.value?.changed != null) {
+            pendingTurn = null
+            turnFailure = null
+        }
+    }
     val saveFailure by services.lastSaveIssue.collectAsState()
     LaunchedEffect(saveFailure, active, lifecycleState, restoreEpoch) {
         val session = saveFailure ?: return@LaunchedEffect
@@ -906,18 +932,18 @@ internal fun NovelWorkspace(
             cursor.anchor?.resolve(body.blocks.getOrNull(block)) ?: 0 else 0
         // A short visit to a bookmark or a separate recent/chapter branch should
         // not make either cursor silently replace the other, even after a dwell.
+        val firstVisit = entry.position == null && cursor == null
         val matchesEntry = listOfNotNull(original.recent, original.chapter).all { point ->
-            point.location != location || point.blockIndex == block &&
+            if (point.location != location) firstVisit else point.blockIndex == block &&
                 (point.anchor?.offset ?: 0) == offset && point.chapter.locator == chapter.locator && point.book.sameReadingEdition(book)
         }
-        val session = NovelReadingSession(location, original)
+        val session = NovelReadingSession(location, original, book, chapter)
         val current = services.currentBaseline(location)
-        if (!original.unchanged(current) ||
-            listOfNotNull(current.recent, current.chapter).any { !book.sameReadingEdition(it.book) })
-            session.issue.value = NovelSaveIssue(current)
+        if (!original.unchanged(current) || current.refusal(book, location, chapter) != null)
+            session.issue.value = session.conflict(current)
+        val mismatch = if (cursor != null) original.refusal(book, location, chapter) else null
         return NovelOpenedChapter(body, block, offset, session, entry.allowEntrySave && (entry.restart || matchesEntry),
-            if (cursor != null && !cursor.book.sameReadingEdition(book)) "正文版本已变化，无法核实原来的位置。"
-            else novelResumeWarning(body, chapter, block, cursor, offset))
+            mismatch ?: novelResumeWarning(body, chapter, block, cursor, offset))
     }
     val readerWindow = LocalWindowInfo.current
     val resumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
@@ -1317,8 +1343,9 @@ internal fun NovelWorkspace(
     val currentDirectory by rememberUpdatedState(readingDirectory)
     val pageCurrent by rememberUpdatedState(pageActive)
     val canNavigate by rememberUpdatedState(pageActive && resumed)
+    fun ownsReaderPosition() = opened?.session?.mayContinue(services.library.state.value) == true
     val launchAdjacent: (NovelChapterTurn) -> Unit = { proposed ->
-        if (canNavigate && reading === readingTarget && currentVisit === visit && readerWindow.isWindowFocused &&
+        if (canNavigate && reading === readingTarget && currentVisit === visit && ownsReaderPosition() && readerWindow.isWindowFocused &&
             !dialogOpen && pendingTurn == null && currentDirectory === proposed.directory) pendingTurn = proposed
     }
     val turn = pendingTurn
@@ -1328,7 +1355,7 @@ internal fun NovelWorkspace(
         pendingTurn = null
         val next = landing.next
         val ready = next.opened ?: return
-        if (currentDirectory !== request.directory ||
+        if (!ownsReaderPosition() || currentDirectory !== request.directory ||
             !ready.session.committed.unchanged(services.currentBaseline(ready.session.location)) ||
             ready.session.issue.value != null ||
             next.archive?.let { file -> file.downloadKey in services.downloads.value ||
@@ -1348,7 +1375,7 @@ internal fun NovelWorkspace(
     LaunchedEffect(readingTarget, turn, pageActive, resumed, turnFocused, readingDirectory) {
         val target = readingTarget ?: return@LaunchedEffect
         if (turn == null) return@LaunchedEffect
-        if (!pageActive || turn.directory !== readingDirectory) {
+        if (!pageActive || !ownsReaderPosition() || turn.directory !== readingDirectory) {
             pendingTurn = null
             if (pageActive && turn.directory !== readingDirectory && resumed)
                 problem = "目录或离线章节已变化，已保留本章，请重新选择。"
@@ -1363,7 +1390,7 @@ internal fun NovelWorkspace(
         val directory = turn.directory
         var nextVolume = target.volumeId
         var fetched: NovelTurnDirectory? = null
-        fun ownsTurn() = reading === target && pendingTurn === turn && ownsBookVisit() &&
+        fun ownsTurn() = reading === target && pendingTurn === turn && ownsBookVisit() && ownsReaderPosition() &&
             currentDirectory === directory && canNavigate && readerWindow.isWindowFocused
         var expectedChapter = turn.retryChapter
         var expectedPoint = turn.displayed
@@ -1420,7 +1447,11 @@ internal fun NovelWorkspace(
         result.onSuccess { landing ->
             val next = landing.next
             val ready = checkNotNull(next.opened)
-            if (ready.warning == null) installTurn(turn, landing, restart = false)
+            val conflict = ready.session.issue.value
+            if (conflict != null) {
+                pendingTurn = null
+                problem = (conflict.refusal ?: "目标进度已变化。") + " 已保留当前章，请在目录核对。"
+            } else if (ready.warning == null) installTurn(turn, landing, restart = false)
             else {
                 val volumeTitle = directory.neighbour(turn.direction)?.title.orEmpty()
                 turn.landing = landing
@@ -1574,22 +1605,59 @@ internal fun NovelWorkspace(
                 }
                 val readerReady by rememberUpdatedState(pageActive && !dialogOpen && lifecycleState.isAtLeast(Lifecycle.State.RESUMED))
                 fun ownsChapter() = readerReady && reading === target && services.library.state.value.restoreEpoch == restoreEpoch
+                val savedLanding = remember(saveIssue, opened.session) {
+                    saveIssue?.landing(opened.session.location, opened.document)
+                }
+                fun useSaved(issue: NovelSaveIssue) {
+                    val saved = savedLanding ?: return
+                    val reviewed = issue.changed ?: return
+                    val session = opened.session
+                    if (!ownsChapter() || session.issue.value !== issue || issue.saving.value || pendingTurn != null) return
+                    val state = services.library.state.value
+                    if (state.readUnavailable || !offlineReader && (requestedVisit !== currentVisit ||
+                            requestedAccount != accountGeneration(target.book.sourceId)) ||
+                        target.archive?.let { file -> state.downloads.none { it === file } } == true) {
+                        showPlatformMessage(browseContext, "版本或来源已变化，请返回目录核对。")
+                        return
+                    }
+                    val latest = services.currentBaseline(session.location)
+                    if (!reviewed.unchanged(latest)) {
+                        session.issue.compareAndSet(issue, session.conflict(latest))
+                        showPlatformMessage(browseContext, "阅读位置再次变化，请重新核对。")
+                        return
+                    }
+                    // Replace the cursor owner as well as the initial list position. The old
+                    // inspector's disposal cannot save, and the new body never requests audio
+                    // or promotes the chosen position merely because the reader stays open.
+                    val fresh = NovelReadingSession(session.location, reviewed, target.book, target.chapter)
+                    val restored = NovelOpenedChapter(opened.document, saved.point.blockIndex, saved.offset, fresh,
+                        allowEntrySave = false)
+                    reading = NovelReadingTarget(target.book, target.volumeId, target.chapter,
+                        NovelEntry(checkpoint = saved.point, observed = reviewed, allowEntrySave = false),
+                        target.origin, restored, target.archive)
+                }
                 key(target, opened.session) { NovelReaderPane(
                     readingClock = remember(services, opened.session) { services.readingClock(opened.session) },
                     bookTitle = target.book.title, chapterTitle = target.chapter.title, document = opened.document,
                     active = readerReady,
                     sourceId = target.book.sourceId,
-                    onChapterRead = if (canComplete) ({
-                        if (ownsChapter()) tracking.completeChapter(target.book.key, target.volumeId, target.chapter.id)
+                    onChapterRead = if (canComplete && saveIssue == null) ({
+                        if (ownsChapter() && opened.session.ownsPosition(services.library.state.value))
+                            tracking.completeChapter(target.book.key, target.volumeId, target.chapter.id)
                     }) else null,
                     position = if (restartChapter) 0 else opened.position,
                     textOffset = if (restartChapter) 0 else opened.offset,
                     allowEntrySave = !restartChapter && opened.allowEntrySave,
-                    saveIssue = opened.session.issue.collectAsState().value,
+                    saveIssue = saveIssue,
+                    onUseSaved = if (savedLanding == null) null else ::useSaved,
+                    ownsPosition = { ownsChapter() && ownsReaderPosition() },
                     // The disposal checkpoint still belongs to the outgoing chapter.
                     onPosition = { block, offset, retry ->
-                        val anchor = NovelTextAnchor.capture(opened.document.blocks.getOrNull(block), offset)
-                        services.saveProgress(opened.session, target.book, target.volumeId, target.chapter, block, anchor, retry)
+                        if (block !in opened.document.blocks.indices || retry != null && !ownsChapter()) false
+                        else {
+                            val anchor = NovelTextAnchor.capture(opened.document.blocks[block], offset)
+                            services.saveProgress(opened.session, target.book, target.volumeId, target.chapter, block, anchor, retry)
+                        }
                     },
                     onBack = { if (ownsChapter()) goBack() }, onDirectory = {
                         if (ownsChapter()) {
@@ -1608,7 +1676,8 @@ internal fun NovelWorkspace(
                         if (it != null) pendingTurn = null
                         bookBack = it
                     },
-                    onPrevious = previous, onNext = next, startListening = target::takeListeningIntent,
+                    onPrevious = previous, onNext = next,
+                    startListening = { target.takeListeningIntent() && ownsChapter() && ownsReaderPosition() },
                     loadingChapterDirection = turn?.direction ?: 0,
                     offlineDirectory = readingDirectory?.offline == true,
                     onDownload = {

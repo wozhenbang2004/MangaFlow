@@ -22,13 +22,24 @@ internal data class GalCloudSaveVersion(
     val name: String, val uploadedAt: Long, val size: Long?, val localKey: String,
 )
 
-internal data class GalCloudSaveListing(val versions: List<GalCloudSaveVersion>, val connection: String)
+// A one-way version identifier and two numbers. Never persist the authenticated
+// connection fingerprint, the ZIP name, a pairing code, server address or user name.
+internal data class GalPendingUpload(val versionKey: String, val startedAt: Long, val bytes: Long)
+
+internal data class GalCloudSaveListing(
+    val versions: List<GalCloudSaveVersion>, val connection: String,
+    val checkedUpload: GalPendingUpload? = null, val matchedUpload: Boolean = false,
+    val partialAccess: Boolean = false,
+)
 
 internal enum class GalCloudPublication { NONE, UNCERTAIN, ACCEPTED }
 
 /** One user action owns a route and configuration revision across dispatcher changes. A
  * terminal receipt survives cancellation between the IO return and the UI continuation. */
-internal class GalCloudTransfer(val revision: Long, val route: DownloadRouteSnapshot) :
+internal class GalCloudTransfer(
+    val revision: Long, val route: DownloadRouteSnapshot,
+    val acknowledged: GalPendingUpload? = null, val review: GalUploadReview? = null,
+) :
     AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<GalCloudTransfer>
     val publication = MutableStateFlow(GalCloudPublication.NONE)
@@ -57,6 +68,7 @@ internal fun galCloudFailure(error: Exception): String {
         "该存档目录还没有文件。" -> "存档目录为空，请先在游戏中保存并退出。"
         "存档目录超过 2 GB，请选择更具体的目录。" -> "存档超过 2 GB，请选择更具体的目录。"
         "无法保存配对码，请检查本机存储空间。" -> "配对保存失败，请检查本机存储空间。"
+        "版本、运行状态或关联存档已变化，请重新核对。" -> "版本、运行状态或关联存档已变化，请重新核对。"
         "游戏版本或存档目录已变化，请重新确认恢复位置。" -> "版本或存档目录已变化，请重新打开作品。"
         "备份内容校验失败，未导入。", "备份内容校验失败，无法导出。" -> "存档校验未通过，已停止传输。"
         "另一个版本正在使用相同或嵌套的存档目录。请等它退出并完成存档。" -> "其他版本正在使用此存档目录，请等它退出并完成存档。"
@@ -135,6 +147,10 @@ internal class GalCloudPairings(context: PlatformContext, game: GalGame) {
 }
 
 internal fun ByteArray.galCloudHex(): String = joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
+
+internal expect suspend fun pendingGalCloudUpload(
+    context: PlatformContext, destination: WebDavBackupConfig, pairing: String,
+): GalPendingUpload?
 
 internal expect suspend fun listGalCloudSaves(context: PlatformContext, pairing: String): GalCloudSaveListing
 

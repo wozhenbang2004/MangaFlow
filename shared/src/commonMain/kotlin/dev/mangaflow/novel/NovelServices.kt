@@ -80,9 +80,13 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     private sealed interface ProgressAction
     private class Save(
         val point: NovelCheckpoint, val session: NovelReadingSession, val retry: NovelSaveIssue?,
-        val release: () -> Unit,
+        private val releaseWrite: () -> Unit,
     ) : ProgressAction {
         val key = point.location
+        fun release() {
+            retry?.saving?.value = false
+            releaseWrite()
+        }
     }
     private class Remove(val target: NovelHistorySelection, val done: CompletableDeferred<Unit>) : ProgressAction
     private class Observe(
@@ -108,17 +112,19 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
                             if (action.retry !== session.issue.value || session.restoreEpoch != library.state.value.restoreEpoch) continue
                             // Use the timestamp shown while this write was pending, including
                             // when a removal for that exact history is already in the channel.
-                            library.saveProgress(action.point, action.retry?.changed ?: session.committed)
-                            session.committed = NovelReadingBaseline(action.point, action.point, session.restoreEpoch)
-                            session.issue.value = null
+                            val expected = action.retry?.changed ?: session.committed
+                            library.saveProgress(action.point, expected)
+                            session.saved(action.point, expected, action.retry)
                             lastSaveIssue.compareAndSet(session, null)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
                             if (action.session.restoreEpoch != library.state.value.restoreEpoch) continue
                             val changed = (failure as? NovelPositionChanged)?.current ?: action.retry?.changed
-                            action.session.issue.value = NovelSaveIssue(changed)
-                            lastSaveIssue.value = action.session
+                            val issue = changed?.let { action.session.conflict(it, storageFailure = failure !is NovelPositionChanged) }
+                                ?: NovelSaveIssue(null)
+                            if (action.session.issue.compareAndSet(action.retry, issue))
+                                lastSaveIssue.value = action.session
                         } finally {
                             pending.update { it - action }
                             action.release()
@@ -129,13 +135,13 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
                         // history row. A deleted/replaced visit can only add to anonymous totals.
                         val session = action.session
                         val snapshot = library.state.value
-                        val recent = session.committed.recent
-                        val owner = session.location.owner.takeIf {
-                            !snapshot.readUnavailable && snapshot.restoreEpoch == session.restoreEpoch &&
-                                session.issue.value == null && recent?.book?.key == it &&
+                        val observed = session.committed
+                        val recent = observed.recent
+                        val location = session.location.takeIf {
+                            !snapshot.readUnavailable && session.ownsPosition(snapshot) && recent?.book?.key == it.owner &&
                                 snapshot.progress.any { point -> point == recent }
                         }
-                        library.readingActivity.add(owner, action.intervals, session.restoreEpoch)
+                        library.readingActivity.add(location, action.intervals, observed)
                     }
                     is Remove -> try {
                         library.removeProgress(action.target)
@@ -176,10 +182,12 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         return if (library.state.value.progress.size <= 256) currentProgress() else null
     }
 
-    // Never overlay an outgoing visit on the freshly restored shelf while the writer drains.
+    // Neither an outgoing visit nor a pending overwrite confirmation may hide a newer
+    // accepted position. Check both markers without scanning any chapter lists here.
     private fun List<Save>.currentFor(stored: NovelLibraryState): List<Save> {
-        if (all { it.session.restoreEpoch == stored.restoreEpoch }) return this
-        return filter { it.session.restoreEpoch == stored.restoreEpoch }
+        fun visible(save: Save) = save.retry?.changed == null && save.session.issue.value === save.retry &&
+            save.session.committed.current(stored, save.key)
+        return if (all(::visible)) this else filter(::visible)
     }
 
     fun currentProgress(): List<NovelCheckpoint> {
@@ -203,7 +211,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
             saves.firstOrNull { it.key.owner == location.owner }?.point
                 ?: stored.progress.firstOrNull { it.book.key == location.owner },
             saves.firstOrNull { it.key == location }?.point ?: stored.baseline(location).chapter,
-            stored.restoreEpoch,
+            stored.restoreEpoch, stored.positionRevisions.recent[location.owner], stored.positionRevisions.chapters[location],
         )
     }
 
@@ -283,18 +291,20 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         session: NovelReadingSession, book: NovelBook, volumeId: String, chapter: NovelChapter,
         position: Int, anchor: NovelTextAnchor?, retry: NovelSaveIssue?,
     ): Boolean {
-        if (session.restoreEpoch != library.state.value.restoreEpoch ||
+        val state = library.state.value
+        if (session.restoreEpoch != state.restoreEpoch ||
             session.location != NovelReadingLocation(book.key, volumeId, chapter.id)) return false
+        if (session.checkAdoption(state)) lastSaveIssue.value = session
         val issue = session.issue.value
-        if (retry !== issue) return false
+        if (retry !== issue || issue?.refusal != null || retry != null && !retry.saving.compareAndSet(false, true)) return false
         val save = Save(NovelCheckpoint(book, volumeId, chapter, position, wallTimeMillis(), anchor),
-            session, retry, library.reservePositionWrite())
+            session, retry, library.reservePositionWrite(session.location))
         pending.update { listOf(save) + it.filterNot { old -> old.session === session } }
         if (positions.trySend(save).isFailure) {
             pending.update { it - save }
             save.release()
-            session.issue.value = NovelSaveIssue(issue?.changed)
-            lastSaveIssue.value = session
+            val failure = issue?.changed?.let { session.conflict(it, storageFailure = true) } ?: NovelSaveIssue(null)
+            if (session.issue.compareAndSet(issue, failure)) lastSaveIssue.value = session
             return false
         }
         return true

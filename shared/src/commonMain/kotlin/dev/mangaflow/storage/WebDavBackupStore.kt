@@ -10,6 +10,7 @@ import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.NetworkResponse
+import dev.mangaflow.net.retryAfterMillis
 import dev.mangaflow.net.Request
 import dev.mangaflow.net.RequestBody
 import dev.mangaflow.platform.PlatformContext
@@ -38,6 +39,13 @@ data class WebDavBackupConfig(
 internal class WebDavTransferSnapshot internal constructor(
     val config: WebDavBackupConfig, internal val password: String, val route: DownloadRouteSnapshot,
     internal val revision: Long,
+)
+
+/** Short-lived confirmation only. Never keep a password, print payloads or persist the server validator. */
+internal class WebDavOverwriteReview(
+    val existing: LibraryBackupInfo, val incoming: LibraryBackupInfo, val selected: Set<ReadingBackupPart>,
+    internal val payload: String, internal val etag: String, internal val revision: Long,
+    internal val route: DownloadRouteSnapshot,
 )
 
 internal data class WebDavCompanionDocument(val payload: String?, val etag: String?) {
@@ -166,11 +174,42 @@ class WebDavBackupStore(private val context: PlatformContext) {
             .joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
     }
 
+    /** Read the exact remote file version and freeze the chosen local snapshot before showing Replace.
+     * A GET here cannot create directories or mark a backup downloaded. */
+    internal suspend fun reviewOverwrite(
+        library: LibraryStore, selected: Set<ReadingBackupPart>, snapshot: WebDavTransferSnapshot,
+    ): WebDavOverwriteReview = withContext(Dispatchers.IO) {
+        val parts = selected.toSet()
+        require(parts.isNotEmpty())
+        checkCompanionConnection(snapshot)
+        val client = transferClient(snapshot.route)
+        try {
+            val url = buildUrl(normalizeEndpoint(snapshot.config.endpoint), normalizeRemotePath(snapshot.config.remotePath))
+            val response = execute(client, requestBuilder(url, snapshot.config to snapshot.password)
+                .get().header("Cache-Control", "no-cache").build(), "读取待替换的备份")
+            if (response.code == 404) throw ReadingBackupFailure("没有同名备份，请关闭覆盖并选择新建上传。")
+            ensureSuccessful(response, "读取待替换的备份")
+            if (response.code != 200 || response.header("Content-Range") != null)
+                throw ReadingBackupFailure("没有取得完整的远端备份，请更改文件名后另存。")
+            val etag = strongETag(response)
+                ?: throw ReadingBackupFailure("服务器未提供可靠的文件版本，请更改文件名后另存。")
+            checkCompanionConnection(snapshot)
+            val existing = library.inspectBackup(response.text())
+            val payload = library.exportBackup(parts)
+            val incoming = library.inspectBackup(payload)
+            if (!incoming.available.containsAll(parts)) throw ReadingBackupFailure("所选项目未能完整导出，请重新检查。")
+            checkCompanionConnection(snapshot)
+            WebDavOverwriteReview(existing, incoming, parts, payload, etag, snapshot.revision, snapshot.route)
+        } finally { client.close() }
+    }
+
     suspend fun upload(payload: String) = upload(payload,
         captureTransfer(DownloadRoutingStore.get(context).snapshot(DownloadCategory.WEBDAV)))
 
     internal suspend fun upload(payload: String, snapshot: WebDavTransferSnapshot,
-        replaceRemote: Boolean = false): Unit = withContext(Dispatchers.IO) {
+        review: WebDavOverwriteReview? = null): Unit = withContext(Dispatchers.IO) {
+        if (review != null && (snapshot.revision != review.revision || snapshot.route != review.route ||
+                payload != review.payload)) throw ReadingBackupFailure("上传内容、连接或线路已变化，请重新对照。")
         val bytes = payload.encodeToByteArray()
         require(bytes.isNotEmpty() && bytes.size <= MAX_BACKUP_BYTES) { "阅读备份为空或超过 8 MiB，已停止上传。" }
         val credentials = snapshot.config to snapshot.password
@@ -181,7 +220,7 @@ class WebDavBackupStore(private val context: PlatformContext) {
             val base = normalizeEndpoint(credentials.first.endpoint)
             val segments = normalizeRemotePath(credentials.first.remotePath)
             checkCompanionConnection(snapshot)
-            segments.dropLast(1).indices.forEach { index ->
+            if (review == null) segments.dropLast(1).indices.forEach { index ->
                 requireRevision(snapshot.revision)
                 val url = buildUrl(base, segments.take(index + 1), collection = true)
                 val response = execute(client, requestBuilder(url, credentials).method("MKCOL", RequestBody(ByteArray(0), null)).build(), "准备 WebDAV 目录")
@@ -190,27 +229,47 @@ class WebDavBackupStore(private val context: PlatformContext) {
             val url = buildUrl(base, segments)
             // An explicit read catches existing files even on servers that ignore conditional PUT.
             requireRevision(snapshot.revision)
-            val head = execute(client, requestBuilder(url, credentials).method("HEAD", null).build(), "核对远端备份")
-            val remote = if (head.code == 405 || head.code == 501 ||
-                (replaceRemote && head.isSuccessful && strongETag(head) == null)) {
+            val head = execute(client, requestBuilder(url, credentials).header("Cache-Control", "no-cache")
+                .method("HEAD", null).build(), "核对远端备份")
+            val remote = if (head.code == 404 || head.code == 405 || head.code == 501 ||
+                (review != null && head.isSuccessful && strongETag(head) == null)) {
                 requireRevision(snapshot.revision)
-                execute(client, requestBuilder(url, credentials).get().build(), "核对远端备份")
+                execute(client, requestBuilder(url, credentials).get().header("Cache-Control", "no-cache").build(), "核对远端备份")
             } else head
             val request = requestBuilder(url, credentials)
                 .method("PUT", RequestBody(bytes, "application/json; charset=utf-8"))
             if (remote.code == 404) {
+                if (review != null) throw ReadingBackupFailure("已对照的远端备份被移除。请重新核对或选择新建。")
                 request.header("If-None-Match", "*")
             } else {
                 ensureSuccessful(remote, "核对远端备份")
-                if (!replaceRemote) throw ReadingBackupFailure("远端已有备份。请更改文件名，或在上传时选择允许覆盖。")
+                if (review == null) throw ReadingBackupFailure("远端已有备份。请更改文件名，或先对照再覆盖。")
                 val etag = strongETag(remote)
                     ?: throw ReadingBackupFailure("服务器未提供可靠的文件版本。请更改远端文件名后另存。")
-                request.header("If-Match", etag)
+                if (etag != review.etag) throw ReadingBackupFailure("另一设备已更改远端备份，请重新对照。")
+                request.header("If-Match", review.etag)
             }
             checkCompanionConnection(snapshot)
-            val response = execute(client, request.build(), "上传阅读备份")
-            if (response.code == 412) throw ReadingBackupFailure("另一设备已更改远端备份，请重新预览后再上传。")
-            ensureSuccessful(response, "上传阅读备份")
+            val response = try {
+                execute(client, request.build(), "上传阅读备份")
+            } catch (failure: ReadingBackupFailure) {
+                // A connection loss after PUT is ambiguous. Never resend the write.
+                null
+            }
+            if (response != null) {
+                if (response.code == 412) throw ReadingBackupFailure("另一设备已更改远端备份，请重新对照。")
+                ensureSuccessful(response, "上传阅读备份")
+            }
+            // A server can acknowledge a write before the file is readable. Report success only
+            // if a fresh GET from the same saved connection returns the entire local snapshot.
+            val confirmed = try {
+                checkCompanionConnection(snapshot)
+                val stored = execute(client, requestBuilder(url, credentials).get()
+                    .header("Cache-Control", "no-cache").build(), "确认已上传的备份")
+                stored.code == 200 && stored.header("Content-Range") == null && stored.bytes.contentEquals(bytes)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { false }
+            if (!confirmed) throw ReadingBackupFailure("上传结果未核实，请预览远端备份后再操作。未重复上传。")
             rememberTransfer(upload = true, snapshot = snapshot)
         } finally { transfer?.close() }
     }
@@ -227,9 +286,11 @@ class WebDavBackupStore(private val context: PlatformContext) {
             transfer = client
             val base = normalizeEndpoint(credentials.first.endpoint)
             val response = execute(client, requestBuilder(buildUrl(base, normalizeRemotePath(credentials.first.remotePath)), credentials)
-                .get().header("Accept", "application/json, text/plain;q=0.8").build(), "下载阅读备份")
+                .get().header("Cache-Control", "no-cache").header("Accept", "application/json, text/plain;q=0.8")
+                .build(), "下载阅读备份")
             ensureSuccessful(response, "下载阅读备份")
-            check(response.bytes.isNotEmpty()) { "远端备份为空。" }
+            if (response.code != 200 || response.header("Content-Range") != null || response.bytes.isEmpty())
+                throw ReadingBackupFailure("远端备份为空或响应不完整，请重新读取。")
             checkCompanionConnection(snapshot)
             val payload = response.text()
             rememberTransfer(upload = false, snapshot = snapshot)
@@ -373,15 +434,19 @@ class WebDavBackupStore(private val context: PlatformContext) {
     }.build()
     private fun ensureSuccessful(response: NetworkResponse, operation: String) {
         if (response.isSuccessful) return
+        val wait = retryAfterMillis(response.header("Retry-After"), serverDate = response.header("Date"))
+            ?.takeIf { it > 0L }?.let { "建议等 ${(it + 999L) / 1000L} 秒后再试。" } ?: "请稍后重试。"
         throw ReadingBackupFailure(when (response.code) {
             301, 302, 303, 307, 308 -> "WebDAV 地址发生重定向，请填写跳转后的最终 HTTPS 地址。"
-            401, 403 -> "WebDAV 账号、密码或目录权限不正确。"
+            401 -> "WebDAV 需要身份验证，请检查账号和密码。"
+            403 -> "WebDAV 拒绝访问（403），请核对这个目录的权限。"
             404 -> "远端还没有阅读备份，或 WebDAV 路径不存在。"
             405 -> "服务器不允许执行 $operation，请检查 WebDAV 目录权限。"
             409 -> "远端目录不存在，且服务器拒绝自动创建。"
             413 -> "服务器拒绝了过大的阅读备份。"
             423 -> "远端备份正被锁定，请稍后重试。"
-            429 -> "WebDAV 请求过于频繁，请稍后重试。"
+            429 -> "WebDAV 请求过于频繁。$wait"
+            503 -> "WebDAV 服务繁忙。$wait"
             507 -> "WebDAV 存储空间不足。"
             else -> "$operation 暂时不可用（HTTP ${response.code}）。"
         })

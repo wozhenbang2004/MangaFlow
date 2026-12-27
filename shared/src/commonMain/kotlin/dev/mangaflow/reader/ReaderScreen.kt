@@ -274,6 +274,7 @@ import dev.mangaflow.storage.DownloadProgress
 import dev.mangaflow.experience.*
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.storage.LibraryStore
+import dev.mangaflow.storage.ChapterProgress
 import dev.mangaflow.storage.PageCollection
 import dev.mangaflow.storage.PrivateChapterKey
 import dev.mangaflow.storage.ReaderPreferences
@@ -528,16 +529,26 @@ fun ReaderScreen(
     val chapterLoadAttempt = remember(manga.id, sourceIdentity,
         retry, initialCollection?.key, initialPageIndex, chapterRead, lostExactDownload) { ReaderLoadAttempt() }
     val latestChapterLoadAttempt by rememberUpdatedState(chapterLoadAttempt)
-    val progressGuard = remember(chapterLoadAttempt, libraryStore) { ReaderProgressGuard(libraryStore, manga, chapter) }
+    // Adopting a checked position rebuilds only the page layout. Keep this exact manifest,
+    // its download owner and the media cache. A new chapter or retry cannot inherit the choice.
+    val adopted = remember(chapterLoadAttempt, libraryStore) { mutableStateOf<ReaderReentry?>(null) }
+    val reentry = adopted.value
+    val progressGuard = remember(chapterLoadAttempt, libraryStore, reentry) {
+        ReaderProgressGuard(libraryStore, manga, chapter).also {
+            if (reentry != null) it.begin(reentry.checkpoint, reentry = true)
+        }
+    }
     SideEffect { progressGuard.refreshMetadata(manga, chapter) }
     var chapterLoadStage by remember(chapterLoadAttempt) { mutableStateOf("检查本机章节") }
     var chapterSlowLoading by remember(chapterLoadAttempt) { mutableStateOf(false) }
     var chapterWaitClock by remember(chapterLoadAttempt) { mutableStateOf<TimeMark?>(null) }
     DisposableEffect(chapterLoadAttempt) { onDispose { chapterLoadAttempt.active = false } }
-    var pageIndex by remember(manifestOwner) { mutableIntStateOf(0) }
+    var pageIndex by remember(manifestOwner, reentry) { mutableIntStateOf(reentry?.position?.pageIndex ?: 0) }
     // Pixel offsets are a resume cursor, not UI state. Publishing every scroll delta
     // here used to recompose ReaderScreen and ChapterPages for every animation frame.
-    val cursor = remember(manifestOwner) { ReaderCursor() }
+    val cursor = remember(manifestOwner, reentry) {
+        ReaderCursor().also { if (reentry != null) it.restore(reentry.position, preferences, collection = false) }
+    }
     var targetLocation by remember(manga.id, sourceIdentity) { mutableStateOf<ReaderReturnLocation?>(null) }
     var pendingReadingJump by remember(manga.id, sourceIdentity) { mutableStateOf<ReaderPendingJump?>(null) }
     val targetPage = targetLocation?.pageIndex
@@ -593,7 +604,7 @@ fun ReaderScreen(
     var manualSingles by remember(manga.id, chapterId, presentedCollection?.key) {
         mutableStateOf(presentedCollection?.singlePages ?: libraryStore.spreadSinglesFor(manga.id, chapterId))
     }
-    var atChapterEnd by remember(manifestOwner, preferences.mode == ReadingMode.VERTICAL, preferences.doublePage, preferences.coverAlone, manualSingles,
+    var atChapterEnd by remember(manifestOwner, reentry, preferences.mode == ReadingMode.VERTICAL, preferences.doublePage, preferences.coverAlone, manualSingles,
         preferences.panelLayoutKey) {
         mutableStateOf(false)
     }
@@ -636,8 +647,8 @@ fun ReaderScreen(
     }
     var progressInteracting by remember(chapterId) { mutableStateOf(false) }
     val dimPreview = remember { mutableStateOf<Float?>(null) }
-    var imageVisible by remember(manifestOwner) { mutableStateOf(false) }
-    var recentConfirmed by remember(manga.id, manifestOwner) { mutableStateOf(false) }
+    var imageVisible by remember(manifestOwner, reentry) { mutableStateOf(false) }
+    var recentConfirmed by remember(manga.id, manifestOwner, reentry) { mutableStateOf(false) }
     var chapterVisibilityReported by remember(manga.id, manifestOwner) { mutableStateOf(false) }
     var leavingReader by remember { mutableStateOf(false) }
     val nextChapter = siblings.getOrNull(chapterIndex + 1).takeIf { chapterIndex >= 0 }
@@ -753,7 +764,7 @@ fun ReaderScreen(
         mutableStateOf(if (localImport || chapterRead != null) emptyMap() else
             repository.imageHeaders(chapterSourceMangaId(manga.id, chapter), chapterId).toMap())
     }
-    val modeHandoff = remember(manga.id, sourceIdentity, pages, headers) { ReaderModeHandoff(pages, headers) }
+    val modeHandoff = remember(manga.id, sourceIdentity, pages, headers, reentry) { ReaderModeHandoff(pages, headers) }
     val isolatedPanelLayout = if (preferences.panelEngine == PanelEngine.OFF) null else
         listOf(preferences.mode, preferences.panelLayoutKey, preferences.doublePage, preferences.coverAlone)
     val preparationTracker = remember(sourceIdentity, pages, headers) { ReaderPreparationTracker(chapter.sourceId, pages.size) }
@@ -1412,15 +1423,8 @@ fun ReaderScreen(
             // A retry, source switch or timeout can supersede a suspended progress read.
             // Install the complete cursor only after the owning attempt has been rechecked.
             pageIndex = loadedPage
-            cursor.stripManifest = null
-            cursor.scrollOffset = savedLocation?.scrollOffset ?: 0
-            cursor.viewportWidth = if (cursor.scrollOffset > 0) savedLocation?.scrollViewportWidth ?: 0 else 0
-            cursor.panelIndex = savedLocation?.takeIf { it.panelLayout == preferences.panelLayoutKey }
-                ?.panelIndex?.coerceAtLeast(0) ?: 0
+            cursor.restore(savedLocation, preferences, collection = presentedCollection != null)
             if (collection != null) collectionPositionApplied = true
-            cursor.spreadResume = savedLocation?.takeIf { presentedCollection == null && it.pageCount > 0 && it.scrollOffset == 0 &&
-                preferences.mode != ReadingMode.VERTICAL && preferences.doublePage &&
-                preferences.panelEngine == PanelEngine.OFF }?.let { ReaderSpreadResume(it.pageIndex) }
             pages = loaded
             recentPending = false
             if (sourcePage != null) sourcePagePending = false
@@ -1719,7 +1723,7 @@ fun ReaderScreen(
                         error = "已停止等待"; loading = false
                     },
                 )
-                pages.isNotEmpty() -> key(chapterId, sourceIdentity, isolatedPanelLayout,
+                pages.isNotEmpty() -> key(chapterId, sourceIdentity, isolatedPanelLayout, reentry,
                     manualSingles.takeIf { preferences.panelEngine != PanelEngine.OFF }) {
                     if (preferences.panelEngine != PanelEngine.OFF) SideEffect { cursor.spreadResume?.retire() }
                     preparationViewport = if (preferences.panelEngine != PanelEngine.OFF) GuidedPanelReader(
@@ -2619,6 +2623,14 @@ fun ReaderScreen(
         backdrop = readerBackdrop,
         current = { chapterLoadAttempt === latestChapterLoadAttempt && chapterLoadAttempt.acceptsResult &&
             !leavingReader && chapterId == chapter.id && !chapterChangeRequested },
+        openPageCount = if (presentedCollection == null && !lostExactDownload && !sourceLoading &&
+            targetLocation == null && pendingReadingJump == null) chapterPageCount else 0,
+        onReenter = { destination ->
+            returnLocation = null
+            adopted.value = destination
+            actionReceipt = ReaderCommandReceipt(ReaderCommandKind.POSITION,
+                "已跳到保存的第 ${destination.position.pageIndex + 1} 页")
+        },
     )
     EnhancementCenterPanel(
         visible = showEnhancement, backdrop = readerBackdrop, initialContent = enhancementContent,
@@ -3863,6 +3875,16 @@ private data class ReaderSourceRetrySlot(
 private class ReaderCursor(var scrollOffset: Int = 0, var panelIndex: Int = 0, var viewportWidth: Int = 0) {
     var stripManifest: List<Page>? = null
     var spreadResume: ReaderSpreadResume? = null
+    fun restore(position: ChapterProgress?, preferences: ReaderPreferences, collection: Boolean) {
+        stripManifest = null
+        scrollOffset = position?.scrollOffset ?: 0
+        viewportWidth = if (scrollOffset > 0) position?.scrollViewportWidth ?: 0 else 0
+        panelIndex = position?.takeIf { it.panelLayout == preferences.panelLayoutKey }
+            ?.panelIndex?.coerceAtLeast(0) ?: 0
+        spreadResume = position?.takeIf { !collection && it.pageCount > 0 && it.scrollOffset == 0 &&
+            preferences.mode != ReadingMode.VERTICAL && preferences.doublePage &&
+            preferences.panelEngine == PanelEngine.OFF }?.let { ReaderSpreadResume(it.pageIndex) }
+    }
     fun location(pageIndex: Int) = ReaderReturnLocation(pageIndex, scrollOffset, viewportWidth)
 }
 

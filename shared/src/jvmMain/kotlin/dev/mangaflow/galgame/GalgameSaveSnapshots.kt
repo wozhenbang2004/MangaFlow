@@ -178,6 +178,11 @@ internal class GalSaveCopyLimit(compare: Boolean = false) {
         check(reviewedContents() == review.current) { "当前存档与预览不一致，未执行替换。请退出游戏并重新核对。" }
     }
 
+    fun verifyUpload(expected: GalSaveContents?) {
+        if (expected != null && reviewedContents() != expected)
+            throw GalCloudRequestFailure("存档内容与上传预览不一致，未上传。请退出游戏并重新核对。")
+    }
+
     fun verifySelected(backup: GalSaveBackup, review: GalRestoreReview) {
         check(matches(backup) && reviewedContents() == review.selected) { "备份内容已变化，未更改当前存档，请重新核对。" }
     }

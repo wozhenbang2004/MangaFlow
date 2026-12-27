@@ -130,8 +130,10 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -390,6 +392,8 @@ internal fun NovelReaderPane(
     active: Boolean = true,
     onOpenEditions: (() -> Unit)? = null,
     readingClock: NovelReadingClock? = null,
+    onUseSaved: ((NovelSaveIssue) -> Unit)? = null,
+    ownsPosition: () -> Boolean = { true },
 ) {
     val context = LocalMangaContext.current
     val settings = remember(context) { MangaApplicationServices.get(context).novelReadingAppearance }
@@ -401,7 +405,7 @@ internal fun NovelReaderPane(
             settings.appearance, settings.saveFailed,
             settings::update, onPosition, onBack, onDirectory, onPrevious, onNext, startListening, onDownload,
             bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead, loadingChapterDirection,
-            offlineDirectory, onLayerBackChange, active, onOpenEditions, readingClock)
+            offlineDirectory, onLayerBackChange, active, onOpenEditions, readingClock, onUseSaved, ownsPosition)
     }
 }
 
@@ -436,6 +440,8 @@ private fun NovelChapterReadingSurface(
     active: Boolean,
     onOpenEditions: (() -> Unit)?,
     readingClock: NovelReadingClock?,
+    onUseSaved: ((NovelSaveIssue) -> Unit)?,
+    ownsPosition: () -> Boolean,
 ) {
     val colors = MaterialTheme.colorScheme
     val paper = novelPaper(appearance.theme)
@@ -498,6 +504,16 @@ private fun NovelChapterReadingSurface(
         }
     }
     var inspector by remember { mutableStateOf<NovelInspector?>(null) }
+    // A queued confirmation is not yet a successful save. Keep its review visible
+    // through disk errors and newer handoffs, without closing a different inspector.
+    var savingIssue by remember { mutableStateOf<NovelSaveIssue?>(null) }
+    LaunchedEffect(inspector, saveIssue, savingIssue) {
+        val requested = savingIssue ?: return@LaunchedEffect
+        if (inspector != NovelInspector.SAVE || requested !== saveIssue) {
+            savingIssue = null
+            if (inspector == NovelInspector.SAVE && saveIssue == null) inspector = null
+        }
+    }
     // Keep the content mounted while the shared desktop and dialog surfaces close.
     var lastInspector by remember { mutableStateOf(NovelInspector.SETTINGS) }
     var findFocusRequest by remember { mutableIntStateOf(0) }
@@ -592,14 +608,21 @@ private fun NovelChapterReadingSurface(
     val canNarrate = speech.playing || readingBlock <= lastSpokenBlock
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateAsState()
-    val speechAvailable = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+    val positionChanged = saveIssue?.changed != null
+    LaunchedEffect(positionChanged) {
+        if (positionChanged) {
+            speech.pause()
+            speech.dismissEnd()
+        }
+    }
+    val speechAvailable = active && !positionChanged && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
         (windowFocused || toolsExpanded || toolsPresent || returningFocus) && !seeking && !turning &&
         inspector == null && selectedImage == null && pendingJump == null && railInput == null
     readingClock?.Observe(active && windowFocused && !turning && selectedImage == null && inspector == null && !toolsExpanded &&
         !toolsPresent && !seeking && pendingJump == null)
     speech.Bind(imageContext, document, speechAvailable, scrollRevision,
         onNarration = { readingClock?.narration(it) },
-        owns = { revision -> active && revision == scrollRevision && inspector == null && selectedImage == null &&
+        owns = { revision -> active && ownsPosition() && revision == scrollRevision && inspector == null && selectedImage == null &&
             pendingJump == null && !seeking && !turning && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
             (window.isWindowFocused || toolsExpanded || toolsPresent || returningFocus) }) { index, offset ->
         if (readingBlock != index) {
@@ -906,6 +929,7 @@ private fun NovelChapterReadingSurface(
         }
     }
     fun saveAtExit() {
+        if (saveIssue != null) return
         if (list.layoutInfo.visibleItemsInfo.isNotEmpty()) railInput?.let(::recordRailMove)
         cursor.report(reportPosition)
     }
@@ -943,6 +967,10 @@ private fun NovelChapterReadingSurface(
     fun advance(listen: Boolean) {
         val next = onNext ?: return
         if (!canTurn || !window.isWindowFocused || listen && (!speechEnded || !next.canListen || saveIssue != null)) return
+        if (!ownsPosition()) {
+            if (positionChanged) showInspector(NovelInspector.SAVE)
+            return
+        }
         leave {
             if (!listen && !cursor.reviewing) completeChapter()
             next.open(listen)
@@ -956,9 +984,11 @@ private fun NovelChapterReadingSurface(
             NovelInspector.SAVE -> NovelSavePanel(saveIssue, chapterTitle, readingBlock, cursor.offset,
                 (document.blocks.getOrNull(readingBlock) as? NovelBlock.Text)?.text?.length ?: 0,
                 onRetry = { issue ->
-                    if (active && inspector == NovelInspector.SAVE && issue === saveIssue) {
-                        cursor.report(reportPosition, retry = issue)
-                        inspector = null
+                    if (active && inspector == NovelInspector.SAVE && issue === saveIssue &&
+                        cursor.report(reportPosition, retry = issue)) savingIssue = issue
+                }, onUseSaved = onUseSaved?.let { restore ->
+                    { issue: NovelSaveIssue ->
+                        if (active && inspector == NovelInspector.SAVE && issue === saveIssue) restore(issue)
                     }
                 }, onDirectory = { if (active && inspector == NovelInspector.SAVE) leave(onDirectory) },
                 onClose = { inspector = null })
@@ -1265,6 +1295,7 @@ private fun NovelChapterReadingSurface(
                                 if (index == lastIndex) NovelChapterEnd(
                                     ink, offlineDirectory, loadingChapterDirection != 0, onDirectory = { leave(onDirectory) },
                                     destination = onNext, onNext = if (onNext == null) null else ({ advance(false) }),
+                                    onReview = if (positionChanged) ({ showInspector(NovelInspector.SAVE) }) else null,
                                     onRecord = if (onChapterRead != null && onNext == null && !completed && atChapterEnd && !cursor.reviewing)
                                         ({ if (active && !seeking) completeChapter() }) else null,
                                 )
@@ -1338,6 +1369,7 @@ private fun NovelChapterReadingSurface(
                                     else -> bookTitle
                                 }
                                 Text(if (offlineDirectory && !turning && !seeking) "离线目录 · $runningTitle" else runningTitle,
+                                    modifier = if (saveIssue == null) Modifier else Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                     color = if (saveIssue != null) colors.error else colors.onSurfaceVariant,
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1531,8 +1563,9 @@ private fun NovelChapterReadingSurface(
                                             NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
                                                 if (loadingChapterDirection < 0) "正在读取上一章"
                                                 else onPrevious?.let { "上一章 · " + it.description } ?: "上一章",
-                                                actionsEnabled && !turning && onPrevious != null, busy = loadingChapterDirection < 0) {
-                                                onPrevious?.let { previous -> if (canTurn) leave { previous.open(false) } }
+                                                actionsEnabled && !turning && !positionChanged && onPrevious != null,
+                                                busy = loadingChapterDirection < 0) {
+                                                onPrevious?.let { previous -> if (canTurn && ownsPosition()) leave { previous.open(false) } }
                                             }
                                             NovelReaderAction(Icons.AutoMirrored.Outlined.MenuBook, "章节目录", actionsEnabled) { leave(onDirectory) }
                                             if (!tiny && canDownload) NovelReaderAction(Icons.Outlined.FileDownload, "下载本章", actionsEnabled, onClick = onDownload)
@@ -1540,7 +1573,8 @@ private fun NovelChapterReadingSurface(
                                                 NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                                                     if (loadingChapterDirection > 0) "正在读取下一章"
                                                     else onNext?.let { "下一章 · " + it.description } ?: "下一章",
-                                                    actionsEnabled && !turning && onNext != null, busy = loadingChapterDirection > 0) {
+                                                    actionsEnabled && !turning && !positionChanged && onNext != null,
+                                                    busy = loadingChapterDirection > 0) {
                                                     advance(false)
                                                 }
                                             } else if (onChapterRead != null && atChapterEnd && !cursor.reviewing) {
@@ -1617,6 +1651,7 @@ private fun NovelSpeechNext(
 private fun NovelChapterEnd(
     ink: Color, offline: Boolean, busy: Boolean, onDirectory: () -> Unit,
     destination: NovelAdjacentChapter?, onNext: (() -> Unit)?, onRecord: (() -> Unit)?,
+    onReview: (() -> Unit)?,
 ) {
     Column(Modifier.fillMaxWidth().padding(top = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Spacer(Modifier.fillMaxWidth().height(1.dp).background(ink.copy(alpha = .14f)))
@@ -1636,20 +1671,22 @@ private fun NovelChapterEnd(
                     Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(18.dp), tint = ink)
                     Text("目录", Modifier.padding(start = 6.dp), color = ink, maxLines = 1)
                 }
-                val action = onNext ?: onRecord
+                val action = onReview ?: onNext ?: onRecord
                 if (action != null) MotionButton(onClick = action, enabled = !busy,
                     modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp),
                     contentPadding = PaddingValues(horizontal = if (compact) 10.dp else 16.dp, vertical = 8.dp)) {
                     val label = when {
                         busy -> "读取中"
+                        onReview != null -> "核对进度"
                         onNext == null -> "记录读完"
                         offline -> "下一章 · 离线"
                         else -> "下一章"
                     }
-                    Text(if (compact && offline && !busy && onNext != null) "下一章" else label,
+                    Text(if (compact && offline && !busy && onReview == null && onNext != null) "下一章" else label,
                         Modifier.weight(1f, fill = false).semantics { contentDescription = label },
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (onNext != null && !compact) Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(20.dp))
+                    if (onReview == null && onNext != null && !compact)
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(20.dp))
                 } else Text("本章完", color = ink.copy(alpha = .72f), style = MaterialTheme.typography.labelMedium)
             }
         }

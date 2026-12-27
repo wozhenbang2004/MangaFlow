@@ -45,6 +45,9 @@ internal data class AnimeUndo(
 
 internal data class AnimeBackupCounts(val entries: Int, val summary: String)
 
+/** Created while sampling a player, before its coroutine can wait behind another write. */
+internal class AnimePlaybackWrite(val epoch: Long, val handoff: Long, val order: Long)
+
 private fun AnimeLibraryState.backupCounts(): AnimeBackupCounts {
     val watched = mutableSetOf<String>()
     var followed = 0
@@ -88,6 +91,8 @@ internal data class AnimeLibraryState(
     val clearedEpisodes: Map<Pair<String, String>, Long> = emptyMap(),
     /** Process-local only. Sync can replace this episode or the work's recent pointer during playback. */
     val handoffVersions: Map<Pair<String, String>, Long> = emptyMap(),
+    /** A peer may change the watched flag or drive file without changing the playhead. */
+    val handoffChanges: Map<Pair<String, String>, Pair<Long, AnimeHandoffChange>> = emptyMap(),
 ) {
     fun handoffVersion(subjectId: String, episodeId: String): Long =
         if (handoffVersions.isEmpty()) 0L else
@@ -152,6 +157,10 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
     private val lanRevision = atomic(0L)
     private val mutableLanRevision = MutableStateFlow(0L)
     val lanReadingRevision = mutableLanRevision.asStateFlow()
+    private val observationOrder = atomic(0L)
+    // Only the writer reads or advances these counters. Empty episode = the work's
+    // recent pointer, which is independent of each episode's last good position.
+    private val committedObservations = mutableMapOf<Pair<String, String>, Long>()
 
     init {
         scope.launch {
@@ -241,6 +250,16 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         subject: AnimeSubject,
         progress: AnimeWatchProgress,
         isCurrent: () -> Boolean,
+    ): Boolean = checkpoint(subject, progress, null, isCurrent)
+
+    internal fun observePlayback(epoch: Long, handoff: Long) =
+        AnimePlaybackWrite(epoch, handoff, observationOrder.incrementAndGet())
+
+    internal suspend fun checkpoint(
+        subject: AnimeSubject,
+        progress: AnimeWatchProgress,
+        observed: AnimePlaybackWrite?,
+        isCurrent: () -> Boolean,
     ): Boolean {
         awaitLoaded()
         if (state.value.readUnavailable) return false
@@ -250,6 +269,11 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             if (!isCurrent()) return@withLock false
             val before = mutableState.value
             val key = subject.id to progress.episodeId
+            val recentKey = subject.id to ""
+            if (progress.episodeId.isBlank() || before.readUnavailable) return@withLock false
+            if (observed != null && (observed.epoch != before.restoreEpoch ||
+                    observed.handoff != before.handoffVersion(subject.id, progress.episodeId) ||
+                    observed.order <= (committedObservations[key] ?: 0L))) return@withLock false
             if (progress.updatedAt <= (before.clearedHistoryAt[subject.id] ?: -1L) ||
                 progress.updatedAt <= (before.clearedEpisodes[key] ?: -1L)) return@withLock false
             val entry = before.entries[subject.id] ?: AnimeLibraryEntry(subject)
@@ -261,20 +285,29 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                 val owners = before.legacyProgressOwners
                 if (progress.episodeId in owners && owners[progress.episodeId] != subject.id) return@withLock false
             }
-            if (previous != null && previous.updatedAt > progress.updatedAt) return@withLock false
+            if (observed == null && previous != null && previous.updatedAt > progress.updatedAt) return@withLock false
             val completed = entry.completedEpisodeIds + if (progress.completed) setOf(progress.episodeId) else emptySet()
-            val resume = entry.resume?.takeIf {
-                it.updatedAt > progress.updatedAt || it.updatedAt == progress.updatedAt && it.episodeId != progress.episodeId
-            } ?: progress
+            // Peer clocks can run ahead. Once the user has accepted the exact handoff,
+            // use local observation order, never a synthetic future wall time. A late
+            // final flush for the previous episode can save its own slot only.
+            val promote = if (observed != null) observed.order > (committedObservations[recentKey] ?: 0L)
+                else entry.resume?.let { it.updatedAt < progress.updatedAt ||
+                    it.updatedAt == progress.updatedAt && it.episodeId == progress.episodeId } != false
             val changed = entry.copy(
                 subject = if (entry.updatedAt > progress.updatedAt) entry.subject else subject,
-                resume = resume, completedEpisodeIds = completed,
+                resume = if (promote) progress else entry.resume, completedEpisodeIds = completed,
                 updatedAt = maxOf(entry.updatedAt, progress.updatedAt),
                 revision = entry.revision + if (completed != entry.completedEpisodeIds) 1L else 0L,
             )
-            persist(before.copy(entries = before.entries + (subject.id to changed),
-                progress = before.progress + (progress.episodeId to progress),
-                clearedEpisodes = if (key in before.clearedEpisodes) before.clearedEpisodes - key else before.clearedEpisodes))
+            withContext(NonCancellable) {
+                persist(before.copy(entries = before.entries + (subject.id to changed),
+                    progress = before.progress + (progress.episodeId to progress),
+                    clearedEpisodes = if (key in before.clearedEpisodes) before.clearedEpisodes - key else before.clearedEpisodes))
+                if (observed != null) {
+                    committedObservations[key] = observed.order
+                    if (promote) committedObservations[recentKey] = observed.order
+                }
+            }
             true
         }
     }
@@ -328,7 +361,15 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         else before
     }
 
-    suspend fun confirmCloudMapping(subject: AnimeSubject, episodeId: String, portableKey: String) = update { before ->
+    suspend fun confirmCloudMapping(subject: AnimeSubject, episodeId: String, portableKey: String) =
+        confirmCloudMapping(subject, episodeId, portableKey, null)
+
+    internal suspend fun confirmCloudMapping(subject: AnimeSubject, episodeId: String, portableKey: String,
+        selected: AnimeDriveSelection?) = update { before ->
+        if (selected != null) {
+            require(selected.episode.subjectId == subject.id && selected.episode.id == episodeId)
+            selected.checkCurrent(before, assigning = portableKey)
+        }
         require(episodeId.isNotBlank() && portableKey.matches(Regex("[a-f0-9]{64}")))
         if (subject.canonicalDoubanId() != null) require(catalogueEpisodeKey(subject, episodeId))
         val old = before.confirmedCloudMappings[subject.id].orEmpty()
@@ -351,11 +392,44 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         return writer.withLock {
             if (lanRevision.value != snapshot.revision) return@withLock false
             val before = mutableState.value
-            val after = projectAnimeReading(before, snapshot, books, projection)
+            val after = projectAnimeReading(before, snapshot, books, projection).protectEpisodeEdits(before)
             check(current()) { "同步范围或设备授权已改变。" }
             if (before != after || lanLedger != ledger) persist(after, ledger, notifyLan = false)
             true
         }
+    }
+
+    /** POSITION and RECENT already have their own versions. A late END from an old
+     * player must not restore a watched mark the user just removed on another device.
+     * Likewise keep a changed file assignment separate from the old file's timeline. */
+    private fun AnimeLibraryState.protectEpisodeEdits(before: AnimeLibraryState): AnimeLibraryState {
+        if (this === before) return this
+        val edits = mutableMapOf<Pair<String, String>, AnimeHandoffChange>()
+        for ((id, entry) in entries) {
+            val original = before.entries[id]
+            if (entry === original) continue
+            val watched = entry.completedEpisodeIds
+            val oldWatched = original?.completedEpisodeIds.orEmpty()
+            if (watched != oldWatched) {
+                for (episode in watched - oldWatched) edits[id to episode] = AnimeHandoffChange.WATCHED
+                for (episode in oldWatched - watched) edits[id to episode] = AnimeHandoffChange.UNWATCHED
+            }
+            val files = confirmedCloudMappings[id].orEmpty()
+            val oldFiles = before.confirmedCloudMappings[id].orEmpty()
+            if (files != oldFiles) for (episode in files.keys + oldFiles.keys) {
+                if (files[episode] != oldFiles[episode]) edits[id to episode] = AnimeHandoffChange.DRIVE_FILE
+            }
+        }
+        if (edits.isEmpty()) return this
+        val versions = handoffVersions.toMutableMap()
+        val changes = handoffChanges.toMutableMap()
+        for ((key, change) in edits) {
+            val version = handoffVersion(key.first, key.second)
+            if (version != before.handoffVersion(key.first, key.second)) continue
+            versions[key] = (versions[key] ?: 0L) + 1L
+            changes[key] = (version + 1L) to change
+        }
+        return copy(handoffVersions = versions, handoffChanges = changes)
     }
 
     suspend fun updateSettings(change: (AnimePlaybackSettings) -> AnimePlaybackSettings) =
@@ -500,6 +574,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                     settings = if (snapshot.isNull("settings")) local.settings else validated.settings,
                     cloudPreference = if (snapshot.isNull("cloudPreference")) local.cloudPreference
                         else validated.cloudPreference.copy(accountId = local.cloudPreference.accountId)))
+                committedObservations.clear()
                 readFailure = null
             }
         }

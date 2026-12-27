@@ -62,14 +62,17 @@ internal actual suspend fun galManagedFiles(context: PlatformContext, visibleGam
 internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory =
     withContext(Dispatchers.IO) { androidGalSnapshots(context, gameId).list() }
 
+internal actual suspend fun readGalSaveContents(context: PlatformContext, game: GalGame): GalSaveContents =
+    withContext(Dispatchers.IO) { androidGalSaveFolder(context, game).copyTo(null).reviewedContents() }
+
 internal actual suspend fun createGalSaveBackup(
-    context: PlatformContext, game: GalGame, processExitCode: Int?,
+    context: PlatformContext, game: GalGame, processExitCode: Int?, reviewed: GalSaveContents?,
 ): GalSaveBackup =
     withContext(Dispatchers.IO) {
         val folder = androidGalSaveFolder(context, game)
         androidGalSnapshots(context, game.id).create(preRestore = false, edition = game.saveEdition(),
             localBinding = game.saveBinding()) { destination ->
-            folder.copyTo(destination)
+            folder.copyTo(destination).also { it.verifyUpload(reviewed) }
         }
     }
 
@@ -97,10 +100,14 @@ internal actual suspend fun restoreGalSaveBackup(
     check(original.none { it.name.startsWith(AndroidRestorePrefix) }) { "检测到未完成的恢复，请先保留现场并核对「恢复前」备份。" }
     check(original.all { it.canMove }) { "此目录不支持安全替换。可备份，请在文件管理器中选择其他存档目录以恢复。" }
     folder.replaceFrom(payload, backup, original, review) { pendingId ->
-        snapshots.create(preRestore = true, edition = game.saveEdition(),
+        val protection = snapshots.create(preRestore = true, edition = game.saveEdition(),
             localBinding = game.saveBinding()) { destination ->
             folder.copyTo(destination, pendingId).also { it.verifyCurrent(review) }
         }
+        val (record, saved) = snapshots.payload(protection.id)
+        check(record == protection) { "无法确认「恢复前」备份，当前存档未改动。" }
+        folder.checkProtection(saved, review)
+        protection
     }
 }
 
@@ -171,8 +178,14 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
         return selected.compareWith(copyTo(null, compare = true))
     }
 
+    suspend fun checkProtection(payload: Path, review: GalRestoreReview) {
+        val actual = GalSaveCopyLimit()
+        copyFrom(payload, null, actual, 0)
+        check(actual.reviewedContents() == review.current) { "「恢复前」备份校验失败，当前存档未改动。" }
+    }
+
     suspend fun copyTo(
-        destination: Path?, pendingId: String? = null, from: Uri = root, compare: Boolean = false,
+        destination: Path?, pendingId: String? = null, from: Uri = root, compare: Boolean = false, priorId: String? = null,
     ): GalSaveCopyLimit {
         val limit = GalSaveCopyLimit(compare)
         val seen = hashSetOf(DocumentsContract.getDocumentId(from))
@@ -180,7 +193,8 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
             check(depth <= 40) { "存档子目录层级过深。" }
             for (entry in children(parent)) {
                 currentCoroutineContext().ensureActive()
-                if (depth == 0 && entry.id == pendingId && entry.directory && entry.name.startsWith(AndroidRestorePrefix)) continue
+                if (depth == 0 && (entry.id == pendingId || entry.id == priorId) && entry.directory &&
+                    entry.name.startsWith(AndroidRestorePrefix)) continue
                 limit.visit()
                 check(seen.add(entry.id) && safeGalSaveName(entry.name) &&
                     !entry.name.startsWith(AndroidRestorePrefix)
@@ -241,7 +255,6 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
                     val installed = children(root).filterNot { it.id in scratch }
                     check(installed.size == desired.size && installed.map { it.name to it.directory }.toSet() ==
                         desired.map { it.name to it.directory }.toSet()) { "恢复后存档清单不一致。" }
-                    preserveStaging = false
                 } catch (failure: Exception) {
                     val rollback = runCatching {
                         movedNew.asReversed().forEach { move(it, root, pending) }
@@ -254,9 +267,31 @@ private class AndroidGalSaveFolder(private val resolver: ContentResolver, privat
                         preserveStaging = true
                         throw IOException("恢复未完成。原存档备份和所选目录内的恢复临时文件已保留。", failure)
                     }
+                    // A provider may have copied instead of renamed a document. Do
+                    // not delete the staged copy if an external writer changed it.
+                    val stagingIntact = movedNew.isEmpty() || runCatching {
+                        copyTo(null, from = pending).reviewedContents() == review.selected
+                    }.getOrDefault(false)
+                    if (!stagingIntact)
+                        throw IOException("原存档已放回，恢复文件在移动时发生变化。请保留临时目录并核对。", failure)
                     preserveStaging = false
                     throw IOException("无法替换存档。原始存档已放回，请退出游戏后重试。", failure)
                 }
+            }
+            // The move finished. Only remove the previous tree after independently
+            // checking the actual provider output. On cancellation or a racing write
+            // keep both trees, never replace the new live files a second time.
+            try {
+                val current = copyTo(null, pendingId = DocumentsContract.getDocumentId(pending),
+                    priorId = DocumentsContract.getDocumentId(prior))
+                check(current.reviewedContents() == review.selected && children(pending).isEmpty())
+                // An open file descriptor can still refer to a moved original.
+                check(copyTo(null, from = prior).reviewedContents() == review.current)
+                preserveStaging = false
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                throw IOException("存档已替换，但最终校验未通过。原目录与「恢复前」备份已保留，请先核对。", failure)
             }
             return protection
         } finally {
