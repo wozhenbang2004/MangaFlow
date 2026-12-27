@@ -36,19 +36,18 @@ private enum class AgendaMode { BROWSE, PICK, SOURCES }
 
 @Composable
 internal fun AgendaPanel(
-    model: MangaViewModel, entries: List<TodayEntry>, loading: Boolean, wide: Boolean,
-    onOpen: (TodayEntry, Boolean) -> Unit,
+    model: MangaViewModel, entries: List<TodayEntry>, loading: Boolean, wide: Boolean, agenda: TodayAgenda,
+    onOpen: (AgendaEvent) -> Unit,
 ) {
     val context = LocalMangaContext.current
-    val plan = rememberAgendaPlan()
-    val parts = rememberAgendaParts(model, entries)
+    val plan = agenda.plan
+    val parts = agenda.parts
     val ready = !loading && plan.ready
-    val visible = remember(entries) { entries.filter { it.eligible }.associateBy { it.key } }
-    val events = remember(parts.values.map { it.events }, plan.plans, visible) {
-        agendaEvents(parts, plan.plans, visible)
-    }
-    val today = localToday()
-    var date by remember { mutableStateOf(today) }
+    val visible = agenda.visible
+    val events = agenda.events
+    val today = agenda.today
+    var selectedDate by remember { mutableStateOf<LocalDate?>(null) }
+    val date = selectedDate ?: today
     var month by remember { mutableStateOf(false) }
     var mode by remember { mutableStateOf(AgendaMode.BROWSE) }
     var query by remember { mutableStateOf("") }
@@ -84,8 +83,7 @@ internal fun AgendaPanel(
     }
     val canAdd = date >= today && date <= today.plusDays(366)
     val action: (AgendaEvent) -> Unit = { row ->
-        val item = visible[row.owner]
-        if (item != null && accepts()) onOpen(item, row.opensProgress)
+        if (accepts()) onOpen(row)
     }
     val cancel: (AgendaEvent) -> Unit = { row ->
         if (plan.plans[row.owner] == row.day && accepts()) scope.launch { plan.change(row.owner, null) }
@@ -112,7 +110,7 @@ internal fun AgendaPanel(
                     }, Modifier.weight(1f).semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     if (mode == AgendaMode.BROWSE) {
-                        MotionTextButton(onClick = { date = today }, enabled = date != today) { Text("今天") }
+                        MotionTextButton(onClick = { selectedDate = null }, enabled = date != today) { Text("今天") }
                         MotionIconButton(onClick = { mode = AgendaMode.SOURCES }, tooltip = "追更与提醒",
                             modifier = Modifier.size(44.dp)) {
                             Icon(Icons.Outlined.Tune, "追更与提醒", Modifier.size(20.dp))
@@ -132,13 +130,14 @@ internal fun AgendaPanel(
             when (mode) {
                 AgendaMode.BROWSE -> {
                     item("calendar") {
-                        AgendaDatePicker(date, today, month, eventsByDay, { date = it }, { month = !month })
+                        AgendaDatePicker(date, today, month, eventsByDay,
+                            { selectedDate = it.takeUnless { day -> day == today } }, { month = !month })
                     }
                     item("day") {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text(formatUiDate(date, "M 月 d 日") + "  ·  ${dayEvents.size} 项",
                                 Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-                            MotionTextButton(onClick = { mode = AgendaMode.PICK; plan.notice = null },
+                            MotionTextButton(onClick = { selectedDate = date; mode = AgendaMode.PICK; plan.notice = null },
                                 enabled = canAdd && ready && !plan.sending) {
                                 Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
                                 Text("安排作品")
@@ -351,32 +350,32 @@ private fun LazyListScope.agendaRows(
 ) {
     items(rows, key = { "$area:${it.day}:${it.owner.length}:${it.owner}:${it.key}" }) { row ->
         val work = visible[row.owner] ?: return@items
-        val colors = MaterialTheme.colorScheme
-        val label = when (row.type) {
-            AgendaType.PLAN -> "安排"
-            AgendaType.UPDATE -> "更新"
-            AgendaType.PREMIERE -> "排期"
-        }
-        val interaction = remember { MutableInteractionSource() }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).preferencePointerSurface(interaction)
-                .clickable(interaction, null, role = Role.Button,
-                    onClickLabel = if (row.opensProgress) work.action else "查看详情") { open(row) }
-                .motionPress(interaction).padding(vertical = 8.dp, horizontal = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                TodayCover(work, Modifier.width(58.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(7.dp)))
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(formatUiDate(row.day, "M/d") + "  ·  ${work.kind.label}  ·  $label",
-                        color = colors.primary, style = MaterialTheme.typography.labelMedium)
-                    Text(work.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(row.title, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (row.note.isNotBlank() && row.type != AgendaType.PLAN) Text(row.note, maxLines = 2,
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, overflow = TextOverflow.Ellipsis)
-                }
-            }
+            AgendaWorkRow(row, work, Modifier.weight(1f)) { open(row) }
             if (row.type == AgendaType.PLAN) MotionTextButton(onClick = { cancel(row) }, enabled = !busy) {
                 Text("取消")
             }
+        }
+    }
+}
+
+@Composable
+internal fun AgendaWorkRow(row: AgendaEvent, work: TodayEntry, modifier: Modifier, onOpen: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    Row(modifier.clip(RoundedCornerShape(12.dp)).preferencePointerSurface(interaction)
+        .clickable(interaction, null, role = Role.Button,
+            onClickLabel = if (row.opensProgress) work.action else "查看详情") { onOpen() }
+        .motionPress(interaction).padding(vertical = 8.dp, horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        TodayCover(work, Modifier.width(58.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(7.dp)))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(formatUiDate(row.day, "M/d") + "  ·  ${work.kind.label}  ·  ${row.type.label}",
+                color = colors.primary, style = MaterialTheme.typography.labelMedium)
+            Text(work.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(row.title, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (row.note.isNotBlank() && row.type != AgendaType.PLAN) Text(row.note, maxLines = 2,
+                color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, overflow = TextOverflow.Ellipsis)
         }
     }
 }

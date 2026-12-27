@@ -441,6 +441,7 @@ private sealed class TodayVisit(val module: ContentModule) {
     class Anime(val id: String, val resume: Boolean) : TodayVisit(ContentModule.ANIME)
     class Game(val id: String) : TodayVisit(ContentModule.GALGAME)
     class Online(val work: OnlineWork) : TodayVisit(work.kind.module)
+    class Downloads(val kind: TodayKind, val gameStorage: Boolean) : TodayVisit(kind.module)
 }
 
 // Cross-zone search has a narrower set of public sources than the personal library.
@@ -2203,6 +2204,21 @@ private fun MangaFlowContent(
                 val anime = model.services.anime
                 if (!anime.minimizePlayback()) anime.closeDetail()
             }
+            if (target is TodayVisit.Downloads) {
+                if (searchExpanded) {
+                    searchExpanded = false
+                    browseActions.suspendBrowseSearch()
+                }
+                novelReturnPage = null
+                drawerAction = DrawerAction(DrawerValue.Closed,
+                    if (target.kind == TodayKind.MANGA) Section.DOWNLOADS else target.module.section,
+                    target.module.profile,
+                    animeDestination = AnimeWorkspaceDestination.DOWNLOADS.takeIf { target.kind == TodayKind.ANIME },
+                    novelDestination = NovelTab.DOWNLOADS.takeIf { target.kind == TodayKind.NOVEL },
+                    todayVisit = target.takeIf { target.kind == TodayKind.GAME && !target.gameStorage }
+                ).apply { revealGalStorage = target.gameStorage }
+                return@open
+            }
             // Keep a same-zone page on Back. For a cross-zone comic, return to Discover
             // for an online match or the library for a personal entry.
             val destination = if (target.module == ContentModule.MANGA) {
@@ -2230,32 +2246,8 @@ private fun MangaFlowContent(
             onNovel = { id, resume -> visit(TodayVisit.Novel(id, resume)) },
             onAnime = { id, resume -> visit(TodayVisit.Anime(id, resume)) },
             onGame = { id -> visit(TodayVisit.Game(id)) },
-            onOnline = { work -> visit(TodayVisit.Online(work)) },
-            onLocal = open@{ kind ->
-                if (!todayOpen) return@open
-                todayOpen = false
-                if (drawerAction != null || restrictedMode || model.detail.value != null ||
-                    model.reading.value != null || kind.module !in zones) return@open
-                rootTrail.cancelReplay()
-                copyExploreOpen = false
-                copyExploreReturnManga = null
-                model.cancelLibraryReading()
-                selectedCover = null
-                focus.clearFocus(force = true)
-                keyboard?.hide()
-                if (section == Section.ANIME && kind != TodayKind.ANIME) {
-                    val anime = model.services.anime
-                    if (!anime.minimizePlayback()) anime.closeDetail()
-                }
-                when (kind) {
-                    TodayKind.MANGA -> drawerAction = DrawerAction(DrawerValue.Closed, Section.DOWNLOADS, ContentProfile.ORDINARY)
-                    TodayKind.ANIME -> navigateAnime(AnimeWorkspaceDestination.DOWNLOADS)
-                    TodayKind.NOVEL -> drawerAction = DrawerAction(DrawerValue.Closed, Section.NOVEL,
-                        ContentProfile.ORDINARY, novelDestination = NovelTab.DOWNLOADS)
-                    TodayKind.GAME -> drawerAction = DrawerAction(DrawerValue.Closed, Section.GALGAME,
-                        ContentProfile.GALGAME).apply { revealGalStorage = true }
-                }
-            })
+            onLocal = { kind, gameStorage -> visit(TodayVisit.Downloads(kind, gameStorage)) },
+            onOnline = { work -> visit(TodayVisit.Online(work)) })
     }
     // The retiring page can remain composed during the transition. Only the new root can
     // consume this instance, and a delayed callback cannot consume a subsequent request.
@@ -3387,6 +3379,7 @@ private fun MangaFlowContent(
                                     Section.GALGAME -> GalgameWorkspace(
                                         library = galLibrary.value,
                                         homeGameId = (visit as? TodayVisit.Game)?.id,
+                                        homeDownloads = visit is TodayVisit.Downloads,
                                         homeOnlineGame = (online as? OnlineWork.Game)?.game,
                                         onHomeGameConsumed = { finishVisit() },
                                         onNavigate = { drawerAction = DrawerAction(DrawerValue.Open) },

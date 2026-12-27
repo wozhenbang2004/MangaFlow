@@ -1,6 +1,7 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.material.icons.outlined.Search
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -10,6 +11,7 @@ import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.DownloadDone
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -53,17 +55,47 @@ internal fun TodayOverview(
     entries: List<TodayEntry>, position: LazyGridState, wide: Boolean,
     loading: Boolean, open: (TodayEntry) -> Unit, onAll: () -> Unit,
     findTitle: (TodayEntry) -> Unit, relay: @Composable () -> Unit,
+    agenda: TodayAgenda, onAgenda: () -> Unit, openEvent: (AgendaEvent) -> Unit,
+    downloads: Map<TodayKind, Int>, onDownloads: (TodayKind) -> Unit,
 ) {
-    val state = remember(entries) { mutableStateOf<Overview?>(null) }
+    val state = remember(entries, agenda.today) { mutableStateOf<Overview?>(null) }
     LaunchedEffect(state) { state.value = withContext(Dispatchers.Default) { overview(entries) } }
     val panel = state.value ?: return
     val lead = panel.lead
-    val pool = panel.suggestions
+    val due = agenda.events
+    val preview = remember(due, wide) {
+        due.asSequence().distinctBy { it.owner }.take(if (wide) 4 else 3).associateBy { it.owner }
+    }
+    val updates = panel.updates.filterNot { it.key in preview }
+    val pool = panel.suggestions.filterNot { it.entry.key in preview }
     val batch = if (wide) 6 else 4
     var offset by remember(pool) { mutableIntStateOf(0) }
     val shown = if (pool.size <= batch) pool else List(batch) { pool[(offset + it) % pool.size] }
-    if (lead == null) {
-        TodayGrid(wide, position) {
+    TodayGrid(wide, position) {
+        if (lead != null) item("lead", span = { GridItemSpan(maxLineSpan) }) { TodayLead(lead, wide, open, findTitle) }
+        if (due.isNotEmpty()) {
+            section("今日安排", onAgenda, "日历 · ${due.size} 项")
+            items(preview.values.toList(), key = { "due:" + it.owner }, contentType = { "agenda" }) { event ->
+                val entry = agenda.visible[event.owner] ?: return@items
+                AgendaWorkRow(event, entry, Modifier.fillMaxWidth()) { openEvent(event) }
+            }
+        }
+        if (downloads.isNotEmpty()) {
+            item("downloads", span = { GridItemSpan(maxLineSpan) }) {
+                Column(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("已完成下载", Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("仅统计收藏、历史和游戏库中的作品", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            items(TodayKind.entries.filter { it in downloads }, key = { "downloads:${it.name}" },
+                contentType = { "downloads" }) { kind ->
+                TodayDownloadLink(kind, downloads.getValue(kind)) { onDownloads(kind) }
+            }
+        }
+        if (lead == null) {
             item("relay", span = { GridItemSpan(maxLineSpan) }) { relay() }
             if (entries.isNotEmpty()) {
                 section("最近打开", onAll)
@@ -71,11 +103,8 @@ internal fun TodayOverview(
             } else if (!loading) item("empty", span = { GridItemSpan(maxLineSpan) }) {
                 TodayEmpty("还没有收藏或进度", "收藏一部作品，或从任一专区开始阅读、观看或游玩。")
             }
+            return@TodayGrid
         }
-        return
-    }
-    TodayGrid(wide, position) {
-        item("lead", span = { GridItemSpan(maxLineSpan) }) { TodayLead(lead, wide, open, findTitle) }
         if (panel.recent.isNotEmpty()) {
             section("上次打开", onAll)
             items(panel.recent, key = { "recent:" + it.key }, contentType = { "work" }) {
@@ -83,9 +112,9 @@ internal fun TodayOverview(
             }
         }
         item("relay", span = { GridItemSpan(maxLineSpan) }) { relay() }
-        if (panel.updates.isNotEmpty()) {
-            section("追更动态")
-            items(panel.updates, key = { "fresh:" + it.key }, contentType = { "work" }) {
+        if (updates.isNotEmpty()) {
+            section("追更动态", onAgenda, "查看日历")
+            items(updates, key = { "fresh:" + it.key }, contentType = { "work" }) {
                 TodayLine(it, null, open, findTitle)
             }
         }
@@ -101,6 +130,28 @@ internal fun TodayOverview(
                 Text("查看全部收藏与历史")
             }
         }
+    }
+}
+
+@Composable
+private fun TodayDownloadLink(kind: TodayKind, count: Int, onOpen: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val unit = when (kind) {
+        TodayKind.MANGA -> "话"
+        TodayKind.ANIME -> "集"
+        TodayKind.NOVEL -> "章"
+        TodayKind.GAME -> "个文件"
+    }
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.surfaceContainer)
+        .preferencePointerSurface(interaction).motionPress(interaction, pressedScale = .985f)
+        .clickable(interaction, null, role = Role.Button, onClickLabel = "管理${kind.label}下载", onClick = onOpen)
+        .heightIn(min = 52.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Icon(Icons.Outlined.DownloadDone, null, Modifier.size(20.dp), tint = colors.primary)
+        Text(kind.label, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Text("$count $unit", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
     }
 }
 

@@ -27,16 +27,21 @@ import dev.mangaflow.data.Manga
 import dev.mangaflow.galgame.galPlatformAvailable
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
-import dev.mangaflow.platform.formatInstantMillis
-import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.*
+import dev.mangaflow.ui.platform.formatUiDate
+import dev.mangaflow.ui.platform.localToday
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private enum class TodayPage(val label: String) { NOW("今天"), WORKS("找作品"), AGENDA("追更"), STATS("足迹") }
 
-private data class TodaySelection(val key: String, val resume: Boolean, val detailOnly: Boolean = false)
+private sealed interface TodaySelection {
+    data class Local(val key: String, val resume: Boolean, val event: AgendaEvent?) : TodaySelection
+    data class Remote(val work: OnlineWork) : TodaySelection
+    data class Downloads(val kind: TodayKind, val fromSummary: Boolean) : TodaySelection
+    data class Relay(val review: Boolean) : TodaySelection
+}
 
 @Composable
 internal fun TodayHub(
@@ -50,11 +55,12 @@ internal fun TodayHub(
     onAnime: (String, Boolean) -> Unit,
     onGame: (String) -> Unit,
     onOnline: (OnlineWork) -> Unit,
-    onLocal: (TodayKind) -> Unit,
+    onLocal: (kind: TodayKind, gameStorage: Boolean) -> Unit,
     agendaTicket: Int,
 ) {
     var refresh by remember { mutableIntStateOf(0) }
-    val catalog = rememberTodayCatalog(model, favorites, history, refresh)
+    val animeSources = rememberTodayAnimeSources(refresh)
+    val catalog = rememberTodayCatalog(model, favorites, history, refresh, animeSources)
     var pending by remember { mutableStateOf<TodaySelection?>(null) }
     var page by remember { mutableStateOf(if (agendaTicket != 0) TodayPage.AGENDA else TodayPage.NOW) }
     var query by remember { mutableStateOf("") }
@@ -70,11 +76,7 @@ internal fun TodayHub(
     val search = request?.takeIf { page == TodayPage.WORKS && it.query == query.trim() }
     val online = search?.let { session -> key(session) { rememberOnlineCatalog(model, session) } }
     val latestOnline by rememberUpdatedState(online)
-    var selectedOnline by remember { mutableStateOf<OnlineWork?>(null) }
-    var pendingRelay by remember { mutableStateOf<Boolean?>(null) }
-    var relay by remember { mutableStateOf<Boolean?>(null) }
-    var pendingLocal by remember { mutableStateOf<TodayKind?>(null) }
-    val active = selectedOnline == null && pending == null && pendingRelay == null && pendingLocal == null
+    val active = pending == null
     var focusTicket by remember { mutableIntStateOf(0) }
     val todayPosition = rememberLazyGridState()
     val workPosition = key(scope, query.trim(), search?.id) { rememberLazyGridState() }
@@ -92,37 +94,47 @@ internal fun TodayHub(
     }
     val loading = catalog.loading || entries.size != liveRows.size
     val savedPages = rememberSaveableStateHolder()
-    val current by rememberUpdatedState(catalog.entries)
+    var relay by remember { mutableStateOf<Boolean?>(null) }
     val controller = model.services.lanReadingSync
     if (relay != null) {
         LanReadingSyncSheet(controller, reviewFirst = relay == true) { relay = null }
         return
     }
+    val current by rememberUpdatedState(liveRows)
+    val groups = remember(entries) { entries.filter { it.eligible }.groupBy { it.kind } }
+    val shown = page
+    val agenda = if (shown == TodayPage.NOW || shown == TodayPage.AGENDA)
+        rememberTodayAgenda(model, entries, groups, fullCalendar = shown == TodayPage.AGENDA) else null
+    val latestAgenda by rememberUpdatedState(agenda)
+    val downloads = if (page == TodayPage.NOW) rememberTodayDownloads(model, groups, animeSources) else emptyMap()
+    val latestDownloads by rememberUpdatedState(downloads)
     MotionBottomSheet(
         onDismissRequest = {
-            val local = pendingLocal
-            pendingLocal = null
-            val openRelay = pendingRelay
-            pendingRelay = null
             // Re-resolve after the close animation. A changed or cleared checkpoint
             // must not silently turn a resume gesture into another action.
             val target = pending
             pending = null
-            val live = target?.let { id -> current.firstOrNull {
-                it.key == id.key && (id.detailOnly || it.resume == id.resume) && it.eligible
-            } }
-            val remote = selectedOnline?.let { selected ->
-                latestOnline?.groups?.firstOrNull { it.kind == selected.kind }?.rows
-                    ?.firstOrNull { it == selected }
-            }
-            selectedOnline = null
-            when {
-                local != null -> onLocal(local)
-                openRelay != null -> relay = openRelay
-                live != null -> (if (target?.detailOnly == true) live.copy(resume = false) else live)
-                    .open(onManga, onNovel, onAnime, onGame)
-                remote != null -> onOnline(remote)
-                else -> onDismiss()
+            when (target) {
+                is TodaySelection.Local -> {
+                    val entry = current[target.key]
+                    val event = target.event
+                    val detail = event?.opensProgress == false
+                    if (entry == null || !entry.eligible || !detail && entry.resume != target.resume ||
+                        event != null && (event.owner != entry.key || event !in latestAgenda?.events.orEmpty())) {
+                        onDismiss()
+                    } else (if (detail) entry.copy(resume = false) else entry).open(onManga, onNovel, onAnime, onGame)
+                }
+                is TodaySelection.Remote -> {
+                    val work = target.work
+                    if (latestOnline?.groups?.any { it.kind == work.kind && work in it.rows } == true)
+                        onOnline(work) else onDismiss()
+                }
+                is TodaySelection.Downloads -> {
+                    if (target.fromSummary && target.kind !in latestDownloads) onDismiss()
+                    else onLocal(target.kind, target.kind == TodayKind.GAME && !target.fromSummary)
+                }
+                is TodaySelection.Relay -> relay = target.review
+                null -> onDismiss()
             }
         },
         backdrop = backdrop, desktopWidth = 1000.dp,
@@ -139,22 +151,28 @@ internal fun TodayHub(
                 page = next
             }
         }
-        val open: (TodayEntry) -> Unit = { entry ->
-            if (entry.eligible && pending == null && selectedOnline == null && accepting()) {
-                pending = TodaySelection(entry.key, entry.resume)
+        fun select(target: TodaySelection) {
+            if (pending == null && accepting()) {
+                pending = target
                 keyboard?.hide()
                 dismiss()
             }
+        }
+        val open: (TodayEntry) -> Unit = { entry ->
+            if (entry.eligible) select(TodaySelection.Local(entry.key, entry.resume, null))
+        }
+        val openEvent: (AgendaEvent) -> Unit = { event ->
+            val entry = latestAgenda?.visible?.get(event.owner)
+            if (entry != null && event in latestAgenda?.events.orEmpty())
+                select(TodaySelection.Local(entry.key, entry.resume, event))
         }
         LaunchedEffect(agendaTicket) {
             if (agendaTicket > 0) navigate(TodayPage.AGENDA)
         }
         val remoteOpen: (OnlineWork) -> Unit = { work ->
-            if (pending == null && selectedOnline == null && accepting() && request == search &&
+            if (request == search &&
                 online?.groups?.any { it.kind == work.kind && work in it.rows } == true) {
-                selectedOnline = work
-                keyboard?.hide()
-                dismiss()
+                select(TodaySelection.Remote(work))
             }
         }
         val submit: () -> Unit = {
@@ -212,7 +230,7 @@ internal fun TodayHub(
                         if (rememberDelayedBusy(loading)) {
                             MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
                         } else if (wide && !loading) {
-                            Text(remember(refresh) { formatInstantMillis(wallTimeMillis(), "M月d日") },
+                            Text(formatUiDate(agenda?.today ?: localToday(), "M月d日"),
                                 style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -230,12 +248,7 @@ internal fun TodayHub(
                         }
                         AnchoredActionMenu(expanded && active, kinds.map { kind ->
                             ActionMenuEntry(if (kind == TodayKind.GAME) "游戏存储" else kind.label + "下载") {
-                                if (accepting() && pending == null && selectedOnline == null &&
-                                    pendingRelay == null && pendingLocal == null) {
-                                    pendingLocal = kind
-                                    keyboard?.hide()
-                                    dismiss()
-                                }
+                                select(TodaySelection.Downloads(kind, fromSummary = false))
                             }
                         }, { expanded = false }, backdrop)
                     }
@@ -253,32 +266,25 @@ internal fun TodayHub(
                         }
                     }
                 }
-                when (page) {
+                when (shown) {
                     TodayPage.NOW -> TodayOverview(entries, todayPosition, wide, loading, open,
                         onAll = { navigate(TodayPage.WORKS) }, findTitle = { selected ->
-                            val title = current.firstOrNull { it.key == selected.key && it.title == selected.title }?.title
-                            if (!title.isNullOrBlank() && active && accepting()) {
+                            val title = current[selected.key]?.takeIf { it.title == selected.title }?.title
+                            if (!title.isNullOrBlank() && pending == null && accepting()) {
                                 scope = 0
                                 query = title.trim()
                                 navigate(TodayPage.WORKS)
                             }
                         }, relay = {
-                            TodayRelay(controller) { review ->
-                                if (accepting() && pending == null && selectedOnline == null && pendingRelay == null) {
-                                    pendingRelay = review
-                                    dismiss()
-                                }
-                            }
+                            TodayRelay(controller) { review -> select(TodaySelection.Relay(review)) }
+                        }, agenda = requireNotNull(agenda),
+                        onAgenda = { navigate(TodayPage.AGENDA) }, openEvent = openEvent,
+                        downloads = downloads, onDownloads = { kind ->
+                            if (page == TodayPage.NOW && kind in latestDownloads)
+                                select(TodaySelection.Downloads(kind, fromSummary = true))
                         })
                     TodayPage.AGENDA -> key(agendaTicket) {
-                        AgendaPanel(model, entries, loading, wide) { entry, progress ->
-                            if (progress) open(entry)
-                            else if (entry.eligible && pending == null && selectedOnline == null && accepting()) {
-                                pending = TodaySelection(entry.key, false, detailOnly = true)
-                                keyboard?.hide()
-                                dismiss()
-                            }
-                        }
+                        AgendaPanel(model, entries, loading, wide, requireNotNull(agenda), openEvent)
                     }
                     TodayPage.STATS -> savedPages.SaveableStateProvider("footprint") {
                         TodayFootprint(model, entries, Modifier.fillMaxWidth(), open)

@@ -301,6 +301,7 @@ internal fun GalgameWorkspace(
     desktopProfileNavigation: (@Composable () -> Unit)? = null,
     navigation: GalNavigationState? = null,
     homeOnlineGame: GalOnlineGame? = null,
+    homeDownloads: Boolean = false,
 ) {
     val rootNavigation = navigation ?: remember(library) { GalNavigationState() }
     val session = remember(rootNavigation, library) {
@@ -567,9 +568,17 @@ internal fun GalgameWorkspace(
     BackHandler(acceptsStageInput && !stageBack && previousViews.isNotEmpty(), onBack = ::previousView)
     val consumeHomeGame by rememberUpdatedState(onHomeGameConsumed)
 
-    LaunchedEffect(library, homeGameId, homeOnlineGame, active, stageVisible, working, library.loaded,
+    LaunchedEffect(library, homeGameId, homeOnlineGame, homeDownloads, active, stageVisible, working, library.loaded,
         touchGalLoaded, touchGalReadFailed, touchGalConfigured, hiddenSources) {
         if (!active || !library.loaded) return@LaunchedEffect
+        if (homeDownloads) {
+            consumeHomeGame()
+            if (!downloadQueueOpen) {
+                if (stageVisible && !working) downloadQueueOpen = true
+                else PlatformNotices.show("请先完成当前游戏操作，再打开下载记录。")
+            }
+            return@LaunchedEffect
+        }
         if (homeOnlineGame != null) {
             consumeHomeGame()
             when {

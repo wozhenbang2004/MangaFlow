@@ -21,8 +21,14 @@ import dev.mangaflow.novel.novelRouteId
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.storage.PreferenceChangeListener
 import dev.mangaflow.platform.storage.preferences
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
 // Cross-section discovery is intentionally smaller than each workspace's full search.
@@ -70,6 +76,16 @@ private fun MangaViewModel.canSearchComic(id: String): Boolean =
 
 private fun PlatformContext.hiddenGameSources(): Set<String> =
     preferences(this, "galgame_discovery_v1").getStringSet("hidden", emptySet()).orEmpty().toSet()
+
+internal fun PlatformContext.observeHiddenGameSources(): Flow<Set<String>> = callbackFlow<Unit> {
+    val prefs = preferences(this@observeHiddenGameSources, "galgame_discovery_v1")
+    val listener = PreferenceChangeListener { _, name ->
+        if (name == null || name == "hidden") trySend(Unit)
+    }
+    prefs.registerOnSharedPreferenceChangeListener(listener)
+    trySend(Unit)
+    awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+}.conflate().map { hiddenGameSources() }
 
 private val gameRoutes = mapOf(
     GalSource.VNDB to "galgame-vndb", GalSource.BANGUMI to "galgame-bangumi",
@@ -124,7 +140,8 @@ internal suspend fun onlineProviders(
         onlineGameSources.filter { it.name !in hidden && it.queryHint(query) == null }.take(SOURCE_LIMIT).map { source ->
             OnlineProvider(gameRoutes.getValue(source), source.title, allowed = {
                 val current = library.items
-                current === rows || current?.filter { it.hidden } == privateRows
+                (current === rows || current?.filter { it.hidden } == privateRows) &&
+                    source.name !in context.hiddenGameSources()
             }) {
                 check(source.name !in context.hiddenGameSources())
                 val page = browseGalSource(context, source, query, refresh = retry)

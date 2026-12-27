@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from apk_delta import BASE_COUNT, build_deltas
 from package_runtimes import require_small_apk, runtime_assets
-from release_backoff import github_response
+from release_backoff import github_json, github_response
 
 REPOSITORY = "wozhenbang2004/MangaFlow"
 API = f"https://api.github.com/repos/{REPOSITORY}"
@@ -48,8 +48,7 @@ def request(url, method="GET", data=None, binary=False, content_type=None):
     for attempt in range(attempts):
         try:
             with github_response(req, 45 if method == "GET" else 180) as response:
-                body = response.read()
-                return json.loads(body) if body else None
+                return github_json(response)
         except urllib.error.HTTPError as error:
             if error.code not in TRANSIENT or attempt + 1 == attempts:
                 raise
@@ -179,10 +178,10 @@ def reserve_tag(tag, sha):
         creation_error = None
         try:
             created = request(API + "/git/refs", "POST", {"ref": "refs/tags/" + tag, "sha": sha})
-        except urllib.error.HTTPError as error:
-            if error.code not in (409, 422):
+        except (OSError, HTTPException) as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code not in TRANSIENT | {409, 422}:
                 raise
-            # A retry may observe a ref created by the first accepted request.
+            # Check the exact ref even if creation succeeded but its reply was lost.
             creation_error = error
         else:
             item = created.get("object") or {}
@@ -366,6 +365,47 @@ def open_draft(value, body):
     return draft
 
 
+def publish_draft(release_id, tag, sha, inventory):
+    url = f"{API}/releases/{release_id}"
+
+    def is_public(item):
+        if not isinstance(item, dict) or not {"id", "tag_name", "target_commitish", "prerelease"} <= item.keys():
+            return False
+        if (item["id"] != release_id or item["tag_name"] != tag
+                or item["target_commitish"] != sha or item["prerelease"] is not False):
+            raise RuntimeError("Release ownership changed during publication")
+        return item.get("draft") is False and bool(item.get("published_at") and item.get("html_url"))
+
+    try:
+        result = request(url, "PATCH", {"draft": False, "make_latest": "true"})
+    except (OSError, HTTPException) as error:
+        if isinstance(error, urllib.error.HTTPError) and error.code not in TRANSIENT - {429}:
+            raise
+    else:
+        if is_public(result):
+            return result
+
+    # GitHub may have committed the PATCH before its response was lost.
+    # Only read the original release. Never replay the write or promote another tag.
+    for delay in (1, 3, 8):
+        time.sleep(delay)
+        current = optional(url)
+        if not is_public(current):
+            continue
+        assets = release_assets(release_id)
+        for name, expected in inventory.items():
+            asset = assets.get(name, {})
+            if any(asset.get(field) != expected[field] for field in ("id", "state", "size", "digest")):
+                raise RuntimeError("Missing or changed published asset: " + name)
+        # Windows can start attaching files as soon as the release becomes visible.
+        for name in assets.keys() - inventory.keys():
+            if not re.fullmatch(r"MangaFlow-file-[a-f0-9]{64}\.bin", name) and not re.fullmatch(
+                    rf"MangaFlow-{re.escape(tag[1:])}-windows-x64\.(?:exe|msi|update(?:-v2)?\.json)", name):
+                raise RuntimeError("Unexpected published asset: " + name)
+        return current
+    raise RuntimeError("GitHub did not confirm publication of " + tag)
+
+
 def publish():
     value = json.loads(PLAN.read_text(encoding="utf-8"))
     number = int(os.environ["GITHUB_RUN_NUMBER"])
@@ -456,7 +496,7 @@ def publish():
     # Re-read the draft, including all pages of assets. A leftover APK or manifest
     # from an interrupted attempt must never be exposed with this release.
     draft = request(f"{API}/releases/{release['id']}")
-    if (not draft["draft"] or draft["prerelease"] or draft["tag_name"] != tag
+    if (draft["id"] != release["id"] or not draft["draft"] or draft["prerelease"] or draft["tag_name"] != tag
             or draft["target_commitish"] != value["sourceCommit"]):
         raise RuntimeError("Release ownership changed during upload")
     inventory = release_assets(release["id"])
@@ -470,9 +510,7 @@ def publish():
     reserve_tag(tag, value["sourceCommit"])
     require_main_revision(value["sourceCommit"], publishing=True)
     require_version_advance(number)
-    result = request(API + "/releases/" + str(release["id"]), "PATCH", {"draft": False, "make_latest": "true"})
-    if result["draft"] or result["tag_name"] != tag:
-        raise RuntimeError("GitHub did not confirm publication")
+    result = publish_draft(release["id"], tag, value["sourceCommit"], inventory)
     require_tag_commit(tag, value["sourceCommit"])
     print(result["html_url"])
     summary = os.environ.get("GITHUB_STEP_SUMMARY")

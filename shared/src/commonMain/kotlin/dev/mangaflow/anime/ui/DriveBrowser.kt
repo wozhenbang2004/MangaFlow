@@ -97,133 +97,145 @@ internal fun ColumnScope.DriveBrowser(
         return
     }
     key(folder) {
-        val scope = rememberCoroutineScope()
-        val accepts by rememberUpdatedState(canUse)
-        val visible by rememberUpdatedState(active)
-        fun allowed() = visible && accepts() && media.account(account.id) == account
-        val selected = folder.selected
-        if (selected != null) {
-            DriveFileInfo(media, folder, selected, active, ::allowed)
-            return@key
-        }
-        var busy by remember { mutableStateOf(false) }
-        val loading = folder.refresh || folder.contents == null && folder.error == null
-        LaunchedEffect(active, folder.refresh) {
-            if (!active || !loading) return@LaunchedEffect
-            try {
-                val listing = withTimeoutOrNull(30_000L) { folder.read(media) }
-                currentCoroutineContext().ensureActive()
-                if (listing == null) folder.error = "读取超时，请稍后重试"
-                else if (visible && media.account(account.id) == account) {
-                    folder.contents = listing
-                    folder.error = null
-                }
-            } catch (required: DriveAuthRequired) {
-                currentCoroutineContext().ensureActive()
-                folder.contents = null
-                folder.error = required.driveMessage()
-            } catch (cancelled: CancellationException) {
-                currentCoroutineContext().ensureActive()
-                folder.error = "目录读取中断，请重试"
-            } catch (failure: Exception) {
-                currentCoroutineContext().ensureActive()
-                folder.error = failure.driveMessage()
-            } finally {
-                folder.refresh = false
-            }
-        }
-        fun refresh() {
-            if (allowed() && !busy && !loading) {
+        DriveFolderContents(media, folder, active, canUse, navigate, detail, onVideo, onMatched, folderActions)
+    }
+}
+
+// Keep early exits outside the inline Compose key. A directory still owns a
+// single composition, including its loading jobs and the selected file view.
+@Composable
+private fun ColumnScope.DriveFolderContents(
+    media: CloudMedia, folder: DriveFolder, active: Boolean, canUse: () -> Boolean,
+    navigate: (DriveFolder) -> Unit, detail: AnimeDetail?, onVideo: (MediaAsset) -> Unit,
+    onMatched: () -> Unit, folderActions: (@Composable () -> Unit)?,
+) {
+    val account = folder.account
+    val scope = rememberCoroutineScope()
+    val accepts by rememberUpdatedState(canUse)
+    val visible by rememberUpdatedState(active)
+    fun allowed() = visible && accepts() && media.account(account.id) == account
+    val selected = folder.selected
+    if (selected != null) {
+        DriveFileInfo(media, folder, selected, active, ::allowed)
+        return
+    }
+    var busy by remember { mutableStateOf(false) }
+    val loading = folder.refresh || folder.contents == null && folder.error == null
+    LaunchedEffect(active, folder.refresh) {
+        if (!active || !loading) return@LaunchedEffect
+        try {
+            val listing = withTimeoutOrNull(30_000L) { folder.read(media) }
+            currentCoroutineContext().ensureActive()
+            if (listing == null) folder.error = "读取超时，请稍后重试"
+            else if (visible && media.account(account.id) == account) {
+                folder.contents = listing
                 folder.error = null
-                folder.refresh = true
+            }
+        } catch (required: DriveAuthRequired) {
+            currentCoroutineContext().ensureActive()
+            folder.contents = null
+            folder.error = required.driveMessage()
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            folder.error = "目录读取中断，请重试"
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            folder.error = failure.driveMessage()
+        } finally {
+            folder.refresh = false
+        }
+    }
+    fun refresh() {
+        if (allowed() && !busy && !loading) {
+            folder.error = null
+            folder.refresh = true
+        }
+    }
+    fun submit(block: suspend () -> Unit) {
+        if (!allowed() || busy || loading) return
+        busy = true
+        scope.launch {
+            try {
+                if (allowed()) block()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (allowed()) folder.error = failure.driveMessage()
+            } finally { busy = false }
+        }
+    }
+    val listing = folder.contents
+    val rows = rememberDriveItems(listing?.files.orEmpty(), folder.filters) {
+        DriveItem(it, it.name, it.browserType(), it.size)
+    }
+    val trail = generateSequence(folder) { it.parent }.toList().asReversed().map { item ->
+        val name = if (item.parent == null) account.label else item.path.substringAfterLast('/')
+        name to { if (allowed() && !busy) navigate(item) }
+    }
+    DriveBrowserTools(folder.filters, trail, browserTypes, active && !busy, busy || loading, ::refresh)
+    val usable = active && !busy && !loading
+    // Do not attach a one-row placeholder to a remembered list state.
+    // That would clamp the return position before filtering completes.
+    if (listing != null && rows == null) {
+        AnimeQuietLabel("正在整理文件…")
+        return
+    }
+    AnimeScrollableList(Modifier.weight(1f), state = folder.filters.scroll, contentPadding = PaddingValues(bottom = 16.dp)) {
+        folder.error?.let { problem ->
+            item("error") {
+                Text(problem + if (listing != null) " · 已保留上次目录" else "",
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                MotionTextButton(::refresh, enabled = usable) { Text("重试") }
             }
         }
-        fun submit(block: suspend () -> Unit) {
-            if (!allowed() || busy || loading) return
-            busy = true
-            scope.launch {
-                try {
-                    if (allowed()) block()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    if (allowed()) folder.error = failure.driveMessage()
-                } finally { busy = false }
-            }
-        }
-        val listing = folder.contents
-        val rows = rememberDriveItems(listing?.files.orEmpty(), folder.filters) {
-            DriveItem(it, it.name, it.browserType(), it.size)
-        }
-        val trail = generateSequence(folder) { it.parent }.toList().asReversed().map { item ->
-            val name = if (item.parent == null) account.label else item.path.substringAfterLast('/')
-            name to { if (allowed() && !busy) navigate(item) }
-        }
-        DriveBrowserTools(folder.filters, trail, browserTypes, active && !busy, busy || loading, ::refresh)
-        val usable = active && !busy && !loading
-        // Do not attach a one-row placeholder to a remembered list state.
-        // That would clamp the return position before filtering completes.
-        if (listing != null && rows == null) {
-            AnimeQuietLabel("正在整理文件…")
-            return@key
-        }
-        AnimeScrollableList(Modifier.weight(1f), state = folder.filters.scroll, contentPadding = PaddingValues(bottom = 16.dp)) {
-            folder.error?.let { problem ->
-                item("error") {
-                    Text(problem + if (listing != null) " · 已保留上次目录" else "",
-                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    MotionTextButton(::refresh, enabled = usable) { Text("重试") }
-                }
-            }
-            if (listing != null) {
-                item("summary") {
-                    val info = listOfNotNull(
-                        if (rows == null) "正在整理" else "${rows.size} / ${listing.files.size} 项",
-                        listing.available?.takeIf { it >= 0L }?.let { "可用 " + animeBytes(it) },
-                        listing.used?.takeIf { it >= 0L }?.let { "已用 " + animeBytes(it) },
-                    )
-                    AnimeQuietLabel(info.joinToString(" · "), Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
-                    SelectionContainer { AnimeQuietLabel(folder.path, Modifier.padding(horizontal = 8.dp)) }
-                    if (detail != null && listing.files.isNotEmpty()) {
-                        MotionOutlinedButton({
-                            submit {
-                                media.discovery.addFolder(detail, account.id, folder.path)
-                                if (allowed()) onMatched()
-                            }
-                        }, enabled = usable && folder.error == null) { Text("将此目录与本作匹配") }
-                    }
-                    if (usable && folder.error == null) folderActions?.invoke()
-                }
-                if (rows?.isEmpty() == true) item("empty") {
-                    AnimeQuietLabel(if (listing.files.isEmpty()) "目录为空" else "没有匹配项，可切换类型或清除筛选",
-                        Modifier.padding(vertical = 12.dp))
-                }
-                items(rows.orEmpty(), key = { "file-" + it.item.key }) { entry ->
-                    val file = entry.item
-                    val icon = when (entry.type) {
-                        DriveFileType.DIRECTORY -> Icons.Outlined.Folder
-                        DriveFileType.VIDEO -> Icons.Outlined.PlayCircle
-                        DriveFileType.SUBTITLE -> Icons.Outlined.Subtitles
-                        else -> Icons.Outlined.Description
-                    }
-                    AnimePaneChoice(entry.name, false, {
-                        if (allowed() && !busy && !loading && folder.contents === listing) {
-                            if (file.directory) navigate(DriveFolder(account, file.path, folder))
-                            else if (detail != null && file.isVideo) submit {
-                                val asset = withContext(Dispatchers.Default) {
-                                    val files = listing.files.filter { it.isSubtitle || it == file }
-                                    DriveMatching(detail).match(files, emptySet()) { true }.singleOrNull()
-                                }
-                                if (asset != null && allowed() && folder.contents === listing) onVideo(asset)
-                                else folder.error = "文件已变化，请刷新目录"
-                            } else folder.selected = file
+        if (listing != null) {
+            item("summary") {
+                val info = listOfNotNull(
+                    if (rows == null) "正在整理" else "${rows.size} / ${listing.files.size} 项",
+                    listing.available?.takeIf { it >= 0L }?.let { "可用 " + animeBytes(it) },
+                    listing.used?.takeIf { it >= 0L }?.let { "已用 " + animeBytes(it) },
+                )
+                AnimeQuietLabel(info.joinToString(" · "), Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                SelectionContainer { AnimeQuietLabel(folder.path, Modifier.padding(horizontal = 8.dp)) }
+                if (detail != null && listing.files.isNotEmpty()) {
+                    MotionOutlinedButton({
+                        submit {
+                            media.discovery.addFolder(detail, account.id, folder.path)
+                            if (allowed()) onMatched()
                         }
-                    }, icon = icon, detail = if (file.directory) null else listOfNotNull(
-                        file.name.substringAfterLast('.', "").uppercase().takeIf { it.length in 1..10 },
-                        entry.size?.takeIf { it >= 0L }?.let(::animeBytes),
-                    ).joinToString(" · ").ifBlank { entry.type.label }, enabled = usable)
+                    }, enabled = usable && folder.error == null) { Text("将此目录与本作匹配") }
                 }
+                if (usable && folder.error == null) folderActions?.invoke()
+            }
+            if (rows?.isEmpty() == true) item("empty") {
+                AnimeQuietLabel(if (listing.files.isEmpty()) "目录为空" else "没有匹配项，可切换类型或清除筛选",
+                    Modifier.padding(vertical = 12.dp))
+            }
+            items(rows.orEmpty(), key = { "file-" + it.item.key }) { entry ->
+                val file = entry.item
+                val icon = when (entry.type) {
+                    DriveFileType.DIRECTORY -> Icons.Outlined.Folder
+                    DriveFileType.VIDEO -> Icons.Outlined.PlayCircle
+                    DriveFileType.SUBTITLE -> Icons.Outlined.Subtitles
+                    else -> Icons.Outlined.Description
+                }
+                AnimePaneChoice(entry.name, false, {
+                    if (allowed() && !busy && !loading && folder.contents === listing) {
+                        if (file.directory) navigate(DriveFolder(account, file.path, folder))
+                        else if (detail != null && file.isVideo) submit {
+                            val asset = withContext(Dispatchers.Default) {
+                                val files = listing.files.filter { it.isSubtitle || it == file }
+                                DriveMatching(detail).match(files, emptySet()) { true }.singleOrNull()
+                            }
+                            if (asset != null && allowed() && folder.contents === listing) onVideo(asset)
+                            else folder.error = "文件已变化，请刷新目录"
+                        } else folder.selected = file
+                    }
+                }, icon = icon, detail = if (file.directory) null else listOfNotNull(
+                    file.name.substringAfterLast('.', "").uppercase().takeIf { it.length in 1..10 },
+                    entry.size?.takeIf { it >= 0L }?.let(::animeBytes),
+                ).joinToString(" · ").ifBlank { entry.type.label }, enabled = usable)
             }
         }
     }

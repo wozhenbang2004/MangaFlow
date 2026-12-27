@@ -23,6 +23,7 @@ import dev.mangaflow.galgame.GalGame
 import dev.mangaflow.galgame.GalSource
 import dev.mangaflow.galgame.galPlatformAvailable
 import dev.mangaflow.galgame.hasGalTouchGalToken
+import dev.mangaflow.galgame.touchGalSessionChanges
 import dev.mangaflow.novel.NovelBook
 import dev.mangaflow.novel.NovelBookKey
 import dev.mangaflow.novel.NovelCover
@@ -30,7 +31,6 @@ import dev.mangaflow.novel.homeResumeKey
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
-import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.ReadingProgress
 import kotlinx.coroutines.CancellationException
@@ -100,8 +100,15 @@ private fun todayLibrary(kind: TodayKind, read: suspend () -> Flow<TodayCatalog>
 }
 
 @Composable
+internal fun rememberTodayAnimeSources(refresh: Int): Lazy<AnimeSourceRepository> {
+    val context = LocalMangaContext.current
+    return remember(context, refresh) { lazy { AnimeSourceRepository(context) } }
+}
+
+@Composable
 internal fun rememberTodayCatalog(
     model: MangaViewModel, favorites: List<Manga>, history: List<ReadingProgress>, refresh: Int,
+    animeSources: Lazy<AnimeSourceRepository>,
 ): TodayCatalog {
     val context = LocalMangaContext.current
     return key(model, context, refresh) {
@@ -129,7 +136,7 @@ internal fun rememberTodayCatalog(
         val shows = todayLibrary(TodayKind.ANIME) {
             // No controller, player, source catalogue fetch or episode resolution.
             val (library, sources) = withContext(Dispatchers.IO) {
-                AnimeLibraryStore.get(context) to AnimeSourceRepository(context)
+                AnimeLibraryStore.get(context) to animeSources.value
             }
             library.awaitLoaded()
             sources.extensions.ready.await()
@@ -155,33 +162,36 @@ internal fun rememberTodayCatalog(
                 todayNovels(services, snapshot, checks, missing)
             }
         }
-        val games = if (!galPlatformAvailable) emptyLibrary else todayLibrary(TodayKind.GAME) {
-            val (library, hidden) = withContext(Dispatchers.IO) {
-                model.galLibrary.value to preferences(context, "galgame_discovery_v1")
-                    .getStringSet("hidden", emptySet()).orEmpty()
-            }
-            // Publication of the shared Compose state stays on Main. load() itself
-            // moves its one-time read to IO and shares the regular library lock.
-            withContext(Dispatchers.Main) { library.load() }
-            snapshotFlow { library.items }.map { rows ->
-                if (rows == null) unavailableToday(TodayKind.GAME) else {
-                    val needsTouchGal = GalSource.TOUCHGAL.name !in hidden && rows.any {
-                        !it.hidden && (it.onlineSource == GalSource.TOUCHGAL ||
-                            it.catalogReference?.source == GalSource.TOUCHGAL)
-                    }
-                    val touchGalReady = needsTouchGal && try {
-                        hasGalTouchGalToken(context)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) { false }
-                    todayGames(rows, hidden, touchGalReady)
-                }
-            }
-        }
+        val games = if (!galPlatformAvailable) emptyLibrary else rememberTodayGames(model)
         remember(comics, shows, novels, games) {
             val parts = listOf(comics, shows, novels, games)
             TodayCatalog(parts.flatMap { it.entries }, parts.any { it.loading },
                 parts.flatMapTo(mutableSetOf()) { it.unavailable })
+        }
+    }
+}
+
+@Composable
+private fun rememberTodayGames(model: MangaViewModel): TodayCatalog {
+    val context = LocalMangaContext.current
+    return todayLibrary(TodayKind.GAME) {
+        val library = withContext(Dispatchers.IO) { model.galLibrary.value }
+        // load() moves its one-time read to IO and publishes Compose state on Main.
+        withContext(Dispatchers.Main) { library.load() }
+        combine(snapshotFlow { library.items }, context.observeHiddenGameSources(),
+            touchGalSessionChanges) { rows, hidden, session ->
+            if (rows == null) unavailableToday(TodayKind.GAME) else {
+                val needsTouchGal = GalSource.TOUCHGAL.name !in hidden && rows.any {
+                    !it.hidden && (it.onlineSource == GalSource.TOUCHGAL ||
+                        it.catalogReference?.source == GalSource.TOUCHGAL)
+                }
+                val touchGalReady = needsTouchGal && try {
+                    hasGalTouchGalToken(context) && session === touchGalSessionChanges.value
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) { false }
+                todayGames(rows, hidden, touchGalReady)
+            }
         }
     }
 }

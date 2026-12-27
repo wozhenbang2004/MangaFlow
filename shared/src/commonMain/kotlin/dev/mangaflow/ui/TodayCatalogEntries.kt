@@ -17,6 +17,7 @@ import dev.mangaflow.anime.ui.belongsToWatchHistory
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.SourceKeys
+import dev.mangaflow.data.chapterSourceMangaId
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.galgame.GalEngine
 import dev.mangaflow.galgame.GalGame
@@ -52,7 +53,7 @@ private fun terms(vararg parts: String, aliases: List<String> = emptyList(), tag
         .filter(String::isNotEmpty).distinct().joinToString("\n")
 
 /** One identity and visibility rule for both the snapshot and a later tap. */
-private class MangaAccess(sources: List<BodySourceRegistryEntry>, downloads: List<DownloadEntry>) {
+internal class MangaAccess(sources: List<BodySourceRegistryEntry>, downloads: List<DownloadEntry>) {
     private val allowed = sources.asSequence().filter {
         it.isInstalled && !it.removed && it.enabled && !it.adult && !it.source.adult
     }.map { it.source.id }.toSet()
@@ -71,6 +72,19 @@ private class MangaAccess(sources: List<BodySourceRegistryEntry>, downloads: Lis
         if (work.sourceId !in allowed || work.id.startsWith("local:")) return false
         val ref = runCatching { SourceKeys.decodeManga(work.id) }.getOrNull() ?: return false
         return ref.sourceId == work.sourceId && (work.sourceMangaId.isBlank() || work.sourceMangaId == ref.mangaId)
+    }
+
+    fun completedDownload(row: DownloadEntry): Boolean {
+        if (row.status != DownloadStatus.COMPLETED || row.totalPages <= 0 || row.completedPages != row.totalPages ||
+            row.manga.sourceUrl == DownloadStore.LOCAL_SOURCE_URL || !visible(row.manga)) return false
+        val chapter = row.chapter
+        if (chapter.id.isBlank() || chapter.sourceId !in allowed) return false
+        val owner = runCatching {
+            SourceKeys.decodeChapter(chapterSourceMangaId(row.manga.id, chapter), chapter.id)
+        }.getOrNull() ?: return false
+        return owner.sourceId == chapter.sourceId && (chapter.sourceMangaId.isBlank() || owner.mangaId == chapter.sourceMangaId) &&
+            (chapter.sourceChapterId.isBlank() || owner.chapterId == chapter.sourceChapterId) &&
+            (owner.sourceId != row.manga.sourceId || owner.mangaId == SourceKeys.decodeManga(row.manga.id).mangaId)
     }
 
     fun readable(point: ReadingProgress): Boolean {
@@ -175,13 +189,16 @@ internal fun todayAnimeEntry(
     originals: List<AnimeDownloadEntry>,
 ): TodayEntry? = if (library.readUnavailable) null else AnimeAccess(library, builtIns, listings, originals).entry(id)
 
+internal fun todayAnimeSources(builtIns: Map<String, String>, listings: List<LanercSourceListing>) =
+    builtIns + listings.filter { it.enabled && it.installed && !isRetiredAnimeSource(it.id) }
+        .associate { it.id to it.name } + (CLOUD_SOURCE to "网盘")
+
 private class AnimeAccess(
     private val library: AnimeLibraryState, builtIns: Map<String, String>, listings: List<LanercSourceListing>,
     originals: List<AnimeDownloadEntry>,
 ) {
     private val offline by lazy { originals.associateBy { it.id } }
-    private val available = builtIns + listings.filter { it.enabled && it.installed && !isRetiredAnimeSource(it.id) }
-        .associate { it.id to it.name } + (CLOUD_SOURCE to "网盘")
+    private val available = todayAnimeSources(builtIns, listings)
     private val today = localToday()
     private val now = wallTimeMillis()
 

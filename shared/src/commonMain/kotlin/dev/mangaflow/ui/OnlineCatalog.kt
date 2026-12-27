@@ -136,7 +136,8 @@ private class OnlineSection(val kind: TodayKind) {
             }
             val availability: Flow<Unit> = when (kind) {
                 TodayKind.MANGA -> model.bodySources.entries.map { Unit }
-                TodayKind.GAME -> snapshotFlow { model.galLibrary.value.items }.map { Unit }
+                TodayKind.GAME -> combine(snapshotFlow { model.galLibrary.value.items },
+                    context.observeHiddenGameSources()) { _, _ -> Unit }
                 else -> flowOf(Unit)
             }
             // Changing settings may revoke a source mid-request. Drop the old

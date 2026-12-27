@@ -24,7 +24,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
 
-internal enum class AgendaType { UPDATE, PREMIERE, PLAN }
+internal enum class AgendaType(val label: String) { UPDATE("更新"), PREMIERE("排期"), PLAN("安排") }
 internal data class AgendaEvent(
     val key: String, val owner: String, val day: LocalDate, val title: String,
     val type: AgendaType, val note: String = "", val opensProgress: Boolean = false,
@@ -134,8 +134,7 @@ internal fun rememberAgendaPlan(): AgendaPlan {
 }
 
 @Composable
-internal fun rememberAgendaParts(model: MangaViewModel, entries: List<TodayEntry>): Map<TodayKind, AgendaPart> {
-    val groups = remember(entries) { entries.filter { it.eligible }.groupBy { it.kind } }
+private fun rememberAgendaParts(model: MangaViewModel, groups: Map<TodayKind, List<TodayEntry>>): Map<TodayKind, AgendaPart> {
     val comics = rememberMangaAgenda(model, groups[TodayKind.MANGA].orEmpty())
     val anime = rememberAnimeAgenda(model, groups[TodayKind.ANIME].orEmpty())
     val novels = if (platformKind != PlatformKind.IOS)
@@ -150,16 +149,51 @@ internal fun rememberAgendaParts(model: MangaViewModel, entries: List<TodayEntry
     }
 }
 
-internal fun agendaEvents(
+private fun agendaEvents(
     parts: Map<TodayKind, AgendaPart>, planned: Map<String, LocalDate>, visible: Map<String, TodayEntry>,
+    onlyDay: LocalDate?,
 ): List<AgendaEvent> {
-    val personal = planned.mapNotNull { (id, day) ->
+    val personal = planned.asSequence().mapNotNull { (id, day) ->
+        if (onlyDay != null && day != onlyDay) return@mapNotNull null
         val work = visible[id] ?: return@mapNotNull null
         AgendaEvent("personal:$id", id, day, work.position.ifBlank { work.action }, AgendaType.PLAN,
             "个人安排", opensProgress = work.resume)
     }
-    return (personal + parts.values.flatMap { it.events }).filter { it.owner in visible }
-        .distinctBy { Triple(it.owner, it.day, it.key) }.sortedBy { it.day }
+    // Home only needs today's events. Don't allocate or sort the whole release history.
+    val releases = parts.values.asSequence().flatMap { it.events.asSequence() }
+        .filter { (onlyDay == null || it.day == onlyDay) && it.owner in visible }
+    val rows = (personal + releases).distinctBy { Triple(it.owner, it.day, it.key) }.toList()
+    return if (onlyDay == null) rows.sortedBy { it.day } else rows
+}
+
+/** Both views use a single local snapshot. Network refresh stays in the calendar controls. */
+internal class TodayAgenda(
+    val plan: AgendaPlan,
+    val parts: Map<TodayKind, AgendaPart>,
+    val visible: Map<String, TodayEntry>,
+    val events: List<AgendaEvent>,
+    val today: LocalDate,
+)
+
+@Composable
+internal fun rememberTodayAgenda(
+    model: MangaViewModel, entries: List<TodayEntry>, groups: Map<TodayKind, List<TodayEntry>>, fullCalendar: Boolean,
+): TodayAgenda {
+    val plan = rememberAgendaPlan()
+    val parts = rememberAgendaParts(model, groups)
+    val visible = remember(entries) { entries.filter { it.eligible }.associateBy { it.key } }
+    // Handle an open sheet crossing midnight, resume from sleep and time-zone changes.
+    val today by produceState(localToday()) {
+        while (true) {
+            delay(60_000L)
+            value = localToday()
+        }
+    }
+    val day = today.takeUnless { fullCalendar }
+    val events = remember(parts.values.map { it.events }, plan.plans, visible, day) {
+        agendaEvents(parts, plan.plans, visible, day)
+    }
+    return TodayAgenda(plan, parts, visible, events, today)
 }
 
 /** Only calendar dates leave the agenda. Background notices never contain a title or source. */

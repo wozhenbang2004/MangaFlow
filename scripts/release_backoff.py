@@ -8,6 +8,19 @@ from urllib.error import HTTPError
 from urllib.request import urlopen
 
 
+def github_json(response):
+    # These endpoints always return JSON objects or arrays, including writes.
+    # An empty/truncated 2xx body is ambiguous. Let the caller retry a read or
+    # reconcile a write without logging the body or replaying a mutation.
+    try:
+        result = json.load(response)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException("Incomplete GitHub release response") from None
+    if not isinstance(result, (dict, list)):
+        raise HTTPException("Unexpected GitHub release response")
+    return result
+
+
 def _integer(headers, name):
     value = headers.get(name, "").strip()
     return int(value) if re.fullmatch(r"[0-9]{1,12}", value) else None

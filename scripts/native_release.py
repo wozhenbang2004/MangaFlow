@@ -14,7 +14,7 @@ from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
-from release_backoff import github_response
+from release_backoff import github_json, github_response
 
 
 PUBLISH_REPOSITORY = "wozhenbang2004/MangaFlow"
@@ -50,7 +50,7 @@ def request_json(url: str, *, data: bytes | None = None, content_type: str = "ap
                 raise TimeoutError("Android release handoff timed out. Windows installers remain in workflow artifacts.")
         try:
             with github_response(request, timeout, deadline) as response:
-                return json.load(response)
+                return github_json(response)
         except HTTPError as error:
             if missing and error.code == 404:
                 return None
