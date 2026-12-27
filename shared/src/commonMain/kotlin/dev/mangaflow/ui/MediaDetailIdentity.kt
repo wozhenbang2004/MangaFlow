@@ -1,5 +1,22 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.lerp
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MangaMotion
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -148,12 +165,61 @@ internal fun MediaDetailSynopsis(
     }
 }
 
+@Composable
+private fun ProfileSynopsis(text: String, split: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember(text) { mutableStateOf(false) }
+    var truncated by remember(text, split) { mutableStateOf(false) }
+    // Some catalogues put an entire sample chapter here. Don't lay that out just to reach the tags.
+    val preview = remember(text) { text.take(1024).trimEnd { it.isHighSurrogate() } }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("简介", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
+            color = colors.primary)
+        SelectionContainer {
+            Text((if (expanded) text else preview).ifBlank { "暂无简介" },
+                fontFamily = mangaFontFamily(MangaFontScene.READING), fontSize = 16.sp, lineHeight = 28.sp,
+                color = if (text.isBlank()) colors.onSurfaceVariant else colors.onSurface,
+                maxLines = if (expanded) Int.MAX_VALUE else if (split) 12 else 6,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { if (!expanded) truncated = it.hasVisualOverflow })
+        }
+        if (truncated || expanded || text.length > preview.length) MotionTextButton(
+            onClick = { expanded = !expanded }, modifier = Modifier.heightIn(min = 44.dp)) {
+            Text(if (expanded) "收起简介" else "展开完整简介")
+        }
+    }
+}
+
+@Composable
+private fun Modifier.profilePaper(pigment: Color?, image: coil3.Image?): Modifier {
+    val access = LocalPlatformAccessibilityPreferences.current
+    if (access.increaseContrast || access.reduceTransparency) return this
+    val colors = MaterialTheme.colorScheme
+    val swatch by androidx.compose.runtime.key(image) {
+        produceState<Color?>(null, image) {
+            if (image != null) value = withContext(Dispatchers.Default) { FeaturedCoverColors.sample(image) }
+        }
+    }
+    val tint = animateColorAsState(pigment ?: swatch ?: colors.primary,
+        if (LocalMotionEnabled.current) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(),
+        label = "detail-cover-tone")
+    return drawWithCache {
+        val paper = colors.surface.copy(alpha = 1f)
+        val ink = tint.value
+        val wash = Brush.linearGradient(listOf(lerp(paper, ink, .24f), lerp(paper, ink, .085f), paper))
+        val fade = Brush.verticalGradient(listOf(Color.Transparent, paper),
+            startY = size.height * .68f, endY = size.height.coerceAtLeast(1f))
+        onDrawBehind { drawRect(wash); drawRect(fade) }
+    }
+}
+
 /** One scroll owner keeps long titles, a full synopsis and source-specific actions reachable at any scale. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MediaDetailSheet(
     title: String, synopsis: String, onDismiss: () -> Unit, backdrop: HazeState? = null,
     byline: String = "", cover: (@Composable (Modifier) -> Unit)? = null,
+    section: MediaCoverSection, pigment: Color? = null, image: coil3.Image? = null, landscape: Boolean = false,
     headerAction: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
     identityExtra: (@Composable () -> Unit)? = null, overview: (@Composable () -> Unit)? = null,
     facts: @Composable (dismiss: () -> Unit) -> Unit = {},
@@ -161,19 +227,30 @@ internal fun MediaDetailSheet(
     val desktop = platformKind == PlatformKind.DESKTOP
     val colors = MaterialTheme.colorScheme
     val copy = rememberCopyTitle(title)
-    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 816.dp, backdrop = backdrop,
+    val sectionName = when (section) {
+        MediaCoverSection.MANGA -> "漫画"
+        MediaCoverSection.ANIME -> "番剧"
+        MediaCoverSection.NOVEL -> "轻小说"
+        MediaCoverSection.GALGAME -> "Galgame"
+    }
+    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 920.dp, backdrop = backdrop,
         containerColor = colors.surface, contentColor = colors.onSurface) { dismiss ->
         val scroll = rememberScrollState()
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = if (desktop) 644.dp else 600.dp)) {
+        BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = if (desktop) 736.dp else 680.dp)) {
             val split = maxWidth >= 660.dp * scale
             val pinHeader = maxHeight >= 260.dp * scale
-            val showCover = cover != null && maxWidth >= 324.dp * scale
-            val moveAction = headerAction != null && maxWidth < 320.dp * scale
+            val showCover = cover != null && maxWidth >= 256.dp * scale
+            val stack = showCover && (maxWidth < 350.dp * scale || landscape && !split)
+            val inset = if (split) 28.dp else 18.dp
+            val moveAction = headerAction != null && maxWidth < 362.dp * scale
+            val collapsed by remember(scroll) {
+                derivedStateOf { scroll.value > scroll.viewportSize / 3 && scroll.value > 0 }
+            }
             val header: @Composable () -> Unit = {
                 Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text("作品资料", Modifier.weight(1f).semantics { heading() },
+                    Text(if (pinHeader && collapsed) title else "${sectionName}资料", Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (!moveAction) headerAction?.invoke(dismiss)
                     if (title.isNotBlank()) MotionIconButton(onClick = copy, modifier = Modifier.size(48.dp),
@@ -185,15 +262,15 @@ internal fun MediaDetailSheet(
                     }
                 }
             }
-            val description: @Composable () -> Unit = {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("简介", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
-                        color = colors.primary)
+            val titleBlock: @Composable () -> Unit = {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (byline.isNotBlank()) Text(byline, style = MaterialTheme.typography.labelLarge,
+                        color = colors.onSurfaceVariant)
                     SelectionContainer {
-                        Text(synopsis.ifBlank { "暂无简介" }, fontFamily = mangaFontFamily(MangaFontScene.READING),
-                            fontSize = 16.sp, lineHeight = 28.sp,
-                            color = if (synopsis.isBlank()) colors.onSurfaceVariant else colors.onSurface)
+                        Text(title, Modifier.semantics { heading() },
+                            style = if (split) browseTitleStyle(32.sp, 40.sp) else browseTitleStyle(24.sp, 31.sp))
                     }
+                    if (split) identityExtra?.invoke()
                 }
             }
             Column(Modifier.fillMaxWidth()) {
@@ -201,33 +278,37 @@ internal fun MediaDetailSheet(
                 Box(Modifier.fillMaxWidth().weight(1f, fill = false)) {
                     Column(Modifier.fillMaxWidth().verticalScroll(scroll)) {
                         if (!pinHeader) header()
-                        Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = if (desktop) 28.dp else 20.dp,
-                            top = 8.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                                    if (cover != null && showCover) {
-                                        val width = if (split) 96.dp else 72.dp
-                                        cover(Modifier.size(width, width * 1.44f))
-                                    }
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        if (byline.isNotBlank()) Text(byline, style = MaterialTheme.typography.labelLarge,
-                                            color = colors.onSurfaceVariant)
-                                        SelectionContainer {
-                                            Text(title, Modifier.semantics { heading() },
-                                                style = if (split) browseTitleStyle(30.sp, 38.sp) else browseTitleStyle(23.sp, 30.sp))
-                                        }
-                                    }
-                                }
-                                identityExtra?.invoke()
-                                if (moveAction) headerAction?.invoke(dismiss)
-                            }
-                            overview?.invoke()
-                            if (split) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-                                Box(Modifier.weight(1.55f)) { description() }
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) { facts(dismiss) }
+                        Column(Modifier.fillMaxWidth().profilePaper(pigment, image)
+                            .padding(horizontal = inset, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (stack) {
+                                cover?.invoke(if (landscape) Modifier.fillMaxWidth().height(132.dp)
+                                    else Modifier.size(78.dp, 112.dp))
+                                titleBlock()
                             } else {
-                                description()
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(if (split) 24.dp else 16.dp)) {
+                                    if (cover != null && showCover) {
+                                        val width = if (split) 122.dp else 90.dp
+                                        cover(if (landscape) Modifier.size(224.dp, 132.dp)
+                                            else Modifier.size(width, width * 1.46f))
+                                    }
+                                    Box(Modifier.weight(1f)) { titleBlock() }
+                                }
+                            }
+                            if (!split) identityExtra?.invoke()
+                            if (moveAction) headerAction?.invoke(dismiss)
+                        }
+                        Column(Modifier.fillMaxWidth().padding(start = inset, end = inset, bottom = 28.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            if (overview != null) Box(Modifier.fillMaxWidth()
+                                .background(colors.surfaceContainerLow, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 14.dp, vertical = 8.dp)) { overview() }
+                            if (split) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                                Box(Modifier.weight(1.4f)) { ProfileSynopsis(synopsis, true) }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) { facts(dismiss) }
+                            } else {
+                                ProfileSynopsis(synopsis, false)
+                                Spacer(Modifier.fillMaxWidth().height(1.dp).background(colors.outlineVariant))
                                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) { facts(dismiss) }
                             }
                         }

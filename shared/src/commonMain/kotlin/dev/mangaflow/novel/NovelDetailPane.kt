@@ -92,7 +92,9 @@ import dev.mangaflow.ui.CompactSearchResumeButton
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -194,6 +196,7 @@ internal fun NovelDetailPane(
     onRestart: (NovelChapter) -> Unit,
     onResume: () -> Unit,
     directoryChapter: String?,
+    matchedChapter: String? = null,
     onDirectoryLocated: () -> Unit,
     onDownload: (NovelChapter) -> Unit,
     onSave: () -> Unit,
@@ -361,7 +364,7 @@ internal fun NovelDetailPane(
     LaunchedEffect(owner) { launchTarget = null }
     LaunchedEffect(owner, directoryChapter, openVolume, chapterLoading) {
         if (directoryChapter == null || openVolume == null || chapterLoading) return@LaunchedEffect
-        // Only the explicit directory button follows the reader across chapters and volumes.
+        // Only an explicit directory or confirmed edition jump follows a specific chapter.
         // Ordinary Back to the same volume keeps its filters, position and keyboard target.
         enterVolume(openVolume, directoryChapter)
         onDirectoryLocated()
@@ -520,7 +523,7 @@ internal fun NovelDetailPane(
         val openIntroduction = { sheet = NovelDetailSheet.INTRODUCTION }
         val summary: @Composable () -> Unit = {
             NovelDetailHero(
-                book, facts, cover, coverHeight, compact, small, short, split, synopsisLines, arrival,
+                book, facts, cover.draw, coverHeight, compact, small, short, split, synopsisLines, arrival,
                 active = active, onIntroduction = openIntroduction,
                 onCatalogue = if (split) null else jumpToCatalogue,
                 onSources = onOpenSources,
@@ -843,6 +846,7 @@ internal fun NovelDetailPane(
                                     searchTerm = query.trim(), savedBlock = chapterPositions[chapter.id],
                                     modifier = Modifier.sceneArrival(if (index < 8) arrival else null, 4 + index / 3, 9.dp),
                                     isCurrent = checkpoint?.volumeId == openVolume && checkpoint?.chapter?.id == chapter.id,
+                                    matched = chapter.id == matchedChapter,
                                     localEdition = localEdition,
                                     marks = volumeMarks[chapter.id].orEmpty(), backdrop = backdrop, active = active,
                                     onOpenMark = { mark ->
@@ -1049,9 +1053,21 @@ internal fun NovelBookSourceSheet(
     currentEdition: NovelBookKey? = null,
     notes: Map<NovelBookKey, String> = emptyMap(),
     ownsSelection: () -> Boolean = { true },
+    comparison: NovelEditionComparison? = null,
 ) {
     var pendingSource by remember(book.key) { mutableStateOf<NovelBook?>(null) }
     var pendingResume by remember(book.key) { mutableStateOf<NovelCheckpoint?>(null) }
+    var comparing by remember(comparison) { mutableStateOf<NovelBook?>(null) }
+    var revision by remember(comparison) { mutableIntStateOf(0) }
+    var result by remember(comparison) { mutableStateOf<Result<NovelEditionMatch>?>(null) }
+    var pendingMatch by remember(comparison) { mutableStateOf<NovelEditionMatch?>(null) }
+    LaunchedEffect(comparison, comparing, revision) {
+        val owner = comparison ?: return@LaunchedEffect
+        val candidate = comparing ?: return@LaunchedEffect
+        val ticket = revision
+        val checked = novelResult { owner.compare(candidate) }
+        if (ticket == revision && comparing == candidate && ownsSelection()) result = checked
+    }
     val window = LocalMangaWindow.current
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val short = window.height < 388.dp * scale
@@ -1061,9 +1077,11 @@ internal fun NovelBookSourceSheet(
         val owned = ownsSelection()
         val selected = sources.firstOrNull { it == pendingSource && it.key != currentEdition }
         val resume = pendingResume?.takeIf { point -> sources.any { it.key == point.book.key } }
+        val match = pendingMatch?.takeIf { it === result?.getOrNull() && it.edition in sources }
         onDismiss()
         if (owned) {
-            if (resume != null) onResumeEdition?.invoke(resume)
+            if (match != null) comparison?.locate?.invoke(match)
+            else if (resume != null) onResumeEdition?.invoke(resume)
             else if (selected != null) onSource(selected)
         }
     }, backdrop = backdrop, desktopCloseButton = true) { dismiss ->
@@ -1104,6 +1122,44 @@ internal fun NovelBookSourceSheet(
                         if (acceptsCallbacks()) {
                             pendingResume = point
                             dismiss()
+                        }
+                    }
+                }
+                if (!selected && comparison != null) {
+                    val checking = source == comparing
+                    val match = result?.getOrNull()?.takeIf { checking }
+                    val error = result?.exceptionOrNull()?.takeIf { checking }
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                        if (checking) {
+                            val status = when {
+                                match != null -> "${match.volume.title} · ${match.chapter.title}"
+                                error != null -> (error as? NovelMatchRefusal)?.reason ?: "暂时无法读取此版本目录。"
+                                else -> "正在比对分卷与章节…"
+                            }
+                            Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                style = MaterialTheme.typography.bodyMedium, color = DetailForeground)
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            val label = if (match != null) "只定位目录，保留两版进度"
+                                else "读至 · ${comparison.origin.chapter.title}"
+                            Text(label, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall, color = DetailSecondary)
+                            if (checking && match == null && error == null) {
+                                MotionTextButton(onClick = { comparing = null }) { Text("取消") }
+                            } else if (match != null) {
+                                MotionTextButton(onClick = {
+                                    if (acceptsCallbacks() && ownsSelection() && result?.getOrNull() === match) {
+                                        pendingMatch = match
+                                        dismiss()
+                                    }
+                                }) { Text("切换并定位") }
+                            } else MotionTextButton(onClick = {
+                                if (acceptsCallbacks() && ownsSelection()) {
+                                    result = null
+                                    comparing = source
+                                    revision++
+                                }
+                            }) { Text(if (error != null) "重试比对" else "比对章节") }
                         }
                     }
                 }
@@ -1165,6 +1221,7 @@ private fun NovelChapterRow(
     savedBlock: Int?,
     marks: List<NovelBookmark>, backdrop: HazeState, active: Boolean, onOpenMark: (NovelBookmark) -> Unit,
     isCurrent: Boolean,
+    matched: Boolean,
     localEdition: Boolean,
     onRead: () -> Unit,
     onRestart: () -> Unit,
@@ -1183,10 +1240,12 @@ private fun NovelChapterRow(
     }
     val location = savedBlock?.let { (if (isCurrent) "上次阅读" else "读至") + " · 章内位置 ${it + 1L}" }
     val note = if (transfer != null && location != null) "$location · $transfer" else transfer ?: location
-    val status = if (marks.isEmpty()) note else listOfNotNull(note, "${marks.size} 枚书签").joinToString(" · ")
+    val status = listOfNotNull("跨源定位".takeIf { matched }, note,
+        "${marks.size} 枚书签".takeIf { marks.isNotEmpty() }).joinToString(" · ").takeIf { it.isNotBlank() }
     val hovered by interaction.collectIsHoveredAsState()
     val highlight = when {
         isCurrent -> colors.primary.copy(alpha = .12f)
+        matched -> colors.tertiary.copy(alpha = .12f)
         readable && hovered -> colors.primary.copy(alpha = .055f)
         else -> colors.onSurface.copy(alpha = .032f)
     }

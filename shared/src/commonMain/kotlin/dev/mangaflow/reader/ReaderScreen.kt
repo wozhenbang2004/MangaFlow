@@ -2565,6 +2565,7 @@ fun ReaderScreen(
     ReaderSpreadDialog(
         visible = showSpreadAdjustment && pages.isNotEmpty(),
         pages = pages,
+        groups = spreadGroups,
         currentPage = pageIndex,
         preferences = preferences,
         manualSingles = manualSingles,
@@ -2578,13 +2579,15 @@ fun ReaderScreen(
         },
         backdrop = readerBackdrop,
         onCoverChange = { cover ->
-            cursor.scrollOffset = 0
-            updatePreferences(preferences.copy(coverAlone = cover))
+            if (active && !leavingReader && !chapterChangeRequested && chapterId == chapter.id) {
+                cursor.scrollOffset = 0
+                updatePreferences(preferences.copy(coverAlone = cover))
+            }
         },
         onCorrection = correction@{ page, single ->
             val preview = presentedCollection
-            if (preview != null && (!active || leavingReader || chapterChangeRequested ||
-                    chapterId != chapter.id || page !in pages.indices)) return@correction
+            if (!active || leavingReader || chapterChangeRequested ||
+                chapterId != chapter.id || page !in pages.indices) return@correction
             cursor.scrollOffset = 0
             manualSingles = if (single) manualSingles + page else manualSingles - page
             if (preview == null) {
@@ -2599,11 +2602,13 @@ fun ReaderScreen(
                     actionReceipt = ReaderCommandReceipt(ReaderCommandKind.ISSUE, "本页已调整预览，未确认保存到章节")
             }
         },
-        onClearCorrections = {
+        // A saved picture owns an old snapshot, never the current chapter's full correction set.
+        onClearCorrections = if (presentedCollection == null && active && !leavingReader &&
+            !chapterChangeRequested && chapterId == chapter.id) ({
             cursor.scrollOffset = 0
             manualSingles = emptySet()
             libraryStore.saveSpreadSingles(manga.id, chapterId, emptySet())
-        },
+        }) else null,
         onDismiss = { showSpreadAdjustment = false },
     )
     if (!dockedPanels) chaptersPanel(false)
@@ -6805,6 +6810,7 @@ private fun rememberReaderTouchExploration(): Boolean =
 private fun ReaderSpreadDialog(
     visible: Boolean,
     pages: List<Page>,
+    groups: List<PageSpread>,
     currentPage: Int,
     preferences: ReaderPreferences,
     manualSingles: Set<Int>,
@@ -6814,12 +6820,9 @@ private fun ReaderSpreadDialog(
     backdrop: HazeState,
     onCoverChange: (Boolean) -> Unit,
     onCorrection: (page: Int, single: Boolean) -> Unit,
-    onClearCorrections: () -> Unit,
+    onClearCorrections: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
-    val first = currentPage.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
-    val original = pages.getOrNull(first)
-    val wide = first in detectedSingles || original != null && wideReaderImage(original.width, original.height)
     val colors = MaterialTheme.colorScheme
     MotionDialog(visible = visible, onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val availableHeight = LocalMangaWindow.current.panelHeight
@@ -6828,9 +6831,10 @@ private fun ReaderSpreadDialog(
                 ReaderPanelHeading("错页校正", "关闭校正", onDismiss)
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
                     .padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("当前从第 ${first + 1} 页开始", color = colors.onSurface, fontSize = 13.sp)
-                    Text("把这一页设为独页，后续两页重新配对。原始图片顺序保持不变。",
-                        color = colors.onSurfaceVariant, fontSize = 12.sp)
+                    SpreadCorrectionPreview(pages, groups, currentPage, preferences, detectedSingles, manualSingles) { page, single ->
+                        onCorrection(page, single)
+                        onDismiss()
+                    }
                     if (newWidePages.isNotEmpty()) {
                         val examples = newWidePages.take(3).joinToString("、") { (it + 1).toString() }
                         val suffix = if (newWidePages.size > 3) " 等" else ""
@@ -6842,21 +6846,17 @@ private fun ReaderSpreadDialog(
                         }
                     }
                     ReaderToggle("封面独页", preferences.coverAlone) { onCoverChange(it); onDismiss() }
-                    if (first == 0 && preferences.coverAlone) {
-                        Text("封面已经独立。关闭上方开关可让第一页参与拼页。", color = colors.onSurfaceVariant, fontSize = 12.sp)
-                    } else if (wide) {
-                        Text("这一页是宽幅原图，保持整页显示。", color = colors.onSurfaceVariant, fontSize = 12.sp)
-                    } else {
+                    if (onClearCorrections != null && manualSingles.isNotEmpty()) {
+                        var confirmClear by remember(visible, manualSingles) { mutableStateOf(false) }
                         TextButton(onClick = {
-                            onCorrection(first, first !in manualSingles)
-                            onDismiss()
+                            if (!confirmClear) confirmClear = true else {
+                                onClearCorrections()
+                                onDismiss()
+                            }
                         }) {
-                            Text(if (first in manualSingles) "恢复第 ${first + 1} 页的自动拼接"
-                                else "第 ${first + 1} 页独立，后续重新配对", color = colors.onSurface, fontSize = 13.sp)
+                            Text(if (confirmClear) "确认清除本章 ${manualSingles.size} 处手动调整" else "清除本章调整",
+                                color = if (confirmClear) colors.error else colors.onSurfaceVariant, fontSize = 12.sp)
                         }
-                    }
-                    if (manualSingles.isNotEmpty()) TextButton(onClick = { onClearCorrections(); onDismiss() }) {
-                        Text("清除本章调整", color = colors.onSurfaceVariant, fontSize = 12.sp)
                     }
                 }
             }

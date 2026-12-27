@@ -70,7 +70,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 
-private data class NovelSelection(val book: NovelBook, val alternatives: List<NovelBook>)
+private data class NovelSelection(
+    val book: NovelBook, val alternatives: List<NovelBook>, val landing: NovelEditionLanding? = null,
+)
 private enum class NovelReaderOrigin { LIST, DIRECTORY, HOME, OFFLINE }
 private class NovelOpenedChapter(val document: NovelDocument, val position: Int)
 private class NovelReadingTarget(
@@ -435,6 +437,27 @@ internal fun NovelWorkspace(
         onDispose { catalogue.cancelRequests() }
     }
     val browseContext = LocalMangaContext.current
+    var landing by remember(current) { mutableStateOf(current?.landing) }
+    var matchedChapter by remember(directoryToken) { mutableStateOf<String?>(null) }
+    LaunchedEffect(visit, directoryToken, detailResult, chapterResult, chosenVolume, readingTarget, active) {
+        val target = landing ?: return@LaunchedEffect
+        if (!active || readingTarget != null || chosenVolume != target.volumeId) {
+            landing = null
+            return@LaunchedEffect
+        }
+        val loaded = detailResult ?: return@LaunchedEffect
+        val fetched = loaded.getOrNull()
+        if (fetched != null && volumeId == target.volumeId && !usingOffline && chapterResult == null)
+            return@LaunchedEffect
+        val valid = fetched != null && !offlineDirectory && chapterResult?.isSuccess == true &&
+            volumeId == target.volumeId && target.matches(fetched, chapters)
+        landing = null
+        if (valid && target.version == versionFor(target.book.key.sourceId) &&
+            (target.book.sourceId != "copy" || target.copyUser == services.copyAccount.profile.value?.username)) {
+            matchedChapter = target.chapter.id
+            directoryTarget = target.volumeId to target.chapter.id
+        } else showPlatformMessage(browseContext, "目标目录已变化，请在该版本中自行选择章节。")
+    }
     LaunchedEffect(catalogue, browseVisible, selectedVersions) {
         if (!browseVisible) return@LaunchedEffect
         // A restored reading visit needs no provider requests. Switching back and forth in
@@ -1074,6 +1097,7 @@ internal fun NovelWorkspace(
                         if (volumeId != null && ownsChapter(chapter)) read(detail.book, volumeId, chapter, position = 0)
                     },
                     directoryChapter = directoryTarget?.takeIf { it.first == volumeId }?.second,
+                    matchedChapter = matchedChapter,
                     onDirectoryLocated = { directoryTarget = null },
                     onDownload = { chapter ->
                         val key = NovelChapterKey(detail.book.key, chapter.id)
@@ -1306,7 +1330,49 @@ internal fun NovelWorkspace(
             if (edition.key == current.book.key) return
             chosenVolume?.let { editionVolumes[current.book.key] = it }
             chosenVolume = editionVolumes[edition.key]
-            selection = current.copy(book = edition)
+            selection = current.copy(book = edition, landing = null)
+        }
+        val origin = resumableBooks[current.book.key]
+        val copyUser = copyProfile?.username
+        val canCompare = pageActive && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && !offlineDirectory &&
+            detailResult?.isSuccess == true && chapterResult?.isSuccess == true && current.book.sourceId != services.local.id
+        val comparison = remember(visit, directoryToken, origin, canCompare, versions, copyUser) {
+            if (!canCompare || origin == null || origin.volumeId != volumeId || onlineDetail == null) return@remember null
+            fun owns(edition: NovelBook): Boolean {
+                val owners = listOf(current.book.sourceId, edition.sourceId)
+                return activeNow && selection === current && reading == null && liveDirectory === directoryToken &&
+                    edition in current.alternatives && owners.all { versions[it] == versionFor(it) } &&
+                    ("copy" !in owners || services.copyAccount.profile.value?.username == copyUser) &&
+                    services.currentProgress().firstOrNull { it.book.key == origin.book.key } == origin
+            }
+            NovelEditionComparison(origin, compare = { edition ->
+                services.compareEdition(origin, onlineDetail, chapters, edition) { owns(edition) }
+            }, locate = { match ->
+                val edition = match.edition
+                if (!owns(edition)) {
+                    showPlatformMessage(browseContext, "阅读位置或来源已变化，请重新比对。")
+                } else {
+                    val version = versions.getValue(edition.sourceId)
+                    val next = NovelEditionLanding(match.detail.book, match.volume.id, match.volume.title,
+                        match.chapter, version, copyUser)
+                    // Seed only the exact target catalogue and obey its normal cache policy.
+                    if (services.canReuseDirectory(match.loadedAt)) {
+                        val targetAccount = when (edition.sourceId) {
+                            "copy" -> copyUser
+                            "wenku8" -> "wenku8/${version.session}"
+                            else -> null
+                        }
+                        recentDirectories[edition.key] = NovelDirectoryVisit(edition, version.route, targetAccount).also {
+                            it.loadedAt = match.loadedAt
+                            it.detail = match.detail
+                            it.publish(match.volume, match.chapters)
+                        }
+                    }
+                    chosenVolume?.let { editionVolumes[current.book.key] = it }
+                    chosenVolume = next.volumeId
+                    selection = current.copy(book = edition, landing = next)
+                }
+            })
         }
         NovelBookSourceSheet(
             book = detail?.book?.takeIf { it.key == current.book.key } ?: current.book,
@@ -1314,6 +1380,7 @@ internal fun NovelWorkspace(
             sourceLabel = services::label,
             backdrop = bookBackdrop,
             currentEdition = current.book.key, progress = resumableBooks, notes = notes,
+            comparison = comparison,
             ownsSelection = {
                 activeNow && selection === current && reading == null && sourceSheetOwner == current.book.key
             },

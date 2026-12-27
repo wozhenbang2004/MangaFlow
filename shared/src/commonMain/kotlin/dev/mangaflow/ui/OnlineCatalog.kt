@@ -16,7 +16,6 @@ import dev.mangaflow.anime.ui.AnimePoster
 import dev.mangaflow.data.searchFailureMessage
 import dev.mangaflow.galgame.GalOnlineThumb
 import dev.mangaflow.experience.ExperiencePolicyStore
-import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.novel.NovelCover
 import dev.mangaflow.platform.LocalMangaContext
@@ -24,6 +23,7 @@ import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -41,18 +42,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val GROUP_LIMIT = 12
+private const val FIRST_SOURCES = 2
 private val onlineRequests = Semaphore(5)
 
 private data class OnlineAnswer(val rows: List<OnlineWork> = emptyList(), val problem: String? = null)
 
-private suspend fun OnlineProvider.request(limit: Int): OnlineAnswer {
+private suspend fun OnlineProvider.request(limit: Int, retry: Boolean): OnlineAnswer {
     if (route == null) return OnlineAnswer(problem = "请检查来源线路设置")
     return try {
         onlineRequests.withPermit {
             withTimeoutOrNull(18_000L) {
                 withContext(Dispatchers.IO) {
                     check(current())
-                    val rows = read().asSequence().filter { it.title.isNotBlank() }
+                    val rows = read(retry).asSequence().filter { it.title.isNotBlank() }
                         .distinctBy { it.key }.take(limit).toList()
                     check(current())
                     OnlineAnswer(rows)
@@ -75,44 +77,71 @@ private class OnlineSection(val kind: TodayKind) {
         private set
     var attempt by mutableIntStateOf(0)
         private set
-    private val successful = mutableMapOf<Pair<String, DownloadRouteSnapshot>, OnlineAnswer>()
+    private var choose: ((String?) -> Unit)? = null
 
-    fun retry(shown: OnlineGroup) {
-        if (shown !== group || shown.loading || shown.error == null) return
+    fun request(shown: OnlineGroup, id: String?) {
+        if (shown !== group || shown.offline) return
+        val active = choose
+        if (active != null) return active(id)
+        if (id != null || shown.loading || shown.error == null) return
         group = shown.copy(loading = true, error = null)
         attempt++
     }
 
-    private suspend fun fetch(sources: List<OnlineProvider>) = coroutineScope {
+    private suspend fun fetch(sources: List<OnlineProvider>, connection: Flow<Boolean>) {
+        val requested = mutableSetOf<String>()
         val answers = linkedMapOf<String, OnlineAnswer>()
-        val names = sources.map { it.label }
-        val limit = GROUP_LIMIT / sources.size
-        for (source in sources) {
-            val route = source.route ?: continue
-            successful[source.id to route]?.let { answers[source.id] = it }
-        }
+        val limit = GROUP_LIMIT / minOf(FIRST_SOURCES, sources.size)
         fun publish() {
             // Keep visible rows in place as slower catalogues finish. Reserve
             // space for each rather than replacing the first result page.
             val rows = answers.values.flatMap { it.rows.take(limit) }.distinctBy { it.key }
-            val problems = sources.mapNotNull { source ->
-                answers[source.id]?.problem?.let { source.label + " · " + it }
+            val states = sources.map { source ->
+                val answer = answers[source.id]
+                OnlineSourceStatus(source.id, source.label, source.id in requested,
+                    answer?.rows?.mapTo(mutableSetOf()) { it.key }, answer?.problem)
             }
-            group = OnlineGroup(kind, rows, loading = answers.size < sources.size,
-                error = problems.joinToString("  ").ifBlank { null }, sources = names)
+            val problems = states.mapNotNull { state -> state.problem?.let { state.name + " · " + it } }
+            group = OnlineGroup(kind, rows, loading = answers.size < requested.size,
+                error = problems.joinToString("  ").ifBlank { null }, sources = states)
         }
-        publish()
-        for (source in sources) {
-            if (source.id in answers) continue
-            launch {
-                val answer = source.request(limit)
-                currentCoroutineContext().ensureActive()
-                val route = source.route
-                if (answer.problem == null && route != null) {
-                    successful[source.id to route] = answer
-                }
-                answers[source.id] = answer
+        var first = true
+        connection.collectLatest { offline ->
+            // Cancelling only this online interval leaves complete rows and the explicit
+            // list of requested sources intact. Reconnection must not resubmit a term.
+            if (offline) {
+                if (first) requested.addAll(sources.take(FIRST_SOURCES).map { it.id })
+                first = false
+                for (id in requested) if (id !in answers) answers[id] = OnlineAnswer(problem = "联网后可重试")
                 publish()
+                group = group.copy(error = "网络已断开，已保留返回的结果", offline = true)
+            } else coroutineScope {
+                fun start(source: OnlineProvider) {
+                    val retry = !requested.add(source.id)
+                    if (retry && answers[source.id]?.problem == null) return
+                    answers.remove(source.id)
+                    launch {
+                        val answer = source.request(limit, retry || attempt > 0)
+                        currentCoroutineContext().ensureActive()
+                        answers[source.id] = answer
+                        publish()
+                    }
+                }
+                if (first) sources.take(FIRST_SOURCES).forEach(::start)
+                first = false
+                publish()
+                choose = { id ->
+                    if (isActive) {
+                        if (id == null) sources.filter { answers[it.id]?.problem != null }.forEach(::start)
+                        else sources.firstOrNull { it.id == id }?.let(::start)
+                        publish()
+                    }
+                }
+                try {
+                    awaitCancellation()
+                } finally {
+                    choose = null
+                }
             }
         }
     }
@@ -125,7 +154,7 @@ private class OnlineSection(val kind: TodayKind) {
         try {
             val (routing, sources) = withContext(Dispatchers.IO) {
                 val store = DownloadRoutingStore.get(context)
-                store to onlineProviders(kind, context, model, query, retry = attempt > 0)
+                store to onlineProviders(kind, context, model, query)
             }
             if (sources.isEmpty()) {
                 group = OnlineGroup(kind, emptyList(), false, when (kind) {
@@ -146,35 +175,17 @@ private class OnlineSection(val kind: TodayKind) {
             val connection = ExperiencePolicyStore.get(context).usage
                 .map { it.resources.networkAvailable == false }.distinctUntilChanged()
             var started = false
-            var revoked = false
-            var interrupted = false
-            combine(routing.state, availability, connection) { _, _, offline ->
-                sources.all { it.current() } to offline
-            }.distinctUntilChanged().flowOn(Dispatchers.IO).collectLatest { (valid, offline) ->
-                // collectLatest cancels pending transfers first. Keep successful visible rows,
-                // but never send a previous term again just because connectivity came back.
-                if (!valid) revoked = true
-                when {
-                    revoked -> {
-                        successful.clear()
-                        group = OnlineGroup(kind, emptyList(), false, "来源或线路已变化，请重新搜索")
-                    }
-                    offline && (group.loading || interrupted) -> {
-                        interrupted = true
-                        group = group.copy(loading = false, error = "网络已断开，可先查看本机内容")
-                    }
-                    interrupted -> group = group.copy(error = "联网后点重试可补齐结果")
-                    !started -> {
-                        started = true
-                        fetch(sources)
-                    }
+            combine(routing.state, availability) { _, _ -> sources.all { it.current() } }
+                .distinctUntilChanged().flowOn(Dispatchers.IO).collectLatest { valid ->
+                    val first = !started
+                    started = true
+                    if (first && valid) fetch(sources, connection)
+                    else group = OnlineGroup(kind, emptyList(), false, "来源或线路已变化，请重新搜索")
                 }
-            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
-            successful.clear()
             group = OnlineGroup(kind, emptyList(), false, "暂时无法读取来源设置，请重试")
         }
     }
@@ -193,9 +204,9 @@ internal fun rememberOnlineCatalog(model: MangaViewModel, request: OnlineQuery):
             LaunchedEffect(section, section.attempt) { section.load(context, model, request.query.trim()) }
         }
         val groups = sections.map { it.group }
-        OnlineCatalog(groups) { kind ->
+        OnlineCatalog(groups) { kind, id ->
             val index = sections.indexOfFirst { it.kind == kind }
-            if (index >= 0) sections[index].retry(groups[index])
+            if (index >= 0) sections[index].request(groups[index], id)
         }
     }
 }

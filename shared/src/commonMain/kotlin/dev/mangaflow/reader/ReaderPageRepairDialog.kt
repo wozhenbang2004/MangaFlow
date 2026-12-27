@@ -225,7 +225,11 @@ internal fun ReaderPageRepairDialog(
                             contentDescription = "仅替换原来源 $primarySource 第 ${content.primaryIndex + 1} 页，" +
                                 "使用 ${content.variant.sourceName} 第 ${content.targetIndex + 1} 页"
                         })
-                    Text(if (targetMatchesPreview) "确认相同画面；附近位置仅为估算。" else "先打开输入的备用页，再确认画面。",
+                    Text(when {
+                        !targetMatchesPreview -> "先打开输入的备用页，再确认画面。"
+                        content.estimateFromNearby -> "根据前后已对齐的页码推算，请核对画面。"
+                        else -> "请核对两张图，确认后只替换这一页。"
+                    },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }

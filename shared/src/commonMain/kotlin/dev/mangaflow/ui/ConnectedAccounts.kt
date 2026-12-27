@@ -40,6 +40,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.WebDavBackupConfig
+import dev.mangaflow.tracking.MangaTrackingProvider
 import dev.mangaflow.ui.motion.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -127,17 +128,27 @@ internal fun ConnectedAccounts(
                         color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     AccountGroup("收藏与进度")
                     if (openTracker != null) {
-                        val providers = tracker.accounts.keys.joinToString("、") { it.label }
-                        val status = when {
-                            !tracker.ready -> "正在读取连接"
-                            tracker.pending.isNotEmpty() -> "${tracker.pending.size} 项待同步"
-                            tracker.error != null -> "上次操作遇到问题"
-                            providers.isNotEmpty() -> providers
-                            else -> "连接 Bangumi 或 AniList"
+                        val queues = remember(tracker.accounts, tracker.pending) {
+                            MangaTrackingProvider.entries.map { TrackingQueue(tracker, it) }
                         }
+                        val status = when {
+                            !tracker.ready && tracker.error != null -> "读取失败，请查看同步设置"
+                            !tracker.ready -> "正在读取连接"
+                            else -> buildList {
+                                if (tracker.error != null) add("上次操作遇到问题，请查看同步设置")
+                                queues.sortedByDescending { it.attention }.forEach { queue ->
+                                    val label = queue.provider.label
+                                    if (queue.current.isNotEmpty()) add("$label · ${queue.summary}")
+                                    else if (queue.owner != null) add("$label · 本机已连接")
+                                    if (queue.retained > 0) add("$label · ${queue.retained} 项已保留，需连接原账号")
+                                }
+                                if (tracker.accounts.isEmpty() && tracker.pending.isEmpty()) add("连接 Bangumi 或 AniList")
+                            }.joinToString("\n")
+                        }
+                        val sharing = if (galPlatformAvailable) "游戏收藏共用这里的 Bangumi 授权" else "两区共用追踪账号"
                         Connection(Icons.Outlined.BookmarkBorder, "漫画与轻小说", status,
-                            if (galPlatformAvailable) "游戏收藏共用这里的 Bangumi 授权" else "两区共用追踪账号",
-                            attention = tracker.error != null || tracker.pending.isNotEmpty()) { leave(openTracker) }
+                            if (tracker.pending.isEmpty()) sharing else "$sharing。下方仅统计漫画进度。",
+                            attention = tracker.error != null || queues.any { it.attention }) { leave(openTracker) }
                     }
                     if (openAnime != null && anime != null) {
                         val names = profiles.mapNotNull { when (it.providerId) {

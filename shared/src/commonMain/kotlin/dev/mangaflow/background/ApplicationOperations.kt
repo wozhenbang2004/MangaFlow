@@ -192,8 +192,10 @@ class ApplicationOperations private constructor(context: PlatformContext) {
                         is OperationStatusPersistenceFailure -> "任务状态未保存，已停止操作；请检查可用空间"
                         is TimeoutCancellationException -> "操作超时，请重新操作"
                         is ReadingBackupFailure -> when (kind) {
-                            ApplicationOperationKind.BACKUP_INSPECT, ApplicationOperationKind.BACKUP_RESTORE,
-                            ApplicationOperationKind.WEBDAV_READ, ApplicationOperationKind.WEBDAV_UPLOAD -> failure.reason
+                            ApplicationOperationKind.BACKUP_EXPORT, ApplicationOperationKind.BACKUP_INSPECT,
+                            ApplicationOperationKind.BACKUP_RESTORE,
+                            ApplicationOperationKind.WEBDAV_SAVE, ApplicationOperationKind.WEBDAV_READ,
+                            ApplicationOperationKind.WEBDAV_UPLOAD -> failure.reason
                             else -> "未完成，请重新操作"
                         }
                         is LocalImportFailure -> if (kind == ApplicationOperationKind.LOCAL_IMPORT)

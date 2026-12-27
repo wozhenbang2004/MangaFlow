@@ -176,6 +176,7 @@ import dev.mangaflow.ui.SearchLayerBackHandler
 import dev.mangaflow.ui.screenFitSceneInsets
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.rememberSearchInputRequest
+import dev.mangaflow.ui.requestSearchFocus
 import dev.mangaflow.ui.searchKeyboardVisible
 import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.useLandscapeDestinationTabs
@@ -1732,10 +1733,11 @@ private fun GalStageHeader(
         if (!active) return@LaunchedEffect
         if (showSearch && inputPlaced && !returningToGame && focusPending) {
             snapshotFlow { window.isWindowFocused }.first { it }
-            if (runCatching { searchFocus.requestFocus() }.getOrDefault(false)) {
-                focusPending = false
-                if (android) keyboard?.show()
+            val acquired = searchFocus.requestSearchFocus {
+                window.isWindowFocused && inputPlaced && focusPending && !returningToGame
             }
+            focusPending = false
+            if (acquired && android) keyboard?.show()
         } else if (!showSearch && !returningToGame && searchHadKeyboardFocus) {
             searchHadKeyboardFocus = false
             withFrameNanos { }

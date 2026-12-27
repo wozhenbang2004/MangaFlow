@@ -14,16 +14,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
@@ -146,7 +149,7 @@ private fun GalGame.matchesLibraryFilter(view: GalView, filter: GalLibraryFilter
     }
     return matchesActivity && (filter.status == null || playStatus == filter.status) &&
         (filter.origin == null || filter.origin.source == onlineSource) &&
-        (currentGalDownloadPlatform != GalDownloadPlatform.ANDROID || filter.engine == null || engine == filter.engine) &&
+        (filter.engine == null || engine == filter.engine) &&
         (filter.tag == null || customTags.any { it.equals(filter.tag, ignoreCase = true) })
 }
 
@@ -238,7 +241,45 @@ internal fun GalLibraryTools(
     onRecentScope: (GalRecentScope) -> Unit,
     results: List<GalGame>,
     onFilterChange: (GalLibraryFilter) -> Unit,
-    enabled: Boolean = true,
+    enabled: Boolean,
+    onDismiss: () -> Unit,
+    onDownloads: () -> Unit,
+    onStorage: () -> Unit,
+    onManage: (GalGame) -> Unit,
+) {
+    var tab by rememberSaveable(view) { mutableStateOf(0) }
+    val busy = remember(library) { mutableStateOf(false) }
+    GalPanel("游戏库管理", onDismiss, dismissEnabled = !busy.value) {
+        CollectionTabs(listOf("管理", "筛选", "备份"), tab, { tab = it },
+            Modifier.fillMaxWidth(), enabled = !busy.value)
+        if (tab != 2) {
+            val scope = if (view == GalView.RECENT) recentScope.title else view.title
+            val total = remember(results) { results.fold(0L) { time, game ->
+                time + game.playtimeMillis.coerceAtMost(Long.MAX_VALUE - time)
+            } }
+            Text("$scope · 当前结果 ${results.size} 条 · 累计 ${galTrackedTime(total)}",
+                style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        when (tab) {
+            0 -> {
+                GalLibraryManagement(library, results, enabled, onManage)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MotionTextButton(onClick = onDownloads) { Text("下载记录") }
+                    MotionTextButton(onClick = onStorage) { Text("游戏与存档空间") }
+                }
+            }
+            1 -> GalLibraryFilters(library, filter, view, recentScope, onRecentScope, onFilterChange, enabled)
+            2 -> GalLibraryTransferTools(library, results, enabled, busy)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GalLibraryFilters(
+    library: GalGameLibrary, filter: GalLibraryFilter, view: GalView,
+    recentScope: GalRecentScope, onRecentScope: (GalRecentScope) -> Unit,
+    onFilterChange: (GalLibraryFilter) -> Unit, enabled: Boolean,
 ) {
     val games = remember(library.items, view, filter.visibility) {
         val visible = GalLibraryFilter(visibility = filter.visibility)
@@ -252,13 +293,6 @@ internal fun GalLibraryTools(
         .distinctBy { it.lowercase() }.sortedBy { it.lowercase() } }
     val engines = remember(games, filter.engine) { (games.map(GalGame::engine) + listOfNotNull(filter.engine))
         .distinct().sortedBy(GalEngine::ordinal) }
-    val totalTime = remember(results) { results.fold(0L) { total, game ->
-        total + game.playtimeMillis.coerceAtMost(Long.MAX_VALUE - total)
-    } }
-    val scope = if (view == GalView.RECENT) recentScope.title else view.title
-    Text("$scope · ${results.size} 部", style = MaterialTheme.typography.titleSmall)
-    Text("所选作品累计游玩 ${galTrackedTime(totalTime)}", style = MaterialTheme.typography.bodySmall)
-
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         GalLibraryMenu(filter.visibility, GalLibraryVisibility.entries, { it.title }, enabled) {
             onFilterChange(filter.withVisibility(it))
@@ -285,7 +319,7 @@ internal fun GalLibraryTools(
         GalLibraryMenu(filter.tag, listOf<String?>(null) + tags, { it ?: "所有标签" }, enabled) {
             onFilterChange(filter.copy(tag = it))
         }
-        if (currentGalDownloadPlatform == GalDownloadPlatform.ANDROID && engines.any { it != GalEngine.UNKNOWN }) {
+        if (filter.engine != null || engines.any { it != GalEngine.UNKNOWN }) {
             GalLibraryMenu(filter.engine, listOf<GalEngine?>(null) + engines, { it?.title ?: "所有引擎" }, enabled) {
                 onFilterChange(filter.copy(engine = it))
             }
@@ -309,14 +343,21 @@ internal fun GalLibraryTools(
     }
     if (explanation != null) Text(explanation, style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
-    GalLibraryTransferTools(library, enabled && library.loaded && !library.unreadable)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GalLibraryTransferTools(library: GalGameLibrary, enabled: Boolean) {
+private fun GalLibraryTransferTools(
+    library: GalGameLibrary, results: List<GalGame>, enabled: Boolean, transfer: MutableState<Boolean>,
+) {
     val scope = rememberCoroutineScope()
-    var busy by remember { mutableStateOf(false) }
+    var busy by transfer
+    var preview by remember(library) { mutableStateOf<GalLibraryPreview?>(null) }
+    var wholeLibrary by remember { mutableStateOf(false) }
+    var includeHidden by remember { mutableStateOf(false) }
+    var includeNotes by remember { mutableStateOf(false) }
+    val source = if (wholeLibrary) library.items.orEmpty() else results
+    val selection = remember(source, includeHidden) { if (includeHidden) source else source.filterNot(GalGame::hidden) }
     val writer = rememberTextDocumentSaver { result ->
         busy = false
         if (result.saved) PlatformNotices.show("游戏库已导出。")
@@ -324,48 +365,83 @@ private fun GalLibraryTransferTools(library: GalGameLibrary, enabled: Boolean) {
     }
     val reader = rememberOpenDocumentPicker { uri ->
         if (uri == null) return@rememberOpenDocumentPicker
-        if (busy) {
+        if (busy || !enabled || preview != null) {
             releasePickedDocuments(listOf(uri))
             return@rememberOpenDocumentPicker
         }
         busy = true
         scope.launch {
             try {
-                val result = library.importLibrary(uri)
-                PlatformNotices.show("新增 ${result.added} 部游戏，保留 ${result.kept} 条已有记录。")
+                preview = library.previewLibrary(uri)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (failure: Exception) {
-                PlatformNotices.show(failure.message?.take(160) ?: "无法导入游戏库备份。")
+            } catch (_: Exception) {
+                PlatformNotices.show("无法读取游戏库备份，请检查文件格式和大小。")
             } finally {
                 releasePickedDocuments(listOf(uri))
                 busy = false
             }
         }
     }
-    Spacer(Modifier.height(6.dp))
-    Text("游戏库备份", style = MaterialTheme.typography.titleSmall)
-    Text("迁移收藏、状态、标签、备注和游玩记录。游戏目录和存档可在新设备重新关联。",
-        style = MaterialTheme.typography.bodySmall)
+    val pending = preview
+    if (pending != null) {
+        Text("导入预览", style = MaterialTheme.typography.titleSmall)
+        Text("将新增 ${pending.additions.size} 条，跳过 ${pending.skipped} 条重复记录。现有游戏和存档不会被替换。")
+        Text("其中隐藏游戏 ${pending.additions.count(GalGame::hidden)} 条，含备注 ${pending.additions.count { it.notes.isNotBlank() }} 条。",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (pending.additions.isNotEmpty()) MotionButton(onClick = {
+                if (busy || preview !== pending) return@MotionButton
+                busy = true
+                scope.launch {
+                    try {
+                        val result = library.importLibrary(pending)
+                        preview = null
+                        PlatformNotices.show("已新增 ${result.added} 条，跳过 ${result.kept} 条重复记录。")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        PlatformNotices.show("无法写入游戏库，请检查可用空间后重试。")
+                    } finally { busy = false }
+                }
+            }, enabled = enabled && !busy) { Text("确认导入") }
+            MotionTextButton(onClick = { preview = null }, enabled = !busy) { Text("返回") }
+        }
+        return
+    }
+    Text("导出游戏库", style = MaterialTheme.typography.titleSmall)
+    Text("JSON 明文保存作品、收藏、标签、评分和累计时长。游戏文件和存档需另行迁移。当前筛选沿用游戏库的搜索与筛选条件。",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    CollectionTabs(listOf("当前筛选", "整个游戏库"), if (wholeLibrary) 1 else 0, {
+        wholeLibrary = it == 1
+        includeHidden = false
+        includeNotes = false
+    }, Modifier.fillMaxWidth(), enabled = enabled && !busy)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        MotionCheckOption("包含隐藏游戏", includeHidden, enabled && !busy) { includeHidden = it }
+        MotionCheckOption("包含备注", includeNotes, enabled && !busy) { includeNotes = it }
+    }
     var showFormats by remember { mutableStateOf(false) }
+    MotionButton(onClick = {
+        if (busy) return@MotionButton
+        busy = true
+        val hidden = includeHidden
+        val notes = includeNotes
+        scope.launch {
+            try {
+                writer.launch("Kayo-Galgame-Library.json", library.exportLibraryJson(selection, hidden, notes))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                busy = false
+                PlatformNotices.show(failure.message?.take(160) ?: "无法导出游戏库备份。")
+            }
+        }
+    }, enabled = enabled && !busy && selection.isNotEmpty()) { Text("导出 JSON · ${selection.size} 条") }
+    Text("从备份导入", style = MaterialTheme.typography.titleSmall)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         MotionTextButton(onClick = { reader.launch(arrayOf("application/json", "text/csv", "application/octet-stream")) },
-            enabled = enabled && !busy) {
-            Text("导入游戏库")
-        }
-        MotionTextButton(onClick = {
-            busy = true
-            scope.launch {
-                try {
-                    writer.launch("Kayo-Galgame-Library.json", library.exportLibraryJson())
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    busy = false
-                    PlatformNotices.show(failure.message?.take(160) ?: "无法导出游戏库备份。")
-                }
-            }
-        }, enabled = enabled && !busy) { Text("导出 JSON") }
+            enabled = enabled && !busy) { Text("选择文件并预览") }
         MotionTextButton(onClick = { showFormats = !showFormats }) { Text(if (showFormats) "收起格式" else "支持格式") }
     }
     if (showFormats) {

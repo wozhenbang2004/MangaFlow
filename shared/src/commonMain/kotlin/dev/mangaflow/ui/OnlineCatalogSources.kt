@@ -39,7 +39,6 @@ internal val onlineNovelSources = listOf("copy", "lightnovel", "sfacg", "linovel
 internal val onlineGameSources = listOf(
     GalSource.VNDB, GalSource.BANGUMI, GalSource.NEXTMOE, GalSource.YMGAL, GalSource.TWO_D_FAN,
 )
-private const val SOURCE_LIMIT = 2
 
 internal fun GalOnlineGame.onlineVisible(items: List<GalGame>?, hidden: Set<String>): Boolean {
     if (items == null || title.isBlank() || source.kind != GalSourceKind.METADATA ||
@@ -57,7 +56,7 @@ internal class OnlineProvider(
     val label: String,
     private val category: DownloadCategory? = null,
     private val allowed: () -> Boolean = { true },
-    val read: suspend () -> List<OnlineWork>,
+    val read: suspend (retry: Boolean) -> List<OnlineWork>,
 ) {
     // A broken proxy for one provider should not block its neighbours. A null
     // snapshot never permits a request, including the default system route.
@@ -101,18 +100,18 @@ private fun <T> List<T>.verified(matches: (T) -> Boolean): List<T> {
 
 /** Called only on explicit submission or retry, on the IO dispatcher. */
 internal suspend fun onlineProviders(
-    kind: TodayKind, context: PlatformContext, model: MangaViewModel, query: String, retry: Boolean,
+    kind: TodayKind, context: PlatformContext, model: MangaViewModel, query: String,
 ): List<OnlineProvider> = when (kind) {
-    TodayKind.MANGA -> onlineComicSources.filter { model.canSearchComic(it) }.take(SOURCE_LIMIT).map { id ->
+    TodayKind.MANGA -> onlineComicSources.filter { model.canSearchComic(it) }.map { id ->
         val label = sourceDisplayName(id)
-        OnlineProvider(id, label, allowed = { model.canSearchComic(id) }) {
+        OnlineProvider(id, label, allowed = { model.canSearchComic(id) }) { retry ->
             val page = model.repository.searchSource(id, query, page = 0, forceRefresh = retry, adult = false)
             val sources = model.bodySources.entries.value.filter { it.source.id == id }
             page.items.verified { it.sourceId == id && it.todayVisible(sources, emptyList()) }
                 .map { OnlineWork.Comic(it, label) }
         }
     }
-    TodayKind.ANIME -> listOf(OnlineProvider(BANGUMI_PROVIDER, "Bangumi", DownloadCategory.ANIME) {
+    TodayKind.ANIME -> listOf(OnlineProvider(BANGUMI_PROVIDER, "Bangumi", DownloadCategory.ANIME) { retry ->
         val metadata = AnimeMetadataRepository(context)
         val generation = metadata.cacheGeneration
         val page = metadata.browse(query = query, page = 1, forceRefresh = retry)
@@ -122,7 +121,7 @@ internal suspend fun onlineProviders(
     })
     TodayKind.NOVEL -> if (platformKind == PlatformKind.IOS) emptyList() else {
         val sources = model.services.novels.online.filter { it.canSearch }.associateBy { it.id }
-        onlineNovelSources.mapNotNull { sources[it] }.take(SOURCE_LIMIT).map { source ->
+        onlineNovelSources.mapNotNull { sources[it] }.map { source ->
             OnlineProvider(novelRouteId(source.id), source.label) {
                 source.search(query, page = 0).books.verified {
                     it.sourceId == source.id && it.id.isNotBlank() && it.title.isNotBlank()
@@ -137,12 +136,12 @@ internal suspend fun onlineProviders(
         withContext(Dispatchers.Main) { library.load() }
         val rows = checkNotNull(library.items)
         val privateRows = rows.filter { it.hidden }
-        onlineGameSources.filter { it.name !in hidden && it.queryHint(query) == null }.take(SOURCE_LIMIT).map { source ->
+        onlineGameSources.filter { it.name !in hidden && it.queryHint(query) == null }.map { source ->
             OnlineProvider(gameRoutes.getValue(source), source.title, allowed = {
                 val current = library.items
                 (current === rows || current?.filter { it.hidden } == privateRows) &&
                     source.name !in context.hiddenGameSources()
-            }) {
+            }) { retry ->
                 check(source.name !in context.hiddenGameSources())
                 val page = browseGalSource(context, source, query, refresh = retry)
                 check(page.error == null && !page.needsAuthorization && page.hint == null) {

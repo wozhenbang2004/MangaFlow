@@ -1538,6 +1538,15 @@ internal object FeaturedCoverColors {
 
     fun extract(url: String, bitmap: Image): Color? {
         get(url)?.let { return it }
+        return sample(bitmap)?.also { color ->
+            cache.update { old ->
+                (old + (url to color)).let { if (it.size <= 96) it else it.entries.drop(it.size - 96).associate { e -> e.toPair() } }
+            }
+        }
+    }
+
+    // Detail-only imagery (including local covers) must not add file names to the discovery cache.
+    fun sample(bitmap: Image): Color? {
         return runCatching {
             if (bitmap.width <= 0 || bitmap.height <= 0) return null
             val fullCover = Swatch()
@@ -1572,11 +1581,7 @@ internal object FeaturedCoverColors {
             if (fullCover.weight <= 0f) return null
             val strongest = hues.maxBy { it.weight }
             val swatch = if (strongest.weight >= fullCover.weight * .065f) strongest else fullCover
-            swatch.color().also { color ->
-                cache.update { old ->
-                    (old + (url to color)).let { if (it.size <= 96) it else it.entries.drop(it.size - 96).associate { e -> e.toPair() } }
-                }
-            }
+            swatch.color()
         }.getOrNull()
     }
 }

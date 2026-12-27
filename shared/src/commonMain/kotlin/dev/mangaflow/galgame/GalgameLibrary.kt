@@ -520,6 +520,7 @@ private fun GalGame.portableGame(): GalGame {
 }
 
 internal data class GalLibraryImportReceipt(val added: Int, val kept: Int)
+internal class GalLibraryPreview(val additions: List<GalGame>, val skipped: Int)
 
 internal class GalGameLibrary(private val context: PlatformContext) {
     val downloads = GalDownloadCenter(context)
@@ -844,28 +845,48 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             }
         }
 
-    suspend fun exportLibraryJson(): String {
-        val snapshot = writeLock.withLock { checkNotNull(items) { "无法读取既有游戏库。" } }
+    suspend fun exportLibraryJson(selection: List<GalGame>, includeHidden: Boolean, includeNotes: Boolean): String {
+        val snapshot = writeLock.withLock {
+            val current = checkNotNull(items) { "无法读取既有游戏库。" }.associateBy(GalGame::id)
+            check(selection.isNotEmpty() && selection.all { it == current[it.id] && (includeHidden || !it.hidden) }) {
+                "游戏库已更新，请重新确认导出范围。"
+            }
+            selection
+        }
         return withContext(Dispatchers.Default) {
             require(snapshot.size <= GAL_LIBRARY_BACKUP_GAMES) { "游戏库超过单份备份的条目上限。" }
             val payload = JSONObject().put("format", GAL_LIBRARY_FORMAT).put("version", GAL_LIBRARY_FORMAT_VERSION)
-                .put("games", JSONArray(snapshot.map { encodeGalGame(it.portableGame()) })).toString()
+                .put("games", JSONArray(snapshot.map {
+                    val portable = it.portableGame()
+                    encodeGalGame(if (includeNotes) portable else portable.copy(notes = ""))
+                })).toString()
             require(payload.encodeToByteArray().size <= GAL_LIBRARY_BACKUP_LIMIT) { "游戏库超过单份备份的容量上限。" }
             payload
         }
     }
 
-    suspend fun importLibrary(uri: String): GalLibraryImportReceipt {
+    suspend fun previewLibrary(uri: String): GalLibraryPreview {
         val payload = readDocumentText(context, uri, GAL_LIBRARY_BACKUP_LIMIT)
-        val incoming = withContext(Dispatchers.Default) { parseLibraryBackup(payload) }
+        val snapshot = writeLock.withLock { checkNotNull(items) { "无法读取既有游戏库。" } }
+        return withContext(Dispatchers.Default) {
+            val incoming = parseLibraryBackup(payload)
+            val known = snapshot.mapTo(hashSetOf(), GalGame::id)
+            val additions = incoming.filter { known.add(it.id) }
+            GalLibraryPreview(additions, incoming.size - additions.size)
+        }
+    }
+
+    suspend fun importLibrary(preview: GalLibraryPreview): GalLibraryImportReceipt {
+        // Keep the exact previewed rows even if the selected document changes.
+        // A concurrent addition wins. A removed duplicate is never resurrected.
         var added = 0
         mutate { current ->
             val currentIds = current.mapTo(hashSetOf(), GalGame::id)
-            val newGames = incoming.filter { it.id !in currentIds }
+            val newGames = preview.additions.filter { currentIds.add(it.id) }
             added = newGames.size
             current + newGames
         }
-        return GalLibraryImportReceipt(added, incoming.size - added)
+        return GalLibraryImportReceipt(added, preview.skipped + preview.additions.size - added)
     }
 
     private fun parseLibraryBackup(payload: String): List<GalGame> {

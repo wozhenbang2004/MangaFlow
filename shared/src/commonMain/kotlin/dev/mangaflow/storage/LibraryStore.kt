@@ -450,7 +450,7 @@ class LibraryStore(context: Context) {
             val animeLibrary = AnimeLibraryStore.get(application).exportBackup()
             val animeSourcePackages = LanercSourceStore.get(application).exportBackup()
             val novelLibrary = NovelLibraryStore.get(application).exportBackup()
-            val root = withProgressIdle {
+            val root = withProgressIdle(forBackup = true) {
                 val entries = JSONArray()
                 disk.all.entries.filter { it.key != RESUME_TARGETS_KEY && it.key != LAN_READING_LEDGER_KEY }
                     .sortedBy { it.key }.forEach { (key, value) ->
@@ -496,7 +496,12 @@ class LibraryStore(context: Context) {
         backupLock.withLock {
             require(selected.isNotEmpty())
             val decoded = decodeBackup(encoded, selected)
-            if (ReadingBackupPart.MANGA in selected) awaitReady()
+            if (ReadingBackupPart.MANGA in selected) {
+                awaitReady()
+                // Check before replacing any selected source packages. A reader may still
+                // save again during that step, so restoreManga checks under the lock too.
+                withProgressIdle(forBackup = true) { Unit }
+            }
             if (decoded.novelLibrary != null) NovelLibraryStore.get(application).awaitRestoreReady()
             currentCoroutineContext().ensureActive()
             // Validate all selected sections first. The stores commit independently, so a failure
@@ -533,7 +538,7 @@ class LibraryStore(context: Context) {
     }
 
     private suspend fun restoreManga(values: Map<String, Any>) {
-        withProgressIdle {
+        withProgressIdle(forBackup = true) {
             val previous = disk.all.toMap()
             val writeFailure = try {
                 // A backup cannot restore an account-specific continuation choice.
@@ -595,9 +600,17 @@ class LibraryStore(context: Context) {
     }
 
     /** Take the snapshot or replace the backup under the same lock that admits the next writer. */
-    private suspend fun <T> withProgressIdle(action: () -> T): T {
+    private suspend fun <T> withProgressIdle(forBackup: Boolean = false, action: () -> T): T {
+        var retried = false
         while (true) {
             val pending = synchronized(lock) {
+                // A failed commit leaves a stopped writer AND pending edits. Never export
+                // the previous snapshot or discard those edits during a restore.
+                if (forBackup && !progressWriterRunning && progressWrite != null) {
+                    if (retried) throw ReadingBackupFailure("最新漫画记录尚未写入本机。请检查可用空间后重试。")
+                    retried = true
+                    startProgressWriter()
+                }
                 if (!progressWriterRunning) return action()
                 writesIdle
             }

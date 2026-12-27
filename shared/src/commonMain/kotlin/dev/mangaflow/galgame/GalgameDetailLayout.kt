@@ -1,6 +1,7 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.animation.core.animateFloatAsState
+import dev.mangaflow.ui.platform.softwareBitmap
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -591,12 +592,12 @@ internal fun rememberGalDetailArt(picture: GalCoverState, width: Dp, height: Dp)
         .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 896 else 1200)
     val revision = picture.revision
     val request = remember(context, picture, source, targetWidth, targetHeight, revision) {
-        picture.request(ImageRequest.Builder(imagePlatformContext(context)).size(targetWidth, targetHeight), source)
+        picture.request(ImageRequest.Builder(imagePlatformContext(context)).size(targetWidth, targetHeight).softwareBitmap(), source)
     }
     key(picture, request, revision) {
         rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = { result ->
             val image = result.result.image
-            picture.accept(source, revision, result.painter, image.width, image.height)
+            picture.accept(source, revision, result.painter, image.width, image.height, image)
         }, onError = { picture.reject(source, revision) })
     }
     val image = picture.decoded

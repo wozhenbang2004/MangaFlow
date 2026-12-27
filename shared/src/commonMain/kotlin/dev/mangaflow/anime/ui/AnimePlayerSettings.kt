@@ -197,7 +197,9 @@ internal fun AnimePlayerSettings(
             return
         }
         error = null
-        player.selectTrack(kind, id)
+        if (kind == AnimeTrackKind.SUBTITLE) {
+            if (!controller.chooseSubtitle(shown, id)) error = "字幕轨道已变化，请重新选择。"
+        } else player.selectTrack(kind, id)
     }
     val trackChoices = if ((section == AnimePlayerPanel.VIDEO_SOURCE || section == AnimePlayerPanel.AUDIO) &&
         currentMedia != null) {
@@ -485,7 +487,8 @@ internal fun AnimePlayerSettings(
                             }
                             if (!split && AnimePlayerCapability.SUBTITLE_TRACKS in capabilities) item {
                                 AnimePlayerSettingLink(Icons.Outlined.Subtitles, "字幕",
-                                    playback.tracks.firstOrNull { it.kind == AnimeTrackKind.SUBTITLE && it.selected }?.label ?: "关闭") {
+                                    playback.tracks.firstOrNull { it.kind == AnimeTrackKind.SUBTITLE && it.selected }?.label
+                                        ?: if (playback.tracks.any { it.kind == AnimeTrackKind.SUBTITLE }) "已关闭" else "暂无可选字幕") {
                                     show(AnimePlayerPanel.SUBTITLES)
                                 }
                             }
@@ -684,7 +687,11 @@ internal fun AnimePlayerSettings(
                                 val automaticAudio = kind == AnimeTrackKind.AUDIO &&
                                     AnimePlayerCapability.AUTOMATIC_AUDIO_TRACK in capabilities
                                 if (kind == AnimeTrackKind.AUDIO) item { AnimeSectionTitle("音轨") }
-                                if (kind == AnimeTrackKind.SUBTITLE || automaticAudio) item {
+                                if (kind == AnimeTrackKind.SUBTITLE && !localVideo) item {
+                                    AnimeSubtitleContinuity(controller, currentMedia, visible && !state.resolving &&
+                                        state.pendingPlayback == null) { error = it }
+                                }
+                                if (kind == AnimeTrackKind.SUBTITLE && tracks.isNotEmpty() || automaticAudio) item {
                                     AnimeSelection(if (kind == AnimeTrackKind.SUBTITLE) "关闭字幕" else "自动选择",
                                         selected = if (automaticAudio) trackChoices?.audio == AnimeTrackMenuChoice.Automatic
                                             else tracks.none { it.selected },
@@ -692,7 +699,9 @@ internal fun AnimePlayerSettings(
                                 }
                                 val fixedAudio = (trackChoices?.audio as? AnimeTrackMenuChoice.Fixed)?.trackId
                                 items(tracks, key = { it.id }) { track ->
-                                    AnimeSelection(track.label, track.language,
+                                    AnimeSelection(track.label, track.language?.takeUnless { language ->
+                                        language == "und" || track.label.split(" · ").contains(language)
+                                    },
                                         selected = if (automaticAudio) fixedAudio == track.id else track.selected,
                                         onClick = { chooseTrack(kind, track.id) })
                                 }
@@ -946,6 +955,30 @@ internal fun AnimePlayerSettings(
                 }
                 }
             }
+    }
+}
+
+@Composable
+private fun AnimeSubtitleContinuity(controller: AnimeController, shown: AnimePlayerState, active: Boolean,
+    onError: (String?) -> Unit) {
+    val saved by controller.subtitleChoice.collectAsStateWithLifecycle()
+    val expected = saved
+    val current = remember(shown.phase, shown.capabilities, shown.tracks) { AnimeSubtitleChoice.current(shown) }
+    if (expected == null && shown.tracks.none { it.kind == AnimeTrackKind.SUBTITLE }) return
+    val canChange = active && shown.phase == AnimePlayerPhase.READY && (current != null || expected != null)
+    Column(Modifier.fillMaxWidth()) {
+        SettingsToggle("本次连播沿用字幕选择", expected != null, Icons.Outlined.Subtitles, enabled = canChange) { enabled ->
+            onError(if (controller.retainSubtitles(shown, expected, enabled)) null else "字幕轨道已变化，请重新选择。")
+        }
+        AnimeQuietLabel(when {
+            expected?.disabled == true -> "本番切集或换源时关闭字幕，手动改选后取消沿用。"
+            expected != null && expected != current -> "已记住「${expected.label}」，当前视频未选用这条字幕。"
+            expected != null -> "本番切集或换源时沿用「${expected.label}」，手动改选后取消沿用。"
+            shown.phase != AnimePlayerPhase.READY -> "开播后可选择连播时使用的字幕。"
+            current == null -> "当前字幕缺少明确的语言或唯一名称，仅可单集选择。"
+            current.disabled -> "开启后，本番切集或换源时继续关闭字幕。"
+            else -> "本番切集或换源时，仅沿用语言和名称都匹配的唯一字幕。"
+        }, Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
     }
 }
 

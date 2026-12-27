@@ -7,6 +7,8 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -293,6 +295,7 @@ internal fun TodayHub(
                     TodayPage.WORKS -> {
                         val tabs = remember(kinds) { listOf("全部") + kinds.map { it.label } }
                         val kind = kinds.getOrNull(scope - 1)
+                        val compactActions = maxWidth < (if (short) 405.dp else 328.dp) * scale
                         val selectScope: (Int) -> Unit = { next ->
                             if (active && accepting() && scope != next) {
                                 if (search?.kinds?.size == 1) request = null
@@ -304,7 +307,7 @@ internal fun TodayHub(
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             ReadingQueryField(query, {
                                 if (it != query) request = null
-                                query = it.take(160)
+                                query = it.take(160).trimEnd { char -> char.isHighSurrogate() }
                             }, if (wide) "搜本机收藏与历史 · 书名、作者、拼音" else "搜本机作品",
                                 requester, Modifier.weight(1f), active = active)
                             if (short) Box {
@@ -312,28 +315,35 @@ internal fun TodayHub(
                                 MotionTextButton(onClick = { expanded = !expanded }, enabled = active,
                                     modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = "搜索范围，当前" + tabs[scope] },
                                     contentPadding = PaddingValues(horizontal = 6.dp)) {
-                                    Text(tabs[scope], maxLines = 1)
+                                    if (compactActions) Icon(Icons.Outlined.FilterList, null,
+                                        Modifier.size(19.dp), tint = if (scope == 0) colors.onSurfaceVariant else colors.primary)
+                                    else Text(tabs[scope], maxLines = 1)
                                 }
                                 AnchoredActionMenu(expanded && active, tabs.mapIndexed { index, label ->
                                     ActionMenuEntry(label, selected = index == scope) { selectScope(index) }
                                 }, { expanded = false }, backdrop)
                             }
-                            val buttonWidth = if (wide) 120.dp else 84.dp
+                            val buttonWidth = if (compactActions) 48.dp else if (wide) 120.dp * scale else 84.dp * scale
                             if (online == null) {
                                 MotionButton(onClick = submit, enabled = active && query.trim().length in 1..120,
                                     contentPadding = PaddingValues(horizontal = 8.dp),
                                     modifier = Modifier.width(buttonWidth).heightIn(min = 44.dp).semantics {
                                         contentDescription = "联网搜索" + (kind?.label ?: "全部专区")
                                     }) {
-                                    Text(if (wide) "联网搜 · " + tabs[scope] else "联网搜", maxLines = 1)
+                                    if (compactActions) Icon(Icons.Outlined.Language, null, Modifier.size(20.dp))
+                                    else Text(if (wide) "联网搜 · " + tabs[scope] else "联网搜", maxLines = 1)
                                 }
                             } else MotionTextButton(onClick = { request = null }, enabled = active,
-                                modifier = Modifier.width(buttonWidth).heightIn(min = 44.dp)) { Text("仅本机", maxLines = 1) }
+                                contentPadding = PaddingValues(horizontal = 6.dp),
+                                modifier = Modifier.width(buttonWidth).heightIn(min = 44.dp)) {
+                                if (compactActions) Icon(Icons.Outlined.Close, "关闭联网结果，仅搜本机", Modifier.size(20.dp))
+                                else Text("仅本机", maxLines = 1)
+                            }
                         }
                         LaunchedEffect(focusTicket) {
                             if (focusTicket != 0 && pending == null && accepting()) {
-                                requester.requestFocus()
-                                keyboard?.show()
+                                if (requester.requestSearchFocus { pending == null && accepting() && page == TodayPage.WORKS })
+                                    keyboard?.show()
                                 focusTicket = 0
                             }
                         }

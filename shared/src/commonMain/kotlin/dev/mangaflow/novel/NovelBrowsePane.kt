@@ -193,10 +193,11 @@ private data class NovelBrowseScene(
     val term: String,
     val sources: Set<String>,
     val readingShelf: Boolean,
-    val state: NovelBrowseState,
+    val view: NovelBrowseView,
     val selected: String?,
 ) {
     val searching: Boolean get() = term.isNotEmpty()
+    val state: NovelBrowseState get() = view.state
 }
 
 internal val LocalNovelBrowseReading = compositionLocalOf<NovelBrowseReading?> { null }
@@ -259,7 +260,7 @@ internal fun NovelWorkspaceHeader(
         val labels = remember { NovelTab.entries.map { it.label } }
         val tabInk = rememberBrowseTabInk(labels)
         val minimum = maxOf(48.dp, tabInk.ink.maxOf { it.width } + 12.dp) * labels.size + tabInk.inset * 2
-        val reserve = if (showNovelSourceName(maxWidth, scale)) 264.dp else 176.dp
+        val reserve = if (showNovelSourceName(maxWidth, scale)) 308.dp else 220.dp
         val available = maxWidth - reserve - 56.dp
         val rail = if (available >= minimum) minOf(available, maxOf(480.dp, minimum)) else maxWidth
         val actionRoom = (maxWidth - 50.dp).coerceAtLeast(44.dp + searchInset)
@@ -378,14 +379,33 @@ internal fun NovelBrowsePane(
     var handledResultFocus by remember { mutableIntStateOf(0) }
     val term = query.trim()
     val searchActive = term.isNotEmpty()
-    val anchor = remember(term, searchSources) { NovelSearchAnchor() }
+    var feedFilter by key(navigationRequest, tab) { rememberNovelBrowseFilter() }
+    var searchFilter by key(navigationRequest, term) { rememberNovelBrowseFilter() }
+    var filterOpen by remember(navigationRequest, tab, term, readingShelf) { mutableStateOf(false) }
+    val filter = when {
+        searchActive -> searchFilter
+        readingShelf -> NovelBrowseFilter()
+        else -> feedFilter
+    }
+    val view = rememberNovelBrowseView(state, filter, libraryReady, readUnavailable)
+    val anchor = remember(term, searchSources, searchFilter) { NovelSearchAnchor() }
+    fun applyFilter(next: NovelBrowseFilter) {
+        if (!active || filter == next) return
+        savedResultFocus = null
+        returnFocus = null
+        if (searchActive) {
+            chosenSearchBook = null
+            searchFilter = next
+        } else feedFilter = next
+    }
     var editionOwner by remember(term, searchSources, navigationRequest, tab, selectedSources, readingShelf) {
         mutableStateOf<NovelBookKey?>(null)
     }
     val editionGroup = remember(editionOwner, state.groups) {
         editionOwner?.let { key -> state.groups.firstOrNull { it.size > 1 && it.first().key == key } }
     }
-    val blocked = sourcesOpen || editionGroup != null
+    val blocked = sourcesOpen || filterOpen || editionGroup != null
+    LaunchedEffect(active) { if (!active) filterOpen = false }
     LaunchedEffect(editionGroup == null, active) {
         if (editionGroup == null || !active) editionOwner = null
     }
@@ -403,6 +423,7 @@ internal fun NovelBrowsePane(
         if (active && searchRequest > 0) {
             editionOwner = null
             sourcesOpen = false
+            filterOpen = false
             focusInput = true
             editing = true
             editorFocus++
@@ -425,7 +446,7 @@ internal fun NovelBrowsePane(
             else -> activeSources.joinToString(prefix = "feed/", separator = "") { "${it.id.length}:${it.id}" }
         }
     }
-    val live = NovelBrowseScene(visit, term, selectedSources, readingShelf, state, chosenSearchBook)
+    val live = NovelBrowseScene(visit, term, selectedSources, readingShelf, view, chosenSearchBook)
     val scene = if (editing) remember(tab, navigationRequest) { live } else live
     val hasShelves = tab == NovelTab.DISCOVER && !scene.searching && scene.sources.isEmpty()
     // Keep recent filtered visits independent of both search surfaces and of each other.
@@ -448,6 +469,11 @@ internal fun NovelBrowsePane(
         focusInput = false
         keyboard?.hide()
         focus.clearFocus(force = true)
+    }
+    fun openFilter() {
+        if (!active || blocked || term != resultQuery.trim()) return
+        if (editing) releaseInput()
+        filterOpen = true
     }
     fun editSearch() {
         if (active && !blocked) {
@@ -494,6 +520,7 @@ internal fun NovelBrowsePane(
     val latestBack by rememberUpdatedState<() -> Unit> {
         when {
             editionOwner != null -> editionOwner = null
+            filterOpen -> filterOpen = false
             sourcesOpen -> sourcesOpen = false
             editing -> finishEditing()
             searchActive -> onQuery("")
@@ -510,7 +537,7 @@ internal fun NovelBrowsePane(
 
     BoxWithConstraints(modifier.fillMaxSize().windowInsetsPadding(screenFitSceneInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
         .onPreviewKeyEvent { event ->
-            if (!active || !desktop || editing || searchPresent || event.key != Key.F6 || !searchActive || state.groups.isEmpty() ||
+            if (!active || !desktop || editing || searchPresent || event.key != Key.F6 || !searchActive || view.state.groups.isEmpty() ||
                 blocked || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed) return@onPreviewKeyEvent false
             if (event.type == KeyEventType.KeyUp) {
                 resultFocusRequest++
@@ -541,11 +568,12 @@ internal fun NovelBrowsePane(
                     .graphicsLayer { alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
                     .motionInputGate(browseActive),
                 toolsWidth = if (scene.readingShelf) 44.dp else
-                    (if (showSourceName) 132.dp else 44.dp) + if (showLayout) 88.dp else 44.dp,
+                    (if (showSourceName) 132.dp else 44.dp) + if (showLayout) 132.dp else 88.dp,
                 actions = {
                     if (!scene.readingShelf) NovelSourceControl(activeSources, state, showSourceName, selectedSources.isNotEmpty()) {
                         sourcesOpen = true
                     }
+                    if (!scene.readingShelf) NovelFilterControl(scene.view, browseActive, ::openFilter)
                     if (showLayout) DiscoveryLayoutControl(
                         columns = layout, actualColumns = columns, backdrop = backdrop,
                         enabled = browseActive && !searchActive,
@@ -595,6 +623,10 @@ internal fun NovelBrowsePane(
                     Icon(Icons.Outlined.Close, "清空搜索", Modifier.size(17.dp))
                 }
             }
+            if (scene.view.filter.applied) NovelFilterSummary(scene.view, browseActive, ::openFilter,
+                { applyFilter(NovelBrowseFilter()) }, Modifier.padding(horizontal = maxOf(12.dp, headerPadding))
+                    .graphicsLayer { alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
+                    .motionInputGate(browseActive))
             Box(Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop).navigationBarsPadding().motionInputGate(browseActive)) {
                 if (scene.readingShelf && scene.state.groups.isEmpty()) {
                     when {
@@ -604,14 +636,14 @@ internal fun NovelBrowsePane(
                             "去书架") { onTab(NovelTab.SHELF) }
                     }
                 } else positions.SaveableStateProvider(scene.visit) {
-                    key(tab, scene.term, scene.sources) {
+                    key(tab, scene.term, scene.sources, scene.view.filter) {
                         MotionRefreshBox(
-                            enabled = !scene.readingShelf && browseActive && scene.state.pending.isEmpty() && scene.state.groups.isNotEmpty(),
+                            enabled = !scene.readingShelf && browseActive && scene.state.pending.isEmpty() && scene.view.loaded > 0,
                             refreshing = browseActive && scene.state.refreshing, onRefresh = onRefresh, indicatorTop = 4.dp,
                             showRefreshingIndicator = false,
                             actionLabel = "刷新轻小说",
                         ) {
-                            NovelBrowseResults(scene.state, names, scene.searching, !scene.searching && tab == NovelTab.POPULAR, columns,
+                            NovelBrowseResults(scene.view, names, scene.searching, !scene.searching && tab == NovelTab.POPULAR, columns,
                                 panelActive = browseActive, readingShelf = scene.readingShelf,
                                 searchAnchor = anchor, onChooseEdition = { if (browseActive) chooseEdition(it) },
                                 onOpen = { if (browseActive) openGroup(it) },
@@ -619,6 +651,7 @@ internal fun NovelBrowsePane(
                                 onLoadMore = { if (browseActive) onLoadMore(it) }, onSources = { if (browseActive) sourcesOpen = true },
                                 onRefresh = onRefresh, selectedUnavailable = selectedUnavailable, onRetry = onRetry,
                                 onEditQuery = ::editSearch, filtered = selectedSources.isNotEmpty(),
+                                onClearFilter = { applyFilter(NovelBrowseFilter()) },
                                 searchTerm = scene.term, latest = !scene.searching && tab == NovelTab.LATEST,
                                 selectedResult = scene.selected.takeIf { scene.searching },
                                 onResetSources = onResetSources, arrival = arrival,
@@ -653,9 +686,14 @@ internal fun NovelBrowsePane(
             val bodyHeight = if (short) maxHeight else maxHeight - 48.dp
             Row(Modifier.fillMaxWidth().heightIn(max = maxHeight).motionInputGate(ready)) {
                 Column(Modifier.weight(1f)) {
-                    if (!short) NovelSourceStatus(editingSources, searchState,
-                        onOpen = { sourcesOpen = true }, onRetry = onRetry,
-                        modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp))
+                    if (!short) Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        NovelSourceStatus(editingSources, searchState,
+                            onOpen = { sourcesOpen = true }, onRetry = onRetry, modifier = Modifier.weight(1f))
+                        if (showingResults) NovelFilterControl(view, ready, ::openFilter)
+                    }
+                    if (!short && showingResults && view.filter.applied) NovelFilterSummary(view, ready,
+                        ::openFilter, { applyFilter(NovelBrowseFilter()) }, Modifier.padding(horizontal = 12.dp))
                     // Keep suggestions and the submit target mounted during debounce and
                     // initial network waits. The source row already reports real progress.
                     if (!showingResults || state.groups.isEmpty() && (state.pending.isNotEmpty() || state.grouping)) {
@@ -681,13 +719,14 @@ internal fun NovelBrowsePane(
                             }
                         }
                     } else positions.SaveableStateProvider("search-editor") {
-                        key(term, searchSources) {
+                        key(term, searchSources, searchFilter) {
                             Box(Modifier.heightIn(max = bodyHeight)) {
-                                NovelBrowseResults(state, names, searching = true, ranked = false, columns = 1,
+                                NovelBrowseResults(view, names, searching = true, ranked = false, columns = 1,
                                     onOpen = openGroup, onResume = resumeResult, onLoadMore = onLoadMore,
                                     onSources = { sourcesOpen = true }, onChooseEdition = chooseEdition, searchAnchor = anchor,
                                     onRefresh = onRefresh, compact = true, selectedUnavailable = selectedUnavailable,
                                     onRetry = onRetry, onEditQuery = ::editSearch, filtered = searchSources.isNotEmpty(),
+                                    onClearFilter = { applyFilter(NovelBrowseFilter()) },
                                     searchTerm = term, selectedResult = chosenSearchBook, panelActive = ready,
                                     returnFocus = returnFocus.takeIf { ready && it == chosenSearchBook },
                                     onReturnFocusHandled = { returnFocus = null }, onResetSources = onResetSources)
@@ -696,14 +735,18 @@ internal fun NovelBrowsePane(
                     }
                 }
                 // In short landscape windows keep a source affordance without spending a row.
-                if (short) NovelSourceControl(editingSources, searchState, false, searchSources.isNotEmpty()) {
-                    sourcesOpen = true
+                if (short) Column(Modifier.verticalScroll(rememberScrollState())) {
+                    NovelSourceControl(editingSources, searchState, false, searchSources.isNotEmpty()) { sourcesOpen = true }
+                    if (showingResults) NovelFilterControl(view, ready, ::openFilter)
                 }
             }
         }
     }
 
-    if (sourcesOpen) {
+    if (active && filterOpen) {
+        NovelBrowseFilterSheet(state.groups, filter, backdrop, libraryReady && !readUnavailable,
+            onApply = ::applyFilter, onDismiss = { filterOpen = false })
+    } else if (sourcesOpen) {
         val searching = editing || searchActive
         NovelSourceSheet(
             if (searching) "搜索" else tab.label,
@@ -932,7 +975,7 @@ private fun NovelFeedHeading(
 
 @Composable
 private fun NovelBrowseResults(
-    state: NovelBrowseState,
+    view: NovelBrowseView,
     names: Map<String, String>,
     searching: Boolean,
     ranked: Boolean,
@@ -945,6 +988,7 @@ private fun NovelBrowseResults(
     onRetry: (String) -> Unit,
     onEditQuery: () -> Unit,
     filtered: Boolean,
+    onClearFilter: () -> Unit,
     compact: Boolean = false,
     panelActive: Boolean,
     searchTerm: String = "",
@@ -962,6 +1006,7 @@ private fun NovelBrowseResults(
     returnFocus: String? = null,
     onReturnFocusHandled: () -> Unit = {},
 ) {
+    val state = view.state
     val groups = state.groups
     val reading = LocalNovelBrowseReading.current
     val positions = reading?.positions.orEmpty()
@@ -978,6 +1023,29 @@ private fun NovelBrowseResults(
     var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
     var pinnedStage by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val returned = rememberSaveable(saver = NovelReturnPosition.saver) { NovelReturnPosition() }
+    if (view.checking) {
+        QuietLoading("正在筛选已载入作品")
+        return
+    }
+    if (view.loaded > 0 && groups.isEmpty() && view.filter.applied) {
+        LaunchedEffect(returnFocus) { if (returnFocus != null) onReturnFocusHandled() }
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+            val title = if (view.recordsUnavailable) "无法读取本机记录" else "已载入的作品中没有匹配项"
+            val detail = when {
+                view.recordsUnavailable -> "可清空阅读状态，继续按来源数量和作者筛选。"
+                state.hasMore -> "已载入 ${view.loaded} 本。可以继续加载下一页，或清空本机筛选。"
+                state.pending.isNotEmpty() -> "还有来源正在加载，返回的作品会自动参与筛选。"
+                else -> "试试其他作者或阅读状态，清空筛选可查看已载入的 ${view.loaded} 本。"
+            }
+            CatalogueState(title, "${view.filter.summary}\n$detail", Modifier.widthIn(max = 620.dp).padding(horizontal = 10.dp)) {
+                MotionTextButton(onClearFilter, enabled = panelActive) { Text("清空本机筛选") }
+                if (state.errors.isNotEmpty()) MotionTextButton(onSources, enabled = panelActive) { Text("查看来源") }
+            }
+            NovelPageAction(state, pageFailures, names, panelActive, onRetry, onSources,
+                localFilter = true) { onLoadMore(true) }
+        }
+        return
+    }
     if (groups.isEmpty() && !initialLoad) {
         LaunchedEffect(returnFocus) { if (returnFocus != null) onReturnFocusHandled() }
         val failed = state.errors
@@ -1127,7 +1195,7 @@ private fun NovelBrowseResults(
                 verticalArrangement = Arrangement.spacedBy(if (roomy) 14.dp else 8.dp),
             ) {
                 if (heading != null) item(key = "novel-heading", span = { GridItemSpan(maxLineSpan) }) {
-                    NovelFeedHeading(heading, state, names, ranked)
+                    NovelFeedHeading(heading, state, names, ranked && !view.filter.applied)
                 }
                 if (initialLoad) item(span = { GridItemSpan(maxLineSpan) }) { QuietLoading("正在查询小说来源") }
                 gridItemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }, contentType = { _, _ -> "novel-result" }) { index, group ->
@@ -1211,7 +1279,7 @@ private fun NovelBrowseResults(
                     }
                 }
                 if (showPageAction) item(span = { GridItemSpan(maxLineSpan) }) {
-                    NovelPageAction(state, pageFailures, names, panelActive, onRetry, onSources) { onLoadMore(true) }
+                    NovelPageAction(state, pageFailures, names, panelActive, onRetry, onSources, view.filter.applied) { onLoadMore(true) }
                 }
             }
             if (desktop && (!compact || panelActive)) Box(Modifier.matchParentSize()) {
@@ -1386,7 +1454,7 @@ private fun NovelBrowseResults(
                 )
             }
             if (showPageAction) item(span = { GridItemSpan(maxLineSpan) }) {
-                NovelPageAction(state, pageFailures, names, panelActive, onRetry, onSources) { onLoadMore(true) }
+                NovelPageAction(state, pageFailures, names, panelActive, onRetry, onSources, view.filter.applied) { onLoadMore(true) }
             }
         }
         if (desktop) DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
@@ -1812,6 +1880,7 @@ private fun NovelPageAction(
     enabled: Boolean,
     onRetry: (String) -> Unit,
     onSources: () -> Unit,
+    localFilter: Boolean,
     onLoadMore: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1831,7 +1900,9 @@ private fun NovelPageAction(
                 }
             }
         }
-        if (state.hasMore) MotionTextButton(onLoadMore, enabled = enabled) { Text("加载更多") }
+        if (state.hasMore) MotionTextButton(onLoadMore, enabled = enabled) {
+            Text(if (localFilter) "加载下一页并筛选" else "加载更多")
+        }
         else if (state.pending.isNotEmpty()) QuietLoading("正在读取其他小说来源")
     }
 }
@@ -1945,7 +2016,7 @@ private fun NovelSourceSheet(
 }
 
 @Composable
-private fun NovelSheetHeading(title: String, onDismiss: () -> Unit) {
+internal fun NovelSheetHeading(title: String, onDismiss: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp).heightIn(min = 44.dp),
         verticalAlignment = Alignment.CenterVertically,

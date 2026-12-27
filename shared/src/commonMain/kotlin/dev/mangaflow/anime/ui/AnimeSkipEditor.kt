@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.anime.player.AnimePlayerState
@@ -68,6 +69,13 @@ internal fun AnimeSkipEditor(controller: AnimeController, screen: AnimeScreenSta
     val live = current?.takeIf { it.phase == AnimePlayerPhase.READY && !it.awaitingSeek &&
         it.positionMs in 0L..it.durationMs && it.durationMs in 1L..(Int.MAX_VALUE * 1_000L) }
     val times = draft.times()
+    val ending by controller.endingOffer.collectAsStateWithLifecycle()
+    val offer = ending?.takeIf {
+        live != null && it.matches(live) && screen.detail?.subject?.id == it.subjectId &&
+            screen.selectedEpisodeId == it.episodeId && !screen.resolving &&
+            screen.pendingPlayback == null && screen.playbackTarget == null
+    }
+    var endingMessage by remember(current?.sessionGeneration) { mutableStateOf<String?>(null) }
 
     fun capture(opening: Boolean) {
         val shown = live ?: return
@@ -101,6 +109,16 @@ internal fun AnimeSkipEditor(controller: AnimeController, screen: AnimeScreenSta
 
     Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (offer != null) {
+            MotionTextButton(onClick = {
+                endingMessage = if (controller.keepCurrentEnding(offer)) "本集将播完片尾，其他集仍按设置播放。"
+                    else "播放位置已变化，请重新确认。"
+            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = visible && !busy) {
+                Text("仅本集保留片尾 · ${animeTime(offer.startMs)} 起")
+            }
+        }
+        endingMessage?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
         if (subject != null) AnimeChoiceStrip(listOf("仅本番", "全局默认"), if (forWork) 0 else 1,
             onSelect = { forWork = it == 0; message = null }, active = enabled)
         val hint = when {

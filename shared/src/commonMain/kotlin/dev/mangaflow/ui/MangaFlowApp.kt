@@ -2590,7 +2590,14 @@ private fun MangaFlowContent(
                             Row(Modifier.fillMaxWidth().sceneArrival(drawerScene, 0, 6.dp)
                                 .padding(start = if (compactLandscape) 8.dp else 12.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
-                                KayoMark(LocalPlatformAccessibilityPreferences.current.increaseContrast)
+                                val fold = remember(drawer, drawerWidthPx, motion) {
+                                    derivedStateOf {
+                                        val offset = drawer.currentOffset
+                                        if (!motion || !offset.isFinite() || drawerWidthPx <= 0f) 0f
+                                        else (1f + offset / drawerWidthPx).coerceIn(0f, 1f)
+                                    }
+                                }
+                                KayoMark(LocalPlatformAccessibilityPreferences.current.increaseContrast, unfold = fold)
                                 Spacer(Modifier.width(8.dp))
                                 Text(APP_DISPLAY_NAME, Modifier.weight(1f).semantics { heading() },
                                     style = MaterialTheme.typography.titleLarge, letterSpacing = (-.5f).sp,

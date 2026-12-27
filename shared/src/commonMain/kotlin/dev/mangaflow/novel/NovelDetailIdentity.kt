@@ -32,6 +32,9 @@ import dev.mangaflow.ui.ManagementProgressTrack
 import dev.mangaflow.ui.MediaDetailName
 import dev.mangaflow.ui.MediaDetailNames
 import dev.mangaflow.ui.MediaDetailSheet
+import dev.mangaflow.ui.MediaCoverSection
+import androidx.compose.runtime.collectAsState
+import coil3.compose.AsyncImagePainter
 import dev.mangaflow.ui.MediaDetailSynopsis
 import dev.mangaflow.ui.MediaDetailTitle
 import dev.mangaflow.ui.browseTitleStyle
@@ -244,7 +247,7 @@ private fun NovelReadingOverview(facts: NovelDetailFacts, locate: (() -> Unit)?)
 
 @Composable
 internal fun NovelInformationSheet(
-    book: NovelBook, facts: NovelDetailFacts, backdrop: HazeState, cover: @Composable (Modifier) -> Unit,
+    book: NovelBook, facts: NovelDetailFacts, backdrop: HazeState, cover: NovelDetailCover,
     saved: Boolean, following: Boolean, editionTitles: List<String>, enabled: Boolean,
     onDismiss: () -> Unit, onEditions: (() -> Unit)?,
     onLocate: ((NovelCheckpoint) -> Unit)?,
@@ -253,8 +256,10 @@ internal fun NovelInformationSheet(
     // original cursor on dismissal, including a restore during an exit animation.
     var editions by remember(book.key) { mutableStateOf(false) }
     var locate by remember(book.key) { mutableStateOf<NovelCheckpoint?>(null) }
+    val decoded = cover.painter?.state?.collectAsState()?.value as? AsyncImagePainter.State.Success
     MediaDetailSheet(title = book.title, synopsis = book.summary, byline = facts.source,
-        backdrop = backdrop, cover = { cover(it.mangaCoverCard(8.dp, 4.dp)) },
+        section = MediaCoverSection.NOVEL, image = decoded?.result?.image,
+        backdrop = backdrop, cover = { cover.draw(it.mangaCoverCard(8.dp, 4.dp)) },
         onDismiss = {
             val point = locate
             onDismiss()

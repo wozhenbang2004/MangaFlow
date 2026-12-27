@@ -43,17 +43,19 @@ fun pageSpreads(
     pages: List<Page>,
     coverAlone: Boolean,
     manuallySingle: Set<Int>,
-): List<PageSpread> {
-    fun isSingle(index: Int): Boolean {
-        val page = pages[index]
-        val wideArtwork = wideReaderImage(page.width, page.height)
-        return (index == 0 && coverAlone) || wideArtwork || index in manuallySingle
-    }
+): List<PageSpread> = spreadWindow(pages, coverAlone, 0, pages.size) { it in manuallySingle }
 
-    val result = ArrayList<PageSpread>(pages.size)
-    var index = 0
-    while (index < pages.size) {
-        if (!isSingle(index) && index + 1 < pages.size && !isSingle(index + 1)) {
+/** Start at a known spread boundary so a correction preview only visits the nearby originals. */
+internal inline fun spreadWindow(
+    pages: List<Page>, coverAlone: Boolean, firstPage: Int, limit: Int, single: (Int) -> Boolean,
+): List<PageSpread> {
+    val result = ArrayList<PageSpread>(minOf(limit, pages.size))
+    var index = firstPage
+    while (index in pages.indices && result.size < limit) {
+        val first = pages[index]
+        val second = pages.getOrNull(index + 1)
+        if (second != null && !(index == 0 && coverAlone) && !single(index) && !single(index + 1) &&
+            !wideReaderImage(first.width, first.height) && !wideReaderImage(second.width, second.height)) {
             result += PageSpread(index, index + 1)
             index += 2
         } else {

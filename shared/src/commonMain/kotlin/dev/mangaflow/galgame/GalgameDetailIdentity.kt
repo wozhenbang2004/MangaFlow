@@ -200,7 +200,9 @@ internal fun GalLocalIdentity(
             val cover: (@Composable (Modifier) -> Unit)? = if (art == null) null else ({ frame ->
                 art.Draw(frame.clip(RoundedCornerShape(9.dp)), ContentScale.Fit, "作品封面")
             })
-            MediaDetailSheet(game.title, game.synopsis, onDismiss, byline = byline, cover = cover, identityExtra = {
+            MediaDetailSheet(game.title, game.synopsis, onDismiss, byline = byline, cover = cover,
+                section = MediaCoverSection.GALGAME, image = picture.decoded?.detailImage,
+                landscape = art?.wide == true, identityExtra = {
                 if (platform.isNotBlank()) Text(platform, style = MaterialTheme.typography.bodyMedium)
                 if (progress != null) Text(progress, style = MaterialTheme.typography.labelLarge, color = colors.primary)
             }) {

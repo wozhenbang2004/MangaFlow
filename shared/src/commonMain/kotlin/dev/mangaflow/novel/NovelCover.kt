@@ -93,15 +93,17 @@ internal fun NovelCover(
 
 // One bounded painter survives catalogue scrolling and is shared with
 // the overlaid information sheet. Its request never follows window drags.
+internal class NovelDetailCover(val painter: AsyncImagePainter?, val draw: @Composable (Modifier) -> Unit)
+
 @Composable
-internal fun rememberNovelDetailCover(book: NovelBook): @Composable (Modifier) -> Unit {
+internal fun rememberNovelDetailCover(book: NovelBook): NovelDetailCover {
     val pixels = if (LocalDensity.current.density >= 2.25f) 576 else 384
     var retry by remember(book.key, book.cover) { mutableIntStateOf(0) }
-    val image = rememberNovelCoverRequest(book, detailWidth = pixels, refresh = retry > 0)
+    val image = rememberNovelCoverRequest(book, detailWidth = pixels, refresh = retry > 0, sample = true)
     val painter = if (image == null) null else key(book.key, image, retry) {
         rememberAsyncImagePainter(model = image, contentScale = ContentScale.Fit)
     }
-    return { placement ->
+    return NovelDetailCover(painter) { placement ->
         Box(placement.clipToBounds().background(MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 1f)),
             contentAlignment = Alignment.Center) {
             if (painter == null) MissingNovelCover(book, miniature = false)

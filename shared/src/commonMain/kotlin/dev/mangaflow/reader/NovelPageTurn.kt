@@ -1,0 +1,80 @@
+package dev.mangaflow.reader
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.FloatState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.unit.dp
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
+import kotlin.math.abs
+
+@Composable
+internal fun novelPaperTurnAllowed(): Boolean {
+    val access = LocalPlatformAccessibilityPreferences.current
+    return LocalMotionEnabled.current && access.motionEnabled && !LocalTouchExplorationEnabled.current &&
+        !access.touchExploration && !access.increaseContrast && !access.reduceTransparency
+}
+
+/** Roll a thin edge over the live page. The list owns all movement and is drawn only once. */
+internal fun Modifier.novelPaperTurn(paper: Color, ink: Color, progress: FloatState): Modifier = drawWithCache {
+    val w = size.width
+    val h = minOf(54.dp.toPx(), size.height * .08f).coerceAtLeast(1f)
+    // The corner lifts first. The opposite end stays close to the paper.
+    fun Path.crease() {
+        moveTo(0f, 0f)
+        cubicTo(w * .44f, h * .08f, w * .85f, h * .12f, w, -h * .42f)
+    }
+    val edge = Path().apply { crease() }
+    val underside = Path().apply {
+        crease()
+        lineTo(w, -h)
+        cubicTo(w * .81f, -h * .28f, w * .54f, -h * .13f, 0f, -h * .1f)
+        close()
+    }
+    val shadow = Path().apply {
+        crease()
+        lineTo(w, h * .68f)
+        cubicTo(w * .78f, h * .74f, w * .29f, h * .39f, 0f, h * .21f)
+        close()
+    }
+    val shade = Brush.verticalGradient(
+        colors = listOf(Color.Black.copy(alpha = .25f), Color.Black.copy(alpha = .12f), Color.Transparent),
+        startY = -h * .35f, endY = h * .65f
+    )
+    val sheet = Brush.linearGradient(
+        colors = listOf(lerp(paper, ink, .16f), paper, lerp(paper, Color.White, .14f), lerp(paper, ink, .24f)),
+        start = Offset(w, -h * .86f), end = Offset(w, h * .07f)
+    )
+    val seam = Stroke(width = .8.dp.toPx())
+    onDrawWithContent {
+        drawContent()
+        val signed = progress.floatValue
+        val p = abs(signed)
+        if (p <= 0f || p >= 1f) return@onDrawWithContent
+        val direction = if (signed > 0f) 1f else -1f
+        val lift = 4f * p * (1f - p)
+        val opacity = (lift * 1.7f).coerceAtMost(1f)
+        clipRect {
+            scale(direction, direction, pivot = center) {
+                translate(top = size.height * (1f - p)) {
+                    scale(1f, .28f + .72f * lift, pivot = Offset.Zero) {
+                        drawPath(shadow, shade, alpha = opacity)
+                        drawPath(underside, sheet, alpha = opacity)
+                        drawPath(edge, ink, alpha = .26f * opacity, style = seam)
+                    }
+                }
+            }
+        }
+    }
+}

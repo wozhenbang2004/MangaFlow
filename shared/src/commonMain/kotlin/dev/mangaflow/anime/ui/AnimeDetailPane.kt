@@ -1421,6 +1421,7 @@ internal fun AnimeDetailPane(
         when (overlay) {
             AnimeDetailOverlay.INFORMATION -> AnimeDetailInformation(subject, canonicalInfo, synopsisInfo,
                 tagOwner, state, entry, savedEpisode, liveScores, backdrop, if (art.visible) profileCover else null,
+                pigment = art.hue,
                 onDismiss = { overlay = null },
                 onHistory = if (hasHistory) ::showHistory else null,
                 onMetadata = if (!supportsMetadataLink || state.libraryReadUnavailable) null else ({

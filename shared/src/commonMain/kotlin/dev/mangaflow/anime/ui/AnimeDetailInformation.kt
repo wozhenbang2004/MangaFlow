@@ -26,6 +26,7 @@ import dev.mangaflow.anime.canonicalDoubanId
 import dev.mangaflow.ui.DetailTag
 import dev.mangaflow.ui.MediaDetailNames
 import dev.mangaflow.ui.MediaDetailSheet
+import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.LocalMotionSheetAcceptsCallbacks
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -43,6 +44,7 @@ internal fun AnimeDetailInformation(
     scores: List<AnimeSourceScore>,
     backdrop: HazeState,
     cover: (@Composable (Modifier) -> Unit)?,
+    pigment: androidx.compose.ui.graphics.Color?,
     onDismiss: () -> Unit,
     onHistory: (() -> Unit)?,
     onMetadata: (() -> Unit)?,
@@ -83,7 +85,7 @@ internal fun AnimeDetailInformation(
         dismiss()
     }
     // Hand off only after the sheet has released its Back and keyboard owners.
-    MediaDetailSheet(title, synopsis.text, onDismiss = {
+    MediaDetailSheet(title, synopsis.text, section = MediaCoverSection.ANIME, pigment = pigment, onDismiss = {
         val action = next
         next = null
         onDismiss()

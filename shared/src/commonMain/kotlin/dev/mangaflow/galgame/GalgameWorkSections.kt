@@ -40,6 +40,7 @@ import dev.mangaflow.ui.ManagementResultFilter
 import dev.mangaflow.ui.MediaCoverRetry
 import dev.mangaflow.ui.MediaDetailName
 import dev.mangaflow.ui.MediaDetailSheet
+import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.MediaDetailSynopsis
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
@@ -113,13 +114,14 @@ internal fun GalProfileDataSheet(
     work: GalOnlineGame, summary: GalProfileSummary, selected: GalWorkDescription?,
     onSelect: (GalWorkDescription) -> Unit, art: GalDetailArt?, picture: GalCoverState, onDismiss: () -> Unit,
 ) {
-    val cover: (@Composable (Modifier) -> Unit)? = if (art == null || art.wide) null else ({ frame ->
+    val cover: (@Composable (Modifier) -> Unit)? = if (art == null) null else ({ frame ->
         art.Draw(frame.clip(RoundedCornerShape(9.dp)), ContentScale.Fit, "作品封面")
     })
     val retry: (@Composable (() -> Unit) -> Unit)? = if (picture.canRetry) ({ _ ->
         MediaCoverRetry(title = work.title, onRetry = picture::retry)
     }) else null
     MediaDetailSheet(work.title, selected?.text.orEmpty(), onDismiss, byline = work.source.title,
+        section = MediaCoverSection.GALGAME, image = picture.decoded?.detailImage, landscape = art?.wide == true,
         cover = cover, headerAction = retry, identityExtra = {
             val byline = listOfNotNull(work.info.developer, work.released).filter(String::isNotBlank).distinct()
                 .filterNot { value -> summary.facts.any { it.value == value } }

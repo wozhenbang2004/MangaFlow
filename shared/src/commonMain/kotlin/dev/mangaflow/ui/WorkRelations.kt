@@ -37,6 +37,29 @@ private fun OnlineWork.catalogueId(): CatalogueId = when (this) {
     is OnlineWork.Game -> CatalogueId(kind, game.source.name, game.stageId)
 }
 
+private fun TodayEntry.acceptsOnlineEdition(work: OnlineWork): Boolean {
+    val installed = game ?: return true
+    if (work !is OnlineWork.Game || installed.onlinePage != work.game.pageUrl) return false
+    val vndb = normalizedGalVndbId(work.game.vndbId)
+    val bangumi = work.game.bangumiId
+    return (vndb == null || installed.vndbId == null || installed.vndbId == vndb) &&
+        (bangumi == null || installed.bangumiId == null || installed.bangumiId == bangumi)
+}
+
+/** Progress belongs to the exact provider edition, even inside a suggested relation. */
+internal class WorkProgress(entries: List<TodayEntry>) {
+    private val records = buildMap {
+        for (entry in entries) {
+            if (!entry.eligible || entry.game?.hidden == true) continue
+            val id = entry.catalogueId() ?: continue
+            if (id.id.isNotBlank()) put(id, entry)
+        }
+    }
+
+    operator fun get(work: OnlineWork): TodayEntry? =
+        records[work.catalogueId()]?.takeIf { it.acceptsOnlineEdition(work) }
+}
+
 private enum class Evidence { TITLE, ORIGINAL, ALIAS, ORIGINAL_WORK, SERIES }
 private data class WorkName(val display: String, val evidence: Evidence)
 
@@ -47,14 +70,7 @@ private class WorkMember(val id: CatalogueId, val local: TodayEntry?) {
     var queryScore = 0
 
     fun attach(work: OnlineWork) {
-        if (remote != null) return
-        val installed = local?.game
-        if (installed != null && work is OnlineWork.Game) {
-            val vndb = normalizedGalVndbId(work.game.vndbId)
-            val bangumi = work.game.bangumiId
-            if (vndb != null && installed.vndbId != null && installed.vndbId != vndb ||
-                bangumi != null && installed.bangumiId != null && installed.bangumiId != bangumi) return
-        }
+        if (remote != null || local?.acceptsOnlineEdition(work) == false) return
         remote = work
     }
 

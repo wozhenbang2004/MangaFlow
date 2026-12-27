@@ -1295,7 +1295,33 @@ internal fun AnimePlayerPane(
                         .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Horizontal))
                         .padding(start = 12.dp, end = 12.dp, top = protectionTop).widthIn(max = 360.dp))
                 }
-                if (desktop && protectionNotice == null && active && !locked && !obscured && !panelPresent && !holdingFast &&
+                val ending by controller.endingOffer.collectAsStateWithLifecycle()
+                val offer = ending?.takeIf {
+                    canShowProtection && protectionNotice == null && seekable &&
+                        subject?.id == it.subjectId && state.selectedEpisodeId == it.episodeId &&
+                        videoWidth >= 220.dp * quietFontScale &&
+                        (if (centralTransport && chromeMounted) readingsHeight else readingsRoom) >=
+                            resolutionTop - statusTop + 48.dp * quietFontScale
+                }
+                // Clock ticks only change the button text. Mount the overlay on the window boundary.
+                val countdown = remember(observations, offer) {
+                    derivedStateOf(structuralEqualityPolicy()) { offer?.countdown(observations.value) }
+                }
+                val showEnding by remember(countdown) {
+                    derivedStateOf(structuralEqualityPolicy()) { countdown.value != null }
+                }
+                if (offer != null && showEnding) {
+                    AnimePlaybackSurface(controlBackdrop, Modifier.align(Alignment.TopEnd)
+                        .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Horizontal))
+                        .padding(top = resolutionTop, end = 12.dp), cornerRadius = 22.dp) {
+                        MotionTextButton(onClick = { controller.keepCurrentEnding(offer) },
+                            modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 14.dp)) {
+                            countdown.value?.let { seconds ->
+                                AnimeGlassLabel("${seconds} 秒后跳过 · 保留片尾", maxLines = 1)
+                            }
+                        }
+                    }
+                } else if (desktop && protectionNotice == null && active && !locked && !obscured && !panelPresent && !holdingFast &&
                     !playback.inPictureInPicture && !showStage && showingCurrentPlayback &&
                     playback.phase == AnimePlayerPhase.READY && !playback.isBuffering && !playback.playbackSuppressed &&
                     playback.hasVideoTracks != false && videoWidth >= 200.dp * quietFontScale &&

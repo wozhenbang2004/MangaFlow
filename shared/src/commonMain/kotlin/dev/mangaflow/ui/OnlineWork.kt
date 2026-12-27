@@ -46,8 +46,19 @@ internal sealed interface OnlineWork {
 }
 
 internal data class OnlineQuery(val id: Int, val query: String, val kinds: Set<TodayKind>)
+internal data class OnlineSourceStatus(
+    val id: String, val name: String, val requested: Boolean, val keys: Set<String>?, val problem: String?,
+) {
+    val status get() = when {
+        !requested -> "未搜索"
+        problem != null -> "失败"
+        keys == null -> "查询中"
+        keys.isEmpty() -> "无匹配"
+        else -> "${keys.size} 项"
+    }
+}
 internal data class OnlineGroup(
     val kind: TodayKind, val rows: List<OnlineWork>, val loading: Boolean, val error: String? = null,
-    val sources: List<String> = emptyList(),
+    val sources: List<OnlineSourceStatus> = emptyList(), val offline: Boolean = false,
 )
-internal data class OnlineCatalog(val groups: List<OnlineGroup>, val retry: (TodayKind) -> Unit)
+internal data class OnlineCatalog(val groups: List<OnlineGroup>, val request: (TodayKind, String?) -> Unit)

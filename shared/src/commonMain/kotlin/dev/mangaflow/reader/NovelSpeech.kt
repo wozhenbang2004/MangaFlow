@@ -1,0 +1,137 @@
+package dev.mangaflow.reader
+
+import androidx.compose.runtime.*
+import dev.mangaflow.novel.NovelBlock
+import dev.mangaflow.novel.NovelDocument
+import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.ui.platform.showPlatformMessage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
+internal fun interface NovelVoice {
+    suspend fun speak(text: String, onStarted: () -> Unit)
+}
+
+internal expect suspend fun withNovelVoice(context: PlatformContext, speed: Int, language: String, session: suspend (NovelVoice) -> Unit)
+
+private fun novelVoiceLanguage(document: NovelDocument, index: Int): String {
+    var han = 0
+    var latin = 0
+    var kana = 0
+    for (block in document.blocks.asSequence().drop(index).take(12)) {
+        if (block !is NovelBlock.Text) continue
+        for (char in block.text.take(192)) when (char) {
+            in '一'..'鿿' -> han++
+            in 'ぁ'..'ヿ' -> kana++
+            in 'A'..'Z', in 'a'..'z' -> latin++
+        }
+    }
+    return when {
+        kana > 3 && kana * 5 >= han -> "ja"
+        han > 0 && han * 3 >= latin -> "zh"
+        latin > 0 -> "en"
+        else -> ""
+    }
+}
+
+internal class NovelVoiceUnavailable(val reason: String) : Exception(reason)
+
+private class NarrationRequest(val revision: Int, val block: Int, val offset: Int)
+
+internal class NovelSpeech {
+    private var request by mutableStateOf<NarrationRequest?>(null)
+    private var position: NarrationRequest? = null
+    var speed by mutableIntStateOf(0)
+        private set
+    val playing get() = request != null
+    val rateLabel get() = when (speed) { 1 -> "1.25×"; 2 -> "1.5×"; -1 -> "0.8×"; else -> "1×" }
+    val action get() = if (playing) "暂停朗读" else "从当前段朗读"
+    var highlighted by mutableIntStateOf(-1)
+        private set
+
+    fun toggle(block: Int, revision: Int) {
+        if (playing) pause()
+        else request = position?.takeIf { it.block == block && it.revision == revision }
+            ?: NarrationRequest(revision, block, 0)
+    }
+
+    fun changeRate() {
+        speed = if (speed == 2) -1 else speed + 1
+        request?.let { active ->
+            val resume = position?.takeIf { it.revision == active.revision } ?: active
+            request = NarrationRequest(resume.revision, resume.block, resume.offset)
+        }
+    }
+
+    fun pause() {
+        request = null
+        highlighted = -1
+    }
+
+    @Composable
+    fun Bind(context: PlatformContext, document: NovelDocument, available: Boolean, revision: Int,
+        onParagraph: (Int) -> Unit) {
+        val follow by rememberUpdatedState(onParagraph)
+        val current = request ?: return
+        LaunchedEffect(current, available, revision, speed) {
+            if (request !== current) return@LaunchedEffect
+            if (!available || current.revision != revision) {
+                pause()
+                return@LaunchedEffect
+            }
+            try {
+                withNovelVoice(context, speed, novelVoiceLanguage(document, current.block)) { voice ->
+                    for (index in current.block..document.blocks.lastIndex) {
+                        val text = (document.blocks[index] as? NovelBlock.Text)?.text ?: continue
+                        var start = if (index == current.block) current.offset else 0
+                        while (start < text.length) {
+                            currentCoroutineContext().ensureActive()
+                            if (request !== current) return@withNovelVoice
+                            val end = sentenceEnd(text, start)
+                            val line = text.substring(start, end).trim()
+                            if (line.isNotEmpty()) {
+                                voice.speak(line) {
+                                    if (request === current) {
+                                        position = NarrationRequest(revision, index, start)
+                                        if (highlighted != index) {
+                                            highlighted = index
+                                            follow(index)
+                                        }
+                                    }
+                                }
+                            }
+                            start = end
+                        }
+                    }
+                }
+                if (request === current) {
+                    position = null
+                    showPlatformMessage(context, "本章朗读结束")
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (request === current) showPlatformMessage(context,
+                    (failure as? NovelVoiceUnavailable)?.reason ?: "朗读中断，请检查系统语音包")
+            } finally {
+                if (request === current) pause()
+            }
+        }
+    }
+}
+
+// Keep only one short utterance in the system queue. A pause replays at most this sentence.
+private fun sentenceEnd(text: String, start: Int): Int {
+    var end = start + minOf(180, text.length - start)
+    for (i in start until end) {
+        if (text[i] in "。！？!?…\n" || (i - start >= 90 && text[i] in "，,；; ")) {
+            end = i + 1
+            while (end < text.length && end - start < 180 && text[end] in "”’」』！？!?…") end++
+            break
+        }
+    }
+    if (end < text.length && text[end - 1].isHighSurrogate() && text[end].isLowSurrogate()) end--
+    return end
+}

@@ -56,6 +56,7 @@ internal fun galCoverImages(
 
 internal data class GalPreviewArt(
     val source: String, val painter: Painter, val width: Int, val height: Int,
+    val detailImage: coil3.Image? = null,
 ) {
     val aspect = if (width > 0 && height > 0) width.toFloat() / height else 1f
     fun fits(w: Int, h: Int) = width > 0 && height > 0 && (width >= w || height >= h)
@@ -87,10 +88,10 @@ internal class GalCoverState(val images: GalCoverImages, wide: Boolean) {
     val canRetry get() = position > 0 && (source == null || decoded != null)
     fun accepts(other: GalPreviewArt) = other.source in options
 
-    fun accept(url: String, attempt: Int, painter: Painter, width: Int, height: Int) {
+    fun accept(url: String, attempt: Int, painter: Painter, width: Int, height: Int, detailImage: coil3.Image? = null) {
         if (revision != attempt || source != url) return
         if (!mediaCoverUsable(width, height)) reject(url, attempt)
-        else decoded = GalPreviewArt(url, painter, width, height)
+        else decoded = GalPreviewArt(url, painter, width, height, detailImage)
     }
 
     fun reject(url: String, attempt: Int) {

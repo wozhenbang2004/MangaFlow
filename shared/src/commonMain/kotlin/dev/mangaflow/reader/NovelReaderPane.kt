@@ -57,6 +57,13 @@ import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Collections
+import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Undo
@@ -68,10 +75,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -132,7 +141,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -191,6 +199,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal data class NovelReadingAppearance(
@@ -205,6 +214,7 @@ internal data class NovelReadingAppearance(
     val autoHide: Boolean,
     val paragraphGap: Int,
     val justify: Boolean,
+    val paperTurn: Boolean = false,
 )
 
 private val novelLineWidths = listOf(30, 38, 48)
@@ -237,7 +247,7 @@ internal class NovelReadingAppearanceStore(context: PlatformContext, scope: Coro
             preferences.getInt("line_width", 1).coerceIn(novelLineWidths.indices),
             preferences.getBoolean("serif"), preferences.getBoolean("indent"),
             preferences.getBoolean("auto_hide", true), preferences.getInt("paragraph_gap", leading).coerceIn(0, 2),
-            preferences.getBoolean("justify"))
+            preferences.getBoolean("justify"), preferences.getBoolean("paper_turn"))
     }
 
     init {
@@ -250,7 +260,7 @@ internal class NovelReadingAppearanceStore(context: PlatformContext, scope: Coro
                             .putBoolean("screen_paging", next.screenPaging).putInt("line_width", next.lineWidth)
                             .putBoolean("serif", next.serif).putBoolean("indent", next.indent)
                             .putBoolean("auto_hide", next.autoHide).putInt("paragraph_gap", next.paragraphGap)
-                            .putBoolean("justify", next.justify).commit()
+                            .putBoolean("justify", next.justify).putBoolean("paper_turn", next.paperTurn).commit()
                     }.getOrDefault(false)
                 }
                 if (next == appearance) saveFailed = !saved
@@ -343,6 +353,8 @@ private class NovelJump(
     val match: NovelFindMatch? = null,
     val restoring: Boolean = false,
 )
+
+private class IllustrationVisit(val startPage: Int)
 
 private class NovelRailInput(val revision: Int, var observedBlock: Int, val viewport: IntSize) {
     var valid = true
@@ -449,6 +461,8 @@ private fun NovelChapterReadingSurface(
     val reportPosition by rememberUpdatedState(onPosition)
     val screenPaging by rememberUpdatedState(appearance.screenPaging)
     val edgePagingMotion by rememberUpdatedState(LocalMotionEnabled.current)
+    val paperTurn by rememberUpdatedState(appearance.screenPaging && appearance.paperTurn && novelPaperTurnAllowed())
+    val turnProgress = remember(list) { mutableFloatStateOf(0f) }
     var lastReported by remember(list) { mutableIntStateOf(-1) }
     var readingBlock by remember(list) { mutableIntStateOf(entryBlock) }
     var scrollRevision by remember(list) { mutableIntStateOf(0) }
@@ -456,6 +470,15 @@ private fun NovelChapterReadingSurface(
     var controlsVisible by remember { mutableStateOf(true) }
     LaunchedEffect(touchExploration, turning) { if (touchExploration || turning) controlsVisible = true }
     var toolsExpanded by remember { mutableStateOf(false) }
+    var toolsPresent by remember { mutableStateOf(false) }
+    var returningFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(toolsPresent, windowFocused) {
+        if (toolsPresent) returningFocus = true
+        else {
+            if (returningFocus && !windowFocused) delay(200)
+            returningFocus = false
+        }
+    }
     var inspector by remember { mutableStateOf<NovelInspector?>(null) }
     // Keep the content mounted while the shared desktop and dialog surfaces close.
     var lastInspector by remember { mutableStateOf(NovelInspector.SETTINGS) }
@@ -465,7 +488,7 @@ private fun NovelChapterReadingSurface(
     var inspectorStart by remember { mutableStateOf<NovelReturnPoint?>(null) }
     var returnPoint by remember { mutableStateOf<NovelReturnPoint?>(null) }
     var pendingJump by remember { mutableStateOf<NovelJump?>(null) }
-    var selectedImage by remember { mutableStateOf<NovelBlock.Image?>(null) }
+    var selectedImage by remember { mutableStateOf<IllustrationVisit?>(null) }
     val focus = remember { FocusRequester() }
     var bodyFocused by remember { mutableStateOf(false) }
     var focusRevision by remember { mutableIntStateOf(0) }
@@ -482,6 +505,8 @@ private fun NovelChapterReadingSurface(
     val seeking by remember(seek) {
         derivedStateOf { pendingSeek != null || pressed.value || dragged.value }
     }
+    val canTurn by rememberUpdatedState(active && windowFocused && !turning && !seeking && selectedImage == null &&
+        inspector == null && !toolsExpanded && railInput == null && pendingJump == null)
     val seekEnabled = active && windowFocused && controlsVisible && !turning && inspector == null &&
         selectedImage == null && !toolsExpanded && railInput == null && pendingJump?.restoring != true
     val canSeekNow by rememberUpdatedState(seekEnabled)
@@ -523,8 +548,44 @@ private fun NovelChapterReadingSurface(
     val chromeContacts = remember { MutableInteractionSource() }
     val needle = findQuery.trim()
     val highlight = if (paper.luminance() > .5f) Color(0xFFF4D98D) else Color(0xFF653F10)
-    val images = remember(document) { document.blocks.count { it is NovelBlock.Image } }
+    // An address can occur repeatedly. Only the original block identifies where to return.
+    val illustrationBlocks = remember(document) {
+        document.blocks.indices.filter { document.blocks[it] is NovelBlock.Image }
+    }
+    val images = illustrationBlocks.size
+    fun openIllustrations(block: Int) {
+        if (images == 0 || !active || seeking || turning || selectedImage != null ||
+            pendingJump != null || railInput != null) return
+        val result = illustrationBlocks.binarySearch(block)
+        val start = if (result >= 0) result else (-result - 1).coerceAtMost(images - 1)
+        toolsExpanded = false
+        selectedImage = IllustrationVisit(start)
+    }
     val hasText = images < document.blocks.size
+    val speech = remember { NovelSpeech() }
+    val lastSpokenBlock = remember(document) {
+        document.blocks.indexOfLast { it is NovelBlock.Text && it.text.isNotBlank() }
+    }
+    val canNarrate = speech.playing || readingBlock <= lastSpokenBlock
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val speechAvailable = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+        (windowFocused || toolsExpanded || toolsPresent || returningFocus) && !seeking && !turning &&
+        inspector == null && selectedImage == null && pendingJump == null && railInput == null
+    speech.Bind(imageContext, document, speechAvailable, scrollRevision) { index ->
+        if (readingBlock != index) {
+            readingBlock = index
+            val viewport = list.layoutInfo
+            val item = viewport.visibleItemsInfo.firstOrNull { it.index == index }
+            if (item == null || item.offset < 0 ||
+                item.offset + item.size > viewport.viewportEndOffset - viewport.afterContentPadding) {
+                list.requestScrollToItem(index)
+            }
+        }
+    }
+    val toggleSpeech: () -> Unit = {
+        toolsExpanded = false
+        if (speech.playing || speechAvailable && canNarrate) speech.toggle(readingBlock, scrollRevision)
+    }
     val bookmarkMarks = remember(bookmarkedPositions, document) {
         bookmarkedPositions.asSequence().filter { document.blocks.getOrNull(it) is NovelBlock.Text }
             .map { PageSpread(it) }.toSet()
@@ -604,12 +665,13 @@ private fun NovelChapterReadingSurface(
         recordViewportMove(input.observedBlock)
         input.observedBlock = list.firstVisibleItemIndex
     }
-    fun moveByUser(delta: Float, animated: Boolean) {
+    fun moveByUser(delta: Float, animated: Boolean, wholePage: Boolean) {
         val revision = ++scrollRevision
         scope.launch {
             if (scrollRevision != revision) return@launch
             list.scroll {
                 if (scrollRevision != revision) return@scroll
+                if (delta > 0f && !list.canScrollForward || delta < 0f && !list.canScrollBackward) return@scroll
                 fun move(step: Float): Float {
                     if (scrollRevision != revision) return 0f
                     val from = list.firstVisibleItemIndex
@@ -617,17 +679,30 @@ private fun NovelChapterReadingSurface(
                     if (consumed != 0f) recordViewportMove(from)
                     return consumed
                 }
-                if (animated) {
+                val fold = wholePage && paperTurn && canTurn
+                if (animated || fold) {
                     var travelled = 0f
-                    AnimationState(0f).animateTo(delta, animationSpec = tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing)) {
-                        when {
-                            scrollRevision != revision -> cancelAnimation()
-                            !edgePagingMotion -> {
-                                move(delta - travelled)
-                                cancelAnimation()
+                    val viewport = list.layoutInfo.viewportSize
+                    try {
+                        AnimationState(0f).animateTo(delta, animationSpec = tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing)) {
+                            when {
+                                scrollRevision != revision || !canTurn || list.layoutInfo.viewportSize != viewport -> cancelAnimation()
+                                !edgePagingMotion || fold && !paperTurn -> {
+                                    move(delta - travelled)
+                                    cancelAnimation()
+                                }
+                                else -> {
+                                    val step = value - travelled
+                                    val consumed = move(step)
+                                    travelled += consumed
+                                    if (fold && consumed != 0f) turnProgress.floatValue = (travelled / abs(delta)).coerceIn(-1f, 1f)
+                                    if (consumed == 0f && abs(step) > .5f) cancelAnimation()
+                                }
                             }
-                            else -> travelled += move(value - travelled)
                         }
+                    } finally {
+                        // Reset inside the list's scroll mutation, before another turn can take ownership.
+                        if (fold) turnProgress.floatValue = 0f
                     }
                 } else move(delta)
             }
@@ -809,6 +884,7 @@ private fun NovelChapterReadingSurface(
             cancelSeek()
             return
         }
+        speech.pause()
         saveAtExit()
         action()
     }
@@ -850,6 +926,15 @@ private fun NovelChapterReadingSurface(
         if (event.key == Key.Escape && (escapeHeld || seeking)) {
             if (!escapeHeld && seeking) cancelSeek()
             escapeHeld = event.type != KeyEventType.KeyUp
+            true
+        } else if (keyboardReading && event.key == Key.R && event.isCtrlPressed && canNarrate &&
+            !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed && speechAvailable && !toolsExpanded) {
+            if (event.type == KeyEventType.KeyUp) toggleSpeech()
+            true
+        } else if (keyboardReading && images > 0 && event.key == Key.I && event.isCtrlPressed &&
+            !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
+            inspector == null && !toolsExpanded && selectedImage == null) {
+            if (event.type == KeyEventType.KeyDown) openIllustrations(readingBlock)
             true
         } else if (keyboardReading && event.key == Key.D &&
             (event.isCtrlPressed || event.type == KeyEventType.KeyUp && armedBookmark != null) && !event.isAltPressed &&
@@ -905,7 +990,8 @@ private fun NovelChapterReadingSurface(
             fontSize = headingSize.sp, lineHeight = (headingSize * 1.36f).sp,
             fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold)
         val spreadChrome = (desktop || compactLandscape) && maxWidth >= 420.dp
-        val compactTools = maxWidth < 224.dp + 118.dp * scale
+        val compactTools = maxWidth < 224.dp + 118.dp * scale + ReaderDockActionSize *
+            ((if (images > 0) 1 else 0) + (if (hasText) 2 else 0))
         val tiny = maxWidth < 248.dp
         LaunchedEffect(compactTools, controlsVisible) {
             if (!compactTools || !controlsVisible) toolsExpanded = false
@@ -972,7 +1058,7 @@ private fun NovelChapterReadingSurface(
             Box(Modifier.fillMaxSize().background(margin)) {
                 Box(Modifier.fillMaxSize().then(edgeReveal).mangaHazeSource(backdrop)
                     .focusRequester(focus).onFocusChanged { bodyFocused = it.isFocused }.onPreviewKeyEvent { event ->
-                        if (!active || !windowFocused || !keyboardReading || seeking ||
+                        if (!active || !windowFocused || !keyboardReading || seeking || selectedImage != null ||
                             event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         if (event.key == Key.F && event.isCtrlPressed && hasText) {
                             showInspector(NovelInspector.SEARCH)
@@ -994,7 +1080,7 @@ private fun NovelChapterReadingSurface(
                             }
                             else -> return@onPreviewKeyEvent false
                         }
-                        moveByUser(step, animated = false)
+                        moveByUser(step, animated = false, wholePage = event.key != Key.DirectionUp && event.key != Key.DirectionDown)
                         true
                     }.focusable(enabled = keyboardReading)
                     .pointerInput(list, touchExploration, inspector, density, headingInsets, dockInsets,
@@ -1010,7 +1096,7 @@ private fun NovelChapterReadingSurface(
                                 else -> 0
                             }
                             if (direction == 0) controlsVisible = !controlsVisible
-                            else moveByUser(direction * pageStep(), animated = edgePagingMotion)
+                            else moveByUser(direction * pageStep(), animated = edgePagingMotion, wholePage = true)
                         }
                     },
                     contentAlignment = Alignment.TopCenter) {
@@ -1031,10 +1117,11 @@ private fun NovelChapterReadingSurface(
                     LazyColumn(
                         modifier = Modifier.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                             .widthIn(max = textWidth).fillMaxSize().background(paper)
+                            .then(if (paperTurn) Modifier.novelPaperTurn(paper, ink, turnProgress) else Modifier)
                             .readerArtworkGesture(hideOnScroll) { if (!seeking) controlsVisible = false }
                             .nestedScroll(nativeScroll),
                         state = list,
-                        userScrollEnabled = active && !seeking,
+                        userScrollEnabled = active && !seeking && selectedImage == null,
                         contentPadding = PaddingValues(start = sidePadding, end = sidePadding,
                             top = safeTop + if (compactLandscape) 72.dp else 84.dp,
                             bottom = safeBottom + if (desktop && bodyWidth >= 680.dp * scale) 84.dp else 124.dp),
@@ -1051,7 +1138,9 @@ private fun NovelChapterReadingSurface(
                                         Modifier.onSizeChanged { firstHeadingHeight = it.height })
                                 }
                                 when (block) {
-                                    is NovelBlock.Text -> Box(Modifier.fillMaxWidth()) {
+                                    is NovelBlock.Text -> Box(if (speech.highlighted == index)
+                                        Modifier.fillMaxWidth().background(ink.copy(alpha = .09f), RoundedCornerShape(6.dp))
+                                        else Modifier.fillMaxWidth()) {
                                         val style = when {
                                             titleInText -> headingStyle
                                             block.text.firstOrNull()?.isWhitespace() == true -> textStyle
@@ -1075,7 +1164,7 @@ private fun NovelChapterReadingSurface(
                                             tint = ink.copy(alpha = .72f))
                                     }
                                     is NovelBlock.Image -> NovelIllustration(block, sourceId, imageLimit, ink,
-                                        onOpen = { if (!seeking && !turning && active) selectedImage = block })
+                                        onOpen = { openIllustrations(index) })
                                 }
                                 if (index == lastIndex) NovelChapterEnd(
                                     ink, offlineDirectory, loadingChapterDirection != 0, onDirectory = { leave(onDirectory) },
@@ -1135,6 +1224,8 @@ private fun NovelChapterReadingSurface(
                                     seeking -> if (keyboardReading) "预览中 · Esc 取消" else "预览中 · 返回取消"
                                     loadingChapterDirection < 0 -> "读取上一章 · 返回取消"
                                     loadingChapterDirection > 0 -> "读取下一章 · 返回取消"
+                                    speech.playing -> if (speech.highlighted < 0) "正在启动系统语音"
+                                        else "朗读第 ${speech.highlighted + 1} 段 · ${speech.rateLabel}"
                                     atChapterStart && images > 0 -> "全章 ${document.blocks.size} 段 · 含 $images 张插图"
                                     atChapterStart && document.blocks.isNotEmpty() -> "全章 ${document.blocks.size} 段"
                                     atChapterStart && !compactTools -> chapterTitle
@@ -1146,6 +1237,22 @@ private fun NovelChapterReadingSurface(
                             }
                         }, tools = {
                             val toolsEnabled = interactive && active && !seeking && !turning
+                            val speechIcon = if (speech.playing) Icons.Outlined.Pause else Icons.Outlined.VolumeUp
+                            val speechTitle = when {
+                                !canNarrate -> "后面没有可朗读的正文"
+                                keyboardReading -> "${speech.action} · Ctrl+R"
+                                else -> speech.action
+                            }
+                            val rateTitle = "语速 ${speech.rateLabel} · 切换"
+                            if (hasText && !compactTools) {
+                                NovelReaderAction(speechIcon, speechTitle, toolsEnabled && speechAvailable && canNarrate,
+                                    active = speech.playing, onClick = toggleSpeech)
+                                NovelReaderAction(Icons.Outlined.Speed, rateTitle, toolsEnabled,
+                                    active = speech.speed != 0, onClick = speech::changeRate)
+                            }
+                            val galleryLabel = if (keyboardReading) "本章插图 · $images 张 · Ctrl+I" else "本章插图 · $images 张"
+                            if (images > 0 && !compactTools) NovelReaderAction(Icons.Outlined.Collections,
+                                galleryLabel, toolsEnabled && pendingJump == null) { openIllustrations(readingBlock) }
                             if (!compactTools) NovelReaderAction(Icons.Outlined.Search,
                                 if (keyboardReading) "查找章内正文 · Ctrl+F" else "查找章内正文", toolsEnabled && hasText,
                                 active = inspector == NovelInspector.SEARCH) {
@@ -1164,6 +1271,16 @@ private fun NovelChapterReadingSurface(
                                         toolsExpanded = !toolsExpanded
                                     }
                                     AnchoredActionMenu(toolsExpanded && interactive, buildList {
+                                        if (hasText) {
+                                            add(ActionMenuEntry(speechTitle, enabled = speechAvailable && canNarrate,
+                                                icon = speechIcon, onClick = toggleSpeech))
+                                            add(ActionMenuEntry(rateTitle, icon = Icons.Outlined.Speed,
+                                                onClick = speech::changeRate))
+                                        }
+                                        if (images > 0) add(ActionMenuEntry(galleryLabel,
+                                            enabled = pendingJump == null, icon = Icons.Outlined.Collections) {
+                                            openIllustrations(readingBlock)
+                                        })
                                         add(ActionMenuEntry("查找章内正文", enabled = hasText, icon = Icons.Outlined.Search) {
                                             showInspector(NovelInspector.SEARCH)
                                         })
@@ -1173,7 +1290,8 @@ private fun NovelChapterReadingSurface(
                                         })
                                         add(ActionMenuEntry("阅读设置", icon = Icons.Rounded.Tune) { showInspector(NovelInspector.SETTINGS) })
                                         if (tiny && canDownload) add(ActionMenuEntry("下载本章", icon = Icons.Outlined.FileDownload, onClick = onDownload))
-                                    }, onDismiss = { toolsExpanded = false }, backdrop = backdrop)
+                                    }, onDismiss = { toolsExpanded = false }, backdrop = backdrop,
+                                        onPresenceChange = { toolsPresent = it })
                                 }
                             } else NovelReaderAction(Icons.Rounded.Tune, "阅读设置", toolsEnabled,
                                 active = inspector == NovelInspector.SETTINGS) { toggleInspector(NovelInspector.SETTINGS) }
@@ -1301,19 +1419,17 @@ private fun NovelChapterReadingSurface(
                 inspectorContent()
             }
         }
-        selectedImage?.let { image ->
-            Dialog(onDismissRequest = { selectedImage = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-                ConfigureReaderDialogWindow(.84f)
-                BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFF101012))) {
-                    val density = LocalDensity.current
-                    val preview = with(density) {
-                        readerPreviewSize(maxWidth.roundToPx(), maxHeight.roundToPx(), imageLimit.width, imageLimit.height)
-                    }
-                    val request = rememberNovelIllustrationRequest(image, sourceId, preview)
-                    ReaderZoomableImage(request, "章节插图", Modifier.fillMaxSize(), onClick = { selectedImage = null })
-                    MotionTextButton(onClick = { selectedImage = null }, modifier = Modifier.align(Alignment.TopEnd)
-                        .windowInsetsPadding(headingInsets).padding(12.dp)) { Text("关闭插图", color = Color.White) }
-                }
+        selectedImage?.let { visit ->
+            key(visit) {
+                NovelIllustrationGallery(chapterTitle, document, illustrationBlocks, visit.startPage,
+                    sourceId, imageLimit, active && !turning,
+                    onDismiss = { if (selectedImage === visit) selectedImage = null },
+                    onLocate = { index ->
+                        if (active && !turning && selectedImage === visit && document.blocks.getOrNull(index) is NovelBlock.Image) {
+                            selectedImage = null
+                            jumpTo(index)
+                        }
+                    })
             }
         }
     }
@@ -1671,6 +1787,11 @@ private fun NovelReadingSettings(
                     ReaderToggle("屏幕翻页", appearance.screenPaging, "点左右两侧各翻一屏，点中间显示工具栏。") {
                         update(appearance.copy(screenPaging = it))
                     }
+                    if (appearance.screenPaging) ReaderToggle("仿真翻页", appearance.paperTurn,
+                        if (novelPaperTurnAllowed()) "翻一屏时显示纸页卷边，拖动和滚轮仍可连续滚动。"
+                        else "当前辅助功能设置已暂停卷页动效。") {
+                        update(appearance.copy(paperTurn = it))
+                    }
                     if (platformKind == PlatformKind.DESKTOP) Text(
                         "Ctrl+D 切换当前段书签。Ctrl+F 查找正文或输入段号。F3 下一处，Shift+F3 上一处。Ctrl+Z 回到跳转前。",
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
@@ -1764,15 +1885,16 @@ private fun NovelReaderAction(
 }
 
 @Composable
-private fun rememberNovelIllustrationRequest(
+internal fun rememberNovelIllustrationRequest(
     image: NovelBlock.Image,
     sourceId: String,
     preview: IntSize,
     attempt: Int = 0,
+    failure: MutableState<Boolean>? = null,
 ): ImageRequest? {
     val context = LocalMangaContext.current
     val motion = LocalMotionEnabled.current
-    return remember(context, image, sourceId, preview, attempt, motion) {
+    return remember(context, image, sourceId, preview, attempt, motion, failure) {
         val address = novelMediaUrl(image.url, "")?.toHttpUrlOrNull()
         val model = address?.toString() ?: image.url.takeIf { it.startsWith("file:///") } ?: return@remember null
         val source = sourceId.takeIf { it.isNotBlank() }?.let(::novelRouteId).orEmpty()
@@ -1785,7 +1907,9 @@ private fun rememberNovelIllustrationRequest(
         } else null
         val headers = referrer?.let { mapOf("Referer" to it) }.orEmpty()
         readerPageRequest(context, Page(0, model, headers = headers, sourceRouteId = source), emptyMap())
-            .size(preview.width, preview.height).scale(Scale.FIT).crossfade(if (motion) MangaMotion.Quick else 0).build()
+            .size(preview.width, preview.height).scale(Scale.FIT).crossfade(if (motion) MangaMotion.Quick else 0)
+            .apply { if (failure != null) listener(onError = { _, _ -> failure.value = true }) }
+            .build()
     }
 }
 

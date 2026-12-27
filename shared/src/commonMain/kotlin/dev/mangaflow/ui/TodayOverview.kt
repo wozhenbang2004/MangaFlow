@@ -24,6 +24,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.unit.sp
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MotionTabContent
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -38,6 +44,7 @@ import kotlinx.coroutines.withContext
 
 private data class Overview(
     val lead: TodayEntry?,
+    val continuations: List<TodayEntry>,
     val recent: List<TodayEntry>,
     val updates: List<TodayEntry>,
     val suggestions: List<TodayPick>,
@@ -53,12 +60,17 @@ private suspend fun overview(entries: List<TodayEntry>, skipped: Set<String>): O
     val lead = ongoing.firstOrNull() ?: suggestions.firstOrNull()?.entry ?: available.firstOrNull {
         it.lastAt > 0L && it.key !in keys
     }
-    val recent = ongoing.drop(1).take(4)
+    // The catalogue is newest first. A long manga session must not push yesterday's
+    // episode or the last game out of reach. Only use independently resumable entries.
+    val continuations = ongoing.distinctBy { it.kind }.sortedBy { it.kind.ordinal }
+    val featured = continuations.mapTo(mutableSetOf()) { it.key }
+    val recent = ongoing.filterNot { it.key in featured }.take(4)
     val used = recent.mapTo(mutableSetOf()) { it.key }
+    used.addAll(featured)
     if (lead != null) used += lead.key
     val updates = available.filter { it.updated && it.key !in used }.sortedByDescending { it.updatedAt }.take(6)
     updates.forEach { used += it.key }
-    return Overview(lead, recent, updates, suggestions.filterNot { it.entry.key in used }.take(36), keys)
+    return Overview(lead, continuations, recent, updates, suggestions.filterNot { it.entry.key in used }.take(36), keys)
 }
 
 @Composable
@@ -93,10 +105,15 @@ internal fun TodayOverview(
     // Immediately discard rows that became hidden or whose checkpoint changed.
     val panel = remember(liveRows, calculated) {
         fun stillVisible(work: TodayEntry) = liveRows[work.key] == work
-        if (calculated.lead?.let(::stillVisible) != false && calculated.recent.all(::stillVisible) &&
-            calculated.updates.all(::stillVisible) && calculated.suggestions.all { stillVisible(it.entry) })
-            calculated else null
-    } ?: return
+        val remaining = calculated.continuations.filter(::stillVisible)
+        calculated.copy(
+            lead = calculated.lead?.takeIf(::stillVisible) ?: remaining.maxByOrNull { it.lastAt },
+            continuations = remaining,
+            recent = calculated.recent.filter(::stillVisible),
+            updates = calculated.updates.filter(::stillVisible),
+            suggestions = calculated.suggestions.filter { stillVisible(it.entry) },
+        )
+    }
     val lead = panel.lead
     val due = agenda.events
     val preview = remember(due, wide) {
@@ -106,7 +123,7 @@ internal fun TodayOverview(
     val pool = remember(panel, skipped, preview) {
         panel.suggestions.filterNot { it.entry.key in preview || panel.muteKeys[it.entry.key].orEmpty() in skipped }
     }
-    val canRestore = panel.muteKeys.values.any { it in skipped }
+    val canRestore = panel.muteKeys.any { (key, id) -> id in skipped && key in liveRows }
     val restore: () -> Unit = {
         skip(emptySet())
         revision++
@@ -116,7 +133,9 @@ internal fun TodayOverview(
     val shown = if (pool.size <= batch) pool else List(batch) { pool[(offset + it) % pool.size] }
     val lastOpened = remember(entries) { entries.asSequence().filter { it.lastAt > 0L }.take(6).toList() }
     TodayGrid(wide, position) {
-        if (lead != null) item("lead", span = { GridItemSpan(maxLineSpan) }) { TodayLead(lead, wide, open, findTitle) }
+        if (lead != null) item("lead", span = { GridItemSpan(maxLineSpan) }) {
+            ContinueShelf(lead, panel.continuations, wide, open, findTitle)
+        }
         if (due.isNotEmpty()) {
             section("今日安排", onAgenda, "日历 · ${due.size} 项")
             items(preview.values.toList(), key = { "due:" + it.owner }, contentType = { "agenda" }) { event ->
@@ -157,7 +176,7 @@ internal fun TodayOverview(
             return@TodayGrid
         }
         if (panel.recent.isNotEmpty()) {
-            section("上次打开", onAll)
+            section("更多最近打开", onAll)
             items(panel.recent, key = { "recent:" + it.key }, contentType = { "work" }) {
                 TodayLine(it, null, open, findTitle)
             }
@@ -258,45 +277,122 @@ private fun Modifier.openWork(entry: TodayEntry, open: (TodayEntry) -> Unit, fin
 }
 
 @Composable
-private fun TodayLead(entry: TodayEntry, wide: Boolean, open: (TodayEntry) -> Unit, findTitle: (TodayEntry) -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val bg = Brush.linearGradient(listOf(colors.primary.copy(alpha = .16f),
-        colors.primary.copy(alpha = .055f), colors.tertiary.copy(alpha = .10f)))
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(bg).openWork(entry, open, findTitle)
-        .padding(if (wide) 24.dp else 16.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (wide) 28.dp else 16.dp)) {
-        TodayCover(entry, Modifier.width(if (wide) 144.dp else 94.dp)
-            .aspectRatio(2f / 3f).clip(RoundedCornerShape(10.dp)))
-        Column(Modifier.weight(1f)) {
-            val caption = when {
-                entry.updated -> "有更新"
-                entry.resume || entry.lastAt > 0 -> "上次打开"
-                else -> "为你推荐"
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(entry.kind.label + "  ·  " + caption, Modifier.weight(1f), color = colors.primary,
-                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                MotionIconButton(onClick = { findTitle(entry) }, tooltip = "查找同名作品",
-                    modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Outlined.Search, "查找同名作品", Modifier.size(19.dp), tint = colors.primary)
+private fun ContinueShelf(
+    latest: TodayEntry, entries: List<TodayEntry>, wide: Boolean,
+    open: (TodayEntry) -> Unit, findTitle: (TodayEntry) -> Unit,
+) {
+    if (entries.size < 2) {
+        TodayLead(latest, wide, open, findTitle)
+        return
+    }
+    if (wide) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            Box(Modifier.weight(1.65f)) { TodayLead(latest, false, open, findTitle) }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (entry in entries) if (entry.key != latest.key) key(entry.key) {
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).openWork(entry, open, findTitle)
+                        .padding(6.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TodayCover(entry, Modifier.size(42.dp, 63.dp).mangaCoverCard(6.dp, 2.dp))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("${entry.kind.label} · ${entry.action}", style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary)
+                            Text(entry.title, style = MaterialTheme.typography.titleSmall, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                            Text(entry.position.ifBlank { entry.subtitle }, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                 }
             }
-            Text(entry.title, style = if (wide) MaterialTheme.typography.headlineMedium
-                else MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 2,
-                overflow = TextOverflow.Ellipsis)
-            val hint = entry.position.ifBlank { entry.subtitle }
-            if (hint.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
-                Text(hint, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-                    maxLines = if (wide) 2 else 1, overflow = TextOverflow.Ellipsis)
+        }
+    } else {
+        var selected by remember { mutableStateOf<TodayKind?>(null) }
+        val current = entries.firstOrNull { it.kind == selected } ?: latest
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            MotionTabContent(current, Modifier.fillMaxWidth(), contentKey = { it.key }, order = { it.kind.ordinal },
+                fillContent = false, soft = true) { visible ->
+                // A revoked catalogue or hidden work must also disappear from the leaving layer.
+                if (visible in entries) TodayLead(visible, false, open, findTitle)
             }
-            Spacer(Modifier.height(if (wide) 20.dp else 12.dp))
-            Row(Modifier.clip(RoundedCornerShape(24.dp)).background(colors.primary)
-                .padding(horizontal = 16.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(entry.action, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
-                    color = colors.onPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(16.dp), tint = colors.onPrimary)
+            CollectionTabs(entries.map { it.kind.label }, entries.indexOf(current),
+                onSelect = { index -> selected = entries.getOrNull(index)?.kind },
+                descriptions = entries.map { "${it.kind.label}，${it.title}，${it.action}" })
+        }
+    }
+}
+
+private fun TodayEntry.continuationFraction(): Float? {
+    val point = chapter
+    if (point != null && point.pageCount > 0)
+        return ((point.pageIndex + 1f) / point.pageCount).coerceIn(0f, 1f)
+    val watch = anime?.resume
+    if (watch != null && resume && !watch.completed && watch.durationMs > 0L)
+        return (watch.positionMs.toFloat() / watch.durationMs).coerceIn(0f, 1f)
+    return null
+}
+
+@Composable
+private fun TodayLead(entry: TodayEntry, wide: Boolean, open: (TodayEntry) -> Unit, findTitle: (TodayEntry) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val accent = when (entry.kind) {
+        TodayKind.MANGA -> colors.primary
+        TodayKind.ANIME -> colors.tertiary
+        TodayKind.NOVEL -> colors.secondary
+        TodayKind.GAME -> colors.primary
+    }
+    val access = LocalPlatformAccessibilityPreferences.current
+    val bg = if (access.increaseContrast || access.reduceTransparency) Modifier.background(colors.surfaceContainerLow)
+        else Modifier.background(Brush.linearGradient(listOf(accent.copy(alpha = .17f),
+            accent.copy(alpha = .04f), colors.tertiary.copy(alpha = .09f))))
+    BoxWithConstraints(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).then(bg).openWork(entry, open, findTitle)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val tight = maxWidth < 288.dp * scale
+        val large = wide || maxWidth >= 394.dp * scale
+        Row(Modifier.fillMaxWidth().padding(if (wide) 24.dp else 16.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (large) 22.dp else 14.dp)) {
+            if (!tight) TodayCover(entry, Modifier.width(if (wide) 144.dp else if (large) 118.dp else 86.dp)
+                .aspectRatio(2f / 3f).mangaCoverCard(10.dp, 6.dp))
+            Column(Modifier.weight(1f)) {
+                val caption = when {
+                    entry.updated -> "有更新"
+                    entry.resume || entry.lastAt > 0 -> "上次打开"
+                    else -> "为你推荐"
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(entry.kind.label + "  ·  " + caption, Modifier.weight(1f), color = colors.primary,
+                        style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    MotionIconButton(onClick = { findTitle(entry) }, tooltip = "查找同名作品",
+                        modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Outlined.Search, "查找同名作品", Modifier.size(19.dp), tint = colors.primary)
+                    }
+                }
+                Text(entry.title, style = if (large) browseTitleStyle(26.sp, 32.sp)
+                    else browseTitleStyle(20.sp, 26.sp), fontWeight = FontWeight.Bold, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis)
+                val hint = entry.position.ifBlank { entry.subtitle }
+                if (hint.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(hint, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                val fraction = entry.continuationFraction()
+                if (fraction != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Box(Modifier.widthIn(max = 286.dp).fillMaxWidth().height(4.dp).clip(RoundedCornerShape(50))
+                        .background(colors.outlineVariant).semantics { progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f) }) {
+                        Spacer(Modifier.fillMaxHeight().fillMaxWidth(fraction).background(accent, RoundedCornerShape(50)))
+                    }
+                }
+                Spacer(Modifier.height(if (wide) 20.dp else 12.dp))
+                Row(Modifier.clip(RoundedCornerShape(24.dp)).background(colors.primary)
+                    .padding(horizontal = 16.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(entry.action, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                        color = colors.onPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(16.dp), tint = colors.onPrimary)
+                }
             }
         }
     }
@@ -327,6 +423,9 @@ internal fun TodayLine(entry: TodayEntry, reason: String?, open: (TodayEntry) ->
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!reason.isNullOrBlank() && entry.eligible && entry.resume && entry.position.isNotBlank() &&
+                entry.position != detail) Text(entry.position, style = MaterialTheme.typography.labelMedium,
+                color = colors.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (skip != null) MotionIconButton(onClick = skip, modifier = Modifier.size(44.dp),
             tooltip = "今天不再推荐这部作品") {

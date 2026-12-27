@@ -154,8 +154,8 @@ internal fun todayNovels(
         val check = checks[key]
         val updated = key in library.following && check != null && check.observed === book && check.updated
         val position = when {
-            updated && book.latest.isNotBlank() -> "更新至 ${book.latest}"
             point != null -> line(point.chapter.title, "第 ${point.blockIndex.toLong() + 1} 段")
+            updated && book.latest.isNotBlank() -> "更新至 ${book.latest}"
             else -> book.latest
         }
         TodayEntry("novel:${key.homeResumeKey()}", TodayKind.NOVEL, book.title, line(book.author, source),

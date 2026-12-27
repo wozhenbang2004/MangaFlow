@@ -33,6 +33,18 @@ internal class ReaderPageRepairStore(context: PlatformContext) {
         root(confirmedRecord(readRecord())).optJSONObject(key(workId, chapterId, index))?.let(::decode)
     }
 
+    /** Manual preview only. Read candidates and the reviewed revision from one snapshot. */
+    fun readNearby(workId: String, chapterId: String, index: Int): Map<Int, ReaderPageAlignment> = synchronized(lock) {
+        val json = root(confirmedRecord(readRecord()))
+        buildMap {
+            for (page in maxOf(0, index - 6)..minOf(Int.MAX_VALUE.toLong(), index.toLong() + 6L).toInt()) {
+                val entry = json.optJSONObject(key(workId, chapterId, page))?.let(::decode) ?: continue
+                if (entry.workId == workId && entry.primaryChapterId == chapterId && entry.primaryIndex == page)
+                    put(page, entry)
+            }
+        }
+    }
+
     /** Compare the exact reviewed relation, so a late confirmation never overwrites a newer edit. */
     fun save(value: ReaderPageAlignment, expectedRevision: Long?): ReaderPageAlignment = synchronized(lock) {
         val observed = readRecord()

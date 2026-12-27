@@ -84,6 +84,7 @@ internal data class ReaderRepairSelection(
     val expectedRevision: Long? = null,
     val environment: String = "",
     val pendingTarget: PendingReaderRepairTarget? = null,
+    val estimateFromNearby: Boolean = false,
 )
 internal data class ReaderRepairState(
     val replacements: Map<Int, ReaderPageReplacement> = emptyMap(),
@@ -121,7 +122,9 @@ internal class ReaderPageRepairController(
 ) {
     private val policy = ExperiencePolicyStore.get(context)
     private val store = ReaderPageRepairStore(context)
-    private val primaryManifest = readerManifestFingerprint(primaryPages)
+    // Normal chapter opens never need a digest of every page and header. Both consumers
+    // run this lazy computation off the UI thread and share it for this immutable manifest.
+    private val primaryManifest by lazy { readerManifestFingerprint(primaryPages) }
     private val primaryOwner = chapterSourceMangaId(workId, chapter)
     private val primaryEnvironment = environment(chapter.sourceId, primaryOwner, chapter.id, primaryHeaders).orEmpty()
     private val failureWindow = ReaderSourceFailureWindow()
@@ -263,8 +266,10 @@ internal class ReaderPageRepairController(
                     mutableState.value = mutableState.value.copy(reason = "这页还未确认备用画面，可以手动对齐")
                     return@launch
                 }
+                val fingerprint = withContext(Dispatchers.Default) { primaryManifest }
+                if (generation != revision || !valid() || !failureWindow.isFailed(index)) return@launch
                 if (saved.workId != workId || saved.primaryChapterId != chapter.id || saved.primaryIndex != index ||
-                    saved.primaryManifest != primaryManifest || saved.primaryEnvironment != primaryEnvironment ||
+                    saved.primaryManifest != fingerprint || saved.primaryEnvironment != primaryEnvironment ||
                     saved.logicalChapterId != chapter.logicalId.ifBlank { chapter.id }) {
                     mutableState.value = mutableState.value.copy(reason = "原版本已变化，请重新对齐这一页")
                     return@launch
@@ -274,7 +279,8 @@ internal class ReaderPageRepairController(
                     val pages = manifest(variant)
                     val owner = SourceKeys.manga(variant.sourceId, variant.mangaId)
                     val headers = repository.imageHeaders(owner, variant.storageId).toMap()
-                    if (readerManifestFingerprint(pages) != saved.targetManifest ||
+                    val backupFingerprint = withContext(Dispatchers.Default) { readerManifestFingerprint(pages) }
+                    if (backupFingerprint != saved.targetManifest ||
                         environment(variant.sourceId, owner, variant.storageId, headers) != saved.targetEnvironment) {
                         mutableState.value = mutableState.value.copy(reason = "备用版本已变化，请重新对齐这一页")
                         return@automaticRetry null
@@ -348,7 +354,8 @@ internal class ReaderPageRepairController(
             selection = ReaderRepairSelection(index, variant, pendingTarget = pending), busy = false, reason = null)
         job = scope.launch {
             try {
-                val saved = withContext(Dispatchers.IO) { store.read(workId, chapter.id, index) }
+                val nearby = withContext(Dispatchers.IO) { store.readNearby(workId, chapter.id, index) }
+                val saved = nearby[index]
                 val pages = manifest(variant, forceRefresh)
                 require(pages.isNotEmpty()) { "这一版本没有返回图片" }
                 val headers = repository.imageHeaders(owner, variant.storageId).toMap()
@@ -359,12 +366,26 @@ internal class ReaderPageRepairController(
                 val retainedTarget = preferredTarget?.takeIf {
                     requiredTargetEnvironment == null || pending?.environment == resolvedEnvironment
                 }
-                val target = retainedTarget?.coerceIn(pages.indices) ?: saved?.takeIf {
-                    it.targetVariantId == variant.storageId && it.targetManifest == readerManifestFingerprint(pages)
-                }?.targetIndex?.coerceIn(pages.indices) ?: approximateReaderPage(index, primaryPages.size, pages.size)
+                val logical = chapter.logicalId.ifBlank { chapter.id }
+                val compatible = if (nearby.isEmpty() || retainedTarget != null) emptyMap() else withContext(Dispatchers.Default) {
+                    val backup = readerManifestFingerprint(pages)
+                    nearby.filterValues {
+                        it.logicalChapterId == logical && it.primaryEnvironment == primaryEnvironment &&
+                            it.targetVariantId == variant.storageId && it.targetEnvironment == resolvedEnvironment &&
+                            it.primaryManifest == primaryManifest && it.targetManifest == backup && it.targetIndex in pages.indices
+                    }
+                }
+                if (generation != revision || !valid()) return@launch
+                // A pair of consistent, bracketing anchors can seed the comparison. A cover,
+                // extra ad or conflicting offset falls back to the ordinary proportional estimate.
+                val estimate = if (index !in compatible && compatible.keys.any { it < index } &&
+                    compatible.keys.any { it > index }) compatible.values.map { it.targetIndex - it.primaryIndex }
+                    .distinct().singleOrNull()?.let { index + it }?.takeIf { it in pages.indices } else null
+                val target = retainedTarget?.coerceIn(pages.indices) ?: compatible[index]?.targetIndex
+                    ?: estimate ?: approximateReaderPage(index, primaryPages.size, pages.size)
                 mutableState.value = mutableState.value.copy(selection = ReaderRepairSelection(index, variant,
                     ReaderRepairPhase.IMAGE, pages, target, headers, expectedRevision = saved?.revision,
-                    environment = resolvedEnvironment))
+                    environment = resolvedEnvironment, estimateFromNearby = estimate != null))
                 loadSelection(generation, retryImage = forceRefresh)
             } catch (timeout: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive(); selectionFailure(generation, "备用目录准备超时", false)
@@ -389,6 +410,7 @@ internal class ReaderPageRepairController(
         val generation = ++revision
         job?.cancel()
         mutableState.value = mutableState.value.copy(selection = selection.copy(targetIndex = target,
+            estimateFromNearby = selection.estimateFromNearby && target == selection.targetIndex,
             preview = null, phase = ReaderRepairPhase.IMAGE, reason = null))
         job = scope.launch { loadSelection(generation, retryImage = target == selection.targetIndex && selection.phase == ReaderRepairPhase.ERROR) }
     }
@@ -422,14 +444,18 @@ internal class ReaderPageRepairController(
         job = scope.launch {
             try {
                 val owner = SourceKeys.manga(selection.variant.sourceId, selection.variant.mangaId)
+                val (original, backup) = withContext(Dispatchers.Default) {
+                    primaryManifest to readerManifestFingerprint(selection.pages)
+                }
+                if (generation != revision || !valid()) return@launch
                 check(chapter.variants.any { it.storageId == selection.variant.storageId }) { "备用章节已变化，请重新选择。" }
                 check(selection.environment == environment(selection.variant.sourceId, owner, selection.variant.storageId,
                     repository.imageHeaders(owner, selection.variant.storageId))) { "来源状态已变化，请重新选择。" }
                 val current = repository.cachedPages(owner, selection.variant.storageId) ?: selection.pages
-                check(readerManifestFingerprint(current) == readerManifestFingerprint(selection.pages)) { "备用目录已更新，请重新对齐。" }
+                check(current === selection.pages || readerManifestFingerprint(current) == backup) { "备用目录已更新，请重新对齐。" }
                 val saved = withContext(Dispatchers.IO) { store.save(ReaderPageAlignment(workId,
-                    chapter.logicalId.ifBlank { chapter.id }, chapter.id, primaryManifest, primaryEnvironment,
-                    selection.primaryIndex, selection.variant.storageId, readerManifestFingerprint(selection.pages),
+                    chapter.logicalId.ifBlank { chapter.id }, chapter.id, original, primaryEnvironment,
+                    selection.primaryIndex, selection.variant.storageId, backup,
                     selection.environment, selection.targetIndex), selection.expectedRevision) }
                 if (generation != revision || !valid()) return@launch
                 applyReplacement(selection.primaryIndex, ReaderPageReplacement(saved, selection.variant,

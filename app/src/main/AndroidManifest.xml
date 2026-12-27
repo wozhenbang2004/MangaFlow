@@ -14,6 +14,9 @@
     <permission android:name="dev.mangaflow.permission.GAL_NATIVE" android:protectionLevel="signature" />
     <uses-permission android:name="dev.mangaflow.permission.GAL_NATIVE" />
     <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
         <package android:name="org.hitode.launcher" />
         <package android:name="dev.mangaflow.gal.kirikiri" />
         <package android:name="dev.mangaflow.gal.ons" />

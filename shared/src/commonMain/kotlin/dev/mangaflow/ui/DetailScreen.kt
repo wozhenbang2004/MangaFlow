@@ -1064,7 +1064,8 @@ fun DetailScreen(
     if (active && layoutSheet && readingLibrary != null) {
         BookReadingLayout(current, readingLibrary, readingBackdrop) { layoutSheet = false }
     }
-    if (fullIntroduction) DetailIntroduction(current, cover = coverPainter, backdrop = readingBackdrop, adultProfile = adultProfile,
+    if (fullIntroduction) DetailIntroduction(current, cover = coverPainter, pigment = extractedCoverColor,
+        backdrop = readingBackdrop, adultProfile = adultProfile,
         readingOverview = {
             if (detail != null) CatalogReadingOverview(detail.chapters, chapterPositions, resume,
                 enabled = active && !sourceLoading,
@@ -1695,7 +1696,7 @@ private fun DetailTags(manga: Manga, modifier: Modifier = Modifier, onArtwork: B
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DetailIntroduction(manga: Manga, cover: Painter, backdrop: HazeState, readingOverview: @Composable () -> Unit,
+private fun DetailIntroduction(manga: Manga, cover: Painter, pigment: Color?, backdrop: HazeState, readingOverview: @Composable () -> Unit,
     onAuthor: ((String) -> Unit)?,
     onTag: ((String) -> Unit)?, onOriginal: (MangaTag) -> Unit, adultProfile: Boolean = false,
     ratingsAvailable: Boolean, onDismiss: (ratingsRequested: Boolean) -> Unit) {
@@ -1710,6 +1711,7 @@ private fun DetailIntroduction(manga: Manga, cover: Painter, backdrop: HazeState
     }
     var ratingsRequested by remember(manga.sourceId, manga.id) { mutableStateOf(false) }
     MediaDetailSheet(title = manga.title, synopsis = manga.description, onDismiss = { onDismiss(ratingsRequested) },
+        section = MediaCoverSection.MANGA, pigment = pigment.takeUnless { adultProfile },
         backdrop = backdrop, byline = manga.sourceName.ifBlank { sourceDisplayName(manga.sourceId) },
         cover = if (manga.coverUrl.isBlank()) null else { frame ->
             Image(cover, contentDescription = null, contentScale = ContentScale.Fit,

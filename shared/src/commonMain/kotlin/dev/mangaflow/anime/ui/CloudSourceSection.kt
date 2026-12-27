@@ -39,14 +39,27 @@ internal class CloudNavigation {
 
     val atRoot get() = accountSettings == null && selected == null && folder == null && transfer == null && website == null
 
-    fun editAccount(account: CloudAccount) {
-        if (!atRoot) return
+    fun editAccount(account: CloudAccount, origin: DriveFolder? = null) {
+        if (origin == null) {
+            if (!atRoot) return
+        } else if (folder !== origin || accountSettings != null || selected != null || origin.account != account ||
+            origin.error?.requiresAuthorization != true || origin.refresh || origin.selected != null) return
         accountNote = null
-        accountSettings = DriveSettingsNavigation().apply { show(DrivePage.ACCOUNT, account) }
+        accountSettings = DriveSettingsNavigation().apply {
+            show(DrivePage.ACCOUNT, account)
+            if (origin != null) error = "网盘授权已失效，请重新授权。"
+        }
     }
 
     fun savedAccount(settings: DriveSettingsNavigation, message: String) {
         if (accountSettings !== settings) return
+        // Cancel returns to the failed folder. A saved account may point to a different
+        // root or be disabled, so never replay the old listing or a share transfer.
+        if (folder != null) {
+            folder = null
+            transfer = null
+            closeShare()
+        }
         accountNote = message
         accountSettings = null
     }
@@ -259,8 +272,13 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                 else CloudFileActions(detail, focus, selected, owner, controller, dismiss, back)
             }
             folder != null -> DriveBrowser(media, folder, visible, canUse = {
-                canUseCurrentPicker() && navigation.folder === folder && navigation.selected == null
+                canUseCurrentPicker() && navigation.folder === folder && navigation.selected == null &&
+                    navigation.accountSettings == null
             }, navigate = { navigation.folder = it }, detail = detail,
+                onAccountSettings = {
+                    if (canUseCurrentPicker() && media.account(folder.account.id) == folder.account)
+                        navigation.editAccount(folder.account, origin = folder)
+                },
                 onVideo = { navigation.selected = it }, onMatched = ::showMatches)
             transfer != null -> ShareTransferPane(media, detail, focus, transfer, enabled, navigation, visible,
                 select = { navigation.selected = it }, showMatches = ::showMatches,

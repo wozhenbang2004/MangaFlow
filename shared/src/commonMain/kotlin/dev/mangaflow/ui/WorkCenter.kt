@@ -42,6 +42,25 @@ internal fun WorkCenter(
     val colors = MaterialTheme.colorScheme
     val groups = catalog?.groups.orEmpty().filter { filter == null || it.kind == filter }
     val remote = remember(groups) { groups.flatMap { it.rows } }
+    // Building a catalogue index can traverse years of history. Never keep a previous
+    // snapshot's resume targets alive while the new visibility rules are being indexed.
+    var progress by remember(library, catalog != null) { mutableStateOf<WorkProgress?>(null) }
+    LaunchedEffect(library, catalog != null) {
+        if (catalog != null) progress = withContext(Dispatchers.Default) { WorkProgress(library) }
+    }
+    val sourceFilters = remember(query, filter, catalog == null) { mutableStateMapOf<TodayKind, String>() }
+    val requestedSource = remember(query, filter, catalog == null) { mutableStateMapOf<TodayKind, String>() }
+    // Keep the previous rows under the pointer until the requested provider has usable
+    // results. A later selection always wins, including "all" during a slow request.
+    LaunchedEffect(groups, requestedSource.toMap()) {
+        for (group in groups) {
+            val id = requestedSource[group.kind] ?: continue
+            val source = group.sources.firstOrNull { it.id == id }
+            if (source != null && source.keys == null && source.problem == null) continue
+            if (!source?.keys.isNullOrEmpty()) sourceFilters[group.kind] = id
+            requestedSource.remove(group.kind)
+        }
+    }
     var expanded by remember(query, filter, catalog == null) { mutableStateOf(setOf<TodayKind>()) }
     var showAll by remember(query, filter, catalog == null) { mutableStateOf(false) }
     var chosen by remember(query, filter) { mutableStateOf<String?>(null) }
@@ -121,17 +140,25 @@ internal fun WorkCenter(
         }
         groups.forEach { group ->
             val medium = group.kind
+            val source = group.sources.firstOrNull { it.id == sourceFilters[medium] && !it.keys.isNullOrEmpty() }
+            val rows = source?.keys?.let { keys -> group.rows.filter { it.key in keys } } ?: group.rows
             val limit = if (filter != null) Int.MAX_VALUE else if (wide) 4 else 3
             val all = medium in expanded
             item("headline:$medium", span = { GridItemSpan(maxLineSpan) }) {
-                OnlineHeading(group) { catalog?.retry?.invoke(medium) }
+                OnlineHeading(group, source, onSource = { id ->
+                    requestedSource.remove(medium)
+                    if (id == null) sourceFilters.remove(medium) else sourceFilters[medium] = id
+                }, onRequest = { id ->
+                    if (id == null) requestedSource.remove(medium) else requestedSource[medium] = id
+                    catalog?.request?.invoke(medium, id)
+                })
             }
-            items(if (all) group.rows else group.rows.take(limit), key = { "remote:" + it.key },
-                contentType = { "remote" }) { work -> OnlineLine(model, work, onRemote) }
-            if (group.rows.size > limit) item("more:$medium", span = { GridItemSpan(maxLineSpan) }) {
+            items(if (all) rows else rows.take(limit), key = { "remote:" + it.key },
+                contentType = { "remote" }) { work -> OnlineLine(model, work, onRemote, progress?.get(work), onLocal) }
+            if (rows.size > limit) item("more:$medium", span = { GridItemSpan(maxLineSpan) }) {
                 MotionTextButton(onClick = { expanded = if (all) expanded - medium else expanded + medium },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
-                    Text(if (all) "收起${medium.label}" else "查看其余 ${group.rows.size - limit} 项")
+                    Text(if (all) "收起${medium.label}" else "查看其余 ${rows.size - limit} 项")
                     Icon(if (all) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
                 }
             }
@@ -159,9 +186,13 @@ private fun RelationTile(group: RelatedWorks, open: Boolean, wide: Boolean, onCl
 }
 
 @Composable
-private fun OnlineHeading(group: OnlineGroup, retry: () -> Unit) {
+private fun OnlineHeading(
+    group: OnlineGroup, source: OnlineSourceStatus?,
+    onSource: (String?) -> Unit, onRequest: (String?) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val status = when {
+        source != null -> "${source.name} · ${source.status}"
         group.loading && group.rows.isEmpty() -> "查询中"
         group.rows.isNotEmpty() -> "${group.rows.size} 项"
         group.error != null -> "未取得结果"
@@ -172,20 +203,47 @@ private fun OnlineHeading(group: OnlineGroup, retry: () -> Unit) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("${group.kind.label} · $status", Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.titleMedium)
-            if (group.sources.isNotEmpty()) Text(group.sources.joinToString(" · "),
+            if (group.sources.size > 1) Text(group.sources.filter { it.requested }.joinToString("  ") { "${it.name} ${it.status}" },
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             group.error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
         }
         if (rememberDelayedBusy(group.loading)) {
             MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 1.5.dp)
-        } else if (group.error != null && !group.loading) {
-            MotionTextButton(onClick = retry) { Text("重试") }
+        }
+        if (group.sources.size > 1) {
+            var menu by remember(group.kind) { mutableStateOf(false) }
+            Box {
+                MotionTextButton(onClick = { menu = true }) {
+                    Text(if (group.sources.any { !it.requested }) "更多来源" else "来源")
+                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp))
+                }
+                AnchoredActionMenu(menu, if (menu) buildList {
+                    add(ActionMenuEntry("全部结果 · ${group.rows.size} 项", selected = source == null) { onSource(null) })
+                    for (item in group.sources) {
+                        val query = !item.requested || item.problem != null
+                        val label = when {
+                            !item.requested -> "搜索 · ${item.name}"
+                            item.problem != null -> "重试 · ${item.name}"
+                            else -> "${item.name} · ${item.status}"
+                        }
+                        add(ActionMenuEntry(label, enabled = if (query) !group.offline else !item.keys.isNullOrEmpty(),
+                            selected = if (query) null else item.id == source?.id) {
+                            if (query) onRequest(item.id) else onSource(item.id)
+                        })
+                    }
+                } else emptyList(), { menu = false })
+            }
+        } else if (group.error != null && !group.loading && !group.offline) {
+            MotionTextButton(onClick = { onRequest(null) }) { Text("重试") }
         }
     }
 }
 
 @Composable
-private fun OnlineLine(model: MangaViewModel, work: OnlineWork, open: (OnlineWork) -> Unit) {
+private fun OnlineLine(
+    model: MangaViewModel, work: OnlineWork, open: (OnlineWork) -> Unit,
+    local: TodayEntry? = null, onLocal: ((TodayEntry) -> Unit)? = null,
+) {
     val interaction = remember(work.key) { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
@@ -200,6 +258,19 @@ private fun OnlineLine(model: MangaViewModel, work: OnlineWork, open: (OnlineWor
             Text(work.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (work.subtitle.isNotBlank()) Text(work.subtitle, color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (local != null) {
+                val detail = local.position.takeIf { local.lastAt > 0L || local.durationMillis > 0L }
+                val label = when {
+                    !detail.isNullOrBlank() -> "本机 · $detail"
+                    local.kind == TodayKind.GAME -> "已入库"
+                    local.saved -> "已收藏"
+                    else -> "有本机记录"
+                }
+                Text(label, color = colors.tertiary, style = MaterialTheme.typography.labelMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
         }
+        if (local != null && local.resume && onLocal != null)
+            MotionTextButton(onClick = { onLocal(local) }) { Text(local.action) }
     }
 }

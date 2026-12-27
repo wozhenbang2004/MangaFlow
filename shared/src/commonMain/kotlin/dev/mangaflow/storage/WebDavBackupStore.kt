@@ -46,7 +46,6 @@ internal data class WebDavCompanionDocument(val payload: String?, val etag: Stri
 /** The same bounded HTTPS WebDAV protocol on every platform, with an OS-protected secret. */
 class WebDavBackupStore(private val context: PlatformContext) {
     private val disk = preferences(context, "mangaflow_webdav_backup")
-    private val lock = StorageLock()
     private val _config = MutableStateFlow(readConfig())
     val config: StateFlow<WebDavBackupConfig> = _config.asStateFlow()
 
@@ -59,31 +58,64 @@ class WebDavBackupStore(private val context: PlatformContext) {
         synchronized(lock) {
             val previous = readConfig()
             val oldUrl = previous.endpoint.toHttpUrlOrNull()
-            check(!(previous.configured && previous.hasPassword && password == null &&
-                (oldUrl?.host != nextUrl.host || oldUrl?.port != nextUrl.port || previous.username != nextUsername))) {
-                "更换服务器或用户名后，请重新输入 WebDAV 密码。"
-            }
-            val oldSecret = if (password != null) runCatching { readSecret(context, SECRET) }.getOrNull() else null
-            if (password != null) {
-                if (password.isEmpty()) deleteSecret(context, SECRET) else writeSecret(context, SECRET, password)
-            }
+            if (previous.hasPassword && password == null &&
+                (oldUrl?.host != nextUrl.host || oldUrl?.port != nextUrl.port || previous.username != nextUsername))
+                throw ReadingBackupFailure("更换服务器或用户名后，请重新输入 WebDAV 密码。")
             val editor = disk.edit().putString("endpoint", nextUrl.toString()).putString("username", nextUsername).putString("remote_path", nextPath)
-            if (password != null) editor.putBoolean("secret_ref", password.isNotEmpty()).remove("secret_iv").remove("secret_value")
-            if (!editor.commit()) {
-                if (password != null) runCatching {
-                    if (oldSecret == null) deleteSecret(context, SECRET) else writeSecret(context, SECRET, oldSecret)
-                }
-                error("无法保存 WebDAV 配置，请检查设备存储空间。")
+            if (previous.endpoint != nextUrl.toString() || previous.username != nextUsername || previous.remotePath != nextPath) {
+                editor.remove("last_upload").remove("last_download")
             }
+            // Write a replacement to the inactive OS-protected slot. The server and the
+            // slot pointer then change in one commit, even if the process dies between writes.
+            val oldKey = secretKey()
+            val nextKey = if (previous.hasPassword && oldKey == SECRET) ALTERNATE_SECRET else SECRET
+            if (password != null) {
+                if (password.isNotEmpty()) writeSecret(context, nextKey, password)
+                editor.putBoolean("secret_ref", password.isNotEmpty())
+                    .putBoolean("alternate_secret", password.isNotEmpty() && nextKey == ALTERNATE_SECRET)
+                    .remove("secret_iv").remove("secret_value")
+            }
+            try {
+                commitConfiguration(editor)
+            } catch (failure: ReadingBackupFailure) {
+                if (!password.isNullOrEmpty()) runCatching { deleteSecret(context, nextKey) }
+                throw failure
+            }
+            if (password != null && previous.hasPassword) runCatching { deleteSecret(context, oldKey) }
             readConfig().also { _config.value = it }
         }
     }
 
+    private fun secretKey() = if (disk.getBoolean("alternate_secret", false)) ALTERNATE_SECRET else SECRET
+
+    private fun commitConfiguration(editor: PreferencesEditor) {
+        val previous = disk.all
+        if (runCatching { editor.commit() }.getOrDefault(false)) return
+        // Both preference implementations update memory before persistence. Restore that
+        // view too, otherwise a later probe or flush could use the failed configuration.
+        val rollback = disk.edit().clear()
+        previous.forEach { (key, value) ->
+            when (value) {
+                is String -> rollback.putString(key, value)
+                is Boolean -> rollback.putBoolean(key, value)
+                is Long -> rollback.putLong(key, value)
+                is Int -> rollback.putInt(key, value)
+                is Float -> rollback.putFloat(key, value)
+                is Set<*> -> rollback.putStringSet(key, value.filterIsInstance<String>().toSet())
+            }
+        }
+        runCatching { rollback.commit() }
+        throw ReadingBackupFailure("无法写入 WebDAV 配置，请检查本机可用空间后重试。")
+    }
+
     suspend fun clearConfiguration() = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            deleteSecret(context, SECRET)
-            check(disk.edit().clear().commit()) { "无法清除 WebDAV 配置，请检查设备存储空间。" }
+            commitConfiguration(disk.edit().clear())
             _config.value = readConfig()
+            val primary = runCatching { deleteSecret(context, SECRET) }
+            val alternate = runCatching { deleteSecret(context, ALTERNATE_SECRET) }
+            if (primary.isFailure || alternate.isFailure)
+                throw ReadingBackupFailure("已清除连接，部分凭据未删除，请检查系统凭据存储。")
         }
     }
 
@@ -162,6 +194,7 @@ class WebDavBackupStore(private val context: PlatformContext) {
         captureTransfer(DownloadRoutingStore.get(context).snapshot(DownloadCategory.WEBDAV)))
 
     internal suspend fun download(snapshot: WebDavTransferSnapshot): String = withContext(Dispatchers.IO) {
+        checkCompanionConnection(snapshot)
         val credentials = snapshot.config to snapshot.password
         var transfer: NetworkClient? = null
         try {
@@ -172,6 +205,7 @@ class WebDavBackupStore(private val context: PlatformContext) {
                 .get().header("Accept", "application/json, text/plain;q=0.8").build(), "下载阅读备份")
             ensureSuccessful(response, "下载阅读备份")
             check(response.bytes.isNotEmpty()) { "远端备份为空。" }
+            checkCompanionConnection(snapshot)
             val payload = response.text()
             rememberTransfer(upload = false, expected = snapshot.config)
             payload
@@ -180,10 +214,9 @@ class WebDavBackupStore(private val context: PlatformContext) {
 
     internal fun checkCompanionConnection(snapshot: WebDavTransferSnapshot) {
         val (current, secret) = readCredentials()
-        check(current.endpoint == snapshot.config.endpoint && current.username == snapshot.config.username &&
-            current.remotePath == snapshot.config.remotePath && secret == snapshot.password) {
-            "WebDAV 连接已更改，请重新读取。"
-        }
+        if (current.endpoint != snapshot.config.endpoint || current.username != snapshot.config.username ||
+            current.remotePath != snapshot.config.remotePath || secret != snapshot.password)
+            throw ReadingBackupFailure("WebDAV 连接已更改，请重新读取。")
     }
 
     /** A separately named document under the saved WebDAV directory, bounded by the backup transport. */
@@ -269,7 +302,7 @@ class WebDavBackupStore(private val context: PlatformContext) {
     private fun readCredentials(): Pair<WebDavBackupConfig, String> = synchronized(lock) {
         val current = readConfig()
         check(current.configured) { "请先填写 WebDAV HTTPS 地址和远端文件。" }
-        val password = if (current.hasPassword) readSecret(context, SECRET) ?: error("已保存的 WebDAV 密码无法读取，请重新输入。") else ""
+        val password = if (current.hasPassword) readSecret(context, secretKey()) ?: error("已保存的 WebDAV 密码无法读取，请重新输入。") else ""
         current to password
     }
     private fun rememberTransfer(upload: Boolean, expected: WebDavBackupConfig) = synchronized(lock) {
@@ -323,6 +356,9 @@ class WebDavBackupStore(private val context: PlatformContext) {
     }
     companion object {
         private const val SECRET = "webdav.password"
+        private const val ALTERNATE_SECRET = "webdav.password.alternate"
+        // The background network checker can create a separate store for the same preferences.
+        private val lock = StorageLock()
         private const val MAX_BACKUP_BYTES = 8 * 1024 * 1024
         private val instanceLock = StorageLock()
         private var instance: WebDavBackupStore? = null

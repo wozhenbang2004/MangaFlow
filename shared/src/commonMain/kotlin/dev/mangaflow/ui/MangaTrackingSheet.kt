@@ -51,6 +51,22 @@ import dev.mangaflow.ui.motion.*
 import dev.mangaflow.ui.platform.NativeTrackingWebsiteLogin
 import dev.mangaflow.ui.platform.trackingWebsiteLoginSupported
 
+/** Keep another owner's titles, progress and error messages out of both account surfaces. */
+internal class TrackingQueue(state: MangaTrackingState, val provider: MangaTrackingProvider) {
+    val owner = state.accounts[provider]?.ownerId
+    val current = state.pending.filter { it.expected.provider == provider && it.expected.ownerId == owner }
+    val retained = state.pending.count { it.expected.provider == provider && it.expected.ownerId != owner }
+    val submitted = current.count { it.submitted }
+    val review = current.count { !it.submitted && (it.blocked || !it.automatic) }
+    val waiting = current.size - submitted - review
+    val attention = review > 0 || current.any { it.submitted && it.blocked }
+    val summary = buildList {
+        if (review > 0) add("$review 项需核对")
+        if (submitted > 0) add("$submitted 项结果待确认")
+        if (waiting > 0) add("$waiting 项等待同步")
+    }.joinToString(" · ")
+}
+
 /** Opaque Ovio panel: account, explicit identity review, then one visible sync direction. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -66,11 +82,16 @@ internal fun MangaTrackingSheet(
     val desktop = platformKind == PlatformKind.DESKTOP
     val colors = MaterialTheme.colorScheme
     val uri = LocalUriHandler.current
+    val queues = remember(state.accounts, state.pending) { MangaTrackingProvider.entries.map { TrackingQueue(state, it) } }
     var providerIndex by remember(state.ready) {
         val linked = state.bindings.firstOrNull { binding ->
             binding.mangaId == state.manga?.id && binding.ownerId == state.accounts[binding.provider]?.ownerId
         }?.provider
-        val initial = linked ?: MangaTrackingProvider.entries.firstOrNull { it in state.accounts }
+        val affected = if (state.manga == null) {
+            queues.firstOrNull { it.attention } ?: queues.firstOrNull { it.current.isNotEmpty() }
+                ?: queues.firstOrNull { it.retained > 0 }
+        } else null
+        val initial = linked ?: affected?.provider ?: MangaTrackingProvider.entries.firstOrNull { it in state.accounts }
         mutableIntStateOf(initial?.ordinal ?: 0)
     }
     val provider = MangaTrackingProvider.entries[providerIndex]
@@ -81,8 +102,8 @@ internal fun MangaTrackingSheet(
     }
     val review = state.reviews[provider]?.takeIf { it.remote.ownerId == account?.ownerId && it.mangaId == work?.id }
     val preview = state.preview?.takeIf { it.provider == provider && it.ownerId == account?.ownerId }
-    val pending = state.pending.filter { it.expected.provider == provider && it.expected.ownerId == account?.ownerId &&
-        (work == null || it.bindingKey == bound?.key) }
+    val queue = queues[providerIndex]
+    val pending = if (work == null) queue.current else queue.current.filter { it.bindingKey == bound?.key }
     val busy = state.busy || state.syncing
     val enabled = visible && state.ready && !busy
     var token by remember(provider, account?.ownerId) { mutableStateOf("") }
@@ -240,6 +261,9 @@ internal fun MangaTrackingSheet(
                         Text(feedback, style = MaterialTheme.typography.bodySmall,
                             color = if (externalError != null || state.error != null) colors.error else colors.onSurfaceVariant,
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    }
+                    if (work == null && queue.retained > 0) item {
+                        TrackingHint("本机保留了 ${queue.retained} 项 ${provider.label} 记录。连接原账号后才能查看或继续同步。")
                     }
                     if (!inspectVersion && account != null) item {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -472,22 +496,66 @@ internal fun MangaTrackingSheet(
                     if (!inspectVersion && pending.isNotEmpty()) {
                         item {
                             Spacer(Modifier.height(6.dp))
-                            Text("待核对的同步记录 · " + pending.size, style = MaterialTheme.typography.titleSmall,
+                            Text("同步记录 · " + pending.size, style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.padding(top = 12.dp))
+                            if (work == null) TrackingHint(queue.summary)
                         }
                         items(pending, key = { "pending-" + it.token }) { item ->
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(item.expected.subject.title, style = MaterialTheme.typography.bodyMedium)
-                                TrackingHint(item.message ?: if (item.submitted) "请求已发出，等待核对云端结果。" else "进度已保存，等待回写。")
+                                TrackingHint(item.message ?: when {
+                                    item.submitted -> "请求已发出，等待核对云端结果。"
+                                    item.blocked || !item.automatic -> "请在漫画详情中重新对照进度。"
+                                    else -> "进度已保存，等待回写。"
+                                })
                                 TrackingHint("所选：" + progressLabel(item.desired))
                             }
                         }
                         item {
-                            MotionOutlinedButton(onClick = { controller.retryPending(provider) }, enabled = enabled,
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) { Text("重新核对待同步记录") }
+                            TrackingRetry(queue, work?.id, pending.size, enabled, controller)
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackingRetry(
+    queue: TrackingQueue, workId: String?, visibleCount: Int, enabled: Boolean, controller: MangaTrackingController,
+) {
+    // retryPending acts on the provider's entire current account, even from a single work.
+    val automatic = queue.current.count { it.automatic && !it.submitted }
+    val manual = queue.current.size - automatic - queue.submitted
+    val accepts = LocalMotionSheetAcceptsCallbacks.current
+    var confirm by remember(queue.provider, queue.owner, queue.current, workId, enabled) { mutableStateOf(false) }
+    if (automatic == 0 && queue.submitted == 0) {
+        TrackingHint("请在漫画详情中重新对照，确认后再回写进度。")
+    } else if (!confirm) {
+        MotionOutlinedButton(onClick = { if (accepts()) confirm = true }, enabled = enabled,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+            Text("查看重试范围 · ${queue.provider.label} ${queue.current.size} 项")
+        }
+    } else {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+            val other = queue.current.size - visibleCount
+            TrackingHint("当前 ${queue.provider.label} 账号共 ${queue.current.size} 项" +
+                if (other > 0) "，其中 $other 项来自其他作品。" else "。")
+            if (automatic > 0) TrackingHint("$automatic 项将重试自动同步，可能写入云端进度。")
+            if (queue.submitted > 0) TrackingHint("${queue.submitted} 项只读取云端结果，不会重发。")
+            if (manual > 0) TrackingHint("$manual 项仍需在漫画详情中手动对照。")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                MotionTextButton(onClick = { confirm = false }) { Text("取消") }
+                MotionOutlinedButton(onClick = {
+                    val latest = controller.state.value
+                    if (confirm && enabled && accepts() && latest.ready && !latest.busy && !latest.syncing &&
+                        latest.manga?.id == workId && latest.accounts[queue.provider]?.ownerId == queue.owner &&
+                        TrackingQueue(latest, queue.provider).current == queue.current) {
+                        controller.retryPending(queue.provider)
+                    }
+                    confirm = false
+                }, enabled = enabled) { Text(if (automatic > 0) "确认重试同步" else "确认核对结果") }
             }
         }
     }

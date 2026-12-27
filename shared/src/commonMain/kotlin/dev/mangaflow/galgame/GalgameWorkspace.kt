@@ -1328,8 +1328,8 @@ internal fun GalgameWorkspace(
             },
             sourceToolsLabel = when {
                 discover -> (if (searching) "搜索来源" else "目录来源") + " · " + range.title
-                libraryFilter != clearFilter -> "游戏库工具 · 筛选已启用"
-                else -> "游戏库工具"
+                libraryFilter != clearFilter -> "游戏库管理 · 筛选已启用"
+                else -> "游戏库管理"
             },
             onSourceTools = { if (discover) sourcePickerOpen = true else libraryToolsOpen = true },
             emptyMessage = if (!discover) {
@@ -1503,16 +1503,24 @@ internal fun GalgameWorkspace(
         }
     }
 
-    if (libraryToolsOpen && !downloadQueueOpen && visit == null) GalPanel("游戏库", { libraryToolsOpen = false }) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MotionTextButton(onClick = { downloadQueueOpen = true }) { Text("下载记录") }
-            MotionTextButton(onClick = {
+    if (libraryToolsOpen && !downloadQueueOpen && visit == null) {
+        GalLibraryTools(library, libraryFilter, view, recentScope, { recentScopeName = it.name },
+            filtered, { libraryFilter = it }, enabled = library.loaded && !library.unreadable && !working,
+            onDismiss = { libraryToolsOpen = false }, onDownloads = { downloadQueueOpen = true },
+            onStorage = {
                 libraryToolsOpen = false
                 rootNavigation.requestStorage()
-            }) { Text("游戏与存档空间") }
-        }
-        GalLibraryTools(library, libraryFilter, view, recentScope, { recentScopeName = it.name },
-            filtered, { libraryFilter = it }, enabled = library.loaded && !library.unreadable && !working)
+            },
+            onManage = { game ->
+                // Never follow a title or a sibling edition into another record.
+                if (libraryToolsOpen && workspaceActive && !working && editor == null && detailHistory.isEmpty() &&
+                    !downloadQueueOpen && game.id in currentDisplay && currentRecords[game.id] == game &&
+                    library.items.orEmpty().any { it == game }) {
+                    libraryToolsOpen = false
+                    editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null,
+                        page = GalEditorPage.OVERVIEW)
+                }
+            })
     }
 
     if (importing && batchReview == null) GalImportMenu(working, importIssue, { importing = false }) { option ->

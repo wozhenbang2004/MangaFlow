@@ -271,7 +271,15 @@ private fun ColumnScope.DriveForm(
     if (folder != null && account != null) {
         fun current() = navigation.folder === folder && canStartAccountAction() &&
             media.account(account.id) == account && folder.account == account
-        DriveBrowser(media, folder, active, ::current, navigate = { navigation.folder = it }) {
+        DriveBrowser(media, folder, active, ::current, navigate = { navigation.folder = it },
+            onAccountSettings = {
+                if (current() && navigation.page == DrivePage.ACCOUNT && navigation.editing == account) {
+                    // Stay in the existing form so unsaved directory and credential edits survive.
+                    navigation.folder = null
+                    navigation.note = null
+                    navigation.error = "网盘授权已失效，请重新授权。"
+                }
+            }) {
             val path = folder.path
             val rootAllowed = draft.importDir.isBlank() || draft.importDir.inDriveRoot(path)
             val importAllowed = path.inDriveRoot(draft.root) && (draft.kind != CloudKind.PAN123 || path != "/")

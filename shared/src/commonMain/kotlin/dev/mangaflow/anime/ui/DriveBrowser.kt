@@ -33,12 +33,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+internal class DriveFolderIssue(val message: String, val requiresAuthorization: Boolean = false)
+
 internal class DriveFolder(val account: CloudAccount, val path: String, val parent: DriveFolder? = null) {
     val filters = DriveFilters()
     var contents by mutableStateOf<CloudDirectory?>(null)
     var selected by mutableStateOf<CloudFile?>(null)
     var refresh by mutableStateOf(false)
-    var error by mutableStateOf<String?>(null)
+    var error by mutableStateOf<DriveFolderIssue?>(null)
+
+    fun failed(failure: Exception) {
+        val requiresAuthorization = failure is DriveAuthRequired
+        if (requiresAuthorization) {
+            contents = null
+            selected = null
+        }
+        error = DriveFolderIssue(failure.driveMessage(), requiresAuthorization)
+    }
 
     fun back(): DriveFolder? = when {
         selected != null -> apply { selected = null }
@@ -68,7 +79,12 @@ private suspend fun DriveFolder.read(media: CloudMedia): CloudDirectory = withCo
     val route = media.route()
     val driver = media.accounts.provider(account.id)
     check(CloudCapability.LIST in driver.capabilities)
-    val listing = driver.list(path)
+    val listing = try { driver.list(path) }
+    catch (required: DriveAuthRequired) {
+        currentCoroutineContext().ensureActive()
+        check(media.account(account.id) == account && media.route() == route)
+        throw required
+    }
     currentCoroutineContext().ensureActive()
     check(media.account(account.id) == account && media.route() == route)
     val parent = path.trimEnd('/')
@@ -86,7 +102,7 @@ private suspend fun DriveFolder.read(media: CloudMedia): CloudDirectory = withCo
 @Composable
 internal fun ColumnScope.DriveBrowser(
     media: CloudMedia, folder: DriveFolder, active: Boolean, canUse: () -> Boolean,
-    navigate: (DriveFolder) -> Unit,
+    navigate: (DriveFolder) -> Unit, onAccountSettings: () -> Unit,
     detail: AnimeDetail? = null, onVideo: (MediaAsset) -> Unit = {}, onMatched: () -> Unit = {},
     folderActions: (@Composable () -> Unit)? = null,
 ) {
@@ -97,7 +113,7 @@ internal fun ColumnScope.DriveBrowser(
         return
     }
     key(folder) {
-        DriveFolderContents(media, folder, active, canUse, navigate, detail, onVideo, onMatched, folderActions)
+        DriveFolderContents(media, folder, active, canUse, navigate, onAccountSettings, detail, onVideo, onMatched, folderActions)
     }
 }
 
@@ -106,7 +122,7 @@ internal fun ColumnScope.DriveBrowser(
 @Composable
 private fun ColumnScope.DriveFolderContents(
     media: CloudMedia, folder: DriveFolder, active: Boolean, canUse: () -> Boolean,
-    navigate: (DriveFolder) -> Unit, detail: AnimeDetail?, onVideo: (MediaAsset) -> Unit,
+    navigate: (DriveFolder) -> Unit, onAccountSettings: () -> Unit, detail: AnimeDetail?, onVideo: (MediaAsset) -> Unit,
     onMatched: () -> Unit, folderActions: (@Composable () -> Unit)?,
 ) {
     val account = folder.account
@@ -126,21 +142,17 @@ private fun ColumnScope.DriveFolderContents(
         try {
             val listing = withTimeoutOrNull(30_000L) { folder.read(media) }
             currentCoroutineContext().ensureActive()
-            if (listing == null) folder.error = "读取超时，请稍后重试"
+            if (listing == null) folder.error = DriveFolderIssue("读取超时，请稍后重试")
             else if (visible && media.account(account.id) == account) {
                 folder.contents = listing
                 folder.error = null
             }
-        } catch (required: DriveAuthRequired) {
-            currentCoroutineContext().ensureActive()
-            folder.contents = null
-            folder.error = required.driveMessage()
         } catch (cancelled: CancellationException) {
             currentCoroutineContext().ensureActive()
-            folder.error = "目录读取中断，请重试"
+            folder.error = DriveFolderIssue("目录读取中断，请重试")
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
-            folder.error = failure.driveMessage()
+            if (visible && media.account(account.id) == account) folder.failed(failure)
         } finally {
             folder.refresh = false
         }
@@ -160,7 +172,7 @@ private fun ColumnScope.DriveFolderContents(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (allowed()) folder.error = failure.driveMessage()
+                if (allowed()) folder.failed(failure)
             } finally { busy = false }
         }
     }
@@ -183,10 +195,15 @@ private fun ColumnScope.DriveFolderContents(
     AnimeScrollableList(Modifier.weight(1f), state = folder.filters.scroll, contentPadding = PaddingValues(bottom = 16.dp)) {
         folder.error?.let { problem ->
             item("error") {
-                Text(problem + if (listing != null) " · 已保留上次目录" else "",
+                Text(problem.message + if (listing != null) " · 已保留上次目录" else "",
                     Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                MotionTextButton(::refresh, enabled = usable) { Text("重试") }
+                if (problem.requiresAuthorization) {
+                    MotionOutlinedButton({
+                        if (allowed() && !busy && !folder.refresh && folder.error === problem && folder.selected == null)
+                            onAccountSettings()
+                    }, enabled = usable) { Text("返回账号设置") }
+                } else MotionTextButton(::refresh, enabled = usable) { Text("重试") }
             }
         }
         if (listing != null) {
@@ -229,7 +246,7 @@ private fun ColumnScope.DriveFolderContents(
                                 DriveMatching(detail).match(files, emptySet()) { true }.singleOrNull()
                             }
                             if (asset != null && allowed() && folder.contents === listing) onVideo(asset)
-                            else folder.error = "文件已变化，请刷新目录"
+                            else if (allowed()) folder.error = DriveFolderIssue("文件已变化，请刷新目录")
                         } else folder.selected = file
                     }
                 }, icon = icon, detail = if (file.directory) null else listOfNotNull(
@@ -275,6 +292,8 @@ private fun ColumnScope.DriveFileInfo(
                             result = "已在转存目录确认文件"
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (required: DriveAuthRequired) {
+                            if (allowed() && folder.selected === file) folder.failed(required)
                         } catch (failure: Exception) {
                             result = failure.driveMessage()
                         } finally { copying = false }

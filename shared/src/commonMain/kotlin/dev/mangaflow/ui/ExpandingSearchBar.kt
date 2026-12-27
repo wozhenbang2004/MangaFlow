@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -154,6 +155,21 @@ internal fun rememberSearchInputRequest(open: Boolean, request: Int, autofocus: 
     if (platformKind == PlatformKind.ANDROID) {
         rememberSaveable(open, request, autofocus) { mutableStateOf(open && autofocus) }
     } else remember(open, request, autofocus) { mutableStateOf(open && autofocus) }
+
+// In a just-mounted overlay the input can already have dimensions before the host
+// accepts focus. Retry only a failed handoff, for at most two frames, under the same owner.
+internal suspend fun FocusRequester.requestSearchFocus(allowed: () -> Boolean): Boolean {
+    repeat(3) { attempt ->
+        if (attempt > 0) withFrameNanos { }
+        if (!allowed()) return false
+        try {
+            if (requestFocus()) return true
+        } catch (_: IllegalStateException) {
+            // Placement and detachment can straddle a window resize.
+        }
+    }
+    return false
+}
 
 /** Observe a real drag in the results, leaving pull-to-refresh, horizontal chips and flings alone. */
 @Composable
@@ -386,10 +402,11 @@ internal fun ExpandingSearchBar(
                 snapshotFlow {
                     !back.gesturing && !back.completed && exposedWidth.value >= panelWidth - 12.dp
                 }.first { it }
-                if (requester.requestFocus()) {
-                    focusPending = false
-                    keyboard?.show()
+                val acquired = requester.requestSearchFocus {
+                    focusPending && inputPlaced && !scopeExpanded && !back.gesturing && !back.completed
                 }
+                focusPending = false
+                if (acquired) keyboard?.show()
             }
         }
         val closeScope = { scopeExpanded = false }
