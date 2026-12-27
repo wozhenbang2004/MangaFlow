@@ -254,8 +254,10 @@ internal fun GalEditionOption(
             FlowRow(verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 MotionTextButton(onClick = onSelect, enabled = active) { Text(if (selected) "查看概览" else "选用版本") }
                 MotionTextButton(onClick = onLocal, enabled = active) { Text("库内记录") }
-                if (entry?.playable == true) MotionIconButton(onClick = onPlay, enabled = active, tooltip = entry.title(version)) {
-                    Icon(entry.glyph(version), "${entry.title(version)} · $label")
+                if (entry?.playable == true) key(version.id, version.addedAt, entry) {
+                    MotionIconButton(onClick = onPlay, enabled = active, tooltip = entry.title(version)) {
+                        Icon(entry.glyph(version), "${entry.title(version)} · $label")
+                    }
                 }
                 MotionIconButton(onClick = onEdit, enabled = active && canEdit, tooltip = "编辑版本 · $label") {
                     Icon(Icons.Outlined.Edit, "编辑版本 · $label")

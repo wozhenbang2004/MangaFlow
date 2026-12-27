@@ -3,6 +3,7 @@ package dev.mangaflow.galgame
 import android.app.Activity
 import android.content.ClipData
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -11,7 +12,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -31,6 +33,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import dev.mangaflow.ui.MangaFlowTheme
@@ -42,6 +45,8 @@ import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.*
 
+private class GalInstallIssue(val reason: String) : Exception()
+
 /** Runs in Kayo, never in the network-free game package. Installation uses Android's package UI. */
 class GalNativeInstallActivity : ComponentActivity() {
     private lateinit var core: GalNativeCore
@@ -51,7 +56,13 @@ class GalNativeInstallActivity : ComponentActivity() {
     private var ready by mutableStateOf<Boolean?>(null)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var task: Job? = null
+    private var verification: Job? = null
+    private var foreground: Any? = null
+    private var waitingInstall by mutableStateOf(false)
+    private var expired by mutableStateOf(false)
+    private var checkFailed by mutableStateOf(false)
 
+    @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         core = GalNativeCore.entries.firstOrNull { it.slug == intent.getStringExtra("core") } ?: run { finish(); return }
@@ -70,27 +81,38 @@ class GalNativeInstallActivity : ComponentActivity() {
                             Text(core.runner.title.removePrefix("Kayo · ") + if (core.requires16kBuild()) " · 16 KiB" else "",
                                 style = MaterialTheme.typography.titleMedium, color = colors.onBackground)
                             Text(deviceIssue ?: when {
+                                expired -> "原启动请求已失效，请返回作品页重新选择版本。"
+                                checkFailed -> "暂时无法核对组件，请重试检查。"
+                                ready == null -> "正在检查本机组件…"
+                                ready == true && intent.data == null -> "已安装当前设备适用的组件。"
                                 ready == true -> "组件已安装，可以开始游戏。"
                                 status != null -> status.orEmpty()
-                                ready == null -> "正在检查本机组件…"
                                 else -> "从漫流的官方发布下载组件，随后由 Android 确认安装。"
                             }, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                 style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                             if (busy) {
                                 val fraction = progress
-                                if (fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                                else LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                                if (fraction != null) LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                MotionTextButton(onClick = { finish() }) { Text(if (busy) "取消下载" else "返回") }
-                                MotionButton(enabled = !busy && ready != null && deviceIssue == null, onClick = {
-                                    if (ready == true) startReadyGame() else acquire()
-                                }) {
-                                    Text(when {
-                                        busy -> "正在准备"
-                                        ready == true -> if (intent.data == null) "完成" else "开始游戏"
-                                        else -> "下载并安装"
-                                    })
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MotionTextButton(onClick = { task?.cancel(); finish() }) { Text(if (busy) "取消下载" else "返回") }
+                                val available = ready
+                                if (checkFailed) {
+                                    MotionButton(onClick = { if (checkFailed && !isFinishing) verify(start = false) }) { Text("重试检查") }
+                                } else if (!expired) key(available, busy) {
+                                    MotionButton(enabled = !busy && available != null && deviceIssue == null, onClick = {
+                                        if (!busy && !expired && ready == available && !isFinishing && foreground != null) {
+                                            if (available == true) verify(start = true) else if (available == false) acquire()
+                                        }
+                                    }) {
+                                        Text(when {
+                                            busy -> "正在准备"
+                                            available == null -> "检查中"
+                                            available == true -> if (intent.data == null) "完成" else "开始游戏"
+                                            waitingInstall -> "继续安装"
+                                            else -> "下载并安装"
+                                        })
+                                    }
                                 }
                             }
                         }
@@ -102,9 +124,44 @@ class GalNativeInstallActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        foreground = Any()
         if (!::core.isInitialized || task?.isActive == true) return
-        scope.launch {
-            ready = withContext(Dispatchers.IO) { core.deviceIssue() == null && hasGalNativeCore(this@GalNativeInstallActivity, core) }
+        verify(start = false)
+    }
+
+    override fun onPause() {
+        foreground = null
+        verification?.cancel()
+        super.onPause()
+    }
+
+    private fun validOffer(uri: Uri?) = uri == null ||
+        uri.scheme == "content" && uri.authority == "$packageName.gal.native" && uri.pathSegments.size == 1 &&
+            GalNativeProvider.pendingOffer(applicationContext, core, uri.lastPathSegment.orEmpty())
+
+    private fun verify(start: Boolean) {
+        val owner = foreground ?: return
+        val uri = intent.data
+        verification?.cancel()
+        checkFailed = false
+        ready = null
+        verification = scope.launch {
+            val (valid, installed) = try {
+                withContext(Dispatchers.IO) {
+                    val installed = core.deviceIssue() == null && hasGalNativeCore(applicationContext, core)
+                    val current = validOffer(uri)
+                    current to (current && installed)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (foreground === owner) checkFailed = true
+                return@launch
+            }
+            if (foreground !== owner || isFinishing || isDestroyed) return@launch
+            expired = !valid
+            ready = installed
+            if (start && installed) startReadyGame()
         }
     }
 
@@ -122,9 +179,12 @@ class GalNativeInstallActivity : ComponentActivity() {
     }
 
     private fun acquire() {
-        if (task?.isActive == true) return
+        val owner = foreground ?: return
+        if (task?.isActive == true || isFinishing || isDestroyed) return
+        val offer = intent.data
         task = scope.launch {
             busy = true
+            waitingInstall = false
             progress = null
             status = "正在下载组件…"
             try {
@@ -170,14 +230,29 @@ class GalNativeInstallActivity : ComponentActivity() {
                         ready
                     } finally { stage.delete() }
                 }
+                if (!withContext(Dispatchers.IO) { validOffer(offer) }) {
+                    expired = true
+                    return@launch
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (foreground !== owner) {
+                    waitingInstall = true
+                    status = "组件已下载。请在前台继续安装。"
+                    return@launch
+                }
                 val uri = FileProvider.getUriForFile(this@GalNativeInstallActivity, "$packageName.updates", file)
                 val install = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 install.clipData = ClipData.newRawUri("Kayo", uri)
                 status = "下载和校验完成。请在 Android 的安装确认中继续。"
                 startActivity(install)
-            } catch (e: CancellationException) { throw e } catch (e: Exception) { status = e.localizedMessage ?: "下载或安装失败，请重试。" }
-            finally { busy = false }
+            } catch (e: CancellationException) { throw e }
+            catch (e: GalInstallIssue) { status = e.reason }
+            catch (e: Exception) { status = e.galRuntimeMessage("下载或安装失败，请核对网络和可用空间后重试。") }
+            finally {
+                busy = false
+                if (foreground != null && foreground !== owner && !isFinishing && !isDestroyed) verify(start = false)
+            }
         }
     }
     private fun checked(file: File): Boolean = file.isFile && isKayoGalCore(this,
@@ -196,12 +271,12 @@ class GalNativeInstallActivity : ComponentActivity() {
             val redirect = conn.getHeaderField("Location")
             conn.disconnect()
             if (code == 404 && core.requires16kBuild())
-                throw java.io.IOException("官方发布暂未提供 16 KiB 组件。可以返回作品页使用该发行版支持的其他运行方式。")
+                throw GalInstallIssue("官方发布暂未提供 16 KiB 组件。可以返回作品页使用该发行版支持的其他运行方式。")
             if (code !in setOf(301, 302, 303, 307, 308) || redirect == null)
-                throw java.io.IOException("官方发布未能提供组件（HTTP $code）。")
+                throw GalInstallIssue("官方发布未能提供组件（HTTP $code）。")
             url = URL(url, redirect)
         }
-        throw java.io.IOException("组件下载重定向次数过多。")
+        throw GalInstallIssue("组件下载重定向次数过多。")
     }
     override fun onDestroy() { scope.cancel(); super.onDestroy() }
 }

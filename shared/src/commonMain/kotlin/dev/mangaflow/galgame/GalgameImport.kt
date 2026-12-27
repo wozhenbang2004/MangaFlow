@@ -17,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -178,10 +179,12 @@ internal fun GalScanPanel(work: GalFolderWork) {
             MotionTextButton(onClick = work::cancel, enabled = !work.stopping) { Text("取消扫描") }
         }) {
         val progress = work.progress
-        Text(if (progress.total == 0) progress.name else "扫描 ${progress.index} / ${progress.total} · ${progress.name}",
-            style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-        if (progress.total <= 1) GalBusyLine(Modifier.fillMaxWidth())
-        else LinearProgressIndicator(progress = { (progress.index - 1).toFloat() / progress.total }, modifier = Modifier.fillMaxWidth())
+        if (progress.total <= 1) GalLoadingLine(progress.name)
+        else {
+            Text("扫描 ${progress.index} / ${progress.total} · ${progress.name}",
+                style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            LinearProgressIndicator(progress = { (progress.index - 1).toFloat() / progress.total }, modifier = Modifier.fillMaxWidth())
+        }
         Text("仅读取目录信息，确认后再写入游戏库。", style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -308,18 +311,32 @@ internal fun GalEntryOptions(
     paths: List<String>, current: String?, suggested: String?, occupied: Set<String>, enabled: Boolean,
     onSelect: (String) -> Unit,
 ) {
-    for (path in paths) {
+    // Bring the original choice into the first batch. Selecting another path must
+    // not move the button just pressed or initialize every EXE in a large directory.
+    val currentKey = remember(current) { galEntryKey(current) }
+    val suggestion = remember(suggested) { galEntryKey(suggested) }
+    val rows = remember(paths, suggestion, occupied) {
+        val preferred = currentKey ?: suggestion
+        val first = if (preferred == null) null else paths.firstOrNull { it !in occupied && galEntryKey(it) == preferred }
+        if (first == null || first == paths.firstOrNull()) paths else listOf(first) + paths.filterNot { it == first }
+    }
+    var shown by remember(rows) { mutableStateOf(8) }
+    for (path in rows.take(shown)) key(path) {
         val unavailable = path in occupied
+        val entry = remember(path) { galEntryKey(path) }
         val detail = listOfNotNull(
             path.substringBeforeLast('/', "").ifBlank { "游戏根目录" },
             when {
                 unavailable -> "已关联其他作品"
-                galEntryKey(path) == galEntryKey(suggested) -> "推荐入口"
+                entry == suggestion -> "推荐入口"
                 else -> null
             },
         ).joinToString(" · ")
-        GalImportLine(path.substringAfterLast('/'), detail, !unavailable && galEntryKey(path) == galEntryKey(current),
+        GalImportLine(path.substringAfterLast('/'), detail, !unavailable && entry == currentKey,
             enabled && !unavailable) { onSelect(path) }
+    }
+    if (shown < rows.size) MotionTextButton(onClick = { shown += 8 }, enabled = enabled) {
+        Text("显示更多启动文件 · $shown / ${rows.size}")
     }
 }
 

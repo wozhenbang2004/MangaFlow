@@ -567,6 +567,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     private val saveLock = Mutex()
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var sessions by mutableStateOf<Map<String, GalRunningSession>>(emptyMap())
+    // Replaced atomically. A play button owns the window it actually described.
+    val sessionSnapshot get() = sessions
     val activeSessions: Set<String> get() = sessions.keys
 
     fun runningGame(id: String): GalRunningSession? = sessions[id]?.takeUnless { it.finishing || it.completion.isCompleted }

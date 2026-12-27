@@ -10,7 +10,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -97,14 +96,9 @@ internal fun AnimeEpisodeCount(
         else -> "已看 $watched / $count 集"
     }
     val colors = MaterialTheme.colorScheme
-    Column(modifier.semantics(mergeDescendants = true) { heading() }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(caption, style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
-            color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        if (watched > 0) Box(Modifier.widthIn(max = 148.dp).fillMaxWidth().height(3.dp)
-            .clip(RoundedCornerShape(50)).background(colors.surfaceVariant)) {
-            Box(Modifier.fillMaxHeight().fillMaxWidth(watched.toFloat() / count).background(colors.primary))
-        }
-    }
+    Text(caption, modifier.semantics { heading() },
+        style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+        color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
 }
 
 @OptIn(ExperimentalFoundationApi::class)

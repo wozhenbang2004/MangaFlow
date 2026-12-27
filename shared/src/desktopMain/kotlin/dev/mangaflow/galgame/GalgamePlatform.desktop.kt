@@ -228,7 +228,7 @@ private suspend fun launchWindowsGame(
         ?: return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "找不到游戏文件夹内的 EXE，请重新选择启动文件")
     if (japaneseLocale) {
         request.checkWindow()
-        return launchJapaneseGalGame(game, executable)
+        return launchJapaneseGalGame(game, executable, request)
     }
     return try {
         val host = context.desktopGameHost ?: return GalLaunchResult(GalLaunchStatus.FAILED, "请在桌面主窗口内启动游戏。")
@@ -241,8 +241,8 @@ private suspend fun launchWindowsGame(
             .redirectOutput(ProcessBuilder.Redirect.DISCARD)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
         request.checkWindow()
-        val viewport = host.start(builder, game.preferEmbeddedWindow, unity)
-        GalLaunchResult(GalLaunchStatus.STARTED, "Windows 已启动游戏进程", session = desktopGalRunningSession(viewport))
+        val session = host.start(builder, game.preferEmbeddedWindow, unity, request)
+        GalLaunchResult(GalLaunchStatus.STARTED, "Windows 已启动游戏进程", session = session)
     } catch (_: IOException) {
         GalLaunchResult(GalLaunchStatus.FAILED, "Windows 无法启动这个 EXE。请检查可执行文件和游戏依赖")
     } catch (_: SecurityException) {

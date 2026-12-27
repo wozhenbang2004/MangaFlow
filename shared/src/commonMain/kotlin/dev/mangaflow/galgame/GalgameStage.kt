@@ -2473,10 +2473,10 @@ private fun GalStageTitle(
 
     @Composable
     fun Actions(frame: Modifier) {
-        var playFocused by remember { mutableStateOf(false) }
+        var playFocused by remember(game.id, game.addedAt, primaryLabel, primaryAction.enabled) { mutableStateOf(false) }
         val gap = if (compactLandscape) 2.dp else 6.dp
         @Composable
-        fun Primary(placement: Modifier, labelOnly: Boolean = false) {
+        fun Primary(placement: Modifier, labelOnly: Boolean = false) = key(game.id, game.addedAt, primaryLabel, primaryAction.enabled) {
             MotionButton(
                 onClick = onPlay, enabled = !busy && primaryAction.enabled,
                 modifier = placement.heightIn(min = if (compactLandscape) 42.dp else 48.dp)

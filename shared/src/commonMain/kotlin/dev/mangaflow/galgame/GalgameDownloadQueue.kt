@@ -25,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +65,7 @@ import dev.mangaflow.ui.desktopSearchResultsGroup
 import dev.mangaflow.ui.mangaMetricValueStyle
 import dev.mangaflow.ui.measuredTransferPercent
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.rememberFolderPicker
@@ -399,7 +401,9 @@ private fun GalQueueItem(
                     modifier = Modifier.semantics { contentDescription = "$cancelLabel · $title" }) { Text(cancelLabel) }
             }
             if (!active && game != null && mode != null && mode.playable) {
-                MotionButton(onClick = { if (downloads.gameState(id) === state) onPlay(game) }) { Text(mode.title(game)) }
+                key(game.id, game.addedAt, mode) {
+                    MotionButton(onClick = { if (downloads.gameState(id) === state) onPlay(game) }) { Text(mode.title(game)) }
+                }
             } else if (!active && device != null && game?.folderUri != null && mode == GalEntryMode.CONFIGURE) {
                 MotionTextButton(onClick = { if (downloads.gameState(id) === state) onEdit(game) }) {
                     Text(if (device == GalDownloadPlatform.WINDOWS) "选择启动文件" else "选择运行方式")
@@ -482,7 +486,9 @@ private fun GalQueueProgress(title: String, phase: String, state: GalDownloadSta
     FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ManagementStatusMark(signal, Modifier.size(18.dp))
+            if (total == null && (state.phase == GalDownloadPhase.TRANSFERRING || state.phase == GalDownloadPhase.PREPARING))
+                MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            else ManagementStatusMark(signal, Modifier.size(18.dp))
             Text(phase, style = MaterialTheme.typography.bodyMedium)
         }
         if (amount != null) Text(amount, style = mangaMetricValueStyle())
@@ -493,8 +499,6 @@ private fun GalQueueProgress(title: String, phase: String, state: GalDownloadSta
             interpolateSteps = false)
         Text("${galTransferAmount(state.received)} / ${galTransferAmount(total)}",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    } else if (state.phase == GalDownloadPhase.TRANSFERRING || state.phase == GalDownloadPhase.PREPARING) {
-        GalBusyLine(Modifier.fillMaxWidth().height(4.dp))
     }
 }
 

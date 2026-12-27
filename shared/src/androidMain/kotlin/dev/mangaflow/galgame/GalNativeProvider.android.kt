@@ -36,6 +36,10 @@ class GalNativeProvider : ContentProvider() {
             prefs(c).getString(location(core, game, uri), null)
         internal fun ownsGame(c: Context, core: GalNativeCore, game: String): Boolean =
             prefs(c).getString("live-" + core.slug, null)?.let(::JSONObject)?.optString("game") == game
+        // The installer can outlive an older offer. Do not dispatch its URI again
+        // once another request replaced it or a companion already claimed it.
+        internal fun pendingOffer(c: Context, core: GalNativeCore, token: String): Boolean =
+            token.isNotBlank() && prefs(c).getString("next-" + core.slug, null)?.let(::JSONObject)?.optString("token") == token
         internal fun offer(c: Context, core: GalNativeCore, id: String, path: String): String = synchronized(mutation) {
             val token = UUID.randomUUID().toString()
             val row = JSONObject().put("token", token).put("game", id).put("folder", path)

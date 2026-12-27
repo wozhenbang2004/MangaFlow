@@ -12,6 +12,7 @@ import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.ViewSidebar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -31,6 +32,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +54,8 @@ import dev.mangaflow.platform.storage.getSharedPreferences
 import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.DesktopMenuAction
 import dev.mangaflow.ui.DesktopMoreButton
+import dev.mangaflow.ui.mangaMetricValueStyle
+import dev.mangaflow.ui.metricSlotWidth
 import dev.mangaflow.ui.motion.MotionIconButton
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -119,7 +123,7 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
         }
         // One Box owns the reading content throughout the dock transition.
         Box(Modifier.fillMaxSize().padding(contentInsets)) { content() }
-        if (player != null && controller != null && panel != null &&
+        if (player != null && controller != null && panel != null && mode != null &&
             panel.phase != AnimePlayerPhase.IDLE && panel.phase != AnimePlayerPhase.RELEASED) {
             val marginStart = insets.calculateStartPadding(direction) + 8.dp
             val marginTop = insets.calculateTopPadding() + 8.dp
@@ -150,10 +154,8 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
                     Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().heightIn(min = 36.dp)
                         .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .78f), Color.Transparent)))
                         .then(drag).padding(horizontal = if (resizeCorners) 38.dp else 12.dp, vertical = 7.dp)) {
-                        val title = controller.state.collectAsStateWithLifecycle().value.detail?.subject?.title ?: "番剧播放"
                         val message = pipFeedback?.takeIf { it.owner == pipFeedbackOwner }?.message
-                        Text(message ?: title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.labelSmall)
+                        AnimeMiniCaption(controller, player, feedback = message)
                     }
                     val alternate = mode == AnimePlaybackPresentation.DOCKED
                     val compactFloating = platformKind == PlatformKind.ANDROID && mode == AnimePlaybackPresentation.FLOATING
@@ -185,6 +187,7 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
                     AnimeMiniTransport(
                         modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                         player = player,
+                        controller = controller, presentation = mode,
                         onRestore = controller::requestFullPlaybackView,
                         onClose = controller::closePlayback,
                         secondary = if (!compactFloating && !windowsFloating) MiniPlaybackAction(
@@ -341,6 +344,7 @@ private data class AnimeMiniSnapshot(
     val pipTarget: AnimeMiniPipTarget?,
     val sessionGeneration: Long,
     val assetKey: String?,
+    val episodeId: String?,
 ) {
     constructor(state: dev.mangaflow.anime.player.AnimePlayerState) : this(
         state.phase,
@@ -350,6 +354,7 @@ private data class AnimeMiniSnapshot(
         state.miniPipTarget(),
         state.sessionGeneration,
         state.assetKey,
+        state.episodeId,
     )
 }
 
@@ -359,9 +364,52 @@ internal class MiniPlaybackAction(
     val click: () -> Unit,
 )
 
+/** Don't label the visible video with a different episode still being resolved.
+ * Only this small readout follows whole-second changes, never the drag surface. */
+@Composable
+internal fun AnimeMiniCaption(controller: AnimeController, player: AnimePlayer, feedback: String? = null) {
+    val screen = controller.state.collectAsStateWithLifecycle()
+    val playback = player.state.collectAsStateWithLifecycle()
+    val title by remember(screen) { derivedStateOf { screen.value.detail?.subject?.title } }
+    val failed by remember(playback) { derivedStateOf { playback.value.phase == AnimePlayerPhase.ERROR } }
+    val episode by remember(controller, screen, playback) { derivedStateOf {
+        screen.value.detail?.subject?.id?.let { controller.currentPlaybackEpisode(it, playback.value.episodeId) }
+    } }
+    val caption = remember(episode, title, failed) {
+        val label = episode?.let(::animeEpisodeLabel)
+        when {
+            failed -> "播放中断 · 返回重试"
+            label == null -> "番剧播放"
+            else -> listOfNotNull(label, title).distinct().joinToString(" · ")
+        }
+    }
+    val seconds by remember(playback) { derivedStateOf {
+        playback.value.takeIf { it.phase == AnimePlayerPhase.READY || it.ended }?.positionMs
+            ?.takeIf { it >= 0L }?.div(1_000L)
+    } }
+    val hours by remember(playback) { derivedStateOf {
+        playback.value.durationMs >= 3_600_000L || playback.value.positionMs >= 3_600_000L
+    } }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val style = mangaMetricValueStyle()
+        val width = metricSlotWidth(if (hours) "88:88:88" else "88:88", style) + 3.dp
+        val showTime = feedback == null && maxWidth >= width + 74.dp * LocalDensity.current.fontScale
+        val clock = seconds.takeIf { showTime }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(feedback ?: caption, Modifier.weight(1f), color = Color.White, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+            if (clock != null) Text(animeTime(clock * 1_000L), Modifier.width(width), color = Color.White,
+                style = style, maxLines = 1)
+        }
+    }
+}
+
 @Composable
 internal fun AnimeMiniTransport(
     player: AnimePlayer,
+    controller: AnimeController,
+    presentation: AnimePlaybackPresentation,
     onRestore: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
@@ -372,32 +420,45 @@ internal fun AnimeMiniTransport(
 ) {
     val observed = player.state.collectAsStateWithLifecycle()
     val playWhenReady by remember(observed) { derivedStateOf { observed.value.playWhenReady } }
-    val showTransport by remember(observed, compactControlHeight) {
-        derivedStateOf { compactControlHeight == null || observed.value.canUseMiniTransport() }
+    val owner = remember(observed) { derivedStateOf { AnimeMiniSnapshot(observed.value) } }.value
+    fun ownsControls(current: AnimePlayerState) = controller.playbackPresentation.value == presentation &&
+        current.sessionGeneration == owner.sessionGeneration && current.assetKey == owner.assetKey && current.episodeId == owner.episodeId &&
+        !current.inPictureInPicture && current.phase != AnimePlayerPhase.IDLE && current.phase != AnimePlayerPhase.RELEASED
+    fun guarded(action: () -> Unit): () -> Unit = {
+        if (ownsControls(player.state.value)) action()
     }
+    val ended = owner.phase == AnimePlayerPhase.ENDED
+    val failed = owner.phase == AnimePlayerPhase.ERROR
     CompositionLocalProvider(LocalContentColor provides Color.White) {
-        Row(modifier.background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .93f)))),
-            horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-            val bounds = if (compactControlHeight != null) Modifier.weight(1f).height(compactControlHeight)
-                else Modifier.size(34.dp)
-            fun toggle() {
-                val current = player.state.value
-                if (compactControlHeight != null && !current.canUseMiniTransport()) return
-                if (current.playWhenReady) player.pause() else player.play()
+        // Retire only old hit targets on a line/episode change. Keep the native
+        // surface and the floating position alive through that change.
+        key(presentation, owner.sessionGeneration, owner.assetKey, owner.episodeId) {
+            Row(modifier.background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .93f)))),
+                horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                val bounds = Modifier.weight(1f, fill = false).widthIn(max = 64.dp).height(compactControlHeight ?: 38.dp)
+                fun toggle() {
+                    val current = player.state.value
+                    if (!ownsControls(current) || !current.canUseMiniTransport() || current.ended != ended) return
+                    if (current.ended || !current.playWhenReady) player.play() else player.pause()
+                }
+                if (!failed && owner.assetKey != null) MiniPlaybackButton(MiniPlaybackAction(
+                    if (ended) "重播" else if (playWhenReady) "暂停" else "继续播放",
+                    if (ended) Icons.Outlined.Replay else if (playWhenReady) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                    ::toggle), bounds)
+                secondary?.let { MiniPlaybackButton(MiniPlaybackAction(it.label, it.icon, guarded(it.click)), bounds) }
+                external?.let { MiniPlaybackButton(MiniPlaybackAction(it.label, it.icon, guarded(it.click)), bounds) }
+                MiniPlaybackButton(MiniPlaybackAction(if (failed) "返回完整播放器处理播放中断" else "返回完整播放器",
+                    Icons.Outlined.FitScreen, guarded(onRestore)), bounds)
+                windowModes?.invoke()
+                MiniPlaybackButton(MiniPlaybackAction("停止播放", Icons.Outlined.Close, guarded(onClose)), bounds)
             }
-            if (showTransport) MiniPlaybackButton(MiniPlaybackAction(if (playWhenReady) "暂停" else "继续播放",
-                if (playWhenReady) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, ::toggle), bounds)
-            secondary?.let { MiniPlaybackButton(it, bounds) }
-            external?.let { MiniPlaybackButton(it, bounds) }
-            MiniPlaybackButton(MiniPlaybackAction("返回完整播放器", Icons.Outlined.FitScreen, onRestore), bounds)
-            windowModes?.invoke()
-            MiniPlaybackButton(MiniPlaybackAction("停止播放", Icons.Outlined.Close, onClose), bounds)
         }
     }
 }
 
 private fun AnimePlayerState.canUseMiniTransport(): Boolean =
-    assetKey != null && !inPictureInPicture && phase != AnimePlayerPhase.IDLE && phase != AnimePlayerPhase.RELEASED
+    assetKey != null && !inPictureInPicture && phase != AnimePlayerPhase.IDLE &&
+        phase != AnimePlayerPhase.RELEASED && phase != AnimePlayerPhase.ERROR
 
 @Composable
 private fun MiniPlaybackButton(action: MiniPlaybackAction, modifier: Modifier) {

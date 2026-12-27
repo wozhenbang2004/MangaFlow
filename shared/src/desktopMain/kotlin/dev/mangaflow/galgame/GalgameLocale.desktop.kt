@@ -29,8 +29,8 @@ private enum class JapaneseLocaleTool(
 
 private data class SelectedLocaleTool(val tool: JapaneseLocaleTool, val executable: Path)
 
-private fun japaneseCommand(
-    game: GalGame, executable: Path, ready: (String, List<String>) -> GalLaunchResult?,
+private suspend fun japaneseCommand(
+    game: GalGame, executable: Path, ready: suspend (String, List<String>) -> GalLaunchResult?,
 ): GalLaunchResult? {
     val selected = localeToolFromUri(game.localeLauncherUri)
         ?: return GalLaunchResult(GalLaunchStatus.SETUP_REQUIRED,
@@ -58,11 +58,13 @@ private fun japaneseCommand(
     return ready(tool.title, command)
 }
 
-internal fun japaneseGameIssue(game: GalGame, executable: Path): String? =
+internal suspend fun japaneseGameIssue(game: GalGame, executable: Path): String? =
     japaneseCommand(game, executable) { _, _ -> null }?.message
 
-internal fun launchJapaneseGalGame(game: GalGame, executable: Path): GalLaunchResult =
+internal suspend fun launchJapaneseGalGame(game: GalGame, executable: Path, request: GalLaunchRequest): GalLaunchResult =
     checkNotNull(japaneseCommand(game, executable) { title, command ->
+        // Tool discovery and reading the user's profile can outlive the requesting screen.
+        request.checkWindow()
         try {
             ProcessBuilder(command)
                 .directory(executable.parent.toFile())

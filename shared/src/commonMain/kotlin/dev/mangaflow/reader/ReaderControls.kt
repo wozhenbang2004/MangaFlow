@@ -83,6 +83,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -286,14 +287,17 @@ internal fun ReaderToolPresence(
 internal fun ReaderHeadingBar(
     desktop: Boolean, backdrop: HazeState, interactive: Boolean,
     identityInteraction: MutableInteractionSource, toolsInteraction: MutableInteractionSource,
-    holds: MutableInteractionSource, modifier: Modifier, identity: @Composable RowScope.() -> Unit, tools: @Composable RowScope.() -> Unit,
+    holds: MutableInteractionSource, modifier: Modifier, hasTools: Boolean = true,
+    identity: @Composable RowScope.() -> Unit, tools: @Composable RowScope.() -> Unit,
 ) {
     if (desktop) {
         Row(modifier, horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Top) {
             ReaderHeadingCapsule(backdrop, desktop, interactive, identityInteraction, holds,
                 Modifier.weight(1f, fill = false).widthIn(max = 468.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)), identity)
-            Spacer(Modifier.width(10.dp))
-            ReaderHeadingCapsule(backdrop, desktop, interactive, toolsInteraction, holds, Modifier, tools)
+            if (hasTools) {
+                Spacer(Modifier.width(10.dp))
+                ReaderHeadingCapsule(backdrop, desktop, interactive, toolsInteraction, holds, Modifier, tools)
+            }
         }
     } else Box(modifier) {
         ReaderHeadingCapsule(backdrop, desktop, interactive, identityInteraction, holds, Modifier.fillMaxWidth()) {
@@ -480,7 +484,7 @@ internal fun ReaderSeekBar(
     val stopCount = pageCount ?: paragraphCount
     val lastHoverIndex = (stopCount ?: 0) - 1
     val desktopRuler = platformKind == PlatformKind.DESKTOP && stopCount != null
-    val floatingRulerLabel = desktopRuler || (platformKind == PlatformKind.ANDROID && stopCount != null)
+    val floatingRulerLabel = pageCount != null || desktopRuler || (platformKind == PlatformKind.ANDROID && stopCount != null)
     val canInspect = enabled && desktopRuler && lastHoverIndex > 0
     var hoverIndex by remember(canInspect, lastHoverIndex, layoutDirection) { mutableIntStateOf(-1) }
     val hovering = hoverIndex >= 0
@@ -498,8 +502,9 @@ internal fun ReaderSeekBar(
     val inspect = canInspect && !engaged && hovering
     val bubbleFraction = if (inspect) hoverIndex.toFloat() / lastHoverIndex else fraction
     val bubbleShown = enabled && (engaged || hovering || floatingRulerLabel && keyboardFocus)
+    val rulerWindow = dev.mangaflow.ui.LocalMangaWindow.current
     val showContent = previewContent != null && (engaged || inspect) && floatingRulerLabel &&
-        dev.mangaflow.ui.LocalMangaWindow.current.height >= 340.dp && LocalDensity.current.fontScale < 1.65f
+        rulerWindow.height >= 340.dp && rulerWindow.width >= 224.dp && LocalDensity.current.fontScale < 1.65f
     val bubbleReveal = animateFloatAsState(if (bubbleShown) 1f else 0f,
         if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(), label = "reader-ruler-preview")
     val foreground = if (enabled) colors.primary else colors.onSurface.copy(alpha = .30f)
@@ -652,10 +657,10 @@ internal fun ReaderSeekBar(
                         style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                         fontSize = if (floatingRulerLabel) 15.sp else 12.sp,
                         lineHeight = if (floatingRulerLabel) 20.sp else 17.sp, textAlign = TextAlign.Center,
-                        maxLines = 1, softWrap = false)
+                        maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     if (floatingRulerLabel && previewStatus.isNotEmpty()) {
                         Text(previewStatus, color = colors.primary, style = MaterialTheme.typography.labelSmall,
-                            textAlign = TextAlign.Center, maxLines = 2)
+                            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -672,7 +677,11 @@ internal fun ReaderSeekBar(
                 // Keep the anchor on the ruler and measure the label outside the dock's clipped surface.
                 Box(Modifier.align(Alignment.TopStart).offset(x = thumbX - .5.dp).width(1.dp).fillMaxHeight()) {
                     Popup(popupPositionProvider = position, properties = PopupProperties(focusable = false)) {
-                        bubble(Modifier.padding(3.dp), .5f)
+                        // A cached single page or spread can arrive after the pause threshold.
+                        // Keep the number centred on the same x throughout the gesture.
+                        val width = (if (pageCount != null) 192.dp else 164.dp) * fontScale.coerceAtMost(1.5f)
+                        val available = (rulerWindow.width - 24.dp).coerceAtLeast(1.dp)
+                        bubble(Modifier.padding(3.dp).width(width.coerceAtMost(available)), .5f)
                     }
                 }
             }
@@ -769,10 +778,12 @@ internal fun ReaderSeekBar(
                             val extent = extension.value.coerceIn(0f, target)
                             val leading = originals.edge + .5f * originals.step
                             val ending = (leading + extent * originals.step).coerceIn(0f, lastHoverIndex.toFloat())
-                            val y = middle + 4.dp.toPx()
-                            val head = Offset(start + ending * stepPx, y)
-                            drawLine(foreground.copy(alpha = if (contrast) .94f else .75f),
-                                Offset(start + leading * stepPx, y), head, 1.5.dp.toPx(), StrokeCap.Round)
+                            // Keep verified pages in the same lane as the seek thumb.
+                            // When reading back the endpoint sits on the filled portion.
+                            val head = Offset(start + ending * stepPx, middle)
+                            if (originals.step > 0) drawLine(foreground.copy(alpha = if (contrast) .86f else .54f),
+                                Offset(start + leading * stepPx, middle), head, width, StrokeCap.Butt)
+                            drawCircle(colors.surface, 3.25.dp.toPx(), head)
                             drawCircle(foreground, 2.dp.toPx(), head)
                             if (motion && extent < target) drawCircle(foreground.copy(alpha = .46f),
                                 4.dp.toPx(), head, style = Stroke(1.dp.toPx()))

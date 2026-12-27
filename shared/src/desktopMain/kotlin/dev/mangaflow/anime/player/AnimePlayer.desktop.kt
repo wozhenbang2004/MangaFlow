@@ -70,24 +70,29 @@ private class DesktopAnimePlayer(
     private val thumbnails = LinkedHashMap<Long, ImageBitmap>()
     private var thumbnailGeneration = -1L
 
-    override suspend fun timelineThumbnail(positionMs: Long): ImageBitmap? = thumbnailLock.withLock {
-        if (!windows) return@withLock null
-        val owner = request ?: return@withLock null
+    override suspend fun timelineThumbnail(positionMs: Long): ImageBitmap? {
+        if (!windows) return null
+        val owner = request ?: return null
         val generation = nativeGeneration
-        if (thumbnailGeneration != generation) {
-            thumbnails.clear()
-            thumbnailGeneration = generation
+        return thumbnailLock.withLock {
+            // A hover or explicit preview may queue behind decoding another
+            // frame. Never reinterpret that old position on a replacement line.
+            if (!isCurrent(generation) || request !== owner) return@withLock null
+            if (thumbnailGeneration != generation) {
+                thumbnails.clear()
+                thumbnailGeneration = generation
+            }
+            thumbnails[positionMs]?.let { return@withLock it }
+            val localUrl = localPlaybackUrl
+            if (owner.localMedia != null && localUrl == null) return@withLock null
+            val frame = readDesktopTimelineThumbnail(
+                context, owner, localUrl, playerScope, positionMs,
+            ) { streamCache } ?: return@withLock null
+            if (!isCurrent(generation) || request !== owner) return@withLock null
+            if (thumbnails.size >= 32) thumbnails.remove(thumbnails.keys.first())
+            thumbnails[positionMs] = frame
+            frame
         }
-        thumbnails[positionMs]?.let { return@withLock it }
-        val localUrl = localPlaybackUrl
-        if (owner.localMedia != null && localUrl == null) return@withLock null
-        val frame = readDesktopTimelineThumbnail(
-            context, owner, localUrl, playerScope, positionMs,
-        ) { streamCache } ?: return@withLock null
-        if (!isCurrent(generation) || request !== owner) return@withLock null
-        if (thumbnails.size >= 32) thumbnails.remove(thumbnails.keys.first())
-        thumbnails[positionMs] = frame
-        frame
     }
 
     private var warming = true

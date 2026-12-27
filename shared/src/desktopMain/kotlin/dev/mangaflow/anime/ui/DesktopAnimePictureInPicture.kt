@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -15,7 +14,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.ApplicationScope
@@ -96,7 +94,9 @@ fun ApplicationScope.DesktopAnimePictureInPicture(context: PlatformContext, onRe
             device.isWindowTranslucencySupported(GraphicsDevice.WindowTranslucency.PERPIXEL_TRANSLUCENT)
     }
     Window(
-        onCloseRequest = owner::closePlayback,
+        onCloseRequest = {
+            if (owner.playbackPresentation.value == AnimePlaybackPresentation.DETACHED) owner.closePlayback()
+        },
         state = state,
         alwaysOnTop = true,
         undecorated = true,
@@ -143,14 +143,11 @@ fun ApplicationScope.DesktopAnimePictureInPicture(context: PlatformContext, onRe
                                 }
                             }
                         }
-                    }) {
-                    Text(screen.detail?.subject?.title.orEmpty(),
-                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
-                        color = Color.White, style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }.padding(horizontal = 12.dp, vertical = 7.dp)) {
+                    AnimeMiniCaption(owner, player)
                 }
                 AnimeMiniTransport(
-                    player = player,
+                    player = player, controller = owner, presentation = AnimePlaybackPresentation.DETACHED,
                     modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                     onRestore = { onRestoreWindow(); owner.requestFullPlaybackView() },
                     onClose = owner::closePlayback,

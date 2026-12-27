@@ -1,19 +1,40 @@
 package dev.mangaflow.galgame
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.TimeSource
 
-internal fun desktopGalRunningSession(viewport: GameViewport): GalRunningSession {
+internal fun desktopGalRunningSession(viewport: GameViewport, hostScope: CoroutineScope): GalRunningSession {
     val process = viewport.process
     val started = TimeSource.Monotonic.markNow()
     val completion = CompletableDeferred<Long>()
     val stoppedAt = AtomicLong(-1L)
-    process.onExit().whenComplete { _, failure ->
+    fun finish() {
         val duration = started.elapsedNow().inWholeMilliseconds
-        stoppedAt.set(duration)
-        if (failure == null) completion.complete(duration)
-        else completion.completeExceptionally(failure)
+        if (stoppedAt.compareAndSet(-1L, duration)) completion.complete(duration)
+    }
+    // The game is already running. A failure to register or deliver onExit must not
+    // drop its reservation, end the clock, or let the library start a second copy.
+    fun confirmExit() {
+        if (!process.isAlive) finish()
+        else hostScope.launch {
+            while (process.isAlive) {
+                try {
+                    process.waitFor()
+                } catch (_: InterruptedException) {
+                    ensureActive()
+                }
+            }
+            finish()
+        }
+    }
+    try {
+        process.onExit().whenComplete { _, _ -> confirmExit() }
+    } catch (_: Exception) {
+        confirmExit()
     }
     // A pending park/checkpoint can run after the exit callback but ahead of settlement.
     // Cap it at the same sample so that time waiting for disk or UI is never added.

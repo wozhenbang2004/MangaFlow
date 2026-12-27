@@ -20,12 +20,63 @@ import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionTextButton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /** Only directory data already held by this reader may appear before the user asks to turn. */
 internal class NovelAdjacentChapter(
     val title: String, val detail: String, val canListen: Boolean, val open: (Boolean) -> Unit,
 ) {
     val description get() = listOf(title, detail).filter { it.isNotBlank() }.joinToString(" · ")
+}
+
+/** A choice belongs to one open directory. The reader never loads other
+ * volumes to populate this list, or treats a title as an address. */
+internal class NovelChapterChoice(
+    val index: Int, val chapter: NovelChapter, val point: NovelCheckpoint?, val revision: Long?,
+    val blocked: String?, val archive: NovelDownload?,
+)
+
+internal class NovelReaderChapters(
+    val volume: String, val current: Int, val offline: Boolean, private val book: NovelBook,
+    private val volumeId: String, private val chapters: List<NovelChapter>,
+    private val snapshot: () -> NovelLibraryState, val open: (NovelChapterChoice) -> Boolean,
+) {
+    // The snapshot includes queued checkpoints. Build only on opening the
+    // inspector, and retain no library-wide map while reading or listening.
+    suspend fun read(): List<NovelChapterChoice> = withContext(Dispatchers.Default) {
+        val library = snapshot()
+        val owner = book.key
+        val points = mutableMapOf<String, NovelCheckpoint>()
+        for ((i, point) in library.chapterProgress.withIndex()) {
+            if (i % 128 == 0) coroutineContext.ensureActive()
+            if (point.volumeId == volumeId && point.book.key == owner && point.chapter.id !in points)
+                points[point.chapter.id] = point
+        }
+        val files = mutableMapOf<String, NovelDownload>()
+        for ((i, file) in library.downloads.withIndex()) {
+            if (i % 128 == 0) coroutineContext.ensureActive()
+            if (file.volumeId == volumeId && file.book.sameReadingEdition(book)) files[file.chapter.id] = file
+        }
+        chapters.mapIndexed { index, chapter ->
+            if (index % 128 == 0) coroutineContext.ensureActive()
+            val point = points[chapter.id]
+            val location = NovelReadingLocation(owner, volumeId, chapter.id)
+            val revision = library.positionRevisions.chapters[location]
+            val file = files[chapter.id]?.takeIf { it.chapter.locator == chapter.locator }
+            val blocked = when {
+                library.readUnavailable -> "本机记录暂不可读"
+                chapter.ambiguous || chapter.locator.isBlank() -> "章节标识不唯一"
+                file == null && offline -> "离线副本已变化"
+                file == null && chapter.locked -> "需要来源授权"
+                point == null -> null
+                else -> NovelReadingBaseline(null, point, library.restoreEpoch, null, revision)
+                    .refusal(book, location, chapter)
+            }
+            NovelChapterChoice(index, chapter, point, revision, blocked, file)
+        }
+    }
 }
 
 internal fun novelResumeWarning(

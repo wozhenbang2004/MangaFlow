@@ -7,7 +7,6 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -43,9 +42,4 @@ internal fun Modifier.androidCopyDockPress(interactions: MutableInteractionSourc
     val background = if (enabled && pressed) ink.copy(alpha = if (contrast) .22f else .13f) else fill
     return clip(shape).background(background).then(if (enabled && focused && keyboard)
         Modifier.border(if (contrast) 2.dp else 1.dp, MaterialTheme.colorScheme.onSurface, shape) else Modifier)
-}
-
-@Composable
-internal fun AndroidCopyReaderDockDivider() {
-    HorizontalDivider(Modifier.padding(top = 4.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .10f))
 }

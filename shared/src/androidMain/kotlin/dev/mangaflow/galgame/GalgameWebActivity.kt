@@ -17,12 +17,14 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,7 +34,6 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -52,6 +53,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
@@ -102,6 +109,7 @@ class GalgameWebActivity : ComponentActivity() {
     private var recoveryFromPlayer = false
     private var menu by mutableStateOf(false)
     private var focusMenu = false
+    private var menuKey: Int? = null
     private var frame by mutableStateOf(false)
     private var saving by mutableStateOf(false)
     private var saveIssue by mutableStateOf<SaveAck?>(null)
@@ -182,7 +190,8 @@ class GalgameWebActivity : ComponentActivity() {
             val saves = lease
             val failure = error
             when {
-                failure != null -> Column(Modifier.align(Alignment.Center).padding(18.dp)) {
+                failure != null -> Column(Modifier.align(Alignment.Center).widthIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()).padding(18.dp)) {
                     Text(failure, color = MaterialTheme.colorScheme.error)
                     if (saves == null) MotionButton(onClick = ::preparePlayer) { Text("重试准备游戏") }
                     if (saves != null) MotionTextButton(onClick = {
@@ -192,14 +201,15 @@ class GalgameWebActivity : ComponentActivity() {
                     }) { Text("查看存档与恢复选项") }
                     MotionTextButton(onClick = { finish() }) { Text("返回游戏库") }
                 }
-                saves == null -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    CircularProgressIndicator()
+                saves == null -> Column(Modifier.align(Alignment.Center).widthIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(gameTitle, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (preparingCore) {
                         val part by downloadProgress.collectAsState()
-                        Text("首次准备吉里吉里核心" + (part?.let { " · ${(it.coerceIn(0f, 1f) * 100).toInt()}%" } ?: "…"))
-                        MotionTextButton(onClick = { finish() }) { Text("取消并返回作品") }
-                    } else Text("正在核对核心、游戏版本和本机存档")
+                        GalLoadingLine("正在准备吉里吉里核心" + (part?.let { " · ${(it.coerceIn(0f, 1f) * 100).toInt()}%" } ?: "…"))
+                    } else GalLoadingLine("正在核对核心、游戏版本和本机存档")
+                    MotionTextButton(onClick = { if (lease == null && !isFinishing) finish() }) { Text("取消并返回作品") }
                 }
                 recovering -> SaveRecovery(saves)
                 else -> key(visit) {
@@ -227,35 +237,67 @@ class GalgameWebActivity : ComponentActivity() {
 
     @Composable
     private fun SessionMenu(modifier: Modifier) {
-        Surface(modifier.widthIn(max = 320.dp).fillMaxWidth().fillMaxHeight(), tonalElevation = 6.dp) {
+        Surface(modifier.widthIn(max = 360.dp).fillMaxWidth().fillMaxHeight(), tonalElevation = 6.dp) {
             val focus = remember { FocusRequester() }
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(gameTitle, style = MaterialTheme.typography.titleMedium)
-                session?.let { Text(it.timeLabel(), style = MaterialTheme.typography.bodySmall) }
-                if (saving || frame) Text(if (saving) "正在等待游戏存储写入本机"
-                    else "游戏已暂停，退出前请先在游戏内存档。", style = MaterialTheme.typography.bodySmall)
-                saveIssue?.let { Text(it.message, color = MaterialTheme.colorScheme.error) }
-                MotionButton(onClick = { showMenu(false) }, enabled = !saving,
-                    modifier = Modifier.focusRequester(focus)) { Text("返回游戏") }
-                MotionTextButton(onClick = { leavePlayer(PlayerDestination.LIBRARY) }, enabled = !saving) {
-                    Text(if (saveIssue == null) "同步存档并退出" else "重新同步并退出")
-                }
-                MotionTextButton(onClick = { leavePlayer(PlayerDestination.RECOVERY) }, enabled = !saving) {
-                    Text("恢复内置存档")
-                }
-                if (saveIssue != null) MotionTextButton(onClick = {
-                    completePlayer(saveDestination, saveIssue ?: SaveAck.INTERRUPTED)
-                }, enabled = !saving) {
-                    Text(if (saveDestination == PlayerDestination.LIBRARY) "退出并保留未确认记录"
-                        else "关闭当前会话并查看恢复选项")
+            val issue = saveIssue
+            val owner = session
+            val destination = saveDestination
+            val recovery = destination == PlayerDestination.RECOVERY
+            var confirm by remember(issue) { mutableStateOf(false) }
+            BoxWithConstraints {
+                val short = maxHeight < 340.dp
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(if (short) 10.dp else 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (short) 4.dp else 8.dp)) {
+                    Text(gameTitle, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium,
+                        maxLines = if (short) 1 else 2, overflow = TextOverflow.Ellipsis)
+                    owner?.let { Text(it.timeLabel(), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    if (saving) {
+                        GalLoadingLine("正在等待本机存档写入回执")
+                    } else {
+                        MotionButton(onClick = { showMenu(false) },
+                            modifier = Modifier.fillMaxWidth().focusRequester(focus)) { Text("继续游戏") }
+                        LaunchedEffect(issue) { if (focusMenu) focus.requestFocus() }
+                        if (issue == null) {
+                            if (frame) Text("退出前请先在游戏里存档。同步只写入已有的存档文件。",
+                                style = MaterialTheme.typography.bodySmall)
+                            MotionTextButton(onClick = { leavePlayer(PlayerDestination.LIBRARY) }, modifier = Modifier.fillMaxWidth()) {
+                                Text("同步存档并返回作品")
+                            }
+                            MotionTextButton(onClick = { leavePlayer(PlayerDestination.RECOVERY) }, modifier = Modifier.fillMaxWidth()) {
+                                Text("同步并结束游玩，查看恢复选项")
+                            }
+                        } else {
+                            Text(issue.message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                color = MaterialTheme.colorScheme.error)
+                            MotionTextButton(onClick = { leavePlayer(destination) }, modifier = Modifier.fillMaxWidth()) {
+                                Text(if (recovery) "重试同步并查看恢复选项" else "重试同步并返回作品")
+                            }
+                            if (confirm) Text("未写入的进度可能丢失，本次存档将标记为未确认。",
+                                style = MaterialTheme.typography.bodySmall)
+                            val confirmed = confirm
+                            key(confirmed) {
+                                MotionTextButton(onClick = {
+                                    if (!confirmed) confirm = true
+                                    else if (!saving && owner != null && session === owner && saveIssue == issue &&
+                                        saveDestination == destination && menu && !isFinishing && !isDestroyed) completePlayer(destination, issue)
+                                }, modifier = Modifier.fillMaxWidth()) {
+                                    Text(when {
+                                        !confirmed -> "不再等待写入…"
+                                        recovery -> "结束当前会话并查看恢复选项"
+                                        else -> "退出并保留未确认记录"
+                                    }, color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            LaunchedEffect(Unit) { if (focusMenu) focus.requestFocus() }
         }
     }
 
     private fun enterGame() {
+        if (!recovering || recoveryBusy || isFinishing || isDestroyed) return
         lease?.let { reviewedGalWebSaves(applicationContext, it) }
         visit++
         recovering = false
@@ -270,65 +312,99 @@ class GalgameWebActivity : ComponentActivity() {
         val scope = rememberCoroutineScope()
         var oldTree by remember { mutableStateOf(tree.orEmpty()) }
         var oldId by remember { mutableStateOf(gameId) }
-        var backups by remember { mutableStateOf(emptyList<File>()) }
+        var backups by remember(saves) { mutableStateOf(emptyMap<File, String>()) }
+        var revisions by remember(saves) { mutableStateOf(0) }
+        var searching by remember { mutableStateOf(false) }
         val busy = recoveryBusy
         var matches by remember { mutableStateOf(emptyList<String>()) }
         var message by remember { mutableStateOf<String?>(null) }
-        var selected by remember { mutableStateOf<File?>(null) }
+        var selection by remember(saves) { mutableStateOf<File?>(null) }
         var legacy by remember { mutableStateOf(false) }
-        LaunchedEffect(saves) { backups = galWebSnapshots(applicationContext, saves) }
+        fun canAct() = recovering && !recoveryBusy && lease === saves && !isFinishing && !isDestroyed
+        fun clearChoice() {
+            legacy = false
+            selection = null
+            matches = emptyList()
+            message = null
+        }
+        BackHandler(enabled = legacy || selection != null) { if (canAct()) clearChoice() }
+        LaunchedEffect(saves, revisions) {
+            val revision = revisions
+            try {
+                val rows = withContext(Dispatchers.IO) {
+                    val format = DateFormat.getDateTimeInstance()
+                    galWebSnapshots(applicationContext, saves).associateWith { format.format(Date(it.lastModified())) }
+                }
+                if (revision == revisions) backups = rows
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                if (revision == revisions) message = if (revision == 0) "无法读取这份发行版的快照。" else "存档已恢复，快照列表暂时无法刷新。"
+            }
+        }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("恢复内置存档", style = MaterialTheme.typography.titleLarge)
             Text("恢复前会先备份现有存档。旧版只记录了授权目录和游戏库条目，选用旧存档时请确认游戏版本一致。",
                 style = MaterialTheme.typography.bodySmall)
             if (legacy) {
-                OutlinedTextField(oldTree, { oldTree = it }, enabled = !busy, label = { Text("旧目录 URI") },
+                OutlinedTextField(oldTree, { if (canAct()) { oldTree = it; message = null } }, enabled = !busy, label = { Text("旧目录 URI") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(oldId, { oldId = it }, enabled = !busy, label = { Text("旧游戏库条目 ID") },
+                OutlinedTextField(oldId, { if (canAct()) { oldId = it; matches = emptyList(); message = null } }, enabled = !busy, label = { Text("旧游戏库条目 ID") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
                 MotionTextButton(onClick = {
+                    if (!canAct() || !legacy) return@MotionTextButton
                     recoveryBusy = true
+                    searching = true
+                    matches = emptyList()
+                    message = null
                     scope.launch {
                         try {
                             matches = findLegacyGalWebTrees(applicationContext, oldId.trim(), oldTree)
                             if (matches.isEmpty()) message = "当前授权和已登记的旧目录里未找到对应存档。"
-                        } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { message = failure.message ?: "无法检查旧存档。" }
-                        finally { recoveryBusy = false }
+                        } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { message = failure.galRuntimeMessage("无法检查旧存档。") }
+                        finally { recoveryBusy = false; searching = false }
                     }
-                }, enabled = !busy) { Text("在已授权的目录中查找") }
+                }, enabled = !busy) { Text(if (searching) "正在查找旧存档" else "在已授权的目录中查找") }
                 matches.forEach { found ->
-                    MotionTextButton(onClick = { oldTree = found }, enabled = !busy) { Text(Uri.decode(found)) }
+                    MotionTextButton(onClick = { if (canAct() && found in matches) oldTree = found }, enabled = !busy) { Text(Uri.decode(found)) }
                 }
             } else {
-                MotionTextButton(onClick = { legacy = true; selected = null }, enabled = !busy) { Text("查找旧版存档") }
-                backups.forEach { file ->
-                    MotionTextButton(onClick = { selected = file }, enabled = !busy) {
-                        Text("快照 · " + DateFormat.getDateTimeInstance().format(Date(file.lastModified())))
+                MotionTextButton(onClick = { if (canAct()) { clearChoice(); legacy = true } }, enabled = !busy) { Text("查找旧版存档") }
+                for ((file, time) in backups) key(file) {
+                    val chosen = selection == file
+                    MotionTextButton(onClick = { if (canAct() && !legacy && file in backups) { selection = file; message = null } },
+                        modifier = Modifier.semantics { selected = chosen }, enabled = !busy) {
+                        Text((if (chosen) "已选择" else "快照") + " · " + time)
                     }
                 }
             }
-            val picked = selected
-            if (legacy || picked != null) {
+            val picked = selection
+            val fromLegacy = legacy
+            val treeKey = oldTree.trim()
+            val id = oldId.trim()
+            if (fromLegacy || picked != null) key(picked, fromLegacy, treeKey, id) {
+                if (picked != null) Text("将恢复至 " + backups[picked].orEmpty(), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 MotionButton(enabled = !busy, onClick = {
+                    if (!canAct() || selection != picked || legacy != fromLegacy || treeKey != oldTree.trim() || id != oldId.trim()) return@MotionButton
                     recoveryBusy = true
+                    message = null
                     scope.launch {
                         try {
-                            if (legacy) recoverLegacyGalWebSave(applicationContext, saves, oldTree.trim(), oldId.trim())
+                            if (fromLegacy) recoverLegacyGalWebSave(applicationContext, saves, treeKey, id)
                             else restoreGalWebSnapshot(applicationContext, saves, checkNotNull(picked))
+                            clearChoice()
                             message = "存档已恢复到这份发行版。"
-                            legacy = false
-                            selected = null
-                            backups = galWebSnapshots(applicationContext, saves)
-                        } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { message = failure.message?.take(160) ?: "未能恢复存档。" }
+                            backups = emptyMap()
+                            revisions++
+                        } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { message = failure.galRuntimeMessage("未能恢复存档。") }
                         finally { recoveryBusy = false }
                     }
-                }) { Text(if (busy) "恢复中" else "备份现有存档并恢复所选内容") }
-                MotionTextButton(onClick = { legacy = false; selected = null }, enabled = !busy) { Text("取消选择") }
+                }) { Text(if (busy && !searching) "恢复中" else "备份现有存档并恢复所选内容") }
+                MotionTextButton(onClick = { if (canAct()) clearChoice() }, enabled = !busy) { Text("取消选择") }
             }
-            message?.let { Text(it) }
+            message?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
             MotionButton(onClick = ::enterGame, enabled = !busy) { Text("进入游戏") }
-            MotionTextButton(onClick = { finish() }, enabled = !busy) { Text("返回游戏库") }
+            MotionTextButton(onClick = { if (canAct()) finish() }, enabled = !busy) { Text("返回游戏库") }
         }
     }
 
@@ -337,7 +413,12 @@ class GalgameWebActivity : ComponentActivity() {
             val toggle = event.keyCode == KeyEvent.KEYCODE_BUTTON_START || event.keyCode == KeyEvent.KEYCODE_MENU ||
                 event.keyCode == KeyEvent.KEYCODE_ESCAPE || menu && event.keyCode == KeyEvent.KEYCODE_BUTTON_B
             if (toggle) {
-                if (event.action == KeyEvent.ACTION_UP && !saving) showMenu(!menu, fromKeys = true)
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !saving) menuKey = event.keyCode
+                if (event.action == KeyEvent.ACTION_UP) {
+                    val accepted = menuKey == event.keyCode && !event.isCanceled
+                    menuKey = null
+                    if (accepted && !saving) showMenu(!menu, fromKeys = true)
+                }
                 return true
             }
         }
@@ -345,7 +426,8 @@ class GalgameWebActivity : ComponentActivity() {
     }
 
     private fun showMenu(open: Boolean, fromKeys: Boolean = false) {
-        if (saving) return
+        if (saving || recovering || session == null || isFinishing || isDestroyed) return
+        menuKey = null
         menu = open
         focusMenu = open && fromKeys
         if (!open) saveIssue = null
@@ -366,9 +448,12 @@ class GalgameWebActivity : ComponentActivity() {
         web.isFocusable = !menu && !recovering
         web.isFocusableInTouchMode = !menu && !recovering
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) WebViewCompat.setAudioMuted(web, !active)
-        if (active) web.onResume()
+        // The engine's pause gate stops input, animation, sound and foreground time.
+        // Keep WebView's JS event loop available for the matching IndexedDB callback.
+        val runCallbacks = active || saving && resumed
+        if (runCallbacks) web.onResume()
         web.evaluateJavascript("window.kayoGalHost && kayoGalHost.pause(" + !active + ")", null)
-        if (!active) web.onPause()
+        if (!runCallbacks) web.onPause()
     }
 
     private fun observeFirstFrame(web: WebView) {
@@ -411,6 +496,7 @@ class GalgameWebActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) menuKey = null
         applyPlayState()
     }
 
@@ -422,6 +508,7 @@ class GalgameWebActivity : ComponentActivity() {
 
     override fun onPause() {
         resumed = false
+        menuKey = null
         applyPlayState()
         val web = gameView
         if (web != null && web !== lostView && !saving && session != null) {
@@ -432,7 +519,9 @@ class GalgameWebActivity : ComponentActivity() {
 
     private fun leavePlayer(destination: PlayerDestination) {
         val web = gameView ?: return
-        if (saving) return
+        val owner = session ?: return
+        if (saving || !menu || recovering || error != null || isFinishing || isDestroyed) return
+        menuKey = null
         saveDestination = destination
         saving = true
         saveIssue = null
@@ -458,14 +547,16 @@ class GalgameWebActivity : ComponentActivity() {
                     reply
                 } ?: SaveAck.TIMEOUT
             } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { SaveAck.INTERRUPTED }
-            if (gameView !== web || isDestroyed) return@launch
+            if (gameView !== web || session !== owner || flushId != token || !saving || isFinishing || isDestroyed) return@launch
             saving = false
+            applyPlayState()
             if (ack == SaveAck.SYNCED) completePlayer(destination, ack)
             else saveIssue = ack
         }
     }
 
     private fun completePlayer(destination: PlayerDestination, ack: SaveAck) {
+        menuKey = null
         session?.finish(ack.message)
         session = null
         frameJob?.cancel()

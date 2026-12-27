@@ -32,6 +32,7 @@ import kotlin.math.roundToInt
 private data class NovelCursorValue(val block: Int, val offset: Int)
 private class NovelReveal(
     val point: NovelCursorValue, val revision: Int, val follow: Boolean, val screenY: Int? = null,
+    val sentenceEnd: Int? = null,
 )
 
 /** The paragraph being read can differ from the first lazy item, e.g. at the chapter end.
@@ -84,9 +85,9 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
         move(index, start)
     }
 
-    fun align(revision: Int, follow: Boolean = false) {
+    fun align(revision: Int, follow: Boolean = false, sentenceEnd: Int? = null) {
         if ((offset > 0 || follow) && reveal?.takeIf { it.revision == revision }?.screenY == null)
-            reveal = NovelReveal(point, revision, follow)
+            reveal = NovelReveal(point, revision, follow, sentenceEnd = sentenceEnd)
     }
 
     // Keep the active line at the same screen ordinate across a font change.
@@ -119,10 +120,11 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
     @Composable
     fun Observe(
         list: LazyListState, revision: () -> Int, eligible: Boolean, allowEntrySave: Boolean,
-        onPosition: (Int, Int, NovelSaveIssue?) -> Boolean, onPause: () -> Unit,
+        onPosition: (Int, Int, NovelSaveIssue?) -> Boolean, margins: () -> Pair<Int, Int>, onPause: () -> Unit,
     ) {
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         val sender by rememberUpdatedState(onPosition)
+        val clearance by rememberUpdatedState(margins)
         val pause by rememberUpdatedState(onPause)
         DisposableEffect(lifecycle, list) {
             val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) pause() }
@@ -180,9 +182,21 @@ internal class NovelReadingCursor(block: Int, offset: Int) {
                 if (request.follow) {
                     val view = list.layoutInfo
                     val item = view.visibleItemsInfo.firstOrNull { it.index == index }
-                    val height = (current.getLineBottom(line) - current.getLineTop(line)).roundToInt()
-                    if (item != null && item.offset + dy >= 0 &&
-                        item.offset + dy + height <= view.viewportEndOffset - view.afterContentPadding) return@LaunchedEffect
+                    val last = request.sentenceEnd?.takeIf {
+                        it > request.point.offset && it <= current.layoutInput.text.length
+                    }
+                        ?.let { current.getLineForOffset(it - 1) } ?: line
+                    val height = (current.getLineBottom(last) - current.getLineTop(line)).roundToInt()
+                    val (top, bottom) = clearance()
+                    val visible = (view.viewportEndOffset - view.viewportStartOffset - top - bottom).coerceAtLeast(1)
+                    // Lazy offsets are relative to content padding. The actual bars can
+                    // be taller, or absent in immersive mode. Keep the entire utterance
+                    // still when it fits, even if its paragraph spans many screens.
+                    val y = item?.let { it.offset + dy - view.viewportStartOffset }
+                    if (y != null && y >= top && y + height <= top + visible) return@LaunchedEffect
+                    val breathingRoom = minOf((visible - height).coerceAtLeast(0), visible / 10)
+                    list.scrollToItem(index, dy - view.viewportStartOffset - top - breathingRoom)
+                    return@LaunchedEffect
                 }
                 list.scrollToItem(index, dy)
             } finally {

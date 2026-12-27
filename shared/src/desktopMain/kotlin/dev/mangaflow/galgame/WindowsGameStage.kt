@@ -1,6 +1,7 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -33,11 +35,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
@@ -76,7 +82,9 @@ class DesktopGameHost {
     private var closing = false
 
     // Called on IO. Keep process creation and registration on the same side of the close barrier.
-    internal suspend fun start(builder: ProcessBuilder, embed: Boolean, unity: Boolean): GameViewport = native.withLock {
+    internal suspend fun start(
+        builder: ProcessBuilder, embed: Boolean, unity: Boolean, request: GalLaunchRequest,
+    ): GalRunningSession = native.withLock {
         val parent = owner
         if (closing || parent == null || !parent.isDisplayable) throw java.io.IOException("Window closed")
         val port = if (embed) runCatching { WindowsGamePort.create(parent) }.getOrNull() else null
@@ -85,13 +93,22 @@ class DesktopGameHost {
             "-screen-width", WindowsGamePort.INITIAL_WIDTH.toString(),
             "-screen-height", WindowsGamePort.INITIAL_HEIGHT.toString(),
             "-parentHWND", Pointer.nativeValue(port.handle.pointer).toString(), "delayed"))
-        val process = try { builder.start() } catch (failure: Throwable) {
+        val process = try {
+            // A previous detach or native port creation can take time. Check the original
+            // owner again at the dispatch boundary, before starting an irreversible process.
+            request.checkWindow()
+            if (parent !== owner || !parent.isDisplayable) throw java.io.IOException("Window closed")
+            builder.start()
+        } catch (failure: Throwable) {
             port?.retire()
             throw failure
         }
         val slot = GameViewport(process, parent, port, delayed)
         sessions.add(slot)
-        process.onExit().thenRun {
+        val session = desktopGalRunningSession(slot, scope)
+        // Presentation and accounting share one confirmed process exit. A failed
+        // observer or window detach by itself must never authorize a save snapshot.
+        session.completion.invokeOnCompletion {
             scope.launch {
                 native.withLock {
                     slot.close()
@@ -100,8 +117,8 @@ class DesktopGameHost {
             }
         }
         // Begin binding even if the launcher's composition has already been removed.
-        if (embed) slot.begin(scope)
-        slot
+        if (embed && process.isAlive) slot.begin(scope)
+        session
     }
 
     internal fun resume(slot: GameViewport) {
@@ -141,6 +158,8 @@ internal class GameMount {
     var bounds: IntRect? = null
 }
 
+private val IntRect.canPresentGame get() = width >= 64 && height >= 64
+
 internal data class GamePresentation(val fitted: Boolean = false, val problem: String? = null)
 
 internal class GameViewport(
@@ -161,7 +180,7 @@ internal class GameViewport(
 
     @Synchronized fun layout(view: GameMount, rect: IntRect) {
         // During minimization and pane transitions park the view without resizing the engine.
-        val next = rect.takeIf { it.width >= 64 && it.height >= 64 }
+        val next = rect.takeIf { it.canPresentGame }
         if (view.bounds == next) return
         view.bounds = next
         if (mount !== view) return
@@ -308,6 +327,14 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
     val problem = state.problem
     val fitted = state.fitted
     var leaving by remember(viewport) { mutableStateOf(false) }
+    var tooSmall by remember(view) { mutableStateOf(false) }
+    var controlsFocused by remember(view) { mutableStateOf(false) }
+    val controller = LocalWorkspaceControllerKeys.current
+    // The native engine owns gamepad input. Only drive the launcher while its own
+    // controls hold focus, never just because the player happens to be loading.
+    ObserveGalController(controller != null && controlsFocused && !leaving) { action ->
+        if (controlsFocused && !leaving) controller?.invoke(action)
+    }
     // Leave the fullscreen presentation before parking the live process.
     BackHandler {
         if (!leaving) {
@@ -326,25 +353,31 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
         }
     }
     Surface(Modifier.fillMaxSize()) {
-        Column {
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                val compact = maxWidth < 480.dp * scale
-                val showDuration = maxWidth >= 640.dp * scale
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val short = maxHeight < 300.dp * scale
+            val compact = short || maxWidth < 540.dp * scale
+            val besideTitle = maxWidth >= (if (compact) 440.dp else 720.dp) * scale
+            val notice = Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+            Column(Modifier.fillMaxSize().onFocusChanged { controlsFocused = it.hasFocus }.focusGroup()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else 12.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 8.dp)) {
                     GameWindowAction(if (compact) "收起游戏，保持运行" else "收起游戏",
-                        Icons.Outlined.ExpandMore, compact, !leaving, onRelease)
+                        Icons.Outlined.ExpandMore, compact, !leaving) { if (!leaving) onRelease() }
                     Column(Modifier.weight(1f)) {
-                        Text(title, style = MaterialTheme.typography.titleMedium,
+                        Text(title, style = if (short) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (!showDuration) GameElapsedTime(elapsed)
+                        if (!besideTitle && !short) GameElapsedTime(elapsed)
                     }
-                    if (showDuration) GameElapsedTime(elapsed)
-                    if (fullscreen != null && fitted && problem == null) {
+                    if (besideTitle) GameElapsedTime(elapsed)
+                    // Keep all button targets stationary while the native window is fitted,
+                    // including a resize during fullscreen transitions.
+                    if (fullscreen != null) {
                         GameWindowAction(if (fullscreen.active) "退出全屏" else "全屏",
                             if (fullscreen.active) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                            compact = true, enabled = !leaving) { fullscreen.setActive(!fullscreen.active) }
+                            compact = true, enabled = !leaving && (fullscreen.active || fitted || tooSmall)) {
+                            if (!leaving) fullscreen.setActive(!fullscreen.active)
+                        }
                     }
                     GameWindowAction(if (leaving) "正在分离" else "独立窗口", Icons.Outlined.OpenInNew,
                         compact, !leaving) {
@@ -361,23 +394,33 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
                         }
                     }
                 }
-            }
-            Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black).onGloballyPositioned {
-                val rect = it.boundsInWindow()
-                viewport.layout(view, IntRect(rect.left.roundToInt(), rect.top.roundToInt(),
-                    rect.right.roundToInt(), rect.bottom.roundToInt()))
-            }, contentAlignment = Alignment.Center) {
-                if (problem != null) {
-                    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(problem.orEmpty(), color = Color.White, style = MaterialTheme.typography.bodyMedium)
-                        MotionTextButton(onClick = { host.resume(viewport) }, enabled = !leaving) { Text("重新连接画面", color = Color.White) }
-                    }
-                } else if (!fitted) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MotionBusyIndicator(Modifier.size(16.dp), color = Color.White, strokeWidth = 1.5.dp)
-                        Text("正在连接游戏画面", color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black).onGloballyPositioned {
+                    val rect = it.boundsInWindow()
+                    val bounds = IntRect(rect.left.roundToInt(), rect.top.roundToInt(),
+                        rect.right.roundToInt(), rect.bottom.roundToInt())
+                    tooSmall = !bounds.canPresentGame
+                    viewport.layout(view, bounds)
+                }, contentAlignment = Alignment.Center) {
+                    if (tooSmall || problem != null || !fitted || leaving) {
+                        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            when {
+                                leaving || !tooSmall && problem == null -> Row(notice, verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    MotionBusyIndicator(Modifier.size(16.dp), color = Color.White, strokeWidth = 1.5.dp)
+                                    Text(if (leaving) "正在分离窗口" else "正在连接游戏画面",
+                                        color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                                }
+                                tooSmall -> Text("请放大窗口或切换到独立窗口。", notice,
+                                    color = Color.White, style = MaterialTheme.typography.bodySmall)
+                                else -> {
+                                    Text(problem.orEmpty(), notice, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                                    MotionTextButton(onClick = { if (!leaving) host.resume(viewport) }) {
+                                        Text("重新连接画面", color = Color.White)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -387,9 +430,9 @@ internal fun WindowsGameStage(viewport: GameViewport, title: String, elapsed: ()
 
 @Composable
 private fun GameWindowAction(label: String, icon: ImageVector, compact: Boolean, enabled: Boolean, action: () -> Unit) {
-    if (compact) MotionIconButton(onClick = action, enabled = enabled, tooltip = label) {
+    if (compact) MotionIconButton(onClick = action, modifier = Modifier.size(44.dp), enabled = enabled, tooltip = label) {
         Icon(icon, label, Modifier.size(20.dp))
-    } else MotionTextButton(onClick = action, enabled = enabled) {
+    } else MotionTextButton(onClick = action, modifier = Modifier.heightIn(min = 44.dp), enabled = enabled) {
         Icon(icon, null, Modifier.size(18.dp))
         Text(label, modifier = Modifier.padding(start = 6.dp), maxLines = 1)
     }

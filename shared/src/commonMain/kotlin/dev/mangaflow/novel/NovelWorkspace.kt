@@ -133,6 +133,7 @@ private class NovelChapterTurn(
     val displayed: NovelCheckpoint?, val known: Boolean,
     val retryDirectory: NovelTurnDirectory? = null,
     val retryChapter: NovelChapter? = null,
+    val choice: NovelChapterChoice? = null,
 ) {
     var review by mutableStateOf<NovelResumeReview?>(null)
     var landing: NovelTurnLanding? = null
@@ -191,7 +192,7 @@ private class NovelAdjacentRecord(val point: NovelCheckpoint?, val downloaded: B
 @Composable
 private fun chapterAction(
     services: NovelServices, target: NovelReadingTarget, directory: NovelReadingDirectory?, direction: Int,
-    launch: (NovelChapterTurn) -> Unit,
+    launch: (NovelChapterTurn) -> Boolean,
 ): NovelAdjacentChapter? {
     val volume = directory?.neighbour(direction) ?: return null
     val chapter = directory.adjacent(direction)
@@ -1441,10 +1442,20 @@ internal fun NovelWorkspace(
     val pageCurrent by rememberUpdatedState(pageActive)
     val canNavigate by rememberUpdatedState(pageActive && resumed)
     fun ownsReaderPosition() = opened?.session?.mayContinue(services.library.state.value) == true
-    val launchAdjacent: (NovelChapterTurn) -> Unit = { proposed ->
+    fun readerSourceCurrent() = offlineReader ||
+        requestedVisit === visit && requestedAccount == accountGeneration(readingTarget?.book?.sourceId)
+    val launchAdjacent: (NovelChapterTurn) -> Boolean = { proposed ->
         if (canNavigate && reading === readingTarget && currentVisit === visit && ownsReaderPosition() && readerWindow.isWindowFocused &&
-            !dialogOpen && pendingTurn == null && currentDirectory === proposed.directory) pendingTurn = proposed
+            !dialogOpen && pendingTurn == null && currentDirectory === proposed.directory && ownsBookVisit() && readerSourceCurrent()) {
+            pendingTurn = proposed
+            true
+        } else {
+            if (proposed.choice == null && canNavigate && reading === readingTarget && !dialogOpen && !readerSourceCurrent())
+                showPlatformMessage(browseContext, "账号或线路已变化，请返回目录后重新打开。")
+            false
+        }
     }
+    val currentLaunch by rememberUpdatedState(launchAdjacent)
     val turn = pendingTurn
     fun installTurn(request: NovelChapterTurn, landing: NovelTurnLanding, restart: Boolean) {
         if (pendingTurn !== request || reading !== readingTarget || !ownsBookVisit() ||
@@ -1452,10 +1463,10 @@ internal fun NovelWorkspace(
         pendingTurn = null
         val next = landing.next
         val ready = next.opened ?: return
-        if (!ownsReaderPosition() || currentDirectory !== request.directory ||
+        if (!readerSourceCurrent() || !ownsReaderPosition() || currentDirectory !== request.directory ||
             !ready.session.committed.unchanged(services.currentBaseline(ready.session.location)) ||
             ready.session.issue.value != null ||
-            next.archive?.let { file -> file.downloadKey in services.downloads.value ||
+            (request.choice?.archive ?: next.archive)?.let { file -> file.downloadKey in services.downloads.value ||
                 services.library.state.value.downloads.none { it === file } } == true) {
             problem = "目录、下载或阅读位置已变化，请重新选择。"
             return
@@ -1469,13 +1480,15 @@ internal fun NovelWorkspace(
         }
     }
     val turnFocused = turn != null && readerWindow.isWindowFocused
-    LaunchedEffect(readingTarget, turn, pageActive, resumed, turnFocused, readingDirectory) {
+    LaunchedEffect(readingTarget, turn, pageActive, resumed, turnFocused, readingDirectory, sameReaderOwner) {
         val target = readingTarget ?: return@LaunchedEffect
         if (turn == null) return@LaunchedEffect
-        if (!pageActive || !ownsReaderPosition() || turn.directory !== readingDirectory) {
+        if (!pageActive || !readerSourceCurrent() || !ownsReaderPosition() || turn.directory !== readingDirectory) {
             pendingTurn = null
-            if (pageActive && turn.directory !== readingDirectory && resumed)
-                problem = "目录或离线章节已变化，已保留本章，请重新选择。"
+            if (pageActive && resumed) {
+                if (!readerSourceCurrent()) problem = "账号或线路已变化，请返回目录后重新打开。"
+                else if (turn.directory !== readingDirectory) problem = "目录或离线章节已变化，已保留本章，请重新选择。"
+            }
             return@LaunchedEffect
         }
         // A review owns its own window. Losing focus during loading instead withdraws the request.
@@ -1487,11 +1500,17 @@ internal fun NovelWorkspace(
         val directory = turn.directory
         var nextVolume = target.volumeId
         var fetched: NovelTurnDirectory? = null
-        fun ownsTurn() = reading === target && pendingTurn === turn && ownsBookVisit() && ownsReaderPosition() &&
+        fun ownsTurn() = reading === target && pendingTurn === turn && ownsBookVisit() && readerSourceCurrent() && ownsReaderPosition() &&
             currentDirectory === directory && canNavigate && readerWindow.isWindowFocused
         var expectedChapter = turn.retryChapter
         var expectedPoint = turn.displayed
         val result = novelReadResult {
+            val chosen = turn.choice
+            if (chosen != null) check(!turn.listen && chosen.blocked == null &&
+                chosen.index == directory.chapterIndex + turn.direction &&
+                directory.chapters.getOrNull(chosen.index) === chosen.chapter) {
+                "目录已变化，请重新选择。"
+            }
             val chapter = directory.chapters.getOrNull(directory.chapterIndex + turn.direction) ?: run {
                 val neighbor = directory.volumes[directory.volumeIndex + turn.direction]
                 nextVolume = neighbor.id
@@ -1527,11 +1546,22 @@ internal fun NovelWorkspace(
             }
             check(!directory.offline || archive != null) { "离线版本已变化，请在目录中重新选择。" }
             val baseline = services.currentBaseline(location)
-            check(!turn.known || baseline.chapter == turn.displayed) { "目标章节进度已变化，请重新选择。" }
+            check((!turn.known || baseline.chapter == turn.displayed) &&
+                (chosen == null || services.library.state.value.positionRevisions.chapters[location] == chosen.revision)) {
+                "目标章节进度已变化，请重新选择。"
+            }
             expectedChapter = chapter
             expectedPoint = baseline.chapter
             val entry = NovelEntry(observed = baseline)
-            val ready = loadChapter(target.book, nextVolume, chapter, entry, archive)
+            // A picker entry advertised as downloaded is a choice of that exact
+            // copy. Losing it must not silently retry online or change catalogue mode.
+            val selectedFile = chosen?.archive
+            if (selectedFile != null) check(selectedFile.location == location &&
+                selectedFile.chapter.locator == chapter.locator && selectedFile.book.sameReadingEdition(target.book) &&
+                selectedFile.downloadKey !in services.downloads.value && (archive == null || selectedFile === archive)) {
+                "所选离线副本已变化，请重新选择。"
+            }
+            val ready = loadChapter(target.book, nextVolume, chapter, entry, selectedFile ?: archive)
             val next = NovelReadingTarget(target.book, nextVolume, chapter, entry, target.origin,
                 ready, archive, listen = turn.listen)
             NovelTurnLanding(next, fetched)
@@ -1564,12 +1594,12 @@ internal fun NovelWorkspace(
                 (network || checkAccount || retryAt != null || it is NovelReadInterrupted)) {
                 // Retrying the read is not permission to restart narration.
                 val retry = NovelChapterTurn(directory, turn.direction, false, expectedPoint,
-                    turn.known || expectedChapter != null, fetched, expectedChapter)
-                turnFailure = NovelTurnFailure(retry, it.novelReadMessage("相邻章节加载失败"), network, retryAt, checkAccount)
+                    turn.known || expectedChapter != null, fetched, expectedChapter, turn.choice)
+                turnFailure = NovelTurnFailure(retry, it.novelReadMessage("章节加载失败"), network, retryAt, checkAccount)
             } else {
                 problem = if (target.book.sourceId == services.local.id)
-                    "相邻章节暂时无法打开。已保留当前页面，可在作品目录选择原件恢复。"
-                else it.novelReadMessage("相邻章节加载失败")
+                    "目标章节暂时无法打开。已保留当前页面，可在作品目录选择原件恢复。"
+                else it.novelReadMessage("章节加载失败")
             }
         }
     }
@@ -1687,8 +1717,21 @@ internal fun NovelWorkspace(
                 NovelWorkStatus(target.chapter.title, opened.warning,
                     onBack = ::goBack, onRetry = { restartChapter = true }, actionLabel = "从本章开头读")
             } else {
-                val previous = chapterAction(services, target, readingDirectory, -1, launchAdjacent)
-                val next = chapterAction(services, target, readingDirectory, 1, launchAdjacent)
+                val readableDirectory = readingDirectory.takeIf { sameReaderOwner || offlineReader }
+                val previous = chapterAction(services, target, readableDirectory, -1, launchAdjacent)
+                val next = chapterAction(services, target, readableDirectory, 1, launchAdjacent)
+                val choices = readableDirectory?.let { directory ->
+                    remember(target, directory) {
+                        val name = directory.volumes[directory.volumeIndex].title
+                        NovelReaderChapters(name, directory.chapterIndex, directory.offline, target.book,
+                            target.volumeId, directory.chapters, services::readingSnapshot) { choice ->
+                            val delta = choice.index - directory.chapterIndex
+                            delta != 0 && choice.blocked == null &&
+                                directory.chapters.getOrNull(choice.index) === choice.chapter &&
+                                currentLaunch(NovelChapterTurn(directory, delta, false, choice.point, true, choice = choice))
+                        }
+                    }
+                }
                 val trackingState by tracking.state.collectAsState()
                 val canComplete = remember(trackingState, target.book.key, target.volumeId, target.chapter.id) {
                     tracking.canAutoCompleteChapter(target.book.key, target.volumeId, target.chapter.id)
@@ -1785,6 +1828,7 @@ internal fun NovelWorkspace(
                         bookBack = it
                     },
                     onPrevious = previous, onNext = next,
+                    chapters = choices, loadingChoice = turn?.choice?.chapter?.title,
                     startListening = { target.takeListeningIntent() && ownsChapter() && ownsReaderPosition() },
                     loadingChapterDirection = turn?.direction ?: 0,
                     offlineDirectory = readingDirectory?.offline == true,
@@ -1815,7 +1859,7 @@ internal fun NovelWorkspace(
                 val failed = turnFailure
                 if (failed != null && pageActive) {
                     val retry = failed.retry
-                    val nextLabel = if (retry.direction > 0) "下一章" else "上一章"
+                    val nextLabel = if (retry.choice != null) "所选章节" else if (retry.direction > 0) "下一章" else "上一章"
                     val same = readingDirectory === retry.directory
                     val stay: () -> Unit = { if (turnFailure === failed) turnFailure = null }
                     Surface(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(screenFitContentInsets())

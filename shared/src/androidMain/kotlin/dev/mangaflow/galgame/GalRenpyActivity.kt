@@ -228,8 +228,7 @@ class GalRenpyActivity : ComponentActivity() {
                     GalPanel(if (issue == null) "正在同步存档" else "退出前检查存档", ::continuePlaying,
                         dismissEnabled = issue != null, maximumWidth = 440.dp) {
                         if (issue == null) {
-                            LinearProgressIndicator(Modifier.fillMaxWidth())
-                            Text("正在确认本次写入和保护快照。")
+                            GalLoadingLine("正在确认本次写入和保护快照。")
                         } else {
                             Text(issue)
                             Text("直接退出可能丢失尚未写入的进度。", style = MaterialTheme.typography.bodySmall)

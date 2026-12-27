@@ -7466,6 +7466,36 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         snapshot.phase == AnimePlayerPhase.READY && !snapshot.ended && snapshot.error == null &&
             snapshot.hasVideoTracks != false && hasPlaybackOutput(snapshot)
 
+    /** A tap on the player's current episode is not a request to auto-select a
+     * fresh line. Only this live session can consume it; an error remains retryable. */
+    internal fun keepPlayerEpisode(episode: AnimeEpisode, selected: AnimeDownloadEntry?): Boolean {
+        val screen = mutableState.value
+        val detail = screen.detail ?: return false
+        if (detail.subject.id != episode.subjectId || detail.episodesById[episode.id] != episode ||
+            playbackPresentation.value != AnimePlaybackPresentation.FULL) return false
+        if (screen.resolving || screen.pendingPlayback != null) return screen.playbackTarget?.episode == episode
+        if (screen.playbackTarget != null || screen.selectedEpisodeId != episode.id) return false
+        val owner = active ?: return false
+        val engine = playerInstance ?: return false
+        val current = engine.state.value
+        // READY can precede the first frame. Reopening in this gap discards
+        // precisely the in-flight start the viewer is waiting for.
+        val starting = current.phase == AnimePlayerPhase.OPENING ||
+            current.phase == AnimePlayerPhase.READY && current.firstFrameRendered == false && current.hasVideoTracks != false
+        if (owner.episode.id != episode.id || owner.detail.subject.id != episode.subjectId ||
+            owner.libraryEpoch != screen.libraryRestoreEpoch || owner.libraryEpoch != library.state.value.restoreEpoch ||
+            !belongsTo(owner, current) || current.inPictureInPicture || current.error != null ||
+            !starting && !usableCurrentVideo(current)) return false
+        val local = owner.localMedia
+        if (local != null) {
+            val generation = selected?.completedGeneration ?: return false
+            if (selected.id != local.downloadId || !local.matchesManualOriginal(generation) ||
+                downloads.state.value.entries.none { it.id == selected.id && it.completedGeneration == generation }) return false
+        } else if (selected != null) return false
+        if (!current.playWhenReady && current.phase == AnimePlayerPhase.READY && !current.playbackSuppressed) engine.play()
+        return true
+    }
+
     private fun currentEpisodeVideo(subjectId: String, episodeId: String): ActivePlayback? {
         val owner = active?.takeIf { it.detail.subject.id == subjectId && it.episode.id == episodeId } ?: return null
         val current = playerInstance?.state?.value ?: return null

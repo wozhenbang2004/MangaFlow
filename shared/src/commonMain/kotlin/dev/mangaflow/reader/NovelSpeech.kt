@@ -83,6 +83,7 @@ internal class NovelSpeech(initialSpeed: Int) {
     private var endNarration: (() -> Unit)? = null
     private var request by mutableStateOf<NarrationRequest?>(null)
     private var position: NarrationRequest? = null
+    private var paused by mutableStateOf<NarrationRequest?>(null)
     private var priorUtterance: NovelSentence? = null
     private var steps by mutableStateOf<SentenceSteps?>(null)
     val hasPrevious get() = steps?.previous != null
@@ -91,7 +92,8 @@ internal class NovelSpeech(initialSpeed: Int) {
         private set
     val playing get() = request != null
     val rateLabel get() = when (speed) { 1 -> "1.25×"; 2 -> "1.5×"; -1 -> "0.8×"; else -> "1×" }
-    val action get() = if (playing) "暂停朗读" else "从当前位置朗读"
+    fun pausedAt(block: Int, revision: Int, offset: Int): Boolean = !playing &&
+        paused?.let { it.revision == revision && it.block == block && it.offset == offset } == true
     var sentence by mutableStateOf<NovelSentence?>(null)
         private set
     val highlighted get() = sentence?.block ?: -1
@@ -131,6 +133,8 @@ internal class NovelSpeech(initialSpeed: Int) {
 
     fun pause() {
         endNarration?.invoke()
+        // Never label an engine startup or an unconfirmed step as heard.
+        position?.let { paused = if (finishedAt == it.revision) null else it }
         request = null
         position = null
         sentence = null
@@ -219,7 +223,9 @@ internal class NovelSpeech(initialSpeed: Int) {
                     }
                 }
                 checkOwner()
-                finishedAt = revision
+                // An engine that reports only completion has never confirmed a
+                // cursor. Do not offer a next-chapter handoff from that state.
+                if (position != null) finishedAt = revision
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
@@ -238,9 +244,10 @@ internal class NovelSpeech(initialSpeed: Int) {
 private fun sentenceEnd(text: String, start: Int): Int {
     var end = start + minOf(180, text.length - start)
     for (i in start until end) {
-        if (text[i] in "。！？!?…\n" || (i - start >= 90 && text[i] in "，,；; ")) {
+        val period = text[i] == '.' && (i == text.lastIndex || text[i + 1].isWhitespace() || text[i + 1] in "”’\"")
+        if (period || text[i] in "。！？!?…\n" || (i - start >= 90 && text[i] in "，,；; ")) {
             end = i + 1
-            while (end < text.length && end - start < 180 && text[end] in "”’」』！？!?…") end++
+            while (end < text.length && end - start < 180 && text[end] in "”’\"」』！？!?…") end++
             break
         }
     }

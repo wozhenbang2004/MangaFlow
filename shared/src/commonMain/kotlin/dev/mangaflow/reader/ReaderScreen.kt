@@ -90,6 +90,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -1663,7 +1664,6 @@ fun ReaderScreen(
     ) { inspectorMounted ->
     val readerPaneWidth = readerWindow.width - (if (inspectorMounted) panelWidth else 0.dp)
     val wideReaderChrome = desktop && readerPaneWidth >= 790.dp * readerFontScale
-    val compactDesktop = desktop && readerPaneWidth < 520.dp * readerFontScale
     val cutout = WindowInsets.displayCutout
     Box(Modifier.fillMaxSize().then(keyboardModifier).then(mouseReveal).drawBehind {
         // A full page already paints its paper. Only gutters and the brief handoff expose this backing.
@@ -2073,11 +2073,21 @@ fun ReaderScreen(
             readerPaneWidth >= 330.dp * readerFontScale && readerWindow.height >= 350.dp
         val windowsCopyDock = windowsPlatform && manga.sourceId == "copy" && readerPaneWidth >= 360.dp * readerFontScale
         val windowsPrefetchWidth = (72.dp * readerFontScale).coerceAtMost(104.dp)
+        val headingInsets = readerStatusInsets().union(WindowInsets.displayCutout)
+            .union(WindowInsets.captionBar).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+        val direction = LocalLayoutDirection.current
+        val headingRoom = with(LocalDensity.current) {
+            readerPaneWidth - (headingInsets.getLeft(this, direction) + headingInsets.getRight(this, direction)).toDp()
+        }
+        val headingWidth = if (desktop) (headingRoom - 24.dp).coerceAtMost(readerDockWidth)
+            else headingRoom.coerceAtMost(MangaLayout.ListWidth) - 24.dp
+        val topStatus = statusPlacement == ReaderStatusPlacement.TOP
+        val headingPlan = readerHeadingLayout(headingWidth, desktop, readerFontScale, topStatus, fullscreen != null)
         val statusButton: @Composable (ReaderPrefetchTreatment) -> Unit = { treatment ->
             val bounds = when (treatment) {
                 ReaderPrefetchTreatment.COPY_TOUCH -> Modifier.width(64.dp * readerFontScale)
                 ReaderPrefetchTreatment.WINDOWS_DOCK -> Modifier.width(windowsPrefetchWidth)
-                ReaderPrefetchTreatment.STANDARD -> Modifier.widthIn(min = 48.dp, max = (68.dp * readerFontScale).coerceAtMost(100.dp))
+                ReaderPrefetchTreatment.STANDARD -> Modifier.width(headingPlan.prefetchWidth)
             }
             ReaderPrefetchButton(preparationTracker.state, enabled = readerToolsVisible && statusAvailable,
                 modifier = bounds.focusRequester(statusControlFocus), treatment = treatment) {
@@ -2095,16 +2105,12 @@ fun ReaderScreen(
         val openQuality: () -> Unit = { showEnhancement = true; controlsVisible = true }
         val repairActions = chapterRead == null && statusPlacement == ReaderStatusPlacement.HIDDEN &&
             repairState.replacements.containsKey(pageIndex)
-        // Compact Android already exposes the same spread setting in Reader Settings.
-        // Don't reserve an overflow slot for it; that slot can fit the chapter discussion.
-        val compactPhone = platformKind == PlatformKind.ANDROID && readerPaneWidth < 460.dp * readerFontScale
-        val moreReadingTools = compactPhone && repairActions
         ReaderToolPresence(toolsPresence, top = true, modifier = Modifier.align(Alignment.TopCenter)
             .onSizeChanged { topControlsHeightPx = it.height }) { interactive ->
             ReaderHeadingBar(desktop, readerBackdrop, interactive, titleInteraction, toolsInteraction, chromeContacts,
+                hasTools = topStatus || headingPlan.catalog || headingPlan.settings || headingPlan.quality,
                 modifier = (if (desktop) Modifier.onFocusChanged { topChromeFocused = it.hasFocus }.focusGroup() else Modifier)
-                    .windowInsetsPadding(dev.mangaflow.reader.readerStatusInsets().union(WindowInsets.displayCutout)
-                        .union(WindowInsets.captionBar).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    .windowInsetsPadding(headingInsets)
                     .then(if (desktop) Modifier.padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = readerDockWidth).fillMaxWidth()
                         else Modifier.widthIn(max = MangaLayout.ListWidth).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)),
                 identity = {
@@ -2117,7 +2123,7 @@ fun ReaderScreen(
                     } ?: currentSourceName?.takeIf { chapter.variants.size > 1 }
                     val context = listOfNotNull(
                         pageSource, manga.title, chapter.group.takeIf { hasMultipleGroups },
-                        clock.takeUnless { wideReaderChrome },
+                        clock.takeUnless { headingPlan.labels },
                     ).filter { it.isNotBlank() && it != headingText }.distinct().joinToString(" · ")
                     Column(Modifier.weight(1f, fill = !desktop)
                         .padding(start = if (desktop) 4.dp else 3.dp, end = if (desktop) 12.dp else 4.dp, top = 5.dp, bottom = 5.dp)) {
@@ -2129,23 +2135,17 @@ fun ReaderScreen(
                             color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 16.sp,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    if (wideReaderChrome && clock.isNotBlank()) Text(mangaNumberText(clock),
+                    if (headingPlan.labels && clock.isNotBlank()) Text(mangaNumberText(clock),
                         modifier = Modifier.padding(end = 12.dp), color = colors.onSurfaceVariant,
                         style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 }, tools = {
-                    if (!desktop && !compactPhone && canToggleSpread) {
+                    if (headingPlan.spread && canToggleSpread) {
                         TextButton(enabled = readerToolsVisible, onClick = toggleSpread, contentPadding = PaddingValues(horizontal = 8.dp)) {
                             Text(if (preferences.doublePage) "双页" else "单页", color = colors.onSurface, fontSize = 12.sp)
                         }
                     }
-                    if (!desktop && !compactPhone && repairActions) {
-                        ReaderIcon(Icons.Rounded.Refresh, "恢复本页原图", interactive = readerToolsVisible,
-                            onClick = { repairs.undo(pageIndex) })
-                        ReaderIcon(Icons.Rounded.Tune, "调整本页备用来源与对齐", interactive = readerToolsVisible,
-                            onClick = { openPageRepair(pageIndex) })
-                    }
-                    if (statusPlacement == ReaderStatusPlacement.TOP) statusButton(ReaderPrefetchTreatment.STANDARD)
-                    if (wideReaderChrome) {
+                    if (topStatus) statusButton(ReaderPrefetchTreatment.STANDARD)
+                    if (headingPlan.labels) {
                         TextButton(onClick = ::toggleReaderChapters, enabled = readerToolsVisible,
                             modifier = Modifier.clip(RoundedCornerShape(12.dp))
                                 .background(if (showChapters) colors.onSurface.copy(alpha = .065f) else Color.Transparent),
@@ -2155,24 +2155,24 @@ fun ReaderScreen(
                             Spacer(Modifier.width(5.dp))
                             Text("目录", color = colors.onSurface, style = MaterialTheme.typography.labelMedium)
                         }
-                    } else if (desktop) ReaderIcon(Icons.AutoMirrored.Outlined.MenuBook,
+                    } else if (headingPlan.catalog) ReaderIcon(Icons.AutoMirrored.Outlined.MenuBook,
                         if (showChapters) "收起章节目录" else "章节目录", interactive = readerToolsVisible,
-                        buttonSize = 42.dp, emphasis = if (showChapters) 1f else .82f, onClick = ::toggleReaderChapters)
-                    Box {
+                        buttonSize = 44.dp, emphasis = if (showChapters) 1f else .82f, onClick = ::toggleReaderChapters)
+                    if (headingPlan.quality) Box {
                         val signal = visibleEnhancementSignal(enhancementPolicy, enhancementState, pageIndex)
                         ReaderIcon(Icons.Rounded.AutoAwesome, "画质与性能，${signal.label}", interactive = readerToolsVisible,
-                            buttonSize = if (desktop) 42.dp else 48.dp,
+                            buttonSize = if (desktop) 44.dp else 48.dp,
                             emphasis = if (signal.showing || showEnhancement) 1f else .82f, onClick = openQuality)
                         EnhancementSignalMark(signal, Modifier.align(Alignment.TopEnd).padding(4.dp))
                     }
-                    if (!compactDesktop) ReaderIcon(Icons.Rounded.Tune, if (desktop) "阅读设置与快捷键" else "阅读设置",
+                    if (headingPlan.settings) ReaderIcon(Icons.Rounded.Tune, if (desktop) "阅读设置与快捷键" else "阅读设置",
                         interactive = readerToolsVisible, emphasis = if (showSettings) 1f else .82f,
-                        buttonSize = if (desktop) 42.dp else 48.dp,
+                        buttonSize = if (desktop) 44.dp else 48.dp,
                         onClick = ::toggleReaderSettings)
-                    if (!compactDesktop && fullscreen != null) ReaderIcon(
+                    if (headingPlan.fullscreen && fullscreen != null) ReaderIcon(
                         if (immersive) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
                         if (immersive) "退出全屏（Esc）" else "沉浸全屏（F11）",
-                        interactive = readerToolsVisible, buttonSize = if (desktop) 42.dp else 48.dp,
+                        interactive = readerToolsVisible, buttonSize = if (desktop) 44.dp else 48.dp,
                         onClick = { fullscreen.setActive(!immersive) },
                     )
                 })
@@ -2203,7 +2203,10 @@ fun ReaderScreen(
                             compactDock = copyDock, windowsDock = windowsCopyDock,
                             interactive = interactive && readerToolsVisible && statusAvailable && !sourceLoading)
                     }) else null
-                    if (copyDock) AndroidCopyReaderDockStatus(quality,
+                    // With original quality there is no receipt. Give its empty strip back
+                    // to the page and place the prefetch control beside the real ruler.
+                    val separateCopyStatus = copyDock && quality != null
+                    if (separateCopyStatus) AndroidCopyReaderDockStatus(quality,
                         if (statusPlacement == ReaderStatusPlacement.BOTTOM) ({ statusButton(ReaderPrefetchTreatment.COPY_TOUCH) }) else null)
                     else quality?.invoke()
                     ReaderDockGroups(desktop, Modifier, progress = {
@@ -2239,12 +2242,12 @@ fun ReaderScreen(
                                     if (desktop && !engaged) keyboardFocusRestore++
                                 },
                                 compactDock = copyDock, windowsAuxAfterCounter = windowsAuxAfterCounter,
-                                statusContent = if (!copyDock && statusPlacement == ReaderStatusPlacement.BOTTOM) ({ fixed ->
+                                statusContent = if (!separateCopyStatus && statusPlacement == ReaderStatusPlacement.BOTTOM) ({ fixed ->
                                     if (fixed) Row(verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Box(Modifier.width(1.dp).height(24.dp).background(colors.onSurface.copy(alpha = .12f)))
                                         statusButton(ReaderPrefetchTreatment.WINDOWS_DOCK)
-                                    } else statusButton(ReaderPrefetchTreatment.STANDARD)
+                                    } else statusButton(if (copyDock) ReaderPrefetchTreatment.COPY_TOUCH else ReaderPrefetchTreatment.STANDARD)
                                 }) else null,
                                 pageControls = { counter ->
                                     val mayTurn = readerToolsVisible && keyboardTurnOwned
@@ -2281,7 +2284,7 @@ fun ReaderScreen(
                                 },
                             )
                         }
-                        if (pages.isEmpty() && !copyDock && statusPlacement == ReaderStatusPlacement.BOTTOM) {
+                        if (pages.isEmpty() && !separateCopyStatus && statusPlacement == ReaderStatusPlacement.BOTTOM) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                 statusButton(if (windowsCopyDock) ReaderPrefetchTreatment.WINDOWS_DOCK else ReaderPrefetchTreatment.STANDARD)
                             }
@@ -2293,16 +2296,11 @@ fun ReaderScreen(
                             val buttonSlots = with(LocalDensity.current) {
                                 constraints.maxWidth / ReaderDockActionSize.roundToPx().coerceAtLeast(1)
                             }
-                            val reserveSecondarySlot = desktop || moreReadingTools || buttonSlots < 6 || canCorrectSpread ||
-                                returnLocation != null || (canChooseSource && pages.isEmpty())
-                            val finalSlots = if (reserveSecondarySlot) 2 else 1
-                            val chapterGroupSlots = if (desktop) 2 else 3
-                            val inlineChapterNavigation = buttonSlots >= chapterGroupSlots + finalSlots
-                            val inlineCatalog = !desktop && buttonSlots >= 1 + finalSlots
-                            val chapterSlots = if (inlineChapterNavigation) chapterGroupSlots else if (inlineCatalog) 1 else 0
-                            val extraSlots = (buttonSlots - chapterSlots - finalSlots).coerceIn(0, 2)
-                            val inlinePicture = extraSlots >= 1
-                            val inlineComments = extraSlots >= 2
+                            val dock = readerDockLayout(buttonSlots, desktop, localImport)
+                            val inlineChapterNavigation = dock.chapterPair
+                            val inlineCatalog = dock.catalog
+                            val inlinePicture = dock.picture
+                            val inlineComments = dock.comments
                             val pictureLabel = if (currentPictureCollected) "取消画面收藏"
                                 else if (currentSpread?.second != null) "收藏当前跨页" else "收藏当前画面"
                             val pictureIcon = if (currentPictureCollected) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder
@@ -2338,13 +2336,8 @@ fun ReaderScreen(
                                 activeDownload?.status == DownloadStatus.FAILED -> "重试下载"
                                 else -> "保存本章"
                             }
-                            val secondaryActions = desktop || moreReadingTools || !inlineChapterNavigation || (!inlineCatalog && !desktop) ||
-                                (!inlinePicture && currentSpread != null) ||
-                                (!inlineComments && pages.isNotEmpty() && commentsAvailable) ||
-                                (canChooseSource && pages.isEmpty()) || canCorrectSpread || returnLocation != null
-                            LaunchedEffect(secondaryActions) {
-                                if (!secondaryActions) showReaderActions = false
-                            }
+                            val canDownload = pages.isNotEmpty() && !downloaded && !localImport && !savingChapter &&
+                                readerToolsVisible && active && !leavingReader && !chapterChangeRequested && !sourceLoading
                             val saveChapter: () -> Unit = {
                                 if (downloading) activeDownload?.let { downloadStore.pause(it.id) }
                                 else if (!savingChapter) {
@@ -2375,7 +2368,7 @@ fun ReaderScreen(
                                     }
                                 }
                             }
-                            val usedSlots = chapterSlots + extraSlots + if (secondaryActions) 2 else 1
+                            val usedSlots = dock.slots
                             val catalogWidth = ReaderDockActionSize + 32.dp * readerFontScale
                             val labelCatalog = inlineCatalog && maxWidth >=
                                 ReaderDockActionSize * (usedSlots - 1).toFloat() + catalogWidth + 4.dp
@@ -2418,34 +2411,46 @@ fun ReaderScreen(
                                 }
                                 key(chapterId) {
                                     Box {
-                                        if (secondaryActions) ReaderIcon(Icons.Outlined.MoreHoriz, "其他阅读操作", interactive = readerToolsVisible,
+                                        ReaderIcon(Icons.Outlined.MoreHoriz, "其他阅读操作", interactive = readerToolsVisible,
                                             buttonSize = ReaderDockActionSize) { showReaderActions = !showReaderActions }
                                         CompactGlassPopover(
-                                            visible = secondaryActions && showReaderActions && readerToolsVisible && active && !leavingReader,
+                                            visible = showReaderActions && readerToolsVisible && active && !leavingReader,
                                             backdrop = readerBackdrop, aboveAnchor = true,
                                             sizeToContent = desktop, actionNavigation = desktop,
-                                            maximumWidth = if (desktop) 264.dp * readerFontScale.coerceAtMost(1.5f) else 264.dp,
+                                            maximumWidth = 264.dp * readerFontScale.coerceAtMost(1.5f),
                                             onDismiss = { showReaderActions = false },
                                             onPresenceChange = { readerActionsPresent = it },
                                         ) {
-                                            if (compactDesktop) {
-                                                CompactMenuAction(Icons.Rounded.Tune, "阅读设置与快捷键", enabled = showReaderActions) {
-                                                    showReaderActions = false
-                                                    toggleReaderSettings()
-                                                }
-                                                if (fullscreen != null) CompactMenuAction(
-                                                    if (immersive) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                                                    if (immersive) "退出全屏（Esc）" else "沉浸全屏（F11）", enabled = showReaderActions) {
-                                                    showReaderActions = false
-                                                    fullscreen.setActive(!immersive)
-                                                }
+                                            val previous = remember(showReaderActions) { returnLocation }
+                                            if (previous != null) CompactMenuAction(Icons.AutoMirrored.Rounded.Undo,
+                                                "返回第 ${previous.pageIndex + 1} 页", enabled = showReaderActions &&
+                                                    targetLocation == null && previous === returnLocation && canChangeChapter) {
+                                                showReaderActions = false
+                                                if (previous === returnLocation) returnToReadingPosition()
                                             }
-                                            if (desktop && canToggleSpread) CompactMenuAction(Icons.AutoMirrored.Outlined.MenuBook,
+                                            CompactMenuAction(Icons.Outlined.Search, "定位书页",
+                                                enabled = showReaderActions && canChangeChapter && pages.isNotEmpty() && !sourceLoading) {
+                                                showReaderActions = false
+                                                openPageNavigator()
+                                            }
+                                            if (!headingPlan.settings) CompactMenuAction(Icons.Rounded.Tune,
+                                                if (desktop) "阅读设置与快捷键" else "阅读设置", enabled = showReaderActions) {
+                                                showReaderActions = false
+                                                toggleReaderSettings()
+                                            }
+                                            if (!headingPlan.fullscreen && fullscreen != null) CompactMenuAction(
+                                                if (immersive) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                                                if (immersive) "退出全屏（Esc）" else "沉浸全屏（F11）", enabled = showReaderActions) {
+                                                showReaderActions = false
+                                                fullscreen.setActive(!immersive)
+                                            }
+                                            if (!headingPlan.spread && canToggleSpread) CompactMenuAction(Icons.AutoMirrored.Outlined.MenuBook,
                                                 if (preferences.doublePage) "切换到单页" else "切换到双页", enabled = showReaderActions) {
                                                 showReaderActions = false
                                                 toggleSpread()
                                             }
-                                            if (desktop) CompactMenuAction(Icons.Rounded.AutoAwesome, "画质与性能", enabled = showReaderActions) {
+                                            if (!headingPlan.quality) CompactMenuAction(Icons.Rounded.AutoAwesome, "画质与性能",
+                                                enabled = showReaderActions) {
                                                 showReaderActions = false
                                                 openQuality()
                                             }
@@ -2456,7 +2461,7 @@ fun ReaderScreen(
                                                     openPrevious()
                                                 }
                                             }
-                                            if (!inlineCatalog && !desktop) CompactMenuAction(Icons.AutoMirrored.Outlined.MenuBook, "章节目录",
+                                            if (!inlineCatalog && !headingPlan.catalog) CompactMenuAction(Icons.AutoMirrored.Outlined.MenuBook, "章节目录",
                                                 enabled = showReaderActions) {
                                                 showReaderActions = false
                                                 toggleReaderChapters()
@@ -2473,7 +2478,7 @@ fun ReaderScreen(
                                                 showReaderActions = false
                                                 toggleCurrentPicture()
                                             }
-                                            if (!inlineComments && (!desktop || pages.isNotEmpty() && commentsAvailable)) {
+                                            if (!inlineComments && !localImport && commentsAvailable) {
                                                 Box(discussionButton.modifier) {
                                                     CompactMenuAction(Icons.Outlined.Forum, commentsLabel,
                                                         enabled = showReaderActions && pages.isNotEmpty() && commentsAvailable) {
@@ -2497,7 +2502,7 @@ fun ReaderScreen(
                                                     showSpreadAdjustment = true
                                                 }
                                             }
-                                            if ((desktop || compactPhone) && repairActions) {
+                                            if (repairActions) {
                                                 CompactMenuAction(Icons.Rounded.Refresh, "恢复本页原图", enabled = showReaderActions) {
                                                     showReaderActions = false
                                                     repairs.undo(pageIndex)
@@ -2507,20 +2512,20 @@ fun ReaderScreen(
                                                     openPageRepair(pageIndex)
                                                 }
                                             }
-                                            if (returnLocation != null) {
-                                                CompactMenuAction(Icons.AutoMirrored.Rounded.Undo, "返回刚才的位置", enabled = showReaderActions) {
-                                                    showReaderActions = false
-                                                    returnToReadingPosition()
-                                                }
+                                            if (!dock.download && !localImport) CompactMenuAction(
+                                                if (downloading) Icons.Rounded.Pause else Icons.Rounded.Download,
+                                                downloadLabel, enabled = showReaderActions && canDownload) {
+                                                showReaderActions = false
+                                                saveChapter()
                                             }
                                         }
                                     }
                                 }
-                                ReaderDownloadAction(
+                                if (dock.download) ReaderDownloadAction(
                                     chapterId = chapterId, entry = activeDownload, submitting = savingChapter,
                                     label = downloadLabel,
-                                    enabled = pages.isNotEmpty() && !downloaded && !localImport && !savingChapter,
-                                    interactive = readerToolsVisible && active && !leavingReader,
+                                    enabled = canDownload,
+                                    interactive = interactive,
                                     onClick = saveChapter,
                                 )
                             }
@@ -6008,6 +6013,76 @@ private data class ReaderReturnLocation(val pageIndex: Int, val scrollOffset: In
         (scrollOffset.toDouble() * width / viewportWidth).roundToInt().coerceAtLeast(0) else scrollOffset.coerceAtLeast(0)
 }
 
+private enum class PageNavigatorTool { GRID, LOCATE, INFO }
+
+/** Keep the input at the same slot when the IME or a split window shortens the sheet. */
+@Composable
+private fun ReaderPageNavigatorFrame(
+    visible: Boolean, embedded: Boolean, desktop: Boolean, focusRequest: Int, pageCount: Int, currentPage: Int,
+    pageInformation: @Composable () -> Unit, onDismiss: () -> Unit,
+    content: @Composable ColumnScope.(showInput: Boolean, showFilters: Boolean, locating: () -> Unit, browsing: () -> Unit) -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val short = maxHeight < 346.dp * scale || maxWidth < 228.dp * scale
+        val tiny = maxWidth < 238.dp * scale
+        val focus = LocalFocusManager.current
+        val keyboard = LocalSoftwareKeyboardController.current
+        var tool by remember(visible, focusRequest) {
+            mutableStateOf(if (desktop && short) PageNavigatorTool.LOCATE else PageNavigatorTool.GRID)
+        }
+        fun browse() {
+            if (short) {
+                focus.clearFocus()
+                keyboard?.hide()
+            }
+            tool = PageNavigatorTool.GRID
+        }
+        val entering = tool == PageNavigatorTool.LOCATE && pageCount > 0
+        val inspecting = short && tool == PageNavigatorTool.INFO
+        Column(Modifier.fillMaxWidth()) {
+            if (short) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = {
+                        if (inspecting) browse() else {
+                            focus.clearFocus()
+                            keyboard?.hide()
+                            tool = PageNavigatorTool.INFO
+                        }
+                    }, modifier = Modifier.weight(1f).heightIn(min = 48.dp).semantics {
+                        heading()
+                        contentDescription = if (inspecting) "收起图像尺寸" else "查看当前书页尺寸"
+                    }, enabled = visible && pageCount > 0, contentPadding = PaddingValues(horizontal = 2.dp)) {
+                        Text(mangaNumberText(if (inspecting) "收起尺寸" else if (pageCount == 0) "书页"
+                            else "${currentPage + 1} / $pageCount"),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"))
+                    }
+                    if (tiny) ReaderIcon(if (entering) Icons.AutoMirrored.Outlined.MenuBook else Icons.Outlined.Search,
+                        if (entering) "浏览书页" else "定位书页", enabled = visible && pageCount > 0) {
+                        if (entering) browse() else tool = PageNavigatorTool.LOCATE
+                    } else TextButton(onClick = {
+                        if (entering) browse() else tool = PageNavigatorTool.LOCATE
+                    }, enabled = visible && pageCount > 0, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(if (entering) "浏览" else "跳页", maxLines = 1)
+                    }
+                    if (!embedded) ReaderIcon(Icons.Rounded.Close, "关闭页导航", interactive = visible, onClick = onDismiss)
+                }
+                if (inspecting) pageInformation()
+            } else if (embedded) Spacer(Modifier.height(10.dp))
+            else Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(if (desktop) "书页" else "页导航", Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Box(Modifier.weight(1f).padding(top = 8.dp)) { pageInformation() }
+                ReaderIcon(Icons.Rounded.Close, "关闭页导航", interactive = visible, onClick = onDismiss)
+            }
+            if (!short && embedded) pageInformation()
+            content(!short || entering, !short || !entering && !inspecting, { tool = PageNavigatorTool.LOCATE }, ::browse)
+        }
+    }
+}
+
 @Composable
 private fun ReaderPageNavigatorDialog(
     visible: Boolean,
@@ -6037,16 +6112,10 @@ private fun ReaderPageNavigatorDialog(
                 .heightIn(max = LocalMangaWindow.current.panelHeight),
             backdrop, dialogWindow = !embedded,
         ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
-                if (embedded) Spacer(Modifier.height(10.dp))
-                else Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(if (desktop) "书页" else "页导航", Modifier.semantics { heading() },
-                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Box(Modifier.weight(1f).padding(top = 8.dp)) { pageInformation() }
-                    ReaderIcon(Icons.Rounded.Close, "关闭页导航", interactive = visible, onClick = onDismiss)
-                }
-                val currentIndex = currentPage.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
+            val currentIndex = currentPage.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
+            ReaderPageNavigatorFrame(visible, embedded, desktop, focusRequest, pages.size, currentIndex,
+                pageInformation, onDismiss) { showInput, showFilters, locating, browsing ->
+                var address by remember(visible, sourceId, resolvePage) { mutableStateOf("") }
                 val collectedPages = remember(collectedPictures) {
                     collectedPictures.mapNotNullTo(mutableSetOf()) { if (it.second == null) it.first else null }
                 }
@@ -6064,7 +6133,7 @@ private fun ReaderPageNavigatorDialog(
                     if (collectedPages.isEmpty() && spreadPages.isEmpty()) emptyList()
                     else pages.filter { it.index in collectedPages || it.index in spreadPages }
                 }
-                var favoritesOnly by remember(resolvePage, visible, favorites.isEmpty()) { mutableStateOf(false) }
+                var favoritesOnly by remember(resolvePage, visible) { mutableStateOf(false) }
                 val shownPages = if (favoritesOnly) favorites else pages
                 val allGrid = rememberLazyGridState(initialFirstVisibleItemIndex = currentIndex)
                 val favoriteGrid = rememberLazyGridState()
@@ -6096,28 +6165,37 @@ private fun ReaderPageNavigatorDialog(
                 }
                 fun locatePage(index: Int, emphasize: Boolean = false) {
                     if (!visible || index !in pages.indices) return
-                    favoritesOnly = false
-                    val layout = allGrid.layoutInfo
-                    val item = layout.visibleItemsInfo.firstOrNull { it.index == index && it.key == pages[index].index }
-                    if (allGrid.isScrollInProgress || item == null ||
+                    val targetKey = pages[index].index
+                    // A numeric preview inside the saved set should stay in that set.
+                    val savedSlot = if (favoritesOnly) favorites.indexOfFirst { it.index == targetKey } else -1
+                    val withinSaved = savedSlot >= 0
+                    favoritesOnly = withinSaved
+                    val owner = if (withinSaved) favoriteGrid else allGrid
+                    val slot = if (withinSaved) savedSlot else index
+                    val layout = owner.layoutInfo
+                    val item = layout.visibleItemsInfo.firstOrNull { it.index == slot && it.key == targetKey }
+                    if (owner.isScrollInProgress || item == null ||
                         item.offset.y < layout.viewportStartOffset || item.offset.y + item.size.height > layout.viewportEndOffset) {
-                        allGrid.requestScrollToItem(index)
+                        owner.requestScrollToItem(slot)
                     }
-                    if (emphasize) focusTarget = index to Any()
+                    if (emphasize) focusTarget = targetKey to Any()
                 }
                 LaunchedEffect(visible, focusRequest, sourceId, pages.isNotEmpty()) {
                     if (visible && pages.isNotEmpty()) locatePage(currentIndex)
                 }
                 val jumpControl: @Composable () -> Unit = {
-                    if (pages.isNotEmpty()) ReaderPageJump(visible, desktop, focusRequest, currentIndex, pages.size,
+                    if (showInput && pages.isNotEmpty()) ReaderPageJump(visible, desktop, focusRequest, currentIndex, pages.size,
+                        input = address, onInput = { address = it }, onFocus = locating,
                         onJump = { destination ->
                             onSelect(destination, true)
-                            if (embedded) locatePage(destination)
-                        }, onLocate = { locatePage(it, emphasize = true) })
+                            if (embedded) {
+                                browsing()
+                                locatePage(destination)
+                            }
+                        }, onLocate = { browsing(); locatePage(it, emphasize = true) })
                 }
                 if (desktop) jumpControl()
-                if (embedded) pageInformation()
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                if (showFilters) BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val iconOnly = maxWidth < 246.dp * LocalDensity.current.fontScale
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         FittedChoiceTabs(selected = if (numbersOnly) 1 else 0,
@@ -6135,7 +6213,7 @@ private fun ReaderPageNavigatorDialog(
                                 }
                             })
 
-                        if (favorites.isNotEmpty()) TextButton(
+                        if (favoritesOnly || favorites.isNotEmpty()) TextButton(
                             enabled = visible, onClick = { focusTarget = null; favoritesOnly = !favoritesOnly },
                             modifier = Modifier.heightIn(min = 48.dp).semantics {
                                 contentDescription = if (favoritesOnly) "显示本章全部书页" else "只看本章收藏的 ${favorites.size} 页"
@@ -6149,7 +6227,12 @@ private fun ReaderPageNavigatorDialog(
                     }
                 }
                 Box(Modifier.fillMaxWidth().weight(1f, fill = embedded)) {
-                    LazyVerticalGrid(
+                    if (favoritesOnly && shownPages.isEmpty()) {
+                        TextButton(onClick = { favoritesOnly = false }, enabled = visible,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
+                            Text("本章暂无收藏，查看全部书页")
+                        }
+                    } else LazyVerticalGrid(
                         state = grid,
                         columns = GridCells.Adaptive((when {
                             numbersOnly -> 52.dp
@@ -6236,11 +6319,11 @@ private fun ReaderPageNavigatorDialog(
                             }
                         }
                     }
-                    if (desktop) Box(Modifier.matchParentSize()) {
+                    if (desktop && shownPages.isNotEmpty()) Box(Modifier.matchParentSize()) {
                         DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
                     }
                 }
-                if (platformKind == PlatformKind.ANDROID) jumpControl()
+                if (!desktop) jumpControl()
             }
         }
     }
@@ -6403,9 +6486,9 @@ internal data class ReaderJumpPress(val key: Key, val text: String, val destinat
 @Composable
 private fun ReaderPageJump(
     visible: Boolean, desktop: Boolean, focusRequest: Int, currentIndex: Int, pageCount: Int,
+    input: String, onInput: (String) -> Unit, onFocus: () -> Unit,
     onJump: (Int) -> Unit, onLocate: (Int) -> Unit,
 ) {
-    var input by remember(visible) { mutableStateOf("") }
     val destination = remember(input, pageCount) { readerJumpIndex(input, pageCount) }
     val numberFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -6418,7 +6501,7 @@ private fun ReaderPageJump(
     }
     val go: () -> Unit = {
         if (visible && destination != null) {
-            input = ""
+            onInput("")
             if (!desktop) keyboard?.hide()
             onJump(destination)
         }
@@ -6443,8 +6526,8 @@ private fun ReaderPageJump(
     // Retain the editing session when a narrow inspector or large text moves the actions below it.
     Layout(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), content = {
         // Preserve one over-limit character so a long paste cannot turn into a valid prefix.
-        MangaFormField(value = input, onValueChange = { input = it.trim().take(ReaderPageInputLimit + 1) },
-            modifier = Modifier.focusRequester(numberFocus).then(enter), enabled = visible, singleLine = true, isError = invalid,
+        MangaFormField(value = input, onValueChange = { onInput(it.trim().take(ReaderPageInputLimit + 1)) },
+            modifier = Modifier.focusRequester(numberFocus).onFocusChanged { if (it.isFocused) onFocus() }.then(enter), enabled = visible, singleLine = true, isError = invalid,
             label = { Text(when {
                 invalid -> "页码 1–$pageCount 或 0–100%"
                 destination != null -> "跳到第 ${destination + 1} 页"
@@ -6458,7 +6541,7 @@ private fun ReaderPageJump(
                 // Number keyboards may omit %. Keep the numeric keypad and offer the suffix here.
                 val percent = input.endsWith('%') || input.endsWith('％')
                 val label = if (percent) "改用页码" else "按百分比定位"
-                TextButton(onClick = { input = if (percent) input.dropLast(1).trimEnd() else "$input%" },
+                TextButton(onClick = { onInput(if (percent) input.dropLast(1).trimEnd() else "$input%") },
                     enabled = visible && (percent || input.toIntOrNull()?.let { it in 0..100 } == true),
                     modifier = Modifier.size(48.dp).semantics { contentDescription = label },
                     contentPadding = PaddingValues(0.dp)) { Text(if (percent) "页" else "%") }
@@ -6692,7 +6775,9 @@ private fun ReaderProgressSlider(
     var cancelRevision by remember { mutableIntStateOf(0) }
     // A disabled slider loses ownership even if a second focus change arrives
     // before the platform delivers the release from the first gesture.
-    val interactions = remember(cancelRevision, enabled) { MutableInteractionSource() }
+    val revision = cancelRevision
+    var seekWidth by remember { mutableIntStateOf(0) }
+    val interactions = remember(revision, enabled, pages.size, rightToLeft) { MutableInteractionSource() }
     val pressed by interactions.collectIsPressedAsState()
     val dragged by interactions.collectIsDraggedAsState()
     val interactionChanged by rememberUpdatedState(onInteractionChanged)
@@ -6789,9 +6874,26 @@ private fun ReaderProgressSlider(
             if (desktop) DesktopIconTooltip("定位书页", counterInteraction, enabled && pageCount > 0)
         }
     }
-    // Keep the native slider mounted when only the window changes across the compact threshold.
+    val showPageInfo = maxWidth >= 280.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
     Column {
-        ReaderProgressLane(leading = {
+        if (pageCount == 1) {
+            // There is no destination to scrub to. Keep the details and source actions.
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                sourceContent?.invoke()
+                TextButton(onClick = onOpenNavigator, enabled = enabled,
+                    modifier = Modifier.weight(1f).heightIn(min = ReaderDockActionSize)
+                        .semantics { contentDescription = "本章仅一页，查看书页信息" },
+                    contentPadding = PaddingValues(horizontal = 4.dp)) {
+                    Text("1 / 1", color = colors.onSurface, style = pageStyle, maxLines = 1)
+                    if (showPageInfo) {
+                        Spacer(Modifier.width(10.dp))
+                        Text("书页信息", style = MaterialTheme.typography.labelMedium, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                statusContent?.invoke(showWindowsAux)
+            }
+        } else ReaderProgressLane(leading = {
             if (desktop) pageControls(counter) else if (compactDock) counter() else sourceContent?.invoke()
         }, trailing = {
             if (desktop || compactDock) sourceContent?.invoke() else counter()
@@ -6799,9 +6901,9 @@ private fun ReaderProgressSlider(
         }) {
             key(interactions) { ReaderSeekBar(
                 value = shown,
-                onValueChange = { if (enabled) preview = it },
+                onValueChange = { if (enabled && revision == cancelRevision) preview = it },
                 onValueChangeFinished = {
-                    preview?.let {
+                    preview?.takeIf { revision == cancelRevision }?.let {
                         val destination = it.roundToInt().coerceIn(0, lastPage)
                         val changed = if (pendingPage != null) destination != pendingPage
                             else destination != pageIndex && currentSpread?.contains(destination) != true
@@ -6813,7 +6915,16 @@ private fun ReaderProgressSlider(
                     preview = null
                 },
                 valueRange = 0f..lastPage.coerceAtLeast(1).toFloat(),
-                modifier = Modifier.fillMaxWidth().padding(start = if (compactDock) 8.dp else if (desktop) 6.dp else 0.dp, end = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = if (compactDock) 8.dp else if (desktop) 6.dp else 0.dp, end = 4.dp)
+                    .onSizeChanged { size ->
+                        if (seekWidth != 0 && seekWidth != size.width && revision == cancelRevision &&
+                            (preview != null || pressed || dragged)) {
+                            // The pointer started on the old lane. Discard its release.
+                            preview = null
+                            cancelRevision++
+                        }
+                        seekWidth = size.width
+                    },
                 enabled = enabled && pageCount > 1,
                 interactions = interactions,
                 pageCount = pageCount,
@@ -6827,7 +6938,6 @@ private fun ReaderProgressSlider(
                 },
             ) }
         }
-        if (compactDock) AndroidCopyReaderDockDivider()
     }
 }
 

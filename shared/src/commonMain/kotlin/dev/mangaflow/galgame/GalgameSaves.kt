@@ -22,6 +22,8 @@ internal class GalRunningSession(
     val display: (@Composable (title: String, onRelease: () -> Unit) -> Unit)? = null,
 ) {
     val openedAt = wallTimeMillis()
+    // A new process for the same library entry must acquire its own presentation.
+    val windowToken = Any()
     var finishing by mutableStateOf(false)
     // Accessed under the library's accounting mutex. A sample first moves into the
     // retryable batch, then the batch is removed only after a successful library commit.
