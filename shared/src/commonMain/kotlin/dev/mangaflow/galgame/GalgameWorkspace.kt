@@ -832,12 +832,10 @@ internal fun GalgameWorkspace(
                 ensureActive()
                 when (result.status) {
                     GalLaunchStatus.STARTED -> {
-                        if (route != GalRunner.WINDOWS) save { library.noteOpened(game.id) }
                         if (target.preferEmbeddedWindow && result.session?.display != null) playingId = game.id
                         else notify(result.message)
                     }
                     GalLaunchStatus.OPENING, GalLaunchStatus.HANDED_OFF -> {
-                        save { library.noteLaunchRequest(game.id, route) }
                         lastLaunchedId = game.id
                         notify(result.message)
                     }
@@ -1767,16 +1765,23 @@ internal fun GalgameWorkspace(
     }
 
     if (libraryToolsOpen && !downloadQueueOpen && visit == null) {
+        // The management and explicit backup tools can include private rows. Never let
+        // that selection broaden the scope of a chart, ranking, or lifetime total.
+        val statsRows = remember(filtered, hiddenSources, touchGalConfigured, accountRevision, workspaceActive) {
+            if (!workspaceActive) emptyList() else filtered.filter { it.todayVisible(hiddenSources, touchGalConfigured) }
+        }
         GalLibraryTools(library, libraryFilter, view, recentScope, { recentScopeName = it.name },
-            filtered, { libraryFilter = it }, enabled = library.loaded && localResults != null && !library.unreadable && !working,
+            filtered, statsRows, { libraryFilter = it }, enabled = library.loaded && localResults != null && !library.unreadable && !working,
             onDismiss = { libraryToolsOpen = false }, onDownloads = { downloadQueueOpen = true },
             onStorage = {
                 libraryToolsOpen = false
                 rootNavigation.requestStorage()
             },
-            onManage = { game ->
+            onManage = { game, fromStats ->
                 // Never follow a title or a sibling edition into another record.
                 if (libraryToolsOpen && workspaceActive && !working && editor == null && detailHistory.isEmpty() &&
+                    (!fromStats || accountRevision === touchGalSessionChanges.value &&
+                        game.todayVisible(hiddenSources, touchGalConfigured && touchGalAccessCurrent(accountRevision))) &&
                     !downloadQueueOpen && game.id in currentDisplay && currentRecords[game.id] == game &&
                     library.items.orEmpty().any { it == game }) {
                     libraryToolsOpen = false
@@ -1982,7 +1987,7 @@ internal fun GalgameWorkspace(
                                 return@launch
                             }
                             if (existing != null && !library.canChangeLaunchTarget(existing, game)) {
-                                notify("请先退出游戏并等待存档处理完成，再修改启动位置或方式。")
+                                notify("请先退出游戏，完成存档和游玩记录写入，再修改启动位置或方式。")
                                 return@launch
                             }
                             val folder = game.folderUri
@@ -2574,21 +2579,26 @@ internal fun GalLastHostDetails(game: GalGame, library: GalGameLibrary) {
         }) { Text(if (retrying) "正在核对…" else "重试同步游玩记录") }
     }
     if (unreadable || !resolved) return
-    val last = receipt
+    val sample = receipt
+    val last = remember(game, sample) { sample?.takeIf(game::matchesHostEntry) }
     val route = game.requestedRunner
-    val recent = last?.closedAt ?: last?.firstFrameAt ?: 0L
+    val recent = sample?.closedAt ?: sample?.firstFrameAt ?: 0L
     if (route != null && !route.inKayo && game.lastRequestAt >= recent) {
-        Text("上次已请求 ${route.title} 打开，游玩和存档由外部应用管理。", style = MaterialTheme.typography.bodySmall)
-    } else if (route?.inKayo == true && game.lastRequestAt > recent && (last == null || last.closedAt != null)) {
+        Text(if (game.requestRetired) "历史启动请求 · ${route.title}，无法确认当前入口的游玩和存档。"
+            else "上次已请求 ${route.title} 打开，游玩和存档由外部应用管理。", style = MaterialTheme.typography.bodySmall)
+    } else if (route?.inKayo == true && route == resolveGalRunner(game) && game.lastRequestAt > recent &&
+        (last == null || last.closedAt != null || last.interrupted)) {
         Text("已请求启动 ${route.title}，尚未收到本次游戏画面。", style = MaterialTheme.typography.bodySmall)
     }
+    if (sample != null && last == null) Text("历史会话与当前入口或版本无法核对，未展示旧存档结果。",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (last != null) {
         val name = GalRunner.entries.firstOrNull { it.name == last.core }?.title ?: last.core
         val whenPlayed = last.firstFrameAt?.let { formatInstantMillis(it, "M/d HH:mm") }
         val duration = galTrackedTime(last.activeMillis)
         val status = when {
             last.firstFrameAt == null -> "尚未收到游戏画面，未计时"
-            last.closedAt == null && last.saveResult != null -> "中断前已记录前台游玩 $duration"
+            last.interrupted -> "中断前已记录前台游玩 $duration"
             last.closedAt == null -> "游戏尚未退出 · 前台 $duration"
             else -> "本次前台游玩 $duration"
         }

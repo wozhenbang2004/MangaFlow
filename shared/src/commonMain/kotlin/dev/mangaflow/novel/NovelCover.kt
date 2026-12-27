@@ -96,6 +96,7 @@ internal fun NovelCover(
     miniature: Boolean = false,
     canRetry: Boolean = false,
     load: Boolean = true,
+    cacheOnly: Boolean = false,
     onJacket: ((coil3.Image) -> Unit)? = null,
 ) {
     if (!LocalNovelCoversAttached.current) {
@@ -110,7 +111,8 @@ internal fun NovelCover(
         Box(modifier.background(containerColor.copy(alpha = 1f)))
         return
     }
-    val image = rememberNovelCoverRequest(book, refresh = retry > 0, sample = onJacket != null)
+    val image = rememberNovelCoverRequest(book, refresh = !cacheOnly && retry > 0, sample = onJacket != null,
+        cacheOnly = cacheOnly)
     Box(modifier.clipToBounds().background(containerColor.copy(alpha = 1f)), contentAlignment = Alignment.Center) {
         if (image == null) MissingNovelCover(book, miniature)
         else key(book.key, image, retry) {
@@ -125,7 +127,7 @@ internal fun NovelCover(
             when (status) {
                 CoverStatus.LOADING -> MediaCoverLoading()
                 CoverStatus.FAILED -> MissingNovelCover(book, miniature,
-                    if (canRetry && !miniature) ({ retry++ }) else null)
+                    if (!cacheOnly && canRetry && !miniature) ({ retry++ }) else null)
                 CoverStatus.READY -> Unit
             }
         }

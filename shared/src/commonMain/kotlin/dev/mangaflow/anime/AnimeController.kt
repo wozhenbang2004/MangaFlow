@@ -7366,7 +7366,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         } else oldSnapshot.takeIf { switching != null }
         if (old != null) {
             savePlaybackAtHandoff(old, oldSnapshot)
-            checkpointWatchTime(old, oldSnapshot, force = true)
+            checkpointWatchTime(old, oldSnapshot, WatchCheckpoint.FLUSH)
         }
         if (rememberPrevious && old != null && old.detail.subject.id == choice.detail.subject.id &&
             belongsTo(old, oldSnapshot) && oldSnapshot.phase == AnimePlayerPhase.READY && hasPlaybackOutput(oldSnapshot))
@@ -7788,7 +7788,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val owner = active ?: return
         val snapshot = playerInstance?.state?.value ?: return
         checkpoint(owner, snapshot, force = true)
-        checkpointWatchTime(owner, snapshot, force = true)
+        checkpointWatchTime(owner, snapshot, WatchCheckpoint.FLUSH)
     }
 
     private fun handoffCurrent(owner: ActivePlayback): Boolean {
@@ -8147,7 +8147,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 if (downloadsOwner.isInitialized()) downloads.setPlaybackBusy(playbackBusy(snapshot))
                 checkpoint(owner, snapshot, force = snapshot.phase != lastSavedPhase || snapshot.ended || !snapshot.playWhenReady)
                 checkpointWatchTime(owner, snapshot,
-                    force = snapshot.ended || snapshot.phase == AnimePlayerPhase.ERROR || !snapshot.playWhenReady)
+                    if (snapshot.ended || snapshot.phase == AnimePlayerPhase.ERROR || !snapshot.playWhenReady)
+                        WatchCheckpoint.HOLD else WatchCheckpoint.PERIODIC)
                 if (snapshot.phase == AnimePlayerPhase.ERROR) {
                     if (owner.localMedia?.enhancedVersion == true && !owner.recoveryHandled) {
                         owner.recoveryHandled = true
@@ -8298,14 +8299,20 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
-    private fun checkpointWatchTime(owner: ActivePlayback, snapshot: AnimePlayerState, force: Boolean) {
+    private enum class WatchCheckpoint { PERIODIC, HOLD, FLUSH }
+
+    private fun checkpointWatchTime(owner: ActivePlayback, snapshot: AnimePlayerState, mode: WatchCheckpoint) {
         if (owner.asset.sourceId == LOCAL_VIDEO_SOURCE) return
         val observed = snapshot.visibleWatch ?: return
         val current = library.state.value
         if (!belongsTo(owner, snapshot) || current.readUnavailable || current.restoreEpoch != owner.libraryEpoch ||
             current.clearedHistoryAt[owner.watchTime.subjectId] != owner.watchTime.clearedAt) return
         val elapsed = observed.millis - owner.requestedWatchMillis
-        if (elapsed <= 0L || !force && elapsed < ANIME_WATCH_CHECKPOINT_MS) return
+        // A requested write may still be in flight, or may have failed while paused.
+        // Only a session flush can carry that same final sample again. The library
+        // compares its committed cursor under the writer lock before touching disk.
+        if (elapsed < 0L || elapsed == 0L && mode != WatchCheckpoint.FLUSH ||
+            mode == WatchCheckpoint.PERIODIC && elapsed < ANIME_WATCH_CHECKPOINT_MS) return
         owner.requestedWatchMillis = observed.millis
         // One writer per session. If a pause and a handoff race a slow save, keep
         // the newest cumulative observation, including all of its earlier days.

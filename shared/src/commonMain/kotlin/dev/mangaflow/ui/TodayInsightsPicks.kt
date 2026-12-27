@@ -20,7 +20,7 @@ private val genericSignals = setOf(
     "完结", "已完结", "连载", "连载中", "漫画", "动画", "番剧", "小说", "轻小说", "游戏", "日漫", "tv",
 )
 
-private fun String.interestLabel(): String? = trim().lowercase().takeIf { text ->
+internal fun String.interestLabel(): String? = trim().lowercase().takeIf { text ->
     text.length in 1..32 && text !in genericSignals && text.any(Char::isLetter) &&
         text.none { it.isISOControl() || it in "/\\:@<>?#" }
 }

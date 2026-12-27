@@ -1687,16 +1687,18 @@ class LibraryStore(context: Context) {
     }
 
     /** Monotonic foreground time is allocated to local calendar days, including midnight/DST. */
-    fun recordReadingTime(manga: Manga, elapsedMillis: Long, endedAt: Long, restoreEpoch: Long) {
-        if (elapsedMillis <= 0L) return
+    fun recordReadingTime(manga: Manga, elapsedMillis: Long, endedAt: Long, restoreEpoch: Long,
+        zone: TimeZone = TimeZone.currentSystemDefault()) {
+        if (elapsedMillis <= 0L || endedAt <= 0L) return
         synchronized(lock) {
             if (restoreEpoch != _backupRestored.value ||
-                deferUntilReady { recordReadingTime(manga, elapsedMillis, endedAt, restoreEpoch) }) return@synchronized
+                deferUntilReady { recordReadingTime(manga, elapsedMillis, endedAt, restoreEpoch, zone) }) return@synchronized
             val previous = _readingActivity.value.firstOrNull { it.manga.id == manga.id }
                 ?: ReadingActivity(manga)
             val days = previous.days.toMutableMap()
-            val zone = TimeZone.currentSystemDefault()
-            var cursor = endedAt - elapsedMillis
+            // Preserve every historical manga date. A deferred write still belongs to
+            // the time zone of the observed segment, including local DST boundaries.
+            var cursor = (endedAt - elapsedMillis).coerceAtLeast(0L)
             while (cursor < endedAt) {
                 val date = Instant.fromEpochMilliseconds(cursor).toLocalDateTime(zone).date
                 val boundary = date.plus(1, DateTimeUnit.DAY).atStartOfDayIn(zone).toEpochMilliseconds()

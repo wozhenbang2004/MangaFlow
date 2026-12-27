@@ -160,6 +160,7 @@ import dev.mangaflow.novel.NovelBlock
 import dev.mangaflow.novel.NovelBookBackEffect
 import dev.mangaflow.novel.NovelDocument
 import dev.mangaflow.novel.NovelSaveIssue
+import dev.mangaflow.novel.NovelReadingClock
 import dev.mangaflow.novel.novelMediaUrl
 import dev.mangaflow.novel.novelParagraphPosition
 import dev.mangaflow.novel.novelRouteId
@@ -378,6 +379,7 @@ internal fun NovelReaderPane(
     onLayerBackChange: ((() -> Unit)?) -> Unit = {},
     active: Boolean = true,
     onOpenEditions: (() -> Unit)? = null,
+    readingClock: NovelReadingClock? = null,
 ) {
     val context = LocalMangaContext.current
     val settings = remember(context) { MangaApplicationServices.get(context).novelReadingAppearance }
@@ -389,7 +391,7 @@ internal fun NovelReaderPane(
             settings.appearance, settings.saveFailed,
             settings::update, onPosition, onBack, onDirectory, onPrevious, onNext, startListening, onDownload,
             bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead, loadingChapterDirection,
-            offlineDirectory, onLayerBackChange, active, onOpenEditions)
+            offlineDirectory, onLayerBackChange, active, onOpenEditions, readingClock)
     }
 }
 
@@ -423,6 +425,7 @@ private fun NovelChapterReadingSurface(
     onLayerBackChange: ((() -> Unit)?) -> Unit,
     active: Boolean,
     onOpenEditions: (() -> Unit)?,
+    readingClock: NovelReadingClock?,
 ) {
     val colors = MaterialTheme.colorScheme
     val paper = novelPaper(appearance.theme)
@@ -581,7 +584,10 @@ private fun NovelChapterReadingSurface(
     val speechAvailable = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
         (windowFocused || toolsExpanded || toolsPresent || returningFocus) && !seeking && !turning &&
         inspector == null && selectedImage == null && pendingJump == null && railInput == null
+    readingClock?.Observe(active && windowFocused && !turning && inspector == null && !toolsExpanded &&
+        !toolsPresent && !seeking && pendingJump == null)
     speech.Bind(imageContext, document, speechAvailable, scrollRevision,
+        onNarration = { readingClock?.narration(it) },
         owns = { revision -> active && revision == scrollRevision && inspector == null && selectedImage == null &&
             pendingJump == null && !seeking && !turning && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
             (window.isWindowFocused || toolsExpanded || toolsPresent || returningFocus) }) { index, offset ->

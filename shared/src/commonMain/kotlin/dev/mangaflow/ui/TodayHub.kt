@@ -324,7 +324,7 @@ internal fun TodayHub(
                         AgendaPanel(model, entries, loading, wide, requireNotNull(agenda), openEvent)
                     }
                     TodayPage.STATS -> savedPages.SaveableStateProvider("footprint") {
-                        TodayFootprint(model, entries, Modifier.fillMaxWidth(), open)
+                        TodayFootprint(model, entries, kinds, Modifier.fillMaxWidth(), open)
                     }
                     TodayPage.WORKS -> {
                         val tabs = remember(kinds) { listOf("全部") + kinds.map { it.label } }

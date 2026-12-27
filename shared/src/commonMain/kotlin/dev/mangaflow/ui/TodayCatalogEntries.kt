@@ -162,8 +162,9 @@ internal fun todayNovels(
             else -> book.latest
         }
         TodayEntry("novel:${key.homeResumeKey()}", TodayKind.NOVEL, book.title, line(book.author, source),
-            position, if (point != null) "续读" else "查看", terms(book.title, book.author, source),
-            point?.updatedAt ?: 0L, key in saved, point != null, updated = updated, novel = book, novelPosition = point)
+            position, if (point != null) "续读" else "查看", terms(book.title, book.author, source, tags = book.topics),
+            point?.updatedAt ?: 0L, key in saved, point != null, tags = book.topics,
+            updated = updated, novel = book, novelPosition = point)
     }
     return TodayCatalog(entries, false)
 }
@@ -265,15 +266,18 @@ private class AnimeAccess(
         val relatedNames = row.nativeMetadata?.takeIf { it.canonicalBangumiId() != null }?.let {
             listOf(it.title, it.originalTitle) + it.aliases
         }.orEmpty()
+        // Both references can be null after the final episode history was removed.
+        // Following a title alone does not authorize its old viewing totals in Today.
+        val hasViewingRecord = progress != null && row.resume === progress
         return TodayEntry("anime:$id", TodayKind.ANIME, title, line(subject.year?.toString().orEmpty(), provider).ifBlank { "追番" },
             position, if (resume) "续播" else "查看",
             terms(title, subject.originalTitle, provider, aliases = subject.aliases + relatedNames, tags = subject.tags),
             progress?.updatedAt ?: 0L, row.followed, resume, tags = subject.tags,
             updated = airDate != null, updatedAt = airDate?.atStartOfDayIn(TimeZone.currentSystemDefault())?.toEpochMilliseconds() ?: 0L,
             recommendable = row.status == AnimeWatchStatus.WISH || row.status == AnimeWatchStatus.WATCHING,
-            durationMillis = if (row.resume === progress) row.visibleWatchMillis.coerceAtLeast(0L) else 0L,
+            durationMillis = if (hasViewingRecord) row.visibleWatchMillis.coerceAtLeast(0L) else 0L,
             animeContinuationId = next?.id,
-            anime = if (row.resume === progress) row else row.copy(resume = null,
+            anime = if (hasViewingRecord) row else row.copy(resume = null,
                 visibleWatchMillis = 0L, visibleWatchDays = emptyMap()))
     }
 }

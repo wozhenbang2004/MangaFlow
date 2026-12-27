@@ -61,6 +61,9 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         val key = point.location
     }
     private class Remove(val target: NovelHistorySelection, val done: CompletableDeferred<Unit>) : ProgressAction
+    private class Observe(
+        val session: NovelReadingSession, val intervals: List<NovelObservedInterval>,
+    ) : ProgressAction
 
     private val positions = Channel<ProgressAction>(Channel.UNLIMITED, onUndeliveredElement = { action ->
         if (action is Remove) action.done.cancel()
@@ -96,6 +99,19 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
                             pending.update { it - action }
                             action.release()
                         }
+                    }
+                    is Observe -> {
+                        // Drain any preceding exit checkpoint before associating time with a
+                        // history row. A deleted/replaced visit can only add to anonymous totals.
+                        val session = action.session
+                        val snapshot = library.state.value
+                        val recent = session.committed.recent
+                        val owner = session.location.owner.takeIf {
+                            !snapshot.readUnavailable && snapshot.restoreEpoch == session.restoreEpoch &&
+                                session.issue.value == null && recent?.book?.key == it &&
+                                snapshot.progress.any { point -> point == recent }
+                        }
+                        library.readingActivity.add(owner, action.intervals, session.restoreEpoch)
                     }
                     is Remove -> try {
                         library.removeProgress(action.target)
@@ -229,6 +245,10 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
             return false
         }
         return true
+    }
+
+    fun readingClock(session: NovelReadingSession) = NovelReadingClock { intervals ->
+        positions.trySend(Observe(session, intervals))
     }
 
     suspend fun removeProgress(target: NovelHistorySelection) {

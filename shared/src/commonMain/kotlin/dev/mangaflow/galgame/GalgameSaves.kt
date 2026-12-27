@@ -13,6 +13,7 @@ import io.ktor.http.decodeURLPart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.datetime.TimeZone
 
 internal class GalRunningSession(
     val elapsedMillis: () -> Long,
@@ -24,6 +25,7 @@ internal class GalRunningSession(
     // Accessed under the library's accounting mutex. A sample first moves into the
     // retryable batch, then the batch is removed only after a successful library commit.
     var sampledMillis = -1L
+    var segmentZone = TimeZone.currentSystemDefault()
 }
 
 internal class GalWindowLink(

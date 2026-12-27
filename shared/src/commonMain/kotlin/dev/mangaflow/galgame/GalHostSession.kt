@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.TimeZone
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
@@ -34,6 +35,9 @@ internal data class GalHostReceipt(
     val directoryBinding: String? = null,
     val previousClosedFrame: Boolean = false,
     val playDays: Map<String, Long> = emptyMap(),
+    // Set only by recovery when this process has no live owner. A live, paused host
+    // also lacks a close time and must never appear as an interrupted session.
+    val interrupted: Boolean = false,
 )
 
 private const val RECEIPTS = "galgame_host_receipts_v1"
@@ -68,8 +72,10 @@ internal class GalHostSession(context: PlatformContext, val gameId: String, edit
     private var foreground = false
     private var since: TimeMark? = null
     private var startedAt = 0L
+    private var segmentZone = TimeZone.currentSystemDefault()
 
     private fun startSegment() {
+        segmentZone = TimeZone.currentSystemDefault()
         startedAt = wallTimeMillis()
         since = TimeSource.Monotonic.markNow()
     }
@@ -150,7 +156,7 @@ internal class GalHostSession(context: PlatformContext, val gameId: String, edit
         if (elapsed == 0L) return receipt
         val end = if (startedAt in 1L..(Long.MAX_VALUE - elapsed)) startedAt + elapsed else 0L
         return receipt.copy(activeMillis = receipt.activeMillis + elapsed,
-            playDays = addObservedDuration(receipt.playDays, elapsed, end))
+            playDays = addObservedDuration(receipt.playDays, elapsed, end, segmentZone))
     }
 
     private fun persist() {
@@ -179,7 +185,7 @@ private fun Preferences.receipt(gameId: String, id: String): GalHostReceipt? =
                 json.optLong("frame").takeIf { it > 0 }, active, closed,
                 if (closed == null) "会话已中断，未收到退出和存档回执。" else json.optString("save", null),
                 json.optString("group", null), json.optString("binding", null), json.optBoolean("earlier"),
-                playDays = readObservedDays(json.optJSONObject("playDays"), active))
+                playDays = readObservedDays(json.optJSONObject("playDays"), active), interrupted = closed == null)
         }.getOrNull()
     }
 

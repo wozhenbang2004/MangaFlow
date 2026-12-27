@@ -50,6 +50,7 @@ internal class NovelSentence(val block: Int, val start: Int, val end: Int)
 
 internal class NovelSpeech(initialSpeed: Int) {
     private var sessionJob: Job? = null
+    private var endNarration: (() -> Unit)? = null
     private var request by mutableStateOf<NarrationRequest?>(null)
     private var position: NarrationRequest? = null
     var speed by mutableIntStateOf(initialSpeed.coerceIn(-1, 2))
@@ -74,12 +75,14 @@ internal class NovelSpeech(initialSpeed: Int) {
     fun changeRate() {
         speed = if (speed == 2) -1 else speed + 1
         request?.let { active ->
+            endNarration?.invoke()
             val resume = position?.takeIf { it.revision == active.revision } ?: active
             request = NarrationRequest(resume.revision, resume.block, resume.offset)
         }
     }
 
     fun pause() {
+        endNarration?.invoke()
         request = null
         position = null
         sentence = null
@@ -91,8 +94,9 @@ internal class NovelSpeech(initialSpeed: Int) {
 
     @Composable
     fun Bind(context: PlatformContext, document: NovelDocument, available: Boolean, revision: Int,
-        owns: (Int) -> Boolean, onSentence: (Int, Int) -> Unit) {
+        owns: (Int) -> Boolean, onNarration: (Boolean) -> Unit = {}, onSentence: (Int, Int) -> Unit) {
         val follow by rememberUpdatedState(onSentence)
+        val narration by rememberUpdatedState(onNarration)
         val owner by rememberUpdatedState(owns)
         val current = request ?: return
         LaunchedEffect(current, available, revision, speed) {
@@ -120,13 +124,31 @@ internal class NovelSpeech(initialSpeed: Int) {
                                 val line = text.substring(start, end).trim()
                                 if (line.isNotEmpty()) {
                                     val first = start
-                                    voice.speak(line) {
-                                        checkOwner()
-                                        position = NarrationRequest(revision, index, first)
-                                        sentence = NovelSentence(index, first, end)
-                                        // Only the platform's acknowledgement advances progress. An
-                                        // interrupted sentence is replayed from this same point.
-                                        follow(index, first)
+                                    // A pending request or a voice loading in the background is
+                                    // not speech. Stop immediately on pause, even before OS cleanup.
+                                    val report = narration
+                                    var open = true
+                                    var started = false
+                                    val finish: () -> Unit = {
+                                        if (open) {
+                                            open = false
+                                            endNarration = null
+                                            if (started) report(false)
+                                        }
+                                    }
+                                    try {
+                                        voice.speak(line) startedLine@{
+                                            if (!open || started || job?.isActive != true) return@startedLine
+                                            checkOwner()
+                                            started = true
+                                            endNarration = finish
+                                            report(true)
+                                            position = NarrationRequest(revision, index, first)
+                                            sentence = NovelSentence(index, first, end)
+                                            follow(index, first)
+                                        }
+                                    } finally {
+                                        finish()
                                     }
                                 }
                                 start = end

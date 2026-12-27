@@ -8,9 +8,11 @@ internal enum class GalExitBackup { NONE, SAVED, FAILED }
 /** Local display receipt only. It never increments the lifetime or daily counters. */
 internal data class GalPlaySettlement(
     val binding: String, val openedAt: Long, val duration: Long?, val backup: GalExitBackup,
+    val interrupted: Boolean = false,
 ) {
     fun encode(): JSONObject = JSONObject().put("binding", binding).put("opened", openedAt)
         .put("duration", duration).put("backup", backup.name)
+        .apply { if (interrupted) put("interrupted", true) }
 
     val failure: String? get() = when {
         backup != GalExitBackup.FAILED -> null
@@ -26,7 +28,8 @@ internal fun JSONObject.readGalSettlement(): GalPlaySettlement? {
     val duration = row.optLong("duration", -1L).takeIf { it >= 0L }
     if (duration == null && outcome != GalExitBackup.FAILED) return null
     val binding = row.optString("binding").takeIf { it.length == 64 } ?: return null
-    return GalPlaySettlement(binding, opened, duration, outcome)
+    return GalPlaySettlement(binding, opened, duration, outcome,
+        interrupted = outcome == GalExitBackup.NONE && row.optBoolean("interrupted"))
 }
 
 internal fun galEvidenceHash(vararg fields: String) =
@@ -51,17 +54,21 @@ internal fun GalGame.clearBackupIssue(): GalGame {
 
 /** Same fields as GalEvidenceDevice.session. A late receipt can still settle the existing
  * counters, but it must not present another directory or another core as this version's last run. */
-internal fun GalGame.confirmedHostPlay(receipt: GalHostReceipt, duration: Long): GalPlaySettlement? {
-    val opened = receipt.firstFrameAt ?: return null
-    val folder = folderUri ?: return null
-    if (receipt.gameId != id || receipt.closedAt == null || opened < addedAt || opened < lastOpenedAt) return null
+internal fun GalGame.matchesHostEntry(receipt: GalHostReceipt): Boolean {
+    val folder = folderUri ?: return false
+    if (receipt.gameId != id || (receipt.firstFrameAt ?: receipt.closedAt ?: lastRequestAt) < addedAt) return false
     val route = resolveGalRunner(this)
     val entry = when (route) {
-        GalRunner.RENPY -> androidEdition?.renpyVersion ?: return null
-        GalRunner.LOCAL_HTML -> galEvidenceHash(androidEdition?.htmlEntry ?: return null, androidEdition?.htmlIdentity ?: return null)
+        GalRunner.RENPY -> androidEdition?.renpyVersion ?: return false
+        GalRunner.LOCAL_HTML -> galEvidenceHash(androidEdition?.htmlEntry ?: return false, androidEdition?.htmlIdentity ?: return false)
         GalRunner.KIRIKIRI_NATIVE, GalRunner.ONS_NATIVE, GalRunner.KIRIKIRI_WEB -> ""
-        else -> return null
+        else -> return false
     }
-    if (receipt.directoryBinding != galEvidenceHash(folder, route.name, entry)) return null
-    return GalPlaySettlement(settlementBinding(), opened, duration, GalExitBackup.NONE)
+    return receipt.directoryBinding == galEvidenceHash(folder, route.name, entry)
+}
+
+internal fun GalGame.confirmedHostPlay(receipt: GalHostReceipt, duration: Long): GalPlaySettlement? {
+    val opened = receipt.firstFrameAt ?: return null
+    if ((receipt.closedAt == null && !receipt.interrupted) || opened < lastOpenedAt || !matchesHostEntry(receipt)) return null
+    return GalPlaySettlement(settlementBinding(), opened, duration, GalExitBackup.NONE, receipt.interrupted)
 }

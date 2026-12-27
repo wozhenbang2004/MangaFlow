@@ -38,6 +38,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -113,6 +114,11 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.rememberDelayedBusy
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.isoDayNumber
 import kotlin.math.roundToInt
@@ -121,24 +127,79 @@ private enum class ReadingPeriod(val label: String) {
     DAY("今天"), WEEK("本周"), MONTH("本月"), YEAR("今年"), ALL("全部"),
 }
 
-/** One pass over work logs serves the calendar, selection and period summary. */
-private class ReadingCalendar(activity: List<ReadingActivity>, today: LocalDate) {
+private fun Long.plusReading(amount: Long) = this + amount.coerceIn(0L, Long.MAX_VALUE - this)
+private val longestReadingFirst = compareByDescending<RankedWork> { it.duration }
+    .thenByDescending { it.entry.lastReadAt }
+
+/** Build all period rankings once off Main. A hover, sort or tab change never walks
+ * the dated history again. Lifetime-only minutes remain outside the calendar. */
+private class ReadingCalendar(
+    val activity: List<ReadingActivity>, val today: LocalDate, worker: kotlin.coroutines.CoroutineContext,
+) {
     val millis = mutableMapOf<String, Long>()
     val books = mutableMapOf<String, Int>()
     val dates: List<LocalDate>
+    private val ranks = ReadingPeriod.entries.associateWith { mutableListOf<RankedWork>() }
+    val undated: Long
+    private val monday = today.minusDays(today.dayOfWeek.isoDayNumber - 1L)
+    private val month = today.withDayOfMonth(1)
+    private val year = today.withDayOfYear(1)
 
     init {
-        for (entry in activity) for ((date, duration) in entry.days) {
-            if (duration <= 0L) continue
-            millis[date] = (millis[date] ?: 0L) + duration
-            books[date] = (books[date] ?: 0) + 1
+        val calendar = mutableMapOf<String, LocalDate>()
+        val start = ReadingPeriod.entries.map { when (it) {
+            ReadingPeriod.DAY -> today
+            ReadingPeriod.WEEK -> monday
+            ReadingPeriod.MONTH -> month
+            ReadingPeriod.YEAR -> year
+            ReadingPeriod.ALL -> LocalDate(1970, 1, 1)
+        } }
+        var unmatched = 0L
+        var samples = 0
+        for (entry in activity) {
+            worker.ensureActive()
+            val times = LongArray(start.size)
+            val counts = IntArray(start.size)
+            for ((key, duration) in entry.days) {
+                if (samples++ % 256 == 0) worker.ensureActive()
+                if (duration <= 0L || key.length != 10) continue
+                val date = calendar[key] ?: runCatching { LocalDate.parse(key) }.getOrNull()
+                    ?.takeIf { it.year >= 1970 && it <= today && it.toString() == key }
+                    ?.also { calendar[key] = it } ?: continue
+                millis[key] = (millis[key] ?: 0L).plusReading(duration)
+                books[key] = (books[key] ?: 0) + 1
+                for (i in start.indices) if (date >= start[i]) {
+                    times[i] = times[i].plusReading(duration)
+                    counts[i]++
+                }
+            }
+            for (period in ReadingPeriod.entries) {
+                val duration = if (period == ReadingPeriod.ALL) entry.totalMillis else times[period.ordinal]
+                if (duration > 0L) ranks.getValue(period).add(RankedWork(entry, duration, counts[period.ordinal]))
+            }
+            unmatched = unmatched.plusReading(entry.totalMillis - times[ReadingPeriod.ALL.ordinal])
         }
-        dates = millis.keys.mapNotNull { key ->
-            runCatching { LocalDate.parse(key) }.getOrNull()?.takeIf { it <= today && it.toString() == key }
-        }.sorted()
+        undated = unmatched
+        for (rows in ranks.values) rows.sortWith(longestReadingFirst)
+        dates = calendar.values.sorted()
     }
 
-    val validDays = dates.mapTo(mutableSetOf()) { it.toString() }
+    fun start(period: ReadingPeriod): LocalDate = when (period) {
+        ReadingPeriod.DAY -> today
+        ReadingPeriod.WEEK -> monday
+        ReadingPeriod.MONTH -> month
+        ReadingPeriod.YEAR -> year
+        ReadingPeriod.ALL -> dates.firstOrNull() ?: today
+    }
+
+    fun ranking(period: ReadingPeriod, day: LocalDate?): List<RankedWork> {
+        if (day == null) return ranks.getValue(period)
+        val key = day.toString()
+        if (key !in millis) return emptyList()
+        return activity.mapNotNull { entry ->
+            entry.days[key]?.takeIf { it > 0L }?.let { RankedWork(entry, it, 1) }
+        }.sortedWith(longestReadingFirst)
+    }
 
     fun adjacent(day: LocalDate, start: LocalDate, previous: Boolean): LocalDate? {
         val hit = dates.binarySearch(day)
@@ -187,49 +248,44 @@ internal fun ReadingStatsSheet(
     onDismiss: () -> Unit,
     onOpenManga: (Manga) -> Unit,
 ) {
-    // This sheet is removed on dismissal, so every new opening starts with this year's data.
-    var periodIndex by remember { mutableIntStateOf(ReadingPeriod.YEAR.ordinal) }
-    val period = ReadingPeriod.entries[periodIndex]
     val today = localToday()
-    val calendarData = remember(activity, today) { ReadingCalendar(activity, today) }
-    val earliest = calendarData.dates.firstOrNull() ?: today
-    val rangeStart = when (period) {
-        ReadingPeriod.DAY -> today
-        ReadingPeriod.WEEK -> today.minusDays(today.dayOfWeek.isoDayNumber - 1L)
-        ReadingPeriod.MONTH -> today.withDayOfMonth(1)
-        ReadingPeriod.YEAR -> today.withDayOfYear(1)
-        ReadingPeriod.ALL -> earliest
+    val data = remember(activity, today) { mutableStateOf<ReadingCalendar?>(null) }
+    LaunchedEffect(data) {
+        data.value = withContext(Dispatchers.Default) { ReadingCalendar(activity, today, coroutineContext) }
     }
+    // Keep a single sheet throughout the projection. Never show titles from a previous scope.
+    val period = remember { mutableIntStateOf(ReadingPeriod.YEAR.ordinal) }
+    MotionBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.background,
+        desktopWidth = 980.dp) { dismiss ->
+        val calendar = data.value
+        if (calendar != null) ReadingStatsPane(calendar, period, repository, onOpenManga, dismiss)
+        else Box(Modifier.fillMaxWidth().heightIn(min = 220.dp), contentAlignment = Alignment.Center) {
+            if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.size(22.dp))
+            MotionIconButton(onClick = dismiss, modifier = Modifier.align(Alignment.TopEnd).size(48.dp)) {
+                Icon(Icons.Outlined.Close, "关闭阅读统计", Modifier.size(20.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.ReadingStatsPane(
+    calendarData: ReadingCalendar, choice: androidx.compose.runtime.MutableIntState,
+    repository: MangaRepository, onOpenManga: (Manga) -> Unit, dismiss: () -> Unit,
+) {
+    var periodIndex by choice
+    val period = ReadingPeriod.entries[periodIndex]
+    val today = calendarData.today
+    val activity = calendarData.activity
+    val rangeStart = calendarData.start(period)
     // A hover only previews the cell. An explicit date selection owns both totals and ranking.
     var focusedDay by remember(period, rangeStart, today) { mutableStateOf<LocalDate?>(null) }
     var showPeakRanking by remember(period, rangeStart, today) { mutableStateOf(false) }
     var weekdayChart by remember(period, rangeStart, today) { mutableStateOf(false) }
     val day = focusedDay
     val rangeLabel = if (day != null) readingHistoryDay(day, today) else period.label
-    val since = (day ?: rangeStart).toString()
-    val until = (day ?: today).toString()
-    val durationRank = remember(calendarData, period, day, since, until) {
-        val rows = mutableListOf<RankedWork>()
-        for (entry in activity) {
-            var count = 0
-            val duration = if (day != null || period == ReadingPeriod.DAY) {
-                (entry.days[since] ?: 0L).also { if (it > 0) count = 1 }
-            } else {
-                var dated = 0L
-                for ((stamp, amount) in entry.days) {
-                    if (amount <= 0L || stamp < since || stamp > until || stamp !in calendarData.validDays) continue
-                    dated += amount.coerceAtMost(Long.MAX_VALUE - dated)
-                    count++
-                }
-                if (period == ReadingPeriod.ALL) entry.totalMillis else dated
-            }
-            if (duration > 0L) rows.add(RankedWork(entry, duration, count))
-        }
-        rows.apply {
-            sortWith(compareByDescending<RankedWork> { it.duration }.thenByDescending { it.entry.lastReadAt })
-        }
-    }
-    val visibleTotal = remember(durationRank) { durationRank.sumOf { it.duration } }
+    val durationRank = remember(calendarData, period, day) { calendarData.ranking(period, day) }
+    val visibleTotal = remember(durationRank) { durationRank.fold(0L) { sum, row -> sum.plusReading(row.duration) } }
     val highlights = remember(calendarData, rangeStart) { calendarData.highlights(rangeStart) }
     val activeDays = if (day == null) highlights.active else if (visibleTotal > 0L) 1 else 0
     var preferDays by remember { mutableStateOf(false) }
@@ -264,167 +320,168 @@ internal fun ReadingStatsSheet(
         if (day == null) showPeakRanking = false
     }
 
-    MotionBottomSheet(onDismissRequest = onDismiss, containerColor = colors.background, desktopWidth = 980.dp) { dismiss ->
-        BackHandler(journal != null) { journalBook = null }
-        if (journal != null) {
-            WorkReadingJournal(journal, period.label, rangeStart, today, repository, onBack = { journalBook = null },
-                onDay = { date ->
-                    journalBook = null
-                    focusedDay = date
-                    showPeakRanking = true
-                    narrowList.requestScrollToItem(3)
-                    wideList.requestScrollToItem(0)
-                })
-            return@MotionBottomSheet
-        }
-        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Text("阅读统计",
-                color = colors.onSurface, style = MaterialTheme.typography.titleLarge,
-                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            if (day != null) MotionTextButton(onClick = { focusedDay = null }) {
-                Text("返回${period.label}", maxLines = 1)
-            }
-            MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Outlined.Close, "关闭阅读统计", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-            }
-        }
-        val periods: @Composable () -> Unit = {
-            MotionTabs(periodIndex, ReadingPeriod.entries.map { it.label }, {
-                showPeakRanking = false
-                focusedDay = null
-                periodIndex = it
-            },
-                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                treatment = MotionTabTreatment.Soft, controlHeight = 40.dp,
-                fontSize = 12.sp, muted = colors.onSurfaceVariant)
-        }
-        val summary: @Composable () -> Unit = {
-            ReadingTimeSummary(visibleTotal, activeDays, durationRank.size,
-                rangeLabel, longest = highlights.longest.takeIf { day == null && it >= 2 },
-                average = if (day == null && period != ReadingPeriod.ALL && period != ReadingPeriod.DAY)
-                    visibleTotal / (daysBetween(rangeStart, today) + 1L) else null)
-            val peak = highlights.peak
-            if (day == null && rangeStart < today && peak != null) {
-                ReadingPeak(peak, today, highlights.peakMillis) {
-                    showPeakRanking = true
-                    focusedDay = peak
-                }
-            }
-        }
-        val calendar: @Composable () -> Unit = {
-            val datePattern = if (rangeStart.year != today.year) "yyyy/M/d" else "M/d"
-            val format = datePattern
-            Text(if (rangeStart == today) "今天" else "${formatUiDate(rangeStart, format)} – ${formatUiDate(today, format)}",
-                color = colors.onSurfaceVariant, fontSize = 11.sp,
-                modifier = Modifier.padding(bottom = 8.dp))
-            val offerWeekdays = daysBetween(rangeStart, today) >= 7L && highlights.active > 1 && day == null
-            if (offerWeekdays) MotionTabs(if (weekdayChart) 1 else 0, listOf("阅读日历", "按星期看"),
-                { weekdayChart = it == 1 }, Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                treatment = MotionTabTreatment.Soft, controlHeight = 48.dp)
-            if (offerWeekdays && weekdayChart) ReadingWeekdays(calendarData, rangeStart, today) { date ->
+    BackHandler(journal != null) { journalBook = null }
+    if (journal != null) {
+        WorkReadingJournal(journal, period.label, rangeStart, today, repository, onBack = { journalBook = null },
+            onDay = { date ->
+                journalBook = null
                 focusedDay = date
                 showPeakRanking = true
-            } else ReadingHeatmap(calendarData, rangeStart, today, day) { date ->
-                if (rangeStart < today) {
-                    showPeakRanking = false
-                    focusedDay = date
-                }
+                narrowList.requestScrollToItem(3)
+                wideList.requestScrollToItem(0)
+            })
+        return
+    }
+    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("阅读统计",
+            color = colors.onSurface, style = MaterialTheme.typography.titleLarge,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        if (day != null) MotionTextButton(onClick = { focusedDay = null }) {
+            Text("返回${period.label}", maxLines = 1)
+        }
+        MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp)) {
+            Icon(Icons.Outlined.Close, "关闭阅读统计", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+        }
+    }
+    val periods: @Composable () -> Unit = {
+        MotionTabs(periodIndex, ReadingPeriod.entries.map { it.label }, {
+            showPeakRanking = false
+            focusedDay = null
+            periodIndex = it
+        },
+            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            treatment = MotionTabTreatment.Soft, controlHeight = 44.dp,
+            fontSize = 12.sp, muted = colors.onSurfaceVariant)
+    }
+    val summary: @Composable () -> Unit = {
+        ReadingTimeSummary(visibleTotal, activeDays, durationRank.size,
+            rangeLabel, longest = highlights.longest.takeIf { day == null && it >= 2 },
+            average = if (day == null && period != ReadingPeriod.ALL && period != ReadingPeriod.DAY)
+                visibleTotal / (daysBetween(rangeStart, today) + 1L) else null)
+        if (period == ReadingPeriod.ALL && day == null && calendarData.undated > 0L)
+            Text("总计中有 ${readingDuration(calendarData.undated)} 缺少有效日期，不计入日历与阅读天数。",
+                Modifier.padding(bottom = 12.dp), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        val peak = highlights.peak
+        if (day == null && rangeStart < today && peak != null) {
+            ReadingPeak(peak, today, highlights.peakMillis) {
+                showPeakRanking = true
+                focusedDay = peak
             }
         }
-        val ranks: LazyListScope.() -> Unit = {
-            if (day != null || ordered.isNotEmpty()) item(key = "ranking-heading") {
-                Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text("${rangeLabel}排行", Modifier.weight(1f), color = colors.onSurface,
-                        style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (day != null && highlights.active > 0) {
-                        for (previous in listOf(true, false)) {
-                            val target = calendarData.adjacent(day, rangeStart, previous)
-                            val direction = if (previous) "上一个阅读日" else "下一个阅读日"
-                            val label = target?.let { "$direction，${readingHistoryDay(it, today)}" } ?: direction
-                            MotionIconButton(onClick = {
-                                if (target != null) {
-                                    showPeakRanking = true
-                                    focusedDay = target
-                                }
-                            }, enabled = target != null, modifier = Modifier.size(48.dp), tooltip = label) {
-                                Icon(if (previous) Icons.AutoMirrored.Outlined.ArrowBack else Icons.AutoMirrored.Outlined.ArrowForward,
-                                    label, Modifier.size(19.dp))
+    }
+    val calendar: @Composable () -> Unit = {
+        val datePattern = if (rangeStart.year != today.year) "yyyy/M/d" else "M/d"
+        val format = datePattern
+        Text(if (rangeStart == today) "今天" else "${formatUiDate(rangeStart, format)} – ${formatUiDate(today, format)}",
+            color = colors.onSurfaceVariant, fontSize = 11.sp,
+            modifier = Modifier.padding(bottom = 8.dp))
+        val offerWeekdays = daysBetween(rangeStart, today) >= 7L && highlights.active > 1 && day == null
+        if (offerWeekdays) MotionTabs(if (weekdayChart) 1 else 0, listOf("阅读日历", "按星期看"),
+            { weekdayChart = it == 1 }, Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            treatment = MotionTabTreatment.Soft, controlHeight = 48.dp)
+        if (offerWeekdays && weekdayChart) ReadingWeekdays(calendarData, rangeStart, today) { date ->
+            focusedDay = date
+            showPeakRanking = true
+        } else ReadingHeatmap(calendarData, rangeStart, today, day) { date ->
+            if (rangeStart < today) {
+                showPeakRanking = false
+                focusedDay = date
+            }
+        }
+    }
+    val ranks: LazyListScope.() -> Unit = {
+        if (day != null || ordered.isNotEmpty()) item(key = "ranking-heading") {
+            Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("${rangeLabel}排行", Modifier.weight(1f), color = colors.onSurface,
+                    style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (day != null && highlights.active > 0) {
+                    for (previous in listOf(true, false)) {
+                        val target = calendarData.adjacent(day, rangeStart, previous)
+                        val direction = if (previous) "上一个阅读日" else "下一个阅读日"
+                        val label = target?.let { "$direction，${readingHistoryDay(it, today)}" } ?: direction
+                        MotionIconButton(onClick = {
+                            if (target != null) {
+                                showPeakRanking = true
+                                focusedDay = target
                             }
+                        }, enabled = target != null, modifier = Modifier.size(48.dp), tooltip = label) {
+                            Icon(if (previous) Icons.AutoMirrored.Outlined.ArrowBack else Icons.AutoMirrored.Outlined.ArrowForward,
+                                label, Modifier.size(19.dp))
                         }
                     }
                 }
             }
-            if (offerDayRanking) item(key = "ranking-choice") {
-                MotionTabs(if (byDays) 1 else 0, listOf("阅读时长", "阅读天数"), { preferDays = it == 1 },
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                    treatment = MotionTabTreatment.Underline, controlHeight = 48.dp)
-            }
-            if (ordered.isEmpty()) item(key = "empty") {
-                Row(Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.Schedule, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-                    Text(when {
-                        activity.isEmpty() && desktop -> "当前分区暂无阅读时长记录。阅读后会自动更新。"
-                        activity.isEmpty() -> "从下一次阅读开始记录"
-                        day == null && period == ReadingPeriod.ALL -> "暂无阅读时长"
-                        else -> "${rangeLabel}暂无阅读记录"
-                    }, color = colors.onSurfaceVariant, fontSize = 13.sp)
-                }
-            }
-            itemsIndexed(ordered, key = { _, row ->
-                val book = row.entry.manga
-                "rank:${book.sourceId.length}:${book.sourceId}${book.id}"
-            }, contentType = { _, _ -> "time-row" }) { index, row ->
-                val (entry, duration) = row
-                val share = if (byDays) row.readingDays.toFloat() / activeDays
-                    else if (visibleTotal > 0L) (duration.toDouble() / visibleTotal).toFloat().coerceIn(0f, 1f) else 0f
-                ReadingTimeRow(entry, duration, share, index + 1, rankGutter, today, day != null, repository,
-                    dayCount = row.readingDays.takeIf { byDays },
-                    onJournal = if (entry.days.isEmpty()) null else ({
-                        journalBook = entry.manga.sourceId to entry.manga.id
-                    })) {
-                    onOpenManga(entry.manga)
-                    dismiss()
-                }
+        }
+        if (offerDayRanking) item(key = "ranking-choice") {
+            MotionTabs(if (byDays) 1 else 0, listOf("阅读时长", "阅读天数"), { preferDays = it == 1 },
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                treatment = MotionTabTreatment.Underline, controlHeight = 48.dp)
+        }
+        if (ordered.isEmpty()) item(key = "empty") {
+            Row(Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.Schedule, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                Text(when {
+                    activity.isEmpty() && desktop -> "当前分区暂无阅读时长记录。阅读后会自动更新。"
+                    activity.isEmpty() -> "从下一次阅读开始记录"
+                    day == null && period == ReadingPeriod.ALL -> "暂无阅读时长"
+                    else -> "${rangeLabel}暂无阅读记录"
+                }, color = colors.onSurfaceVariant, fontSize = 13.sp)
             }
         }
-        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false)) {
-            val wide = desktop && maxWidth >= 710.dp * LocalDensity.current.fontScale.coerceAtLeast(1f) && maxHeight >= 310.dp
-            if (wide) {
-                Column(Modifier.fillMaxWidth().height(maxHeight.coerceAtMost(548.dp)).padding(horizontal = 20.dp)) {
-                    periods()
-                    Row(Modifier.weight(1f).fillMaxWidth().padding(bottom = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        val metricsScroll = wideMetrics
-                        Box(Modifier.weight(1.15f).fillMaxHeight()) {
-                            Column(Modifier.fillMaxSize().padding(end = 10.dp).verticalScroll(metricsScroll)) {
-                                summary()
-                                calendar()
-                            }
-                            DesktopVerticalScrollbar(metricsScroll, Modifier.align(Alignment.CenterEnd))
+        itemsIndexed(ordered, key = { _, row ->
+            val book = row.entry.manga
+            "rank:${book.sourceId.length}:${book.sourceId}${book.id}"
+        }, contentType = { _, _ -> "time-row" }) { index, row ->
+            val (entry, duration) = row
+            val share = if (byDays) row.readingDays.toFloat() / activeDays
+                else if (visibleTotal > 0L) (duration.toDouble() / visibleTotal).toFloat().coerceIn(0f, 1f) else 0f
+            ReadingTimeRow(entry, duration, share, index + 1, rankGutter, today, day != null, repository,
+                dayCount = row.readingDays.takeIf { byDays },
+                onJournal = if (entry.days.isEmpty()) null else ({
+                    journalBook = entry.manga.sourceId to entry.manga.id
+                })) {
+                onOpenManga(entry.manga)
+                dismiss()
+            }
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+        val wide = desktop && maxWidth >= 710.dp * LocalDensity.current.fontScale.coerceAtLeast(1f) && maxHeight >= 310.dp
+        if (wide) {
+            Column(Modifier.fillMaxWidth().height(maxHeight.coerceAtMost(548.dp)).padding(horizontal = 20.dp)) {
+                periods()
+                Row(Modifier.weight(1f).fillMaxWidth().padding(bottom = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    val metricsScroll = wideMetrics
+                    Box(Modifier.weight(1.15f).fillMaxHeight()) {
+                        Column(Modifier.fillMaxSize().padding(end = 10.dp).verticalScroll(metricsScroll)) {
+                            summary()
+                            calendar()
                         }
-                        Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .45f)))
-                        val rankingScroll = wideList
-                        Box(Modifier.weight(1f).fillMaxHeight()) {
-                            LazyColumn(Modifier.fillMaxSize().padding(end = 8.dp), state = rankingScroll, content = ranks)
-                            DesktopVerticalScrollbar(rankingScroll, Modifier.align(Alignment.CenterEnd))
-                        }
+                        DesktopVerticalScrollbar(metricsScroll, Modifier.align(Alignment.CenterEnd))
+                    }
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .45f)))
+                    val rankingScroll = wideList
+                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                        LazyColumn(Modifier.fillMaxSize().padding(end = 8.dp), state = rankingScroll, content = ranks)
+                        DesktopVerticalScrollbar(rankingScroll, Modifier.align(Alignment.CenterEnd))
                     }
                 }
-            } else {
-                val list = narrowList
-                LazyColumn(
-                    state = list, modifier = Modifier.fillMaxWidth().heightIn(max = 620.dp).navigationBarsPadding(),
-                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp),
-                ) {
-                    item(key = "period") { periods() }
-                    item(key = "summary") { summary() }
-                    item(key = "daily-time") { calendar() }
-                    ranks()
-                }
+            }
+        } else {
+            val list = narrowList
+            LazyColumn(
+                state = list, modifier = Modifier.fillMaxWidth().heightIn(max = 620.dp).navigationBarsPadding(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp),
+            ) {
+                item(key = "period") { periods() }
+                item(key = "summary") { summary() }
+                item(key = "daily-time") { calendar() }
+                ranks()
             }
         }
     }
@@ -513,45 +570,70 @@ private fun ReadingWeekdays(calendar: ReadingCalendar, start: LocalDate, today: 
     val motion = LocalMotionEnabled.current
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val cell = maxOf(48.dp, 36.dp * scale, maxWidth / 7f)
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-            weekdays.forEachIndexed { index, reading ->
-                val chosen = choice == index
-                val interaction = remember { MutableInteractionSource() }
-                val ink = animateFloatAsState(if (chosen) 1f else 0f,
-                    if (motion) tween(MangaMotion.Quick) else snap(), label = "weekday")
-                val label = names[index]
-                Column(Modifier.width(cell).clip(RoundedCornerShape(10.dp))
-                    .clickable(interactionSource = interaction, indication = null, enabled = reading.days > 0,
-                        role = androidx.compose.ui.semantics.Role.RadioButton, onClick = {
-                            if (!chosen) {
-                                picked = index
-                                feedback.perform(FeelEvent.Selection)
-                            }
-                        })
-                    .semantics(mergeDescendants = true) {
-                        selected = chosen
-                        stateDescription = "读过 ${reading.days} 天，共 ${readingDuration(reading.millis)}"
-                    }
-                    .motionPress(interaction, enabled = reading.days > 0, pressedScale = .96f)
-                    .padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Canvas(Modifier.width(18.dp).height(86.dp)) {
-                        val radius = CornerRadius(5.dp.toPx())
-                        drawRoundRect(colors.surfaceVariant, cornerRadius = radius)
-                        if (reading.millis > 0L) {
-                            val height = size.height * (reading.millis.toDouble() / maximum).toFloat()
-                            val muted = if (access.increaseContrast) colors.onSurfaceVariant else
-                                lerp(colors.surface, colors.primary, .42f)
-                            drawRoundRect(lerp(muted, colors.primary, ink.value),
-                                Offset(0f, size.height - height), Size(size.width, height), radius)
+        // Keep the whole week visible. Below seven complete targets, turn the
+        // same values into labelled rows instead of hiding days off the edge.
+        val stacked = maxWidth < maxOf(44.dp, 34.dp * scale) * 7
+        val item: @Composable (Int, WeekdayReading, Modifier) -> Unit = { index, reading, bounds ->
+            val chosen = choice == index
+            val interaction = remember { MutableInteractionSource() }
+            val ink = animateFloatAsState(if (chosen) 1f else 0f,
+                if (motion) tween(MangaMotion.Quick) else snap(), label = "weekday")
+            val label = names[index]
+            val action = bounds.clip(RoundedCornerShape(10.dp))
+                .clickable(interactionSource = interaction, indication = null, enabled = reading.days > 0,
+                    role = androidx.compose.ui.semantics.Role.RadioButton, onClick = {
+                        if (!chosen) {
+                            picked = index
+                            feedback.perform(FeelEvent.Selection)
                         }
-                    }
-                    Text(label, color = if (chosen) colors.primary else colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (chosen) FontWeight.Bold else FontWeight.Normal)
+                    })
+                .semantics(mergeDescendants = true) {
+                    selected = chosen
+                    stateDescription = "读过 ${reading.days} 天，共 ${readingDuration(reading.millis)}"
                 }
+                .motionPress(interaction, enabled = reading.days > 0, pressedScale = if (stacked) .99f else .96f)
+            if (stacked) Row(action.heightIn(min = 44.dp).padding(horizontal = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, style = MaterialTheme.typography.bodyMedium,
+                    color = if (chosen) colors.primary else colors.onSurfaceVariant,
+                    fontWeight = if (chosen) FontWeight.Bold else FontWeight.Normal)
+                Canvas(Modifier.weight(1f).height(10.dp)) {
+                    val radius = CornerRadius(5.dp.toPx())
+                    drawRoundRect(colors.surfaceVariant, cornerRadius = radius)
+                    if (reading.millis > 0L) {
+                        val width = size.width * (reading.millis.toDouble() / maximum).toFloat()
+                        val muted = if (access.increaseContrast) colors.onSurfaceVariant else
+                            lerp(colors.surface, colors.primary, .42f)
+                        val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl)
+                            size.width - width else 0f
+                        drawRoundRect(lerp(muted, colors.primary, ink.value), Offset(x, 0f), Size(width, size.height), radius)
+                    }
+                }
+                Text(if (reading.millis > 0L) readingDuration(reading.millis) else "—",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (chosen) colors.primary else colors.onSurfaceVariant)
+            } else Column(action.padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Canvas(Modifier.width(18.dp).height(86.dp)) {
+                    val radius = CornerRadius(5.dp.toPx())
+                    drawRoundRect(colors.surfaceVariant, cornerRadius = radius)
+                    if (reading.millis > 0L) {
+                        val height = size.height * (reading.millis.toDouble() / maximum).toFloat()
+                        val muted = if (access.increaseContrast) colors.onSurfaceVariant else
+                            lerp(colors.surface, colors.primary, .42f)
+                        drawRoundRect(lerp(muted, colors.primary, ink.value),
+                            Offset(0f, size.height - height), Size(size.width, height), radius)
+                    }
+                }
+                Text(label, color = if (chosen) colors.primary else colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (chosen) FontWeight.Bold else FontWeight.Normal)
             }
+        }
+        if (stacked) Column(Modifier.fillMaxWidth()) {
+            weekdays.forEachIndexed { index, reading -> item(index, reading, Modifier.fillMaxWidth()) }
+        } else Row(Modifier.fillMaxWidth()) {
+            weekdays.forEachIndexed { index, reading -> item(index, reading, Modifier.weight(1f)) }
         }
     }
     val selectedDay = weekdays[choice].latest
@@ -835,7 +917,7 @@ private fun WorkReadingJournal(
     }
     var longestFirst by remember { mutableStateOf(false) }
     val shown = remember(dates, longestFirst) { if (longestFirst) dates.sortedByDescending { it.second } else dates }
-    val sum = remember(dates) { dates.sumOf { it.second } }
+    val sum = remember(dates) { dates.fold(0L) { total, row -> total.plusReading(row.second) } }
     val max = remember(dates) { dates.maxOfOrNull { it.second } ?: 1L }
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         MotionIconButton(onClick = onBack, modifier = Modifier.size(48.dp), tooltip = "返回阅读统计") {

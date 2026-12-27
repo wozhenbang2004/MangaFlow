@@ -19,7 +19,6 @@ import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.formatUiDate
-import dev.mangaflow.ui.platform.localToday
 import dev.mangaflow.ui.platform.minusDays
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -35,7 +34,7 @@ private class ManagedGame(val game: GalGame, val week: Long, val runner: GalRunn
     val needsSetup = local && (runner == GalRunner.AUTO || game.needsRunnerSetup(runner))
 }
 
-private class GalManagementIndex(games: List<GalGame>, val dates: List<LocalDate>) {
+private class GalManagementIndex(games: List<GalGame>, visible: Set<String>, val dates: List<LocalDate>) {
     val daily = LongArray(dates.size)
     var total = 0L
         private set
@@ -44,7 +43,7 @@ private class GalManagementIndex(games: List<GalGame>, val dates: List<LocalDate
     private val keys = dates.map { it.toString() }
     val rows = games.map { game ->
         var week = 0L
-        for (i in keys.indices) {
+        if (game.id in visible) for (i in keys.indices) {
             val elapsed = game.playDays[keys[i]] ?: continue
             daily[i] += elapsed.coerceAtMost(Long.MAX_VALUE - daily[i])
             week += elapsed.coerceAtMost(Long.MAX_VALUE - week)
@@ -75,9 +74,11 @@ private class GalManagementIndex(games: List<GalGame>, val dates: List<LocalDate
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalLibraryManagement(
-    library: GalGameLibrary, results: List<GalGame>, enabled: Boolean, onManage: (GalGame) -> Unit,
+    library: GalGameLibrary, results: List<GalGame>, statsRows: List<GalGame>, enabled: Boolean,
+    onStats: () -> Unit, onManage: (GalGame, Boolean) -> Unit,
 ) {
     if (!library.loaded || library.unreadable || results.isEmpty()) {
         Text(when {
@@ -87,15 +88,16 @@ internal fun GalLibraryManagement(
         }, style = MaterialTheme.typography.bodyMedium)
         return
     }
-    val today = localToday()
+    val today = rememberGalStatsDay()
     var chosen by remember { mutableStateOf<GalManagementList?>(null) }
     var day by remember(today) { mutableStateOf<LocalDate?>(null) }
     var page by remember(chosen, day) { mutableStateOf(0) }
     // Replace the holder on any scope change so previously visible private rows disappear immediately.
-    var index by remember(results, today) { mutableStateOf<GalManagementIndex?>(null) }
-    LaunchedEffect(results, today) {
+    var index by remember(results, statsRows, today) { mutableStateOf<GalManagementIndex?>(null) }
+    LaunchedEffect(results, statsRows, today) {
         index = withContext(Dispatchers.Default) {
-            GalManagementIndex(results, (6L downTo 0L).map { today.minusDays(it) })
+            GalManagementIndex(results, statsRows.mapTo(mutableSetOf(), GalGame::id),
+                (6L downTo 0L).map { today.minusDays(it) })
         }
     }
     val list = index ?: return
@@ -119,17 +121,24 @@ internal fun GalLibraryManagement(
         list.local.isEmpty() -> GalManagementList.UNLINKED
         else -> GalManagementList.LOCAL
     }
-    val selected = day
+    val selected = day?.takeIf { (list.daily.getOrNull(list.dates.indexOf(it)) ?: 0L) > 0L }
     val shown = if (selected == null) choices.getValue(section) else remember(list, selected) {
         list.played.filter { (it.game.playDays[selected.toString()] ?: 0L) > 0L }
             .sortedByDescending { it.game.playDays[selected.toString()] }
     }
     val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(14.dp))
+    if (statsRows.isNotEmpty()) Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(14.dp))
         .padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         val duration = selected?.let { list.daily.getOrNull(list.dates.indexOf(it)) } ?: list.total
         val title = selected?.let { formatUiDate(it, "M 月 d 日") } ?: "近 7 天"
-        Text("$title · ${galTrackedTime(duration)}", style = MaterialTheme.typography.titleMedium)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            Text("$title · ${galTrackedTime(duration)}", style = MaterialTheme.typography.titleMedium)
+            MotionTextButton(onStats, enabled = enabled, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                Text("年度统计")
+                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp))
+            }
+        }
         if (list.total > 0L) {
             val longest = list.daily.maxOrNull()?.coerceAtLeast(1L)?.toFloat() ?: 1f
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
@@ -159,7 +168,7 @@ internal fun GalLibraryManagement(
                 }
             }
         }
-        Text("仅统计本机按日记录的游玩时长，手动补记和导入时长只计入累计。",
+        Text("仅统计当前可见版本的本机按日记录。补记和导入时长只计入累计。",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
     }
     fun caption(option: GalManagementList) = "${option.title} · ${choices.getValue(option).size}"
@@ -203,7 +212,7 @@ internal fun GalLibraryManagement(
             if (section == GalManagementList.WEEK) galTrackedTime(selected?.let { game.playDays[it.toString()] } ?: row.week)
             else if (game.autoSnapshotOnExit) "已开启自动备份" else if (game.saveFolderUri != null) "已关联存档" else null,
         ).joinToString(" · ")
-        MotionTextButton(onClick = { onManage(game) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+        MotionTextButton(onClick = { onManage(game, section == GalManagementList.WEEK) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
             enabled = enabled, shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(6.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(game.title, color = colors.onSurface, style = MaterialTheme.typography.titleSmall,

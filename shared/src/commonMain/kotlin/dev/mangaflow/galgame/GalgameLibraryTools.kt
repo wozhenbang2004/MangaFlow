@@ -3,6 +3,7 @@ package dev.mangaflow.galgame
 import dev.mangaflow.ui.motion.MotionCheckOption
 import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -321,29 +322,39 @@ internal fun GalLibraryTools(
     recentScope: GalRecentScope,
     onRecentScope: (GalRecentScope) -> Unit,
     results: List<GalGame>,
+    statsRows: List<GalGame>,
     onFilterChange: (GalLibraryFilter) -> Unit,
     enabled: Boolean,
     onDismiss: () -> Unit,
     onDownloads: () -> Unit,
     onStorage: () -> Unit,
-    onManage: (GalGame) -> Unit,
+    onManage: (GalGame, Boolean) -> Unit,
 ) {
     var tab by rememberSaveable(view) { mutableStateOf(0) }
     val busy = remember(library) { mutableStateOf(false) }
     GalPanel("游戏库管理", onDismiss, dismissEnabled = !busy.value) {
-        CollectionTabs(listOf("管理", "筛选", "备份"), tab, { tab = it },
-            Modifier.fillMaxWidth(), enabled = !busy.value)
-        if (tab != 2) {
-            val scope = if (view == GalView.RECENT) recentScope.title else view.title
-            val total = remember(results) { results.fold(0L) { time, game ->
+        val pages = remember { listOf("管理", "筛选", "备份", "统计") }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            if (maxWidth >= galCollectionTabsWidth(pages))
+                CollectionTabs(pages, tab, { tab = it }, Modifier.fillMaxWidth(), enabled = !busy.value)
+            else GalChoiceMenu(pages[tab], enabled = !busy.value) {
+                pages.forEachIndexed { index, label ->
+                    add(ActionMenuEntry(label, selected = index == tab) { tab = index })
+                }
+            }
+        }
+        val scope = if (view == GalView.RECENT) recentScope.title else view.title
+        if (tab == 0 || tab == 1) {
+            val total = remember(statsRows) { statsRows.fold(0L) { time, game ->
                 time + game.playtimeMillis.coerceAtMost(Long.MAX_VALUE - time)
             } }
-            Text("$scope · 当前结果 ${results.size} 条 · 累计 ${galTrackedTime(total)}",
+            val aggregate = if (statsRows.isEmpty()) "" else " · 可见版本累计 ${galTrackedTime(total)}"
+            Text("$scope · 当前结果 ${results.size} 条$aggregate",
                 style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         when (tab) {
             0 -> {
-                GalLibraryManagement(library, results, enabled, onManage)
+                GalLibraryManagement(library, results, statsRows, enabled, onStats = { tab = 3 }, onManage = onManage)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MotionTextButton(onClick = onDownloads) { Text("下载记录") }
                     MotionTextButton(onClick = onStorage) { Text("游戏与存档空间") }
@@ -351,6 +362,7 @@ internal fun GalLibraryTools(
             }
             1 -> GalLibraryFilters(library, filter, view, recentScope, onRecentScope, onFilterChange, enabled)
             2 -> GalLibraryTransferTools(library, results, enabled, busy)
+            3 -> GalPlayInsights(library, statsRows, scope, enabled) { onManage(it, true) }
         }
     }
 }
@@ -623,6 +635,11 @@ internal fun GalLibraryRecordControls(
             Text("累计 ${galTrackedTime(game.playtimeMillis)}，含手动补记 ${galTrackedTime(game.manualPlaytimeMillis)}",
                 style = MaterialTheme.typography.bodySmall)
         }
+        if (game.requestRetired && game.requestedRunner?.inKayo == false &&
+            game.lastRequestAt > game.lastOpenedAt) {
+            Text("上次启动请求无法核对当前入口。原有补记保留在累计中，下次外部启动后可补记新时长。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (stale && (request != null || game.manualRequestRunner != null)) {
             Text("启动记录或版本已变化。保存其他编辑后，重新打开游玩记录可补记最新一次。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -632,11 +649,13 @@ internal fun GalLibraryRecordControls(
         } else request?.let { route ->
             Text("${formatInstantMillis(requestTime, "yyyy/M/d HH:mm")} · 已请求 ${route.title} 打开",
                 style = MaterialTheme.typography.bodySmall)
+            if (game.requestToken == null) Text("旧版记录未保存启动标识，请核对上方时间和运行器后再修改。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             MangaFormField(minutes, { minutes = it }, label = { Text("本次外部游玩时长（分钟）") },
                 singleLine = true, isError = parsedMinutes == null, enabled = allowed,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
             Text(if (parsedMinutes == null) "请填写整分钟，或留空。"
-                else "下次启动前可修改这次补记。清空后保存可撤销，累计时长会同步更新。",
+                else "只计入累计，不分配到日期。下次启动或更换入口前可修改，清空后保存可撤销。",
                 color = if (parsedMinutes == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall)
         }

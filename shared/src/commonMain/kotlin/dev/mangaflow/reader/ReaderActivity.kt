@@ -18,6 +18,7 @@ import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.formatInstantMillis
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.datetime.TimeZone
 
 /** Only a resumed reader owns the minute ticker; returning from the background refreshes now. */
 @Composable
@@ -54,11 +55,13 @@ internal fun RecordReaderActivity(
                 if (epoch == library.backupRestored.value) confirm(manga.id, chapterId)
             }
             var last = monotonicTimeMillis()
+            var zone = TimeZone.currentSystemDefault()
             fun flush() {
                 val now = monotonicTimeMillis()
                 val elapsed = (now - last).coerceAtLeast(0L)
                 last = now
-                if (elapsed > 0L) library.recordReadingTime(manga, elapsed, wallTimeMillis(), epoch)
+                if (elapsed > 0L) library.recordReadingTime(manga, elapsed, wallTimeMillis(), epoch, zone)
+                zone = TimeZone.currentSystemDefault()
             }
             try {
                 while (true) {

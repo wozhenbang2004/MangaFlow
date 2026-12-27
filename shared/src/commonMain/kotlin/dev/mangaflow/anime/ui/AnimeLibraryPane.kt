@@ -79,9 +79,7 @@ import kotlinx.coroutines.launch
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.*
-import dev.mangaflow.ui.platform.localToday
 import kotlinx.datetime.LocalDate
-import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Instant
 
@@ -212,8 +210,11 @@ internal fun AnimeLibrary(
         if (pendingHistory.any { it.entry.subject.id == id && (!single || it.episode == null || it.episode == record) }) return
         val ticket = controller.prepareHistoryRemoval(owner, state.libraryRestoreEpoch, record.takeIf { single }) ?: return
         pendingHistory = pendingHistory + ticket
-        val message = if (single) "已移除本集记录 · ${animeWatchedEpisodeName(entry, record)}"
-            else "已移除整部观看记录 · ${entry.subject.title}"
+        val message = when {
+            !single -> "已移除整部观看记录 · ${entry.subject.title}"
+            owner.visibleWatchMillis > 0L -> "已移除本集进度，整部时长保留 · ${animeWatchedEpisodeName(entry, record)}"
+            else -> "已移除本集记录 · ${animeWatchedEpisodeName(entry, record)}"
+        }
         removalScope.launch {
             try {
                 // Each queued removal keeps its own undo window. A cancelled host retracts its unconfirmed requests.
@@ -292,9 +293,10 @@ internal fun AnimeLibrary(
             listOf(all, followed, history.bySubject.size)
         }
     }
+    val (today, zone) = rememberAnimeCalendar(contentActive && showingHistory && !state.libraryReadUnavailable)
     val sortedEntries = if (state.libraryReadUnavailable) emptyList() else if (showingHistory) {
         rememberHistoryScope(history, viewState.historyRange,
-            viewState.historyUnfinished, viewState.historyFollowed)
+            viewState.historyUnfinished, viewState.historyFollowed, today, zone)
     } else remember(visibleLibrary, filter, folder, order) {
         val sorted = compareByDescending<AnimeLibraryEntry> { it.pinned }
         val byPreference = when (order) {
@@ -357,15 +359,16 @@ internal fun AnimeLibrary(
     val works = remember(entries, continuation) {
         if (continuation == null) entries else entries.filterNot { it.subject.id == continuation.subject.id }
     }
-    val zone = TimeZone.currentSystemDefault()
-    val today = localToday()
     val days: Map<LocalDate?, List<AnimeLibraryEntry>> = remember(works, showingHistory, zone) {
         if (!showingHistory) mapOf<LocalDate?, List<AnimeLibraryEntry>>(null to works) else works.groupBy { entry ->
             val time = entry.resume?.updatedAt ?: 0L
             if (time > 0L) Instant.fromEpochMilliseconds(time).toLocalDateTime(zone).date else null
         }
     }
-    val showWatchTime = showingHistory && !historyFiltered && !perEpisode && term.isEmpty()
+    // Per-episode, source and search matches are not a partition of the work's watch time.
+    val showWatchTime = showingHistory && !searching && !historyFiltered && !perEpisode &&
+        !state.libraryReadUnavailable && matches != null
+    val footprintVisit = remember(active, showWatchTime, state.libraryRestoreEpoch) { AnimeFootprintVisit() }
     val recordedWatchMillis = remember(showWatchTime, entries) {
         if (!showWatchTime) 0L else entries.fold(0L) { total, entry ->
             total + minOf(entry.visibleWatchMillis, Long.MAX_VALUE - total)
@@ -432,7 +435,13 @@ internal fun AnimeLibrary(
                             sizeToContent = platformKind == PlatformKind.DESKTOP, actionNavigation = true,
                             onPresenceChange = { optionsPresent = it }) {
                             if (showingHistory) {
-                                AnimeQuietLabel("观看时间", Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                if (showWatchTime && entries.isNotEmpty())
+                                    CompactMenuAction(Icons.Outlined.BarChart, "查看观看足迹", onClick = {
+                                        footprintVisit.expanded = true
+                                        scroll.requestScrollToItem(0)
+                                        optionsOpen = false
+                                    })
+                                AnimeQuietLabel("进度记录时间", Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                                 rangeLabels.forEachIndexed { index, label ->
                                     CompactMenuAction(if (index == viewState.historyRange) Icons.Outlined.Check else Icons.Outlined.History,
                                         label, onClick = { viewState.historyRange = index; optionsOpen = false })
@@ -493,7 +502,6 @@ internal fun AnimeLibrary(
                 } else if (!searching && !state.libraryReadUnavailable && matches != null) AnimeQuietLabel(
                     when {
                         perEpisode -> "${entries.size} 集"
-                        !compactFilters && recordedWatchMillis > 0L -> "${entries.size} 部 · ${animeWatchElapsed(recordedWatchMillis)}"
                         else -> "${entries.size} 部"
                     }, Modifier.padding(end = 10.dp))
             }
@@ -539,6 +547,25 @@ internal fun AnimeLibrary(
                             AnimeMessage(if (showingHistory) "观看历史暂时无法读取" else "片单暂时无法读取",
                                 "本地记录已保留。存储恢复前，新观看进度无法保存。",
                                 action = "去发现", onAction = onDiscover)
+                        }
+                        if (showWatchTime && entries.isNotEmpty()) item(key = "watch-footprints") {
+                            AnimeWatchFootprints(footprintVisit, entries, recordedWatchMillis, today, backdrop,
+                                active = contentActive, visible = artwork.shows("watch-footprints")) { shown ->
+                                val id = shown.subject.id
+                                val live = controller.state.value
+                                val checkpoint = shown.resume
+                                if (contentActive && viewState.filter == 2 && viewState.historyMode == 0 &&
+                                    viewState.searchQuery == null && viewState.historyRange == 0 &&
+                                    !viewState.historyUnfinished && !viewState.historyFollowed) {
+                                    if (!live.libraryReadUnavailable && checkpoint != null &&
+                                        live.libraryRestoreEpoch == state.libraryRestoreEpoch &&
+                                        live.library.any { it.subject.id == id && it == history.owners[id] } &&
+                                        controller.historyChoiceCurrent(id, checkpoint, state.libraryRestoreEpoch) &&
+                                        pendingHistory.none { it.entry.subject.id == id && (it.episode == null || it.episode == checkpoint) })
+                                        historyId = id
+                                    else dev.mangaflow.ui.platform.PlatformNotices.show("观看记录已变化，请重新选择。")
+                                }
+                            }
                         }
                         if (continuation != null) {
                             item(key = continuation.subject.id, contentType = "resume-feature") {
@@ -667,13 +694,6 @@ internal fun AnimeLibrary(
                                             (!perEpisode || preview?.resume?.episodeId == record?.episodeId) else null)
                                 }
                             }
-                        }
-                        if (showWatchTime && works.isNotEmpty()) item(key = "visible-watch-time") {
-                            AnimeQuietLabel(when {
-                                recordedWatchMillis > 0L -> "已记录 ${animeWatchElapsed(recordedWatchMillis)} · 仅计新版 Android 可见播放"
-                                platformKind == PlatformKind.ANDROID -> "尚无计时记录 · 旧观看进度不补算"
-                                else -> "观看计时暂仅支持 Android"
-                            }, Modifier.padding(start = 4.dp, end = 4.dp, top = 6.dp))
                         }
                     }
                     if (platformKind == PlatformKind.DESKTOP) DesktopVerticalScrollbar(position,

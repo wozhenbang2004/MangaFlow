@@ -299,7 +299,7 @@ internal fun AnimeEpisodeHistorySheet(
                     Text(entry.subject.title, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (entry.visibleWatchMillis > 0L)
-                        AnimeQuietLabel("本作品已记录观看 ${animeWatchElapsed(entry.visibleWatchMillis)}")
+                        AnimeQuietLabel("整部累计 ${animeWatchElapsed(entry.visibleWatchMillis)}")
                 }
                 MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp), tooltip = "关闭观看记录") {
                     Icon(Icons.Outlined.Close, "关闭观看记录", Modifier.size(20.dp))

@@ -14,9 +14,9 @@ internal const val MAX_OBSERVED_DAYS = 730
  * Missing dates stay missing. No estimate is made from a lifetime total or a resume position. */
 internal fun addObservedDuration(
     days: Map<String, Long>, millis: Long, endedAt: Long = wallTimeMillis(),
+    zone: TimeZone = TimeZone.currentSystemDefault(),
 ): Map<String, Long> {
     if (millis <= 0 || endedAt <= 0) return days
-    val zone = TimeZone.currentSystemDefault()
     val from = (endedAt - millis).coerceAtLeast(0L)
     val updated = days.toMutableMap()
     var end = endedAt

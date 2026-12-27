@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.TimeZone
 
 data class AnimePlayerRequest(
     val asset: AnimePlaybackAsset,
@@ -289,25 +290,31 @@ class AnimeVisibleWatch private constructor(
     internal val millis: Long,
     private val tick: Long,
     private val endedAt: Long,
+    private val zone: TimeZone,
     private val previousMillis: Long,
     private val previousDays: Map<String, Long>,
 ) {
     internal fun days(): Map<String, Long> =
-        addObservedDuration(previousDays, millis - previousMillis, endedAt)
+        addObservedDuration(previousDays, millis - previousMillis, endedAt, zone)
 
     internal companion object {
         fun advance(before: AnimeVisibleWatch?, delta: Long, tick: Long, endedAt: Long): AnimeVisibleWatch? {
-            if (delta <= 0L) return before
-            if (before == null) return AnimeVisibleWatch(delta, tick, endedAt, 0L, emptyMap())
-            val elapsed = before.millis + delta
-            // Steady playback does no calendar lookup or collection allocation. Use a
-            // consistent wall-clock origin despite rounding between the two clocks.
-            val expectedEnd = before.endedAt + delta
-            if (tick - before.tick == delta && endedAt - expectedEnd in -2L..2L)
-                return AnimeVisibleWatch(elapsed, tick, expectedEnd, before.previousMillis, before.previousDays)
-            // A stall, seek, pause or clock change closes the old interval at its own
-            // last output sample, even if the next sample is on a different day.
-            return AnimeVisibleWatch(elapsed, tick, endedAt, before.millis, before.days())
+            if (delta <= 0L || before != null && tick <= before.tick) return before
+            // Capture the civil clock with the output, not when the library writer happens
+            // to run. Changing system zone must not move previously counted minutes.
+            val zone = TimeZone.currentSystemDefault()
+            if (before == null) return AnimeVisibleWatch(delta, tick, endedAt, zone, 0L, emptyMap())
+            // Both backends report elapsed output time, never a media-position delta.
+            // An overlapping sample contributes only the tail after the previous tick.
+            val gap = tick - before.tick
+            val accepted = minOf(delta, gap, Long.MAX_VALUE - before.millis)
+            if (accepted <= 0L) return before
+            val elapsed = before.millis + accepted
+            val expectedEnd = before.endedAt + accepted
+            if (gap == accepted && zone == before.zone && endedAt - expectedEnd in -2L..2L)
+                return AnimeVisibleWatch(elapsed, tick, expectedEnd, zone, before.previousMillis, before.previousDays)
+            // Close a stall, seek, pause or clock discontinuity on its original date.
+            return AnimeVisibleWatch(elapsed, tick, endedAt, zone, before.millis, before.days())
         }
     }
 }

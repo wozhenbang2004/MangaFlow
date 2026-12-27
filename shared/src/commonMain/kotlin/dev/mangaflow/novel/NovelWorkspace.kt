@@ -977,23 +977,6 @@ internal fun NovelWorkspace(
     val dialogOpen = turnFailure != null || pendingTurn?.review != null || historyConfirmation != null ||
         saveConfirmation != null || problem != null || imports.reportOpen || discussion != null ||
         trackingBook != null || personalSheet != null || sourceSheetOwner != null
-    val trackingReadingTime = pageActive && !dialogOpen && pendingTurn == null && readingTarget != null && opened != null &&
-        !needsRestart && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
-    LaunchedEffect(readingActivity, readingTarget, trackingReadingTime) {
-        if (!trackingReadingTime) return@LaunchedEffect
-        val owner = readingTarget?.book?.key ?: return@LaunchedEffect
-        var since = monotonicTimeMillis()
-        try {
-            while (true) {
-                delay(15_000)
-                val now = monotonicTimeMillis()
-                readingActivity.add(owner, now - since, restoreEpoch)
-                since = now
-            }
-        } finally {
-            readingActivity.add(owner, monotonicTimeMillis() - since, restoreEpoch)
-        }
-    }
     val localSurface = bookOpen || browseBack != null || dialogOpen || query.isNotEmpty() ||
         personalQuery != null || historyBook != null
     val nestedBack = localSurface || (navigationVisible && tab != NovelTab.DISCOVER)
@@ -1439,6 +1422,7 @@ internal fun NovelWorkspace(
                 val readerReady by rememberUpdatedState(pageActive && !dialogOpen && lifecycleState.isAtLeast(Lifecycle.State.RESUMED))
                 fun ownsChapter() = readerReady && reading === target && services.library.state.value.restoreEpoch == restoreEpoch
                 key(target, opened.session) { NovelReaderPane(
+                    readingClock = remember(services, opened.session) { services.readingClock(opened.session) },
                     bookTitle = target.book.title, chapterTitle = target.chapter.title, document = opened.document,
                     active = readerReady,
                     sourceId = target.book.sourceId,
@@ -2131,13 +2115,31 @@ internal fun NovelWorkspace(
         NovelPersonalSheet.WENKU_SHELF -> NovelWenkuShelfSheet(services.websiteAccounts, wenkuShelfOwner,
             onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.WENKU_SHELF; openBook(it) }, onDismiss = ::goBack)
         NovelPersonalSheet.STATISTICS -> saveable.SaveableStateProvider("personal/statistics") {
-            NovelStatsSheet(library, readingActivity, resumableBooks, services::label, onOpen = { book ->
-                if (active && personalSheet == NovelPersonalSheet.STATISTICS && selection == null) {
-                    personalSheet = null
-                    bookOriginSheet = NovelPersonalSheet.STATISTICS
-                    openBook(book)
+            val ready by rememberUpdatedState(pageActive && resumed && selection == null && reading == null)
+            fun openStatisticsEntry(book: NovelBook, position: NovelCheckpoint?) {
+                if (!ready || personalSheet != NovelPersonalSheet.STATISTICS || selection != null || reading != null) return
+                val live = services.readingSnapshot()
+                if (live.restoreEpoch != restoreEpoch || live.readUnavailable) return
+                if (position != null) {
+                    if (live.progress.firstOrNull { it.book.key == book.key } != position ||
+                        services.readableCheckpoints(live, listOf(position)).isEmpty()) {
+                        problem = "该版本的续读位置已变化，请重新选择。"
+                        return
+                    }
+                } else if (live.progress.none { it.book == book } && live.chapterProgress.none { it.book == book } &&
+                    live.bookmarks.none { it.book == book } && live.downloads.none { it.book == book }) {
+                    problem = "本机记录已更新，请重新选择。"
+                    return
                 }
-            }, onDismiss = ::goBack)
+                personalSheet = null
+                bookOriginSheet = NovelPersonalSheet.STATISTICS
+                if (position == null) openBook(book) else resumeBook(book.key, position)
+            }
+            key(restoreEpoch) {
+                NovelStatsSheet(personalLibrary, readingActivity, resumableBooks, services::label, ready,
+                    onOpen = { openStatisticsEntry(it, null) }, onResume = { openStatisticsEntry(it.book, it) },
+                    onDismiss = ::goBack)
+            }
         }
         null -> Unit
     }
@@ -2169,7 +2171,7 @@ internal fun NovelWorkspace(
     val prompt = when {
         !active -> null
         history != null -> ActionPrompt("删除阅读历史？",
-            "清除最近阅读、${history.chapters.size} 条章节进度和这本书的逐日时长。保留累计时长、书签和离线内容。",
+            "清除最近阅读、${history.chapters.size} 条章节进度和本书的逐日时长（含朗读）。保留累计时长、书签和离线内容。",
             subject = "${history.book.title} · ${services.label(history.book.sourceId)}\n" +
                 history.recent.chapterPosition())
         offline != null -> {

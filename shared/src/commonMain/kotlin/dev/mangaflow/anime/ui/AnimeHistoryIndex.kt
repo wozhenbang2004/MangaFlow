@@ -13,9 +13,9 @@ import dev.mangaflow.anime.AnimeWatchProgress
 import dev.mangaflow.anime.isHandoff
 import dev.mangaflow.anime.cloud.CLOUD_SOURCE
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
-import dev.mangaflow.ui.platform.localToday
 import dev.mangaflow.ui.platform.minusDays
 import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.atStartOfDayIn
 import kotlinx.datetime.plus
@@ -70,9 +70,9 @@ internal fun rememberAnimeHistoryIndex(state: AnimeScreenState, pending: List<An
     }
 
 @Composable
-internal fun rememberHistoryScope(index: AnimeHistoryIndex, range: Int, unfinished: Boolean, followed: Boolean): List<AnimeLibraryEntry> {
-    val today = localToday()
-    val zone = TimeZone.currentSystemDefault()
+internal fun rememberHistoryScope(
+    index: AnimeHistoryIndex, range: Int, unfinished: Boolean, followed: Boolean, today: LocalDate, zone: TimeZone,
+): List<AnimeLibraryEntry> {
     val window = remember(range, today, zone) {
         val week = today.minusDays(6).atStartOfDayIn(zone).toEpochMilliseconds()
         val tomorrow = today.plus(1, DateTimeUnit.DAY).atStartOfDayIn(zone).toEpochMilliseconds()

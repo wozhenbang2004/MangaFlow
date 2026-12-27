@@ -57,12 +57,16 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.*
@@ -73,8 +77,11 @@ import dev.mangaflow.ui.platform.plusDays
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
 import kotlinx.datetime.isoDayNumber
+import kotlinx.datetime.toLocalDateTime
 import kotlin.math.roundToInt
+import kotlin.time.Instant
 
 private const val FEATURED_PREVIEW = 4
 
@@ -1190,15 +1197,27 @@ internal fun AnimeDiscoveryLoading(label: String) {
 private val animeWeekdays = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 @Composable
-private fun animeCalendarToday(active: Boolean): LocalDate {
-    val today by produceState(localToday(), active) {
-        // Keep the civil week and quarter current across midnight without polling the source.
-        while (active) {
-            value = localToday()
-            delay(60_000L)
+private fun animeCalendarToday(active: Boolean) = rememberAnimeCalendar(active).first
+
+private fun currentAnimeCalendar(): Pair<LocalDate, TimeZone> {
+    val zone = TimeZone.currentSystemDefault()
+    return Instant.fromEpochMilliseconds(wallTimeMillis()).toLocalDateTime(zone).date to zone
+}
+
+/** Date labels, range boundaries and groupings use the same local clock. No source polling. */
+@Composable
+internal fun rememberAnimeCalendar(active: Boolean): Pair<LocalDate, TimeZone> {
+    val resumed = active && LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
+    return key(resumed) {
+        val initial = remember { currentAnimeCalendar() }
+        val calendar by produceState(initial) {
+            while (resumed) {
+                delay(60_000L)
+                value = currentAnimeCalendar()
+            }
         }
+        calendar
     }
-    return today
 }
 
 private fun LocalDate.animeWeekStart(): LocalDate = minusDays((dayOfWeek.isoDayNumber - 1).toLong())

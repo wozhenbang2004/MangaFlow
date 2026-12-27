@@ -34,6 +34,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.datetime.TimeZone
 
 internal enum class GalView(val title: String) {
     DISCOVER("发现"), STAGE("舞台"), LIBRARY("游戏库"), RECENT("最近"), FAVORITES("收藏")
@@ -118,6 +119,8 @@ internal data class GalGame(
     val manualPlaytimeMillis: Long = 0L,
     val requestMinutes: Int = 0,
     val requestToken: String? = null,
+    // Older versions did not issue a token. Only a known entry change retires that history.
+    val requestRetired: Boolean = false,
     // Local observation only. Neither imported totals nor manual adjustments
     // carry evidence of when a game was actually running.
     val playDays: Map<String, Long> = emptyMap(),
@@ -146,8 +149,20 @@ private fun Map<String, Long>.withObservedPlay(
         else updated.keys.sortedDescending().take(MAX_OBSERVED_DAYS).associateWith { updated.getValue(it) }
 }
 
+/** If a recovered host sample has moved old minutes to a different date, clipping that
+ * difference to the new increment would invent a date. Keep the lifetime increment only. */
+private fun Map<String, Long>.consistentAdvance(prior: Map<String, Long>, credited: Long): Boolean {
+    var remaining = credited
+    for ((day, value) in this) {
+        val delta = value - (prior[day] ?: 0L)
+        if (delta !in 0L..remaining) return false
+        remaining -= delta
+    }
+    return true
+}
+
 internal val GalGame.manualRequestRunner: GalRunner?
-    get() = if (lastRequestAt <= lastOpenedAt || lastRequestAt <= 0L) null else when (requestedRunner) {
+    get() = if (requestRetired || lastRequestAt <= lastOpenedAt || lastRequestAt <= 0L) null else when (requestedRunner) {
         GalRunner.ANDROID_APP, GalRunner.PPSSPP, GalRunner.ENGINEHOST, GalRunner.WINLATOR,
         GalRunner.WINDOWS_JAPANESE -> requestedRunner
         else -> null
@@ -170,12 +185,25 @@ internal class GalLibraryConflict(message: String) : IllegalStateException(messa
 
 internal data class GalManualAdjustment(val original: GalGame, val minutes: Int)
 
-internal fun GalGame.sameManualRequest(prior: GalGame): Boolean =
-    id == prior.id && requestToken == prior.requestToken && lastRequestAt == prior.lastRequestAt &&
-        manualRequestRunner == prior.manualRequestRunner && requestMinutes == prior.requestMinutes &&
+private fun GalGame.samePlayEntry(prior: GalGame): Boolean =
+    id == prior.id && addedAt == prior.addedAt && runner == prior.runner && steamId == prior.steamId &&
         folderUri == prior.folderUri && executable == prior.executable && localeLauncherUri == prior.localeLauncherUri &&
         androidPackageName == prior.androidPackageName && androidVersionCode == prior.androidVersionCode &&
-        androidSigningKey == prior.androidSigningKey && pspDocumentUri == prior.pspDocumentUri
+        androidSigningKey == prior.androidSigningKey && pspDocumentUri == prior.pspDocumentUri &&
+        androidEdition?.htmlEntry == prior.androidEdition?.htmlEntry && sameSaveEnvironment(prior)
+
+// Comparison only. A library root plus "bin/game.exe" and its nested "bin" root
+// plus "game.exe" can refer to the same running program.
+private fun GalGame.desktopPlayKey(): String? {
+    val folder = folderUri?.galFolderKey() ?: return null
+    val file = galEntryKey(executable) ?: return null
+    return folder.replace('\\', '/').trimEnd('/').lowercase() + "/" + file
+}
+
+internal fun GalGame.sameManualRequest(prior: GalGame): Boolean =
+    samePlayEntry(prior) && requestToken == prior.requestToken && requestRetired == prior.requestRetired &&
+        lastRequestAt == prior.lastRequestAt &&
+        manualRequestRunner == prior.manualRequestRunner && requestMinutes == prior.requestMinutes
 
 private fun GalGame.adjustRequestTime(change: GalManualAdjustment?): GalGame {
     if (change == null) return this
@@ -433,6 +461,7 @@ internal fun encodeGalGame(game: GalGame): JSONObject = JSONObject()
             JSONObject(game.hostDayCounters.mapValues { (_, days) -> JSONObject(days) }))
         if (game.requestMinutes > 0) put("requestMinutes", game.requestMinutes)
         if (game.requestToken != null) put("requestToken", game.requestToken)
+        if (game.requestRetired) put("requestRetired", true)
     }
     .put("lastHostSession", game.lastHostSession).put("lastHostMillis", game.lastHostMillis)
     .put("hostCounters", JSONObject(game.hostCounters))
@@ -478,6 +507,7 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
         it in 0L..Int.MAX_VALUE.toLong() && it <= entry.manualTime() / 60_000L
     }?.toInt() ?: 0,
     requestToken = entry.optString("requestToken", null)?.takeIf { it.length in 1..80 },
+    requestRetired = entry.optBoolean("requestRetired"),
     lastHostSession = entry.optString("lastHostSession", null), lastHostMillis = entry.optLong("lastHostMillis").coerceAtLeast(0),
     lastSettlement = entry.readGalSettlement(),
     hostCounters = entry.optJSONObject("hostCounters")?.let { counters ->
@@ -520,7 +550,7 @@ private fun GalGame.portableGame(): GalGame {
         kirikiriWebCompatible = null, androidEdition = null, androidVersionCode = null,
         lastHostSession = null, lastHostMillis = 0, hostCounters = emptyMap(), lastRequestAt = 0, requestedRunner = null,
         playDays = emptyMap(), hostDayCounters = emptyMap(), lastSettlement = null,
-        requestToken = null, requestMinutes = 0,
+        requestToken = null, requestMinutes = 0, requestRetired = false,
         autoSnapshotOnExit = false, preferEmbeddedWindow = true,
         catalogReference = catalogReference?.takeIf { cleanLink(it.page) },
     )
@@ -594,8 +624,10 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     fun newGame(title: String) = GalGame(randomUuid(), title.take(200), addedAt = wallTimeMillis())
 
     fun canChangeLaunchTarget(stored: GalGame, update: GalGame): Boolean =
-        (!isStarting(stored.id) && stored.id !in activeSessions && stored.id != activeSaveGame && !hasLiveGalHost(stored.id)) ||
-            update.sameLaunchSettings(stored) && update.sameSaveEnvironment(stored)
+        update.sameLaunchSettings(stored) && update.samePlayEntry(stored) ||
+            (!isStarting(stored.id) && stored.id !in activeSessions && stored.id != activeSaveGame &&
+                stored.id !in failedPlaytimes && stored.id !in pendingHostWrites &&
+                (platformKind != PlatformKind.ANDROID || !hasPendingGalHost(context, stored.id)))
 
     suspend fun save(game: GalGame, expected: GalGame? = null, inserting: Boolean = false,
         inspected: Boolean = false, decision: GalSaveLinkDecision? = null) {
@@ -630,7 +662,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         if (prior == null) current + updated
         else current.map { entry ->
             if (entry.id == game.id) check(canChangeLaunchTarget(entry, updated)) {
-                "请先退出游戏并等待存档处理完成，再修改启动位置或方式。"
+                "请先退出游戏，完成存档和游玩记录写入，再修改启动位置或方式。"
             }
             if (entry.id != game.id) entry else updated.copy(
                 lastOpenedAt = maxOf(game.lastOpenedAt, entry.lastOpenedAt),
@@ -638,7 +670,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 playDays = entry.playDays, hostDayCounters = entry.hostDayCounters,
                 lastRequestAt = entry.lastRequestAt, requestedRunner = entry.requestedRunner,
                 manualPlaytimeMillis = entry.manualPlaytimeMillis, requestMinutes = entry.requestMinutes,
-                requestToken = entry.requestToken,
+                requestToken = entry.requestToken, requestRetired = entry.requestRetired,
                 lastHostSession = entry.lastHostSession, lastHostMillis = entry.lastHostMillis, hostCounters = entry.hostCounters,
                 lastSettlement = entry.lastSettlement,
                 saveFolderUri = linked,
@@ -848,8 +880,14 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             check(registered.folderConflict(current) == null) { "此入口已属于另一部作品，请在游戏库核对。" }
             if (original == null) current + registered else current.map { if (it.id == original.id) registered else it }
         }
-        return registered
+        return committedRegistration(registered)
     }
+
+    // Storage validation may retire an edit token or an exit summary during registration.
+    // Return the committed row to the next screen so it never reuses a stale request.
+    private fun committedRegistration(target: GalGame): GalGame =
+        items.orEmpty().firstOrNull { it.samePlayEntry(target) }
+            ?: throw GalLibraryConflict("启动入口已变化，请重新打开游戏库核对。")
 
     private fun List<GalGame>.matchingApp(app: GalAppShortcut): GalGame? {
         val matches = filter { it.androidPackageName == app.packageName }
@@ -899,7 +937,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 androidVersionCode = app.versionCode, runner = GalRunner.ANDROID_APP)
             if (original == null) current + registered else current.map { if (it.id == original.id) registered else it }
         }
-        return registered
+        return committedRegistration(registered)
     }
 
     suspend fun updatePlayRecord(expected: GalGame, status: GalPlayStatus, tags: List<String>, notes: String, score: Int?,
@@ -907,6 +945,9 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         mutate { current ->
             val id = expected.id
             check(current.any { it.sameRecordFields(expected) }) { "游玩记录已变化，请重新打开后再编辑。" }
+            if (adjustment != null) check(!isStarting(id) && id !in activeSessions && !hasLiveGalHost(id)) {
+                "正在启动或结算游戏，请稍后重新核对补记记录。"
+            }
             current.map { entry ->
                 if (entry.id != id) entry else entry.adjustRequestTime(adjustment).copy(
                     playStatus = status, customTags = normalizedGalTags(tags),
@@ -991,14 +1032,27 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         current.map { if (it.id == expected.id) it.copy(favorite = !it.favorite) else it }
     }
 
-    suspend fun noteOpened(id: String) = mutate { current ->
-        current.map { if (it.id == id) it.copy(lastOpenedAt = wallTimeMillis()) else it }
-    }
-
-    suspend fun noteLaunchRequest(id: String, runner: GalRunner) = mutate { current ->
-        current.map { entry ->
-            if (entry.id != id) entry else entry.copy(lastRequestAt = wallTimeMillis(), requestedRunner = runner,
-                requestMinutes = 0, requestToken = if (runner.inKayo) null else randomUuid())
+    // Write the dispatch before releasing the launch reservation. The UI may have been
+    // dismissed while the OS accepted the request, or another edition may now be selected.
+    private suspend fun noteDispatch(target: GalGame, runner: GalRunner, at: Long, opened: Boolean) {
+        withContext(NonCancellable) {
+            try {
+                mutate { current ->
+                    check(current.any { it.samePlayEntry(target) })
+                    current.map { entry ->
+                        when {
+                            entry.id != target.id -> entry
+                            opened -> entry.copy(lastOpenedAt = maxOf(entry.lastOpenedAt, at),
+                                requestRetired = entry.lastRequestAt > 0L)
+                            else -> entry.copy(lastRequestAt = at, requestedRunner = runner, requestMinutes = 0,
+                                requestToken = if (runner.inKayo) null else randomUuid(), requestRetired = false)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // The transfer already happened. Do not turn a record error into a launch retry.
+                PlatformNotices.show("已发起启动，但未能写入本次记录。请检查本机可用空间。")
+            }
         }
     }
 
@@ -1044,7 +1098,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                         val prior = dayCounters[receipt.sessionId]
                         // Old cumulative counters without daily checkpoints do not
                         // prove how much of a multi-day receipt was already included.
-                        if (counted == 0L || prior != null)
+                        if ((counted == 0L || prior != null) && receipt.playDays.consistentAdvance(prior.orEmpty(), credited))
                             days = days.withObservedPlay(receipt.playDays, credited, prior.orEmpty())
                         dayCounters[receipt.sessionId] = receipt.playDays
                     }
@@ -1099,6 +1153,13 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                     "游戏位置或启动选项已变化，请重新选择作品。"
                 }
                 requireIdleSaveTree(stored)
+                val program = if (platformKind == PlatformKind.DESKTOP) stored.desktopPlayKey() else null
+                if (program != null) {
+                    check(items.orEmpty().none { peer ->
+                        peer.id != stored.id && (isStarting(peer.id) || peer.id in activeSessions) &&
+                            peer.desktopPlayKey() == program
+                    }) { "同一启动文件已在另一个版本中运行或结算。请先回到原版本。" }
+                }
             }
             if (game.saveFolderUri != null) galSaveRecoveryWarning(context, game)?.let { error(it) }
             if (!canLaunch()) return null
@@ -1109,8 +1170,16 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 if (!canLaunch()) return null
             }
             suspend fun start(): GalLaunchResult {
+                val at = wallTimeMillis()
                 val result = launchGalGame(context, game, route)
-                if (result.status == GalLaunchStatus.STARTED) trackSession(game.id, result.session)
+                when (result.status) {
+                    GalLaunchStatus.STARTED -> {
+                        if (result.session != null) trackSession(game.id, result.session)
+                        else if (route != GalRunner.WINDOWS) noteDispatch(game, route, at, opened = true)
+                    }
+                    GalLaunchStatus.OPENING, GalLaunchStatus.HANDED_OFF -> noteDispatch(game, route, at, opened = false)
+                    else -> Unit
+                }
                 return result
             }
             // Register a real Windows process even if navigation cancels the waiting screen.
@@ -1150,6 +1219,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         val duration = last.duration ?: return null
         if (game.id in activeSessions || last.openedAt < game.lastRequestAt ||
             last.openedAt < game.lastOpenedAt) return null
+        if (last.interrupted) return "上次会话中断 · 已记录 ${galTrackedTime(duration)} · 未确认退出和存档"
         return "上次游玩 ${galTrackedTime(duration)}" + when {
             last.backup == GalExitBackup.SAVED -> " · 已自动备份"
             game.id in autoSnapshotFailures -> " · 自动备份失败"
@@ -1187,6 +1257,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     private suspend fun checkpoint(
         id: String, session: GalRunningSession, elapsed: Long, minimumAdvance: Long = 0L,
+        nextZone: TimeZone = TimeZone.currentSystemDefault(),
     ) = accounting.withLock {
         if (sessions[id] !== session || elapsed <= session.sampledMillis) return@withLock
         val increment = elapsed - session.sampledMillis.coerceAtLeast(0L)
@@ -1198,8 +1269,9 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         // capped by its exit callback. Retrying after midnight keeps the original dates.
         val end = if (session.openedAt in 1L..(Long.MAX_VALUE - elapsed)) session.openedAt + elapsed else 0L
         uncommitted[id] = PlayDelta(maxOf(session.openedAt, prior?.openedAt ?: 0L),
-            millis + credited, addObservedDuration(prior?.days.orEmpty(), credited, end))
+            millis + credited, addObservedDuration(prior?.days.orEmpty(), credited, end, session.segmentZone))
         session.sampledMillis = elapsed
+        session.segmentZone = nextZone
         commitPlaytimes()
     }
 
@@ -1258,8 +1330,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         false
     }
 
-    fun trackSession(id: String, session: GalRunningSession?) {
-        if (session == null || id in activeSessions) return
+    private fun trackSession(id: String, session: GalRunningSession) {
+        if (id in activeSessions || sessions.values.any { it === session }) return
         val owner = items.orEmpty().firstOrNull { it.id == id }
         val autoSnapshot = owner?.takeIf { platformKind == PlatformKind.DESKTOP && galSaveBackupsAvailable &&
             it.autoSnapshotOnExit && it.saveFolderUri != null }
@@ -1495,8 +1567,19 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         if (proposed == current) return@withLock
         withContext(NonCancellable) {
             val next = withContext(Dispatchers.IO) {
+                val byId by lazy { current.associateBy(GalGame::id) }
                 val checked = proposed.mapIndexed { index, game ->
-                    if (game === current.getOrNull(index)) game else game.validateSettlement()
+                    val old = current.getOrNull(index)
+                    if (game === old) return@mapIndexed game
+                    val checkedGame = game.validateSettlement()
+                    if (game.requestRetired || game.lastRequestAt <= 0L || game.requestedRunner?.inKayo != false)
+                        return@mapIndexed checkedGame
+                    // Keep prior totals and the hand-off history. Moving an entry, upgrading an
+                    // APK or switching cores retires the old edit even after switching back.
+                    val prior = old?.takeIf { it.id == game.id } ?: byId[game.id]
+                    if (prior != null && game.requestToken == prior.requestToken &&
+                        game.lastRequestAt == prior.lastRequestAt && !game.samePlayEntry(prior))
+                        checkedGame.copy(requestRetired = true) else checkedGame
                 }
                 val json = JSONArray()
                 checked.forEach { json.put(encodeGalGame(it)) }
