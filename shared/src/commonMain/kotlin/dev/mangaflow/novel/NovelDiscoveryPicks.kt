@@ -131,7 +131,7 @@ private suspend fun rankNovelPicks(
         val title = novelComparisonText(book.title)
         if (title.isEmpty() || title in recentTitles || title in titles) return@mapIndexedNotNull null
         val source = sources[book.sourceId]?.takeIf { sources.size > 1 }
-        val held = reading.saved[book.key]?.sameDownloadEdition(book) == true
+        val held = reading.saved[book.key]?.sameReadingEdition(book) == true
         val (score, reason) = model.score(book, held, source) ?: return@mapIndexedNotNull null
         val cover = novelCoverUrl(book) ?: return@mapIndexedNotNull null
         if (!covers.add(cover)) return@mapIndexedNotNull null

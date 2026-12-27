@@ -501,6 +501,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val generation: Long, val restoreEpoch: Long, val route: DownloadRouteSnapshot,
         val cacheGeneration: Long)
     private var detailRelatedRequest: DetailRelatedRequest? = null
+    // A cached relation can remain visible during refresh. Only rows actually
+    // observed under this reference, route and restore/cache epoch can be opened.
+    private val relatedEvidence = linkedMapOf<DetailRelatedRequest, List<AnimeRelatedSubject>>()
     private data class RelatedSourceRefreshReceipt(
         val subjectId: String, val titleId: String, val titleUrl: String, val savedRevision: String,
         val revision: String, val route: DownloadRouteSnapshot, val visit: Pair<Long, Long>,
@@ -1296,6 +1299,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         cancelNativeMetadataResolution()
                         cancelDetailRelated()
                         relatedSourceSnapshots.clear()
+                        relatedEvidence.clear()
                         nativeDiscussionOwner = null
                         discussion.open(null)
                         retryNativeReference = null
@@ -1642,15 +1646,24 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun knownDiscoverySubject(reference: AnimeSourceTitle, allowIndexIdentity: Boolean = false): AnimeSubject? {
         if (isRetiredAnimeSource(reference.sourceId)) return null
         if (reference.sourceRevision != null && reference.sourceRevision != discoverySourceRevision(reference.sourceId)) return null
-        val stored = library.state.value
+        val stored = library.loadedReadableSnapshot() ?: return null
         val ids = stored.bindings.filter { it.catalog.sourceId == reference.sourceId &&
-            it.catalog.id == reference.id && it.catalog.url == reference.url }
+            it.catalog.id == reference.id && it.catalog.url == reference.url &&
+            (it.catalog.sourceRevision == null || it.catalog.sourceRevision == reference.sourceRevision) &&
+            reference.sourceId !in stored.entries[it.subjectId]?.excludedSourceIds.orEmpty() }
             .map { it.subjectId }.toMutableSet()
-        if (allowIndexIdentity) stored.entries.values.filter { entry ->
-            "native-source" !in entry.subject.externalIds && reference.externalIds.any { (provider, id) ->
-                id.isNotBlank() && entry.subject.externalIds[provider] == id
-            }
-        }.forEach { ids += it.subject.id }
+        // Extension-private IDs can be reused across catalogues. A foreign catalogue
+        // may reuse only a compatible declared public ID, not an arbitrary matching field.
+        val evidence = if (allowIndexIdentity) animeAuthoritativeIds(reference.externalIds) else emptySet()
+        if (evidence.isNotEmpty()) for (entry in stored.entries.values) {
+            val subject = entry.subject
+            if ("native-source" in subject.externalIds || reference.sourceId in entry.excludedSourceIds ||
+                reference.year != null && subject.year != null && subject.year != reference.year) continue
+            val known = animeAuthoritativeIds(animeSubjectIds(subject))
+            if (known.none { it in evidence } || conflictingAnimeIds(known, evidence)) continue
+            if (!animeWorkTitlesConflict(listOf(subject.title, subject.originalTitle), listOf(reference.title)))
+                ids += subject.id
+        }
         // This is the fresh catalogue-card route, not an explicit reopen from history.
         // A saved association must not send a current source card to a retired owner.
         return ids.mapNotNull { stored.entries[it]?.subject }
@@ -1769,10 +1782,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             !currentDetail(detailGeneration, subject.id)) return emptyList()
         val stored = library.state.value
         val bindings = onlineBindings(stored, subject.id)
+        val native = nativeWorkReference(subject, stored)
         val generation = metadata.cacheGeneration
         return relatedSourceSnapshots.mapNotNull { (request, saved) ->
+            val nativeOwner = native != null && native.sourceId == request.sourceId && native.id == request.titleId &&
+                native.url == request.titleUrl && request.refreshReceipt == null &&
+                (native.sourceRevision == null || native.sourceRevision == request.revision)
             if (request.subjectId != subject.id || request.restoreEpoch != stored.restoreEpoch ||
-                saved.cacheGeneration != generation || bindings.none { binding ->
+                saved.cacheGeneration != generation || !nativeOwner && bindings.none { binding ->
                     binding.catalog.let {
                         it.sourceId == request.sourceId && it.id == request.titleId && it.url == request.titleUrl &&
                             (if (request.refreshReceipt == null) it.sourceRevision == null || it.sourceRevision == request.revision
@@ -1803,7 +1820,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (!ownsRelatedSource(request)) throw CancellationException("Related catalogue changed")
         check(results.all { row -> row.sourceId == request.sourceId && row.sourceRevision == request.revision &&
             row.id.isNotBlank() && row.url.isNotBlank() }) { "推荐条目的来源身份已变化。" }
-        val items = results.filterNot { it.id == request.titleId }.distinctBy { it.id }
+        val items = results.filterNot { it.id == request.titleId }.distinctBy { it.id to it.url }
         check(metadata.cacheGeneration == cacheGeneration) { "资料缓存已清理，请重新读取来源推荐。" }
         val key = request.copy(generation = 0L)
         relatedSourceSnapshots.remove(key)
@@ -1814,37 +1831,31 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     internal fun canOpenDetailSourceRelated(request: AnimeRelatedSourceRequest, target: AnimeSourceTitle): Boolean =
         target.sourceId == request.sourceId && target.sourceRevision == request.revision &&
-            target.id.isNotBlank() && target.id != request.titleId && target.url.isNotBlank() && ownsRelatedSource(request)
+            target.id.isNotBlank() && target.id != request.titleId && target.url.isNotBlank() && ownsRelatedSource(request) &&
+            relatedSourceSnapshots[request.copy(generation = 0L)]?.let { saved ->
+                saved.cacheGeneration == metadata.cacheGeneration && target in saved.items
+            } == true
 
     /** Search grouping supplies candidates, never a persisted work/episode association. */
     fun openSearchGroup(group: AnimeSearchGroup, preferredReference: AnimeSourceTitle? = null) {
         val candidates = currentVideoCandidates(group.sources)
         val query = searchState.value.query
         val native = if (preferredReference != null)
-            candidates.firstOrNull { it == preferredReference } ?: return
+            candidates.firstOrNull { it == preferredReference } ?: run {
+                notice("所选版本已变化，请返回搜索重新选择。")
+                return
+            }
         else searchOpeningReference(group)
         val subject = native?.let(::sourceSubject) ?: group.subject ?: return
         openDetail(subject, resumeEpisodeId = null, nativeReference = native, sourceCandidates = candidates,
             searchTerm = query)
     }
 
-    /** A saved work keeps its owner; a new, independently covered catalogue need not wait for one provider. */
+    /** Opening a work must agree with its displayed identity. Metadata and the
+     * playback candidates remain independent, including during an early result tap. */
     internal fun searchOpeningReference(group: AnimeSearchGroup): AnimeSourceTitle? {
-        val subject = group.subject
-        val loadedLibrary = library.loadedReadableSnapshot()
-        val entries = (loadedLibrary ?: library.state.value).entries
-        if (subject != null && subject.id in entries) return null
-        val uniqueHits = currentVideoCandidates(group.sources).groupBy { it.sourceId }.values
-            .mapNotNull { it.singleOrNull() }
-        val direct = uniqueHits.minByOrNull { searchSourceOrder(it.sourceId) } ?: return null
-        // Search already verified the Douban document. Keep its synopsis, year,
-        // aliases and work ID when the only native hit also passes strict matching.
-        // An explicit version choice has no group subject, and a saved owner wins.
-        if (loadedLibrary != null && subject != null && subject.canonicalDoubanId() != null &&
-            sourceSubject(direct).id !in entries && (uniqueHits.count { autoPlaySubjectMatches(subject, it) } >= 2 ||
-                uniqueHits.size == 1 && subject.description.isNotBlank() && autoPlaySubjectMatches(subject, direct)))
-            return null
-        return direct
+        if (group.subject != null) return null
+        return currentVideoCandidates(group.sources).singleOrNull()
     }
 
     internal fun currentVideoCandidates(candidates: List<AnimeSourceTitle>): List<AnimeSourceTitle> =
@@ -1931,6 +1942,73 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val exact = projectEpisodePosition(stored, mutableState.value.detail, row.episodeId)
         return if (exact == null) row == entry.resume && row.episodeId !in stored.progress
             else exact == row || row.subjectId.isBlank() && exact == row.copy(subjectId = subjectId)
+    }
+
+    /** A result card is a local observation, never a probe of a remote video.
+     * Keep the episode, offline generation and successor shown before the click. */
+    internal data class CatalogueCheckpoint(
+        val entry: AnimeLibraryEntry, val row: AnimeWatchProgress, val epoch: Long,
+        val fileGeneration: String?, val next: AnimeEpisode? = null, val nextGeneration: String? = null,
+        val issue: String? = null,
+    )
+
+    internal fun catalogueCheckpoint(subjectId: String, epoch: Long,
+        version: AnimeSourceTitle? = null): CatalogueCheckpoint? {
+        val stored = library.loadedReadableSnapshot()?.takeIf { it.restoreEpoch == epoch } ?: return null
+        val entry = stored.entries[subjectId]?.takeIf { it.subject.id == subjectId } ?: return null
+        val row = entry.resume ?: return null
+        if (row.episodeId.isBlank() || !row.completed && row.positionMs <= 0L ||
+            row.subjectId != subjectId && (row.subjectId.isNotEmpty() || stored.legacyProgressOwners[row.episodeId] != subjectId) ||
+            row.updatedAt <= (stored.dismissedResume[subjectId] ?: -1L) ||
+            row.updatedAt <= (stored.clearedHistoryAt[subjectId] ?: -1L) ||
+            row.updatedAt <= (stored.clearedEpisodes[subjectId to row.episodeId] ?: -1L)) return null
+        val native = entry.subject.externalIds["native-source"]
+        if (version == null) {
+            if (entry.subject.canonicalDoubanId() == null && entry.subject.canonicalBangumiId() == null) return null
+        } else {
+            if (native != version.sourceId || row.sourceId != native || sourceSubject(version).id != subjectId ||
+                version.sourceRevision != discoverySourceRevision(version.sourceId)) return null
+            val saved = stored.bindings.singleOrNull { it.subjectId == subjectId && it.catalog.sourceId == native }?.catalog
+                ?: return null
+            if (saved.id != version.id || saved.url != version.url || saved.sourceRevision != version.sourceRevision) return null
+        }
+        val local = row.localDownloadId != null
+        val generation = if (local) historyDownloadGeneration(subjectId, row, downloads.playable.value) else null
+        val observed = CatalogueCheckpoint(entry, row, epoch, generation)
+        fun unavailable(reason: String) = observed.copy(issue = reason)
+        if (row.sourceId in entry.excludedSourceIds || isRetiredAnimeSource(row.sourceId))
+            return unavailable("原片源已停用")
+        if (local && generation == null) return unavailable("离线文件待核对")
+        if (row.isHandoff) return unavailable("接力进度 · 请选片源")
+        if (row.sourceId != CLOUD_SOURCE && sources.provider(row.sourceId) == null)
+            return unavailable("原片源暂不可用")
+        if (!historyChoiceCurrent(subjectId, row, epoch) ||
+            !row.completed && projectEpisodePosition(stored, state.value.detail, row.episodeId) == null)
+            return unavailable("请核对观看记录")
+        if (!local) {
+            if (playbackHistoryRoute(row.sourceId) == null) return unavailable("原片源暂不可用")
+            if (!row.completed && row.resumeLineKey != null && savedResumeInput(subjectId, row.episodeId) == null)
+                return unavailable("原线路已变化")
+        }
+        if (!row.completed) return observed
+        val target = continuationTarget(subjectId, row) ?: return unavailable("已看完本集")
+        if (!target.followsCompleted) return observed
+        val next = target.episode
+        if (next.id in entry.completedEpisodeIds || next.subjectId != subjectId) return unavailable("已看完本集")
+        if (local) {
+            val successor = offlineContinuation(subjectId, row, downloads.playable.value)?.next
+            if (successor == null || successor.episode.id != next.id || successor.completedGeneration == null)
+                return unavailable("暂无同版本离线下一集")
+            return observed.copy(next = next, nextGeneration = successor.completedGeneration)
+        }
+        if (next.id in stored.progress || next.id in stored.legacyResumeOffsets)
+            return unavailable("下一集已有记录，请核对版本")
+        next.airDate?.takeIf { it.isNotBlank() }?.let { date ->
+            val today = Instant.fromEpochMilliseconds(wallTimeMillis()).toLocalDateTime(TimeZone.currentSystemDefault()).date
+            if (runCatching { LocalDate.parse(date) > today }.getOrDefault(true))
+                return unavailable("下一集待更新")
+        }
+        return observed.copy(next = next)
     }
 
     private fun openHistoryDownload(entry: AnimeLibraryEntry, row: AnimeWatchProgress) {
@@ -3272,6 +3350,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     internal fun retryDetailRelated() = loadDetailRelated(forceRefresh = true)
 
+    internal fun canOpenDetailRelated(item: AnimeRelatedSubject): Boolean {
+        val request = detailRelatedRequest ?: return false
+        if (!foreground || !canReadDetailRelated(request.subjectId) || request.generation != detailGeneration ||
+            request.referenceId != currentRelatedReference()?.id || item.subject.canonicalBangumiId() == null ||
+            library.state.value.restoreEpoch != request.restoreEpoch || metadata.cacheGeneration != request.cacheGeneration ||
+            runCatching { routing.sourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME) }.getOrNull() != request.route)
+            return false
+        return item in mutableState.value.related.items && item in relatedEvidence[request.copy(generation = 0L)].orEmpty()
+    }
+
     internal fun canReadDetailRelated(subjectId: String): Boolean =
         relatedSourceOpening == relatedSourceVisit && currentDetail(detailGeneration, subjectId) &&
             !mutableState.value.libraryReadUnavailable
@@ -3309,18 +3397,28 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 currentRelatedReference()?.id == request.referenceId
             fun current() = ownsPage() && metadata.cacheGeneration == request.cacheGeneration &&
                 runCatching { routing.sourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME) }.getOrNull() == request.route
+            fun observed(items: List<AnimeRelatedSubject>) {
+                val key = request.copy(generation = 0L)
+                relatedEvidence.remove(key)
+                relatedEvidence[key] = items
+                while (relatedEvidence.size > 16) relatedEvidence.remove(relatedEvidence.keys.first())
+            }
             try {
                 val items = withTimeoutOrNull(12_000L) {
                     metadata.related(reference, request.route, forceRefresh) { cached ->
                         withContext(Dispatchers.Main.immediate) {
-                            if (current() && mutableState.value.related.items.isEmpty()) mutableState.update {
-                                it.copy(related = it.related.copy(items = cached, loaded = true))
+                            if (current()) {
+                                observed(cached)
+                                mutableState.update { it.copy(related = it.related.copy(items = cached, loaded = true)) }
                             }
                         }
                     }
                 } ?: error("读取相关番剧超时，请重试。")
-                if (current()) mutableState.update { it.copy(related = AnimeRelatedState(
-                    referenceId = reference.id, items = items, loaded = true)) }
+                if (current()) {
+                    observed(items)
+                    mutableState.update { it.copy(related = AnimeRelatedState(
+                        referenceId = reference.id, items = items, loaded = true)) }
+                }
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 if (current()) mutableState.update { it.copy(related = it.related.copy(loading = false,
@@ -3590,6 +3688,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun closeDetail() {
         retryNativeReference = null
         relatedSourceSnapshots.clear()
+        relatedEvidence.clear()
         closePlayback()
         nativeDiscussionOwner = null
         nativeMetadataJob?.cancel()
@@ -10155,6 +10254,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 detailJob?.cancel(); cancelDetailScores(); boundCatalogJob?.cancel(); cancelDetailRelated(); previewJob?.cancel()
                 cancelDetailInformation()
                 relatedSourceSnapshots.clear()
+                relatedEvidence.clear()
                 nativeMetadataJob?.cancel()
                 cancelNativeMetadataResolution()
                 nativeDiscussionOwner = null

@@ -11,32 +11,24 @@ internal suspend fun NovelServices.workCenterEditions(
 ): List<NovelBook> = withContext(Dispatchers.Default) {
     val single = listOf(selected)
     if (selected !in results || !canOpenOnlineBook(selected)) return@withContext single
-    val title = novelComparisonText(selected.title)
-    if (title.isBlank()) return@withContext single
-    val available = results.filter { canOpenOnlineBook(it) }.groupBy(NovelBook::key)
-    val candidates = available.values.mapNotNull { it.distinct().singleOrNull() }
-        .filter { novelComparisonText(it.title) == title }
-    val bylines = candidates.associate { it.key to novelComparisonText(it.author) }
-    val author = bylines[selected.key] ?: return@withContext single
-    val conflict = bylines.values.filter(String::isNotBlank).distinct().size > 1
-    if (author.isBlank() && conflict) return@withContext single
-    val compatible = candidates.filter { !conflict || bylines[it.key] == author }
-        .groupBy(NovelBook::sourceId)
-    if (compatible[selected.sourceId]?.singleOrNull() != selected) return@withContext single
-    single + compatible.values.mapNotNull { it.singleOrNull() }.filter { it.key != selected.key }
+    val authorized = results.asSequence().filter { canOpenOnlineBook(it) }.groupBy(NovelBook::key)
+    val unique = authorized.values.mapNotNull { cards ->
+        val first = cards.first()
+        first.takeIf { cards.all { it == first } }
+    }
+    val group = groupNovelEditions(unique).firstOrNull { row -> row.any { it == selected } }
+        ?: return@withContext single
+    single + group.filter { it.key != selected.key }
 }
 
 /** Directory metadata can be richer than a search card. Recheck it when showing
  * other editions, without giving the same title permission to redirect progress. */
-internal fun NovelBook.compatibleWith(other: NovelBook): Boolean {
-    val titleKey = novelComparisonText(title)
-    return titleKey.isNotBlank() && titleKey == novelComparisonText(other.title) &&
-        (author.isBlank() || other.author.isBlank() || novelComparisonText(author) == novelComparisonText(other.author))
-}
+internal fun NovelBook.compatibleWith(other: NovelBook): Boolean =
+    !conflictsWithEdition(other) && workIdentity.accepts(other.workIdentity)
 
 internal fun NovelBook.acceptsEditionPosition(point: NovelCheckpoint): Boolean =
-    sameDownloadEdition(point.book) && !point.chapter.ambiguous && point.chapter.locator.isNotBlank() &&
-        compatibleWith(point.book)
+    sameReadingEdition(point.book) && !point.chapter.ambiguous && point.chapter.locator.isNotBlank()
+
 
 /** A directory suggestion, never a progress mapping. Keep the target's native locators. */
 internal class NovelEditionMatch(
@@ -77,7 +69,7 @@ private val ordinal = Regex("^第?([0-9]+(?:\\.[0-9]+)?|[零〇一二三四五�
 
 // Accept explicit places only. 一百零一 and 一百一十 are distinct, while
 // the colloquial 一百一 remains unparsed rather than guessing 101 or 110.
-private fun chineseOrdinal(token: String): String? {
+internal fun chineseOrdinal(token: String): String? {
     if (token == "零" || token == "〇") return "0"
     var index = 0
     var previous = 0
@@ -148,7 +140,7 @@ internal suspend fun NovelServices.compareEdition(
     val volume = from.volumes.singleOrNull { it.id == origin.volumeId } ?: refuse("原分卷已变化。")
     val volumeKey = heading(volume.title, true)
     val chapterKey = heading(origin.chapter.title, false)
-    if (!from.book.sameDownloadEdition(origin.book) || from.book.sourceId == candidate.sourceId ||
+    if (!from.book.sameReadingEdition(origin.book) || from.book.sourceId == candidate.sourceId ||
         origin.chapter.ambiguous || from.book.sourceId == local.id || candidate.sourceId == local.id)
         refuse("无法跨版本比对。")
     withContext(Dispatchers.Default) {
@@ -165,11 +157,13 @@ internal suspend fun NovelServices.compareEdition(
         if (candidate.remoteUuid.isNotBlank() && target.book.remoteUuid != candidate.remoteUuid)
             refuse("目标作品标识已变化，请重新核对版本。")
         val books = listOf(from.book, origin.book, candidate, target.book)
-        val name = label(from.book.title)
-        if (name.isBlank() || books.any { label(it.title) != name }) refuse("作品名称不一致，请核对版本。")
-        val authors = books.map { label(it.author) }.filter { it.isNotBlank() }.distinct()
-        if (authors.size > 1) refuse("作者信息不一致，请核对版本。")
-        val byline = books.take(2).any { it.author.isNotBlank() } && books.takeLast(2).any { it.author.isNotBlank() }
+        // A card may have an alternate title that the detail omits. Its own
+        // native identity must still agree and the target cannot change author.
+        if (!candidate.sameReadingEdition(target.book) || !candidate.compatibleWith(target.book) || books.any { left ->
+                books.any { right -> left.conflictsWithEdition(right) }
+            }) refuse("目标作者或作品版次已变化，请核对版本。")
+        val byline = books.take(2).any { it.workIdentity.author.isNotEmpty() } &&
+            books.takeLast(2).any { it.workIdentity.author.isNotEmpty() }
         if (!byline && (chapterKey.name.length < 2 || chapterKey.name in genericChapters ||
                 chapterKey.name.all { it.isDigit() })) refuse("缺少作者与明确章名，不能只凭编号比对。")
         target.volumes.matchingVolume(volumeKey)

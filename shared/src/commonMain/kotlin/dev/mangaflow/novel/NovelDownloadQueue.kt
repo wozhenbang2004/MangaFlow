@@ -177,7 +177,7 @@ internal class NovelDownloadQueue(
                 chapter.locked -> false
                 chapter.ambiguous || !rows.isNullOrEmpty() && found != chapter ||
                     !chapter.storableAddress() || queued != null &&
-                    (!queued.book.sameDownloadEdition(book) || queued.chapter.locator != chapter.locator) -> {
+                    (!queued.book.sameReadingEdition(book) || queued.chapter.locator != chapter.locator) -> {
                     conflicts++
                     false
                 }

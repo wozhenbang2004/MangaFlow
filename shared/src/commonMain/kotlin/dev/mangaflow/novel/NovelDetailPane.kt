@@ -973,7 +973,7 @@ internal fun NovelDetailPane(
                                     },
                                     localEdition = localEdition,
                                     marks = volumeMarks[chapter.id].orEmpty().filter {
-                                        it.book.sameDownloadEdition(book) && it.chapter.locator == chapter.locator
+                                        it.book.sameReadingEdition(book) && it.chapter.locator == chapter.locator
                                     }, backdrop = backdrop, active = active && records != null,
                                     onOpenMark = { mark ->
                                         launchTarget = rowKey(chapter).takeIf { keyboardInput() }
@@ -1252,9 +1252,21 @@ internal fun NovelBookSourceSheet(
     fromReader: Boolean = false,
     reviewOwner: Any? = null,
     inspect: ((NovelReadingLocation) -> NovelReadingBaseline)? = null,
+    requestedResume: NovelCheckpoint? = null,
 ) {
     var pending by remember(book.key, currentEdition, reviewOwner) { mutableStateOf<NovelEditionReview?>(null) }
-    var reviewing by remember(book.key, currentEdition, sources, reviewOwner) { mutableStateOf<NovelEditionReview?>(null) }
+    // A grouped search result can show a cursor from another edition. Its
+    // shortcut starts at the same confirmation used by an explicit switch.
+    // Capture the actual point once. A later reply must never retarget it.
+    var reviewing by remember(book.key, currentEdition, reviewOwner) {
+        val point = requestedResume
+        val destination = if (point == null) null else sources.singleOrNull {
+            it.key != book.key && it.acceptsEditionPosition(point) && book.compatibleWith(it)
+        }
+        mutableStateOf(if (point != null && destination != null)
+            NovelEditionReview(NovelEditionIntent.Resume(destination, point), point, inspect?.invoke(point.location))
+            else null)
+    }
     val list = rememberLazyListState()
     val context = LocalMangaContext.current
     var comparing by remember(comparison) { mutableStateOf<NovelBook?>(null) }
@@ -1282,7 +1294,8 @@ internal fun NovelBookSourceSheet(
         }
         return when (choice) {
             is NovelEditionIntent.Open -> true
-            is NovelEditionIntent.Resume -> choice.point == review.position &&
+            is NovelEditionIntent.Resume -> choice.point == review.position && choice.edition.acceptsEditionPosition(choice.point) &&
+                book.compatibleWith(choice.edition) &&
                 (review.baseline == null || review.baseline.recent == choice.point)
             is NovelEditionIntent.Locate -> choice.comparison === comparison && choice.match === result?.getOrNull()
         }
@@ -1290,6 +1303,10 @@ internal fun NovelBookSourceSheet(
     fun stale() {
         reviewing = null
         showPlatformMessage(context, "版本、目录或进度已变化，请重新选择。")
+    }
+    LaunchedEffect(sources, reviewing) {
+        val shown = reviewing ?: return@LaunchedEffect
+        if (pending == null && shown.intent.edition !in sources) stale()
     }
     MotionBottomSheet(onDismissRequest = {
         val owned = ownsSelection()
@@ -1316,7 +1333,8 @@ internal fun NovelBookSourceSheet(
         fun choose(intent: NovelEditionIntent) {
             if (pending != null || reviewing != null || !acceptsCallbacks() || !ownsSelection()) return
             val review = NovelEditionReview(intent, progress[intent.edition.key], intent.location()?.let { inspect?.invoke(it) })
-            if (currentEdition == null || currentEdition == intent.edition.key) accept(review)
+            val anotherResume = intent is NovelEditionIntent.Resume && intent.edition.key != book.key
+            if (currentEdition == null && !anotherResume || currentEdition == intent.edition.key) accept(review)
             else {
                 if (intent !is NovelEditionIntent.Locate) comparing = null
                 if (valid(review)) reviewing = review else stale()
@@ -1351,7 +1369,7 @@ internal fun NovelBookSourceSheet(
                 val selected = source.key == currentEdition
                 val display = if (selected) book else source
                 val point = progress[source.key]?.takeIf {
-                    source.acceptsEditionPosition(it) && display.sameDownloadEdition(it.book) && book.compatibleWith(it.book)
+                    source.acceptsEditionPosition(it) && display.sameReadingEdition(it.book) && book.compatibleWith(it.book)
                 }
                 val group = sameSource[source.sourceId].orEmpty()
                 val site = sourceLabel(source.sourceId)
@@ -1359,7 +1377,14 @@ internal fun NovelBookSourceSheet(
                 val subtitle = listOfNotNull(display.author.takeIf(String::isNotBlank),
                     display.title.takeIf { it.isNotBlank() && it != book.title },
                     display.latest.ifBlank { display.updated }.takeIf { it.isNotBlank() && point == null }).joinToString(" · ")
-                val note = listOfNotNull("当前版".takeIf { selected }, notes[source.key]?.takeIf(String::isNotBlank))
+                val relation = when {
+                    selected -> "当前版"
+                    source.key == book.key -> null
+                    source.workIdentity.author.isBlank() || book.workIdentity.author.isBlank() -> "同名 · 作者待核对"
+                    source.workIdentity.title != book.workIdentity.title -> "异名 · 作者相符"
+                    else -> "同名 · 作者相符"
+                }
+                val note = listOfNotNull(relation, notes[source.key]?.takeIf(String::isNotBlank))
                     .joinToString(" · ")
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
@@ -1564,8 +1589,8 @@ private fun NovelChapterRow(
         !readable -> "来源限制此章"
         else -> null
     }
-    val current = recent?.takeIf { it.chapter.locator == chapter.locator }
-    val held = position?.takeIf { it.chapter.locator == chapter.locator && it.book.sameDownloadEdition(edition) }
+    val current = recent?.takeIf { it.chapter.locator == chapter.locator && edition.acceptsEditionPosition(it) }
+    val held = position?.takeIf { it.chapter.locator == chapter.locator && it.book.sameReadingEdition(edition) }
     val isCurrent = current != null
     val separate = held?.takeIf { current != null && !it.sameParagraph(current) }
     val cursor = current ?: held

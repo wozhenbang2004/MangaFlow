@@ -156,9 +156,9 @@ internal fun NovelPersonalPane(
                 }
             }
             ReadingQueryField(query, { onQuery(it) }, when {
-                tab == NovelTab.SHELF -> "查找书名、作者、来源或续读章节"
+                tab == NovelTab.SHELF -> "查找书名、别名、作者或续读章节"
                 historyBook != null -> "查找本书的章节或书签"
-                else -> "查找书名、作者、来源或章节"
+                else -> "查找书名、别名、作者、来源或章节"
             },
                 requester, Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset), active)
         }
@@ -223,8 +223,13 @@ internal fun Modifier.novelAction(label: String, onClick: () -> Unit): Modifier 
         .motionPress(interaction, pressedScale = .986f)
 }
 
-internal fun NovelBook.searchFields(source: String, chapter: NovelChapter? = null): String =
-    listOfNotNull(title, author, source, chapter?.title).joinToString("\n")
+internal fun NovelBook.searchFields(source: String, chapter: NovelChapter? = null): String = buildString {
+    append(title)
+    for (alias in aliases) append('\n').append(alias)
+    append('\n').append(author).append('\n').append(source)
+    for (topic in topics) append('\n').append(topic)
+    if (chapter != null) append('\n').append(chapter.title)
+}
 
 internal fun NovelCheckpoint.chapterPosition(): String =
     if (chapter.title.isBlank()) paragraphPosition() else chapter.title + " · " + paragraphPosition()

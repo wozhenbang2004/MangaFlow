@@ -22,12 +22,12 @@ internal class NovelDetailRecords(
     init {
         rows.forEachIndexed { index, point ->
             if (index % 128 == 0) context?.ensureActive()
-            if (point.blockIndex >= 0 && owner.sameDownloadEdition(point.book))
+            if (point.blockIndex >= 0 && owner.acceptsEditionPosition(point))
                 byVolume.getOrPut(point.volumeId) { linkedMapOf() }.getOrPut(point.chapter.id) { point }
         }
         marks.forEachIndexed { index, mark ->
             if (index % 128 == 0) context?.ensureActive()
-            if (mark.blockIndex >= 0 && owner.sameDownloadEdition(mark.book)) {
+            if (mark.blockIndex >= 0 && owner.sameReadingEdition(mark.book)) {
                 marksByVolume.getOrPut(mark.volumeId) { mutableMapOf() }
                     .getOrPut(mark.chapter.id) { mutableListOf() }.add(mark)
                 bookmarkCount++
@@ -47,7 +47,7 @@ internal fun rememberNovelDetailRecords(
         return if (snapshot.readUnavailable) NovelDetailRecords(owner, emptyList(), emptyList())
         else NovelDetailRecords(owner, snapshot.chapterProgress, snapshot.bookmarks, context)
     }
-    val result = remember(owner.key, owner.remoteUuid, library.chapterProgress, library.bookmarks, library.readUnavailable, recent, services) {
+    val result = remember(owner, library.chapterProgress, library.bookmarks, library.readUnavailable, recent, services) {
         val large = library.chapterProgress.size + library.bookmarks.size > 256
         mutableStateOf(if (large) null else build())
     }
@@ -58,7 +58,7 @@ internal fun rememberNovelDetailRecords(
 }
 
 internal fun NovelCheckpoint.sameParagraph(other: NovelCheckpoint) =
-    location == other.location && book.sameDownloadEdition(other.book) && chapter.locator == other.chapter.locator &&
+    location == other.location && book.sameReadingEdition(other.book) && chapter.locator == other.chapter.locator &&
         blockIndex == other.blockIndex && anchor == other.anchor
 
 internal val NovelCheckpoint.pastStart get() = blockIndex > 0 || anchor != null

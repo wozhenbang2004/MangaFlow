@@ -136,6 +136,7 @@ internal enum class GalDetailTab(val title: String, val icon: ImageVector) {
 internal class GalWorkVisitState {
     val record = GalRecordState()
     val selectedBuilds = mutableStateMapOf<String, GalVersionSelection>()
+    val versionOrders = mutableMapOf<String, List<GalVersionSelection>>()
     var requestedTab by mutableStateOf<GalDetailTab?>(null)
     var choice by mutableStateOf<GalOnlineGame?>(null)
     var details by mutableStateOf<Map<String, GalOnlineGame>>(emptyMap())
@@ -144,8 +145,20 @@ internal class GalWorkVisitState {
     // with their current operation and never enter the saved navigation state.
     val releases = linkedMapOf<String, GalReleasePage>()
     var findingSources by mutableStateOf(false)
+    var sourceKeyword by mutableStateOf<String?>(null)
+    var sourceProvider by mutableStateOf<GalSource?>(null)
     var sourceMatches by mutableStateOf<Map<GalSource, GalRelatedResults>>(emptyMap())
+    var matchRoutes by mutableStateOf<Map<GalSource, String>>(emptyMap())
     var matchIdentity by mutableStateOf<GalSourceIdentity?>(null)
+
+    fun clearSourceLookup() {
+        sourceKeyword = null
+        sourceProvider = null
+        findingSources = false
+        sourceMatches = emptyMap()
+        matchRoutes = emptyMap()
+        matchIdentity = null
+    }
 }
 
 @Composable

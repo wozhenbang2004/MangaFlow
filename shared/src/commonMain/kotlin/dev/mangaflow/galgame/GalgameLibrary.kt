@@ -746,6 +746,19 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
         fun entry(game: GalOnlineGame): GalGame? = existingEntry(game)?.takeUnless(GalGame::hidden)
 
+        /** Check ambiguity against the full index before using a visible version as a shortcut.
+         * Disabled, private and conflicting records can veto a shortcut without becoming visible. */
+        fun automaticEdition(game: GalOnlineGame, origins: List<GalOnlineGame>, candidate: GalGame): Boolean {
+            if (!candidate.directlyLinkedTo(game) || !game.validWorkPage()) return false
+            return origins.all { work ->
+                !candidate.hasOnlineIdConflict(work) &&
+                    byId[work.stageId]?.let { it != candidate } != true &&
+                    byPage[work.pageUrl].orEmpty().all { it == candidate } &&
+                    byReference[work.pageUrl].orEmpty().all { it == candidate } &&
+                    indexedMatches(work).all { it == candidate }
+            }
+        }
+
         /** Includes hidden records only to prevent accidental re-creation. */
         fun existingEntry(game: GalOnlineGame): GalGame? {
             return (listOfNotNull(byId[game.stageId]) + byPage[game.pageUrl].orEmpty() +
@@ -1031,10 +1044,14 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         return GalLibraryFile("Kayo 游戏库 JSON", games)
     }
 
-    suspend fun toggleFavorite(expected: GalGame, origins: List<GalOnlineGame>) = mutate(touchGalOwner(origins)) { current ->
+    suspend fun toggleFavorite(
+        expected: GalGame, origins: List<GalOnlineGame>, automatic: Boolean = false,
+    ) = mutate(touchGalOwner(origins)) { current ->
         val target = current.firstOrNull { it.id == expected.id }
+        val lookup = if (origins.isEmpty()) null else DiscoveryLookup(current)
         if (target == null || !target.sameEditorFields(expected) || target.favorite != expected.favorite ||
-            origins.isNotEmpty() && target !in DiscoveryLookup(current).visibleEditions(origins))
+            lookup != null && target !in lookup.visibleEditions(origins) ||
+            automatic && (lookup == null || !lookup.automaticEdition(origins.first(), origins, target)))
             throw GalLibraryConflict("这个版本或收藏状态已变化，请重新选择。")
         current.map { if (it.id == expected.id) it.copy(favorite = !it.favorite) else it }
     }

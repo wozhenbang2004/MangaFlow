@@ -468,10 +468,10 @@ private fun TodayVisit.Comic.open(model: MangaViewModel) {
     val sources = model.bodySources.entries.value
     val downloads = model.downloads.queue.value.directory
     fun matches(value: Manga) = value.sourceId == book.sourceId && value.id == book.id
-    val current = model.library.progressFor(book.id)?.takeIf { matches(it.manga) }
+    val current = model.library.progressFor(book.id)?.takeIf { book.sameTodayEdition(it.manga) }
     val work = model.library.favorites.value.firstOrNull(::matches) ?: current?.manga
     if (!model.library.ready.value || model.library.restoreError.value != null ||
-        work == null || !work.todayVisible(sources, downloads)) {
+        work == null || !work.sameTodayEdition(book) || !work.todayVisible(sources, downloads)) {
         PlatformNotices.show("作品或来源已变更，请重新查看书架。")
         return
     }
@@ -479,7 +479,7 @@ private fun TodayVisit.Comic.open(model: MangaViewModel) {
         if (target != null) model.openAgendaDirectory(work, target) else model.openMangaDirectory(work)
         return
     }
-    if (current == null || current.chapterId.isBlank() || current != point) {
+    if (current == null || current.chapterId.isBlank() || current != point || !work.sameTodayEdition(current.manga)) {
         PlatformNotices.show("阅读位置已变化，请重新选择。")
         return
     }

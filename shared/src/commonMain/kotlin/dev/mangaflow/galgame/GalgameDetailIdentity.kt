@@ -108,7 +108,7 @@ internal fun GalEditionSummary(
 internal fun GalEditionActions(
     library: GalGameLibrary, version: GalGame?, enabled: Boolean,
     online: GalOnlineGame? = null, origins: List<GalOnlineGame> = emptyList(),
-    inRow: Boolean = false,
+    inRow: Boolean = false, automatic: Boolean = false,
     current: () -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
@@ -125,7 +125,7 @@ internal fun GalEditionActions(
                     scope.launch {
                         try {
                             if (!current()) return@launch
-                            if (version != null) library.toggleFavorite(version, origins)
+                            if (version != null) library.toggleFavorite(version, origins, automatic)
                             else if (online != null) library.addOnline(online, favorite = true, origins = origins)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -172,11 +172,11 @@ internal fun GalEditionActions(
 internal fun GalEditionOption(
     version: GalGame, entry: GalEntryMode?, selected: Boolean, active: Boolean, canEdit: Boolean,
     onSelect: () -> Unit, onLocal: () -> Unit, onPlay: () -> Unit, onEdit: () -> Unit, modifier: Modifier = Modifier,
+    association: String? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val build = remember(version) { version.detailBuild() }
     val selectedVersion = selected
-    val title = if (selected) "当前版本 · ${version.title}" else version.title
     val label = listOfNotNull(version.title, build.takeIf(String::isNotBlank)).joinToString(" · ")
     val activity = galDetailProgress(version)
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -184,15 +184,16 @@ internal fun GalEditionOption(
         if (selected) colors.primary.copy(alpha = .09f) else colors.surfaceVariant.copy(alpha = .35f),
         RoundedCornerShape(14.dp)).padding(horizontal = 12.dp, vertical = 9.dp)
         .semantics { this.selected = selectedVersion }) {
-        val stacked = maxWidth < 440.dp * scale
+        val stacked = maxWidth < 528.dp * scale
         @Composable
         fun Identity(modifier: Modifier) {
             Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(version.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (build.isNotBlank()) Text(build, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
                 Text(activity ?: "尚无游玩记录", style = MaterialTheme.typography.bodySmall)
                 val status = listOfNotNull(
+                    "当前版本".takeIf { selected }, association,
                     if (entry == null) "仅库记录" else entry.label.takeUnless { entry.playable },
                     "已收藏".takeIf { version.favorite }, version.personalScore?.let { "评分 $it/10" },
                     when {
@@ -206,7 +207,7 @@ internal fun GalEditionOption(
         @Composable
         fun Actions() {
             FlowRow(verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                if (!selected) MotionTextButton(onClick = onSelect, enabled = active) { Text("选用此版本") }
+                MotionTextButton(onClick = onSelect, enabled = active) { Text(if (selected) "查看概览" else "选用此版本") }
                 MotionTextButton(onClick = onLocal, enabled = active) { Text("库内记录") }
                 if (entry?.playable == true) MotionIconButton(onClick = onPlay, enabled = active, tooltip = entry.title(version)) {
                     Icon(Icons.Outlined.PlayArrow, "${entry.title(version)} · $label")
@@ -216,7 +217,7 @@ internal fun GalEditionOption(
                 }
             }
         }
-        if (stacked || !selected) Column(Modifier.fillMaxWidth()) {
+        if (stacked) Column(Modifier.fillMaxWidth()) {
             Identity(Modifier.fillMaxWidth())
             Actions()
         } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

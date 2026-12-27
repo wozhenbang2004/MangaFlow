@@ -3,7 +3,8 @@ package dev.mangaflow.ui
 import dev.mangaflow.anime.animeWorkTitlesConflict
 import dev.mangaflow.anime.animeWrittenSeriesName
 import dev.mangaflow.data.Manga
-import dev.mangaflow.galgame.normalizedGalVndbId
+import dev.mangaflow.novel.NovelBook
+import dev.mangaflow.novel.sameReadingEdition
 import dev.mangaflow.galgame.GalGame
 import dev.mangaflow.galgame.visibleLibraryMatch
 import dev.mangaflow.platform.normalizeNfkc
@@ -15,8 +16,16 @@ import kotlinx.coroutines.withContext
 
 internal data class RelatedWorks(
     val key: String, val title: String, val reason: String,
-    val online: List<OnlineWork>, val local: List<TodayEntry>,
-)
+    val editions: List<RelatedEdition>, val total: Int,
+) {
+    val kinds = editions.map { it.kind }.distinct()
+    val sources = editions.mapNotNull { it.remote?.source }.distinct()
+}
+
+internal class RelatedEdition(val local: TodayEntry?, val remote: OnlineWork?) {
+    val kind = local?.kind ?: requireNotNull(remote).kind
+    val key = local?.let { "linked:" + it.key } ?: ("linked-remote:" + requireNotNull(remote).key)
+}
 
 private const val GROUP_LIMIT = 6
 private const val MEMBER_LIMIT = 24
@@ -24,7 +33,7 @@ private const val NAME_LIMIT = 320
 
 /** A key is only for removing the exact same catalogue entry. Neither an equal title
  * nor a third-party numeric ID is allowed to redirect a user's progress to a new edition. */
-private data class CatalogueId(val kind: TodayKind, val owner: String, val id: String)
+private data class CatalogueId(val kind: TodayKind, val owner: String, val id: String, val onlineOnly: Boolean = false)
 
 private fun TodayEntry.catalogueId(): CatalogueId? = when (kind) {
     TodayKind.MANGA -> manga?.let { CatalogueId(kind, it.sourceId, it.id) }
@@ -40,36 +49,46 @@ private fun OnlineWork.catalogueId(): CatalogueId = when (this) {
     is OnlineWork.Game -> CatalogueId(kind, game.source.name, game.stageId)
 }
 
-private fun TodayEntry.acceptsOnlineEdition(work: OnlineWork): Boolean {
-    val installed = game ?: return true
-    if (work !is OnlineWork.Game || installed.onlinePage != work.game.pageUrl) return false
-    val vndb = normalizedGalVndbId(work.game.vndbId)
-    val bangumi = work.game.bangumiId
-    return (vndb == null || installed.vndbId == null || installed.vndbId == vndb) &&
-        (bangumi == null || installed.bangumiId == null || installed.bangumiId == bangumi)
+private fun TodayEntry.acceptsOnlineEdition(work: OnlineWork): Boolean = when (work) {
+    is OnlineWork.Comic -> manga?.sameTodayEdition(work.manga) == true &&
+        chapter?.manga?.sameTodayEdition(work.manga) != false
+    is OnlineWork.Book -> novel?.sameReadingEdition(work.book) == true &&
+        novelPosition?.book?.sameReadingEdition(work.book) != false
+    is OnlineWork.Show -> anime?.subject?.sameWorkEdition(work.subject) == true
+    is OnlineWork.Game -> false // All installed editions, including hidden ones, must be considered together.
 }
 
-/** Progress belongs to the exact provider edition, even inside a suggested relation. */
+/** Resolve once off Main. The online list, related shelf and resume actions use
+ * precisely the same evidence and never choose by the most recent checkpoint. */
 internal class WorkProgress(entries: List<TodayEntry>, games: List<GalGame>, remote: List<OnlineWork>) {
-    private val records = buildMap {
+    private val matches = buildMap<String, TodayEntry> {
+        val records = mutableMapOf<CatalogueId, TodayEntry>()
+        val visible = mutableMapOf<String, TodayEntry>()
+        val duplicate = mutableSetOf<CatalogueId>()
         for (entry in entries) {
             if (!entry.eligible || entry.game?.hidden == true) continue
             val id = entry.catalogueId() ?: continue
-            if (id.id.isNotBlank()) put(id, entry)
+            if (id.id.isBlank()) continue
+            if (records.put(id, entry) != null) duplicate += id
+            if (entry.game != null) visible[entry.game.id] = entry
+        }
+        for (row in remote) {
+            val entry = if (row is OnlineWork.Game) {
+                if (visible.isEmpty()) continue
+                val match = row.game.visibleLibraryMatch(games) ?: continue
+                val installed = visible[match.id] ?: continue
+                val id = installed.catalogueId() ?: continue
+                installed.takeIf { it.game == match && id !in duplicate }
+            } else {
+                val id = row.catalogueId()
+                if (id in duplicate) continue
+                records[id]?.takeIf { it.acceptsOnlineEdition(row) }
+            }
+            if (entry != null) put(row.key, entry)
         }
     }
 
-    private val gamesByWork = buildMap {
-        val visible = records.values.mapNotNull { entry -> entry.game?.let { it.id to entry } }.toMap()
-        if (visible.isNotEmpty()) for (row in remote.filterIsInstance<OnlineWork.Game>()) {
-            val match = row.game.visibleLibraryMatch(games) ?: continue
-            val entry = visible[match.id]?.takeIf { it.game == match } ?: continue
-            put(row.key, entry)
-        }
-    }
-
-    operator fun get(work: OnlineWork): TodayEntry? = if (work is OnlineWork.Game) gamesByWork[work.key]
-        else records[work.catalogueId()]?.takeIf { it.acceptsOnlineEdition(work) }
+    operator fun get(work: OnlineWork): TodayEntry? = matches[work.key]
 }
 
 private enum class Evidence { TITLE, ORIGINAL, ALIAS, ORIGINAL_WORK, SERIES, SEASON }
@@ -82,7 +101,7 @@ private class WorkMember(val id: CatalogueId, val local: TodayEntry?) {
     var queryScore = 0
 
     fun attach(work: OnlineWork) {
-        if (remote != null || local?.acceptsOnlineEdition(work) == false) return
+        if (remote != null) return
         remote = work
     }
 
@@ -94,6 +113,13 @@ private class WorkMember(val id: CatalogueId, val local: TodayEntry?) {
         }
         fun aliases(values: List<String>) {
             for (value in values.take(12)) name(value, Evidence.ALIAS)
+        }
+        fun bookAliases(book: NovelBook) {
+            if (book.aliases.isEmpty()) return
+            val identity = book.workIdentity
+            for ((index, alias) in book.aliases.withIndex()) {
+                if (identity.aliases[index] in identity.confirmedAliases) name(alias, Evidence.ALIAS)
+            }
         }
         fun originals(manga: Manga) {
             for (source in manga.originals.take(4)) name(source.name, Evidence.ORIGINAL_WORK)
@@ -118,8 +144,9 @@ private class WorkMember(val id: CatalogueId, val local: TodayEntry?) {
             aliases(it.aliases)
         }
         local?.manga?.let { aliases(it.alternativeTitles) }
+        local?.novel?.let(::bookAliases)
         local?.game?.let { aliases(it.aliases) }
-        if (item != null) aliases(item.aliases)
+        if (item is OnlineWork.Book) bookAliases(item.book) else if (item != null) aliases(item.aliases)
         if (item is OnlineWork.Game) {
             for (value in item.game.profile.titles.take(8)) name(value.name, Evidence.ALIAS)
         }
@@ -151,7 +178,9 @@ private fun titleKey(value: String): String {
 }
 
 /** Batch common Han variants off Main. The short-lived index belongs only to this visible snapshot. */
-private suspend fun nameKeys(query: String, members: Collection<WorkMember>): Map<String, String> {
+private suspend fun nameKeys(
+    query: String, members: Collection<WorkMember>, previous: Map<String, String>,
+): Map<String, String> {
     val keys = mutableMapOf<String, String>()
     val pending = mutableMapOf<String, String>()
     var size = 0
@@ -166,6 +195,7 @@ private suspend fun nameKeys(query: String, members: Collection<WorkMember>): Ma
     }
     fun add(value: String) {
         if (value in keys || value in pending) return
+        previous[value]?.let { keys[value] = it; return }
         val normalized = normalizeNfkc(value)
         if (normalized.none { it in '\u3400'..'\u9fff' }) {
             keys[value] = titleKey(normalized)
@@ -206,12 +236,22 @@ private fun NameHit.compatible(): Boolean {
     return !animeWorkTitlesConflict(listOf(title), listOf(name.display), requireMatchingEdition = true)
 }
 
-private fun relationGroup(key: String, hits: List<NameHit>, query: String): RelationGroup? {
+private fun relationGroup(key: String, matches: List<NameHit>, query: String): RelationGroup? {
+    // Distinct authors may publish completely unrelated books under one title.
+    // A third book with no byline cannot supply a bridge between them.
+    val authors = matches.mapNotNullTo(mutableSetOf()) { hit ->
+        val book = hit.member.local?.novel ?: (hit.member.remote as? OnlineWork.Book)?.book
+        book?.workIdentity?.author?.takeIf { it.isNotBlank() }
+    }
+    val hits = if (authors.size <= 1) matches else matches.filterNot { it.member.id.kind == TodayKind.NOVEL }
     val kinds = hits.mapTo(mutableSetOf()) { it.member.id.kind }
     if (kinds.size < 2) return null
     val direct = hits.filter { it.name.evidence <= Evidence.ALIAS }
     if (hits.any { it.name.evidence == Evidence.SEASON } &&
-        direct.none { it.member.id.kind != TodayKind.ANIME && it.name.evidence <= Evidence.ORIGINAL }) return null
+        direct.none { it.member.id.kind != TodayKind.ANIME && it.name.evidence <= Evidence.ORIGINAL }) {
+        // A weak season hit must not discard an otherwise valid title group.
+        return relationGroup(key, hits.filterNot { it.name.evidence == Evidence.SEASON }, query)
+    }
     val named = direct.mapTo(mutableSetOf()) { it.member.id.kind }
     // Two adaptations citing the same label are not evidence for one another. A named
     // work must be present. An alias-only match needs a nontrivial shared name.
@@ -231,8 +271,12 @@ private fun RelationGroup.forDisplay(): RelatedWorks {
     val seenKinds = mutableSetOf<TodayKind>()
     val (first, remaining) = ranked.partition { seenKinds.add(it.member.id.kind) }
     val members = (first + remaining).take(MEMBER_LIMIT)
+        .sortedWith(compareBy<NameHit> { it.member.id.kind }
+            .thenByDescending { it.member.local?.resume == true }
+            .thenByDescending { it.member.local?.lastAt ?: 0L }
+            .thenBy { it.name.evidence })
     val strongest = members.minBy { it.name.evidence }
-    val reason = when (members.maxOf { it.name.evidence }) {
+    val reason = when (hits.maxOf { it.name.evidence }) {
         Evidence.TITLE -> "完整标题相符"
         Evidence.ORIGINAL -> "原名相符"
         Evidence.ALIAS -> "别名相符"
@@ -242,17 +286,24 @@ private fun RelationGroup.forDisplay(): RelatedWorks {
     }
     return RelatedWorks(
         key = "works:$key", title = strongest.name.display, reason = "$reason · 可能相关",
-        online = members.mapNotNull { if (it.member.local == null) it.member.remote else null },
-        local = members.mapNotNull { it.member.local },
+        editions = members.map { RelatedEdition(it.member.local, it.member.remote) }, total = hits.size,
     )
 }
+
+/** Only the latest completed pass of this open query is retained. A cancelled
+ * pass cannot mutate the index being used for the next provider response. */
+internal class WorkRelations(
+    val groups: List<RelatedWorks> = emptyList(),
+    val names: Map<String, String> = emptyMap(),
+)
 
 /** A relation is a display suggestion, never a binding. Every row in a group must
  * carry the same complete name: an alias chain A↔B↔C cannot join A and C. */
 internal suspend fun relatedWorks(
-    query: String, online: List<OnlineWork>, local: List<TodayEntry>,
-): List<RelatedWorks> = withContext(Dispatchers.Default) {
-    if (query.length > NAME_LIMIT) return@withContext emptyList()
+    query: String, online: List<OnlineWork>, local: List<TodayEntry>, progress: WorkProgress?,
+    previousNames: Map<String, String>, pinned: String?,
+): WorkRelations = withContext(Dispatchers.Default) {
+    if (query.length > NAME_LIMIT) return@withContext WorkRelations()
     val members = linkedMapOf<CatalogueId, WorkMember>()
     for (entry in local) {
         if (!entry.eligible || entry.game?.hidden == true) continue
@@ -260,16 +311,17 @@ internal suspend fun relatedWorks(
         if (id.id.isNotBlank()) members.getOrPut(id) { WorkMember(id, entry) }
     }
     for (row in online) {
-        val id = row.catalogueId()
+        // A known conflict (including a reused slug) leaves two independent results.
+        val id = progress?.get(row)?.catalogueId() ?: row.catalogueId().copy(onlineOnly = true)
         if (id.id.isNotBlank()) members.getOrPut(id) { WorkMember(id, null) }.attach(row)
     }
-    val firstKind = members.keys.firstOrNull()?.kind ?: return@withContext emptyList()
-    if (members.keys.all { it.kind == firstKind }) return@withContext emptyList()
+    val firstKind = members.keys.firstOrNull()?.kind ?: return@withContext WorkRelations()
+    if (members.keys.all { it.kind == firstKind }) return@withContext WorkRelations()
 
     val phrase = query.trim().replace('\n', ' ')
-    val keys = nameKeys(phrase, members.values)
+    val keys = nameKeys(phrase, members.values, previousNames)
     val term = keys.getValue(phrase)
-    if (phrase.isNotEmpty() && term.isEmpty()) return@withContext emptyList()
+    if (phrase.isNotEmpty() && term.isEmpty()) return@withContext WorkRelations()
     val firstHits = mutableMapOf<String, NameHit>()
     val shared = mutableMapOf<String, MutableList<NameHit>>()
     for (member in members.values) {
@@ -303,14 +355,18 @@ internal suspend fun relatedWorks(
     }.sortedWith(compareByDescending<RelationGroup> { if (it.key in phonetic) 1 else it.relevance }
         .thenByDescending { it.evidence }.thenByDescending { it.kinds }
         .thenByDescending { it.key == term }.thenByDescending { it.latest }.thenBy { it.key })
+    // A provider returning a stronger alias for the same group must not replace
+    // the group the reader just opened. This priority lasts only while expanded.
+    val pinnedGroup = groups.firstOrNull { "works:" + it.key == pinned }
+    val ordered = if (pinnedGroup == null) groups else listOf(pinnedGroup) + groups
     val used = mutableSetOf<CatalogueId>()
     val results = mutableListOf<RelatedWorks>()
-    for (group in groups) {
+    for (group in ordered) {
         currentCoroutineContext().ensureActive()
         if (group.hits.any { it.member.id in used }) continue
         results += group.forDisplay()
         group.hits.forEach { used += it.member.id }
         if (results.size == GROUP_LIMIT) break
     }
-    results
+    WorkRelations(results, if (keys.size <= 16_384) keys else emptyMap())
 }

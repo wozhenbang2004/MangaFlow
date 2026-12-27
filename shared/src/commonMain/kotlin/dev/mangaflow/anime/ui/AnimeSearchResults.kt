@@ -49,9 +49,11 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.AnimeController
-import dev.mangaflow.anime.AnimeLibraryEntry
+import dev.mangaflow.anime.AnimeController.CatalogueCheckpoint
+import dev.mangaflow.anime.AnimeScreenState
 import dev.mangaflow.anime.AnimeDiscoveryFormat
 import dev.mangaflow.anime.AnimeDiscoveryItem
 import dev.mangaflow.anime.AnimeDiscoveryProvider
@@ -281,13 +283,46 @@ private fun AnimeSearchReceiptTrack(
     }
 }
 
+/** Invalidate visible checkpoints together. Do not scan the library per result or
+ * subscribe every poster to byte-by-byte updates from the download queue. */
+internal class AnimeSearchHistory(private val controller: AnimeController, private val epoch: Long) {
+    fun checkpoint(id: String, version: AnimeSourceTitle?) = controller.catalogueCheckpoint(id, epoch, version)
+}
+
+@Composable
+internal fun rememberAnimeSearchHistory(
+    controller: AnimeController, state: AnimeScreenState, enabled: Boolean,
+): AnimeSearchHistory? {
+    if (!enabled || state.libraryReadUnavailable || state.library.isEmpty()) return null
+    val hasOffline = remember(state.library) { state.library.any { it.resume?.localDownloadId != null } }
+    val files = if (hasOffline) controller.downloads.playable.collectAsStateWithLifecycle().value else null
+    return remember(controller, state.libraryRestoreEpoch, state.library, state.dismissedResume,
+        state.episodeProgress, state.sourceExtensions, files) {
+        AnimeSearchHistory(controller, state.libraryRestoreEpoch)
+    }
+}
+
+private fun CatalogueCheckpoint.caption(): String {
+    val local = row.localDownloadId != null
+    val episode = animeWatchedEpisodeName(entry, row)
+    if (issue != null) return "$issue · $episode" +
+        if (row.completed || row.positionMs <= 0L) "" else " · ${animeTime(row.positionMs)}"
+    if (next != null) return (if (local) "离线下一集" else "下一集") + " · " + animeEpisodeLabel(next)
+    val action = when {
+        row.completed -> if (local) "离线重看" else "重看"
+        local -> "离线续看"
+        else -> "续看"
+    }
+    return "$action · $episode" + if (row.completed) "" else " · ${animeTime(row.positionMs)}"
+}
+
 internal fun LazyListScope.animeSearchResults(
     search: AnimeUnifiedSearchState, controller: AnimeController, matchingReference: Boolean, active: Boolean,
     artwork: AnimeArtworkViewport,
     onOpenGroup: (AnimeSearchGroup) -> Unit, workActions: AnimeWorkActions,
     onShowSources: () -> Unit, pull: BottomPullLoadState, twoColumns: Boolean = false,
     shares: IndexState?, onRetryShares: () -> Unit, backdrop: HazeState,
-    history: Map<String, AnimeLibraryEntry>, onResume: (AnimeLibraryEntry) -> Unit,
+    history: AnimeSearchHistory?, onResume: (AnimeSearchGroup, CatalogueCheckpoint, AnimeSourceTitle?) -> Unit,
     onBrowseVersions: ((AnimeSearchGroup) -> Unit)? = null,
     focusTarget: Pair<State<String?>, FocusRequester>? = null,
 ) {
@@ -437,8 +472,6 @@ internal fun LazyListScope.animeSearchResults(
             matched?.let { "别名 · $it" }
                 ?: canonical?.originalTitle?.takeIf { it.isNotBlank() && !it.equals(subject.title, ignoreCase = true) }
         }
-        // A grouped source or a cover fallback is not proof of the stored version's identity.
-        val entry = canonical?.let { history[it.id] }
         val facts = remember(subject.year, subject.format, subject.episodeCount, canonical?.tags) {
             (listOfNotNull(subject.year?.toString(), when (subject.format) {
                 AnimeDiscoveryFormat.MOVIE -> "电影"
@@ -450,6 +483,15 @@ internal fun LazyListScope.animeSearchResults(
                 .joinToString(" · ")
         }
         val versions = controller.currentVideoCandidates(group.sources)
+        // A grouped native card with multiple editions has no single history owner.
+        // Each exact native version will show its own checkpoint in the picker.
+        val native = if (canonical == null) versions.singleOrNull() else null
+        val checkpoint = remember(history, subject.id, native) {
+            if (canonical == null && native == null) null else history?.checkpoint(subject.id, native)
+        }
+        val label = remember(checkpoint) { checkpoint?.caption() }
+        val play: (() -> Unit)? = if (checkpoint != null && checkpoint.issue == null)
+            ({ onResume(group, checkpoint, native) }) else null
         // Borrow artwork, never a source's subject ID or playback identity. An extension
         // may have changed or disappeared since the search result was first published.
         val posters = remember(canonical, versions) {
@@ -472,21 +514,18 @@ internal fun LazyListScope.animeSearchResults(
             if (preferred) Modifier.focusRequester(focusTarget.second) else Modifier
         }
         val commands: List<DesktopMenuAction> = if (!active || platformKind != PlatformKind.DESKTOP) emptyList() else buildList {
+            if (play != null && label != null) add(DesktopMenuAction(label, icon = Icons.Filled.PlayArrow, onClick = play))
             if (managed != null) addAll(workActions.desktopMenu(managed))
             if (choose != null) add(DesktopMenuAction("查看 ${versions.size} 个版本", icon = Icons.Outlined.Public, onClick = choose))
         }
         DesktopContextMenuArea(commands, backdrop) {
             AnimeSearchWorkRow(subject, facts, original, sources, active, { onOpenGroup(group) },
-                if (matchingReference) "选择这部番剧" else "查看番剧详情",
+                if (matchingReference) "选择这部番剧" else if (canonical == null && versions.size > 1) "选择番剧版本" else "查看番剧详情",
                 if (managed != null) ({ workActions.showSheet(managed) }) else choose, ratings, showSourceNames = twoColumns,
                 longClickLabel = if (managed != null) "番剧操作" else "选择番剧版本",
-                posters = posters, loadArtwork = loadArtwork, resumeProgress = entry?.resume,
+                posters = posters, loadArtwork = loadArtwork, resumeProgress = checkpoint?.row,
                 versionCount = versions.size, catalogueResult = true,
-                resumeLabel = entry?.let {
-                    val action = animeContinuationLabel(it, controller)
-                    if (it.resume?.completed == true) action else action + " · " + animeWatchLocation(it)
-                },
-                onResume = entry?.let { saved -> { onResume(saved) } },
+                resumeLabel = label, onResume = play,
                 versionStatus = when {
                     choose != null || onBrowseVersions == null || !distinguishQueries || search.sources.isEmpty() -> null
                     loading -> "正在匹配播放版本"
@@ -580,7 +619,7 @@ internal fun AnimeSearchWorkRow(
         if (onResume != null && resumeLabel != null) {
             val play = remember(subject.id) { MutableInteractionSource() }
             Box(Modifier.heightIn(min = 48.dp).clickable(enabled = active, interactionSource = play,
-                indication = null, role = Role.Button, onClickLabel = "播放${subject.title}", onClick = onResume)
+                indication = null, role = Role.Button, onClickLabel = "$resumeLabel · ${subject.title}", onClick = onResume)
                 .motionPress(play, active, pressedScale = 1f, releaseAccent = false), contentAlignment = Alignment.CenterStart) {
                 Row(Modifier.background(colors.primary.copy(alpha = .09f), RoundedCornerShape(8.dp))
                     .padding(8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -592,6 +631,11 @@ internal fun AnimeSearchWorkRow(
                         style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                         color = colors.primary)
                 }
+            }
+        } else if (resumeLabel != null) {
+            Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
+                Text(resumeLabel, color = muted, style = MaterialTheme.typography.labelMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -623,7 +667,7 @@ internal fun AnimeSearchWorkRow(
             if (posters == null) AnimePoster(subject, slot, loadArtwork = loadArtwork)
             else AnimePoster(posters, subject.title.ifBlank { subject.originalTitle }, slot, loadArtwork = loadArtwork)
         }, identity = identity, details = details, actions = versions,
-            hasContinuation = onResume != null && resumeLabel != null)
+            hasContinuation = resumeLabel != null)
     } else {
         // The in-player rail and native version picker only need a small fixed poster.
         Row(target, verticalAlignment = Alignment.CenterVertically,
@@ -865,21 +909,33 @@ private class AnimeVersionRow(val version: AnimeSourceTitle, controller: AnimeCo
 internal fun AnimeSearchVersionSheet(
     versions: List<AnimeSourceTitle>, controller: AnimeController, sourceName: (String) -> String,
     backdrop: HazeState, onDismiss: () -> Unit, onChoose: (AnimeSourceTitle) -> Unit,
+    history: AnimeSearchHistory? = null, onResume: ((AnimeSourceTitle, CatalogueCheckpoint) -> Unit)? = null,
 ) {
     var selected by remember { mutableStateOf<AnimeSourceTitle?>(null) }
+    var continuation by remember { mutableStateOf<CatalogueCheckpoint?>(null) }
     var currentSource by remember { mutableStateOf<String?>(null) }
     val rows = remember(versions, controller) { versions.map { AnimeVersionRow(it, controller) } }
     val groups = remember(rows) { rows.groupBy { it.version.sourceId } }
+    val ordinal = remember(groups) {
+        buildMap<AnimeVersionRow, String> {
+            groups.values.filter { it.size > 1 }.forEach { group ->
+                group.forEachIndexed { index, row -> put(row, "目录 ${index + 1}/${group.size}") }
+            }
+        }
+    }
     val activeSource = currentSource?.takeIf(groups::containsKey)
     val versionsScroll = remember { mutableMapOf<String?, LazyListState>() }
     val browseByProvider = groups.size > 1
     MotionBottomSheet(onDismissRequest = {
         val chosen = selected
+        val checkpoint = continuation
         selected = null
+        continuation = null
         onDismiss()
-        chosen?.let(onChoose)
+        if (chosen != null && checkpoint != null) onResume?.invoke(chosen, checkpoint)
+        else chosen?.let(onChoose)
     }, containerColor = MaterialTheme.colorScheme.background, backdrop = backdrop, desktopWidth = 824.dp) { dismiss ->
-        AnimeSearchSheetHeading("选择要打开的版本", if (browseByProvider) "${groups.size} 个来源 · ${versions.size} 个版本" else null, dismiss)
+        AnimeSearchSheetHeading("选择版本", "${groups.size} 个来源 · ${versions.size} 个目录", dismiss)
         AnimePaneLayout(Modifier.fillMaxWidth().heightIn(max = 460.dp), showSidebar = groups.size > 1,
             selectionKey = activeSource, compactHeader = {
                 if (browseByProvider) {
@@ -913,13 +969,31 @@ internal fun AnimeSearchVersionSheet(
                     if (versions.isEmpty()) item(key = "empty") { AnimeMessage("可用版本已更新，返回搜索重试") }
                     items(if (scope == null) rows else groups[scope].orEmpty(), key = { it.subject.id }) { row ->
                         val version = row.version
-                        val subtitle = listOfNotNull(version.year?.toString(),
+                        val subtitle = listOfNotNull(ordinal[row], version.year?.toString(),
                             version.episodeCount?.takeIf { it > 0 }?.let { "$it 集" },
                             version.updateText.takeIf(String::isNotBlank)).joinToString(" · ")
-                        AnimeSearchWorkRow(row.subject, subtitle, null,
-                            listOf(version.sourceId to sourceName(version.sourceId)), selected == null, showSourceNames = wide,
-                            loadArtwork = artwork.shows(row.subject.id),
-                            onOpen = { if (selected == null) { selected = version; dismiss() } }, openLabel = "打开此版本")
+                        val checkpoint = remember(history, row) { history?.checkpoint(row.subject.id, version) }
+                        val label = remember(checkpoint) { checkpoint?.caption() }
+                        val play: (() -> Unit)? = if (checkpoint != null && checkpoint.issue == null && onResume != null) ({
+                            if (selected == null) {
+                                selected = version
+                                continuation = checkpoint
+                                dismiss()
+                            }
+                        }) else null
+                        val open: () -> Unit = { if (selected == null) { selected = version; dismiss() } }
+                        val name = sourceName(version.sourceId)
+                        val commands: List<DesktopMenuAction> = if (selected != null || platformKind != PlatformKind.DESKTOP) emptyList() else buildList {
+                            if (play != null && label != null) add(DesktopMenuAction(label, icon = Icons.Filled.PlayArrow, onClick = play))
+                            add(DesktopMenuAction("打开此版本", icon = Icons.Outlined.Public, onClick = open))
+                        }
+                        DesktopContextMenuArea(commands, backdrop) {
+                            AnimeSearchWorkRow(row.subject, subtitle, null,
+                                listOf(version.sourceId to name), selected == null, showSourceNames = wide,
+                                loadArtwork = artwork.shows(row.subject.id),
+                                resumeLabel = label, resumeProgress = checkpoint?.row, onResume = play,
+                                onOpen = open, openLabel = "打开$name 的目录")
+                        }
                     }
                 }
             }

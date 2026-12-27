@@ -237,7 +237,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     }
 
     suspend fun detail(book: NovelBook): NovelDetail = withContext(Dispatchers.IO) {
-        source(book.sourceId).detail(book.id).also {
+        val loaded = source(book.sourceId).detail(book.id).also {
             require(it.book.key == book.key) { "来源返回了其他作品，请从书源重新打开。" }
             if (!book.sameDownloadEdition(it.book))
                 throw NovelMatchRefusal("来源已更换作品版本，请重新搜索核对。")
@@ -249,6 +249,15 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
                 }
             }
         }
+        val confirmed = loaded.book
+        // Some detail endpoints omit the translated names provided in search.
+        // Carry them over only for the same native identity, title and credit.
+        if (book.aliases.isEmpty() || book.sourceId == local.id ||
+            book.workIdentity.title != confirmed.workIdentity.title ||
+            book.workIdentity.author.isEmpty() || book.workIdentity.author != confirmed.workIdentity.author ||
+            book.conflictsWithEdition(confirmed)) return@withContext loaded
+        val aliases = (confirmed.aliases + book.aliases).distinctBy(::novelComparisonText).take(6)
+        if (aliases == confirmed.aliases) loaded else loaded.copy(book = confirmed.copy(aliases = aliases))
     }
 
     suspend fun chapters(book: NovelBook, volume: NovelVolume): List<NovelChapter> = withContext(Dispatchers.IO) {

@@ -10,6 +10,7 @@
 | TAB-02 · 密度与排版 | 测量两种字重，给长标题多留空间，窄时先移除整组视觉计数，读屏名称仍含计数。普通集合标签保留至少 44dp 的点击区。余量不足时保留完整命中区和固定的「更多」菜单。极窄时只显示当前项和可展开的全部选项。首尾不裁半格，不让标签栏截获页面横滑。 | 用中文长短标题、动态计数、系统大字体和窗口缩放观察文字基线、边缘和点击区。 |
 | TAB-03 · 输入与恢复 | 复用现有 MotionTabs 的 Ovio 前后沿弹簧，让文字保持静止。键盘先移动焦点，确认后切换。减少动态时直接就位。 | 快速反向、键盘首尾、触控取消、左右布局、旋转与返回时都对准原对象。展开菜单后从末项返回首项，确认焦点与选中项可区分。 |
 | HOME-04 · 推荐 | 封面与下一步操作优先，理由紧靠实际作品，偏好就地展开。四区各自控制本机推荐，停用后保留原目录、打开历史和直接续读入口。 | 核对空库、来源停用、隐藏、同名版本、切区返回和撤销跳过。榜单维持原顺序。 |
+| WORK-05 · 作品中心 | 跨区关联在原位展开。同一版本的联网详情与本机进度并排，窄窗把续读、续播和本机版移到文字下方。多组关联通过标题菜单切换，收起回到同次搜索。 | 核对同名不同版、来源返回顺序颠倒、断网重试和来源撤下。键盘打开详情再返回时，仅原卡仍可见且用户未操作才恢复焦点。 |
 
 依据为[审美库第 58 版](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/)的 [tabsweep](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/?case=tabsweep)、[窄屏适配](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/guides/small-width.json)和[源码清单](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/sources.json)中的 `tabs-jelly-approved.html`、`tabs-jelly-drag.html`、`use-liquid.ts`。果冻预览的历史认可仅覆盖原示例。这里沿用已采用的 Ovio 81a1bcb 与项目的 Motion、Haze 实现。当前证据为源代码对照，Android 和 Windows 真机观感与操作待用户验收。
 

@@ -104,6 +104,7 @@ import dev.mangaflow.anime.AnimeWatchStatus
 import dev.mangaflow.anime.canonicalBangumiId
 import dev.mangaflow.anime.canonicalDoubanId
 import dev.mangaflow.anime.sources.isRetiredAnimeSource
+import dev.mangaflow.anime.sources.animeHash
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.windowsPlatform
@@ -144,6 +145,8 @@ import dev.mangaflow.ui.motion.*
 import dev.mangaflow.ui.platform.PlatformNotices
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -257,12 +260,8 @@ internal fun AnimeDetailPane(
         if (commentsVisible && observedWork != null) controller.discussion.setVisible(observedWork, true)
         onDispose { if (commentsVisible && observedWork != null) controller.discussion.setVisible(observedWork, false) }
     }
-    val relatedRoutes by controller.relatedSourceRoutes.collectAsStateWithLifecycle()
-    // The episode list and source resolver own the first screen. Video-site
-    // recommendations only become useful on the first visit to Related.
-    var relatedOpened by remember(controller, subject.id, visit) { mutableStateOf(false) }
-    LaunchedEffect(visit, interactive, detailTab) { if (interactive && detailTab == 3) relatedOpened = true }
-    val inspectRelated = relatedOpened || (interactive && detailTab == 3)
+    val inspectRelated = interactive && detailTab == 3
+    val relatedRoutes = if (inspectRelated) controller.relatedSourceRoutes.collectAsStateWithLifecycle().value else null
     val (liveRelatedRequests, availableRelatedRequests) = remember(controller, subject.id, inspectRelated, state.sourceBindings,
         state.sourceCatalogs, state.sourceExtensions, state.sourceAggregation, state.detail,
         state.libraryReadUnavailable, relatedRoutes, controller.relatedSourceVisit) {
@@ -272,48 +271,55 @@ internal fun AnimeDetailPane(
         } else emptyList<AnimeRelatedSourceRequest>() to emptyList<AnimeRelatedSourceRequest>()
     }
     var leavingRelatedRequests by remember(subject.id) { mutableStateOf(emptyList<AnimeRelatedSourceRequest>()) }
-    SideEffect { if (active) leavingRelatedRequests = availableRelatedRequests }
-    val relatedRequests = if (active) availableRelatedRequests else leavingRelatedRequests
+    SideEffect { if (inspectRelated) leavingRelatedRequests = availableRelatedRequests }
+    val relatedRequests = if (inspectRelated) availableRelatedRequests else leavingRelatedRequests
+    val relatedKeys = remember(relatedRequests) { relatedRequests.associateWith(::detailRelatedSourceKey) }
     var selectedRelatedSource by rememberSaveable(subject.id, "related-source") { mutableStateOf<String?>(null) }
     val relatedSourceResults = remember(controller, subject.id, visit) {
         mutableStateMapOf<AnimeRelatedSourceRequest, AnimeDetailRecommendations>()
     }
-    val relatedRequest = relatedRequests.firstOrNull { detailRelatedSourceKey(it) == selectedRelatedSource }
-        ?: relatedRequests.firstOrNull { !relatedSourceResults[it]?.items.isNullOrEmpty() }
-        ?: relatedRequests.firstOrNull()
+    // Keep the displayed catalogue fixed even if another provider becomes ready
+    // first. A missing selection can be replaced explicitly from the same section.
+    val relatedRequest = if (selectedRelatedSource == null) relatedRequests.firstOrNull()
+        else relatedRequests.firstOrNull { relatedKeys[it] == selectedRelatedSource }
+    SideEffect {
+        if (inspectRelated && relatedRequest != null && selectedRelatedSource == null)
+            selectedRelatedSource = relatedKeys[relatedRequest]
+    }
     val retainedRecommendations = remember(controller, relatedRequest) {
         relatedRequest?.let(controller::cachedDetailSourceRelated)
     }
     val sourceRecommendations = relatedRequest?.let { request ->
         relatedSourceResults[request] ?: AnimeDetailRecommendations(
-            result = retainedRecommendations?.let { Result.success(it) }, items = retainedRecommendations.orEmpty())
+            result = retainedRecommendations?.let { Result.success(it) }, items = retainedRecommendations.orEmpty(),
+            completedRevision = if (retainedRecommendations != null) 0 else -1)
     }
-    val ownsRecommendations = relatedRequest?.let(controller::ownsRelatedSource) == true
+    val ownsRecommendations = inspectRelated && relatedRequest != null && relatedRequest in liveRelatedRequests &&
+        controller.ownsRelatedSource(relatedRequest)
     val relatedLifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(active, availableRelatedRequests) {
-        if (active) relatedSourceResults.keys.filterNot { it in availableRelatedRequests }.forEach { relatedSourceResults.remove(it) }
+    LaunchedEffect(inspectRelated, availableRelatedRequests) {
+        if (inspectRelated) relatedSourceResults.keys.filterNot { it in availableRelatedRequests }.forEach { relatedSourceResults.remove(it) }
     }
-    // Each confirmed catalogue owns one read per visit. Switching tabs or selecting
-    // another source does not cancel its siblings, and retry only restarts that source.
-    liveRelatedRequests.forEach { request ->
-        key(request) {
-            val revision = relatedSourceResults[request]?.revision ?: 0
-            LaunchedEffect(controller, revision, relatedLifecycle, active) {
-                if (!active) return@LaunchedEffect
-                relatedLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    if (!controller.ownsRelatedSource(request)) return@repeatOnLifecycle
-                    val reading = relatedSourceResults[request] ?: AnimeDetailRecommendations(
-                        items = controller.cachedDetailSourceRelated(request).orEmpty())
-                    if (!reading.pending) return@repeatOnLifecycle
-                    val result = try { Result.success(controller.readDetailSourceRelated(request)) }
-                    catch (cancel: CancellationException) { throw cancel }
-                    catch (failure: Exception) { Result.failure(failure) }
-                    if (controller.ownsRelatedSource(request)) {
-                        val current = relatedSourceResults[request] ?: reading
-                        if (current.revision == revision) relatedSourceResults[request] = current.copy(
-                            result = result, items = result.getOrNull() ?: current.items, completedRevision = revision)
-                    }
+    // Keep every completed selection for this visit. Only the visible confirmed
+    // catalogue owns an in-flight request, including after a manual retry.
+    if (relatedRequest != null && sourceRecommendations != null && sourceRecommendations.pending &&
+        inspectRelated && relatedRequest in liveRelatedRequests) {
+        val request = relatedRequest
+        val reading = sourceRecommendations
+        LaunchedEffect(controller, request, reading.revision, relatedLifecycle) {
+            relatedLifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                if (!controller.ownsRelatedSource(request)) return@repeatOnLifecycle
+                val result: Result<List<AnimeSourceTitle>> = try { Result.success(controller.readDetailSourceRelated(request)) }
+                catch (cancel: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    Result.failure(IllegalStateException("来源读取已中断，请重试。"))
                 }
+                catch (failure: Exception) { Result.failure(failure) }
+                currentCoroutineContext().ensureActive()
+                if (!controller.ownsRelatedSource(request)) return@repeatOnLifecycle
+                val current = relatedSourceResults[request] ?: reading
+                if (current.revision == reading.revision) relatedSourceResults[request] = current.copy(
+                    result = result, items = result.getOrNull() ?: current.items, completedRevision = reading.revision)
             }
         }
     }
@@ -996,6 +1002,10 @@ internal fun AnimeDetailPane(
                                     if (!paneActive || !ownsWork() || detailTab != 3 || relatedReferenceId == null ||
                                         live.referenceId != relatedReferenceId || item !in live.items ||
                                         item.subject.canonicalBangumiId() == null) return
+                                    if (!controller.canOpenDetailRelated(item)) {
+                                        PlatformNotices.show("关联资料已变化，请刷新作品关联。")
+                                        return
+                                    }
                                     if (checkpoint != null && !controller.canResumeRelated(item.subject.id, checkpoint,
                                             generation, state.libraryRestoreEpoch)) {
                                         PlatformNotices.show("观看记录或片源已变化，请打开详情核对。")
@@ -1004,6 +1014,15 @@ internal fun AnimeDetailPane(
                                     onOpenRelated(item.subject, checkpoint)
                                 }
                                 val sourceRows = sourceRecommendations?.items.orEmpty()
+                                val retryRecommendations: (() -> Unit)? = if (paneActive && relatedRequest != null &&
+                                    sourceRecommendations != null && ownsRecommendations && !sourceRecommendations.pending) ({
+                                    if (ownsWork() && detailTab == 3 && controller.ownsRelatedSource(relatedRequest) &&
+                                        selectedRelatedSource == relatedKeys[relatedRequest]) {
+                                        val current = relatedSourceResults[relatedRequest] ?: sourceRecommendations
+                                        if (!current.pending) relatedSourceResults[relatedRequest] =
+                                            current.copy(revision = current.revision + 1)
+                                    }
+                                }) else null
                                 val checkingSources = state.detailLoading || sourceSearchInProgress
                                 val awaitingRelations = !state.libraryReadUnavailable && relatedItems.isEmpty() &&
                                     (relatedReferenceId == null && checkingCommentWork || related?.loading == true)
@@ -1022,7 +1041,14 @@ internal fun AnimeDetailPane(
                                         relatedGroups.filter { relationFilter == null || it.first == relationFilter }
                                             .map { (label, group) -> label to group.chunked(relationColumns) }
                                     }
-                                    val recommendationRows = remember(sourceRows, columns) { sourceRows.chunked(columns) }
+                                    val sourceKey = relatedRequest?.let { relatedKeys[it] }
+                                    val recommendationRows = remember(sourceRows, columns, sourceKey) {
+                                        sourceRows.chunked(columns).map { row ->
+                                            val first = row.first()
+                                            val identity = animeHash("${first.id.length}:${first.id}${first.url}")
+                                            "source-related:$sourceKey:$identity" to row
+                                        }
+                                    }
                                     // Status and choice slots keep their indices while refreshing either section.
                                     val itemCount = 5 + relationRows.sumOf { it.second.size + 1 } + recommendationRows.size
                                     val waitForRestore = restoringPosition && sourceRows.isEmpty() && relatedItems.isEmpty() &&
@@ -1039,8 +1065,12 @@ internal fun AnimeDetailPane(
                                             contentPadding = PaddingValues(start = inset, end = inset, bottom = listEnd)) {
                                             item(key = "related-heading") {
                                                 Column(Modifier.fillMaxWidth()) {
-                                                    AnimeSectionTitle("作品关联", subtitle = "Bangumi",
-                                                        modifier = Modifier.semantics { heading() })
+                                                    AnimeRelatedHeading("作品关联", "Bangumi", refresh = if (paneActive &&
+                                                        relatedItems.isNotEmpty() && canReadRelated && related?.loading != true &&
+                                                        related?.error == null) ({
+                                                            if (ownsWork() && detailTab == 3 && controller.state.value.related.referenceId == relatedReferenceId)
+                                                                controller.retryDetailRelated()
+                                                        }) else null)
                                                     if (relatedGroups.size > 1) AnimeChoiceStrip(
                                                         labels = listOf("全部") + relatedGroups.map { (label, items) ->
                                                             "$label ${items.size}"
@@ -1067,7 +1097,7 @@ internal fun AnimeDetailPane(
                                                         Icons.Outlined.Info, loading = true)
                                                     related?.error != null ->
                                                         AnimeDiscoveryInlineStatus(if (relatedItems.isEmpty()) "关联动画暂未载入" else "关联动画更新失败",
-                                                        detail = related.error,
+                                                        detail = related.error, networkRetry = paneActive,
                                                         retry = if (paneActive && canReadRelated) controller::retryDetailRelated else null)
                                                     related?.loaded != true -> AnimeDiscoveryInlineStatus("关联动画尚未载入",
                                                         retry = if (paneActive && canReadRelated) controller::retryDetailRelated else null)
@@ -1098,35 +1128,41 @@ internal fun AnimeDetailPane(
                                                 }
                                             }
                                             item(key = "source-related-heading") {
-                                                AnimeSectionTitle("你可能也喜欢",
-                                                    subtitle = relatedRequest?.sourceName?.let { "来自 $it" },
-                                                    modifier = Modifier.padding(top = 12.dp).semantics { heading() })
+                                                AnimeRelatedHeading("你可能也喜欢", relatedRequest?.sourceName?.let { name ->
+                                                    if (sourceRows.isNotEmpty()) "$name · ${sourceRows.size} 部" else name
+                                                }, modifier = Modifier.padding(top = 12.dp),
+                                                    refresh = retryRecommendations?.takeIf {
+                                                        sourceRows.isNotEmpty() && sourceRecommendations?.result?.isSuccess == true
+                                                    })
                                             }
                                             item(key = "source-related-choices") {
-                                                if (relatedRequests.size > 1) AnimeChoiceStrip(relatedRequests.map { source ->
-                                                    val count = relatedSourceResults[source]?.items?.size ?: 0
-                                                    if (count > 0) "${source.sourceName} · $count" else source.sourceName
+                                                if (relatedRequests.size > 1) AnimeChoiceStrip(remember(relatedRequests) {
+                                                    val names = relatedRequests.groupingBy { it.sourceName }.eachCount()
+                                                    val seen = mutableMapOf<String, Int>()
+                                                    relatedRequests.map { request ->
+                                                        val name = request.sourceName
+                                                        val number = (seen[name] ?: 0) + 1
+                                                        seen[name] = number
+                                                        if (names[name] == 1) name else "$name · $number"
+                                                    }
                                                 },
                                                     relatedRequests.indexOfFirst { it == relatedRequest }, active = paneActive,
                                                     onSelect = { index ->
-                                                        if (paneActive) relatedRequests.getOrNull(index)?.let {
-                                                            selectedRelatedSource = detailRelatedSourceKey(it)
+                                                        if (paneActive && ownsWork() && detailTab == 3) relatedRequests.getOrNull(index)?.let {
+                                                            selectedRelatedSource = relatedKeys[it]
                                                         }
                                                     })
                                             }
                                             val recommendation = sourceRecommendations
                                             item(key = "source-related-status") {
-                                                val retryRecommendations: (() -> Unit)? = if (paneActive && relatedRequest != null &&
-                                                    recommendation != null && ownsRecommendations && !recommendation.pending) ({
-                                                    if (controller.ownsRelatedSource(relatedRequest)) {
-                                                        val current = relatedSourceResults[relatedRequest] ?: recommendation
-                                                        if (!current.pending) relatedSourceResults[relatedRequest] =
-                                                            current.copy(revision = current.revision + 1)
-                                                    }
-                                                }) else null
                                                 when {
                                                     relatedRequest == null -> {
                                                         if (state.libraryReadUnavailable) AnimeQuietLabel("本机来源关联暂不可读取")
+                                                        else if (relatedRequests.isNotEmpty()) AnimeDiscoveryInlineStatus("原推荐来源已变化",
+                                                            retry = if (paneActive && relatedRequests.size == 1) ({
+                                                                if (ownsWork() && detailTab == 3)
+                                                                    selectedRelatedSource = relatedKeys[relatedRequests.first()]
+                                                            }) else null, retryLabel = "切换来源", showIssue = false)
                                                         else if (checkingSources) AnimeDetailStatus("正在核对推荐来源", Icons.Outlined.Search, loading = true)
                                                         else AnimeDiscoveryInlineStatus("当前来源暂不提供相关推荐",
                                                             retry = if (paneActive) ({ onSources(null) }) else null,
@@ -1143,8 +1179,7 @@ internal fun AnimeDetailPane(
                                                         Icons.Outlined.Info, loading = true)
                                                     recommendation?.result?.isFailure == true ->
                                                         AnimeDiscoveryInlineStatus(if (sourceRows.isEmpty()) "来源推荐暂未载入" else "来源推荐更新失败",
-                                                        detail = recommendation.result?.exceptionOrNull()?.message,
-                                                        retry = retryRecommendations)
+                                                        retry = retryRecommendations, networkRetry = paneActive)
                                                     recommendation?.result?.isSuccess == true && sourceRows.isEmpty() ->
                                                         AnimeDiscoveryInlineStatus("这个来源暂时没有推荐", retry = retryRecommendations,
                                                             retryLabel = "刷新", showIssue = false)
@@ -1152,18 +1187,22 @@ internal fun AnimeDetailPane(
                                                 }
                                             }
                                             if (relatedRequest != null) items(recommendationRows,
-                                                key = { row -> "source-related:${detailRelatedSourceKey(relatedRequest)}:${row.first().id}" }) { row ->
-                                                val loadArtwork = artwork.shows("source-related:${detailRelatedSourceKey(relatedRequest)}:${row.first().id}")
+                                                key = { it.first }) { (rowKey, row) ->
+                                                val loadArtwork = artwork.shows(rowKey)
                                                 Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 8.dp),
                                                     horizontalArrangement = Arrangement.spacedBy(gap)) {
-                                                    row.forEach { title -> key(title.sourceId, title.id) {
+                                                    row.forEach { title -> key(title.sourceId, title.id, title.url) {
                                                         AnimeSourceDiscoveryCard(title,
                                                             modifier = Modifier.weight(1f).then(if (ownsRecommendations) Modifier
                                                                 else Modifier.semantics { disabled() }),
                                                             list = columns == 1, loadArtwork = loadArtwork,
                                                             onOpen = {
-                                                                if (paneActive && controller.canOpenDetailSourceRelated(relatedRequest, title))
-                                                                    onOpenSourceRelated(relatedRequest, title)
+                                                                if (paneActive && ownsWork() && detailTab == 3 &&
+                                                                    selectedRelatedSource == sourceKey) {
+                                                                    if (controller.canOpenDetailSourceRelated(relatedRequest, title))
+                                                                        onOpenSourceRelated(relatedRequest, title)
+                                                                    else PlatformNotices.show("推荐目录已变化，请刷新后重试。")
+                                                                }
                                                             })
                                                     } }
                                                     repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
@@ -1662,13 +1701,14 @@ private data class AnimeDetailRecommendations(
 }
 
 private fun detailRelatedSourceKey(request: AnimeRelatedSourceRequest): String =
-    "${request.sourceId}:${request.titleId}:${request.titleUrl}"
+    animeHash(listOf(request.sourceId, request.revision, request.titleId, request.titleUrl)
+        .joinToString("") { "${it.length}:$it" })
 
-private fun detailRelatedSection(relation: String): String = when (relation) {
-    "前传" -> "前作"
-    "续集" -> "后续"
-    "主线故事", "番外篇", "衍生" -> "本篇与番外"
-    "总集篇", "全集", "不同演绎" -> "其他版本"
+private fun detailRelatedSection(relation: String): String = when (relation.trim()) {
+    "前传", "前作", "前篇" -> "前作"
+    "续集", "续作", "后篇" -> "后续"
+    "主线故事", "本篇", "正篇", "番外篇", "番外", "外传", "特别篇", "衍生" -> "本篇与番外"
+    "总集篇", "全集", "不同演绎", "其他版本" -> "其他版本"
     else -> "其他关联"
 }
 

@@ -676,6 +676,10 @@ private fun groupAnimeWorks(
     fun normalized(title: String) = names.getOrPut(title) { animeWorkTitleKey(title) }
     val displayNames = mutableMapOf<String, Set<String>>()
     fun displayKeys(title: String) = displayNames.getOrPut(title) { animeWorkDisplayKeys(title) }
+    val nativeNames = mutableMapOf<String, String>()
+    // Only strip a trailing codec/resolution from a native label. Keep original
+    // names and URLs intact on the selectable version and on playback requests.
+    fun nativeName(title: AnimeSourceTitle) = nativeNames.getOrPut(title.title) { sourceWorkName(title.title) }
     val titleComparison = AnimeTitleComparison()
     val authoritative = mutableMapOf<Map<String, String>, Set<Pair<String, String>>>()
     fun identifiers(ids: Map<String, String>): Set<Pair<String, String>> =
@@ -720,7 +724,7 @@ private fun groupAnimeWorks(
         addIdentities(index, animeSubjectIds(subject))
     }
     fun groupNames(group: AnimeSearchGroup) =
-        listOfNotNull(group.subject?.title, group.subject?.originalTitle) + group.sources.map { it.title }
+        listOfNotNull(group.subject?.title, group.subject?.originalTitle) + group.sources.map(::nativeName)
     fun groupIds(group: AnimeSearchGroup) =
         (listOfNotNull(group.subject?.let(::animeSubjectIds)) + group.sources.map { it.externalIds })
             .flatMapTo(mutableSetOf(), ::identifiers)
@@ -731,16 +735,21 @@ private fun groupAnimeWorks(
         if (conflictingAnimeIds(titleIds, identities)) return false
         if (title.year != null && groupYears(group).any { it != title.year }) return false
         val sharedId = titleIds.any { it in identities }
+        // An update count is not a season total. A clearly multi-episode native
+        // catalogue cannot attach to a film on the strength of its name alone.
+        if (!sharedId && group.subject?.format == AnimeDiscoveryFormat.MOVIE && (title.episodeCount ?: 0) > 1)
+            return false
         val workNames = groupNames(group)
-        if (titleComparison.conflicts(workNames, listOf(title.title), requireMatchingEdition = !sharedId)) return false
+        val name = nativeName(title)
+        if (titleComparison.conflicts(workNames, listOf(name), requireMatchingEdition = !sharedId)) return false
         // Multiple native catalogues from one source remain distinct below this card.
         // Full-title display grouping never creates an episode or playback binding.
-        return sharedId || workNames.any { name -> displayKeys(name).any { it in displayKeys(title.title) } }
+        return sharedId || workNames.any { label -> displayKeys(label).any { it in displayKeys(name) } }
     }
     distinctTitles.forEach { title ->
         val identified = identifiers(title.externalIds).flatMap { groupsById[it].orEmpty() }
             .distinct().filterNot(mergedGroups::contains)
-        val candidates = identified.ifEmpty { displayKeys(title.title).flatMap { groupsByName[it].orEmpty() }.distinct() }
+        val candidates = identified.ifEmpty { displayKeys(nativeName(title)).flatMap { groupsByName[it].orEmpty() }.distinct() }
             .filter { it !in mergedGroups && canShareCard(title, groups[it]) }
         val canonical = candidates.filter { groups[it].subject != null }
         // An ID bridge can connect previously separate language aliases. Merge the whole
@@ -757,13 +766,13 @@ private fun groupAnimeWorks(
             val sources = candidates.flatMap { groups[it].sources }.distinctBy { it.identity() }
             groups[index] = groups[index].copy(sources = sources)
             candidates.filterNot { it == index }.forEach(mergedGroups::add)
-            sources.forEach { source -> addName(index, source.title); addIdentities(index, source.externalIds) }
+            sources.forEach { source -> addName(index, nativeName(source)); addIdentities(index, source.externalIds) }
         }
         val target = index ?: groups.size
         if (index == null)
             groups += AnimeSearchGroup("source:${title.sourceId}:${title.id.length}:${title.id}:${title.url}", sources = listOf(title))
         else groups[index] = groups[index].copy(sources = groups[index].sources + title)
-        addName(target, title.title)
+        addName(target, nativeName(title))
         addIdentities(target, title.externalIds)
     }
     // When a later response enriches a visible native card, keep its key and position.

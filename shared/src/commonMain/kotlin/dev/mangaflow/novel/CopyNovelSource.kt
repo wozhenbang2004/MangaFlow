@@ -140,7 +140,8 @@ internal class CopyNovelSource(
             .ifEmpty { row.optString("last_chapter_name") }
         return NovelBook(id, key, title, authors, novelMediaUrl(row.optString("cover"), webOrigin.toString()).orEmpty(),
             row.optString("brief").trim(), webOrigin.newBuilder().addPathSegment("book").addPathSegment(key).build().toString(),
-            latest, updated, remoteUuid = row.optString("uuid").trim(), topics = row.novelTopics("theme", "tags"))
+            latest, updated, remoteUuid = row.optString("uuid").trim(), topics = row.novelTopics("theme", "tags"),
+            aliases = row.novelAliases(title, "alias"))
     }
 
     private data class VolumeKey(

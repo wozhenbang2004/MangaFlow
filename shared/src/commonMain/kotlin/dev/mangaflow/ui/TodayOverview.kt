@@ -398,14 +398,14 @@ private fun TodayLead(entry: TodayEntry, wide: Boolean, open: (TodayEntry) -> Un
 
 @Composable
 internal fun TodayLine(entry: TodayEntry, reason: String?, open: (TodayEntry) -> Unit,
-    findTitle: ((TodayEntry) -> Unit)? = null, skip: (() -> Unit)? = null) {
+    findTitle: ((TodayEntry) -> Unit)? = null, skip: (() -> Unit)? = null, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val detail = when {
         !entry.eligible -> entry.action
         !reason.isNullOrBlank() -> reason
         else -> entry.position.ifBlank { entry.subtitle }
     }
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).openWork(entry, open, findTitle)
+    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).openWork(entry, open, findTitle)
         .padding(horizontal = 6.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         TodayCover(entry, Modifier.width(58.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(7.dp)))

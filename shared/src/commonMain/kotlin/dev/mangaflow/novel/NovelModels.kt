@@ -25,8 +25,10 @@ internal data class NovelBook(
     val updated: String = "",
     val remoteUuid: String = "",
     val topics: List<String> = emptyList(),
+    val aliases: List<String> = emptyList(),
 ) {
     val key: NovelBookKey get() = NovelBookKey(sourceId, id)
+    val workIdentity by lazy(LazyThreadSafetyMode.PUBLICATION) { NovelWorkIdentity(this) }
 }
 
 internal data class NovelComment(
@@ -102,6 +104,7 @@ internal class NovelSourceFailure(
     val account: Boolean = false,
     val reason: String = "失败",
     val network: Boolean = false,
+    val retryAt: Long? = null,
 )
 
 internal data class NovelBrowseState(

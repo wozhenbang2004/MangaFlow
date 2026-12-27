@@ -86,10 +86,16 @@ private const val GAL_BROWSE_HISTORY = 6
 private const val GAL_RETRY_GRACE_MS = 20_000L
 private const val GAL_SLOW_MS = 3_500L
 
-private fun GalSource.routeRevision() = when (this) {
+internal fun GalSource.routeRevision() = when (this) {
     GalSource.AUTHOR -> "local"
     GalSource.TWO_D_FAN -> DownloadRoutingStore.sourceRevision("galgame-2dfan")
     else -> DownloadRoutingStore.sourceRevision("galgame-${name.lowercase()}")
+}
+
+@Composable
+internal fun rememberGalRoutes(context: PlatformContext, sources: List<GalSource>): Map<GalSource, String> {
+    val routing by DownloadRoutingStore.get(context).state.collectAsState()
+    return remember(routing, sources) { sources.associateWith { it.routeRevision() } }
 }
 
 /** Six working queries while visible. On a section change keep only completed, lightweight
@@ -179,8 +185,7 @@ internal fun rememberGalCatalogue(
             memory.release(term.takeIf { it in catalogueScope.recents.value })
         }
     }
-    val routing by DownloadRoutingStore.get(context).state.collectAsState()
-    val revisions = remember(routing, range.enabled) { range.enabled.associateWith { it.routeRevision() } }
+    val revisions = rememberGalRoutes(context, range.enabled)
     LaunchedEffect(catalogueScope, revisions) {
         if (browseHistory.values.any { batch -> batch.routes.any { revisions[it.key] != it.value } }) {
             browseHistory = browseHistory.mapValues { (_, batch) -> batch.retain(revisions) }
@@ -396,11 +401,12 @@ private fun GalCatalogGroup.card(
     val installed = records.filter { it.isListedGalEdition(currentGalDownloadPlatform) }
     // Never promote a different provider's matching VNDB ID straight to a launch shortcut.
     // A second version, including one awaiting configuration, must always expose the picker.
-    val shortcut = installed.singleOrNull()?.takeIf { local ->
-        records.size == 1 && records.size == matches.size && local.hasGalLaunchTarget() &&
+    val automatic = records.singleOrNull()?.takeIf { lookup.automaticEdition(main, origins, it) }
+    val shortcut = automatic?.takeIf { local ->
+        local in installed && local.hasGalLaunchTarget() &&
             origins.any { it.source == local.onlineSource && it.pageUrl == local.onlinePage }
     }
-    val images = galCoverImages(main, origins, records.singleOrNull())
+    val images = galCoverImages(main, origins, automatic)
     val favorite = records.any(GalGame::favorite) &&
         origins.any { lookup.entry(it)?.let { entry -> entry in records && entry.favorite } == true }
     val game = stageGame(images, favorite)

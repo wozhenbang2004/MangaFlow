@@ -132,6 +132,7 @@ internal class NoveliaSource : NovelSource {
             id = "$provider/$novelId",
             title = title,
             author = author,
+            aliases = data.novelAliases(title, "titleZh", "titleJp"),
             summary = "日文网文的中文机器翻译，缺译段落显示原文。".let { notice ->
                 if (description.isBlank()) notice else "$notice\n\n$description"
             },

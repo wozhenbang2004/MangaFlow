@@ -106,14 +106,26 @@ internal fun animeWorkDisplayKeys(value: String): Set<String> = buildSet {
 }
 
 private val animeExplicitSeason = Regex(
-    """第\s*([一二三四五六七八九十0-9]{1,3})\s*(?:[季期部]|シーズン)|(?:^|[^a-z0-9])(?:season\s*|シーズン\s*|s)([0-9]{1,2})(?=$|[^a-z0-9])|(?:^|[^a-z0-9])([0-9]{1,2})(?:st|nd|rd|th)\s+season(?=$|[^a-z0-9])""",
+    """第\s*([一二三四五六七八九十0-9]{1,3})\s*(?:[季期]|部(?!分)|シーズン)|(?:^|[^a-z0-9])(?:season\s*|シーズン\s*|s)([0-9]{1,2})(?=$|[^a-z0-9])|(?:^|[^a-z0-9])([0-9]{1,2})(?:st|nd|rd|th)\s+season(?=$|[^a-z0-9])""",
+)
+// A split season is still one season. Part and special numbers are independent
+// evidence against accidental merges, never offsets for matching episodes.
+private val animeExplicitPart = Regex(
+    """第\s*([一二三四五六七八九十0-9]{1,3})\s*(?:部分|クール)|(?:^|[^a-z0-9])(?:part|cour)\s*[-.#:]?\s*([0-9]{1,2})(?=$|[^a-z0-9])""",
+)
+private val animeExplicitExtra = Regex(
+    """(?:(?:^|[^a-z0-9])(?:ova|oad|sp|special)|特[别別][篇編]|番外篇?)\s*[-.#:]?\s*([0-9]{1,2})(?=$|[^a-z0-9])""",
 )
 private val animeEditionMarkers = listOf(
     "fan-edit" to Regex("""(?:^|[^a-z0-9])(?:mad|amv)\s*[)\]】）]?\s*$|^[\[【(（]\s*(?:mad|amv)\s*[\]】)）]"""),
     "live-action" to Regex("""真人版|真人电影|真人電影|実写版|(?:^|[^a-z0-9])live[ -]?action(?:$|[^a-z0-9])"""),
     "movie" to Regex("""剧场版|劇場版|电影版|電影版|大电影|大電影|(?:^|[^a-z0-9])movie(?:$|[^a-z0-9])"""),
-    "ova" to Regex("""(?:^|[^a-z0-9])ova(?:$|[^a-z0-9])"""),
-    "oad" to Regex("""(?:^|[^a-z0-9])oad(?:$|[^a-z0-9])"""),
+    "ova" to Regex("""(?:^|[^a-z0-9])ova(?![a-z])"""),
+    "oad" to Regex("""(?:^|[^a-z0-9])oad(?![a-z])"""),
+    "special" to Regex("""特[别別][篇編]|スペシャル|(?:^|[^a-z0-9])(?:tv[ -]?)?(?:specials?|sp)(?![a-z])"""),
+    "side-story" to Regex("""番外|外[傳传]|スピンオフ|(?:^|[^a-z0-9])(?:side[ -]story|spin[ -]?off)(?![a-z])"""),
+    "first-half" to Regex("""前半|前篇|前編"""),
+    "second-half" to Regex("""[后後]半|[后後]篇|後編"""),
     "recap" to Regex("""总集篇|總集篇|総集編|(?:^|[^a-z0-9])recap(?:$|[^a-z0-9])"""),
 )
 
@@ -148,6 +160,8 @@ internal fun sameObservedAnimeSeason(left: String, right: String): Boolean {
 private class AnimeTitleEvidence(raw: String) {
     val key = animeWorkTitleKey(raw)
     val seasons = mutableSetOf<Int>()
+    val parts = mutableSetOf<Int>()
+    val extras = mutableSetOf<Int>()
     val bareNames = mutableSetOf<String>()
     val editions = mutableSetOf<String>()
 
@@ -157,12 +171,21 @@ private class AnimeTitleEvidence(raw: String) {
             bareNames += base
             seasons += season
         }
-        for (match in animeExplicitSeason.findAll(text)) {
-            val label = match.groupValues.drop(1).firstOrNull(String::isNotBlank).orEmpty()
-            animeSeasonNumber(label)?.let { seasons += it }
+        fun collect(pattern: Regex, numbers: MutableSet<Int>) {
+            for (match in pattern.findAll(text)) {
+                val label = match.groupValues.drop(1).firstOrNull(String::isNotBlank).orEmpty()
+                animeSeasonNumber(label)?.let { numbers += it }
+                bareNames += animeWorkTitleKey(text.removeRange(match.range))
+            }
+        }
+        collect(animeExplicitSeason, seasons)
+        collect(animeExplicitPart, parts)
+        collect(animeExplicitExtra, extras)
+        for ((label, pattern) in animeEditionMarkers) {
+            val match = pattern.find(text) ?: continue
+            editions += label
             bareNames += animeWorkTitleKey(text.removeRange(match.range))
         }
-        for ((label, pattern) in animeEditionMarkers) if (pattern.containsMatchIn(text)) editions += label
     }
 }
 
@@ -188,6 +211,12 @@ private fun conflictBetween(
     val leftSeasons = first.flatMapTo(mutableSetOf()) { it.seasons }
     val rightSeasons = second.flatMapTo(mutableSetOf()) { it.seasons }
     if (leftSeasons.isNotEmpty() && rightSeasons.isNotEmpty() && leftSeasons != rightSeasons) return true
+    val leftParts = first.flatMapTo(mutableSetOf()) { it.parts }
+    val rightParts = second.flatMapTo(mutableSetOf()) { it.parts }
+    if (leftParts.isNotEmpty() && rightParts.isNotEmpty() && leftParts != rightParts) return true
+    val leftExtras = first.flatMapTo(mutableSetOf()) { it.extras }
+    val rightExtras = second.flatMapTo(mutableSetOf()) { it.extras }
+    if (leftExtras.isNotEmpty() && rightExtras.isNotEmpty() && leftExtras != rightExtras) return true
     // A complete supplied original title may express a sequel with a subtitle instead
     // of a season label. The bare series name obtained by removing a season is excluded.
     val exactAlias = if (!requireMatchingEdition) false else {
@@ -198,6 +227,7 @@ private fun conflictBetween(
     }
     val requireLabels = requireMatchingEdition && !exactAlias
     if (requireLabels && leftSeasons.isEmpty() != rightSeasons.isEmpty()) return true
+    if (requireMatchingEdition && (leftParts != rightParts || leftExtras != rightExtras)) return true
     val leftEditions = first.flatMapTo(mutableSetOf()) { it.editions }
     val rightEditions = second.flatMapTo(mutableSetOf()) { it.editions }
     if (("fan-edit" in leftEditions) != ("fan-edit" in rightEditions) ||
@@ -272,7 +302,11 @@ internal val authoritativeAnimeIdTypes = setOf("bangumi", "anilist", "myanimelis
 /** Source-native IDs are catalogue identities, not evidence that two works differ. */
 internal fun animeAuthoritativeIds(ids: Map<String, String>): Set<Pair<String, String>> = ids.mapNotNull { (type, value) ->
     val namespace = if (type == "mal") "myanimelist" else type
-    value.trim().takeIf { namespace in authoritativeAnimeIdTypes && it.isNotBlank() }?.let { namespace to it }
+    if (namespace !in authoritativeAnimeIdTypes) return@mapNotNull null
+    // Placeholder values such as "0" and "-" cannot connect unrelated catalogues.
+    val text = value.trim()
+    val id = text.toLongOrNull()?.takeIf { it > 0L && text == it.toString() } ?: return@mapNotNull null
+    namespace to id.toString()
 }.toSet()
 
 internal fun conflictingAnimeIds(left: Set<Pair<String, String>>, right: Set<Pair<String, String>>): Boolean =

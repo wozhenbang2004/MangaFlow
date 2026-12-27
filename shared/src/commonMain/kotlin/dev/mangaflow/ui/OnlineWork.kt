@@ -34,7 +34,7 @@ internal sealed interface OnlineWork {
         override val kind = TodayKind.NOVEL
         override val key = "book:${book.sourceId.length}:${book.sourceId}:${book.id}"
         override val title get() = book.title
-        override val aliases = emptyList<String>()
+        override val aliases get() = book.aliases
         override val subtitle get() = book.author.ifBlank { book.latest }
     }
     data class Game(val game: GalOnlineGame, override val source: String) : OnlineWork {
@@ -68,5 +68,8 @@ internal data class OnlineSourceStatus(
 internal data class OnlineGroup(
     val kind: TodayKind, val rows: List<OnlineWork>, val loading: Boolean, val error: String? = null,
     val sources: List<OnlineSourceStatus> = emptyList(), val offline: Boolean = false,
+    val sourcesChanged: Boolean = false,
 )
-internal data class OnlineCatalog(val groups: List<OnlineGroup>, val request: (TodayKind, String?) -> Unit)
+internal data class OnlineCatalog(
+    val groups: List<OnlineGroup>, val refreshSources: (TodayKind) -> Unit, val request: (TodayKind, String?) -> Unit,
+)

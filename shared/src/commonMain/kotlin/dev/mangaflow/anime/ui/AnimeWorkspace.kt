@@ -622,6 +622,8 @@ private fun AnimeWorkspaceContent(
         showingCatalogue && searchExpanded && searchRouteActive && search.query.isNotBlank() &&
             search.query == currentQuery().trim()
     }
+    val searchHistory = rememberAnimeSearchHistory(controller, state, showingCatalogue &&
+        !search.indexOnly && browseCandidate == null && search.groups.isNotEmpty() && search.query == currentQuery().trim())
     DisposableEffect(controller, observedReference) {
         if (observedReference != null) controller.observeCatalogueSearch(observedReference)
         onDispose { if (observedReference != null) controller.observeCatalogueSearch(null) }
@@ -1018,6 +1020,33 @@ private fun AnimeWorkspaceContent(
             controller.openDiscoveryItem(item)
         } else item.reference?.let { chooseReference(it, false) }
     }
+    fun resumeSearchResult(group: AnimeSearchGroup, shown: AnimeController.CatalogueCheckpoint, version: AnimeSourceTitle?) {
+        if (!active || !searchExpanded || !searchRouteActive || tagSearchMode || browseCandidate != null) return
+        val current = currentSearch()
+        if (current.indexOnly || current.catalogProvider != AnimeDiscoveryProvider.DOUBAN ||
+            current.query != currentQuery().trim() || current.query != search.query) return
+        val id = shown.entry.subject.id
+        val owner = if (version == null) {
+            current.groups.singleOrNull { it.subject?.id == id }?.takeIf {
+                group.subject?.id == id && current.index.displayedItems.any { item -> item.id == id }
+            }
+        } else {
+            current.groups.singleOrNull { item -> item.sources.any { it.sameSearchReference(version) } }
+                ?.takeIf { item -> current.currentReferences(item).any { it.sameSearchReference(version) } }
+                ?.copy(subject = null, sources = listOf(version))
+        }
+        val live = controller.catalogueCheckpoint(id, shown.epoch, version)
+        if (owner == null || live == null || live.issue != null || live.row != shown.row ||
+            live.fileGeneration != shown.fileGeneration || live.next != shown.next || live.nextGeneration != shown.nextGeneration) {
+            PlatformNotices.show("版本或观看记录已变化，请重新选择。")
+            return
+        }
+        focusSearchInput = false
+        pendingAssociation = null
+        beginDetailNavigation(searchGroup = owner)
+        openingSubject = live.entry.subject
+        if (!controller.restoreCompactCheckpoint(id, live.row)) controller.resume(id)
+    }
     fun openSearchResult(
         visibleGroup: AnimeSearchGroup, chosenVersion: AnimeSourceTitle? = null, chooseVersion: Boolean = false,
         choice: AnimeVersionChoice? = null,
@@ -1033,6 +1062,7 @@ private fun AnimeWorkspaceContent(
         // The sheet dismisses asynchronously. A newly offered version may have changed cards in the meantime.
         if (choice != null && chosenVersion != null && choice.group.sources.none { it.sameSearchReference(chosenVersion) } &&
             current.currentReferences(choice).none { it.sameSearchReference(chosenVersion) }) return
+        fun stale() { PlatformNotices.show("当前搜索结果已更新，请重新选择。") }
         val matched = when {
             chosenVersion != null -> current.groups.singleOrNull { group ->
                 group.sources.any { it.sameSearchReference(chosenVersion) }
@@ -1044,13 +1074,17 @@ private fun AnimeWorkspaceContent(
                 current.groups.singleOrNull { group -> group.sources.any { it.sameSearchReference(displayed) } }
                     ?.takeIf { group -> current.currentReferences(group).any { it.sameSearchReference(displayed) } }
             }
-        } ?: return
-        val group = matched.copy(sources = current.currentReferences(matched))
-        if (chooseVersion) {
+        } ?: return stale()
+        // A withdrawn metadata row may still be present while regrouping runs.
+        // Opening an explicit version only requires that exact native row.
+        val catalogue = matched.subject?.let { shown -> current.index.displayedItems.singleOrNull { it.id == shown.id } }
+        if (visibleGroup.subject != null && catalogue == null && chosenVersion == null && !chooseVersion) return stale()
+        val group = matched.copy(subject = catalogue, sources = current.currentReferences(matched))
+        if (chooseVersion || chosenVersion == null && visibleGroup.subject == null && visibleGroup.sources.size > 1) {
             if (!current.indexOnly && controller.currentVideoCandidates(group.sources).isNotEmpty()) {
                 focusSearchInput = false
                 searchVersionChoice = current.versionChoice(group)
-            }
+            } else stale()
             return
         }
         pendingAssociation = null
@@ -1058,8 +1092,9 @@ private fun AnimeWorkspaceContent(
             group.subject?.let(::open)
             return
         }
-        val version = chosenVersion?.let { chosen ->
-            controller.currentVideoCandidates(group.sources).firstOrNull { it.sameSearchReference(chosen) } ?: return
+        val selected = chosenVersion ?: visibleGroup.sources.singleOrNull()?.takeIf { visibleGroup.subject == null }
+        val version = selected?.let { chosen ->
+            controller.currentVideoCandidates(group.sources).firstOrNull { it.sameSearchReference(chosen) } ?: return stale()
         }
         // Keep an explicitly chosen native version even if metadata arrived while the picker was closing.
         val requestedGroup = if (version == null) group else group.copy(subject = null)
@@ -1368,6 +1403,16 @@ private fun AnimeWorkspaceContent(
             rejectHomeOpen()
             if (!returningToWorks) selectLibrary(history = true)
             PlatformNotices.show("续播剧集或版本已变化，请重新选择。")
+            return@LaunchedEffect
+        }
+        // An offline completion cannot authorize a stream or a different edition
+        // just because the public catalogue lists a following episode.
+        if (progress.completed && progress.localDownloadId != null &&
+            controller.offlineContinuation(subjectId, progress, controller.downloads.playable.value)
+                ?.next?.episode?.id != homeContinuationId) {
+            rejectHomeOpen()
+            if (!returningToWorks) selectLibrary(history = true)
+            PlatformNotices.show("未找到同版本的下一集离线文件，请重新选集。")
             return@LaunchedEffect
         }
         if (compact && live.detail?.subject?.id == subjectId) {
@@ -1711,19 +1756,6 @@ private fun AnimeWorkspaceContent(
                 val searchScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val twoColumns = mediaSearchFitsTwoColumns(maxWidth, height, searchScale)
                 if (inputActive && ownsResults) SideEffect { resultColumns.intValue = if (twoColumns) 2 else 1 }
-                val needHistory = ownsResults && !matchingReference && !state.libraryReadUnavailable && search.groups.isNotEmpty()
-                fun showsResume(entry: AnimeLibraryEntry, live: AnimeScreenState): Boolean {
-                    val row = entry.resume ?: return false
-                    val id = entry.subject.id
-                    return row.belongsToWatchHistory(id) && (row.completed || row.positionMs > 0L) &&
-                        row.updatedAt > (live.dismissedResume[id] ?: -1L)
-                }
-                val historyBySubject = remember(state.library, state.dismissedResume, needHistory) {
-                    if (!needHistory) emptyMap()
-                    else state.library.asSequence()
-                        .filter { showsResume(it, state) }
-                        .associateBy { it.subject.id }
-                }
                 val headingCount = if (matchingReference || shareIndex != null) 2 else 1
                 val focusTarget = animeResultReturnFocus(returning, search, searchScroll, twoColumns, headingCount) {
                     if (resultVisit === it) resultVisit = null
@@ -1844,15 +1876,10 @@ private fun AnimeWorkspaceContent(
                                     searchProgressVisible = true
                                 }
                             }, pull = searchPull,
-                            history = historyBySubject, onResume = { entry ->
-                                val live = controller.state.value
-                                val current = currentSearch()
-                                if (inputActive && ownsInput() && !live.libraryReadUnavailable && showsResume(entry, live) &&
-                                    live.libraryRestoreEpoch == state.libraryRestoreEpoch && current.query == currentQuery().trim() &&
-                                    !current.indexOnly && current.catalogProvider == search.catalogProvider &&
-                                    current.groups.any { it.subject?.id == entry.subject.id }) {
-                                    live.library.firstOrNull { it.subject.id == entry.subject.id && it.resume == entry.resume }
-                                        ?.let { releaseSearchInput(); resume(it) }
+                            history = searchHistory, onResume = { group, checkpoint, version ->
+                                if (inputActive && ownsInput()) {
+                                    releaseSearchInput()
+                                    resumeSearchResult(group, checkpoint, version)
                                 }
                             },
                             onBrowseVersions = if (matchingReference) null else { selected ->
@@ -1879,8 +1906,15 @@ private fun AnimeWorkspaceContent(
         val references = remember(search, choice) { search.currentReferences(choice) }
         AnimeSearchVersionSheet(controller.currentVideoCandidates(references), controller,
             sourceName = { animeSourceName(it, state) }, backdrop = backdrop,
-            onDismiss = { searchVersionChoice = null },
-            onChoose = { openSearchResult(choice.group, it, choice = choice) })
+            onDismiss = {
+                searchVersionChoice = null
+                if (keyboardInput() && active && searchExpanded && search.query == choice.query)
+                    resultVisit = AnimeResultVisit(choice, keyboard = true, rowOffset = null)
+            },
+            onChoose = { openSearchResult(choice.group, it, choice = choice) },
+            history = searchHistory, onResume = { version, checkpoint ->
+                if (choice.query == currentSearch().query) resumeSearchResult(choice.group, checkpoint, version)
+            })
     }
 
     if (active && searchRouteActive && searchExpanded && searchProgressVisible) {

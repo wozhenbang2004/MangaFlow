@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,6 +17,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -297,8 +301,17 @@ private fun GalProfileCreditRow(credit: GalWorkCredit, hiddenNames: Set<String>,
 }
 
 @Composable
-internal fun GalProfileRelations(game: GalOnlineGame, onWork: (GalOnlineGame) -> Unit) {
-    val relations = game.profile.relations.filter { it.title.isNotBlank() }.distinct()
+internal fun GalProfileRelations(
+    game: GalOnlineGame, lookup: GalGameLibrary.DiscoveryLookup, sources: List<GalSource>, active: Boolean,
+    onWork: (GalOnlineGame) -> Unit,
+) {
+    val relations = remember(game, sources) {
+        game.profile.relations.filter { row ->
+            val target = row.target
+            row.title.isNotBlank() && (target == null ||
+                target.source in sources && target.stageId != game.stageId && target.validWorkPage())
+        }.distinct()
+    }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(20.dp)) {
         if (game.profile.series.isNotEmpty()) GalProfileGroup("所属系列") { GalProfileLinkList(game.profile.series) }
         relations.groupBy { relation ->
@@ -307,14 +320,39 @@ internal fun GalProfileRelations(game: GalOnlineGame, onWork: (GalOnlineGame) ->
         }.forEach { (label, entries) ->
             GalProfileGroup(label) {
                 entries.forEach { relation ->
-                    val target = relation.target?.takeIf { galProviderPage(it.source, it.pageUrl) != null }
-                    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        GalProfilePortrait(relation.cover ?: target?.cover, fit = false)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            if (target != null) MotionTextButton(onClick = { onWork(target) }) { Text(relation.title) }
-                            else GalProfileLink(relation.title, relation.page, title = true)
-                            relation.released?.takeIf(String::isNotBlank)?.let { GalProfileNote(it) }
+                    val target = relation.target
+                    if (target == null) {
+                        Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            GalProfilePortrait(relation.cover, fit = false)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                GalProfileLink(relation.title, relation.page, title = true)
+                                relation.released?.takeIf(String::isNotBlank)?.let { GalProfileNote(it) }
+                            }
+                        }
+                    } else key(target.stageId, target.pageUrl, relation.title) {
+                        val versions = remember(target, sources, lookup) {
+                            lookup.visibleEditions(listOf(target)).filter { it.sourcesAvailable(sources) }
+                        }
+                        val automatic = remember(target, versions, lookup) {
+                            versions.singleOrNull()?.takeIf { lookup.automaticEdition(target, listOf(target), it) }
+                        }
+                        MotionTextButton(onClick = { onWork(target) }, enabled = active,
+                            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)) {
+                            GalProfilePortrait(relation.cover ?: target.cover, fit = false)
+                            Column(Modifier.weight(1f).padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(relation.title, style = MaterialTheme.typography.titleSmall)
+                                val status = when {
+                                    automatic != null -> galDetailProgress(automatic) ?: "已入库"
+                                    versions.size > 1 -> "库内 ${versions.size} 版 · 对比版本"
+                                    versions.isNotEmpty() -> "库内版本待核对"
+                                    else -> null
+                                }
+                                val note = listOfNotNull(relation.released ?: target.released, status).filter(String::isNotBlank)
+                                if (note.isNotEmpty()) GalProfileNote(note.joinToString(" · "))
+                            }
+                            Icon(Icons.Outlined.ChevronRight, null)
                         }
                     }
                 }

@@ -56,8 +56,9 @@ internal data class NovelEligibleEditions(
     val positions: Map<NovelBookKey, NovelCheckpoint> = emptyMap(),
 ) {
     operator fun contains(book: NovelBook): Boolean {
-        val own = saved[book.key] ?: positions[book.key]?.book ?: return false
-        return own.sameDownloadEdition(book)
+        val point = positions[book.key]
+        return if (point != null) book.acceptsEditionPosition(point)
+            else saved[book.key]?.sameReadingEdition(book) == true
     }
 }
 
@@ -67,10 +68,15 @@ internal data class NovelBrowseFilter(
     val sources: NovelSourceCount = NovelSourceCount.ANY,
     val author: String = "",
     val topic: String = "",
+    val title: String = "",
 ) {
+    val nameKey by lazy { novelComparisonText(title) }
+    private val authorKey by lazy { novelComparisonText(author) }
     val needsLibrary get() = library != NovelLibraryChoice.ANY
-    val applied get() = needsLibrary || sources != NovelSourceCount.ANY || author.isNotBlank() || topic.isNotBlank()
-    val summary get() = listOfNotNull(topic.takeIf { it.isNotBlank() }, library.label.takeIf { needsLibrary },
+    val applied get() = needsLibrary || sources != NovelSourceCount.ANY || author.isNotBlank() ||
+        title.isNotBlank() || topic.isNotBlank()
+    val summary get() = listOfNotNull(title.takeIf { it.isNotBlank() }?.let { "书名 · $it" },
+        topic.takeIf { it.isNotBlank() }, library.label.takeIf { needsLibrary },
         sources.label.takeIf { sources != NovelSourceCount.ANY }, author.takeIf { it.isNotBlank() }?.let { "作者 · $it" })
         .joinToString("  ·  ")
 
@@ -84,18 +90,22 @@ internal data class NovelBrowseFilter(
         // NovelCatalogue permits at most one edition per source in a row.
         if (sources == NovelSourceCount.SINGLE && group.size != 1 ||
             sources == NovelSourceCount.MULTIPLE && group.size < 2) return false
-        if (author.isEmpty() && topic.isEmpty() && eligible == null) return true
+        if (title.isEmpty() && author.isEmpty() && topic.isEmpty() && eligible == null) return true
         // The same native edition must satisfy all selected conditions.
-        return group.any { book -> (eligible == null || book in eligible) &&
-            (topic.isEmpty() || book.topics.any { it.equals(topic, ignoreCase = true) }) &&
-            (author.isEmpty() || book.author.contains(author, ignoreCase = true)) }
+        return group.any { matches(it, eligible) }
     }
+
+    fun matches(book: NovelBook, eligible: NovelEligibleEditions?): Boolean =
+        (eligible == null || book in eligible) &&
+            (topic.isEmpty() || book.topics.any { it.equals(topic, ignoreCase = true) }) &&
+            (author.isEmpty() || authorKey in book.workIdentity.author) &&
+            (title.isEmpty() || nameKey in book.workIdentity.title || book.workIdentity.aliases.any { nameKey in it })
 }
 
 private val NovelBrowseFilterSaver = listSaver<NovelBrowseFilter, String>(
-    save = { listOf(it.library.name, it.sources.name, it.author, it.topic) },
+    save = { listOf(it.library.name, it.sources.name, it.author, it.topic, it.title) },
     restore = { NovelBrowseFilter(NovelLibraryChoice.valueOf(it[0]), NovelSourceCount.valueOf(it[1]),
-        it[2], it.getOrNull(3).orEmpty()) }
+        it[2], it.getOrNull(3).orEmpty(), it.getOrNull(4).orEmpty()) }
 )
 
 @Composable
@@ -286,14 +296,14 @@ internal fun NovelBrowseFilterSheet(
     onApply: (NovelBrowseFilter) -> Unit, onDismiss: () -> Unit,
 ) {
     var draft by rememberNovelBrowseFilter(initial)
-    val choice = draft.copy(author = draft.author.trim())
+    val choice = remember(draft) { draft.copy(author = draft.author.trim(), title = draft.title.trim()) }
     val reading = if (choice.needsLibrary) LocalNovelBrowseReading.current else null
     val eligible = choice.eligible(reading)
     val valid = !choice.needsLibrary || recordsReady && reading != null
     var count by remember(rows, choice, eligible, valid) { mutableStateOf(rows.size.takeUnless { choice.applied }) }
     LaunchedEffect(rows, choice, eligible, valid) {
         if (!valid || !choice.applied) return@LaunchedEffect
-        if (choice.author.isNotEmpty()) delay(120)
+        if (choice.author.isNotEmpty() || choice.title.isNotEmpty()) delay(120)
         count = withContext(Dispatchers.Default) {
             var index = 0
             rows.count { group ->
@@ -309,8 +319,13 @@ internal fun NovelBrowseFilterSheet(
             val colors = MaterialTheme.colorScheme
             Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
                 .padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("仅筛选已载入的 ${rows.size} 本，下一页沿用当前条件。", style = MaterialTheme.typography.bodySmall,
+                Text("仅筛选已载入的 ${rows.size} 本，同一版本需同时符合条件。下一页沿用筛选。",
+                    style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
+                CatalogueKeywordField(draft.title, { if (it.length <= 120) draft = draft.copy(title = it) },
+                    "书名、别名或标题中的卷次", enabled = true)
+                CatalogueKeywordField(draft.author, { if (it.length <= 80) draft = draft.copy(author = it) },
+                    "作者名或其中几个字", enabled = true)
                 NovelTopicChoices(rows, draft.topic) { draft = draft.copy(topic = it) }
                 Text("阅读状态", style = MaterialTheme.typography.titleSmall)
                 if (recordsReady) NovelDiscoveryTabs(NovelLibraryChoice.entries.map { it.label }, draft.library.ordinal,
@@ -325,8 +340,6 @@ internal fun NovelBrowseFilterSheet(
                 Text("来源数量", style = MaterialTheme.typography.titleSmall)
                 NovelDiscoveryTabs(NovelSourceCount.entries.map { it.label }, draft.sources.ordinal,
                     backdrop, Modifier.fillMaxWidth()) { draft = draft.copy(sources = NovelSourceCount.entries[it]) }
-                CatalogueKeywordField(draft.author, { if (it.length <= 80) draft = draft.copy(author = it) },
-                    "作者名或其中几个字", enabled = true)
             }
             Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {

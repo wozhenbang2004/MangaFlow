@@ -97,7 +97,7 @@ internal class NovelCatalogue(
     private val searchFragments by lazy { titleFragments(query).take(3) }
     private val fragmentSlots = Semaphore(2)
     private val exactTitle by lazy { novelComparisonText(query) }
-    private data class SourcePage(val rows: List<Candidate>, val next: Int?, val lastPage: Int,
+    private data class SourcePage(val rows: List<NovelBook>, val next: Int?, val lastPage: Int,
         val loadedAt: Long, val term: String, val manualOnly: Boolean)
     private data class Failure(val issue: NovelSourceFailure, val failedAt: Long)
     private class Request(val owner: Any, val job: Job, val page: Int) {
@@ -332,6 +332,10 @@ internal class NovelCatalogue(
         val started = candidates.mapNotNull { (source, page) ->
             val id = source.id
             if (id in requests) return@mapNotNull null
+            // A manual refresh shares the failed attempt's Retry-After with a
+            // direct retry. Keep successful sibling sources independently usable.
+            val retryAt = failures[id]?.issue?.retryAt
+            if (retryAt != null && monotonicTimeMillis() < retryAt) return@mapNotNull null
             val version = selected[id]?.takeIf { it == versionFor(id) } ?: return@mapNotNull null
             val owner = Any()
             fun current() = requests[id]?.owner === owner && versionFor(id) == version
@@ -372,7 +376,7 @@ internal class NovelCatalogue(
                         val existing = mutableSetOf<NovelBookKey>()
                         if (committed == null) for ((index, candidate) in prior.withIndex()) {
                             if (index % 128 == 0) ensureActive()
-                            existing.add(candidate.book.key)
+                            existing.add(candidate.key)
                         }
                         fun known(key: NovelBookKey) = key.sourceId == id &&
                             (key in existing || committed != null && committed.rowOf(key) >= 0)
@@ -386,7 +390,7 @@ internal class NovelCatalogue(
                             if (committed != null && committed.rowOf(key) >= 0 || !existing.add(key))
                                 return@mapIndexedNotNull null
                             val old = if (page == 0) previousRows.getOrNull(acceptedCount++) else null
-                            if (old != null && old.book == book) old else Candidate(book)
+                            if (old != null && old == book) old else book
                         }
                         if (result.books.isNotEmpty() && appended.isEmpty() &&
                             result.books.none { it.title.isNotBlank() && known(it.key) }) {
@@ -517,62 +521,146 @@ private fun sourceFailure(id: String, page: Int, failure: Exception, supplementa
     }
     val detail = if (supplemental) "原词没有匹配，分词检索未完成。$message" else message
     return NovelSourceFailure(page, detail, automatic = !restricted && !limited, account = login, reason = reason,
-        network = !restricted && !limited && failure.novelConnectionFailure())
+        network = !restricted && !limited && failure.novelConnectionFailure(),
+        retryAt = response?.retryAfterSeconds?.takeIf { it > 0L }?.let {
+            monotonicTimeMillis() + it.coerceAtMost(86_400L) * 1_000L
+        })
 }
 
-private data class Candidate(val book: NovelBook) {
-    val title = novelComparisonText(book.title).ifEmpty { book.sourceId + "/" + book.id }
-    val author = novelComparisonText(book.author)
+private data class NativeTitle(val name: String, val edition: Set<String>)
+private data class AttributedTitle(val title: NativeTitle, val author: String)
+
+private class AttributedGroup(val books: List<NovelBook>) {
+    var alternative: AttributedGroup? = null
+    var ambiguous = false
+
+    fun consider(other: AttributedGroup) {
+        if (alternative == null) alternative = other
+        else if (alternative !== other) ambiguous = true
+    }
 }
 
-/** Share a result row only for a display candidate. Each edition keeps its native identity. */
 private suspend fun groupNovelResults(
-    lists: List<List<Candidate>>,
+    lists: List<List<NovelBook>>,
     exactTitle: String?,
     formerRank: (NovelBookKey) -> Int?,
 ): List<List<NovelBook>> {
-    val byTitle = linkedMapOf<String, MutableList<MutableList<Candidate>>>()
+    val ordered = ArrayList<NovelBook>(lists.sumOf { it.size })
     for (index in 0 until (lists.maxOfOrNull { it.size } ?: 0)) {
         if (index % 64 == 0) currentCoroutineContext().ensureActive()
-        for (list in lists) {
-            val candidate = list.getOrNull(index) ?: continue
-            val groups = byTitle.getOrPut(candidate.title) { ArrayList(1) }
-            val match = groups.singleOrNull { group ->
-                group.none { it.book.sourceId == candidate.book.sourceId } &&
-                    (candidate.author.isBlank() || group.all { it.author.isBlank() || it.author == candidate.author })
-            }
-            if (match != null) match.add(candidate) else groups += mutableListOf(candidate)
+        for (list in lists) list.getOrNull(index)?.let { ordered.add(it) }
+    }
+    return groupNovelEditions(ordered, exactTitle, formerRank)
+}
+
+/** Both entry points supply one already-authorized, deduplicated snapshot.
+ * Inspect the whole title bucket before assigning an uncredited card. A late
+ * arrival must be able to undo an earlier apparent match. Never compare each
+ * same-named item against an ever-growing list of tentative groups. */
+internal suspend fun groupNovelEditions(
+    ordered: List<NovelBook>, query: String? = null, formerRank: (NovelBookKey) -> Int? = { null },
+): List<List<NovelBook>> {
+    val context = currentCoroutineContext()
+    val buckets = linkedMapOf<NativeTitle, MutableList<NovelBook>>()
+    var aliasesPresent = false
+    ordered.forEachIndexed { index, book ->
+        if (index % 128 == 0) context.ensureActive()
+        val identity = book.workIdentity
+        if (identity.usable) {
+            buckets.getOrPut(NativeTitle(identity.title, identity.edition)) { ArrayList(1) }.add(book)
+            if (identity.confirmedAliases.isNotEmpty()) aliasesPresent = true
         }
     }
-    // Only search promotes an exact normalized title. Keep all other titles and each
-    // provider's native browse order intact, including editions that could not be merged.
-    val exact = exactTitle?.let { byTitle.remove(it) }
-    val ordered = if (exact == null) byTitle.values.asSequence()
-        else sequenceOf(exact) + byTitle.values.asSequence()
-    val context = currentCoroutineContext()
-    return buildList(byTitle.size + (exact?.size ?: 0)) {
-        for (groups in ordered) for (group in groups) {
-            if (size % 128 == 0) context.ensureActive()
-            if (group.size == 1) {
-                add(listOf(group[0].book))
-                continue
+    val byEdition = mutableMapOf<NovelBookKey, List<NovelBook>>()
+    val attributed = mutableMapOf<AttributedTitle, AttributedGroup>()
+    for ((title, namesakes) in buckets) {
+        context.ensureActive()
+        if (namesakes.size == 1) {
+            if (aliasesPresent) {
+                val writer = namesakes.first().workIdentity.author
+                if (writer.isNotEmpty()) attributed[AttributedTitle(title, writer)] = AttributedGroup(namesakes)
             }
-            // Retain the earliest former anchor, then the source order of all other editions.
-            var first = 0
-            var earliest = Int.MAX_VALUE
-            for (i in group.indices) {
-                val rank = formerRank(group[i].book.key) ?: continue
-                if (rank < earliest) {
-                    first = i
-                    earliest = rank
+            continue
+        }
+        val writers = namesakes.mapNotNullTo(mutableSetOf()) { it.workIdentity.author.takeIf(String::isNotBlank) }
+        val conflict = writers.size > 1
+        val byWriter = if (conflict) namesakes.groupBy { it.workIdentity.author }
+            else mapOf(writers.singleOrNull().orEmpty() to namesakes)
+        for ((writer, group) in byWriter) {
+            if (writer.isEmpty() && (conflict || title.name.length < 4)) continue
+            val sites = group.groupingBy(NovelBook::sourceId).eachCount()
+            val distinct = group.filter {
+                sites[it.sourceId] == 1 && (title.name.length >= 4 || it.workIdentity.author.isNotEmpty())
+            }
+            if (distinct.size > 1) for (book in distinct) byEdition[book.key] = distinct
+            // An alternate name needs the complete byline on every card, a
+            // unique id per site and a direct link to another displayed name.
+            if (aliasesPresent && writer.isNotEmpty() && distinct.size == group.size &&
+                group.all { it.workIdentity.author == writer }) {
+                attributed[AttributedTitle(title, writer)] = AttributedGroup(group)
+            }
+        }
+    }
+    for ((name, group) in attributed) {
+        context.ensureActive()
+        for (alias in group.books.first().workIdentity.confirmedAliases) {
+            if (group.books.any { alias !in it.workIdentity.confirmedAliases }) continue
+            val other = attributed[AttributedTitle(NativeTitle(alias, name.title.edition), name.author)] ?: continue
+            if (other === group || other.books.any { left -> group.books.any { it.sourceId == left.sourceId } }) continue
+            group.consider(other)
+            other.consider(group)
+        }
+    }
+    // Pair a unique reciprocal proposal once. A↔B↔C does not establish A↔C.
+    for (group in attributed.values) {
+        val other = group.alternative ?: continue
+        if (group.ambiguous || other.ambiguous || other.alternative !== group) continue
+        val joined = group.books + other.books
+        for (book in joined) byEdition[book.key] = joined
+        other.alternative = null
+    }
+
+    // Stable bands keep native order among equally relevant works. Discovery
+    // never changes rank because a card happens to have a translated name.
+    val term = query?.takeIf(String::isNotEmpty)
+    val bands = Array(if (term == null) 1 else 6) { mutableListOf<List<NovelBook>>() }
+    val handled = mutableSetOf<NovelBookKey>()
+    ordered.forEachIndexed { index, book ->
+        if (index % 128 == 0) context.ensureActive()
+        if (book.key in handled) return@forEachIndexed
+        val group = byEdition[book.key]
+        val row = if (group == null) listOf(book) else {
+            var anchor = book
+            var best = Int.MAX_VALUE
+            for (edition in group) {
+                val rank = formerRank(edition.key) ?: continue
+                if (rank < best) {
+                    best = rank
+                    anchor = edition
                 }
             }
-            val editions = ArrayList<NovelBook>(group.size)
-            editions.add(group[first].book)
-            for (i in group.indices) if (i != first) editions.add(group[i].book)
-            add(editions)
+            buildList(group.size) {
+                add(anchor)
+                for (edition in group) {
+                    handled.add(edition.key)
+                    if (edition !== anchor) add(edition)
+                }
+            }
         }
+        val band = if (term == null) 0 else row.minOf { edition ->
+            val identity = edition.workIdentity
+            when {
+                identity.title == term -> 0
+                term in identity.aliases -> 1
+                identity.title.startsWith(term) -> 2
+                identity.author == term || '、' in identity.author && term in identity.author.split('、') -> 3
+                term in identity.title || identity.aliases.any { term in it } -> 4
+                else -> 5
+            }
+        }
+        bands[band].add(row)
     }
+    return if (bands.size == 1) bands[0] else bands.flatMap { it }
 }
 
 private val novelComparisonSpaces = Regex("[\\s\\u3000]+")

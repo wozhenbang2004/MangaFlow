@@ -214,12 +214,14 @@ internal suspend fun browseGalSource(
 ): GalSourceResults {
     val term = query.trim()
     source.queryHint(term)?.let { return GalSourceResults(emptyList(), hint = it) }
+    val route = source.routeRevision()
     return try {
         // Include time queued behind a request from another pane, not just network time.
         withTimeoutOrNull(18_000L) {
             withGalSourceRequest(source) {
                 // The request may have waited behind another lookup while the account changed.
                 if (owner !== touchGalSessionChanges.value) GalSourceResults(emptyList(), "账户已变更，请重新搜索。")
+                else if (route != source.routeRevision()) GalSourceResults(emptyList(), "线路已变更，请重新搜索。")
                 else readGalCatalogPage(context, source, term, refresh, owner)
             }
         } ?: GalSourceResults(emptyList(), "请求超时，请检查线路后重试。", connectionIssue = true)

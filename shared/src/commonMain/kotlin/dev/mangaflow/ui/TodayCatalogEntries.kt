@@ -11,6 +11,8 @@ import dev.mangaflow.anime.LOCAL_VIDEO_SOURCE
 import dev.mangaflow.anime.cloud.CLOUD_SOURCE
 import dev.mangaflow.anime.downloads.AnimeDownloadEntry
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
+import dev.mangaflow.anime.downloads.AnimeOfflineSeries
+import dev.mangaflow.anime.downloads.represents
 import dev.mangaflow.anime.sources.isRetiredAnimeSource
 import dev.mangaflow.anime.sources.lanerc.LanercSourceListing
 import dev.mangaflow.anime.ui.animeEpisodeLabel
@@ -26,6 +28,8 @@ import dev.mangaflow.galgame.GalGame
 import dev.mangaflow.galgame.GalPlayStatus
 import dev.mangaflow.galgame.GalSource
 import dev.mangaflow.galgame.galTrackedTime
+import dev.mangaflow.data.SourceDiscoveryIdentity
+import dev.mangaflow.novel.sameReadingEdition
 import dev.mangaflow.novel.NovelBookKey
 import dev.mangaflow.novel.NovelFollowResult
 import dev.mangaflow.novel.NovelLibraryState
@@ -108,6 +112,16 @@ internal fun Manga.todayVisible(sources: List<BodySourceRegistryEntry>, download
 internal fun ReadingProgress.todayReadable(sources: List<BodySourceRegistryEntry>, downloads: List<DownloadEntry>) =
     MangaAccess(sources, downloads).readable(this)
 
+/** A reused slug must never transplant a checkpoint onto a different work.
+ * Legacy imports can be missing either upstream identifier. */
+internal fun Manga.sameTodayEdition(other: Manga): Boolean {
+    if (this === other) return true
+    if (sourceId != other.sourceId || id != other.id) return false
+    if (sourceUuid.isNotBlank() && other.sourceUuid.isNotBlank() && sourceUuid != other.sourceUuid) return false
+    if (sourceMangaId.isNotBlank() && other.sourceMangaId.isNotBlank() && sourceMangaId != other.sourceMangaId) return false
+    return !SourceDiscoveryIdentity.conflictingIds(this, other)
+}
+
 internal fun todayManga(
     repository: MangaRepository, favorites: List<Manga>, history: List<ReadingProgress>,
     sources: List<BodySourceRegistryEntry>, shelf: Map<String, ShelfState>, downloads: List<DownloadEntry>,
@@ -122,8 +136,8 @@ internal fun todayManga(
         if ((positions[key]?.updatedAt ?: -1L) < point.updatedAt) positions[key] = point
     }
     val entries = (saved.keys + positions.keys).mapNotNull { key ->
-        val record = positions[key]
-        val work = saved[key] ?: record?.manga ?: return@mapNotNull null
+        val work = saved[key] ?: positions[key]?.manga ?: return@mapNotNull null
+        val record = positions[key]?.takeIf { work.sameTodayEdition(it.manga) }
         val source = if (work.id.startsWith("local:")) "本地" else work.sourceName.ifBlank { sourceDisplayName(work.sourceId) }
         val position = record?.let {
             val page = it.pageIndex.toLong() + 1L
@@ -150,8 +164,8 @@ internal fun todayNovels(
     val books = saved.keys + positions.keys
     val entries = books.mapNotNull { key ->
         if (key in missing || key.id.isBlank() || key.sourceId !in registered) return@mapNotNull null
-        val point = positions[key]
-        val book = saved[key] ?: point?.book ?: return@mapNotNull null
+        val book = saved[key] ?: positions[key]?.book ?: return@mapNotNull null
+        val point = positions[key]?.takeIf { book.sameReadingEdition(it.book) }
         if (book.title.isBlank()) return@mapNotNull null
         val source = services.label(book.sourceId)
         val check = checks[key]
@@ -162,7 +176,8 @@ internal fun todayNovels(
             else -> book.latest
         }
         TodayEntry("novel:${key.homeResumeKey()}", TodayKind.NOVEL, book.title, line(book.author, source),
-            position, if (point != null) "续读" else "查看", terms(book.title, book.author, source, tags = book.topics),
+            position, if (point != null) "续读" else "查看",
+            terms(book.title, book.author, source, aliases = book.aliases, tags = book.topics),
             point?.updatedAt ?: 0L, key in saved, point != null, tags = book.topics,
             updated = updated, novel = book, novelPosition = point)
     }
@@ -213,7 +228,8 @@ private class AnimeAccess(
     private val library: AnimeLibraryState, builtIns: Map<String, String>, listings: List<LanercSourceListing>,
     originals: List<AnimeDownloadEntry>,
 ) {
-    private val offline by lazy { originals.associateBy { it.id } }
+    private val offline by lazy { originals.groupBy { it.id } }
+    private val filesByWork by lazy { originals.groupBy { it.subject.id } }
     private val available = todayAnimeSources(builtIns, listings)
     private val today = localToday()
     private val now = wallTimeMillis()
@@ -226,7 +242,7 @@ private class AnimeAccess(
         if (id.isBlank() || id != subject.id || title.isBlank() || id.startsWith("$LOCAL_VIDEO_SOURCE-") ||
             owner != null && owner !in available) return null
         val progress = row.resume?.takeIf { point ->
-            val original = point.localDownloadId?.let(offline::get)
+            val original = point.localDownloadId?.let { offline[it]?.singleOrNull() }
             val ownsFile = point.localDownloadId == null || original != null &&
                 original.completedGeneration != null && original.status == AnimeDownloadStatus.COMPLETED &&
                 original.subject.id == id && original.episode.subjectId == id && original.episode.id == point.episodeId &&
@@ -242,7 +258,7 @@ private class AnimeAccess(
         val episodes = row.catalogDetail?.takeIf { it.subject.id == id }?.episodes.orEmpty()
         val index = if (progress == null) -1 else episodes.indexOfFirst { it.subjectId == id && it.id == progress.episodeId }
         val current = episodes.getOrNull(index)
-        val next = if (current != null && progress?.completed == true) {
+        val upcoming = if (current != null && progress?.completed == true) {
             episodes.asSequence().drop(index + 1).firstOrNull { it.subjectId == id && it.kind == current.kind &&
                 it.id != current.id }?.takeIf { episode ->
                 episode.id !in row.completedEpisodeIds && episode.airDate?.takeIf(String::isNotBlank)?.let {
@@ -250,16 +266,31 @@ private class AnimeAccess(
                 } != false
             }
         } else null
+        // An airing event may still be useful without an offline successor.
+        // The resume control, however, must offer only a unique, playable file
+        // from the same edition and session as the checkpoint.
+        val localId = progress?.localDownloadId
+        val next = upcoming?.takeIf { episode ->
+            if (localId == null) return@takeIf true
+            val original = offline[localId]?.singleOrNull() ?: return@takeIf false
+            if (episode.id in library.progress || episode.id in library.legacyResumeOffsets ||
+                episodes.singleOrNull { it.id == original.episode.id }?.let(original::represents) != true ||
+                episodes.singleOrNull { it.id == episode.id } != episode) return@takeIf false
+            val series = AnimeOfflineSeries(original, filesOnly = false)
+            series.canAdvance(episode, episodes) &&
+                series.choices(filesByWork[id].orEmpty())[episode.id]?.represents(episode) == true
+        }
         val resume = progress != null && (next != null || !progress.completed && progress.positionMs > 0L)
         // A scheduled date alone does not prove that a stream is playable. Flag
         // only an unwatched catalogue episode on a day after the recorded visit.
         val airDate = if (row.followed && progress != null && progress.updatedAt in 1L..now &&
-            next != null && next.kind == AnimeEpisodeKind.MAIN) next.airDate?.let { value ->
+            upcoming != null && upcoming.kind == AnimeEpisodeKind.MAIN) upcoming.airDate?.let { value ->
             runCatching { LocalDate.parse(value) }.getOrNull()?.takeIf { it > localDateAt(progress.updatedAt) && it < today }
         } else null
         val provider = owner?.let(available::get) ?: progress?.sourceId?.let(available::get).orEmpty()
         val position = when {
             next != null -> "下一集 · ${animeEpisodeLabel(next)}"
+            upcoming != null -> "已看完本集 · 选择下一集版本"
             progress != null -> progress.progressLabel(current)
             else -> animeStatusLabel(row.status)
         }

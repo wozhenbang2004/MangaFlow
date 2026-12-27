@@ -71,7 +71,11 @@ internal fun GalOnlineGame.sameGalWork(other: GalOnlineGame): Boolean {
         ((vndb != null && vndb == other.catalogVndbId) || (bangumiId != null && bangumiId == other.bangumiId))
 }
 
-private fun GalOnlineGame.titleKeys(): Set<String> = (listOf(title) + aliases).mapNotNullTo(mutableSetOf()) { name ->
+internal fun GalOnlineGame.lookupNames(): List<String> =
+    (listOf(title) + aliases + profile.titles.map(GalWorkTitle::name)).map(String::trim)
+        .filter(String::isNotEmpty).distinctBy { it.lowercase() }
+
+private fun GalOnlineGame.titleKeys(): Set<String> = lookupNames().mapNotNullTo(mutableSetOf()) { name ->
     name.lowercase().filter(Char::isLetterOrDigit).takeIf { it.length >= 2 }
 }
 
@@ -89,11 +93,15 @@ internal data class GalRelatedResults(
 // independently identified candidates available for manual inspection.
 internal suspend fun readRelatedGalSource(
     context: PlatformContext, game: GalOnlineGame, source: GalSource, owner: Any,
+    keyword: String = game.title, refresh: Boolean = false,
 ): GalRelatedResults = withContext(Dispatchers.Default) {
     val vndb = normalizedGalVndbId(game.vndbId)
     val titleKeys = game.titleKeys()
-    val terms = (listOf(game.title) + game.aliases).map(String::trim).filter(String::isNotEmpty).distinct()
-    val searchable = terms.filter { source.queryHint(it) == null }.take(2)
+    val term = keyword.trim()
+    if (term.isEmpty() || term !in game.lookupNames()) return@withContext GalRelatedResults(hint = "请重新选择查询名。")
+    val reason = source.queryHint(term)
+    val route = source.routeRevision()
+    fun current() = owner === touchGalSessionChanges.value && source.routeRevision() == route
     val matches = linkedMapOf<String, GalOnlineGame>()
     var error: String? = null
     var needsAuthorization = false
@@ -105,6 +113,7 @@ internal suspend fun readRelatedGalSource(
                 val exact = try {
                     withTimeoutOrNull(10_000L) {
                         withGalSourceRequest(source) {
+                            if (!current()) return@withGalSourceRequest emptyList<GalOnlineGame>()
                             val work = if (source == GalSource.NEXTMOE) readGalNextMoeGame(context, vndb)
                                 else readGalShionlibGame(context, vndb)
                             // Distinguish a genuine no-match response from a timeout.
@@ -121,36 +130,37 @@ internal suspend fun readRelatedGalSource(
                     connectionIssue = failure.galConnectionFailure()
                     null
                 }
-                if (exact != null && exact.source == source && galProviderPage(source, exact.pageUrl) != null &&
-                    game.sameGalWork(exact)) {
+                if (exact != null && exact.source == source && exact.validWorkPage() && game.sameGalWork(exact)) {
                     matches[exact.stageId] = exact
                     return@withTimeoutOrNull true
                 }
             }
-            for (term in searchable) {
-                val result = browseGalSource(context, source, term, owner = owner)
+            // Only the explicitly displayed name may leave the device. Other aliases
+            // help compare responses locally, including translated titles from the profile.
+            if (reason == null && current()) {
+                val result = browseGalSource(context, source, term, refresh = refresh, owner = owner)
                 if (result.error != null) {
                     error = result.error
                     needsAuthorization = result.needsAuthorization
                     accessDenied = result.accessDenied
                     connectionIssue = result.connectionIssue
-                    // Do not immediately repeat a failed or rate-limited request with another alias.
-                    break
+                    return@withTimeoutOrNull true
                 }
                 for (other in result.games) {
+                    if (other.source != source || !other.validWorkPage()) continue
                     if (game.sameGalWork(other) || (!game.galCatalogIdentityConflict(other) &&
                         other.titleKeys().any(titleKeys::contains))) matches.getOrPut(other.stageId) { other }
                 }
-                if (matches.values.any(game::sameGalWork)) break
             }
             // The forum search omits some foreign IDs. A failed enrichment is not a negative match.
             if (source == GalSource.KUNGAL && (vndb != null || game.bangumiId != null) && error == null) {
                 for (candidate in matches.values.take(3)) {
                     if (game.sameGalWork(candidate)) continue
                     val detail = withTimeoutOrNull(8_000L) {
-                        withGalSourceRequest(source) { loadGalKungalDetail(context, candidate) }
+                        withGalSourceRequest(source) { if (current()) loadGalKungalDetail(context, candidate) else null }
                     }
-                    if (detail == null || detail.stageId != candidate.stageId) {
+                    if (detail == null || detail.stageId != candidate.stageId || detail.pageUrl != candidate.pageUrl ||
+                        !detail.validWorkPage() || detail.galCatalogIdentityConflict(candidate)) {
                         error = "作品资料未能核对，请稍后重试。"
                         break
                     }
@@ -170,11 +180,10 @@ internal suspend fun readRelatedGalSource(
         connectionIssue = failure.galConnectionFailure()
     }
     val (confirmed, candidates) = matches.values.filterNot(game::galCatalogIdentityConflict).partition(game::sameGalWork)
-    val hint = if (searchable.isEmpty() && confirmed.isEmpty() && error == null)
-        terms.firstNotNullOfOrNull { source.queryHint(it) } else null
+    val hint = reason.takeIf { confirmed.isEmpty() && error == null }
     if (needsAuthorization || accessDenied) GalRelatedResults(error = error,
         needsAuthorization = needsAuthorization, accessDenied = accessDenied)
-    else GalRelatedResults(confirmed.take(4), candidates.take(5), error.takeIf { confirmed.isEmpty() }, hint,
+    else GalRelatedResults(confirmed.take(4), candidates.take(5), error, hint,
         connectionIssue = connectionIssue)
 }
 

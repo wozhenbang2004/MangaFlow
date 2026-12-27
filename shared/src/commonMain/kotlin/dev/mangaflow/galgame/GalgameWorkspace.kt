@@ -178,7 +178,7 @@ private fun GalDetailVisit.forReentry(): GalDetailVisit {
     // A direct download can carry a web session, an archive password or a signed URL.
     // Treat that source as incomplete so it can resolve again with current credentials.
     state.releases.clear()
-    state.sourceMatches = emptyMap()
+    state.clearSourceLookup()
     val keep = setOfNotNull(game.stageId, state.choice?.stageId)
     state.details = state.details.filter { (id, detail) -> id in keep && detail.directFiles.isEmpty() }
     state.completed = state.completed.intersect(state.details.keys)
@@ -427,7 +427,12 @@ internal fun GalgameWorkspace(
         if (closing.returnToDownloads) downloadQueueOpen = true
     }
     fun openRelatedDetail(game: GalOnlineGame) {
-        val existing = detailHistory.indexOfLast { it.game.stageId == game.stageId }
+        if (game.source !in enabledSources || !game.validWorkPage()) return
+        val existing = detailHistory.indexOfLast {
+            val current = it.state.choice ?: it.game
+            current.stageId == game.stageId && current.sameGalWork(game) &&
+                it.state.details[current.stageId]?.sameGalWork(game) != false
+        }
         val queueEntry = detailHistory.indexOfLast { it.returnToDownloads }
         if (existing >= 0 && existing >= queueEntry) discardDetails(existing + 1)
         else detailHistory = detailHistory + GalDetailVisit(game, GalDetailTab.OVERVIEW, nextDetailSerial++)
@@ -464,9 +469,9 @@ internal fun GalgameWorkspace(
                 val state = detail.state
                 state.details = state.details.filterValues { it.source != GalSource.TOUCHGAL }
                 state.completed = state.completed.intersect(state.details.keys)
-                state.sourceMatches = state.sourceMatches - GalSource.TOUCHGAL
                 // The user's previous cross-site query must not run against new credentials.
-                state.findingSources = false
+                state.clearSourceLookup()
+                state.versionOrders.clear()
                 state.selectedBuilds.keys.filter { it.startsWith("${GalSource.TOUCHGAL.name}:") }.forEach {
                     state.selectedBuilds.remove(it)
                 }
@@ -726,13 +731,6 @@ internal fun GalgameWorkspace(
         if (selectedSearchId?.startsWith(prefix) == true) selectedSearchId = null
         // Keep both scopes explicit. Disabling one site should never submit a query to other sites.
     }
-    fun searchTitle(title: String) {
-        searchSource = "all"
-        onlineInput.openEditor(focus = false)
-        onlineInput.replace(title)
-        selectView(GalView.DISCOVER)
-    }
-
     suspend fun save(change: suspend () -> Unit): Boolean = try {
         change()
         true
@@ -1302,7 +1300,10 @@ internal fun GalgameWorkspace(
             launch && game.browserPlayable -> play(game)
             launch && game.folderUri != null -> editor = GalEditor(game)
             online != null && (launch || !game.hidden) -> openDetail(online, if (launch) GalDetailTab.EDITIONS else GalDetailTab.OVERVIEW, game)
-            launch && game.onlinePage != null -> searchTitle(game.title)
+            launch && game.onlinePage != null -> {
+                editor = GalEditor(game, page = GalEditorPage.OVERVIEW)
+                notify("原作品页无法核对，请在本机作品中查找版本。")
+            }
             else -> editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null,
                 page = if (launch) GalEditorPage.EDIT else GalEditorPage.OVERVIEW)
         }
@@ -1446,12 +1447,13 @@ internal fun GalgameWorkspace(
                 val visible = index.visibleEditions(origins)
                 val known = origins.mapNotNull(index::existingEntry).distinctBy(GalGame::id)
                 val eligible = known.filter { it in visible && it.todayVisible(hiddenSources, touchGalConfigured) }
-                if (online != null && visible.size > 1) {
+                val existing = eligible.singleOrNull()
+                if (online != null && (visible.size > 1 ||
+                        existing != null && !index.automaticEdition(online, origins, existing))) {
                     if (!working && ownsRows()) openDetail(online, GalDetailTab.EDITIONS)
                     notify("请先选择要更改收藏的版本。")
                     return@save
                 }
-                val existing = eligible.singleOrNull()
                 if (online != null && existing == null && (known.isNotEmpty() || visible.isNotEmpty())) {
                     notify("请先在游戏库中确认作品的版本和可见性。")
                     return@save
@@ -1465,7 +1467,7 @@ internal fun GalgameWorkspace(
                         notify("收藏状态已变化，请重新确认。")
                         return@save
                     }
-                    library.toggleFavorite(target, origins)
+                    library.toggleFavorite(target, origins, automatic = online != null)
                 }
             } } }, modifier = Modifier.fillMaxSize().then(if (visit == null) routeArrival else Modifier),
             active = acceptsStageInput, searchRequest = searchRequest, searchBlocked = !stageVisible || working,
@@ -1904,6 +1906,7 @@ internal fun GalgameWorkspace(
                 }
             }
             val mode = galEntryMode(storedGame, library, installationChecks)
+            var reviewSearch by remember(current.inputs, accountRevision, enabledSources) { mutableStateOf(false) }
             val linked = remember(storedGame, enabledSources) { storedGame.linkedCatalogue(enabledSources) }
             val release = rememberGameAgendaInfo(library, storedGame)?.takeIf {
                 storedGame.sourcesAvailable(enabledSources) && it.work.source in enabledSources
@@ -1945,12 +1948,28 @@ internal fun GalgameWorkspace(
                     },
                     onFind = editions@{
                         if (!acceptsLocal() || !storedGame.sourcesAvailable(enabledSources)) return@editions
-                        editor = null
-                        val origin = storedGame.storedGalOnlineGame()?.takeIf { it.source in enabledSources && !storedGame.hasOnlineIdConflict(it) }
-                            ?: linked
-                        if (origin != null) openLocalEditions(origin, storedGame)
-                        else searchTitle(storedGame.title)
+                        val origin = storedGame.storedGalOnlineGame()?.takeIf {
+                            it.source in enabledSources && it.validWorkPage() && !storedGame.hasOnlineIdConflict(it)
+                        } ?: linked
+                        if (origin == null) reviewSearch = true
+                        else {
+                            editor = null
+                            openLocalEditions(origin, storedGame)
+                        }
                     })
+                if (reviewSearch) GalLocalSearchReview(storedGame, rangeName, enabledSources, { reviewSearch = false }) { title, source ->
+                    if (reviewSearch && acceptsLocal() && storedGame.sourcesAvailable(enabledSources) &&
+                        detailHistory.none { it.state.record.changed || it.state.record.saving }) {
+                        reviewSearch = false
+                        editor = null
+                        if (downloadQueueOpen) dismissDownloads()
+                        discardDetails(0)
+                        searchSource = source
+                        onlineInput.openEditor(focus = false)
+                        onlineInput.replace(title)
+                        selectView(GalView.DISCOVER)
+                    }
+                }
             }
         } else if (current.page == GalEditorPage.OVERVIEW || !library.loaded || library.unreadable) {
             GalPanel("本机作品", { editor = null }) {
@@ -2466,7 +2485,8 @@ private fun GalgameEditor(
                     artwork = if (GalMetadataField.ARTWORK in metadataLocks) draft.artwork else draft.artwork ?: match.artwork,
                     bangumiId = match.bangumiId ?: draft.bangumiId.takeUnless { replace },
                     vndbId = match.vndbId ?: draft.vndbId.takeUnless { replace },
-                    aliases = normalizedGalAliases(draft.aliases + match.aliases + listOf(match.title).filterNot { it == draft.title })))
+                    aliases = normalizedGalAliases(draft.aliases + match.lookupNames()
+                        .filterNot { it.equals(draft.title.trim(), ignoreCase = true) })))
             }
             GalPatchControls(draft.title, draft.vndbId, draft.aliases, draft.bangumiId,
                 draft.game.catalogReference?.takeIf { it.source == GalSource.TWO_D_FAN }?.page

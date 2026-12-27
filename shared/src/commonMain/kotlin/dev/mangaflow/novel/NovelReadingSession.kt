@@ -39,7 +39,8 @@ internal class NovelReadingBaseline(val recent: NovelCheckpoint?, val chapter: N
 
     private fun NovelCheckpoint?.sameCursor(other: NovelCheckpoint?): Boolean {
         if (this == null || other == null) return this === other
-        return location == other.location && this.chapter.locator == other.chapter.locator &&
+        return location == other.location && book.sameReadingEdition(other.book) &&
+            this.chapter.locator == other.chapter.locator &&
             this.chapter.locked == other.chapter.locked &&
             blockIndex == other.blockIndex && anchor == other.anchor && updatedAt == other.updatedAt
     }

@@ -70,7 +70,7 @@ internal fun NovelBrowseReading.saveAction(book: NovelBook, source: String): Act
     val held = saved[book.key]
     val label = when {
         held == null -> "加入书架"
-        held.sameDownloadEdition(book) -> "已在书架"
+        held.sameReadingEdition(book) -> "已在书架"
         else -> "书架保留旧版"
     }
     return ActionMenuEntry("$label · $source", enabled = held == null, icon = Icons.Outlined.BookmarkAdd) {

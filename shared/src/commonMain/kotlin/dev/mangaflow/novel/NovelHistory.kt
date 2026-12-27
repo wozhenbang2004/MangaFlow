@@ -127,7 +127,7 @@ private class NovelHistoryItem(
 // or toggling the saved-only filter then preserves this ordering.
 @Composable
 private fun historyRecords(
-    library: NovelLibraryState, view: HistoryView, owner: NovelBookKey?, zone: TimeZone,
+    library: NovelLibraryState, view: HistoryView, owner: NovelBook?, zone: TimeZone,
 ): List<NovelHistoryItem>? {
     val positions = when (view) {
         HistoryView.RECENT -> library.progress
@@ -139,7 +139,7 @@ private fun historyRecords(
         val rows = ArrayList<NovelHistoryItem>()
         for ((i, point) in positions.withIndex()) {
             if (i % 64 == 0) context?.ensureActive()
-            if (owner != null && point.book.key != owner) continue
+            if (owner != null && !owner.sameReadingEdition(point.book)) continue
             val book = point.book.key.homeResumeKey()
             val key = if (view == HistoryView.RECENT) "h/$book"
                 else "c/${book.length}:$book${point.volumeId.length}:${point.volumeId}${point.chapter.id}"
@@ -148,7 +148,7 @@ private fun historyRecords(
         }
         for ((i, mark) in bookmarks.withIndex()) {
             if (i % 64 == 0) context?.ensureActive()
-            if (owner != null && mark.book.key != owner) continue
+            if (owner != null && !owner.sameReadingEdition(mark.book)) continue
             val book = mark.book.key.homeResumeKey()
             val key = "b/${book.length}:$book${mark.volumeId.length}:${mark.volumeId}${mark.chapter.id}/${mark.blockIndex}"
             rows.add(NovelHistoryItem(key,
@@ -176,7 +176,7 @@ internal fun NovelHistory(
         mutableIntStateOf(if (library.progress.isEmpty() && library.bookmarks.isNotEmpty()) 2 else 0)
     }
     var savedOnly by rememberSaveable { mutableStateOf(false) }
-    val saved = if (savedOnly) remember(library.saved) { library.saved.mapTo(hashSetOf()) { it.key } } else null
+    val saved = if (savedOnly) library.saved else null
     val owner = remember(historyBook, library.progress) {
         if (historyBook == null) null else library.progress.firstOrNull { it.book.key.homeResumeKey() == historyBook }?.book
     }
@@ -283,7 +283,7 @@ internal fun NovelHistory(
                     }
                     if (!compact) NovelCollectionBar(sections, section, { section = it }, inset, enabled = active)
                     timeline.HistoryList(if (section == 0) HistoryView.CHAPTERS else HistoryView.BOOKMARKS,
-                        selectedList, terms, owner = owner.key, onClear = clear)
+                        selectedList, terms, owner = owner, onClear = clear)
                 }
             }
         }
@@ -304,8 +304,8 @@ private class HistoryTimeline(
 
 @Composable
 private fun HistoryTimeline.HistoryList(
-    view: HistoryView, viewport: HistoryViewport, terms: List<String>, owner: NovelBookKey? = null,
-    selectedBook: NovelBookKey? = null, saved: Set<NovelBookKey>? = null, onClear: () -> Unit,
+    view: HistoryView, viewport: HistoryViewport, terms: List<String>, owner: NovelBook? = null,
+    selectedBook: NovelBookKey? = null, saved: List<NovelBook>? = null, onClear: () -> Unit,
 ) {
     val records = historyRecords(library, view, owner, zone)
     val matches = records?.let { rows ->
@@ -314,11 +314,18 @@ private fun HistoryTimeline.HistoryList(
         }
     }
     val hidden = pending.takeIf { view == HistoryView.BOOKMARKS && it.isNotEmpty() }
-    val days = remember(matches, saved, hidden) {
-        matches?.asSequence()?.filter { row ->
-            (saved == null || row.book.key in saved) && (hidden == null || row.bookmark == null || row.bookmark !in hidden)
-        }?.groupBy { it.day }
+    val holders = if (saved == null) null else rememberNovelProjection(saved.size, saved) {
+        saved.associateBy(NovelBook::key)
     }
+    val days = if (matches == null || saved != null && holders == null) null else
+        rememberNovelProjection(matches.size, matches, holders, hidden) { worker ->
+            var visited = 0
+            matches.asSequence().filter { row ->
+                if (visited++ % 128 == 0) worker?.ensureActive()
+                (holders == null || holders[row.book.key]?.sameReadingEdition(row.book) == true) &&
+                    (hidden == null || row.bookmark == null || row.bookmark !in hidden)
+            }.groupBy { it.day }
+        }
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     val highlight = remember(terms) { terms.joinToString(" ") }
@@ -363,7 +370,8 @@ private fun HistoryTimeline.HistoryList(
                             val book = row.book
                             val point = row.point
                             val bookmark = row.bookmark
-                            val resumable = view == HistoryView.RECENT && book.key in positions
+                            val resumable = view == HistoryView.RECENT && point != null &&
+                                positions[book.key] == point && book.acceptsEditionPosition(point)
                             val inspect = { onHistoryBook(book.key.homeResumeKey()) }
                             val reading = when {
                                 bookmark != null -> "打开书签"
@@ -474,7 +482,8 @@ private fun HistoryTimeline.RecordCommands(
     var anchored by remember(point, active, library.restoreEpoch) { mutableStateOf(false) }
     fun capture(trigger: Boolean) {
         if (!active) return
-        captured = NovelHistorySelection(point, library.chapterProgress.filter { it.book.key == point.book.key }, library.restoreEpoch)
+        captured = NovelHistorySelection(point, library.chapterProgress.filter { point.book.sameReadingEdition(it.book) },
+            library.restoreEpoch)
         anchored = trigger
     }
     val target = captured

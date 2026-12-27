@@ -87,7 +87,7 @@ internal fun NovelBook.sameDownloadEdition(other: NovelBook): Boolean =
         (remoteUuid.isBlank() || other.remoteUuid.isBlank() || remoteUuid == other.remoteUuid)
 
 internal fun NovelDownload.matches(point: NovelCheckpoint): Boolean =
-    location == point.location && chapter.locator == point.chapter.locator && book.sameDownloadEdition(point.book)
+    location == point.location && chapter.locator == point.chapter.locator && book.sameReadingEdition(point.book)
 
 /** The source catalogue owns reading order. Retries and single chapter downloads can finish out of order. */
 internal data class NovelOfflineOrder(val volume: Int, val chapter: Int, val volumeTitle: String) {
@@ -341,6 +341,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     }
 
     suspend fun setSaved(book: NovelBook, saved: Boolean, restoreEpoch: Long) = change(restoreEpoch) { before ->
+        before.requireShelfEdition(book)
         if (saved) {
             val entries = before.saved
             val index = entries.indexOfFirst { it.key == book.key }
@@ -379,6 +380,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     suspend fun setFollowing(
         book: NovelBook, following: Boolean, restoreEpoch: Long, baseline: NovelFollowHistory? = null,
     ) = change(restoreEpoch) { before ->
+        before.requireShelfEdition(book)
         if (following) {
             require(book.sourceId != "local_novel") { "本地小说无需追更。" }
             before.copy(
@@ -390,6 +392,11 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         } else before.copy(following = before.following - book.key)
     }
 
+    private fun NovelLibraryState.requireShelfEdition(book: NovelBook) {
+        val held = saved.firstOrNull { it.key == book.key } ?: return
+        require(held.sameReadingEdition(book)) { "书架已有同号的其他版本，请先核对原书。已保留原记录。" }
+    }
+
     suspend fun refreshSavedBook(
         expected: NovelBook, fresh: NovelBook, history: NovelFollowHistory, authorized: () -> Boolean,
     ): Boolean {
@@ -397,7 +404,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         change { before ->
             // The network check may have waited for the writer behind an unfollow, restore
             // or a newer save. Only the exact shelf entry that launched it can be replaced.
-            if (expected.key != fresh.key || expected.key !in before.following ||
+            if (!expected.sameReadingEdition(fresh) || expected.key !in before.following ||
                 before.saved.none { it === expected } || !authorized()) return@change before
             accepted = true
             // An acknowledgement can arrive while the same latest chapter is being checked.
@@ -443,11 +450,11 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     suspend fun removeProgress(expected: NovelHistorySelection) = change(expected.restoreEpoch, discardMissingDays = true) { before ->
         val key = expected.book.key
         check(before.progress.firstOrNull { it.book.key == key } == expected.recent &&
-            before.chapterProgress.filter { it.book.key == key } == expected.chapters) {
+            before.chapterProgress.filter { expected.book.sameReadingEdition(it.book) } == expected.chapters) {
             "本书的阅读记录已变化，请重新选择。"
         }
         before.copy(progress = before.progress.filterNot { it.book.key == key },
-            chapterProgress = before.chapterProgress.filterNot { it.book.key == key })
+            chapterProgress = before.chapterProgress.filterNot { expected.book.sameReadingEdition(it.book) })
     }
 
     suspend fun removeBookmark(expected: NovelBookmark, restoreEpoch: Long) = change(restoreEpoch) { before ->
@@ -464,7 +471,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val mark = before.bookmarks.firstOrNull {
             it.book.key == book.key && it.volumeId == volumeId && it.chapter.id == chapter.id && it.blockIndex == blockIndex
         }
-        check(mark == null || mark.chapter.locator == chapter.locator && mark.book.sameDownloadEdition(book)) {
+        check(mark == null || mark.chapter.locator == chapter.locator && mark.book.sameReadingEdition(book)) {
             "同号章节的原地址已有这段书签，请先在书签页核对。"
         }
         if (saved == (mark != null)) before
@@ -480,7 +487,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val archive = writer.withLock {
             requireReadable()
             val current = archives[key] ?: return false
-            if (!book.sameDownloadEdition(current.entry.book) || current.entry.chapter.locator != chapter.locator)
+            if (!book.sameReadingEdition(current.entry.book) || current.entry.chapter.locator != chapter.locator)
                 throw NovelDownloadConflict()
             if (current.entry in mutableState.value.damaged) return false
             current
@@ -506,7 +513,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val reserved = writer.withLock {
             requireReadable()
             val previous = archives[key]
-            if (previous != null && (!book.sameDownloadEdition(previous.entry.book) ||
+            if (previous != null && (!book.sameReadingEdition(previous.entry.book) ||
                 previous.entry.chapter.locator != chapter.locator)) throw NovelDownloadConflict()
             if (previous != null && previous.entry !in mutableState.value.damaged) false
             else {
@@ -583,7 +590,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             // A listing can reuse the same native id at a new address. The saved body still
             // belongs to its own offline entry and must not be attributed to the new listing.
             if (readingLocator != null && archive.entry.chapter.locator != readingLocator) return@withLock null
-            if (readingBook != null && !readingBook.sameDownloadEdition(archive.entry.book)) return@withLock null
+            if (readingBook != null && !readingBook.sameReadingEdition(archive.entry.book)) return@withLock null
             val before = mutableState.value.damaged
             // A quick open validates sizes only for images. It must not clear
             // a digest mismatch found by the user's full check.
@@ -935,6 +942,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         .put("cover", backupUrl(book.cover, portable)).put("summary", book.summary).put("url", backupUrl(book.url, portable))
         .put("latest", book.latest).put("updated", book.updated).put("remoteUuid", book.remoteUuid)
         .apply { if (!portable && book.topics.isNotEmpty()) put("topics", JSONArray(book.topics)) }
+        .apply { if (!portable && book.aliases.isNotEmpty()) put("aliases", JSONArray(book.aliases)) }
 
     private fun decodeBook(row: JSONObject, portable: Boolean = false): NovelBook {
         val source = row.readingText("source", portable)
@@ -944,10 +952,12 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             if (portable && !row.isNull(name)) require(row.opt(name) is String) { "轻小说书目信息无效。" }
             return row.optString(name)
         }
-        return NovelBook(source, id, row.readingTitle(portable), metadata("author"),
+        val title = row.readingTitle(portable)
+        return NovelBook(source, id, title, metadata("author"),
             backupUrl(metadata("cover"), portable), metadata("summary"), backupUrl(metadata("url"), portable),
             metadata("latest"), metadata("updated"), metadata("remoteUuid"),
-            if (portable || source == "local_novel") emptyList() else row.novelTopics("topics"))
+            if (portable || source == "local_novel") emptyList() else row.novelTopics("topics"),
+            if (portable || source == "local_novel") emptyList() else row.novelAliases(title, "aliases"))
     }
 
     private fun backupUrl(value: String, portable: Boolean): String {

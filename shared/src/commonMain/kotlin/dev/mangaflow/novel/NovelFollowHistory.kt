@@ -75,7 +75,7 @@ internal data class NovelFollowHistory(
 }
 
 internal fun NovelNotice.locates(book: NovelBook, detail: NovelDetail, rows: List<NovelChapter>): Boolean =
-    detail.book.key == book.key && (book.remoteUuid.isBlank() || detail.book.remoteUuid == book.remoteUuid) &&
+    detail.book.sameReadingEdition(book) && (book.remoteUuid.isBlank() || detail.book.remoteUuid == book.remoteUuid) &&
         detail.volumes.count { it.id == volumeId } == 1 && rows.singleOrNull { it.id == chapterId }?.let(::matches) == true
 
 internal fun NovelDetail.observeFollow(

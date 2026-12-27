@@ -55,7 +55,11 @@ internal fun GalOnlineGame.onlineVisible(items: List<GalGame>?, hidden: Set<Stri
     }
 }
 
-internal data class OnlineAnswer(val rows: List<OnlineWork> = emptyList(), val problem: String? = null)
+internal data class OnlineAnswer(
+    val rows: List<OnlineWork> = emptyList(),
+    val problem: String? = null,
+    val excluded: Set<String> = emptySet(),
+)
 
 internal class OnlineProvider(
     val id: String,

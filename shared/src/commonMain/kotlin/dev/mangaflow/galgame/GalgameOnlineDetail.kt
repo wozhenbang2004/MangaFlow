@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
@@ -90,8 +91,13 @@ private val galDetailSources = setOf(GalSource.KUNGAL, GalSource.VNDB, GalSource
 
 internal data class GalReleasePage(val rows: List<GalOnlineRelease>, val fetchedAt: Long)
 internal data class GalSourceIdentity(
-    val stageId: String, val vndb: String?, val bangumi: Int?, val title: String, val aliases: List<String>,
+    val stageId: String, val vndb: String?, val bangumi: Int?, val page: String,
+    val keyword: String, val provider: GalSource?, val owner: Any,
 )
+
+private class GalSourceRequests {
+    val pending = mutableStateMapOf<GalSource, Any>()
+}
 
 internal enum class GalEntryMode(val label: String, val playable: Boolean = false) {
     READY("开始游戏", true), RESUME("回到游戏", true), RUNNING("游戏运行中"),
@@ -269,13 +275,11 @@ internal fun GalOnlinePanel(
     }
     // A record with no launch target can still own a score, progress or saves. Never
     // borrow the installed sibling's progress or silently choose the most recent one.
-    val automatic = remember(records, matches, game, snapshot) {
-        records.singleOrNull()?.takeIf { version ->
-            records.size == matches.size && (game.source.kind != GalSourceKind.METADATA ||
-                game.visibleLibraryMatch(snapshot.orEmpty()) == version)
-        }
+    val automatic = remember(records, lookup, game, origins) {
+        records.singleOrNull()?.takeIf { lookup.automaticEdition(game, origins, it) }
     }
     val stored = if (preferred != null) recordsById[preferred.id]?.takeIf(preferred::matches) else automatic
+    val currentStored by rememberUpdatedState(stored)
     val target = stored?.takeIf { it.isListedGalEdition(device) }
     val mode = target?.let { key(it.id) { galEntryMode(it, library, checks) } }
     val needsChoice = records.isNotEmpty() && stored == null
@@ -353,7 +357,7 @@ internal fun GalOnlinePanel(
         return true
     }
     fun stillSelected(candidate: GalGame): Boolean {
-        return selection()?.matches(candidate) != false && currentVersion(candidate)
+        return currentStored == candidate && selection()?.matches(candidate) != false && currentVersion(candidate)
     }
     fun openProfile() {
         if (acceptsDetailInput && !leaving && pendingTab == null) showProfile = true
@@ -457,7 +461,8 @@ internal fun GalOnlinePanel(
                         GalLibraryRecordControls(stored, library, record, canSave && acceptsDetailInput) {
                             if (records.size > 1) MotionTextButton(onClick = { selectTab(GalDetailTab.EDITIONS) },
                                 enabled = canOpenWork) { Text("切换版本 · ${records.size}") }
-                            GalEditionActions(library, stored, canWrite && canOpenWork, game, origins, inRow = true) {
+                            GalEditionActions(library, stored, canWrite && canOpenWork, game, origins, inRow = true,
+                                automatic = preferred == null) {
                                 stillSelected(stored)
                             }
                         }
@@ -491,15 +496,22 @@ internal fun GalOnlinePanel(
                 }
                 GalDetailTab.EDITIONS -> {
                     if (records.isNotEmpty()) {
-                        val ordered = remember(records, stored?.id, device) {
-                            records.sortedWith(compareByDescending<GalGame> { it.id == stored?.id }
+                        // Keep the keyboard target and the point of comparison in place when
+                        // selecting a version, returning from its editor or receiving a play receipt.
+                        val ordered = remember(visitState, game.stageId, records, device) {
+                            val prior = visitState.versionOrders[game.stageId].orEmpty()
+                                .withIndex().associate { it.value to it.index }
+                            records.sortedWith(compareBy<GalGame> { prior[GalVersionSelection(it)] ?: Int.MAX_VALUE }
+                                .thenByDescending { it == stored }
                                 .thenByDescending { it.isListedGalEdition(device) }
                                 .thenByDescending { it.activityAt(GalRecentScope.ALL) })
                         }
+                        val order = remember(ordered) { ordered.map { GalVersionSelection(it) } }
+                        SideEffect { visitState.versionOrders[game.stageId] = order }
                         Text("游戏库 · ${records.size} 版 · 本机入口 ${ordered.count { it.isListedGalEdition(device) }}",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        val shown = rememberSaveable(game.stageId) { mutableStateOf(4) }
+                        val shown = rememberSaveable(game.stageId) { mutableStateOf(maxOf(4, ordered.indexOfFirst { it == stored } + 1)) }
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
                             val split = ordered.size > 1 && maxWidth >= 620.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
                             val width = if (split) (maxWidth - 10.dp) / 2 else maxWidth
@@ -512,6 +524,12 @@ internal fun GalOnlinePanel(
                                     }
                                     GalEditionOption(version, entry, selected = version == stored,
                                         active = canOpenWork, canEdit = canSave, modifier = Modifier.width(width),
+                                        association = when {
+                                            version.isSameProviderWork(game) -> "同一作品页"
+                                            version.vndbId != null && version.vndbId == game.catalogVndbId -> "VNDB ${version.vndbId}"
+                                            version.bangumiId != null && version.bangumiId == game.bangumiId -> "Bangumi ${version.bangumiId}"
+                                            else -> "关联来源"
+                                        },
                                         onSelect = { if (selectVersion(version)) selectTab(GalDetailTab.OVERVIEW) },
                                         onLocal = { if (selectVersion(version)) onLocal(version) },
                                         onPlay = { if (selectVersion(version)) onPlayInstalled(version) },
@@ -585,9 +603,10 @@ internal fun GalOnlinePanel(
                         }
                     }
                 }
-                GalDetailTab.RELATED -> GalProfileRelations(game, { work ->
-                    if (canOpenWork && currentAction() && recordSettled()) onRelatedWork(work)
-                })
+                GalDetailTab.RELATED -> GalProfileRelations(game, lookup, enabledSources, canOpenWork) { work ->
+                    if (tabName == GalDetailTab.RELATED.name && canOpenWork && currentAction() && recordSettled() && work.source in currentSources &&
+                        work.validWorkPage() && work.stageId != game.stageId) onRelatedWork(work)
+                }
                 GalDetailTab.REVIEWS -> GalWorkReviewSection(game, guide)
                 GalDetailTab.GUIDES -> {
                     if (guide == null) Text("当前来源暂无可用的路线攻略。", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -595,8 +614,16 @@ internal fun GalOnlinePanel(
                 }
                 GalDetailTab.SOURCES -> {
                     GalSourceChoices(anchor, game, prelinked, enabledSources, acceptsDetailInput, offline, visitState, account) { selected, confirmed ->
-                        if (!currentAction() || !recordSettled() || selected.source !in currentSources) return@GalSourceChoices
-                        if (confirmed && stored != null && stillSelected(stored) && selected.sameGalWork(game) &&
+                        if (tabName != GalDetailTab.SOURCES.name || !currentAction() || !recordSettled() || selected.source !in currentSources ||
+                            !selected.validWorkPage() || selected.source == GalSource.TOUCHGAL && !touchGalAccessCurrent(account))
+                            return@GalSourceChoices
+                        val previous = visitState.details[selected.stageId]
+                        if (previous != null && !selected.sameGalWork(previous)) {
+                            PlatformNotices.show("作品页或编号已变化，请重新打开对应条目。")
+                            return@GalSourceChoices
+                        }
+                        if (confirmed && preferred != null && stored != null && stillSelected(stored) && selected.sameGalWork(game) &&
+                            selected.stageId !in visitState.selectedBuilds &&
                             stored in lookup.visibleEditions(listOf(selected))) {
                             visitState.selectedBuilds[selected.stageId] = GalVersionSelection(stored)
                         }
@@ -727,6 +754,7 @@ private fun GalDetailSourceLink(game: GalOnlineGame, enabled: Boolean, onOpen: (
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GalSourceChoices(
     anchor: GalOnlineGame,
@@ -740,50 +768,84 @@ private fun GalSourceChoices(
     onSelect: (GalOnlineGame, Boolean) -> Unit,
 ) {
     val context = LocalMangaContext.current
-    val identity = GalSourceIdentity(anchor.stageId, anchor.vndbId, anchor.bangumiId, anchor.title, anchor.aliases)
-    val looking = visit.findingSources
-    val related = if (visit.matchIdentity == identity) visit.sourceMatches else emptyMap()
-    val retry = remember(visit, identity) { mutableStateMapOf<GalSource, Boolean>() }
-    val targets = remember(enabledSources, known) {
+    if (anchor.source !in enabledSources || anchor.source == GalSource.TOUCHGAL && !touchGalAccessCurrent(account)) {
+        Text("初始来源不可用，请检查来源设置或重新打开作品。", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    val providers = remember(enabledSources, known) {
         val knownProviders = known.mapTo(mutableSetOf(), GalOnlineGame::source)
         enabledSources.filterNot { it in knownProviders }
     }
-    if (looking && active && visit.matchIdentity != identity) {
-        LaunchedEffect(visit, identity) {
+    val names = remember(anchor) { anchor.lookupNames() }
+    val keyword = visit.sourceKeyword?.takeIf { it in names } ?: names.firstOrNull().orEmpty()
+    val scope = visit.sourceProvider
+    val targets = remember(providers, scope) { providers.filter { scope == null || scope == it } }
+    val routes = rememberGalRoutes(context, targets)
+    val identity = GalSourceIdentity(anchor.stageId, anchor.vndbId, anchor.bangumiId, anchor.pageUrl, keyword, scope, account)
+    val latest by rememberUpdatedState(identity)
+    val currentRoutes by rememberUpdatedState(routes)
+    val enabled by rememberUpdatedState(active)
+    val submitted = visit.matchIdentity == identity
+    val looking = submitted && visit.findingSources
+    // Only an explicit action creates jobs. Leaving this tab or the foreground drops
+    // outstanding work. Completed rows stay with this visit, in order of first response.
+    val requests = remember(visit, identity, active, offline) { GalSourceRequests() }
+    val currentRequests by rememberUpdatedState(requests)
+    val pending = requests.pending
+    val results = if (submitted) visit.sourceMatches.filterKeys { site ->
+        site in routes && visit.matchRoutes[site] == routes[site]
+    } else emptyMap()
+    // A single provider changing its route or becoming unavailable must neither
+    // discard a sibling's result nor authorise a new request to its replacement.
+    LaunchedEffect(visit, identity, routes) {
+        if (visit.matchIdentity != identity) return@LaunchedEffect
+        val valid = visit.matchRoutes.filter { (site, route) -> route == routes[site] }
+        if (valid.size != visit.matchRoutes.size) {
+            visit.matchRoutes = valid
+            visit.sourceMatches = visit.sourceMatches.filterKeys { it in valid }
+            pending.keys.toList().filterNot { it in valid }.forEach { pending.remove(it) }
+        }
+    }
+    fun eligible(site: GalSource) = enabled && latest == identity && account === touchGalSessionChanges.value &&
+        site in targets && routes[site] == currentRoutes[site] && routes[site] == site.routeRevision() &&
+        (site != GalSource.TOUCHGAL || touchGalAccessCurrent(account))
+    fun request(sites: List<GalSource>) {
+        if (currentRequests !== requests || keyword.isBlank() || sites.isEmpty()) return
+        val ready = sites.filter { site ->
+            eligible(site) && site !in pending && (site == GalSource.AUTHOR || !offline && !galOffline(context))
+        }
+        if (ready.isEmpty()) return
+        if (visit.matchIdentity != identity) {
             visit.sourceMatches = emptyMap()
+            visit.matchRoutes = emptyMap()
             visit.matchIdentity = identity
         }
+        visit.sourceMatches = visit.sourceMatches.filterKeys { site -> visit.matchRoutes[site] == routes[site] }
+        visit.matchRoutes = visit.matchRoutes + ready.associateWith { routes.getValue(it) }
+        visit.sourceKeyword = keyword
+        visit.findingSources = true
+        ready.forEach { pending[it] = Any() }
     }
-    // Keep each outstanding site independent from changes to its siblings, including
-    // catalogue responses arriving while this panel is open and per-site retries.
-    if (looking && active && visit.matchIdentity == identity) for (provider in targets) key(provider) {
-        val refreshing = retry[provider] == true
-        LaunchedEffect(visit, identity, refreshing, offline) {
+    if (looking && active) for (provider in targets) key(provider) {
+        if (routes[provider] != visit.matchRoutes[provider]) return@key
+        val ticket = pending[provider] ?: return@key
+        LaunchedEffect(identity, ticket) {
             val prior = visit.sourceMatches[provider]
-            if (prior != null && !refreshing) return@LaunchedEffect
-            val result = if (provider != GalSource.AUTHOR && (offline || galOffline(context)))
-                GalRelatedResults(error = "网络中断，待手动核对。", connectionIssue = true)
-            else readRelatedGalSource(context, anchor, provider, account)
-            currentCoroutineContext().ensureActive()
-            if (visit.matchIdentity == identity && account === touchGalSessionChanges.value) {
-                val visible = if (result.error != null && !result.needsAuthorization && !result.accessDenied && prior != null &&
-                    result.confirmed.isEmpty() && result.candidates.isEmpty()) {
-                    result.copy(confirmed = prior.confirmed, candidates = prior.candidates)
-                } else result
-                visit.sourceMatches = visit.sourceMatches + (provider to visible)
-                retry.remove(provider)
+            if (!eligible(provider) || provider != GalSource.AUTHOR && galOffline(context)) {
+                pending.remove(provider)
+                return@LaunchedEffect
             }
+            val result = readRelatedGalSource(context, anchor, provider, account, keyword, refresh = prior != null)
+            currentCoroutineContext().ensureActive()
+            if (pending[provider] !== ticket || currentRequests !== requests) return@LaunchedEffect
+            pending.remove(provider)
+            if (visit.matchIdentity != identity || !visit.findingSources || !eligible(provider)) return@LaunchedEffect
+            val visible = if (result.error != null && !result.needsAuthorization && !result.accessDenied && prior != null &&
+                result.confirmed.isEmpty() && result.candidates.isEmpty()) {
+                result.copy(confirmed = prior.confirmed, candidates = prior.candidates)
+            } else result
+            visit.sourceMatches = visit.sourceMatches + (provider to visible)
         }
-    }
-    val results = remember(related, targets) {
-        // Stable source order prevents candidates jumping around after a delayed response.
-        buildMap<GalSource, GalRelatedResults> {
-            targets.forEach { provider -> related[provider]?.let { put(provider, it) } }
-        }
-    }
-    val available = remember(known, results) {
-        (known + results.values.flatMap(GalRelatedResults::confirmed)).distinctBy(GalOnlineGame::stageId)
-            .sortedWith(compareBy<GalOnlineGame> { it.source.ordinal }.thenBy { it.title })
     }
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().background(colors.primary.copy(alpha = .08f), RoundedCornerShape(16.dp))
@@ -799,74 +861,133 @@ private fun GalSourceChoices(
         }
     }
     @Composable
-    fun Origin(origin: GalOnlineGame, confirmed: Boolean = true) {
-        key(origin.stageId) {
-            MotionTextButton(onClick = { onSelect(origin, confirmed) }, enabled = active,
+    fun Origin(origin: GalOnlineGame, confirmed: Boolean = true, reply: GalRelatedResults? = null) {
+        if (origin.stageId == game.stageId || origin.stageId == anchor.stageId) return
+        key(origin.stageId, origin.pageUrl) {
+            val evidence = when {
+                !confirmed -> "名称相似 · 待核对"
+                origin.catalogVndbId != null && origin.catalogVndbId == anchor.catalogVndbId -> "VNDB ${origin.catalogVndbId}"
+                origin.bangumiId != null && origin.bangumiId == anchor.bangumiId -> "Bangumi ${origin.bangumiId}"
+                else -> null
+            }
+            MotionTextButton(onClick = {
+                if (reply != null && (!visit.findingSources || !eligible(origin.source) || visit.matchIdentity != identity ||
+                    visit.sourceMatches[origin.source] !== reply || origin.source in pending)) return@MotionTextButton
+                if (origin.validWorkPage()) onSelect(origin, confirmed)
+            }, enabled = active && origin.source !in pending,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(listOfNotNull(origin.source.title, origin.released).joinToString(" · "),
+                    Text(listOfNotNull(origin.source.title, origin.released, evidence).joinToString(" · "),
                         style = MaterialTheme.typography.labelLarge)
                     Text(origin.title, style = MaterialTheme.typography.bodyMedium, color = colors.onSurface,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (!confirmed) origin.info.developer?.takeIf(String::isNotBlank)?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    }
                 }
                 Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp))
             }
         }
     }
-    for (origin in available) if (origin.stageId != game.stageId && origin.stageId != anchor.stageId) Origin(origin)
-    if (targets.isNotEmpty()) MotionTextButton(onClick = { visit.findingSources = !looking }, enabled = active) {
-        Text(if (looking) "收起跨站搜索" else "跨站找资源 · ${targets.size} 个来源")
+    for (origin in known) Origin(origin)
+    if (providers.isEmpty() || keyword.isBlank()) return
+    val checksId = anchor.catalogVndbId != null && targets.any { it == GalSource.NEXTMOE || it == GalSource.SHIONLIB }
+    Text("跨站查找 · ${anchor.source.title}", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+    Text(listOfNotNull(keyword, if (checksId) "VNDB ${anchor.catalogVndbId}" else null).joinToString(" · "),
+        style = MaterialTheme.typography.bodyMedium)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+        if (names.size > 1) GalChoiceMenu("标题与别名", enabled = active) {
+            names.forEach { name -> add(ActionMenuEntry(name, selected = name == keyword) {
+                if (latest == identity && name != keyword) {
+                    pending.clear()
+                    visit.sourceKeyword = name
+                }
+            }) }
+        }
+        val rangeLabel = if (targets.isEmpty()) "切换查找范围" else scope?.title ?: "全部其余来源 · ${targets.size}"
+        GalChoiceMenu(rangeLabel, enabled = active) {
+            if (providers.size > 1 || targets.isEmpty()) add(ActionMenuEntry("全部其余来源 · ${providers.size}", selected = scope == null) {
+                if (latest == identity && scope != null) {
+                    pending.clear()
+                    visit.sourceProvider = null
+                }
+            })
+            providers.forEach { site -> add(ActionMenuEntry(site.title, selected = scope == site) {
+                if (latest == identity && scope != site) {
+                    pending.clear()
+                    visit.sourceProvider = site
+                }
+            }) }
+        }
+        if (targets.isEmpty()) Text("原来源已不可用或已列出，请重新选择。", style = MaterialTheme.typography.bodySmall)
+        else if (!submitted) MotionButton(onClick = { request(targets) },
+            enabled = active && (!offline || targets.all { it == GalSource.AUTHOR })) { Text("开始查找") }
+        else MotionTextButton(onClick = {
+            pending.clear()
+            visit.findingSources = !looking
+        }, enabled = active) {
+            Text(when {
+                !looking -> "展开结果"
+                pending.isNotEmpty() -> "停止并收起"
+                else -> "收起结果"
+            })
+        }
     }
+    RecoveryHint(active = offline || looking && results.values.any { it.connectionIssue })
     if (!looking || targets.isEmpty()) return
-    val finished = targets.count { it in results && it !in retry }
-    val failed = results.filter { (provider, result) -> result.error != null && provider !in retry }
-    val retryable = failed.filterValues { !it.needsAuthorization }
-    RecoveryHint(active = offline || failed.values.any { it.connectionIssue })
-    val matched = results.values.count { it.confirmed.isNotEmpty() }
+    val interrupted = targets.filter { it !in pending && it !in results }
+    val failed = results.filter { (provider, result) -> result.error != null && provider !in pending }
+    val retryable = interrupted + failed.filterValues { !it.needsAuthorization && !it.accessDenied }.keys
+    val finished = results.keys.count { it !in pending }
     val summary = listOfNotNull(
-        if (finished < targets.size) "已核对 $finished / ${targets.size}" else "已核对 $finished 个来源",
-        "$matched 个匹配".takeIf { matched > 0 },
+        if (pending.isNotEmpty() || interrupted.isNotEmpty()) "已返回 $finished / ${targets.size}" else "已返回 $finished 个来源",
+        "${results.values.sumOf { it.confirmed.size }} 个匹配",
+        "${results.values.sumOf { it.candidates.size }} 个待核对".takeIf { results.values.any { it.candidates.isNotEmpty() } },
         "${failed.size} 个异常".takeIf { failed.isNotEmpty() },
     ).joinToString(" · ")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         Text(summary, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        if (retryable.size > 1) MotionTextButton(onClick = {
-            retryable.keys.forEach { retry[it] = true }
-        }, enabled = active && !offline) { Text("重试 ${retryable.size} 个失败来源") }
+        if (retryable.size > 1) MotionTextButton(onClick = { request(retryable) },
+            enabled = active && !offline) { Text("重试 ${retryable.size} 个来源") }
     }
-    val possible = remember(results, available, game.stageId) {
-        val seen = available.mapTo(mutableSetOf(), GalOnlineGame::stageId)
-        seen.add(game.stageId)
-        results.values.flatMap(GalRelatedResults::candidates).filter { seen.add(it.stageId) }
-    }
-    if (possible.isNotEmpty()) {
-        Text("待核对的条目", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
-        for (candidate in possible) Origin(candidate, confirmed = false)
-    }
-    for ((provider, result) in results) key("status:${provider.name}") {
+    for ((provider, result) in results) key(provider) {
+        for (match in result.confirmed) Origin(match, reply = result)
+        for (candidate in result.candidates) Origin(candidate, confirmed = false, reply = result)
         val problem = result.error
         val hint = result.hint
         if (problem != null) {
             val status = when {
-                provider in retry -> "核对中…"
+                provider in pending -> "核对中…"
                 result.needsAuthorization -> "请到来源设置更新授权"
-                result.confirmed.isNotEmpty() -> "已保留上次匹配"
-                result.candidates.isNotEmpty() -> "待核对 · 已保留候选"
+                result.accessDenied -> "访问受限"
+                result.confirmed.isNotEmpty() || result.candidates.isNotEmpty() -> "核对未完成 · 保留条目"
                 else -> "暂未完成"
             }
             SearchProviderLine(provider.title, status, problem,
-                onRetry = if (active && !offline && provider !in retry && !result.needsAuthorization)
-                    ({ retry[provider] = true }) else null, actionLabel = "重试") {
+                onRetry = if (active && !offline && provider in retryable)
+                    ({ request(listOf(provider)) }) else null, actionLabel = "重试") {
                 Icon(Icons.Outlined.Language, null, Modifier.size(17.dp), tint = colors.error)
             }
         } else if (hint != null) {
             Text("${provider.title} · $hint", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
     }
-    if (finished == targets.size && results.values.none { it.error != null || it.hint != null } &&
-        available.size <= 1 && possible.isEmpty() && game.stageId == anchor.stageId) {
-        Text("其他来源暂未找到匹配条目。", style = MaterialTheme.typography.bodySmall)
+    if (pending.isNotEmpty()) {
+        Text("查找中 · " + targets.filter { it in pending }.joinToString("、") { it.title },
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    }
+    for (site in interrupted) key(site) {
+        val started = site in visit.matchRoutes
+        SearchProviderLine(site.title, if (started) "查找已中断" else "尚未查找", null,
+            onRetry = if (active && (!offline || site == GalSource.AUTHOR)) ({ request(listOf(site)) }) else null,
+            actionLabel = if (started) "重试" else "查找") {
+            Icon(Icons.Outlined.Language, null, Modifier.size(17.dp))
+        }
+    }
+    if (finished == targets.size && results.values.all { it.error == null && it.hint == null &&
+            it.confirmed.isEmpty() && it.candidates.isEmpty() }) {
+        Text("没有匹配条目，可选其他标题或别名再查。", style = MaterialTheme.typography.bodySmall)
     }
 }
 

@@ -50,7 +50,8 @@ internal fun ChoiceMenu(
     labels: List<String>, selected: Int, onSelect: (Int) -> Unit, enabled: Boolean,
     modifier: Modifier = Modifier, captions: List<String> = labels, height: Dp = 44.dp,
     accent: Color = MaterialTheme.colorScheme.primary, muted: Color = MaterialTheme.colorScheme.onSurfaceVariant,
-    prefixCount: Int = 0, symbol: (@Composable (Int) -> Unit)? = null,
+    prefixCount: Int = 0, selectable: List<Boolean>? = null, allowReselect: Boolean = false,
+    symbol: (@Composable (Int) -> Unit)? = null,
 ) {
     if (labels.isEmpty()) return
     var open by remember(labels, enabled, prefixCount) { mutableStateOf(false) }
@@ -94,12 +95,16 @@ internal fun ChoiceMenu(
         val currentIndex by rememberUpdatedState(selected)
         val pick by rememberUpdatedState(onSelect)
         val available by rememberUpdatedState(enabled)
+        val options by rememberUpdatedState(selectable)
+        val repeat by rememberUpdatedState(allowReselect)
         // Nothing in an unopened selector needs the complete list of menu nodes.
         if (open || present) {
-            val entries = remember(labels, captions, selected, prefixCount) {
+            val entries = remember(labels, captions, selected, prefixCount, selectable) {
                 labels.indices.drop(prefixCount).map { index ->
-                    ActionMenuEntry(captions.getOrNull(index) ?: labels[index], selected = index == selected) {
-                        if (available && latestLabels == labels && currentIndex != index) pick(index)
+                    ActionMenuEntry(captions.getOrNull(index) ?: labels[index],
+                        enabled = selectable?.getOrNull(index) != false, selected = index == selected) {
+                        if (available && latestLabels == labels && options?.getOrNull(index) != false &&
+                            (repeat || currentIndex != index)) pick(index)
                     }
                 }
             }

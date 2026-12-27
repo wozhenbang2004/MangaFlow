@@ -89,6 +89,8 @@ import dev.mangaflow.ui.FeaturedCoverColors
 import dev.mangaflow.ui.tryAttachedFocus
 import dev.mangaflow.ui.discoveryPaper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
@@ -192,23 +194,36 @@ internal class NovelBrowseReading(
     val saved: Map<NovelBookKey, NovelBook> = emptyMap(),
     val savedBooks: List<NovelBook> = emptyList(),
     val add: ((NovelBook) -> Unit)? = null,
+    val inspect: ((NovelReadingLocation) -> NovelReadingBaseline)? = null,
     val resume: (NovelBookKey, NovelCheckpoint) -> Unit,
 )
 
 // Never retain a grid, result list, or login credentials for an inactive query.
 internal class NovelSearchAnchor(var key: String? = null, var offset: Int = 0, var selection: String? = null)
 
+private class NovelEditionRequest(val primary: NovelBook, val resume: NovelCheckpoint? = null)
+
 internal class NovelSearchPositions {
     private data class Visit(val term: String, val sources: Set<String>, val filter: NovelBrowseFilter)
     private val recent = linkedMapOf<Visit, NovelSearchAnchor>()
+    private val filters = linkedMapOf<String, NovelBrowseFilter>()
     // Unlike the user's own query history, source suggestions expire with
     // the routes and login generations that produced them.
     var discovery by mutableStateOf(emptyList<Pair<String, String>>())
         private set
 
     fun capture(groups: List<List<NovelBook>>) {
-        discovery = groups.asSequence().take(40).flatten().take(80)
-            .map { it.sourceId to it.title.trim() }.toList()
+        discovery = groups.asSequence().take(40).flatten().take(80).flatMap { book ->
+            (listOf(book.title) + book.aliases).asSequence().map { book.sourceId to it.trim() }
+        }.take(128).toList()
+    }
+
+    fun filterFor(term: String) = filters[term] ?: NovelBrowseFilter()
+
+    fun apply(term: String, filter: NovelBrowseFilter) {
+        filters.remove(term)
+        if (filter.applied && term.length in 1..200) filters[term] = filter
+        if (filters.size > 16) filters.remove(filters.keys.first())
     }
 
     fun position(term: String, sources: Set<String>, filter: NovelBrowseFilter): NovelSearchAnchor {
@@ -220,7 +235,13 @@ internal class NovelSearchPositions {
     }
 
     fun forget(term: String? = null) {
-        if (term == null) recent.clear() else recent.keys.removeAll { it.term.equals(term, true) }
+        if (term == null) {
+            recent.clear()
+            filters.clear()
+        } else {
+            recent.keys.removeAll { it.term.equals(term, true) }
+            filters.keys.removeAll { it.equals(term, true) }
+        }
     }
 }
 
@@ -424,8 +445,9 @@ internal fun NovelBrowsePane(
     val term = query.trim()
     val searchActive = term.isNotEmpty()
     var feedFilter by key(navigationRequest, tab) { rememberNovelBrowseFilter() }
-    var searchFilter by key(navigationRequest, term) { rememberNovelBrowseFilter() }
+    var searchFilter by key(navigationRequest, term) { rememberNovelBrowseFilter(searchPositions.filterFor(term)) }
     var filterOpen by remember(navigationRequest, tab, term, readingShelf) { mutableStateOf(false) }
+    var restoreEditor by remember(navigationRequest, active, editing, term) { mutableStateOf(false) }
     val filter = when {
         searchActive -> searchFilter
         readingShelf -> NovelBrowseFilter()
@@ -450,18 +472,37 @@ internal fun NovelBrowsePane(
     fun applyFilter(next: NovelBrowseFilter) {
         if (!active || filter == next) return
         returnFocus = null
-        if (searchActive) searchFilter = next else feedFilter = next
+        if (searchActive) {
+            searchPositions.apply(term, next)
+            searchFilter = next
+        } else feedFilter = next
     }
-    var editionOwner by remember(term, searchSources, navigationRequest, tab, selectedSources, readingShelf) {
-        mutableStateOf<NovelBookKey?>(null)
+    var editionOwner by remember(term, searchSources, navigationRequest, tab, selectedSources, readingShelf,
+        searchPositions, filter) {
+        mutableStateOf<NovelEditionRequest?>(null)
     }
-    val editionGroup = remember(editionOwner, state.groups) {
-        editionOwner?.let { key -> state.groups.editionOptions(key) }
+    val request = editionOwner
+    val editionGroup = remember(request, state.groups) {
+        request?.primary?.let { shown ->
+            state.groups.editionOptions(shown.key)?.takeIf { it.first().sameReadingEdition(shown) }
+        }
     }
     val blocked = sourcesOpen || filterOpen || editionGroup != null
+    LaunchedEffect(blocked, restoreEditor) {
+        if (!blocked && restoreEditor) {
+            restoreEditor = false
+            if (active && editing) {
+                focusInput = true
+                editorFocus++
+            }
+        }
+    }
     LaunchedEffect(active) { if (!active) filterOpen = false }
     LaunchedEffect(editionGroup == null, active) {
-        if (editionGroup == null || !active) editionOwner = null
+        if (editionGroup == null || !active) {
+            if (active && request != null) returnFocus = novelResultKey(request.primary)
+            editionOwner = null
+        }
     }
     LaunchedEffect(tab, active, searchActive, readingShelf, resultQuery, state.groups, state.pending.isEmpty(), searchPositions) {
         if (active && !readingShelf && tab == NovelTab.DISCOVER && !searchActive && resultQuery.isBlank() &&
@@ -538,6 +579,11 @@ internal fun NovelBrowsePane(
         if (editing && !desktop) releaseInput()
         filterOpen = true
     }
+    fun openSources() {
+        if (!active || blocked) return
+        if (editing && !desktop) releaseInput()
+        sourcesOpen = true
+    }
     fun editSearch() {
         if (active && !blocked) {
             focusInput = true
@@ -566,12 +612,15 @@ internal fun NovelBrowsePane(
         if (editing && searchActive) releaseInput() else finishEditing()
     }
     val acceptsResult = active && !blocked && term == resultQuery.trim()
-    val chooseEdition: (NovelBook) -> Unit = { book ->
-        if (acceptsResult && !readingShelf && state.groups.editionOptions(book.key) != null) {
-            if (!desktop) releaseInput()
-            editionOwner = book.key
-        }
+    fun inspectEdition(book: NovelBook, position: NovelCheckpoint? = null) {
+        if (!acceptsResult || readingShelf) return
+        val group = state.groups.editionOptions(book.key) ?: return
+        if (!group.first().sameReadingEdition(book) ||
+            position != null && group.none { it.acceptsEditionPosition(position) }) return
+        if (!desktop) releaseInput()
+        editionOwner = NovelEditionRequest(book, position)
     }
+    val chooseEdition: (NovelBook) -> Unit = { inspectEdition(it) }
     val openGroup: (List<NovelBook>) -> Unit = { group ->
         if (acceptsResult) group.firstOrNull()?.let { book -> rememberResult(book); onOpen(book, group) }
     }
@@ -590,8 +639,11 @@ internal fun NovelBrowsePane(
     } else emptyList()
     val resumeResult: (NovelBook, NovelCheckpoint) -> Unit = { book, offered ->
         if (acceptsResult && resumeFrom != null && resumeFrom.positions[offered.book.key] == offered) {
-            rememberResult(book, offered.book)
-            resumeFrom.resume(book.key, offered)
+            if (book.key != offered.book.key) inspectEdition(book, offered)
+            else if (book.acceptsEditionPosition(offered)) {
+                rememberResult(book)
+                resumeFrom.resume(book.key, offered)
+            }
         }
     }
     val canGoBack = active && (blocked || editing || searchActive || readingShelf)
@@ -666,7 +718,7 @@ internal fun NovelBrowsePane(
                 toolsWidth = sourceWidth + otherTools,
                 actions = {
                     if (!scene.readingShelf) NovelSourceControl(activeSources, state, sourceWidth, selectedSources.isNotEmpty()) {
-                        sourcesOpen = true
+                        openSources()
                     }
                     if (filterInHeader) NovelFilterControl(scene.view, browseActive, ::openFilter)
                     if (showLayout) DiscoveryLayoutControl(
@@ -761,7 +813,7 @@ internal fun NovelBrowsePane(
                                 onChooseEdition = { if (browseActive) chooseEdition(it) },
                                 onOpen = { if (browseActive) openGroup(it) },
                                 onResume = { book, point -> if (browseActive) resumeResult(book, point) },
-                                onLoadMore = { if (browseActive) onLoadMore(it) }, onSources = { if (browseActive) sourcesOpen = true },
+                                onLoadMore = { if (browseActive) onLoadMore(it) }, onSources = { if (browseActive) openSources() },
                                 onRefresh = onRefresh, selectedUnavailable = selectedUnavailable, onRetry = onRetry,
                                 onEditQuery = ::editSearch, filtered = selectedSources.isNotEmpty(),
                                 onClearFilter = { applyFilter(NovelBrowseFilter()) },
@@ -805,6 +857,17 @@ internal fun NovelBrowsePane(
         ) { maxHeight, active ->
             if (maxHeight <= 0.dp) return@ExpandingSearchBar
             val ready = active && editorReady
+            val draftFocus = LocalDesktopSearchFocus.current
+            // Opening a sheet from the input must not steal focus from a result
+            // the user had reached by keyboard, or resurrect the phone's IME.
+            val editorSources = {
+                restoreEditor = desktop && draftFocus?.editing == true
+                openSources()
+            }
+            val editorFilters = {
+                restoreEditor = desktop && draftFocus?.editing == true
+                openFilter()
+            }
             val short = maxHeight < (if (desktop) 110.dp else 48.dp + 86.dp * scale)
             val bodyHeight = if (short) maxHeight else maxHeight - 48.dp
             Row(Modifier.fillMaxWidth().heightIn(max = maxHeight).motionInputGate(ready)) {
@@ -812,18 +875,17 @@ internal fun NovelBrowsePane(
                     if (!short) Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         NovelSourceStatus(editingSources, searchState, term, ready && showingResults,
-                            onOpen = { sourcesOpen = true }, onRetry = onRetry, modifier = Modifier.weight(1f))
-                        if (showingResults) NovelFilterControl(view, ready, ::openFilter)
+                            onOpen = editorSources, onRetry = onRetry, modifier = Modifier.weight(1f))
+                        if (showingResults) NovelFilterControl(view, ready, editorFilters)
                     }
                     if (!short && showingResults && view.filter.applied) NovelFilterSummary(view, ready,
-                        ::openFilter, { applyFilter(NovelBrowseFilter()) }, Modifier.padding(horizontal = 12.dp))
+                        editorFilters, { applyFilter(NovelBrowseFilter()) }, Modifier.padding(horizontal = 12.dp))
                     // Keep suggestions and the submit target mounted during debounce and
                     // initial network waits. The source row already reports real progress.
                     if (!showingResults || state.groups.isEmpty() && (state.pending.isNotEmpty() || state.grouping)) {
                         val suggestions = remember(searchPositions.discovery, searchHistory.recents, searchSources, term) {
                             searchHistory.suggest(term, searchSources, searchPositions.discovery)
                         }
-                        val draftFocus = LocalDesktopSearchFocus.current
                         key(term) {
                             Column(Modifier.fillMaxWidth()
                                 .desktopSearchResultsGroup(ready &&
@@ -847,7 +909,7 @@ internal fun NovelBrowsePane(
                             Box(Modifier.heightIn(max = bodyHeight)) {
                                 NovelBrowseResults(view, names, searching = true, ranked = false, columns = 1, returned = returned,
                                     onOpen = openGroup, onResume = resumeResult, onLoadMore = onLoadMore,
-                                    onSources = { sourcesOpen = true }, onChooseEdition = chooseEdition, searchAnchor = anchor,
+                                    onSources = editorSources, onChooseEdition = chooseEdition, searchAnchor = anchor,
                                     onRefresh = onRefresh, compact = true, selectedUnavailable = selectedUnavailable,
                                     onRetry = onRetry, onEditQuery = ::editSearch, filtered = searchSources.isNotEmpty(),
                                     onClearFilter = { applyFilter(NovelBrowseFilter()) },
@@ -860,8 +922,8 @@ internal fun NovelBrowsePane(
                 }
                 // In short landscape windows keep a source affordance without spending a row.
                 if (short) Column(Modifier.verticalScroll(rememberScrollState())) {
-                    NovelSourceControl(editingSources, searchState, 44.dp, searchSources.isNotEmpty()) { sourcesOpen = true }
-                    if (showingResults) NovelFilterControl(view, ready, ::openFilter)
+                    NovelSourceControl(editingSources, searchState, 44.dp, searchSources.isNotEmpty()) { editorSources() }
+                    if (showingResults) NovelFilterControl(view, ready, editorFilters)
                 }
             }
         }
@@ -883,12 +945,13 @@ internal fun NovelBrowsePane(
         val primary = editionGroup.first()
         NovelBookSourceSheet(
             book = primary, sources = editionGroup, sourceLabel = { names[it] ?: it }, backdrop = backdrop,
-            progress = resumeFrom.positions,
+            progress = resumeFrom.positions, inspect = resumeFrom.inspect,
+            reviewOwner = request, requestedResume = request?.resume,
             notes = remember(editionGroup, resumeFrom.saved) {
-                editionGroup.filter { resumeFrom.saved[it.key]?.sameDownloadEdition(it) == true }
+                editionGroup.filter { resumeFrom.saved[it.key]?.sameReadingEdition(it) == true }
                     .associate { it.key to "已在书架" }
             },
-            ownsSelection = { active && editionOwner == primary.key && term == resultQuery.trim() },
+            ownsSelection = { active && request != null && editionOwner === request && term == resultQuery.trim() },
             onDismiss = {
                 editionOwner = null
                 val key = novelResultKey(primary)
@@ -999,9 +1062,10 @@ private fun NovelSourceStatus(
                 overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
         }
         if (failed.isNotEmpty()) {
-            val retryable = failed.filterNot { state.errors[it.id]?.account == true }
+            val retryable = failed.filter { state.errors[it.id]?.automatic == true }
             val label = when {
-                retryable.isEmpty() -> "检查来源账号"
+                failed.all { state.errors[it.id]?.account == true } -> "检查来源账号"
+                retryable.isEmpty() -> "查看来源"
                 retryable.size == 1 -> "${retryable.first().label} · 重试"
                 else -> "重试 ${retryable.size} 个来源"
             }
@@ -1199,6 +1263,10 @@ private fun NovelBrowseResults(
     val groups = state.groups
     val reading = LocalNovelBrowseReading.current
     val positions = reading?.positions.orEmpty()
+    val eligibility = view.filter.eligible(reading)
+    val requestedName = remember(view.filter, searchTerm) {
+        if (view.filter.title.isNotBlank()) view.filter.nameKey else novelComparisonText(searchTerm)
+    }
     // Replace the first personal row in place. Recommendations never inject an unrelated private title.
     val leadSpan: (LazyGridItemSpanScope.(Int, List<NovelBook>) -> GridItemSpan)? =
         if (readingShelf) ({ index, _ -> GridItemSpan(if (index == 0) maxLineSpan else 1) }) else null
@@ -1243,7 +1311,7 @@ private fun NovelBrowseResults(
     if (groups.isEmpty() && !initialLoad) {
         LaunchedEffect(returnFocus) { if (returnFocus != null) onReturnFocusHandled() }
         val failed = state.errors
-        val retryable = failed.filterValues { !it.account }.keys
+        val retryable = failed.filterValues { it.automatic }.keys
         val returned = state.sourceCounts.keys.count { it !in failed }
         val title = when {
             selectedUnavailable -> if (searching) "所选来源不支持搜索" else "所选来源没有这个栏目"
@@ -1406,7 +1474,10 @@ private fun NovelBrowseResults(
                     contentType = { index, _ -> if (readingShelf && index == 0) "novel-resume" else "novel-result" }) { index, group ->
                     val book = group.first()
                     val loadCover = panelActive && covers.includes(index + leading)
-                    val reason = picks.firstOrNull { it.index == index }?.reason
+                    val evidence = remember(group, requestedName, view.filter, eligibility, names, state.partialTerms) {
+                        group.matchReason(requestedName, view.filter, eligibility, names, state.partialTerms)
+                    }
+                    val reason = evidence ?: picks.firstOrNull { it.index == index }?.reason
                     val rowKey = novelResultKey(book)
                     fun retain() = returned.capture(list, rowKey, keyboardInput())
                     val choose: (() -> Unit)? = if (group.size > 1) ({
@@ -1673,7 +1744,10 @@ private fun NovelBrowseResults(
                     retain()
                     onChooseEdition(book)
                 } else null
-                val note = if (book.latest.isNotBlank() && (latest || point == null)) "最新 · ${book.latest}" else null
+                val evidence = remember(group, requestedName, view.filter, eligibility, names) {
+                    group.matchReason(requestedName, view.filter, eligibility, names, emptyMap())
+                }
+                val note = evidence ?: if (book.latest.isNotBlank() && (latest || point == null)) "最新 · ${book.latest}" else null
                 NovelBookCard(
                     book, novelByline(group, names, readingShelf || latest || alternate != null, stamp),
                     note, point, wide = desktop || contentWidth >= 640.dp, active = panelActive,
@@ -1744,15 +1818,42 @@ private fun NovelResumeButton(point: NovelCheckpoint, onResume: () -> Unit) {
 /** Prefer the displayed edition. Label a different version before allowing one-tap continuation. */
 private fun List<NovelBook>.resumePoint(positions: Map<NovelBookKey, NovelCheckpoint>): NovelCheckpoint? {
     val primary = first()
-    positions[primary.key]?.takeIf { primary.sameDownloadEdition(it.book) }?.let { return it }
-    if (size < 2 || positions.isEmpty()) return null
+    positions[primary.key]?.takeIf(primary::acceptsEditionPosition)?.let { return it }
+    // An authorless title can expose candidate directories, not a different
+    // site's reading position as if it belonged to this result.
+    if (size < 2 || positions.isEmpty() || primary.workIdentity.author.isEmpty()) return null
     return asSequence().drop(1).mapNotNull { edition ->
-        positions[edition.key]?.takeIf { edition.sameDownloadEdition(it.book) }
+        positions[edition.key]?.takeIf {
+            edition.workIdentity.author.isNotEmpty() && edition.acceptsEditionPosition(it) &&
+                primary.compatibleWith(edition) && primary.compatibleWith(it.book)
+        }
     }.maxByOrNull { it.updatedAt }
 }
 
 private fun NovelCheckpoint?.versionLabel(group: List<NovelBook>, names: Map<String, String>): String? =
     if (this == null || group.size < 2) null else names[book.sourceId] ?: book.sourceId
+
+/** Describe a match outside the representative's visible name without
+ * replacing the cover, author, or cursor with metadata from another site. */
+private fun List<NovelBook>.matchReason(
+    key: String, filter: NovelBrowseFilter, eligible: NovelEligibleEditions?, names: Map<String, String>,
+    partialTerms: Map<String, String>,
+): String? {
+    val primary = first()
+    if (filter.applied && !filter.matches(primary, eligible)) {
+        val match = firstOrNull { filter.matches(it, eligible) } ?: return null
+        return "${names[match.sourceId] ?: match.sourceId}版符合筛选 · ${match.title}"
+    }
+    if (key.isEmpty() || key in primary.workIdentity.title || key in primary.workIdentity.author) return null
+    for (edition in this) {
+        val source = names[edition.sourceId] ?: edition.sourceId
+        if (key in edition.workIdentity.title) return "$source · ${edition.title}"
+        val index = edition.workIdentity.aliases.indexOfFirst { key in it }
+        if (index != -1) return "别名 · ${edition.aliases[index]}"
+        if (key in edition.workIdentity.author) return "$source · ${edition.author}"
+    }
+    return partialTerms[primary.sourceId]?.let { "分词匹配 · $it" }
+}
 
 /** Keep one real edition on stage. The other choices stay available without an extra row of image requests. */
 @Composable
@@ -2191,7 +2292,7 @@ private fun NovelPageAction(
             Row(Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                val retryable = failed.filterValues { !it.account }
+                val retryable = failed.filterValues { it.automatic }
                 MotionTextButton(onClick = {
                     if (retryable.isEmpty()) onSources() else retryable.keys.forEach(onRetry)
                 }, enabled = enabled) {
@@ -2213,6 +2314,7 @@ private fun NovelPageAction(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NovelSourceSheet(
     section: String,
@@ -2229,7 +2331,12 @@ private fun NovelSourceSheet(
     val available = remember(options) { options.filter { it.available }.mapTo(linkedSetOf()) { it.id } }
     val applied = remember(available, selected) { if (selected.isEmpty()) available else selected.intersect(available) }
     var draft by rememberSaveable(section, applied, stateSaver = NovelSourceFilterSaver) { mutableStateOf<Set<String>>(applied) }
-    val failed = applied.filter { it !in state.pending && state.errors[it]?.account == false }
+    val failed = applied.filter { it !in state.pending && state.errors[it]?.automatic == true }
+    val withBooks = remember(applied, state.sourceCounts) {
+        applied.filterTo(linkedSetOf()) { (state.sourceCounts[it] ?: 0) > 0 }
+    }
+    val selectedNow = remember(draft, available) { draft.intersect(available) }
+    val compact = LocalMangaWindow.current.width < 340.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
     var openAccount by remember { mutableStateOf(false) }
     MotionBottomSheet(onDismissRequest = {
         onDismiss()
@@ -2241,13 +2348,28 @@ private fun NovelSourceSheet(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (failed.size > 1) item("retry") {
-                MotionTextButton({ failed.forEach(onRetry) }) { Text("重试 ${failed.size} 个失败来源") }
+            val canNarrow = withBooks.isNotEmpty() && withBooks.size < available.size
+            if (canNarrow || failed.size > 1) item("actions") {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (canNarrow) MotionTextButton({ draft = withBooks }, enabled = selectedNow != withBooks) {
+                        Text("仅选有结果的 ${withBooks.size} 站")
+                    }
+                    if (failed.size > 1) MotionTextButton({ failed.forEach(onRetry) }) {
+                        Text("重试 ${failed.size} 个失败来源")
+                    }
+                }
             }
             items(options, key = { it.id }) { source ->
                 val id = source.id
-                val chosen = id in draft
+                val chosen = id in selectedNow
                 val error = state.errors[id]?.takeIf { id !in state.pending }
+                val retryAt = error?.takeUnless { it.account }?.retryAt
+                var paused by remember(retryAt) { mutableStateOf(retryAt != null && retryAt > monotonicTimeMillis()) }
+                if (paused && retryAt != null) LaunchedEffect(retryAt) {
+                    // A single wake-up changes the available action, never issues a request.
+                    delay((retryAt - monotonicTimeMillis()).coerceAtLeast(0L))
+                    paused = false
+                }
                 val count = state.sourceCounts[id]
                 val loadingPage = state.loadingPages[id] ?: 0
                 val retained = count?.takeIf { it > 0 }?.let { "保留 $it 本 · " }.orEmpty()
@@ -2260,6 +2382,7 @@ private fun NovelSourceSheet(
                     id in state.pending -> if (count == null) "查询中$slow" else "${retained}正在刷新$slow"
                     error != null -> retained + when {
                         error.account -> "需要登录"
+                        paused -> "来源限流，请稍后重试"
                         error.page > 0 -> "第 ${error.page + 1} 页${error.reason}"
                         count != null -> "刷新${error.reason}"
                         else -> "查询${error.reason}"
@@ -2289,15 +2412,21 @@ private fun NovelSourceSheet(
                         }
                     }
                     val line = if (error == null) Modifier.then(toggle).padding(start = 13.dp) else Modifier
-                    SearchProviderLine(source.label, status, error?.message, Modifier.weight(1f).then(line),
-                        onRetry = when {
-                            error == null -> null
-                            error.account -> ({ openAccount = true; dismiss() })
-                            else -> ({ onRetry(id) })
-                        },
-                        actionLabel = if (error?.account == true) "账号" else "重试") {
-                        if (error == null) Icon(checkbox, null, Modifier.size(18.dp), tint = tint)
-                        else Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(17.dp), tint = colors.error)
+                    val retry: (() -> Unit)? = when {
+                        error == null || paused -> null
+                        error.account -> ({ openAccount = true; dismiss() })
+                        else -> ({ onRetry(id) })
+                    }
+                    val label = if (error?.account == true) "账号" else "重试"
+                    Column(Modifier.weight(1f)) {
+                        SearchProviderLine(source.label, status, error?.message, line,
+                            onRetry = if (compact) null else retry, actionLabel = label) {
+                            if (error == null) Icon(checkbox, null, Modifier.size(18.dp), tint = tint)
+                            else Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(17.dp), tint = colors.error)
+                        }
+                        if (compact && retry != null) MotionTextButton(retry, Modifier.semantics {
+                            contentDescription = "$label · ${source.label}"
+                        }) { Text(label) }
                     }
                     if (error == null && source.available && available.size > 1) {
                         MotionTextButton({
@@ -2309,15 +2438,14 @@ private fun NovelSourceSheet(
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            MotionTextButton({ draft = available }, enabled = draft != available) { Text("全选", maxLines = 1) }
-            Spacer(Modifier.weight(1f))
+        FlowRow(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            MotionTextButton({ draft = available }, enabled = selectedNow != available) { Text("全选") }
             MotionButton({
-                onApply(if (draft == available) emptySet() else draft)
+                onApply(if (selectedNow == available) emptySet() else selectedNow)
                 dismiss()
-            }, enabled = draft.isNotEmpty(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
-                Text("应用（${draft.size}）", maxLines = 1)
+            }, enabled = selectedNow.isNotEmpty(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
+                Text("应用（${selectedNow.size}）")
             }
         }
     }

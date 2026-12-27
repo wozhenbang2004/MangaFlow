@@ -149,7 +149,7 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
                     DownloadRoutingStore.activeSourceSnapshot(novelRouteId(expected.sourceId))
                     val detail = services.detail(expected)
                     val book = detail.book
-                    require(expected.remoteUuid.isBlank() || book.remoteUuid.isBlank() || expected.remoteUuid == book.remoteUuid)
+                    if (!expected.sameReadingEdition(book)) throw NovelMatchRefusal("来源返回了其他版本，请重新核对原书。")
                     val tail = requireNotNull(detail.volumes.lastOrNull())
                     check(current())
                     val chapters = services.chapters(book, tail)
@@ -167,6 +167,7 @@ internal class NovelFollowChecks(private val services: NovelServices, private va
             val changed = version(expected.sourceId) != ticket.version
             val problem = when {
                 changed -> "来源或登录状态已变化"
+                failure is NovelMatchRefusal -> failure.reason
                 limited -> "来源限制访问，请稍后重试"
                 failure is NovelAccessException -> "请检查来源访问权限"
                 failure is TimeoutCancellationException -> "书源响应超时"

@@ -1,5 +1,7 @@
 package dev.mangaflow.ui
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.material.icons.Icons
@@ -16,6 +18,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -98,7 +102,7 @@ internal fun TodayHub(
             onLeaveWorks(null)
             return
         }
-        workState.leave(scope, workPosition)
+        workState.leave(scope, workPosition, opening = true)
         val localOnly = search?.let { OnlineQuery(it.id, it.query, it.kinds, latestOnline?.groups.orEmpty()) }
         onLeaveWorks(WorkCenterReturn(query, scope, localOnly, workState))
     }
@@ -227,6 +231,10 @@ internal fun TodayHub(
         }
         SearchLayerBackHandler(page != TodayPage.NOW && active) {
             when {
+                page == TodayPage.WORKS && scope == 0 && workState.showLinks -> {
+                    workState.showLinks = false
+                    workPosition.requestScrollToItem(0)
+                }
                 request != null -> request = null
                 page == TodayPage.WORKS && query.isNotEmpty() -> query = ""
                 else -> navigate(TodayPage.NOW)
@@ -234,7 +242,13 @@ internal fun TodayHub(
         }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).imePadding().semantics {
             paneTitle = "我的今天"
+        }.pointerInput(workState, page) {
+            if (page == TodayPage.WORKS) awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                workState.userInput()
+            }
         }.onPreviewKeyEvent { event ->
+            if (page == TodayPage.WORKS && event.type == KeyEventType.KeyDown) workState.userInput()
             if (event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed &&
                 event.key == Key.F && active) {
                 if (event.type == KeyEventType.KeyUp) find()

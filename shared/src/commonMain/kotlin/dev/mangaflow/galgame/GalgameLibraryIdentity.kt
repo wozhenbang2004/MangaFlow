@@ -18,15 +18,33 @@ internal fun GalOnlineGame.visibleLibraryMatch(items: List<GalGame>): GalGame? {
     for (entry in items) {
         val sameId = vn != null && vn == entry.vndbId || bgm != null && bgm == entry.bangumiId
         if (!sameId && entry.id != key && entry.onlinePage != pageUrl && entry.catalogReference?.page != pageUrl) continue
-        // The VNDB or Bangumi id is a direct association only on its own provider.
-        // A third site's cross-reference can offer candidates, never automatic progress.
-        val directId = source == GalSource.VNDB && vn != null && vn == entry.vndbId ||
-            source == GalSource.BANGUMI && bgm != null && bgm == entry.bangumiId
-        if (entry.hidden || entry.id.isBlank() || entry.title.isBlank() || only != null ||
-            entry.hasOnlineIdConflict(this) || !directId && !entry.isSameProviderWork(this)) return null
+        if (only != null || !entry.directlyLinkedTo(this)) return null
         only = entry
     }
     return only
+}
+
+// A third site's cross-reference can offer candidates, never automatic progress.
+internal fun GalGame.directlyLinkedTo(game: GalOnlineGame): Boolean =
+    !hidden && id.isNotBlank() && title.isNotBlank() && !hasOnlineIdConflict(game) &&
+        (game.source == GalSource.VNDB && vndbId != null && vndbId == game.catalogVndbId ||
+            game.source == GalSource.BANGUMI && bangumiId != null && bangumiId == game.bangumiId ||
+            isSameProviderWork(game))
+
+internal fun GalOnlineGame.validWorkPage(): Boolean =
+    title.isNotBlank() && (vndbId == null || catalogVndbId != null) &&
+        (bangumiId == null || bangumiId > 0) &&
+        (if (source.kind == GalSourceKind.METADATA) matchesCatalogPage()
+        else galProviderPage(source, pageUrl) == pageUrl)
+
+// A new catalogue may omit both old identifiers. Lack of a contradiction alone
+// does not establish that the old numbers still belong to this work.
+internal fun GalGame.needsLinkReplacement(game: GalOnlineGame): Boolean {
+    if (hasOnlineIdConflict(game)) return true
+    if (isSameProviderWork(game) || vndbId != null && vndbId == game.catalogVndbId ||
+        bangumiId != null && bangumiId == game.bangumiId) return false
+    return vndbId != null || bangumiId != null || catalogReference != null ||
+        onlineSource?.kind == GalSourceKind.METADATA && onlinePage != null
 }
 
 internal fun GalGame.isSameProviderWork(game: GalOnlineGame): Boolean =

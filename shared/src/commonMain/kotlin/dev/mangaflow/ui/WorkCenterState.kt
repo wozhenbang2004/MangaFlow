@@ -15,16 +15,27 @@ internal class WorkCenterState {
     var showLinks by mutableStateOf(false)
     private val positions = mutableMapOf<Int, WorkCenterPosition>()
 
-    fun leave(scope: Int, grid: LazyGridState) {
+    var keyboardRow: String? = null
+    var interaction = 0
+        private set
+
+    fun userInput() {
+        keyboardRow = null
+        interaction++
+    }
+
+    fun leave(scope: Int, grid: LazyGridState, opening: Boolean = false) {
         val index = grid.firstVisibleItemIndex
         val key = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.key as? String
-        positions[scope] = WorkCenterPosition(key, index, grid.firstVisibleItemScrollOffset)
+        positions[scope] = WorkCenterPosition(key, index, grid.firstVisibleItemScrollOffset,
+            keyboardRow.takeIf { opening })
+        keyboardRow = null
     }
 
     fun position(scope: Int): WorkCenterPosition? = positions.remove(scope)
 }
 
-internal class WorkCenterPosition(val key: String?, val index: Int, val offset: Int)
+internal class WorkCenterPosition(val key: String?, val index: Int, val offset: Int, val focused: String?)
 
 /** Single-use navigation bookmark, deliberately excluded from saved-state and searches on disk. */
 internal class WorkCenterReturn(

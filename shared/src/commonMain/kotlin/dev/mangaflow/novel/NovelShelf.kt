@@ -106,22 +106,35 @@ internal fun rememberNovelShelfIndex(library: NovelLibraryState, localId: String
     }
 }
 
-private class ShelfFacts(library: NovelLibraryState) {
-    val offline = library.downloads.groupingBy { it.book.key }.eachCount()
-    val bookmarked = library.bookmarks.groupingBy { it.book.key }.eachCount()
-    val read = buildSet {
-        library.progress.forEach { add(it.book.key) }
-        library.chapterProgress.forEach { add(it.book.key) }
+private class ShelfFacts(
+    val offline: Map<NovelBookKey, Int>, val bookmarked: Map<NovelBookKey, Int>, val read: Set<NovelBookKey>,
+)
+
+private fun shelfFacts(library: NovelLibraryState, shelf: NovelShelfIndex, worker: CoroutineContext?): ShelfFacts {
+    // Older records can share a public id with a different current edition.
+    // Check membership against the same indexed owner used by the shelf card.
+    val owners = shelf.owners
+    var visited = 0
+    fun belongs(book: NovelBook): Boolean {
+        if (visited++ % 128 == 0) worker?.ensureActive()
+        return owners[book.key]?.sameReadingEdition(book) == true
     }
+    val offline = library.downloads.asSequence().filter { belongs(it.book) }.groupingBy { it.book.key }.eachCount()
+    val bookmarked = library.bookmarks.asSequence().filter { belongs(it.book) }.groupingBy { it.book.key }.eachCount()
+    val read = buildSet {
+        library.progress.forEach { if (belongs(it.book)) add(it.book.key) }
+        library.chapterProgress.forEach { if (belongs(it.book)) add(it.book.key) }
+    }
+    return ShelfFacts(offline, bookmarked, read)
 }
 
 /** Old libraries can have thousands of chapter records for just a handful of books.
  * The default wall can show books and their latest positions before these counts are ready. */
 @Composable
-private fun rememberShelfFacts(library: NovelLibraryState): ShelfFacts? {
+private fun rememberShelfFacts(library: NovelLibraryState, shelf: NovelShelfIndex): ShelfFacts? {
     val size = library.progress.size + library.chapterProgress.size + library.downloads.size + library.bookmarks.size
-    return rememberNovelProjection(size, library.progress, library.chapterProgress, library.downloads, library.bookmarks) {
-        ShelfFacts(library)
+    return rememberNovelProjection(size, shelf, library.progress, library.chapterProgress, library.downloads, library.bookmarks) {
+        shelfFacts(library, shelf, it)
     }
 }
 
@@ -152,7 +165,7 @@ internal fun NovelShelf(
         }
         return
     }
-    val facts = rememberShelfFacts(library)
+    val facts = rememberShelfFacts(library, shelf)
     val offline = facts?.offline.orEmpty()
     val read = facts?.read.orEmpty()
     val bookmarked = facts?.bookmarked.orEmpty()
@@ -167,7 +180,7 @@ internal fun NovelShelf(
             LocalNovelSource(context).missingCopies(localKeys)
         }.getOrDefault(localKeys)
     }
-    fun positionFor(book: NovelBook) = positions[book.key]?.takeIf { book.sameDownloadEdition(it.book) }
+    fun positionFor(book: NovelBook) = positions[book.key]?.takeIf(book::acceptsEditionPosition)
     val highlight = remember(terms) { terms.joinToString(" ") }
     val matches = rememberReadingMatches(library.saved, terms, positions, keepPrevious = false) {
         it.searchFields(sourceLabel(it.sourceId), positionFor(it)?.chapter)
