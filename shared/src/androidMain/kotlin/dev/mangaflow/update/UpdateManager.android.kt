@@ -26,6 +26,7 @@ import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.reader.panels.PanelRuntimeId
 import dev.mangaflow.reader.panels.PanelRuntimeStore
 import dev.mangaflow.net.DownloadCategory
+import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.openDownloadConnection
@@ -39,6 +40,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.ConnectException
 import java.net.NoRouteToHostException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.net.URL
@@ -370,7 +372,7 @@ actual class UpdateManager private constructor(private val context: Context) {
         }
     }
 
-    internal suspend fun runScheduledDownload(task: ApplicationTransferIntent): ApplicationTransferResult = withContext(Dispatchers.IO) {
+    internal suspend fun runScheduledDownload(task: ApplicationTransferIntent, attempt: Int): ApplicationTransferResult = withContext(Dispatchers.IO) {
         val current = AndroidTransferIntents.read(context, task.kind, task.owner)
         if (current?.workId != task.workId || !current.resumable) return@withContext ApplicationTransferResult.OBSOLETE
         if (!operation.compareAndSet(false, true)) return@withContext ApplicationTransferResult.RETRY
@@ -426,13 +428,20 @@ actual class UpdateManager private constructor(private val context: Context) {
                 partial = patch
                 try {
                     val remaining = delta.bytes - patch.length().coerceIn(0, delta.bytes)
-                    require(root.usableSpace >= release.bytes + remaining + 16L * 1024 * 1024) { "存储空间不足" }
-                    _state.value = _state.value.copy(total = delta.bytes, message = "正在后台下载增量更新…")
+                    if (root.usableSpace < release.bytes + remaining + 16L * 1024 * 1024) throw IOException("存储空间不足")
+                    _state.value = _state.value.copy(total = delta.bytes, downloaded = delta.bytes - remaining,
+                        message = "正在后台下载增量更新…")
                     downloadUpdateAsset(delta.url, delta.sha256, delta.bytes, patch, patchValidator, route)
                     requireNotCancelled()
                     require(sha256(patch) == delta.sha256) { "增量更新摘要不一致" }
                     _state.value = _state.value.copy(phase = UpdatePhase.VERIFYING, message = "正在合成并校验安装包…")
-                    reconstructApk(installedApk, patch, reconstructed, release.bytes, ::requireNotCancelled)
+                    try {
+                        reconstructApk(installedApk, patch, reconstructed, release.bytes, ::requireNotCancelled)
+                    } catch (_: java.io.EOFException) {
+                        throw UnusableApkBytes("增量安装数据不完整")
+                    } catch (_: java.util.zip.ZipException) {
+                        throw UnusableApkBytes("增量安装数据损坏")
+                    }
                     validateApk(reconstructed, release)
                     requireNotCancelled()
                     if (target.exists() && !target.delete()) throw IOException("无法替换旧安装包")
@@ -444,10 +453,18 @@ actual class UpdateManager private constructor(private val context: Context) {
                     return@withContext ApplicationTransferResult.COMPLETED
                 } catch (failure: CancellationException) {
                     throw failure
-                } catch (_: Exception) {
+                } catch (failure: Exception) {
                     requireNotCancelled()
+                    // A disconnected network or service limit also affects the larger APK.
+                    // Keep its smaller partial patch and validator for the same request.
+                    if (failure.isInterruptedTransfer() || failure is SSLException || failure is DownloadRouteException) throw failure
                     patch.delete()
                     patchValidator.delete()
+                    // Remember this exact unusable patch even when the full download
+                    // fails before its first byte. Another signed delta is independent.
+                    if (failure is IllegalArgumentException || failure is UnusableApkBytes ||
+                        failure is UpdateHttpError && failure.status in setOf(404, 410))
+                        preferences.edit().putString("rejected_delta", delta.sha256).apply()
                     _state.value = _state.value.copy(phase = UpdatePhase.DOWNLOADING, downloaded = 0,
                         total = release.bytes, message = "增量更新不可用，正在下载安装包…")
                 } finally {
@@ -468,18 +485,42 @@ actual class UpdateManager private constructor(private val context: Context) {
             _state.value = _state.value.copy(phase = UpdatePhase.READY, downloaded = release.bytes, total = release.bytes, message = "已准备好，安装后保留书架和阅读进度")
             ApplicationTransferResult.COMPLETED
         } catch (failure: Exception) {
-            _state.value = _state.value.copy(
-                phase = UpdatePhase.AVAILABLE,
-                downloaded = partial?.length() ?: 0,
-                message = if (cancelled.get() || failure is CancellationException) "下载已暂停，可继续下载"
-                    else updateFailureMessage(failure, "下载失败，请重试"),
-            )
-            AndroidTransferIntents.update(context, task) {
-                if (it.status == ApplicationTransferStatus.PAUSED) it else it.copy(status =
-                    if (failure is CancellationException || cancelled.get()) ApplicationTransferStatus.WAITING_SYSTEM else ApplicationTransferStatus.FAILED)
+            // The same OS request owns retries. Never schedule a second request or
+            // turn a durable user pause into a retry during a disconnect race.
+            val stopped = cancelled.get() || failure is CancellationException || !currentCoroutineContext().isActive
+            val retry = stopped || attempt < 3 && failure.canRetryTransfer()
+            val reason = when {
+                stopped -> "等待系统恢复后台下载"
+                retry -> "连接中断，等待自动重试（${attempt + 1}/3）"
+                else -> updateFailureMessage(failure, "下载失败，请重试")
+            }
+            val saved = try {
+                AndroidTransferIntents.update(context, task) {
+                    if (!it.resumable) it else it.copy(status = if (retry) ApplicationTransferStatus.WAITING_SYSTEM
+                        else ApplicationTransferStatus.FAILED, message = reason)
+                }
+            } catch (_: Exception) {
+                _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, interruption = UpdateInterruption.FAILED,
+                    message = "下载状态未能保存，请检查存储空间后重试")
+                if (failure is CancellationException) throw failure
+                return@withContext ApplicationTransferResult.FAILED
+            }
+            if (saved != null) AndroidTransferIntents.withCurrent(context, saved) { owned ->
+                _state.update { visible ->
+                    if (queuedRequest != owned.requestId || visible.release?.let { owned.matches(it) } != true) visible
+                    else visible.copy(
+                        phase = if (owned.resumable) UpdatePhase.DOWNLOADING else UpdatePhase.AVAILABLE,
+                        interruption = owned.status.interruption, downloaded = partial?.length() ?: 0L,
+                        message = owned.message,
+                    )
+                }
             }
             if (failure is CancellationException) throw failure
-            ApplicationTransferResult.FAILED
+            when {
+                saved == null || saved.status == ApplicationTransferStatus.PAUSED -> ApplicationTransferResult.OBSOLETE
+                saved.resumable -> ApplicationTransferResult.RETRY
+                else -> ApplicationTransferResult.FAILED
+            }
         } finally {
             try {
                 if (_state.value.phase == UpdatePhase.READY) AndroidTransferIntents.update(context, task) {
@@ -506,21 +547,33 @@ actual class UpdateManager private constructor(private val context: Context) {
         val offset = incoming.length()
         if (root.usableSpace < size - offset + 16L * 1024 * 1024) throw IOException("存储空间不足，请清理后重试")
         requireNotCancelled()
-        val active = open(url, offset, route, tag)
+        val active = try { open(url, offset, route, tag) }
+        catch (failure: UpdateHttpError) {
+            if (offset > 0L && failure.status == 416) {
+                // Make at most one clean request if a server no longer accepts
+                // the saved range. No partial data can be appended to a new body.
+                if (!incoming.delete()) throw IOException("无法清理旧下载，请检查存储空间")
+                validator.delete()
+                return downloadUpdateAsset(url, sha256, size, incoming, validator, route)
+            }
+            throw failure
+        }
         connection = active
         val deadline = System.nanoTime() + 20L * 60 * 1_000_000_000
         try {
             val start = if (active.responseCode == 206) {
                 val range = Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(active.getHeaderField("Content-Range").orEmpty())
-                    ?: throw IOException("更新服务返回了无效的续传信息")
+                    ?: run { validator.delete(); throw IOException("更新服务返回了无效的续传信息") }
                 val end = range.groupValues[2].toLongOrNull()
                 if (range.groupValues[1].toLongOrNull() != offset || end == null || end != size - 1 ||
                     range.groupValues[3].toLongOrNull() != size || offset > 0L &&
                     active.getHeaderField("ETag")?.let { it != tag } == true) {
+                    validator.delete()
                     throw IOException("更新服务返回了不匹配的续传信息")
                 }
                 offset
             } else 0L
+            if (start == 0L && offset > 0L && !incoming.delete()) throw IOException("无法替换旧下载，请检查存储空间")
             val currentTag = active.getHeaderField("ETag")?.takeIf { it.startsWith('"') && it.endsWith('"') && !it.startsWith("W/") }
                 ?: tag?.takeIf { start > 0L }
             if (currentTag != null) {
@@ -541,7 +594,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                     var lastEmission = 0L
                     while (true) {
                         requireNotCancelled()
-                        if (System.nanoTime() > deadline) throw IOException("下载超时，请重试")
+                        if (System.nanoTime() > deadline) throw SocketTimeoutException("下载超时，请重试")
                         val count = input.read(buffer)
                         if (count < 0) break
                         received += count
@@ -553,7 +606,7 @@ actual class UpdateManager private constructor(private val context: Context) {
                             lastEmission = now
                         }
                     }
-                    if (received != size) throw IOException("下载未完成，请重试")
+                    if (received != size) throw java.io.EOFException("下载未完成，请重试")
                 }
             }
         } finally {
@@ -768,11 +821,11 @@ actual class UpdateManager private constructor(private val context: Context) {
                 }
             }
             synchronized(installLock) {
-                check(preferences.getInt("install_session", -1) == previousIdentity.first &&
+                kotlin.check(preferences.getInt("install_session", -1) == previousIdentity.first &&
                     preferences.getString("install_token", "").orEmpty() == previousIdentity.second) {
                     "安装请求已变化，请返回软件更新重试"
                 }
-                check(preferences.edit().putInt("install_session", id)
+                kotlin.check(preferences.edit().putInt("install_session", id)
                     .putString("install_token", UUID.randomUUID().toString())
                     .putLong("install_version", release.versionCode).remove("install_status")
                     .putString("install_sha256", release.sha256)
@@ -968,11 +1021,12 @@ actual class UpdateManager private constructor(private val context: Context) {
                     lastChecked = _state.value.lastChecked)
             }
             val task = AndroidTransferIntents.read(context, ApplicationTransferKind.UPDATE, "apk")
-            val acceptedRelease = task?.let {
-                verifyManifest(Base64.decode(it.payload.getString("envelope"), Base64.DEFAULT)).also { release ->
-                    require(it.matches(release)) { "下载记录与更新版本不匹配" }
+            val acceptedManifest = task?.let {
+                readVerifiedManifest(Base64.decode(it.payload.getString("envelope"), Base64.DEFAULT)).also { manifest ->
+                    require(it.matches(manifest.release)) { "下载记录与更新版本不匹配" }
                 }
             }
+            val acceptedRelease = acceptedManifest?.release
             if (task != null && acceptedRelease != null && acceptedRelease.versionCode <= currentVersion) {
                 AndroidTransferIntents.update(context, task) { it.copy(status = ApplicationTransferStatus.COMPLETED) }
             }
@@ -1014,8 +1068,18 @@ actual class UpdateManager private constructor(private val context: Context) {
                 )
                 return
             }
+            // Present the retained byte count only for the exact accepted offer.
+            // The worker rechecks the strong ETag before resuming any of these bytes.
+            val apkBytes = if (ownedTask == null) 0L else File(root, release.sha256 + ".part").length()
+                .takeIf { it in 1L..release.bytes } ?: 0L
+            val partialDelta = if (ownedTask == null || apkBytes > 0L) null else acceptedManifest?.deltas?.firstOrNull {
+                it.baseVersionCode == currentVersion && it.sha256 != preferences.getString("rejected_delta", null) &&
+                    File(root, it.sha256 + ".delta.part").length() in 1L..it.bytes
+            }
             val available = _state.value.copy(phase = UpdatePhase.AVAILABLE, release = release,
-                total = release.bytes, downloaded = 0, message = "发现新版本 ${release.versionName}")
+                total = partialDelta?.bytes ?: release.bytes,
+                downloaded = partialDelta?.let { File(root, it.sha256 + ".delta.part").length() } ?: apkBytes,
+                message = "发现新版本 ${release.versionName}")
             // A notification can pause this request while manifest and file verification
             // are in progress. Publish a transfer only under the same lock as that pause.
             if (ownedTask != null) {
@@ -1061,7 +1125,8 @@ actual class UpdateManager private constructor(private val context: Context) {
 
     private fun installedBase(manifest: VerifiedManifest, current: PackageInfo): Pair<ApkDelta, File>? {
         val version = versionCode(current)
-        val candidates = manifest.deltas.filter { it.baseVersionCode == version }
+        val rejected = preferences.getString("rejected_delta", null)
+        val candidates = manifest.deltas.filter { it.baseVersionCode == version && it.sha256 != rejected }
         if (candidates.isEmpty()) return null
         val source = current.applicationInfo?.sourceDir?.let(::File) ?: return null
         if (source.length() !in 1L..MAX_DELTA_APK_BYTES) return null
@@ -1227,10 +1292,12 @@ actual class UpdateManager private constructor(private val context: Context) {
                 url = URL(url, location)
             } else {
                 if (status !in 200..299) {
+                    val retryAfter = active.getHeaderField("Retry-After")
                     active.disconnect()
-                    throw IOException(when (status) {
-                        404 -> "还没有可下载的新版本"
-                        403, 429 -> "更新服务暂时繁忙，请稍后重试"
+                    throw UpdateHttpError(status, retryAfter, when (status) {
+                        404 -> if (initial == MANIFEST_URL) "还没有可下载的新版本" else "更新文件暂不可用（404），请重新检查版本"
+                        403 -> "更新服务拒绝访问（403），请稍后重试或检查下载线路"
+                        429 -> "更新请求过于频繁（429），请稍后重试"
                         else -> "更新服务暂不可用（$status）"
                     })
                 }
@@ -1239,6 +1306,17 @@ actual class UpdateManager private constructor(private val context: Context) {
         }
         throw IOException("更新服务跳转次数过多")
     }
+
+    private class UpdateHttpError(val status: Int, val retryAfter: String?, message: String) : IOException(message)
+
+    private fun Exception.canRetryTransfer(): Boolean = when (this) {
+        is UpdateHttpError -> status in setOf(408, 500, 502, 503, 504) && retryAfter == null
+        is SocketTimeoutException, is UnknownHostException, is SocketException, is java.io.EOFException -> true
+        else -> false
+    }
+
+    private fun Exception.isInterruptedTransfer(): Boolean =
+        canRetryTransfer() || this is UpdateHttpError && status !in setOf(404, 410)
 
     private fun requireNotCancelled() {
         if (cancelled.get()) throw CancellationException("下载已取消")

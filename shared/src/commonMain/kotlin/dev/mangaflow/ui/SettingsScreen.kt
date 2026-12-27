@@ -176,6 +176,7 @@ import dev.mangaflow.experience.ExperiencePolicyStore
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import dev.mangaflow.storage.LibraryBackupInfo
+import dev.mangaflow.storage.ReadingBackupPart
 import dev.mangaflow.storage.LibraryStore
 import androidx.compose.material.icons.outlined.SwapHoriz
 import dev.mangaflow.storage.PageTurnGesture
@@ -299,6 +300,7 @@ fun SettingsScreen(
     var receivedBackupOperation by rememberSaveable { mutableStateOf<String?>(null) }
     var backupNotice by rememberSaveable(stateSaver = backupNoticeSaver) { mutableStateOf<BackupNotice?>(null) }
     var pendingRestore by remember { mutableStateOf<PendingLibraryRestore?>(null) }
+    var restoringId by remember { mutableStateOf<String?>(null) }
     var pendingWebDavRestore by remember { mutableStateOf<PendingLibraryRestore?>(null) }
     val webDavStore = remember(context.applicationContext) { WebDavBackupStore.get(context.applicationContext) }
     val webDavConfig by webDavStore.config.collectAsStateWithLifecycle()
@@ -442,6 +444,11 @@ fun SettingsScreen(
             backupNotice = if (remote) null else receipt
             webDavNotice = if (remote) receipt else null
         }
+        if (restoringId != null) {
+            // A different receipt can supersede a finished background job while this screen is away.
+            if (operation.id != restoringId || operation.phase == ApplicationOperationPhase.SUCCEEDED) pendingRestore = null
+            restoringId = null
+        }
         if (operation.phase != ApplicationOperationPhase.SUCCEEDED) {
             val cancelled = operation.phase == ApplicationOperationPhase.CANCELLED
             deliver(BackupNotice(operation.message ?: if (cancelled) "已取消${operation.title}" else "${operation.title}未完成",
@@ -463,14 +470,13 @@ fun SettingsScreen(
                 pendingRestore = PendingLibraryRestore(inspected.payload, inspected.info)
                 operations.consumeResult(operation.id)
             }
-            ApplicationOperationKind.BACKUP_RESTORE -> operations.result<LibraryBackupInfo>(operation.id)?.let { result ->
-                val restored = result.await()
-                deliver(BackupNotice("已恢复 ${restored.favorites} 本收藏、${restored.history} 条阅读记录"))
+            ApplicationOperationKind.BACKUP_RESTORE -> operations.result<String>(operation.id)?.let { result ->
+                deliver(BackupNotice(result.await()))
                 operations.consumeResult(operation.id)
             }
             ApplicationOperationKind.WEBDAV_READ -> operations.result<InspectedReadingBackup?>(operation.id)?.let { result ->
                 result.await()?.let { inspected ->
-                    val pending = PendingLibraryRestore(inspected.payload, inspected.info)
+                    val pending = PendingLibraryRestore(inspected.payload, inspected.info, remote = true)
                     if (showWebDav || webDavPresent) { pendingWebDavRestore = pending; showWebDav = false }
                     else pendingRestore = pending
                     deliver(BackupNotice("已读取远端备份"))
@@ -497,7 +503,7 @@ fun SettingsScreen(
         receivedBackupOperation = operation.id
     }
 
-    fun runWebDav(action: String, draft: WebDavBackupDraft? = null) {
+    fun runWebDav(action: String, draft: WebDavBackupDraft? = null, replaceRemote: Boolean = false) {
         if (backupBusy != null) return
         backupNotice = null
         webDavNotice = null
@@ -505,7 +511,7 @@ fun SettingsScreen(
             val route = if (action == "upload" || action == "download") routeStore.snapshot(DownloadCategory.WEBDAV)
                 else DownloadRouteSnapshot(DownloadRouteMode.SYSTEM)
             val accepted = draft?.let { WebDavOperationDraft(it.endpoint, it.username, it.password, it.remotePath) }
-            val operation = operations.webDav(libraryStore, webDavStore, action, accepted, route)
+            val operation = operations.webDav(libraryStore, webDavStore, action, accepted, route, replaceRemote)
             if (!operation.accepted) webDavNotice = BackupNotice("已有备份操作，请稍后重试", PreferenceNoticeKind.ERROR)
         } catch (_: Exception) {
             webDavNotice = BackupNotice("备份线路不可用，请检查连接设置", PreferenceNoticeKind.ERROR)
@@ -675,7 +681,7 @@ fun SettingsScreen(
                                 exportBackup()
                             }
                             SettingsLinkRow("恢复阅读备份",
-                                if (backupBusy == "inspect" || backupBusy == "restore") "正在处理…" else "从备份文件恢复本机阅读数据",
+                                if (backupBusy == "inspect" || backupBusy == "restore") "正在处理…" else "预览文件，选择要恢复的记录与来源",
                                 Icons.Outlined.Restore, enabled = backupBusy == null) {
                                 importBackup.launch(arrayOf("application/json", "text/plain"))
                             }
@@ -690,7 +696,7 @@ fun SettingsScreen(
                                 Text("取消")
                             }
                         }
-                        Text("备份不包含账号、密码、缓存与漫画文件。恢复前会再次确认。",
+                        Text("备份包含漫画、追番、轻小说记录及来源脚本。登录状态与下载文件留在本机。",
                             style = MaterialTheme.typography.bodySmall, color = secondary)
                     }
                     SettingsLinkRow("存储管理", "缓存、离线文件与组件", Icons.Outlined.Storage,
@@ -1011,23 +1017,25 @@ fun SettingsScreen(
     BackupRestoreDialog(
         pending = pendingRestore.takeIf { screenActive },
         backdrop = sourceBackdrop,
-        busy = backupBusy == "restore",
+        busy = restoringId != null || backupBusy == "restore",
         error = backupNotice?.takeIf { it.failed && pendingRestore != null }?.message,
         onDismiss = {
             if (pendingRestore != null) {
                 pendingRestore = null
                 webDavNotice = null
-                backupNotice = BackupNotice("已取消恢复，阅读数据未更改", PreferenceNoticeKind.INFO)
+                if (restoringId == null && backupNotice?.failed != true) {
+                    backupNotice = BackupNotice("已取消恢复，阅读数据未更改", PreferenceNoticeKind.INFO)
+                }
             }
         },
-        onConfirm = {
-            val pending = pendingRestore ?: return@BackupRestoreDialog
-            if (backupBusy != null) return@BackupRestoreDialog
-            val handle = operations.restoreReadingBackup(libraryStore, pending.payload)
+        onConfirm = { pending, selectedParts ->
+            if (pending !== pendingRestore || restoringId != null || backupBusy != null || selectedParts.isEmpty())
+                return@BackupRestoreDialog
+            val handle = operations.restoreReadingBackup(libraryStore, pending.payload, selectedParts)
             if (handle.accepted) {
                 backupNotice = null
                 webDavNotice = null
-                pendingRestore = null
+                restoringId = handle.id
             } else backupNotice = BackupNotice("已有备份操作，请稍后再恢复。", PreferenceNoticeKind.ERROR)
         },
     )
@@ -1059,7 +1067,7 @@ fun SettingsScreen(
             }
         },
         onSave = { runWebDav("save", it) },
-        onUpload = { runWebDav("upload", it) },
+        onUpload = { draft, replace -> runWebDav("upload", draft, replace) },
         onDownload = { runWebDav("download", it) },
         onClear = { runWebDav("clear") },
     )
@@ -1139,9 +1147,10 @@ private fun MobileSettingsSearch(
     }
 }
 
-private data class PendingLibraryRestore(
+private class PendingLibraryRestore(
     val payload: String,
     val info: LibraryBackupInfo,
+    val remote: Boolean = false,
 )
 
 private data class BackupNotice(
@@ -1206,7 +1215,7 @@ private fun WebDavBackupDialog(
     onCancel: () -> Unit,
     onClosed: () -> Unit,
     onSave: (WebDavBackupDraft) -> Unit,
-    onUpload: (WebDavBackupDraft) -> Unit,
+    onUpload: (WebDavBackupDraft, Boolean) -> Unit,
     onDownload: (WebDavBackupDraft) -> Unit,
     onClear: () -> Unit,
     connectionOnly: Boolean = false,
@@ -1270,22 +1279,29 @@ private fun WebDavBackupDialog(
                     }
                     val upload = pendingUpload
                     if (upload != null) {
+                        var allowReplace by remember(upload) { mutableStateOf(false) }
+                        val replaceRemote = allowReplace
                         PreferenceDialogBody(Modifier.weight(1f, fill = false)) {
                             Text("服务器", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                             Text(upload.endpoint, style = MaterialTheme.typography.bodyMedium)
                             Text("远端文件", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                             Text(upload.remotePath, style = MaterialTheme.typography.bodyMedium)
-                            Text("此路径已有备份时，本机备份会覆盖它。", style = MaterialTheme.typography.bodySmall, color = colors.error)
+                            BackupChoiceRow("允许覆盖同名文件", if (replaceRemote) "会替换远端当前版本，请先确认备份内容。"
+                                else "仅新建文件。遇到同名备份时停止上传。", replaceRemote, caution = true,
+                                enabled = active) { allowReplace = it }
                         }
                         Row(Modifier.fillMaxWidth().padding(top = 8.dp),
                             horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
                             TextButton(onClick = dismissStep) { Text("取消") }
                             Button(onClick = {
-                                pendingUpload = null
-                                onUpload(upload)
-                            }, enabled = active,
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError)) {
-                                Text("确认上传")
+                                if (pendingUpload === upload && replaceRemote == allowReplace) {
+                                    pendingUpload = null
+                                    onUpload(upload, replaceRemote)
+                                }
+                            }, enabled = active && pendingUpload === upload,
+                                colors = if (replaceRemote) ButtonDefaults.buttonColors(containerColor = colors.error,
+                                    contentColor = colors.onError) else ButtonDefaults.buttonColors()) {
+                                Text(if (replaceRemote) "覆盖上传" else "新建上传")
                             }
                         }
                         return@dialogBody
@@ -1397,78 +1413,70 @@ private fun BackupRestoreDialog(
     busy: Boolean,
     error: String?,
     onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
+    onConfirm: (PendingLibraryRestore, Set<ReadingBackupPart>) -> Unit,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     var retained by remember { mutableStateOf(pending) }
     androidx.compose.runtime.SideEffect { if (pending != null) retained = pending }
-    MotionDialog(visible = pending != null, onDismissRequest = onDismiss,
+    var reviewing by remember(pending ?: retained, error) { mutableStateOf(false) }
+    val review = reviewing
+    val back = { if (review && !busy) reviewing = false else onDismiss() }
+    MotionDialog(visible = pending != null, onDismissRequest = back,
         onClosed = { if (pending == null) retained = null }, maximumWidth = if (desktop) 592.dp else 520.dp) {
         (pending ?: retained)?.let { restore ->
+            var selection by remember(restore, error) {
+                mutableStateOf(if (error == null) restore.info.initialSelection() else emptySet())
+            }
+            val selectedParts = selection
+            val selectable = pending != null && !busy
+            val needsReview = restore.info.needsReview(selectedParts)
             val colors = MaterialTheme.colorScheme
             ReadingBackupPanel(backdrop, Modifier.padding(horizontal = 12.dp).fillMaxWidth()) {
                 Column(Modifier.heightIn(max = LocalMangaWindow.current.height * .84f)
                     .padding(horizontal = 18.dp, vertical = 12.dp)) {
-                    PreferenceHeading("恢复阅读备份", Modifier.padding(vertical = 6.dp))
-                    PreferenceDialogBody(Modifier.weight(1f, fill = false), spacing = 10.dp) {
+                    PreferenceHeading(if (review) "确认覆盖内容" else "选择恢复内容", Modifier.padding(vertical = 6.dp))
+                    val scroll = rememberScrollState()
+                    LaunchedEffect(review, restore, error) { scroll.scrollTo(0) }
+                    PreferenceDialogBody(Modifier.weight(1f, fill = false), scroll, spacing = 10.dp) {
                         val date = restore.info.createdAt.takeIf { it > 0 }?.let {
                             formatInstantMillis(it, "yyyy-MM-dd HH:mm")
                         } ?: "未知时间"
-                        Text(if (desktop) "备份时间 · $date" else date, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                        if (desktop) {
-                            val info = restore.info
-                            val totals = listOf("书架收藏" to "${info.favorites} 本", "阅读记录" to "${info.history} 条",
-                                "画面收藏" to "${info.bookmarks} 项")
-                            BoxWithConstraints(Modifier.fillMaxWidth().background(colors.surfaceContainerHigh,
-                                RoundedCornerShape(10.dp)).padding(12.dp)) {
-                                val full = maxWidth >= 320.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-                                if (full) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    totals.forEach { (label, value) ->
-                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Text(label, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                                            Text(value, style = MaterialTheme.typography.titleLarge)
-                                        }
-                                    }
-                                } else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    totals.forEach { (label, value) -> Row(Modifier.fillMaxWidth()) {
-                                        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                                        Text(value, style = MaterialTheme.typography.bodyMedium)
-                                    } }
-                                }
-                            }
-                            Text(listOfNotNull(info.animeEntries?.let { "追番记录 $it 部" } ?: "当前追番记录将保留",
-                                info.animeSources?.let { "动漫源 $it 个" },
-                                info.novelSaved?.let { "小说书架 $it 本" } ?: "当前小说记录将保留",
-                                info.novelHistory?.let { "小说历史 $it 条" },
-                                info.novelBookmarks?.let { "小说书签 $it 枚" }).joinToString(" · "),
-                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                        } else Text(
-                            "${restore.info.favorites} 本收藏 · ${restore.info.history} 条阅读记录 · ${restore.info.bookmarks} 项画面收藏" +
-                                (restore.info.animeEntries?.let { " · $it 部追番记录" } ?: " · 现有追番记录保留") +
-                                (restore.info.animeSources?.let { " · $it 个动漫源" } ?: "") +
-                                (restore.info.novelSaved?.let { " · $it 本小说" } ?: " · 现有小说记录保留") +
-                                (restore.info.novelHistory?.let { " · $it 条小说历史" } ?: "") +
-                                (restore.info.novelBookmarks?.let { " · $it 枚小说书签" } ?: ""),
-                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                        )
-                        Text(
-                            "这会覆盖本机书架、阅读位置、画面收藏、时长和阅读偏好。下载文件与登录状态保持不变。",
-                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                        )
+                        Text(if (restore.remote) "WebDAV 备份 · $date" else "本地备份 · $date",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         CopyShelfValue(error) { message ->
                             Text(message, style = MaterialTheme.typography.bodySmall, color = colors.error)
                         }
+                        BackupRestoreChoices(restore.info, selectedParts, review, selectable) { selection = it }
                     }
                     Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End,
                         verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = onDismiss, enabled = pending != null && !busy) { Text("取消") }
-                        Button(onClick = onConfirm, enabled = pending != null && !busy,
+                        TextButton(onClick = back, enabled = pending != null) {
+                            Text(when {
+                                busy -> "转入后台"
+                                review -> "返回"
+                                error != null -> "关闭"
+                                else -> "取消"
+                            })
+                        }
+                        Button(onClick = {
+                            if (selection == selectedParts && reviewing == review) {
+                                if (needsReview && !review) reviewing = true else onConfirm(restore, selectedParts)
+                            }
+                        }, enabled = selectable && selectedParts.isNotEmpty(),
+                            colors = if (review) ButtonDefaults.buttonColors(containerColor = colors.error,
+                                contentColor = colors.onError) else ButtonDefaults.buttonColors(),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)) {
                             if (busy) {
                                 CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
                                 Spacer(Modifier.width(6.dp))
                             }
-                            Text("覆盖并恢复")
+                            Text(when {
+                                busy -> "恢复中"
+                                review -> "确认覆盖"
+                                needsReview -> "检查覆盖范围"
+                                selectedParts.isEmpty() -> "请先选择"
+                                else -> "恢复 ${selectedParts.size} 项"
+                            })
                         }
                     }
                 }

@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 from apk_delta import BASE_COUNT, build_deltas
 from package_runtimes import require_small_apk, runtime_assets
+from release_backoff import github_response
 
 REPOSITORY = "wozhenbang2004/MangaFlow"
 API = f"https://api.github.com/repos/{REPOSITORY}"
@@ -46,7 +47,7 @@ def request(url, method="GET", data=None, binary=False, content_type=None):
     attempts = 4 if method == "GET" else 1
     for attempt in range(attempts):
         try:
-            with urllib.request.urlopen(req, timeout=45 if method == "GET" else 180) as response:
+            with github_response(req, 45 if method == "GET" else 180) as response:
                 body = response.read()
                 return json.loads(body) if body else None
         except urllib.error.HTTPError as error:
@@ -329,6 +330,42 @@ def upload_asset(url, release_id, name, data):
             time.sleep(2 ** attempt)
 
 
+def open_draft(value, body):
+    tag = value["tag"]
+    sha = value["sourceCommit"]
+    # A draft with no tag ref can be absent from the by-tag endpoint, including
+    # on a rerun after an interrupted POST. Discover it with the writer token.
+    def find_current():
+        matches = [item for item in request(API + "/releases?per_page=10") if item["tag_name"] == tag]
+        if len(matches) > 1:
+            raise RuntimeError("Multiple release drafts use the planned tag")
+        return matches[0] if matches else None
+
+    draft = find_current()
+    if draft is None:
+        try:
+            draft = request(API + "/releases", "POST", {
+                "tag_name": tag, "target_commitish": sha,
+                "name": "Kayo " + value["versionName"], "body": body,
+                "draft": True, "prerelease": False,
+            })
+        except (OSError, HTTPException) as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code not in TRANSIENT | {409, 422}:
+                raise
+            # Never create another draft after an ambiguous response.
+            for delay in (1, 3, 8):
+                time.sleep(delay)
+                draft = find_current()
+                if draft is not None:
+                    break
+            if draft is None:
+                raise
+    if (not draft["draft"] or draft["prerelease"] or draft["tag_name"] != tag
+            or draft["target_commitish"] != sha):
+        raise RuntimeError("The release draft does not belong to this main revision")
+    return draft
+
+
 def publish():
     value = json.loads(PLAN.read_text(encoding="utf-8"))
     number = int(os.environ["GITHUB_RUN_NUMBER"])
@@ -359,11 +396,7 @@ def publish():
     )
     if release is None:
         # Keep the release hidden until every public asset is uploaded.
-        release = request(API + "/releases", "POST", {
-            "tag_name": tag, "target_commitish": value["sourceCommit"],
-            "name": "Kayo " + value["versionName"], "body": body,
-            "draft": True, "prerelease": False,
-        })
+        release = open_draft(value, body)
     packages, runtime_paths = runtime_assets(DIST / "runtime-assets")
     catalog = DIST / "runtime-catalog.json"
     wrapper = json.loads(catalog.read_text(encoding="utf-8"))

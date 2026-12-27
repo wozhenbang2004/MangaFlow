@@ -113,6 +113,7 @@ fun main(args: Array<String>) {
     val cache = File(data, "cache")
     check(data.isDirectory || data.mkdirs()) { "无法创建 ${APP_DISPLAY_NAME} 数据目录：$data" }
     check(cache.isDirectory || cache.mkdirs()) { "无法创建 ${APP_DISPLAY_NAME} 缓存目录：$cache" }
+    val incidents = DesktopIncidents(File(data, "diagnostics")).also { it.install() }
     val context = object : PlatformContext(data.absolutePath, cache.absolutePath) {}
     registerWindowsRelayCompanion()
     initializeMangaFlow(context)
@@ -120,6 +121,7 @@ fun main(args: Array<String>) {
     val performance = DesktopPerformance(context)
     val windowPreferences = DesktopWindowPreferences(context)
     var lastModel: MangaViewModel? = null
+    var failed = false
     try {
         application(exitProcessOnExit = false) {
             if ("--after-update" in args) LaunchedEffect(Unit) {
@@ -323,11 +325,18 @@ fun main(args: Array<String>) {
                             }
                         } else workspace()
                         DesktopPerformanceSurface(performance)
+                        PreviousIncident(incidents, visible = model != null && !closing &&
+                            !fullscreen.active && !fullscreen.animePlaybackVisible && !windowState.isMinimized)
                     }
                 }
             }
             DesktopAnimePictureInPicture(context, onRestoreWindow = { windowState.isMinimized = false })
         }
+    } catch (failure: Throwable) {
+        // The explicit exit below would otherwise swallow a failed Compose session.
+        failed = true
+        incidents.record(failure)
+        System.err.println("Kayo 桌面会话异常结束 · " + failure.javaClass.name)
     } finally {
         startup.close()
         runBlocking(Dispatchers.IO) { performance.close() }
@@ -337,7 +346,7 @@ fun main(args: Array<String>) {
         runCatching { Class.forName("javafx.application.Platform").getMethod("exit").invoke(null) }
         if (!saved) System.err.println("${APP_DISPLAY_NAME} 未能保存关闭时的最终记录，请检查存储空间。")
         Reference.reachabilityFence(storageLocation)
-        kotlin.system.exitProcess(if (saved) 0 else 1)
+        kotlin.system.exitProcess(if (saved && !failed) 0 else 1)
     }
 }
 

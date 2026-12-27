@@ -115,7 +115,8 @@ class WebDavBackupStore(private val context: PlatformContext) {
     suspend fun upload(payload: String) = upload(payload,
         captureTransfer(DownloadRoutingStore.get(context).snapshot(DownloadCategory.WEBDAV)))
 
-    internal suspend fun upload(payload: String, snapshot: WebDavTransferSnapshot): Unit = withContext(Dispatchers.IO) {
+    internal suspend fun upload(payload: String, snapshot: WebDavTransferSnapshot,
+        replaceRemote: Boolean = false): Unit = withContext(Dispatchers.IO) {
         val bytes = payload.encodeToByteArray()
         require(bytes.isNotEmpty() && bytes.size <= MAX_BACKUP_BYTES) { "阅读备份为空或超过 8 MiB，已停止上传。" }
         val credentials = snapshot.config to snapshot.password
@@ -125,13 +126,33 @@ class WebDavBackupStore(private val context: PlatformContext) {
             transfer = client
             val base = normalizeEndpoint(credentials.first.endpoint)
             val segments = normalizeRemotePath(credentials.first.remotePath)
+            checkCompanionConnection(snapshot)
             segments.dropLast(1).indices.forEach { index ->
                 val url = buildUrl(base, segments.take(index + 1), collection = true)
                 val response = execute(client, requestBuilder(url, credentials).method("MKCOL", RequestBody(ByteArray(0), null)).build(), "准备 WebDAV 目录")
                 if (response.code != 405) ensureSuccessful(response, "准备 WebDAV 目录")
             }
-            val response = execute(client, requestBuilder(buildUrl(base, segments), credentials)
-                .method("PUT", RequestBody(bytes, "application/json; charset=utf-8")).build(), "上传阅读备份")
+            val url = buildUrl(base, segments)
+            // An explicit read catches existing files even on servers that ignore conditional PUT.
+            val head = execute(client, requestBuilder(url, credentials).method("HEAD", null).build(), "核对远端备份")
+            val remote = if (head.code == 405 || head.code == 501 ||
+                (replaceRemote && head.isSuccessful && strongETag(head) == null)) {
+                execute(client, requestBuilder(url, credentials).get().build(), "核对远端备份")
+            } else head
+            val request = requestBuilder(url, credentials)
+                .method("PUT", RequestBody(bytes, "application/json; charset=utf-8"))
+            if (remote.code == 404) {
+                request.header("If-None-Match", "*")
+            } else {
+                ensureSuccessful(remote, "核对远端备份")
+                if (!replaceRemote) throw ReadingBackupFailure("远端已有备份。请更改文件名，或在上传时选择允许覆盖。")
+                val etag = strongETag(remote)
+                    ?: throw ReadingBackupFailure("服务器未提供可靠的文件版本。请更改远端文件名后另存。")
+                request.header("If-Match", etag)
+            }
+            checkCompanionConnection(snapshot)
+            val response = execute(client, request.build(), "上传阅读备份")
+            if (response.code == 412) throw ReadingBackupFailure("另一设备已更改远端备份，请重新预览后再上传。")
             ensureSuccessful(response, "上传阅读备份")
             rememberTransfer(upload = true, expected = snapshot.config)
         } finally { transfer?.close() }
@@ -180,12 +201,13 @@ class WebDavBackupStore(private val context: PlatformContext) {
             if (response.code == 404) return@withContext WebDavCompanionDocument(null, null)
             ensureSuccessful(response, "读取 WebDAV 记录")
             check(response.bytes.isNotEmpty()) { "远端记录为空，请检查服务器文件。" }
-            val etag = response.header("ETag")?.trim()?.takeIf { value ->
-                value.length in 2..512 && value.first() == '"' && value.last() == '"' &&
-                    value.drop(1).dropLast(1).all { it.code >= 33 && it.code != 127 && it != '"' }
-            }
-            WebDavCompanionDocument(response.text(), etag)
+            WebDavCompanionDocument(response.text(), strongETag(response))
         } finally { client.close() }
+    }
+
+    private fun strongETag(response: NetworkResponse): String? = response.header("ETag")?.trim()?.takeIf { value ->
+        value.length in 2..512 && value.first() == '"' && value.last() == '"' &&
+            value.drop(1).dropLast(1).all { it.code >= 33 && it.code != 127 && it != '"' }
     }
 
     /** Require the exact reviewed strong ETag, or reserve a previously missing filename. */
@@ -235,7 +257,7 @@ class WebDavBackupStore(private val context: PlatformContext) {
         client.execute(request, MAX_BACKUP_BYTES.toLong())
     } catch (cancelled: CancellationException) { throw cancelled }
     catch (failure: DownloadRouteException) { throw failure }
-    catch (failure: Exception) { throw IllegalStateException("$operation 连接或读取失败，请检查网络、HTTPS 证书和地址。", failure) }
+    catch (failure: Exception) { throw ReadingBackupFailure("$operation 连接或读取失败，请检查网络、HTTPS 证书和地址。", failure) }
 
     private fun requestBuilder(url: HttpUrl, credentials: Pair<WebDavBackupConfig, String>): Request.Builder {
         val builder = Request.Builder().url(url).header("User-Agent", "MangaFlow-WebDAV").header("Cache-Control", "no-store")
@@ -286,7 +308,7 @@ class WebDavBackupStore(private val context: PlatformContext) {
     }.build()
     private fun ensureSuccessful(response: NetworkResponse, operation: String) {
         if (response.isSuccessful) return
-        error(when (response.code) {
+        throw ReadingBackupFailure(when (response.code) {
             301, 302, 303, 307, 308 -> "WebDAV 地址发生重定向，请填写跳转后的最终 HTTPS 地址。"
             401, 403 -> "WebDAV 账号、密码或目录权限不正确。"
             404 -> "远端还没有阅读备份，或 WebDAV 路径不存在。"

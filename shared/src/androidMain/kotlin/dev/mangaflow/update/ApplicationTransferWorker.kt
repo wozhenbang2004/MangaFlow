@@ -245,7 +245,7 @@ class ApplicationTransferWorker(context: Context, parameters: WorkerParameters) 
         }
         val execution = async(Dispatchers.IO) {
             when (kind) {
-                ApplicationTransferKind.UPDATE -> UpdateManager.get(applicationContext).runScheduledDownload(task)
+                ApplicationTransferKind.UPDATE -> UpdateManager.get(applicationContext).runScheduledDownload(task, runAttemptCount)
                 ApplicationTransferKind.RUNTIME -> PanelRuntimeStore.get(applicationContext)
                     .runScheduledDownload(PanelRuntimeId.valueOf(owner), task)
             }
@@ -271,14 +271,21 @@ class ApplicationTransferWorker(context: Context, parameters: WorkerParameters) 
         val pause = Intent(applicationContext, ApplicationTransferActionReceiver::class.java)
             .setData(Uri.Builder().scheme("mangaflow").authority("application-transfer").appendPath(task.workId).build())
             .putExtra("kind", task.kind.name).putExtra("owner", task.owner).putExtra("workId", task.workId)
+        val update = if (task.kind == ApplicationTransferKind.UPDATE) UpdateManager.get(applicationContext).state.value
+            .takeIf { it.release?.sha256 == task.payload.optString("sha256") } else null
         val description = when (task.kind) {
-            ApplicationTransferKind.UPDATE -> UpdateManager.get(applicationContext).state.value.message
+            ApplicationTransferKind.UPDATE -> update?.message ?: "正在准备更新"
             ApplicationTransferKind.RUNTIME -> PanelRuntimeStore.get(applicationContext).states.value[PanelRuntimeId.valueOf(task.owner)]
                 ?.let { if (it.error != null) it.error else "已收到 ${it.bytes / 1024} KB" } ?: "正在准备运行库"
         }
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle(if (task.kind == ApplicationTransferKind.UPDATE) "应用更新" else "可选运行库")
             .setContentText(description).setOnlyAlertOnce(true).setOngoing(true)
+            .apply {
+                if (update != null && update.phase == UpdatePhase.DOWNLOADING && update.total > 0) {
+                    setProgress(100, (update.progress * 100).toInt(), update.downloaded == 0L)
+                }
+            }
             .addAction(android.R.drawable.ic_media_pause, "暂停", PendingIntent.getBroadcast(applicationContext, 0, pause,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build()
         val notificationId = ("application-${task.kind}-${task.owner}".hashCode() and Int.MAX_VALUE).coerceAtLeast(1)

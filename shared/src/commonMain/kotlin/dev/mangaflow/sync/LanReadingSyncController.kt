@@ -28,9 +28,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 internal data class LanReadingChoice(
-    val id: String, val device: String, val position: String, val details: String, val selected: Boolean,
+    val id: String, val device: String, val position: String, val details: String,
+    val temporary: Boolean, val deleted: Boolean,
 )
-internal data class LanReadingConflict(val key: String, val title: String, val kind: String, val choices: List<LanReadingChoice>)
+internal data class LanReadingConflict(val key: String, val title: String, val kind: String, val choices: List<LanReadingChoice>) {
+    val versionIds: Set<String> = choices.mapTo(mutableSetOf()) { it.id }
+}
+private data class LanConflictSelection(val key: String, val version: String, val reviewed: Set<String>, val generation: Long)
 internal data class LanReadingSyncState(
     val supported: Boolean = true,
     val enabled: Boolean = false,
@@ -43,6 +47,8 @@ internal data class LanReadingSyncState(
     val inviteAttempt: LanInviteAttempt? = null,
     val invitation: LanReadingInvitation? = null,
     val conflicts: List<LanReadingConflict> = emptyList(),
+    val resolvingKey: String? = null,
+    val conflictNotice: String? = null,
     val busy: Boolean = false,
     val lastSyncAt: Long = 0L,
     val lastPushAt: Long = 0L,
@@ -124,7 +130,8 @@ internal class LanReadingSyncController(
                 if (transport.supported) ownId = transport.identity()
                 ready.value = true
                 updateLifecycle()
-                if (transport.supported) {
+                // A startup snapshot must never replace a newer review published by a sync.
+                if (transport.supported) transactions.withLock {
                     val sources = currentSources()
                     library.captureLanReading(sources).ledger?.let {
                         publishConflicts(LanReadingCodec.decode(it, ownId, local = true), currentSources())
@@ -195,7 +202,7 @@ internal class LanReadingSyncController(
                     }
                 }
                 if (_state.value.animeEnabled && ready.value) {
-                    readAnimeConflicts()
+                    transactions.withLock { readAnimeConflicts() }
                     if (_state.value.active) transport.synchronize(force = true)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -305,16 +312,44 @@ internal class LanReadingSyncController(
         }
     }
 
-    fun chooseConflict(key: String, version: String) {
-        _state.update { it.copy(error = null,
-            animeSyncedDevices = if (key.startsWith("ANIME_")) emptySet() else it.animeSyncedDevices,
-            novelSyncedDevices = if (key.startsWith("NOVEL_")) emptySet() else it.novelSyncedDevices) }
+    fun dismissConflictNotice(message: String) {
+        _state.update { if (it.conflictNotice == message) it.copy(conflictNotice = null) else it }
+    }
+
+    fun chooseConflict(conflict: LanReadingConflict, version: String) {
+        val key = conflict.key
+        val selection = LanConflictSelection(key, version, conflict.versionIds, generation.value)
+        if (version !in selection.reviewed) return
+        // Reserve synchronously, before another key event or pointer up can submit the same review.
+        while (true) {
+            val before = _state.value
+            if (before.resolvingKey != null) return
+            val displayed = before.conflicts.firstOrNull { it.key == key }
+            if (displayed?.versionIds != selection.reviewed) {
+                val message = if (displayed == null) "这条记录已移出待确认列表。" else "候选已更新，请重新选择。"
+                if (_state.compareAndSet(before, before.copy(conflictNotice = message))) return
+                continue
+            }
+            val pending = before.copy(resolvingKey = key, conflictNotice = null,
+                animeSyncedDevices = if (key.startsWith("ANIME_")) emptySet() else before.animeSyncedDevices,
+                novelSyncedDevices = if (key.startsWith("NOVEL_")) emptySet() else before.novelSyncedDevices)
+            if (_state.compareAndSet(before, pending)) break
+        }
         scope.launch(Dispatchers.IO) {
             try {
-                transact(null, null, key to version)
-                if (_state.value.active) transport.synchronize()
+                transact(null, null, selection)
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Exception) { fail(failure) }
+            catch (failure: Exception) {
+                _state.update { it.copy(conflictNotice = failure.message ?: "未能确认这条记录，请重试。") }
+                return@launch
+            }
+            if (_state.value.active) {
+                try { transport.synchronize() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) { fail(failure) }
+            }
+        }.invokeOnCompletion {
+            _state.update { it.copy(resolvingKey = null) }
         }
     }
 
@@ -354,9 +389,9 @@ internal class LanReadingSyncController(
     private fun currentSources() = ordinarySourceIds().toSet() - "local"
     private fun currentNovelSources() = novelSourceIds().intersect(supportedNovelLanSources)
 
-    private suspend fun transact(deviceId: String?, payload: String?, selection: Pair<String, String>? = null): LanReadingDocument =
+    private suspend fun transact(deviceId: String?, payload: String?, selection: LanConflictSelection? = null): LanReadingDocument =
         transactions.withLock {
-            val ticket = generation.value
+            val ticket = selection?.generation ?: generation.value
             val sources = currentSources()
             val novelSources = currentNovelSources()
             val includeAnime = _state.value.animeEnabled
@@ -381,8 +416,8 @@ internal class LanReadingSyncController(
                 }
             }
             if (selection != null) {
-                val novelChoice = selection.first.startsWith("NOVEL_")
-                val animeChoice = selection.first.startsWith("ANIME_")
+                val novelChoice = selection.key.startsWith("NOVEL_")
+                val animeChoice = selection.key.startsWith("ANIME_")
                 check(!animeChoice || includeAnime) { "番剧同步已关闭。" }
                 val selectedSources = if (animeChoice) animeLanSources else if (novelChoice) novelSources else sources
                 commitLedger(selectedSources, null, selection, novelChoice, ::current, animeChoice)
@@ -493,7 +528,7 @@ internal class LanReadingSyncController(
         }
 
     private suspend fun commitLedger(
-        sources: Set<String>, remote: LanReadingLedger?, selection: Pair<String, String>?, novel: Boolean,
+        sources: Set<String>, remote: LanReadingLedger?, selection: LanConflictSelection?, novel: Boolean,
         current: () -> Boolean, animeDomain: Boolean = false,
     ): LanReadingLedger {
         repeat(4) {
@@ -509,10 +544,12 @@ internal class LanReadingSyncController(
             if (remote != null) ledger = ledger.merge(remote, sources)
             var selectionChanged = false
             if (selection != null) {
-                val record = ledger.records[selection.first] ?: error("这条冲突已变化，请重新查看。")
-                check(record.allowed(ledger.books, sources)) { "此作品不在当前阅读同步范围。" }
-                if (record.versions.none { it.id == selection.second }) selectionChanged = true
-                else ledger = ledger.choose(selection.first, selection.second, wallTimeMillis())
+                // choose() acknowledges every live branch. Recheck the entire reviewed set on
+                // each writer retry, including a third branch that arrived while waiting.
+                val record = ledger.records[selection.key]
+                selectionChanged = record == null || !record.allowed(ledger.books, sources) || !record.conflicting() ||
+                    record.versions.size != selection.reviewed.size || record.versions.any { it.id !in selection.reviewed }
+                if (!selectionChanged) ledger = ledger.choose(selection.key, selection.version, wallTimeMillis())
             }
             val suspended = ledger.records.filterValues { it.conflicting() && !it.allowed(ledger.books, sources) }.keys
             val projection = ledger.projection(sources).mapValues { (key, value) ->
@@ -539,7 +576,10 @@ internal class LanReadingSyncController(
                 publishConflicts(ledger, sources, novel, animeDomain)
                 // Reading can advance the local candidate while the sheet is open/offline.
                 // Publish that newer candidate before asking for another explicit choice.
-                check(!selectionChanged) { "这条阅读差异已更新，请从最新候选中确认。" }
+                check(!selectionChanged) {
+                    if (_state.value.conflicts.any { it.key == selection?.key }) "候选已更新，请重新选择。"
+                    else "这条记录已移出待确认列表。"
+                }
                 return ledger
             }
         }
@@ -560,7 +600,8 @@ internal class LanReadingSyncController(
                             "画格布局 ${layouts.indexOf(layout) + 1}" else null
                         LanReadingChoice(version.id, if (version.actor == ownId) "本机" else names[version.actor]
                             ?: "另一台设备 · ${version.actor.take(6)}", positionName(version.item, layoutLabel),
-                            choiceDetails(version, record.identity, book), version.id == winner)
+                            choiceDetails(version, record.identity, book), temporary = version.id == winner,
+                            deleted = version.item == null)
                     })
             }.sortedBy { it.title }
         _state.update { state ->

@@ -43,6 +43,9 @@ actual class UpdateManager private constructor(private val context: PlatformCont
     private var started = false
     private val foregroundCheck = ForegroundUpdateCheck()
     private var incrementalPlan: NativeIncrementalPlan? = null
+    // A checkpoint only retains the user's intent. Always fetch a fresh
+    // release manifest before authorizing a staged incremental payload.
+    private var needsIncrementalPlan = false
     private var retainedRoute: DownloadRouteSnapshot? = null
     private val checkpoint = StorageFile(StorageFile(dataDirectory(context), "application-transfers"), "native-update.json")
 
@@ -62,20 +65,29 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                 val complete = try { withContext(Dispatchers.IO) { hasCompleteInstaller(retained.release) } }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { false }
+                needsIncrementalPlan = !complete && retained.deltaBytes > 0L
                 _state.value = UpdateState(if (complete) UpdatePhase.READY else UpdatePhase.AVAILABLE, retained.release,
-                    downloaded = if (complete) retained.release.bytes else 0L, total = retained.release.bytes,
+                    downloaded = if (complete) retained.release.bytes else 0L,
+                    total = if (needsIncrementalPlan) retained.deltaBytes else retained.release.bytes,
                     message = previousInstallMessage ?: if (complete) "安装包已下载，可继续安装"
+                    else if (needsIncrementalPlan) "已保留增量文件，继续前需联网核对版本"
                     else "已恢复下载计划，继续时会重新下载未完成文件",
                     lastChecked = _state.value.lastChecked,
                     interruption = when {
                         complete -> null
                         retained.status == "paused" -> UpdateInterruption.PAUSED
-                        retained.status == "failed" || retained.status == "completed" -> UpdateInterruption.FAILED
+                        retained.status == "failed" || retained.status == "completed" && !needsIncrementalPlan -> UpdateInterruption.FAILED
                         else -> null
                     })
                 job = null
-                if (!complete && retained.status in setOf("queued", "running", "verifying")) download(retained.route)
-                else if (automatic && prefs.getLong("last_offered", 0L) > retained.release.versionCode) check(false)
+                val running = retained.status in setOf("queued", "running", "verifying")
+                when {
+                    needsIncrementalPlan && automatic && running -> resumeAfterCheck(retained.release, false)
+                    needsIncrementalPlan && automatic -> check(false)
+                    !complete && !needsIncrementalPlan && running -> download(retained.route)
+                    automatic && (prefs.getLong("last_offered", 0L) > retained.release.versionCode ||
+                        !complete && updateCheckDue(_state.value.lastChecked)) -> check(false)
+                }
             } else {
                 job = null
                 val offered = prefs.getLong("last_offered", 0L)
@@ -86,7 +98,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
     }
 
     actual fun onForeground() {
-        if (platformKind == PlatformKind.DESKTOP && started && automatic && retainedRoute == null &&
+        if (platformKind == PlatformKind.DESKTOP && started && automatic &&
             foregroundCheck.due(_state.value)) check(false)
     }
 
@@ -96,7 +108,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
     }
 
     actual fun check(manual: Boolean, onComplete: (() -> Unit)?) {
-        if ((!manual && !automatic) || job?.isActive == true) { onComplete?.invoke(); return }
+        if ((!manual && !automatic) || job?.isCompleted == false) { onComplete?.invoke(); return }
         if (platformKind == PlatformKind.IOS) {
             val channel = platformUpdateChannel(context)
             val opened = manual && channel != null && openPlatformUrl(context, channel)
@@ -120,7 +132,8 @@ actual class UpdateManager private constructor(private val context: PlatformCont
             val previousDelta = incrementalPlan
             val previousInstaller = before.release.takeIf { before.phase == UpdatePhase.READY && previousDelta == null }
             try {
-                val route = DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES)
+                val route = retainedRoute?.takeIf { needsIncrementalPlan }
+                    ?: DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES)
                 val client = NetworkClient(callTimeoutMillis = 20L * 60 * 1_000, route = route)
                 taskClient = client
                 activeClient = client
@@ -172,6 +185,9 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                             planNativeIncrementalUpdate(context, release, releaseMetadata, route)
                         } catch (cancelled: CancellationException) { throw cancelled
                         } catch (failure: DownloadRouteException) { throw failure
+                        } catch (failure: NativeTransferInterrupted) {
+                            if (samePackage && (needsIncrementalPlan || previousDelta != null)) throw failure
+                            null
                         } catch (_: Exception) { null }
                         if (delta == null && samePackage && before.phase == UpdatePhase.READY && previousDelta != null) {
                             // Metadata for the patch is temporarily unavailable. Keep the previous
@@ -185,7 +201,9 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                                 downloaded = delta?.verifiedBytes ?: 0L, total = delta?.bytes ?: release.bytes,
                                 message = when {
                                     ready -> "增量文件已核对，可继续安装"
-                                    stopped != null -> before.message
+                                    needsIncrementalPlan && samePackage && delta == null -> "此版本需下载完整安装包，点按下载继续"
+                                    stopped == UpdateInterruption.PAUSED -> "更新下载已暂停，继续时将复用已核对的文件"
+                                    stopped == UpdateInterruption.FAILED -> "上次下载未完成，点按重试"
                                     delta != null && delta.verifiedBytes > 0L -> "可复用已核对的文件，只下载剩余部分"
                                     delta != null -> "发现新版本 ${release.versionName} · 跨版本增量（只下载变动文件）"
                                     else -> "发现新版本 ${release.versionName}"
@@ -195,6 +213,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                 }
                 prefs.edit().putLong("last_check", now).putLong("last_offered", release.versionCode).apply()
                 if (!samePackage) retainedRoute = null
+                needsIncrementalPlan = false
                 _state.value = next
             } catch (cancelled: CancellationException) { throw cancelled
             } catch (failure: Exception) {
@@ -249,46 +268,77 @@ actual class UpdateManager private constructor(private val context: PlatformCont
     }
 
     actual fun download() {
+        if (needsIncrementalPlan) {
+            val release = _state.value.release ?: return
+            if (job?.isActive != true && _state.value.phase == UpdatePhase.AVAILABLE) resumeAfterCheck(release, true)
+            return
+        }
         val route = try { retainedRoute ?: DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES) }
         catch (failure: DownloadRouteException) { fail(failure.message ?: "下载线路不可用"); return }
         download(route)
     }
 
+    private fun resumeAfterCheck(expected: AppRelease, manual: Boolean) {
+        check(manual = manual) {
+            // Run after the check job releases ownership. Do not convert consent
+            // for a small patch to consent for a full installer or another tag.
+            scope.launch {
+                val offer = _state.value
+                val route = retainedRoute ?: return@launch
+                val fresh = offer.release ?: return@launch
+                if ((manual || automatic) && !needsIncrementalPlan && incrementalPlan != null &&
+                    offer.phase == UpdatePhase.AVAILABLE && fresh.sha256 == expected.sha256 &&
+                    fresh.versionCode == expected.versionCode && fresh.url == expected.url && fresh.bytes == expected.bytes)
+                    download(route)
+            }
+        }
+    }
+
     private fun download(route: DownloadRouteSnapshot) {
         val release = _state.value.release ?: return
-        if (job?.isActive == true || _state.value.phase != UpdatePhase.AVAILABLE) return
+        if (job?.isCompleted == false || _state.value.phase != UpdatePhase.AVAILABLE) return
         if (platformKind == PlatformKind.IOS) { install(context); return }
         val delta = incrementalPlan
         if (delta != null) {
             _state.value = _state.value.copy(phase = UpdatePhase.DOWNLOADING, downloaded = delta.verifiedBytes,
                 interruption = null, total = delta.bytes, message = "正在下载变动文件…")
-            job = scope.launch {
+            job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
+                    withContext(Dispatchers.IO) { writeCheckpoint(release, route, "running", delta.bytes) }
+                    retainedRoute = route
                     downloadNativeIncrementalUpdate(context, delta, route) { received, total ->
                         _state.value = _state.value.copy(downloaded = received, total = total)
                     }
+                    withContext(Dispatchers.IO) { writeCheckpoint(release, route, "completed", delta.bytes) }
                     _state.value = _state.value.copy(phase = UpdatePhase.READY, downloaded = delta.bytes,
                         total = delta.bytes, message = "增量更新已就绪")
-                } catch (cancelled: CancellationException) {
-                    _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, interruption = UpdateInterruption.PAUSED,
-                        message = "已暂停，继续时会核对并复用完整文件")
-                    throw cancelled
-                } catch (failure: DownloadRouteException) {
-                    _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, interruption = UpdateInterruption.FAILED,
-                        message = failure.message ?: "下载线路不可用")
-                } catch (_: Exception) {
-                    incrementalPlan = null
-                    _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, total = release.bytes,
-                        message = "增量更新不可用，正在改用完整安装包…")
-                    job = null
-                    download(route)
+                } catch (failure: Exception) {
+                    // Native I/O can fail concurrently with cancellation. Preserve a
+                    // user's pause even when the driver reports an ordinary exception.
+                    val paused = failure is CancellationException || !currentCoroutineContext().isActive
+                    val keepPlan = paused || failure is DownloadRouteException || failure is NativeTransferInterrupted
+                    saveInterruption(release, route, paused, if (keepPlan) delta.bytes else 0L)
+                    when {
+                        paused -> {
+                            _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, interruption = UpdateInterruption.PAUSED,
+                                message = "已暂停，继续时会核对并复用完整文件")
+                            if (failure is CancellationException) throw failure
+                        }
+                        keepPlan -> fail(failure.message ?: "增量传输中断，请重试")
+                        else -> {
+                            incrementalPlan = null
+                            _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE,
+                                downloaded = 0L, total = release.bytes, interruption = null,
+                                message = "增量更新不可用，点按下载完整安装包")
+                        }
+                    }
                 }
             }
             return
         }
         _state.value = _state.value.copy(phase = UpdatePhase.DOWNLOADING, downloaded = 0,
             interruption = null, total = release.bytes, message = "正在下载安装包…")
-        job = scope.launch {
+        job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var taskClient: NetworkClient? = null
             val suffix = releaseAssetSuffixes().firstOrNull { release.url.substringBefore('?').endsWith(it, true) }
                 ?: return@launch fail("安装包类型与当前系统不匹配")
@@ -299,7 +349,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                 taskClient = client
                 activeClient = client
                 withContext(Dispatchers.IO) {
-                    check(root.isDirectory || root.mkdirs()) { "无法创建更新目录" }
+                    kotlin.check(root.isDirectory || root.mkdirs()) { "无法创建更新目录" }
                     writeCheckpoint(release, route, "running")
                     retainedRoute = route
                     if (target.isFile && target.length() == release.bytes && sha256File(target.path) == release.sha256) {
@@ -320,23 +370,19 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                     require(incoming.length() == release.bytes && sha256File(incoming.path) == release.sha256) {
                         "安装包校验不一致，请重新下载"
                     }
-                    check(incoming.renameTo(target)) { "无法保存安装包" }
+                    kotlin.check(incoming.renameTo(target)) { "无法保存安装包" }
                     writeCheckpoint(release, route, "completed")
                 }
                 _state.value = _state.value.copy(phase = UpdatePhase.READY, downloaded = release.bytes,
                     total = release.bytes, message = "安装包已下载")
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { writeCheckpoint(release, route, "paused") }.onFailure { checkpoint.delete() }
-                }
-                _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, interruption = UpdateInterruption.PAUSED,
-                    message = "下载已暂停，继续时会重新下载未完成文件")
-                throw cancelled
             } catch (failure: Exception) {
-                withContext(Dispatchers.IO) {
-                    runCatching { writeCheckpoint(release, route, "failed") }.onFailure { checkpoint.delete() }
-                }
-                fail((failure.message ?: "下载失败") + "；下载计划已保留，重试将重新下载未完成文件")
+                val paused = failure is CancellationException || !currentCoroutineContext().isActive
+                saveInterruption(release, route, paused, 0L)
+                if (paused) {
+                    _state.value = _state.value.copy(phase = UpdatePhase.AVAILABLE, interruption = UpdateInterruption.PAUSED,
+                        message = "下载已暂停，继续时会重新下载未完成文件")
+                    if (failure is CancellationException) throw failure
+                } else fail((failure.message ?: "下载失败") + "，重试将重新下载未完成文件")
             } finally {
                 if (activeClient === taskClient) activeClient = null
                 taskClient?.close()
@@ -345,7 +391,19 @@ actual class UpdateManager private constructor(private val context: PlatformCont
     }
 
     actual fun cancelDownload() {
-        if (_state.value.phase in setOf(UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING)) { job?.cancel(); activeClient?.cancelAll() }
+        if (_state.value.phase == UpdatePhase.DOWNLOADING) { job?.cancel(); activeClient?.cancelAll() }
+    }
+
+    // Avoid dispatching back to a cancelled caller until the pause receipt is
+    // durable. The caller can then publish a non-busy state on Main.
+    private suspend fun saveInterruption(release: AppRelease, route: DownloadRouteSnapshot,
+                                         paused: Boolean, deltaBytes: Long) {
+        withContext(NonCancellable) {
+            withContext(Dispatchers.IO) {
+                runCatching { writeCheckpoint(release, route, if (paused) "paused" else "failed", deltaBytes) }
+                    .onFailure { checkpoint.delete() }
+            }
+        }
     }
 
     actual fun install(context: PlatformContext) {
@@ -380,12 +438,14 @@ actual class UpdateManager private constructor(private val context: PlatformCont
         }
     }
 
-    private data class RetainedUpdate(val release: AppRelease, val route: DownloadRouteSnapshot, val status: String)
+    private data class RetainedUpdate(val release: AppRelease, val route: DownloadRouteSnapshot,
+                                      val status: String, val deltaBytes: Long)
 
-    private fun writeCheckpoint(release: AppRelease, route: DownloadRouteSnapshot, status: String) {
-        check(checkpoint.parentFile?.let { it.isDirectory || it.mkdirs() } == true)
+    private fun writeCheckpoint(release: AppRelease, route: DownloadRouteSnapshot, status: String, deltaBytes: Long = 0L) {
+        kotlin.check(checkpoint.parentFile?.let { it.isDirectory || it.mkdirs() } == true)
         val proxy = route.proxy
         val json = JSONObject().put("schema", 1).put("status", status)
+            .put("deltaBytes", deltaBytes)
             .put("code", release.versionCode).put("version", release.versionName).put("notes", release.notes.take(6000))
             .put("url", release.url).put("sha256", release.sha256).put("bytes", release.bytes)
             .put("sourceCommit", release.sourceCommit).put("route", route.mode.name)
@@ -410,7 +470,11 @@ actual class UpdateManager private constructor(private val context: PlatformCont
         val bytes = json.getLong("bytes")
         require(hash.matches(Regex("[a-f0-9]{64}")) && bytes in 1..MAX_INSTALLER_BYTES)
         val url = checkedUrl(json.getString("url"))
-        require(releaseAssetSuffixes().any { url.substringBefore('?').endsWith(it, true) })
+        require(version.matches(Regex("[0-9]+[.][0-9]+[.][0-9]+")) && releaseAssetSuffixes().any {
+            url == "https://github.com/$REPOSITORY/releases/download/v$version/MangaFlow-$version$it"
+        })
+        val deltaBytes = json.optLong("deltaBytes", 0L)
+        require(deltaBytes in 0L until bytes)
         val proxy = json.optJSONObject("proxy")?.let {
             DownloadProxyEndpoint(it.getString("host"), it.getInt("port"), DownloadProxyType.valueOf(it.getString("type")))
         }
@@ -418,7 +482,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
         val status = json.getString("status")
         require(status in setOf("queued", "running", "verifying", "paused", "failed", "completed"))
         return RetainedUpdate(AppRelease(code, version, json.optString("notes"), url, hash, bytes, 0,
-            json.optString("sourceCommit")), route, status)
+            json.optString("sourceCommit")), route, status, deltaBytes)
     }
 
     private fun fail(message: String) {

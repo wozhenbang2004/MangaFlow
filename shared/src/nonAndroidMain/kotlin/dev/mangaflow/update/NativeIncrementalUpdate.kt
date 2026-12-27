@@ -6,6 +6,9 @@ import dev.mangaflow.net.DownloadRouteSnapshot
 /** A verified plan for the latest file set, independent of how many releases were skipped. */
 internal interface NativeIncrementalFiles
 
+/** Retrying the same plan can reuse already verified files. */
+internal class NativeTransferInterrupted(message: String, cause: Throwable? = null) : Exception(message, cause)
+
 internal class NativeIncrementalPlan(
     val files: NativeIncrementalFiles, val bytes: Long, val verifiedBytes: Long,
 )

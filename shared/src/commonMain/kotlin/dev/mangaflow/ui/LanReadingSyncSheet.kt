@@ -23,6 +23,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -35,6 +37,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.sync.LanBackgroundReceiveSetting
+import dev.mangaflow.sync.LanReadingConflict
 import dev.mangaflow.sync.LanReadingDirection
 import dev.mangaflow.sync.LanReadingInvitation
 import dev.mangaflow.sync.LanReadingSyncController
@@ -132,7 +135,12 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
     }
     var inspecting by remember { mutableStateOf<String?>(null) }
     var removing by remember(inspecting) { mutableStateOf(false) }
-    var expanded by remember { mutableStateOf<String?>(null) }
+    // Keep the draft above lazy item disposal. Leaving the review tab discards it.
+    var expanded by remember(reviewing) { mutableStateOf<String?>(null) }
+    var draft by remember(expanded) { mutableStateOf<LanReviewDraft?>(null) }
+    LaunchedEffect(state.conflicts, expanded) {
+        if (expanded != null && state.conflicts.none { it.key == expanded }) expanded = null
+    }
     val paired = state.devices.filter { it.trusted }
     val attempt = state.inviteAttempt
     val canInvite = state.enabled && state.active && state.foreground && !state.busy &&
@@ -166,6 +174,18 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                     modifier = Modifier.widthIn(max = 340.dp).fillMaxWidth())
                 else MotionTabs(tab, tabs, onSelect = select, modifier = Modifier.fillMaxWidth(),
                     controlHeight = 44.dp, fullWidthIndicator = true, treatment = MotionTabTreatment.Soft)
+            }
+            // Also reachable after a peer has resolved the last remaining conflict.
+            state.conflictNotice?.let { notice ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(notice, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurface,
+                        maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    MotionIconButton(onClick = { controller.dismissConflictNotice(notice) },
+                        tooltip = "关闭提示", modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Outlined.Close, "关闭提示", Modifier.size(16.dp))
+                    }
+                }
             }
             AccountReviewList(Modifier.fillMaxWidth().weight(1f, fill = false),
                 state = if (reviewing) conflictsList else list, verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -285,37 +305,101 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                 }
                 if (reviewing) item(key = "conflicts-title") {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("按记录时间暂选，删除优先。点选版本后才确认，章节位置和续读位置分别处理。",
+                        Text("先选版本，再确认。暂用版本按时间选取，删除优先。",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                        Text("继续阅读会更新当前版本，其他候选仍保留。时间按本机时区显示。",
+                        Text("章节位置和续读位置分别处理。时间按本机时区显示。",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                 }
                 if (reviewing) items(state.conflicts, key = { "conflict:${it.key}" }) { conflict ->
-                    Column(Modifier.fillMaxWidth().accountReviewRow(expanded == conflict.key), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(conflict.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2,
+                    val open = expanded == conflict.key
+                    val saving = state.resolvingKey == conflict.key
+                    Column(Modifier.fillMaxWidth().accountReviewRow(open), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(conflict.title, style = MaterialTheme.typography.bodyMedium, maxLines = if (open) Int.MAX_VALUE else 2,
                             overflow = TextOverflow.Ellipsis)
-                        MotionTextButton(onClick = { expanded = if (expanded == conflict.key) null else conflict.key },
-                            modifier = Modifier.heightIn(min = 44.dp)) {
-                            Text("${conflict.kind} · ${if (expanded == conflict.key) "收起候选" else "查看并确认版本"}", fontSize = 12.sp)
-                        }
-                        if (expanded == conflict.key) conflict.choices.forEach { choice ->
-                            MotionTextButton(onClick = { controller.chooseConflict(conflict.key, choice.id) },
-                                colors = if (choice.selected) ButtonDefaults.textButtonColors(
-                                    containerColor = colors.surface, contentColor = colors.onSurface)
-                                    else ButtonDefaults.textButtonColors(),
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                                    .semantics { selected = choice.selected }) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(choice.device + if (choice.selected) " · 当前采用，待确认" else " · 确认此版本", fontSize = 12.sp)
-                                    Text(choice.position, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                                    Text(choice.details, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                                }
-                                if (choice.selected) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp))
+                        MotionTextButton(onClick = { expanded = if (open) null else conflict.key },
+                            enabled = state.resolvingKey == null, modifier = Modifier.heightIn(min = 44.dp)) {
+                            val action = when {
+                                saving -> "正在确认…"
+                                open -> "收起版本"
+                                else -> "查看 ${conflict.choices.size} 个版本"
                             }
+                            Text("${conflict.kind} · $action", fontSize = 12.sp)
                         }
+                        if (open) LanConflictReview(conflict, draft, saving, state.conflictNotice == null,
+                            onSelect = { selection ->
+                                state.conflictNotice?.let(controller::dismissConflictNotice)
+                                draft = selection
+                            },
+                            onConfirm = { selection ->
+                                if (expanded == conflict.key && draft == selection) controller.chooseConflict(conflict, selection.id)
+                            }
+                        )
                     }
                 }
+            }
+        }
+    }
+}
+
+private data class LanReviewDraft(val id: String, val reviewed: Set<String>)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LanConflictReview(
+    conflict: LanReadingConflict, draft: LanReviewDraft?, saving: Boolean, showRefreshHint: Boolean,
+    onSelect: (LanReviewDraft?) -> Unit, onConfirm: (LanReviewDraft) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val reviewed = draft?.takeIf { it.reviewed == conflict.versionIds }
+    if (draft != null && reviewed == null && showRefreshHint) {
+        Text("候选已更新，请重新选择。", Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodySmall, color = colors.primary)
+    }
+    conflict.choices.forEach { choice ->
+        key(choice.id, conflict.versionIds) {
+            val picked = reviewed?.id == choice.id
+            MotionTextButton(
+                onClick = { onSelect(if (picked) null else LanReviewDraft(choice.id, conflict.versionIds)) },
+                enabled = !saving,
+                colors = if (picked) ButtonDefaults.textButtonColors(
+                    containerColor = colors.secondaryContainer, contentColor = colors.onSecondaryContainer)
+                    else ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).semantics { selected = picked },
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(choice.device + if (choice.temporary) " · 当前暂用" else "",
+                        style = MaterialTheme.typography.labelMedium)
+                    Text(choice.position, style = MaterialTheme.typography.bodyMedium,
+                        color = if (choice.deleted) colors.error else if (picked) colors.onSecondaryContainer else colors.onSurface)
+                    Text(choice.details, style = MaterialTheme.typography.bodySmall,
+                        color = if (picked) colors.onSecondaryContainer else colors.onSurfaceVariant)
+                }
+                if (picked) Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
+            }
+        }
+    }
+    if (reviewed == null) return
+    val chosen = conflict.choices.firstOrNull { it.id == reviewed.id } ?: return
+    val summary = if (chosen.deleted) "将沿用「${chosen.device}」的删除操作，清除这条${conflict.kind}记录。"
+        else "将采用「${chosen.device}」的${conflict.kind} · ${chosen.position}"
+    Text(summary, Modifier.fillMaxWidth().padding(horizontal = 10.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodySmall, color = if (chosen.deleted) colors.error else colors.onSurfaceVariant)
+    // A pointer/key press started on the previous choice must never confirm its replacement.
+    key(reviewed) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            MotionTextButton(onClick = { onSelect(null) }, enabled = !saving, modifier = Modifier.heightIn(min = 44.dp)) {
+                Text("取消选择")
+            }
+            MotionButton(onClick = { onConfirm(reviewed) }, enabled = !saving, modifier = Modifier.heightIn(min = 44.dp),
+                colors = if (chosen.deleted) ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError)
+                    else ButtonDefaults.buttonColors()) {
+                Text(when {
+                    saving -> "正在确认…"
+                    chosen.deleted -> "确认删除记录"
+                    else -> "确认采用"
+                })
             }
         }
     }

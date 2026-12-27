@@ -16,6 +16,7 @@ import org.update4j.UpdateOptions
 import org.update4j.service.UpdateHandler
 import java.io.File
 import java.io.InputStream
+import java.io.IOException
 import java.io.FilterInputStream
 import java.io.StringReader
 import java.net.HttpURLConnection
@@ -178,7 +179,16 @@ internal actual suspend fun downloadNativeIncrementalUpdate(
                 Files.copy(path, destination, StandardCopyOption.REPLACE_EXISTING)
             }
         }))
-        result.exception?.let { throw it }
+        result.exception?.let { failure ->
+            cancellation.ensureActive()
+            // The update library may wrap network and disk errors. Neither is
+            // grounds for starting a much larger installer over the same route.
+            val causes = generateSequence<Throwable>(failure) { it.cause }.take(8).toList()
+            causes.filterIsInstance<NativeTransferInterrupted>().firstOrNull()?.let { throw it }
+            if (causes.any { it is IOException })
+                throw NativeTransferInterrupted("增量传输中断，请检查网络和存储空间，已核对的文件可复用", failure)
+            throw failure
+        }
     }
     state.changed.forEach { entry ->
         cancellation.ensureActive()
@@ -309,20 +319,32 @@ private fun readOfficial(url: String, expectedBytes: Long, route: DownloadRouteS
 private fun officialConnection(initial: String, route: DownloadRouteSnapshot): HttpURLConnection {
     var url = URI(initial)
     repeat(6) {
-        require(url.scheme == "https" && url.host in setOf("github.com", "release-assets.githubusercontent.com",
+        require(url.scheme == "https" && url.userInfo == null && url.port in setOf(-1, 443) && url.fragment == null &&
+            url.host in setOf("github.com", "release-assets.githubusercontent.com",
             "objects.githubusercontent.com", "github-releases.githubusercontent.com")) { "增量下载地址无效" }
         val connection = route.openDownloadConnection(url.toURL())
         connection.instanceFollowRedirects = false
         connection.connectTimeout = 20_000
         connection.readTimeout = 30_000
         connection.setRequestProperty("User-Agent", "MangaFlow")
-        if (connection.responseCode in setOf(301, 302, 303, 307, 308)) {
-            val next = connection.getHeaderField("Location") ?: error("增量下载重定向无效")
-            connection.disconnect()
-            url = url.resolve(next)
-        } else {
-            require(connection.responseCode == 200) { "增量下载失败（HTTP " + connection.responseCode + "）" }
-            return connection
+        var handedOff = false
+        try {
+            when (val code = connection.responseCode) {
+                200 -> {
+                    handedOff = true
+                    return connection
+                }
+                301, 302, 303, 307, 308 -> {
+                    val next = connection.getHeaderField("Location") ?: error("增量下载重定向无效")
+                    url = url.resolve(next)
+                }
+                404, 410 -> error("增量文件已不可用（HTTP $code）")
+                else -> throw NativeTransferInterrupted("增量服务暂不可用（HTTP $code），已核对的文件可复用")
+            }
+        } catch (failure: IOException) {
+            throw NativeTransferInterrupted("增量连接中断，请检查网络后重试", failure)
+        } finally {
+            if (!handedOff) connection.disconnect()
         }
     }
     error("增量下载重定向过多")

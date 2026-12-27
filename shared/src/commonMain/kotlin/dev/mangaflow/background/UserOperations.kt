@@ -11,6 +11,7 @@ import dev.mangaflow.storage.BodySourceRegistry
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStore
 import dev.mangaflow.storage.LibraryBackupInfo
+import dev.mangaflow.storage.ReadingBackupPart
 import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.WebDavBackupStore
 import dev.mangaflow.storage.StoredCacheItem
@@ -133,14 +134,18 @@ internal fun ApplicationOperations.inspectReadingBackup(
 }
 
 internal fun ApplicationOperations.restoreReadingBackup(
-    library: LibraryStore, payload: String,
-): ApplicationOperationHandle<LibraryBackupInfo> = submit(UserOperationKeys.BACKUP,
-    ApplicationOperationKind.BACKUP_RESTORE, "恢复阅读记录") { library.restoreBackup(payload) }
+    library: LibraryStore, payload: String, selected: Set<ReadingBackupPart>,
+): ApplicationOperationHandle<String> {
+    val accepted = selected.toSet()
+    return submit(UserOperationKeys.BACKUP, ApplicationOperationKind.BACKUP_RESTORE,
+        "恢复阅读记录") { library.restoreBackup(payload, accepted) }
+}
 
 /** Configuration and route intent are fixed for this explicit operation, never silently replayed. */
 internal fun ApplicationOperations.webDav(
     library: LibraryStore, store: WebDavBackupStore,
     action: String, draft: WebDavOperationDraft?, route: DownloadRouteSnapshot,
+    replaceRemote: Boolean = false,
 ): ApplicationOperationHandle<InspectedReadingBackup?> {
     val kind = when (action) {
         "upload" -> ApplicationOperationKind.WEBDAV_UPLOAD
@@ -159,7 +164,7 @@ internal fun ApplicationOperations.webDav(
         if (action == "save") return@submit null
         val snapshot = store.captureTransfer(route)
         when (action) {
-            "upload" -> { store.upload(library.exportBackup(), snapshot); null }
+            "upload" -> { store.upload(library.exportBackup(), snapshot, replaceRemote); null }
             "download" -> store.download(snapshot).let { payload ->
                 InspectedReadingBackup(payload, library.inspectBackup(payload))
             }
