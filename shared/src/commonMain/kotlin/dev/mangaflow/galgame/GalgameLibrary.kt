@@ -14,6 +14,9 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.randomUuid
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.wallTimeMillis
+import dev.mangaflow.storage.MAX_OBSERVED_DAYS
+import dev.mangaflow.storage.addObservedDuration
+import dev.mangaflow.storage.readObservedDays
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.readDocumentText
 import kotlinx.coroutines.CancellationException
@@ -115,7 +118,32 @@ internal data class GalGame(
     val manualPlaytimeMillis: Long = 0L,
     val requestMinutes: Int = 0,
     val requestToken: String? = null,
+    // Local observation only. Neither imported totals nor manual adjustments
+    // carry evidence of when a game was actually running.
+    val playDays: Map<String, Long> = emptyMap(),
+    val hostDayCounters: Map<String, Map<String, Long>> = emptyMap(),
 )
+
+/** Merge only the part of a cumulative sample accepted by the existing
+ * lifetime counter. A replayed or stale receipt cannot move time across dates. */
+private fun Map<String, Long>.withObservedPlay(
+    days: Map<String, Long>, credited: Long, counted: Map<String, Long> = emptyMap(),
+): Map<String, Long> {
+    if (credited <= 0L || days.isEmpty()) return this
+    val updated = toMutableMap()
+    var remaining = credited
+    for (date in days.keys.sortedDescending()) {
+        val increment = days.getValue(date) - (counted[date] ?: 0L)
+        if (increment <= 0L) continue
+        val previous = updated[date] ?: 0L
+        val applied = minOf(increment, remaining, Long.MAX_VALUE - previous)
+        updated[date] = previous + applied
+        remaining -= applied
+        if (remaining <= 0L) break
+    }
+    return if (updated.size <= MAX_OBSERVED_DAYS) updated
+        else updated.keys.sortedDescending().take(MAX_OBSERVED_DAYS).associateWith { updated.getValue(it) }
+}
 
 internal val GalGame.manualRequestRunner: GalRunner?
     get() = if (lastRequestAt <= lastOpenedAt || lastRequestAt <= 0L) null else when (requestedRunner) {
@@ -123,6 +151,21 @@ internal val GalGame.manualRequestRunner: GalRunner?
         GalRunner.WINDOWS_JAPANESE -> requestedRunner
         else -> null
     }
+
+// Session and backup counters advance independently. Only a concurrent change
+// to fields owned by the open editor invalidates its baseline.
+internal fun GalGame.sameEditorFields(other: GalGame): Boolean =
+    sameLaunchSettings(other) && addedAt == other.addedAt && hidden == other.hidden &&
+        title == other.title && cover == other.cover && artwork == other.artwork && synopsis == other.synopsis &&
+        aliases == other.aliases && vndbId == other.vndbId && bangumiId == other.bangumiId &&
+        onlineSource == other.onlineSource && onlinePage == other.onlinePage && browserPlayable == other.browserPlayable &&
+        lockedMetadata == other.lockedMetadata && catalogReference == other.catalogReference
+
+internal fun GalGame.sameRecordFields(other: GalGame): Boolean =
+    id == other.id && addedAt == other.addedAt && playStatus == other.playStatus && customTags == other.customTags &&
+        notes == other.notes && personalScore == other.personalScore && hidden == other.hidden && lockedMetadata == other.lockedMetadata
+
+internal class GalLibraryConflict(message: String) : IllegalStateException(message)
 
 internal data class GalManualAdjustment(val original: GalGame, val minutes: Int)
 
@@ -380,6 +423,9 @@ internal fun encodeGalGame(game: GalGame): JSONObject = JSONObject()
     .put("lastRequestAt", game.lastRequestAt).put("requestedRunner", game.requestedRunner?.name)
     .apply {
         if (game.manualPlaytimeMillis > 0) put("manualPlaytime", game.manualPlaytimeMillis)
+        if (game.playDays.isNotEmpty()) put("playDays", JSONObject(game.playDays))
+        if (game.hostDayCounters.isNotEmpty()) put("hostDayCounters",
+            JSONObject(game.hostDayCounters.mapValues { (_, days) -> JSONObject(days) }))
         if (game.requestMinutes > 0) put("requestMinutes", game.requestMinutes)
         if (game.requestToken != null) put("requestToken", game.requestToken)
     }
@@ -403,6 +449,8 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
     onlineSource = GalSource.entries.firstOrNull { it.name == entry.optString("onlineSource") },
     onlinePage = entry.optString("onlinePage", null), browserPlayable = entry.optBoolean("browserPlayable"),
     playtimeMillis = entry.optLong("playtime").coerceAtLeast(0),
+    playDays = readObservedDays(entry.optJSONObject("playDays"),
+        entry.optLong("playtime").coerceAtLeast(0L) - entry.manualTime()),
     saveFolderUri = entry.optString("saveFolder", null),
     localeLauncherUri = entry.optString("localeLauncher", null),
     vndbId = normalizedGalVndbId(entry.optString("vndb", null)),
@@ -428,6 +476,12 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
     lastHostSession = entry.optString("lastHostSession", null), lastHostMillis = entry.optLong("lastHostMillis").coerceAtLeast(0),
     hostCounters = entry.optJSONObject("hostCounters")?.let { counters ->
         counters.keys().asSequence().filter { it.length in 1..80 }.associateWith { counters.optLong(it).coerceAtLeast(0) }
+    }.orEmpty(),
+    hostDayCounters = entry.optJSONObject("hostDayCounters")?.let { days ->
+        val totals = entry.optJSONObject("hostCounters")
+        days.keys().asSequence().filter { it.length in 1..80 }.associateWith { id ->
+            readObservedDays(days.optJSONObject(id), totals?.optLong(id) ?: 0L)
+        }.filterValues { it.isNotEmpty() }
     }.orEmpty(),
     lockedMetadata = entry.galLabels("lockedMetadata").let { names -> GalMetadataField.entries.filter { it.name in names }.toSet() },
     preferEmbeddedWindow = entry.optBoolean("preferEmbeddedWindow", true),
@@ -458,6 +512,7 @@ private fun GalGame.portableGame(): GalGame {
         saveFolderUri = null, localeLauncherUri = null, androidPackageName = null, androidSigningKey = null, pspDocumentUri = null,
         kirikiriWebCompatible = null, androidEdition = null, androidVersionCode = null,
         lastHostSession = null, lastHostMillis = 0, hostCounters = emptyMap(), lastRequestAt = 0, requestedRunner = null,
+        playDays = emptyMap(), hostDayCounters = emptyMap(),
         requestToken = null, requestMinutes = 0,
         autoSnapshotOnExit = false,
         catalogReference = catalogReference?.takeIf { it.page.toHttpUrlOrNull()?.query == null },
@@ -526,17 +581,20 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 update.preferEmbeddedWindow == stored.preferEmbeddedWindow && update.steamId == stored.steamId &&
                 update.androidPackageName == stored.androidPackageName && update.pspDocumentUri == stored.pspDocumentUri)
 
-    suspend fun save(game: GalGame, expected: GalGame? = null, inserting: Boolean = false) = mutate { current ->
+    suspend fun save(game: GalGame, expected: GalGame? = null, inserting: Boolean = false,
+        inspected: Boolean = false) = mutate { current ->
         val prior = current.firstOrNull { it.id == game.id }
-        check(!inserting || prior == null) { "游戏库已有此记录，请重新打开作品。" }
-        check(expected == null || prior?.sameLaunchSettings(expected) == true) {
-            "启动设置已变化，请重新打开作品。"
-        }
+        if (inserting && prior != null) throw GalLibraryConflict("游戏库已有此记录，请重新打开作品。")
+        if (expected != null && prior?.sameEditorFields(expected) != true)
+            throw GalLibraryConflict("作品资料或启动设置已变化，请重新打开作品。")
         check(prior?.sameFolderEntry(game) == true || game.folderConflict(current) == null) {
             "这个游戏入口已在库中，请从原记录编辑或改选其他入口。"
         }
         val packageName = galAndroidPackageName(game.androidPackageName)
+        val inspection = if (!inspected && prior != null && game.folderUri == prior.folderUri) prior else game
         val updated = game.copy(
+            engine = inspection.engine, androidEdition = inspection.androidEdition,
+            kirikiriWebCompatible = inspection.kirikiriWebCompatible,
             vndbId = normalizedGalVndbId(game.vndbId), aliases = normalizedGalAliases(game.aliases),
             androidPackageName = packageName,
             androidSigningKey = galAndroidSigningKey(game.androidSigningKey).takeIf { packageName != null },
@@ -550,6 +608,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             if (entry.id != game.id) entry else updated.copy(
                 lastOpenedAt = maxOf(game.lastOpenedAt, entry.lastOpenedAt),
                 playtimeMillis = entry.playtimeMillis,
+                playDays = entry.playDays, hostDayCounters = entry.hostDayCounters,
                 lastRequestAt = entry.lastRequestAt, requestedRunner = entry.requestedRunner,
                 manualPlaytimeMillis = entry.manualPlaytimeMillis, requestMinutes = entry.requestMinutes,
                 requestToken = entry.requestToken,
@@ -591,22 +650,31 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         private val byId = rows.associateBy(GalGame::id)
         private val byPage = rows.filter { it.onlinePage != null }.groupBy { it.onlinePage }
         private val byVndb = rows.filter { it.vndbId != null }.groupBy { it.vndbId }
+        private val byBangumi = rows.filter { (it.bangumiId ?: 0) > 0 }.groupBy { it.bangumiId }
 
         fun mayContain(game: GalOnlineGame): Boolean = game.stageId in byId || game.pageUrl in byPage ||
-            (game.vndbId != null && normalizedGalVndbId(game.vndbId) in byVndb)
+            (game.vndbId != null && normalizedGalVndbId(game.vndbId) in byVndb) ||
+            (game.bangumiId != null && game.bangumiId in byBangumi)
 
-        fun entry(game: GalOnlineGame): GalGame? {
-            val vndb = normalizedGalVndbId(game.vndbId)
-            return (listOfNotNull(byId[game.stageId]) + byPage[game.pageUrl].orEmpty() + byVndb[vndb].orEmpty())
+        private fun indexedMatches(game: GalOnlineGame): List<GalGame> =
+            (byVndb[normalizedGalVndbId(game.vndbId)].orEmpty() + byBangumi[game.bangumiId].orEmpty())
+                .distinctBy(GalGame::id)
+
+        fun entry(game: GalOnlineGame): GalGame? = existingEntry(game)?.takeUnless(GalGame::hidden)
+
+        /** Includes hidden records only to prevent accidental re-creation. */
+        fun existingEntry(game: GalOnlineGame): GalGame? {
+            return (listOfNotNull(byId[game.stageId]) + byPage[game.pageUrl].orEmpty() + indexedMatches(game))
                 .distinctBy(GalGame::id).findOnline(game)
         }
 
-        fun exactEditions(game: GalOnlineGame): List<GalGame> =
-            byPage[game.pageUrl].orEmpty().filter { it.isSameProviderWork(game) }
-
-        fun editions(game: GalOnlineGame): List<GalGame> {
-            val matching = byVndb[normalizedGalVndbId(game.vndbId)].orEmpty().filter { it.isSameVndbWork(game) }
-            return (exactEditions(game) + matching).distinctBy(GalGame::id)
+        // A secondary source may know only one ID. It cannot override a
+        // conflicting ID supplied by another source for the same catalogue card.
+        fun visibleEditions(origins: List<GalOnlineGame>): List<GalGame> = origins.flatMap { game ->
+            val exact = byPage[game.pageUrl].orEmpty().filter { it.isSameProviderWork(game) }
+            exact + indexedMatches(game).matchingCatalogEditions(game)
+        }.distinctBy(GalGame::id).filter { entry ->
+            !entry.hidden && origins.none { entry.hasOnlineIdConflict(it) }
         }
     }
 
@@ -617,6 +685,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             // another build or add a replacement if the selected record changed meanwhile.
             val matched = current.findOnline(online)
             val existing = if (expected == null) matched else current.firstOrNull { it.id == expected.id }
+            existing.requireVisibleOnlineRecord()
             check(existing == expected) { "游戏库记录已变化，请重新选择版本后再更换图片。" }
             val base = when {
                 existing == null -> online.newOnlineEntry(current)
@@ -632,18 +701,33 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
-    suspend fun addOnline(game: GalOnlineGame, favorite: Boolean = false) = mutate { current ->
+    suspend fun addOnline(game: GalOnlineGame, favorite: Boolean = false,
+        origins: List<GalOnlineGame> = emptyList()) = mutate { current ->
         val existing = current.findOnline(game)
+        existing.requireVisibleOnlineRecord()
+        if (favorite) {
+            val lookup = DiscoveryLookup(current)
+            if (existing != null || origins.any { lookup.existingEntry(it) != null } ||
+                lookup.visibleEditions(origins).isNotEmpty())
+                throw GalLibraryConflict("游戏库已变化，请重新选择收藏版本。")
+        }
         if (existing == null) current + game.newOnlineEntry(current).copy(favorite = favorite)
         else current.map { entry ->
             if (entry.id != existing.id) entry else entry.withOnlineDetails(game).copy(favorite = entry.favorite || favorite)
         }
     }
 
-    private fun List<GalGame>.findOnline(game: GalOnlineGame): GalGame? =
+    private fun GalGame?.requireVisibleOnlineRecord() {
+        if (this?.hidden == true) throw GalLibraryConflict("请先在游戏库中确认作品的可见性。")
+    }
+
+    private fun List<GalGame>.findOnline(game: GalOnlineGame): GalGame? {
         firstOrNull { it.id == game.stageId && it.onlineSource == game.source && !it.hasOnlineIdConflict(game) }
-            ?: filter { it.isSameProviderWork(game) }.singleOrNull()
-            ?: filter { it.isSameVndbWork(game) }.singleOrNull()
+            ?.let { return it }
+        val exact = filter { it.isSameProviderWork(game) }
+        if (exact.isNotEmpty()) return exact.singleOrNull()
+        return matchingCatalogEditions(game).singleOrNull()
+    }
 
     private fun GalGame.isSameProviderWork(game: GalOnlineGame): Boolean =
         onlineSource == game.source && onlinePage == game.pageUrl && !hasOnlineIdConflict(game)
@@ -654,8 +738,22 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             (bangumiId != null && game.bangumiId != null && bangumiId != game.bangumiId)
     }
 
-    private fun GalGame.isSameVndbWork(game: GalOnlineGame): Boolean =
-        vndbId != null && vndbId == normalizedGalVndbId(game.vndbId) && !hasOnlineIdConflict(game)
+    private fun GalGame.isSameCatalogWork(game: GalOnlineGame): Boolean =
+        ((vndbId != null && vndbId == normalizedGalVndbId(game.vndbId)) ||
+            (bangumiId != null && bangumiId > 0 && bangumiId == game.bangumiId)) && !hasOnlineIdConflict(game)
+
+    // A single subject can have several local builds. If the other catalogue
+    // disagrees across those builds, rely only on exact provider pages until
+    // the incoming work supplies both identifiers. Titles never link entries.
+    private fun List<GalGame>.matchingCatalogEditions(game: GalOnlineGame): List<GalGame> {
+        val matches = filter { it.isSameCatalogWork(game) }
+        if (matches.size < 2) return matches
+        if (normalizedGalVndbId(game.vndbId) == null && matches.mapNotNull(GalGame::vndbId).distinct().size > 1)
+            return emptyList()
+        if (game.bangumiId == null && matches.mapNotNull(GalGame::bangumiId).distinct().size > 1)
+            return emptyList()
+        return matches
+    }
 
     private fun GalGame.withOnlineDetails(game: GalOnlineGame): GalGame {
         val online = game.asGame()
@@ -686,12 +784,14 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         mutate { current ->
             val folderKey = folder.uri.galFolderKey()
             val alreadyInstalled = current.filter { it.folderUri?.galFolderKey() == folderKey }.findOnline(online)
+            alreadyInstalled.requireVisibleOnlineRecord()
             if (alreadyInstalled != null) {
                 registered = alreadyInstalled.withOnlineDetails(online).withGalFolder(folder)
                 check(canChangeLaunchTarget(alreadyInstalled, registered)) { "请先退出游戏并等待存档处理完成。" }
                 return@mutate current.map { if (it.id == alreadyInstalled.id) registered else it }
             }
             val original = current.filterNot { it.hasLocalLaunchTarget }.findOnline(online)
+            original.requireVisibleOnlineRecord()
             val base = original?.withOnlineDetails(online) ?: online.newOnlineEntry(current)
             registered = base.withGalFolder(folder).copy(runner = runner)
             check(registered.folderConflict(current) == null) { "此入口已属于另一部作品，请在游戏库核对。" }
@@ -709,7 +809,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             val shortcut = packageMatches.firstOrNull { it.androidSigningKey == signingKey }
                 ?: packageMatches.singleOrNull()?.takeIf { it.androidSigningKey == null }
             if (shortcut != null) {
-                val canAddDetails = online != null && (shortcut.isSameProviderWork(online) || shortcut.isSameVndbWork(online) ||
+                if (online != null) shortcut.requireVisibleOnlineRecord()
+                val canAddDetails = online != null && (shortcut.isSameProviderWork(online) || shortcut.isSameCatalogWork(online) ||
                     (shortcut.onlinePage == null && shortcut.vndbId == null && shortcut.bangumiId == null))
                 val entry = if (canAddDetails && online != null) shortcut.withOnlineDetails(online) else shortcut
                 registered = entry.copy(androidSigningKey = signingKey, androidVersionCode =
@@ -717,6 +818,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 return@mutate current.map { if (it.id == shortcut.id) registered else it }
             }
             val original = online?.let { current.filterNot { it.hasLocalLaunchTarget }.findOnline(it) }
+            original.requireVisibleOnlineRecord()
             val base = when {
                 online == null -> newGame(app.title)
                 original == null -> online.newOnlineEntry(current)
@@ -729,10 +831,11 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         return registered
     }
 
-    suspend fun updatePlayRecord(id: String, status: GalPlayStatus, tags: List<String>, notes: String, score: Int?,
+    suspend fun updatePlayRecord(expected: GalGame, status: GalPlayStatus, tags: List<String>, notes: String, score: Int?,
         hidden: Boolean, locks: Set<GalMetadataField>, adjustment: GalManualAdjustment? = null) =
         mutate { current ->
-            check(current.any { it.id == id }) { "找不到此游戏。" }
+            val id = expected.id
+            check(current.any { it.sameRecordFields(expected) }) { "游玩记录已变化，请重新打开后再编辑。" }
             current.map { entry ->
                 if (entry.id != id) entry else entry.adjustRequestTime(adjustment).copy(
                     playStatus = status, customTags = normalizedGalTags(tags),
@@ -784,8 +887,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
-    suspend fun toggleFavorite(id: String) = mutate { current ->
-        current.map { if (it.id == id) it.copy(favorite = !it.favorite) else it }
+    suspend fun toggleFavorite(expected: GalGame, origins: List<GalOnlineGame>) = mutate { current ->
+        val target = current.firstOrNull { it.id == expected.id }
+        if (target == null || !target.sameEditorFields(expected) || target.favorite != expected.favorite ||
+            origins.isNotEmpty() && target !in DiscoveryLookup(current).visibleEditions(origins))
+            throw GalLibraryConflict("这个版本或收藏状态已变化，请重新选择。")
+        current.map { if (it.id == expected.id) it.copy(favorite = !it.favorite) else it }
     }
 
     suspend fun noteOpened(id: String) = mutate { current ->
@@ -827,20 +934,31 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             current.map { entry ->
                 if (entry.id != id) return@map entry
                 val counters = entry.hostCounters.filterKeys { it in pending }.toMutableMap()
+                val dayCounters = entry.hostDayCounters.filterKeys { it in pending }.toMutableMap()
                 var total = entry.playtimeMillis
+                var days = entry.playDays
                 for (receipt in samples) {
                     if (receipt.firstFrameAt == null) continue
                     val counted = counters[receipt.sessionId] ?:
                         (if (entry.lastHostSession == receipt.sessionId) entry.lastHostMillis else 0L)
                     val active = maxOf(counted, receipt.activeMillis)
-                    total += (active - counted).coerceAtMost(Long.MAX_VALUE - total)
+                    val credited = (active - counted).coerceAtMost(Long.MAX_VALUE - total)
+                    total += credited
+                    if (credited > 0L && receipt.playDays.isNotEmpty()) {
+                        val prior = dayCounters[receipt.sessionId]
+                        // Old cumulative counters without daily checkpoints do not
+                        // prove how much of a multi-day receipt was already included.
+                        if (counted == 0L || prior != null)
+                            days = days.withObservedPlay(receipt.playDays, credited, prior.orEmpty())
+                        dayCounters[receipt.sessionId] = receipt.playDays
+                    }
                     counters[receipt.sessionId] = active
                 }
                 // Counters are committed alongside the total before the receipt store is
                 // acknowledged. A cancelled acknowledgement can safely replay the batch.
                 entry.copy(lastOpenedAt = maxOf(entry.lastOpenedAt, checkNotNull(latest.firstFrameAt)),
                     lastHostSession = latest.sessionId, lastHostMillis = counters.getValue(latest.sessionId),
-                    hostCounters = counters, playtimeMillis = total)
+                    hostCounters = counters, playtimeMillis = total, playDays = days, hostDayCounters = dayCounters)
             }
         }
     }
@@ -885,7 +1003,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
-    private data class PlayDelta(val openedAt: Long, val millis: Long)
+    private data class PlayDelta(val openedAt: Long, val millis: Long, val days: Map<String, Long>)
     private data class LastPlay(val openedAt: Long, val duration: Long, val backedUp: Boolean)
     // Concurrent games finish independently. A later exit cannot clear a different edition's result.
     private val lastPlays = mutableStateMapOf<String, LastPlay>()
@@ -916,8 +1034,10 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 val pending = uncommitted.toMutableMap()
                 current.map { game ->
                     val delta = pending.remove(game.id) ?: return@map game
+                    val credited = delta.millis.coerceAtMost(Long.MAX_VALUE - game.playtimeMillis)
                     game.copy(lastOpenedAt = maxOf(game.lastOpenedAt, delta.openedAt),
-                        playtimeMillis = game.playtimeMillis + delta.millis.coerceAtMost(Long.MAX_VALUE - game.playtimeMillis))
+                        playtimeMillis = game.playtimeMillis + credited,
+                        playDays = game.playDays.withObservedPlay(delta.days, credited))
                 }.also { check(pending.isEmpty()) { "游戏记录已更改。" } }
             }
             uncommitted.clear()
@@ -936,8 +1056,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         if (increment < minimumAdvance) return@withLock
         val prior = uncommitted[id]
         val millis = prior?.millis ?: 0L
+        val credited = increment.coerceAtMost(Long.MAX_VALUE - millis)
+        // Desktop elapsed time spans the continuously running process and is
+        // capped by its exit callback. Retrying after midnight keeps the original dates.
+        val end = if (session.openedAt in 1L..(Long.MAX_VALUE - elapsed)) session.openedAt + elapsed else 0L
         uncommitted[id] = PlayDelta(maxOf(session.openedAt, prior?.openedAt ?: 0L),
-            millis + increment.coerceAtMost(Long.MAX_VALUE - millis))
+            millis + credited, addObservedDuration(prior?.days.orEmpty(), credited, end))
         session.sampledMillis = elapsed
         commitPlaytimes()
     }
@@ -1132,8 +1256,12 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
-    suspend fun remove(id: String) {
+    suspend fun remove(expected: GalGame) {
+        val id = expected.id
         mutate { current ->
+            val entry = current.firstOrNull { it.id == id }
+            if (entry == null || !entry.sameEditorFields(expected) || !entry.sameRecordFields(expected))
+                throw GalLibraryConflict("游戏库记录已变化，请重新打开作品后确认移除。")
             check(!isStarting(id) && id !in activeSessions && id != activeSaveGame && !hasLiveGalHost(id)) {
                 "请先退出游戏，等待存档处理完成。"
             }

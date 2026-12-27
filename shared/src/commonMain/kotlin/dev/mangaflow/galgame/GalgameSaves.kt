@@ -49,6 +49,8 @@ internal data class GalSaveBackup(
     val sourceTitle: String? = null,
     val payloadBytes: Long? = null,
     val addedAt: Long = createdAt,
+    // Local receipt only. Never carry this into ZIP exports or accept it from their manifests.
+    val cloudVersionKey: String? = null,
 )
 
 internal data class GalSaveInventory(val backups: List<GalSaveBackup>, val unreadable: Int)

@@ -240,8 +240,9 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                 observedThroughMillis <= cursor.savedThroughMillis) return@withLock
             val entry = before.entries[cursor.subjectId] ?: return@withLock
             val elapsed = observedThroughMillis - cursor.savedThroughMillis
-            val updated = entry.copy(visibleWatchMillis = entry.visibleWatchMillis +
-                minOf(elapsed, Long.MAX_VALUE - entry.visibleWatchMillis))
+            val increment = minOf(elapsed, Long.MAX_VALUE - entry.visibleWatchMillis)
+            val updated = entry.copy(visibleWatchMillis = entry.visibleWatchMillis + increment,
+                visibleWatchDays = dev.mangaflow.storage.addObservedDuration(entry.visibleWatchDays, increment))
             // Disk publication and cursor consumption must not separate on cancellation.
             withContext(NonCancellable) {
                 persist(before.copy(entries = before.entries + (cursor.subjectId to updated)))
@@ -312,6 +313,23 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
 
     suspend fun updateSettings(change: (AnimePlaybackSettings) -> AnimePlaybackSettings) =
         update { it.copy(settings = change(it.settings).validate()) }
+
+    suspend fun updateEpisodeSkips(subject: AnimeSubject?, epoch: Long, previous: AnimeEpisodeSkips?,
+        value: AnimeEpisodeSkips?, isCurrent: () -> Boolean) = update { before ->
+        check(isCurrent() && before.restoreEpoch == epoch && !before.readUnavailable) {
+            "播放或资料已变化，请重新打开片头与片尾设置。"
+        }
+        if (subject == null) {
+            check(previous == before.settings.defaultSkips && value != null) { "全局设置已变化，请重新确认。" }
+            before.copy(settings = before.settings.copy(skipOpeningSeconds = value.openingSeconds,
+                skipEndingSeconds = value.endingSeconds).validate())
+        } else {
+            val entry = before.entries[subject.id] ?: AnimeLibraryEntry(subject)
+            check(entry.episodeSkips == previous) { "本番的跳过设置已变化，请重新确认。" }
+            // Playback preferences must not move the work up the shelf or invalidate tracking reviews.
+            before.copy(entries = before.entries + (subject.id to entry.copy(episodeSkips = value)))
+        }
+    }
 
     suspend fun setDiscoveryColumns(columns: Int) = update {
         require(columns >= 0) { "列数不能小于零。" }
@@ -385,7 +403,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         val now = wallTimeMillis()
         val clearedAt = if (previousClear == Long.MAX_VALUE) now else maxOf(now, previousClear + 1L)
         before.copy(entries = if (removeEntry) before.entries - subjectId else before.entries +
-            (subjectId to entry.copy(resume = null, visibleWatchMillis = 0L, revision = entry.revision + 1, updatedAt = now)),
+            (subjectId to entry.copy(resume = null, visibleWatchMillis = 0L, visibleWatchDays = emptyMap(), revision = entry.revision + 1, updatedAt = now)),
             progress = before.progress.filterValues { it.subjectId != subjectId &&
                 !(it.subjectId.isBlank() && before.legacyProgressOwners[it.episodeId] == subjectId) },
             clearedEpisodes = before.clearedEpisodes.filterKeys { it.first != subjectId },
@@ -442,7 +460,8 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             // Position and viewing time belong to playback, not to the reviewed field/mapping edit.
             val restored = (undo.before ?: AnimeLibraryEntry(current.subject)).copy(
                 subject = current.subject, resume = current.resume, updatedAt = wallTimeMillis(),
-                revision = current.revision + 1L, visibleWatchMillis = current.visibleWatchMillis,
+                revision = current.revision + 1L, visibleWatchMillis = current.visibleWatchMillis, visibleWatchDays = current.visibleWatchDays,
+                episodeSkips = current.episodeSkips,
             )
             persist(before.copy(entries = before.entries + (undo.subjectId to restored),
                 bindings = before.bindings.filterNot { it.subjectId == undo.subjectId } + undo.bindings,
@@ -582,10 +601,14 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         .put("revision", entry.revision).put("folder", entry.folder).put("pinned", entry.pinned)
         .put("excludedSourceIds", JSONArray(entry.excludedSourceIds.sorted()))
         .put("preferredPlaybackSourceId", entry.preferredPlaybackSourceId.orEmpty())
+        .put("episodeSkips", entry.episodeSkips?.let {
+            JSONObject().put("opening", it.openingSeconds).put("ending", it.endingSeconds)
+        })
         .put("nativeMetadata", entry.nativeMetadata?.let(::encodeSubject))
         .put("metadataAutoMatchDisabled", entry.metadataAutoMatchDisabled)
         .put("catalogDetail", entry.catalogDetail?.let(AnimeDocumentCodec::detail))
         .put("visibleWatchMillis", entry.visibleWatchMillis.takeIf { it > 0L })
+        .put("visibleWatchDays", entry.visibleWatchDays.takeIf { it.isNotEmpty() }?.let { JSONObject(it) })
 
     private fun decodeEntry(json: JSONObject) = AnimeLibraryEntry(
         subject = decodeSubject(json.getJSONObject("subject")),
@@ -597,11 +620,13 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         folder = json.optString("folder"), pinned = json.optBoolean("pinned"),
         excludedSourceIds = json.optJSONArray("excludedSourceIds")?.let { strings(it).toSet() } ?: emptySet(),
         preferredPlaybackSourceId = json.optString("preferredPlaybackSourceId").takeIf { it.length in 1..256 },
+        episodeSkips = json.optJSONObject("episodeSkips")?.let { AnimeEpisodeSkips(it.getInt("opening"), it.getInt("ending")) },
         nativeMetadata = json.optJSONObject("nativeMetadata")?.let(::decodeSubject)
             ?.takeIf { it.canonicalBangumiId() != null },
         metadataAutoMatchDisabled = json.optBoolean("metadataAutoMatchDisabled"),
         catalogDetail = json.optJSONObject("catalogDetail")?.let(AnimeDocumentCodec::detail),
         visibleWatchMillis = json.optLong("visibleWatchMillis").coerceAtLeast(0L),
+        visibleWatchDays = dev.mangaflow.storage.readObservedDays(json.optJSONObject("visibleWatchDays"), json.optLong("visibleWatchMillis")),
     ).also(::validateCatalogueEntry)
 
     private fun catalogueEpisodeKey(subject: AnimeSubject, episodeId: String): Boolean =

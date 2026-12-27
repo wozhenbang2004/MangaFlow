@@ -2,6 +2,7 @@ package dev.mangaflow.galgame
 
 import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -14,6 +15,15 @@ import kotlinx.coroutines.withContext
 private val ppssppPackages = listOf("org.ppsspp.ppsspp", "org.ppsspp.ppssppgold", "org.ppsspp.ppsspplegacy")
 private const val PPSSPP_ACTIVITY = "org.ppsspp.ppsspp.PpssppActivity"
 private val pspFileExtensions = setOf("iso", "cso", "chd", "pbp")
+
+private fun pspLaunchIntent(name: String, document: Uri? = null): Intent =
+    Intent(Intent.ACTION_VIEW).setClassName(name, PPSSPP_ACTIVITY).apply {
+        if (document != null) {
+            data = document
+            clipData = ClipData.newRawUri("PSP 游戏", document)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
 
 internal actual suspend fun readGalPspShortcut(context: PlatformContext, uri: String): GalPspShortcut =
     withContext(Dispatchers.IO) {
@@ -39,10 +49,7 @@ internal suspend fun launchGalPspGame(context: PlatformContext, game: GalGame): 
         }
         // PPSSPP receives the SAF URI in the intent data on both first launch and onNewIntent.
         val intent = ppssppPackages.firstNotNullOfOrNull { name ->
-            Intent(Intent.ACTION_VIEW, document).setClassName(name, PPSSPP_ACTIVITY).apply {
-                clipData = ClipData.newRawUri("PSP 游戏", document)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }.takeIf { canDispatch(context, it) }
+            pspLaunchIntent(name, document).takeIf { canDispatch(context, it) }
         } ?: return@withContext GalLaunchResult(GalLaunchStatus.RUNNER_MISSING, "请安装或更新可打开此游戏的 PPSSPP。")
         withContext(Dispatchers.Main.immediate) {
             if (startRunner(context, intent)) GalLaunchResult(GalLaunchStatus.HANDED_OFF, "已将游戏文件交给 PPSSPP。")
@@ -50,8 +57,26 @@ internal suspend fun launchGalPspGame(context: PlatformContext, game: GalGame): 
         }
     }
 
-internal fun galPspRunnerIntent(context: PlatformContext): Intent? =
-    ppssppPackages.firstNotNullOfOrNull { name -> findGalAppIntent(context, name) }
+/** The launcher can be enabled even when file handoff is disabled. Follow the
+ * same package order and explicit activity as launchGalPspGame, without granting access. */
+@Suppress("DEPRECATION")
+internal fun installedGalPspRuntime(context: PlatformContext): AndroidGalInstalledRuntime? {
+    var unavailable: AndroidGalInstalledRuntime? = null
+    for (name in ppssppPackages) {
+        val info = try {
+            context.packageManager.getPackageInfo(name, 0)
+        } catch (_: PackageManager.NameNotFoundException) {
+            continue
+        }
+        val installed = AndroidGalInstalledRuntime(
+            version = info.versionName?.takeIf(String::isNotBlank),
+            launchAvailable = canDispatch(context, pspLaunchIntent(name)),
+        )
+        if (installed.launchAvailable) return installed
+        if (unavailable == null) unavailable = installed
+    }
+    return unavailable
+}
 
 private fun pspDocumentUri(context: PlatformContext, raw: String?): Uri? =
     galPspDocumentUri(raw)?.let(Uri::parse)?.takeIf { DocumentsContract.isDocumentUri(context, it) }

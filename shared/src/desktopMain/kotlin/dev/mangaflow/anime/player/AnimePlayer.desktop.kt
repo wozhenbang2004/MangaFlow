@@ -104,6 +104,28 @@ private class DesktopAnimePlayer(
     private var rendererTracks: TrackSelection? = null
     private var publishedFrame: RenderFrame? = null
     private var publishedFrameCount = 0L
+    private class WatchSample(val at: Long, val timeline: Long, val revision: Long, val position: Long,
+        val owner: Any, val frame: RenderFrame?, val videoPts: Double?)
+    private var watchSample: WatchSample? = null
+
+    // The existing statistics poll is the only sampler. Do not use a seek or playback speed
+    // as elapsed time. Both the viewport and decoded output must have advanced continuously.
+    private fun watchDelta(at: Long, frame: RenderFrame?, videoPts: Double?, flowing: Boolean): Long {
+        val current = state.value
+        val owner = viewportOwner
+        val previous = watchSample
+        watchSample = null
+        if (!flowing || owner == null || current.isBuffering || current.awaitingSeek ||
+            current.hasVideoTracks == false || frame == null && videoPts == null) return 0L
+        watchSample = WatchSample(at, current.timelineGeneration, statisticsRevision, current.positionMs, owner, frame, videoPts)
+        if (previous == null || previous.owner !== owner || previous.timeline != current.timelineGeneration ||
+            previous.revision != statisticsRevision || current.positionMs <= previous.position) return 0L
+        val oldFrame = previous.frame
+        val advanced = if (frame != null) oldFrame != null && oldFrame.generation == frame.generation &&
+            oldFrame.size == frame.size && oldFrame.serial != frame.serial
+        else videoPts != null && previous.videoPts != null && videoPts > previous.videoPts
+        return (at - previous.at).takeIf { advanced && it in 1L..1_800L } ?: 0L
+    }
     private val videoRenderingActive = MutableStateFlow(false)
     private var windowOwnsVideo = false
     private var viewportSize: IntSize? = null
@@ -450,6 +472,7 @@ private class DesktopAnimePlayer(
             state.value.hasVideoTracks != false && (foreground || state.value.inPictureInPicture)
         videoRenderingActive.value = rendering
         if (!rendering) {
+            watchSample = null
             publishedFrame = null
             frameWindow.reset()
             if (state.value.frameMetrics != null) mutableState.value = state.value.copy(frameMetrics = null)
@@ -516,7 +539,9 @@ private class DesktopAnimePlayer(
                                 ?.takeIf { it.isFinite() && it >= 0.0 }?.let { (it * 1_000).toLong() },
                             isLoading = handle.getPropertyBooleanOrNull("demuxer-cache-idle")?.not(),
                         )
-                        Triple(fps, statistics, buffers) to frame
+                        val videoPts = if (frame == null && engine.value is WindowsVulkanMpvPlayer)
+                            handle.getPropertyDoubleOrNull("video-pts")?.takeIf { it.isFinite() } else null
+                        Triple(Triple(fps, statistics, buffers), frame, videoPts)
                     }.getOrNull()
                 }
                 val backend = engine.value
@@ -532,6 +557,7 @@ private class DesktopAnimePlayer(
                     val (fps, drops, buffers) = sample.first
                     val frame = sample.second
                     val flowing = videoRenderingActive.value && state.value.isPlaying && !state.value.playbackSuppressed
+                    val watched = watchDelta(drops.sampledAtMillis, frame, sample.third, flowing)
                     val previous = publishedFrame
                     if (flowing && frame != null && previous != null && previous.generation == frame.generation && previous.size == frame.size)
                         publishedFrameCount += (frame.serial - previous.serial) and 0xFFFF
@@ -549,6 +575,7 @@ private class DesktopAnimePlayer(
                     publish(generation) { it.copy(sourceFps = fps, droppedFrames = drops.outputDroppedFrames,
                         nativeVideoStatistics = drops.copy(confirmedSpatialOutputSize = resolution),
                         displayRefreshHz = refreshHz, bufferMetrics = buffers,
+                        visibleWatchMillis = if (watched > 0) (it.visibleWatchMillis ?: 0L) + watched else it.visibleWatchMillis,
                         frameMetrics = frames) }
                     if (flowing) {
                         val playback = state.value
@@ -579,6 +606,7 @@ private class DesktopAnimePlayer(
                         }
                     }
                 } else {
+                    watchSample = null
                     publishedFrame = null
                     frameWindow.reset()
                     publish(generation) { it.copy(sourceFps = null, droppedFrames = null,
@@ -727,6 +755,7 @@ private class DesktopAnimePlayer(
         statisticsRevision++
         publishedFrame = null
         publishedFrameCount = 0L
+        watchSample = null
         frameWindow.reset()
         appliedBufferTarget = null
         enhancementMediaReady = false

@@ -62,17 +62,18 @@ import kotlin.math.roundToInt
 @Composable
 fun ProvideDesktopExteriorNavigation(owner: Window, enabled: Boolean, content: @Composable () -> Unit) {
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val external by rememberExteriorPreference()
     val controller = remember(owner, fontScale) { ExteriorNavigationController(owner, fontScale) }
     val host: DesktopExteriorNavigationHost = remember(controller) {
         @Composable { actionsEnabled, body -> DesktopExteriorNavigationSatellite(controller, actionsEnabled, body) }
     }
     val available by remember(controller) { derivedStateOf { controller.placement != null } }
-    if (enabled) DisposableEffect(controller) {
+    if (enabled && external) DisposableEffect(controller) {
         val detach = controller.attach()
         onDispose(detach)
     }
     CompositionLocalProvider(
-        LocalDesktopExteriorNavigationHost provides host.takeIf { enabled && available },
+        LocalDesktopExteriorNavigationHost provides host.takeIf { enabled && external && available },
         content = content,
     )
 }

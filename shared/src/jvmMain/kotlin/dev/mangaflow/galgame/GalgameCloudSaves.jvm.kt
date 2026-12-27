@@ -77,7 +77,8 @@ internal actual suspend fun uploadGalCloudSave(
 internal actual suspend fun importGalCloudSave(
     context: PlatformContext, game: GalGame, listing: GalCloudSaveListing, version: GalCloudSaveVersion, pairing: String,
 ): GalSaveBackup = withGalCloudDav(context, pairing) { dav ->
-    check(dav.connectionIdentity() == listing.connection && version in listing.versions) {
+    check(dav.connectionIdentity() == listing.connection && version in listing.versions &&
+        version.localKey == dav.versionKey(version.name)) {
         "WebDAV 连接或配对码已更改，请重新读取云端版本。"
     }
     val match = checkNotNull(galCloudVersionPattern.matchEntire(version.name)) { "无法识别存档版本。" }
@@ -89,7 +90,9 @@ internal actual suspend fun importGalCloudSave(
         check(digest.digest().galCloudHex() == match.groupValues[2]) { "云端存档校验失败，请换一个版本。" }
         dav.checkConnection()
         val backups = galCloudLocalSnapshots(context, game.id)
-        Files.newInputStream(file).use { readGalSaveArchive(it, backups, expectedCloudPairing = pairing) }
+        Files.newInputStream(file).use {
+            readGalSaveArchive(it, backups, expectedCloudPairing = pairing, cloudVersionKey = version.localKey)
+        }
     }
 }
 
@@ -151,6 +154,13 @@ private class GalCloudDav(
         snapshot.config.remotePath, snapshot.password, snapshot.route.identity(), pairing)
         .joinToString("") { "${it.length}:$it" }.encodeToByteArray()).galCloudHex()
 
+    // Disk receipts use a separate, non-secret namespace. A password rotation
+    // or route change invalidates in-flight requests but not imported backups.
+    private val collectionKey = sha256((listOf(snapshot.config.endpoint, snapshot.config.username) + segments)
+        .joinToString("") { "${it.length}:$it" }.encodeToByteArray()).galCloudHex()
+
+    fun versionKey(name: String): String = sha256("$collectionKey/$name".encodeToByteArray()).galCloudHex()
+
     fun checkConnection() {
         store.checkCompanionConnection(snapshot)
         check(routes.snapshot(DownloadCategory.WEBDAV) == snapshot.route) { "WebDAV 线路已更改，请刷新后重试。" }
@@ -163,7 +173,7 @@ private class GalCloudDav(
             requireStatus(response, setOf(207))
             val output = ByteArrayOutputStream()
             response.copyGalCloudBody(output, GAL_CLOUD_LIST_BYTES)
-            readGalCloudListing(output.toByteArray().decodeToString(throwOnInvalidSequence = true), pairing)
+            readGalCloudListing(output.toByteArray().decodeToString(throwOnInvalidSequence = true), pairing, ::versionKey)
         }
 
     suspend fun uploadVersion(name: String, source: Path) {
@@ -228,8 +238,6 @@ private class GalCloudDav(
     }
 }
 
-private class GalCloudRequestFailure(message: String) : IllegalStateException(message)
-
 private fun requireStatus(response: HttpResponse, accepted: Set<Int>) {
     val code = response.status.value
     if (code !in accepted) throw GalCloudRequestFailure(when (code) {
@@ -256,7 +264,7 @@ private val galCloudListBody = object : OutgoingContent.ByteArrayContent() {
 private fun Element.davName() = tagName().substringAfter(':').lowercase()
 private fun Element.davChild(name: String): Element? = children().firstOrNull { it.davName() == name }
 
-private fun readGalCloudListing(xml: String, pairing: String): List<GalCloudSaveVersion> {
+private fun readGalCloudListing(xml: String, pairing: String, localKey: (String) -> String): List<GalCloudSaveVersion> {
     if (xml.contains("<!DOCTYPE", ignoreCase = true) || xml.contains("<!ENTITY", ignoreCase = true)) {
         throw GalCloudRequestFailure("WebDAV 返回了无法读取的存档目录。")
     }
@@ -278,10 +286,10 @@ private fun readGalCloudListing(xml: String, pairing: String): List<GalCloudSave
         }
         val size = properties.firstNotNullOfOrNull { it.davChild("getcontentlength")?.text()?.trim()?.toLongOrNull() }
         if (size != null && size !in 1..GAL_CLOUD_ARCHIVE_BYTES) return@mapNotNull null
-        GalCloudSaveVersion(name, match.groupValues[1].toLong(), size)
-    }.distinctBy(GalCloudSaveVersion::name)
-        .sortedWith(compareByDescending(GalCloudSaveVersion::uploadedAt).thenBy(GalCloudSaveVersion::name))
-        .take(50).toList()
+        Triple(name, match.groupValues[1].toLong(), size)
+    }.distinctBy { it.first }
+        .sortedWith(compareByDescending<Triple<String, Long, Long?>> { it.second }.thenBy { it.first })
+        .take(50).map { (name, time, bytes) -> GalCloudSaveVersion(name, time, bytes, localKey(name)) }.toList()
 }
 
 private suspend fun HttpResponse.copyGalCloudBody(output: OutputStream, maximum: Long): Long {

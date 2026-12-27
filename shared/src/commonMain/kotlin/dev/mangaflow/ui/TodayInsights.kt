@@ -45,10 +45,12 @@ internal fun TodayFootprint(
     onOpen: ((TodayEntry) -> Unit)? = null,
 ) {
     val activity by model.library.readingActivity.collectAsStateWithLifecycle()
+    val novelDays = if (dev.mangaflow.platform.platformKind == dev.mangaflow.platform.PlatformKind.IOS) emptyMap()
+        else model.services.novelReadingActivity.days.collectAsStateWithLifecycle().value
     val today = localToday()
     // Switching catalogues drops the previous display before the asynchronous calculation starts.
-    val state = remember(entries, activity, today) { mutableStateOf<FootprintArchive?>(null) }
-    LaunchedEffect(state) { state.value = footprintArchive(entries, activity, today) }
+    val state = remember(entries, activity, today, novelDays) { mutableStateOf<FootprintArchive?>(null) }
+    LaunchedEffect(state) { state.value = footprintArchive(entries, activity, today, novelDays) }
     val archive = state.value
     val scroll = rememberScrollState()
     var selectedYear by rememberSaveable { mutableIntStateOf(today.year) }
@@ -85,6 +87,7 @@ internal fun TodayFootprint(
                 onYear = { selectedYear = it; selectedMonth = 0 },
                 onMonth = { selectedMonth = it })
             val scope = if (month == 0) "全年" else "$month 月"
+            if (period.byKind.isNotEmpty()) FootprintBreakdown(scope, period)
             if (wide && period.leaders.isNotEmpty() && period.visits.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
                     Column(Modifier.weight(1f)) { ReadingLeaders(scope, period, onOpen) }
@@ -133,12 +136,12 @@ private fun FootprintChart(
                 }
             }
         }
-        Text(if (reading) "漫画阅读时长" else "最后一次访问落在这段时间的作品",
+        Text(if (reading) "有日期记录的使用时长" else "最后一次访问落在这段时间的作品",
             style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
         Text(if (reading) footprintDuration(period.duration) else "${period.visitCount} 部",
             style = if (wide) MaterialTheme.typography.displaySmall else MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.Bold, color = colors.primary)
-        if (reading) Text("${period.books} 部漫画  ·  活跃 ${period.days} 天  ·  最长连续 ${period.streak} 天",
+        if (reading) Text("${period.books} 部作品  ·  活跃 ${period.days} 天  ·  最长连续 ${period.streak} 天",
             style = MaterialTheme.typography.bodyMedium)
         Spacer(Modifier.height(14.dp))
         val values = year.months.map { if (reading) it.duration else it.visitCount.toLong() }
@@ -167,8 +170,8 @@ private fun FootprintChart(
         val note = when {
             !reading -> "按最后一次访问归类，选择月份查看明细。"
             best != null && period.days > 1 ->
-                "阅读最多的一天  ·  ${best.first.monthNumber} 月 ${best.first.dayOfMonth} 日  ·  ${footprintDuration(best.second)}"
-            else -> "按每日阅读记录统计，选择月份查看明细。"
+                "最活跃的一天  ·  ${best.first.monthNumber} 月 ${best.first.dayOfMonth} 日  ·  ${footprintDuration(best.second)}"
+            else -> "按每日时长记录统计，选择月份查看明细。"
         }
         Text(note, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
     }
@@ -209,9 +212,9 @@ private fun MonthBar(
 @Composable
 private fun ReadingLeaders(scope: String, period: FootprintPeriod, onOpen: ((TodayEntry) -> Unit)?) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        SectionHeading("$scope · 漫画阅读排行")
+        SectionHeading("$scope · 停留最久的作品")
         period.leaders.forEachIndexed { index, item ->
-            FootprintLine(item.entry, "0${index + 1}", footprintDuration(item.duration), onOpen)
+            FootprintLine(item.entry, "0${index + 1}", item.entry.kind.label + "  ·  " + footprintDuration(item.duration), onOpen)
         }
     }
 }
@@ -252,10 +255,33 @@ private fun FootprintLine(entry: TodayEntry, prefix: String, detail: String, onO
 }
 
 @Composable
+private fun FootprintBreakdown(scope: String, period: FootprintPeriod) {
+    val colors = MaterialTheme.colorScheme
+    val tones = listOf(colors.primary, colors.tertiary, colors.secondary, colors.onSurfaceVariant)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionHeading("$scope · 各区时长")
+        for ((kind, value) in period.byKind.toList().sortedByDescending { it.second }) {
+            val fraction = (value.toDouble() / period.duration.coerceAtLeast(1L)).coerceIn(0.0, 1.0).toFloat()
+            val percent = (fraction * 100f + .5f).toInt().let { if (it == 0) "不足 1%" else "$it%" }
+            val elapsed = footprintDuration(value)
+            Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(kind.label, Modifier.widthIn(min = 52.dp), style = MaterialTheme.typography.bodyMedium)
+                Box(Modifier.weight(1f).height(6.dp).clip(RoundedCornerShape(50))
+                    .background(colors.surfaceContainerHighest)) {
+                    Spacer(Modifier.fillMaxHeight().fillMaxWidth(fraction).background(tones[kind.ordinal], RoundedCornerShape(50)))
+                }
+                Text("$elapsed · $percent", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+@Composable
 private fun FootprintTotals(cumulative: Map<TodayKind, Long>) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (cumulative.isNotEmpty()) {
-            SectionHeading("可见作品累计时长")
+            SectionHeading("当前可见作品的时长记录")
             for (kind in TodayKind.entries) {
                 val millis = cumulative[kind] ?: continue
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -264,7 +290,7 @@ private fun FootprintTotals(cumulative: Map<TodayKind, Long>) {
                 }
             }
         }
-        Text("仅统计当前可见作品。累计时长涵盖所有年份，番剧按实际记录的观看时间计算，游戏含手动补记。轻小说仅显示最近阅读记录。",
+        Text("年报只使用有日期的时长，重叠使用的各区分别计时。漫画、番剧的旧累计和游戏手动补记只计入合计。轻小说仅汇总可续读作品的逐日记录，旧累计可在小说统计查看。番剧、小说和游戏每部各保留最近 730 个有记录的日期。",
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
     }
 }

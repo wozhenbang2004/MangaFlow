@@ -132,6 +132,7 @@ private data class AnimePlaybackChrome(
     val inPictureInPicture: Boolean, val error: String?, val notice: String?, val recoveryAttempt: Int,
     val hasTimeline: Boolean, val hourTimeline: Boolean,
     val canSourceVideoGlass: Boolean, val supportsVolume: Boolean, val supportsEnhancement: Boolean,
+    val subtitleLabel: String?,
     val fittedVideoAspect: Float?,
 ) {
     constructor(playback: AnimePlayerState) : this(
@@ -141,6 +142,10 @@ private data class AnimePlaybackChrome(
         playback.notice, playback.recoveryAttempt, playback.durationMs > 0L, playback.durationMs >= 3_600_000L,
         playback.canSourceVideoGlass, AnimePlayerCapability.VOLUME in playback.capabilities,
         AnimePlayerCapability.VIDEO_ENHANCEMENT in playback.capabilities,
+        if (AnimePlayerCapability.SUBTITLE_TRACKS in playback.capabilities &&
+            playback.tracks.any { it.kind == AnimeTrackKind.SUBTITLE })
+            playback.tracks.firstOrNull { it.kind == AnimeTrackKind.SUBTITLE && it.selected }?.label ?: "已关闭"
+        else null,
         if (playback.videoScale == AnimeVideoScale.FIT && (playback.videoWidth ?: 0) > 0 &&
             (playback.videoHeight ?: 0) > 0) requireNotNull(playback.videoWidth).toFloat() / requireNotNull(playback.videoHeight)
         else null,
@@ -650,6 +655,12 @@ internal fun AnimePlayerPane(
         settingsVisible = true
     }
     fun showSettings() = openSettings(AnimePlayerPanel.GENERAL)
+    fun showSubtitles() {
+        val live = player.state.value
+        if (chromeInputActive && panelOrigin().matches(controller.state.value, live) &&
+            live.tracks.any { it.kind == AnimeTrackKind.SUBTITLE } &&
+            AnimePlayerCapability.SUBTITLE_TRACKS in live.capabilities) openSettings(AnimePlayerPanel.SUBTITLES)
+    }
     fun toggleFullscreen() { interact(); onFullscreenChange(!fullscreen) }
     fun openWatching() {
         queuedEpisode = null
@@ -934,6 +945,19 @@ internal fun AnimePlayerPane(
                 // button instead of toggling playback behind it.
                 if (ownsDesktopKeys && videoWorkspaceFocused && desktopTransportShortcut(event))
                     return@onPreviewKeyEvent true
+                // Shortcuts belong to the focused video, never to an episode search or a field in another pane.
+                if (ownsDesktopKeys && videoWorkspaceFocused && !scrubbing && !event.isCtrlPressed &&
+                    !event.isShiftPressed && !event.isAltPressed && !event.isMetaPressed &&
+                    ((event.key == Key.C && target == null && canControl && playback.subtitleLabel != null) ||
+                        (event.key == Key.S && episode != null && detail?.isLocalVideo != true))) {
+                    if (event.type == KeyEventType.KeyDown) remoteKey = event.key
+                    else if (event.type == KeyEventType.KeyUp && remoteKey == event.key) {
+                        remoteKey = null
+                        if (event.key == Key.C) showSubtitles()
+                        else if (episode != null) selectShown(episode, sources = true)
+                    }
+                    return@onPreviewKeyEvent true
+                }
                 if (ownsDesktopKeys && returnPoint != null &&
                     (event.isCtrlPressed || undoPressed) && !event.isShiftPressed && !event.isAltPressed && !event.isMetaPressed &&
                     event.key == Key.Z) {
@@ -1508,6 +1532,7 @@ internal fun AnimePlayerPane(
                             centralTransport = centralTransport, canControl = canControl, desktop = desktop,
                             sourceName = playbackSource,
                             onSources = if (canOpenSources) ::showSources else null,
+                            onSubtitles = if (canControl && target == null && playback.subtitleLabel != null) ::showSubtitles else null,
                             fullscreen = fullscreen, onFullscreen = ::toggleFullscreen,
                             onWatching = if (canOpenWatching) ::openWatching else null,
                             watchingFocus = watchingFocus, settingsFocus = settingsFocus,
@@ -1782,7 +1807,8 @@ private fun AnimeWatchingPane(
                     }
                 }
                 if (episode != null && tab == 0) {
-                    val sourceLabel = sourceName?.let { "切换本集来源，当前 $it" } ?: "选择本集来源"
+                    val sourceLabel = (sourceName?.let { "切换本集来源，当前 $it" } ?: "选择本集来源") +
+                        if (platformKind == PlatformKind.DESKTOP) " · S" else ""
                     if (showSourceName) MotionTextButton(onClick = { onSources(episode) },
                         modifier = Modifier.widthIn(max = 128.dp).heightIn(min = 48.dp)
                             .semantics { stateDescription = sourceLabel },
@@ -2276,7 +2302,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
     workspaceNotice: String?, onDismissNotice: () -> Unit,
     resumeOffer: AnimeResumeOffer?, onResume: (AnimeResumeOffer) -> Unit,
     nextPreparation: AnimeNextEpisodePreparation?, centralTransport: Boolean, canControl: Boolean, desktop: Boolean,
-    sourceName: String?, onSources: (() -> Unit)?,
+    sourceName: String?, onSources: (() -> Unit)?, onSubtitles: (() -> Unit)?,
     fullscreen: Boolean, onFullscreen: () -> Unit, onWatching: (() -> Unit)?, watchingFocus: FocusRequester,
     settingsFocus: FocusRequester, onSettings: () -> Unit, onVolume: (Float?) -> Unit,
     effectsBackdrop: HazeState, effectsInteractive: Boolean, onHoldEffects: (Boolean) -> Unit,
@@ -2294,7 +2320,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
             (if (desktop) maxWidth / fontScale >= 428.dp && !state.ended else wide)
         val playButton = !centralTransport && canControl
         val nextButton = playButton && next != null && !state.ended && maxWidth >= 132.dp
-        val iconSlots = 1 + listOf(previousButton, playButton, nextButton, onWatching != null,
+        val iconSlots = 1 + listOf(previousButton, playButton, nextButton, onWatching != null, onSubtitles != null,
             !namedSource && onSources != null).count { it }
         val actionWidth = 44.dp * iconSlots + if (namedSource) 138.dp else 0.dp
         val timelineWidth = (if (state.hourTimeline) 228.dp else 184.dp) * fontScale
@@ -2376,7 +2402,8 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
             }
             val utilities: @Composable () -> Unit = {
                 if (onSources != null) {
-                    val sourceLabel = sourceName?.let { "切换来源，当前 $it" } ?: "选择播放来源"
+                    val sourceLabel = (sourceName?.let { "切换来源，当前 $it" } ?: "选择播放来源") +
+                        if (desktop) " · S" else ""
                     if (namedSource && sourceName != null) MotionTextButton(onClick = onSources,
                         modifier = Modifier.widthIn(max = 138.dp).heightIn(min = 44.dp),
                         contentPadding = PaddingValues(horizontal = 7.dp),
@@ -2387,6 +2414,12 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else MotionIconButton(onClick = onSources, modifier = Modifier.size(44.dp), tooltip = sourceLabel) {
                         AnimeGlassIcon(Icons.Outlined.SwapHoriz, sourceLabel, Modifier.size(20.dp))
+                    }
+                }
+                if (onSubtitles != null && state.subtitleLabel != null) {
+                    val label = "字幕 · ${state.subtitleLabel}" + if (desktop) " · C" else ""
+                    MotionIconButton(onClick = onSubtitles, modifier = Modifier.size(44.dp), tooltip = label) {
+                        AnimeGlassIcon(Icons.Outlined.Subtitles, label, Modifier.size(20.dp))
                     }
                 }
                 if (onWatching != null) MotionIconButton(onClick = onWatching,
@@ -2589,6 +2622,7 @@ private fun AnimePlayerEpisodes(
 ) {
     val subjectId = episodes.firstOrNull()?.subjectId
     var group by rememberSaveable(subjectId) { mutableIntStateOf(0) }
+    var watchFilter by rememberSaveable(subjectId) { mutableIntStateOf(0) }
     var reversed by rememberSaveable(subjectId) { mutableStateOf(false) }
     var query by rememberSaveable(subjectId) { mutableStateOf("") }
     var searchVisible by rememberSaveable(subjectId) { mutableStateOf(false) }
@@ -2640,7 +2674,21 @@ private fun AnimePlayerEpisodes(
             lastSelectedEpisodeId = it.id
         }
     }
-    val selected = if (selectedGroup == 1) extra else main
+    val catalogue = if (selectedGroup == 1) extra else main
+    val started = remember(subjectId, completed, episodeProgress) {
+        episodeProgress.values.asSequence().filter { it.subjectId == subjectId && !it.completed &&
+            it.positionMs > 0L && it.episodeId !in completed }.map { it.episodeId }.toSet()
+    }
+    val filterLabels = listOf("全部", "未看", "在看", "已看")
+    // Filter the whole season, before pagination. Explicit search still covers every episode and special.
+    val selected = remember(catalogue, watchFilter, completed, started) {
+        when (watchFilter) {
+            1 -> catalogue.filter { it.id !in completed && it.id !in started }
+            2 -> catalogue.filter { it.id in started }
+            3 -> catalogue.filter { it.id in completed }
+            else -> catalogue
+        }
+    }
     val term = query.trim()
     val ranges = remember(selected) { if (selected.size > 30) selected.chunked(30) else emptyList() }
     val currentRange = remember(ranges, currentId) {
@@ -2648,13 +2696,15 @@ private fun AnimePlayerEpisodes(
     }
     val shownRange = rangeChoice.takeIf { it in ranges.indices } ?: currentRange
     val lookup = rememberAnimeEpisodeLookup(episodes, active && searchVisible)
-    val visibleEpisodes = ranges.getOrNull(shownRange) ?: selected
+    val visibleEpisodes = if (searchVisible) episodes else ranges.getOrNull(shownRange) ?: selected
     val shown = remember(visibleEpisodes, reversed, term, lookup) {
         val matches = if (term.isBlank()) visibleEpisodes else lookup?.find(term).orEmpty()
         if (reversed) matches.asReversed() else matches
     }
-    val scroll = if (term.isEmpty()) catalogueScroll else resultScroll
+    val scroll = if (searchVisible) resultScroll else catalogueScroll
     val hasGroups = !searchVisible && main.isNotEmpty() && extra.isNotEmpty()
+    // Keep a stable header when the first position checkpoint arrives mid-gesture.
+    val hasWatchFilter = !searchVisible && (watchFilter != 0 || catalogue.size > 1)
     val hasRanges = !searchVisible && ranges.size > 1
     val rangeOrder = remember(ranges, reversed) {
         if (reversed) ranges.indices.reversed().toList() else ranges.indices.toList()
@@ -2673,7 +2723,12 @@ private fun AnimePlayerEpisodes(
     }
     fun play(chosen: AnimeEpisode) {
         if (!active || query.trim() != term || chosen.subjectId != subjectId) return
-        if (searchVisible) dismissSearch()
+        if (searchVisible) {
+            watchFilter = 0
+            rangeChoice = -1
+            lastScrolledEpisodeId = null
+            dismissSearch()
+        }
         onEpisode(chosen)
     }
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -2683,14 +2738,15 @@ private fun AnimePlayerEpisodes(
         val panelPadding = if (narrow) 9.dp else 16.dp
         val listRows = desktopRail || term.isNotBlank()
         val columns = if (listRows) 1 else animeEpisodeGridColumns(maxWidth - panelPadding * 2, fontScale)
-        val filterHeight = (if (hasGroups) 44.dp else 0.dp) + (if (hasRanges) 52.dp else 0.dp)
+        val filterHeight = (if (hasGroups) 44.dp else 0.dp) + (if (hasRanges) 52.dp else 0.dp) +
+            (if (hasWatchFilter) 52.dp else 0.dp)
         // The portrait split can leave less than 110dp for this whole pane. Let the filters
         // scroll away in that case, always keeping the search and locate actions in reach.
         val scrollFilters = filterHeight > 0.dp && maxHeight < (filterHeight + 140.dp) * fontScale
         val countInList = narrow && term.isNotEmpty() && shown.isNotEmpty() && maxHeight >= 132.dp * fontScale
         val offset = if (scrollFilters || countInList) 1 else 0
-        LaunchedEffect(active, currentId, shown, lastScrolledEpisodeId, term, offset) {
-            if (!active || term.isNotEmpty() || currentId == lastScrolledEpisodeId) return@LaunchedEffect
+        LaunchedEffect(active, currentId, shown, lastScrolledEpisodeId, searchVisible, offset) {
+            if (!active || searchVisible || currentId == lastScrolledEpisodeId) return@LaunchedEffect
             val index = shown.indexOfFirst { it.id == currentId }
             if (index >= 0) {
                 withFrameNanos { }
@@ -2714,6 +2770,13 @@ private fun AnimePlayerEpisodes(
                     }
                 }, modifier = Modifier.padding(horizontal = inset).widthIn(max = 280.dp).fillMaxWidth(),
                 controlHeight = 44.dp, enabled = active, treatment = MotionTabTreatment.Soft)
+            if (hasWatchFilter) AnimeChoiceStrip(filterLabels, watchFilter, onSelect = { index ->
+                if (active && watchFilter != index) {
+                    watchFilter = index
+                    rangeChoice = -1
+                    catalogueScroll.requestScrollToItem(0)
+                }
+            }, modifier = Modifier.padding(horizontal = inset, vertical = 4.dp), active = active)
             if (hasRanges) AnimeChoiceStrip(rangeLabels, rangeOrder.indexOf(shownRange), onSelect = { index ->
                 if (active) {
                     rangeChoice = rangeOrder[index]
@@ -2744,11 +2807,14 @@ private fun AnimePlayerEpisodes(
                         placeholder = if (narrow) "集号或标题" else "搜索全部剧集")
                     if (!narrow) Text(count, style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                } else AnimeEpisodeCount(selected, completed, Modifier.weight(1f))
+                } else if (watchFilter == 0) AnimeEpisodeCount(selected, completed, Modifier.weight(1f))
+                else Text("${filterLabels[watchFilter]} · ${selected.size} 集", Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (currentEpisode != null && !searchVisible) {
                     val label = "定位当前集 · " + animeEpisodeLabel(currentEpisode)
                     MotionIconButton(onClick = {
                         group = if (native || currentEpisode.kind == AnimeEpisodeKind.MAIN) 0 else 1
+                        watchFilter = 0
                         rangeChoice = -1
                         lastScrolledEpisodeId = null
                     }, enabled = active, modifier = Modifier.size(44.dp), tooltip = label) {
@@ -2792,6 +2858,12 @@ private fun AnimePlayerEpisodes(
                     }
                     if (shown.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                         if (term.isNotBlank() && lookup == null && episodes.isNotEmpty()) AnimeDiscoveryLoading("正在查找集数")
+                        else if (!searchVisible && watchFilter != 0) AnimeMessage("当前分组没有${filterLabels[watchFilter]}的剧集",
+                            action = "查看全部", onAction = {
+                                watchFilter = 0
+                                rangeChoice = -1
+                                lastScrolledEpisodeId = null
+                            })
                         else AnimeMessage(if (term.isBlank()) "暂无集数" else "没有匹配的集数",
                             action = if (term.isNotBlank()) "清除查找" else null, onAction = { query = "" })
                     }

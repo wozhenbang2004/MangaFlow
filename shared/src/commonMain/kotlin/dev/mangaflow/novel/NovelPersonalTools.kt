@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -62,17 +61,20 @@ import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.CatalogueKeywordField
+import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.LocalMangaWindow
+import dev.mangaflow.ui.ManagementProgressTrack
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.NativeSourceWebsiteLogin
+import dev.mangaflow.ui.platform.localToday
+import dev.mangaflow.ui.platform.minusDays
 import dev.mangaflow.ui.platform.ReviewedSourceWebsite
 import dev.mangaflow.ui.platform.wenkuWebsiteLoginSupported
 import kotlinx.coroutines.Job
@@ -316,48 +318,68 @@ internal fun NovelWenkuShelfSheet(
     }
 }
 
+private fun novelDurationLabel(millis: Long): String {
+    val minutes = millis / 60_000
+    return when {
+        millis in 1L..59999L -> "不足 1 分钟"
+        minutes < 60 -> "$minutes 分钟"
+        minutes % 60 == 0L -> "${minutes / 60} 小时"
+        else -> "${minutes / 60} 小时 ${minutes % 60} 分钟"
+    }
+}
+
 @Composable
 internal fun NovelStatsSheet(
-    library: NovelLibraryState, activity: NovelReadingActivity,
+    library: NovelLibraryState, activity: NovelReadingActivity, readable: Map<NovelBookKey, NovelCheckpoint>,
     sourceLabel: (String) -> String, onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit,
 ) {
     val duration by activity.duration.collectAsState()
-    val minutes = duration / 60_000
-    val readingTime = if (minutes >= 60) "${minutes / 60} 小时 ${minutes % 60} 分钟" else "${minutes} 分钟"
+    val days by activity.days.collectAsState()
+    val today = localToday()
     var mode by rememberSaveable { mutableIntStateOf(0) }
-    val ranking = remember(library.chapterProgress, library.bookmarks, library.downloads, mode) {
+    val ranking = remember(library.chapterProgress, library.bookmarks, library.downloads, mode,
+        days.takeIf { mode == 3 }, today, readable.takeIf { mode == 3 }) {
+        if (mode == 3) {
+            val window = List(7) { today.minusDays(it.toLong()).toString() }
+            return@remember readable.values.mapNotNull { point ->
+                val history = days[point.book.key.homeResumeKey()] ?: return@mapNotNull null
+                val amount = window.sumOf { history[it] ?: 0L }
+                if (amount > 0) point.book to amount else null
+            }.sortedByDescending { it.second }
+        }
         val records = when (mode) {
             0 -> library.chapterProgress.asSequence().map { it.book }
             1 -> library.bookmarks.asSequence().map { it.book }
             else -> library.downloads.asSequence().map { it.book }
         }
-        val counts = linkedMapOf<NovelBookKey, Pair<NovelBook, Int>>()
+        val counts = linkedMapOf<NovelBookKey, Pair<NovelBook, Long>>()
         for (book in records) {
-            val previous = counts[book.key]
-            counts[book.key] = (previous?.first ?: book) to ((previous?.second ?: 0) + 1)
+            val key = book.key
+            val previous = counts[key]
+            counts[key] = (previous?.first ?: book) to ((previous?.second ?: 0L) + 1)
         }
         counts.values.sortedByDescending { it.second }
     }
-    val totals = listOf(library.chapterProgress.size, library.bookmarks.size, library.downloads.size)
-    val labels = listOf("章节", "书签", "离线")
+    val total = remember(ranking) { ranking.sumOf { it.second } }
+    val labels = listOf("章节", "书签", "离线", "近 7 天")
     val colors = MaterialTheme.colorScheme
     MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 566.dp) { dismiss ->
         val accepts = LocalMotionSheetAcceptsCallbacks.current
         Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight)
-            .padding(horizontal = 20.dp, vertical = 10.dp)) {
+            .padding(horizontal = 20.dp, vertical = 8.dp)) {
             NovelPanelHeading("阅读统计", "本机轻小说", onClose = dismiss)
             if (library.readUnavailable) {
                 EmptyMessage("本机记录暂不可读", "恢复读取后会显示真实的统计数据。")
             } else LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item("duration") {
-                    Column(Modifier.fillMaxWidth().background(colors.primary.copy(alpha = .07f), RoundedCornerShape(18.dp))
+                    Column(Modifier.fillMaxWidth().background(colors.primary.copy(alpha = .07f), RoundedCornerShape(16.dp))
                         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Icon(Icons.Outlined.Schedule, null, Modifier.size(16.dp), tint = colors.primary)
                             Text("阅读器前台时长", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
                         }
-                        Text(if (duration in 1L..59999L) "不足 1 分钟" else readingTime,
+                        Text(novelDurationLabel(duration),
                             color = colors.onSurface, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf("书架" to library.saved.size, "追更" to library.following.size,
@@ -371,34 +393,40 @@ internal fun NovelStatsSheet(
                     }
                 }
                 item("categories") {
-                    MotionTabs(mode, labels, { mode = it }, modifier = Modifier.fillMaxWidth(), underline = true, controlHeight = 46.dp)
+                    CollectionTabs(labels, mode, { mode = it }, Modifier.fillMaxWidth(), enabled = accepts())
                     val metric = when (mode) {
                         0 -> "有记录的章节"
                         1 -> "段落书签"
-                        else -> "离线章节"
+                        2 -> "离线章节"
+                        else -> "近 7 天"
                     }
-                    Text("$metric · ${totals[mode]}", Modifier.padding(top = 12.dp)
+                    val value = if (mode == 3) novelDurationLabel(total) else total.toString()
+                    Text("$metric · $value", Modifier.padding(top = 12.dp)
                         .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.titleSmall)
-                    if (ranking.isEmpty()) Text("暂无记录", Modifier.padding(vertical = 10.dp),
+                    if (mode == 3) Text("按本机日期统计可续读作品，早期累计时长单独保留。",
+                        Modifier.padding(top = 4.dp), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    if (ranking.isEmpty()) Text("暂无记录", Modifier.padding(vertical = 12.dp),
                         color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
                 items(ranking, key = { it.first.key.homeResumeKey() }) { (book, count) ->
+                    val label = when (mode) {
+                        1 -> "$count 枚"
+                        3 -> novelDurationLabel(count)
+                        else -> "$count 章"
+                    }
                     Row(Modifier.fillMaxWidth().novelAction("查看${book.title}目录") {
                         if (accepts()) onOpen(book)
                     }.padding(vertical = 4.dp).semantics(mergeDescendants = true) {},
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        NovelCover(book, Modifier.size(36.dp, 52.dp).clip(RoundedCornerShape(6.dp)), miniature = true)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        NovelCover(book, Modifier.size(36.dp, 54.dp).clip(RoundedCornerShape(6.dp)), miniature = true)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(book.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text(sourceLabel(book.sourceId), color = colors.onSurfaceVariant,
                                 style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(50)).background(colors.surfaceVariant)) {
-                                Spacer(Modifier.fillMaxWidth(count.toFloat() / totals[mode].coerceAtLeast(1))
-                                    .height(3.dp).background(colors.primary))
-                            }
+                            ManagementProgressTrack(count.toFloat() / total.coerceAtLeast(1L), label, colors.primary,
+                                Modifier.fillMaxWidth().height(4.dp), interpolateSteps = false)
                         }
-                        Text(if (mode == 1) "$count 枚" else "$count 章",
-                            style = MaterialTheme.typography.labelLarge, color = colors.primary)
+                        Text(label, style = MaterialTheme.typography.labelLarge, color = colors.primary)
                         Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                     }
                 }

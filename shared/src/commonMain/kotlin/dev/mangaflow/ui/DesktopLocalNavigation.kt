@@ -95,11 +95,14 @@ internal fun DesktopLocalNavigation(
         }
         // Avoid squeezing equal-width destinations to make room for utilities. When even
         // one full cell no longer fits, the same destinations live in the anchored menu.
-        val widthForTabs = (room - historyWidth - searchWidth - 40.dp).coerceAtLeast(0.dp)
+        val today = tools.firstOrNull { destinations[it].today }
+            ?.takeIf { room >= minimum + historyWidth + searchWidth + 100.dp }
+        val widthForTabs = (room - historyWidth - searchWidth - 40.dp -
+            (if (today != null) 44.dp else 0.dp)).coerceAtLeast(0.dp)
         val showTabs = titles.isNotEmpty() && widthForTabs >= minimum / titles.size
         val showIcons = widthForTabs >= minimum + 24.dp * titles.size + 24.dp
         val fullWidth = minimum + (if (showIcons) 24.dp * titles.size else 0.dp)
-        val inMenu = if (showTabs && widthForTabs >= minimum) tools else pages + tools
+        val inMenu = (if (showTabs && widthForTabs >= minimum) tools else pages + tools).filterNot { it == today }
         val actions = buildList {
             if (!hasSearch) add(DesktopMenuAction(searchLabel, icon = Icons.Outlined.Search, onClick = onSearch))
             if (!history) {
@@ -136,9 +139,10 @@ internal fun DesktopLocalNavigation(
                 MotionTabs(current.coerceAtLeast(0), titles, { onNavigate(pages[it]) }, Modifier.width(width),
                     foreground = if (contrast) colors.onSurface else colors.primary,
                     muted = if (contrast) colors.onSurface else colors.onSurfaceVariant,
-                    indicator = if (contrast) colors.primaryContainer else colors.primary.copy(alpha = .16f),
+                    indicator = if (contrast) colors.onSurface else colors.primary,
                     selectionVisible = current >= 0, controlHeight = rowHeight - 10.dp, fontSize = 14.sp,
-                    fullWidthIndicator = true, treatment = MotionTabTreatment.Soft, enabled = enabled, hoverLens = true,
+                    fullWidthIndicator = false, treatment = MotionTabTreatment.Underline, enabled = enabled, hoverLens = false,
+                    selectedFontWeight = FontWeight.SemiBold,
                     leadingIcon = if (!showIcons) null else { position, interaction, tint ->
                         DesktopNavigationIcon(destinations[pages[position]].icon, interaction, enabled, tint)
                     },
@@ -149,6 +153,14 @@ internal fun DesktopLocalNavigation(
                     })
             }
             DesktopWindowDragArea(Modifier.weight(1f).height(rowHeight))
+            if (today != null) {
+                val destination = destinations[today]
+                MotionIconButton({ onNavigate(today) }, Modifier.size(36.dp), enabled,
+                    tooltip = "我的今天 · Ctrl+Shift+K") {
+                    Icon(destination.icon, "我的今天", Modifier.size(19.dp), tint = colors.onSurface)
+                }
+                Spacer(Modifier.width(8.dp))
+            }
             if (labelledSearch) {
                 val interaction = remember { MutableInteractionSource() }
                 Row(Modifier.width(searchWidth).height(rowHeight - 18.dp)
@@ -156,7 +168,7 @@ internal fun DesktopLocalNavigation(
                     .background(if (contrast) colors.surfaceContainerHighest else colors.onSurface.copy(alpha = .06f))
                     .clickable(interactionSource = interaction, indication = null, enabled = enabled, role = Role.Button,
                         onClick = onSearch)
-                    .motionPress(interaction, enabled).padding(start = 10.dp, end = 6.dp),
+                    .motionPress(interaction, enabled, pressedScale = 1f).padding(start = 10.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(Icons.Outlined.Search, null, Modifier.size(16.dp)
                         .desktopGlyphMotion(interaction, enabled, GlyphMotion.Search), tint = colors.onSurfaceVariant)

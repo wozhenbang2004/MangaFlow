@@ -128,6 +128,9 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     private val inspection = Mutex()
     private val mutableState = MutableStateFlow(NovelLibraryState())
     val state: StateFlow<NovelLibraryState> = mutableState.asStateFlow()
+    val readingActivity by lazy {
+        NovelReadingActivity(application, ApplicationOperations.get(application).scope, this)
+    }
     private val mutableLanReadingRevision = MutableStateFlow(0L)
     val lanReadingRevision: StateFlow<Long> = mutableLanReadingRevision.asStateFlow()
     private var lanRevision = 0L
@@ -210,7 +213,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         awaitRestoreReady()
         writer.withLock {
             requireReadable()
-            persist(restored, archives)
+            persist(restored, archives, discardMissingDays = true)
         }
     }
 
@@ -233,7 +236,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             val before = mutableState.value
             val after = projectNovelReading(before, expected, books, next, sources)
             if (!scopeIsCurrent()) return@withLock false
-            if (before != after || lanLedger != ledger) persist(after, archives, ledger, notifyLan = false)
+            if (before != after || lanLedger != ledger)
+                persist(after, archives, ledger, notifyLan = false, discardMissingDays = true)
             true
         }
     }
@@ -322,7 +326,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             chapterProgress = chapters)
     }
 
-    suspend fun removeProgress(expected: NovelHistorySelection) = change { before ->
+    suspend fun removeProgress(expected: NovelHistorySelection) = change(discardMissingDays = true) { before ->
         val key = expected.book.key
         check(before.progress.firstOrNull { it.book.key == key } == expected.recent &&
             before.chapterProgress.filter { it.book.key == key } == expected.chapters) {
@@ -515,14 +519,16 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         selected.map(::directory)
     }
 
-    private suspend fun change(transform: (NovelLibraryState) -> NovelLibraryState): Unit =
+    private suspend fun change(
+        discardMissingDays: Boolean = false, transform: (NovelLibraryState) -> NovelLibraryState,
+    ): Unit =
         withContext(Dispatchers.IO) {
             awaitLoaded()
             writer.withLock {
                 requireReadable()
                 val before = mutableState.value
                 val after = transform(before)
-                if (after != before) persist(after, archives)
+                if (after != before) persist(after, archives, discardMissingDays = discardMissingDays)
             }
         }
 
@@ -534,6 +540,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         next: NovelLibraryState, nextArchives: Map<ChapterKey, Archive>,
         nextLanLedger: String? = lanLedger, notifyLan: Boolean = true,
         knownDamaged: Set<NovelDownload> = mutableState.value.damaged,
+        discardMissingDays: Boolean = false,
     ) {
         val before = mutableState.value
         val damaged = if (archives === nextArchives) knownDamaged else knownDamaged.filterTo(mutableSetOf()) {
@@ -554,6 +561,13 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         archives = nextArchives
         lanLedger = nextLanLedger
         mutableState.value = next.copy(downloads = downloads, damaged = damaged)
+        if (discardMissingDays && before.progress.isNotEmpty()) {
+            // Local statistics follow local history removals, never a failed
+            // write or an imported date. They stay out of portable and LAN data.
+            val retained = next.progress.mapTo(mutableSetOf()) { it.book.key }
+            val removed = before.progress.mapNotNullTo(mutableSetOf()) { it.book.key.takeUnless(retained::contains) }
+            if (removed.isNotEmpty()) readingActivity.forget(removed)
+        }
         if (before.copy(downloads = emptyList(), damaged = emptySet()) != next.copy(downloads = emptyList(), damaged = emptySet())) {
             lanRevision++
             if (notifyLan) mutableLanReadingRevision.value = lanRevision

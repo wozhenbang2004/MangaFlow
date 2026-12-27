@@ -144,12 +144,14 @@ import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.experience.readerPageRequest
 import dev.mangaflow.experience.readerPreviewSize
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
+import dev.mangaflow.MangaApplicationServices
 import dev.mangaflow.novel.NovelBlock
 import dev.mangaflow.novel.NovelBookBackEffect
 import dev.mangaflow.novel.NovelDocument
 import dev.mangaflow.novel.novelMediaUrl
 import dev.mangaflow.novel.novelRouteId
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.getSharedPreferences
@@ -176,7 +178,10 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
@@ -188,7 +193,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
-private data class NovelReadingAppearance(
+internal data class NovelReadingAppearance(
     val textSize: Int,
     val leading: Int,
     val theme: ReaderTheme?,
@@ -198,6 +203,8 @@ private data class NovelReadingAppearance(
     val serif: Boolean,
     val indent: Boolean,
     val autoHide: Boolean,
+    val paragraphGap: Int,
+    val justify: Boolean,
 )
 
 private val novelLineWidths = listOf(30, 38, 48)
@@ -207,7 +214,56 @@ private val novelReadingThemes = listOf(null, ReaderTheme.PAPER, ReaderTheme.SEP
 
 private fun NovelReadingAppearance.sameTypesetting(other: NovelReadingAppearance) =
     textSize == other.textSize && leading == other.leading && lineWidth == other.lineWidth &&
-        serif == other.serif && indent == other.indent
+        serif == other.serif && indent == other.indent && paragraphGap == other.paragraphGap &&
+        justify == other.justify
+
+/** One ordered writer survives chapter changes. While a commit is in flight,
+ *  only the latest complete appearance needs to be queued. */
+internal class NovelReadingAppearanceStore(context: PlatformContext, scope: CoroutineScope) {
+    private val preferences = context.getSharedPreferences("novel-reading-appearance")
+    private val changes = Channel<NovelReadingAppearance>(Channel.CONFLATED)
+    var appearance by mutableStateOf(load())
+        private set
+    var saveFailed by mutableStateOf(false)
+        private set
+
+    private fun load(): NovelReadingAppearance {
+        val textSize = preferences.getInt("text_size", 18).takeIf { it in novelTextSizes } ?: 18
+        val savedTheme = preferences.getString("theme")
+        val theme = ReaderTheme.entries.firstOrNull { it.name == savedTheme }
+        val leading = preferences.getInt("leading", 1).coerceIn(0, 2)
+        return NovelReadingAppearance(textSize, leading, theme,
+            preferences.getBoolean("keep_screen_on"), preferences.getBoolean("screen_paging"),
+            preferences.getInt("line_width", 1).coerceIn(novelLineWidths.indices),
+            preferences.getBoolean("serif"), preferences.getBoolean("indent"),
+            preferences.getBoolean("auto_hide", true), preferences.getInt("paragraph_gap", leading).coerceIn(0, 2),
+            preferences.getBoolean("justify"))
+    }
+
+    init {
+        scope.launch {
+            for (next in changes) {
+                val saved = withContext(Dispatchers.IO) {
+                    runCatching {
+                        preferences.edit().putInt("text_size", next.textSize).putInt("leading", next.leading)
+                            .putString("theme", next.theme?.name).putBoolean("keep_screen_on", next.keepScreenOn)
+                            .putBoolean("screen_paging", next.screenPaging).putInt("line_width", next.lineWidth)
+                            .putBoolean("serif", next.serif).putBoolean("indent", next.indent)
+                            .putBoolean("auto_hide", next.autoHide).putInt("paragraph_gap", next.paragraphGap)
+                            .putBoolean("justify", next.justify).commit()
+                    }.getOrDefault(false)
+                }
+                if (next == appearance) saveFailed = !saved
+            }
+        }
+    }
+
+    fun update(next: NovelReadingAppearance) {
+        if (next == appearance && !saveFailed) return
+        appearance = next
+        saveFailed = changes.trySend(next).isFailure
+    }
+}
 
 @Composable
 private fun novelPaper(theme: ReaderTheme?): Color = when (theme) {
@@ -316,33 +372,13 @@ internal fun NovelReaderPane(
     active: Boolean = true,
 ) {
     val context = LocalMangaContext.current
-    val preferences = remember(context) { context.getSharedPreferences("novel-reading-appearance") }
-    var appearance by remember(preferences) {
-        val textSize = preferences.getInt("text_size", 18).takeIf { it in novelTextSizes } ?: 18
-        val theme = ReaderTheme.entries.firstOrNull { it.name == preferences.getString("theme") }
-        mutableStateOf(NovelReadingAppearance(textSize, preferences.getInt("leading", 1).coerceIn(0, 2),
-            theme, preferences.getBoolean("keep_screen_on"), preferences.getBoolean("screen_paging"),
-            preferences.getInt("line_width", 1).coerceIn(novelLineWidths.indices),
-            preferences.getBoolean("serif"), preferences.getBoolean("indent"),
-            preferences.getBoolean("auto_hide", true)))
-    }
-    var saveFailed by remember(preferences) { mutableStateOf(false) }
-    val updateAppearance: (NovelReadingAppearance) -> Unit = { next ->
-        appearance = next
-        saveFailed = !runCatching {
-            preferences.edit().putInt("text_size", next.textSize).putInt("leading", next.leading)
-                .putString("theme", next.theme?.name).putBoolean("keep_screen_on", next.keepScreenOn)
-                .putBoolean("screen_paging", next.screenPaging).putInt("line_width", next.lineWidth)
-                .putBoolean("serif", next.serif).putBoolean("indent", next.indent)
-                .putBoolean("auto_hide", next.autoHide).commit()
-        }.getOrDefault(false)
-    }
+    val settings = remember(context) { MangaApplicationServices.get(context).novelReadingAppearance }
     // The workspace supplies the book/chapter key. Keep the potentially large document out of
     // Compose's compound-key hashing while still resetting when a new body replaces it.
     val documentKey = remember(sourceId, document) { Any() }
     key(documentKey) {
-        NovelChapterReadingSurface(bookTitle, chapterTitle, document, position, appearance, saveFailed,
-            updateAppearance, onPosition, onBack, onDirectory, onPrevious, onNext, onDownload,
+        NovelChapterReadingSurface(bookTitle, chapterTitle, document, position, settings.appearance, settings.saveFailed,
+            settings::update, onPosition, onBack, onDirectory, onPrevious, onNext, onDownload,
             bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead, loadingChapterDirection,
             offlineDirectory, onLayerBackChange, active)
     }
@@ -380,6 +416,7 @@ private fun NovelChapterReadingSurface(
     val lineHeight = appearance.textSize * (1.6f + appearance.leading * .23f)
     val baseStyle = MaterialTheme.typography.bodyLarge
     val textStyle = baseStyle.copy(fontSize = appearance.textSize.sp, lineHeight = lineHeight.sp,
+        textAlign = if (appearance.justify) TextAlign.Justify else TextAlign.Start,
         fontFamily = if (appearance.serif) FontFamily.Serif else baseStyle.fontFamily)
     val paragraphStyle = if (appearance.indent) textStyle.copy(
         textIndent = TextIndent(firstLine = (appearance.textSize * 2).sp)) else textStyle
@@ -486,7 +523,8 @@ private fun NovelChapterReadingSurface(
     val chromeContacts = remember { MutableInteractionSource() }
     val needle = findQuery.trim()
     val highlight = if (paper.luminance() > .5f) Color(0xFFF4D98D) else Color(0xFF653F10)
-    val hasText = remember(document) { document.blocks.any { it is NovelBlock.Text } }
+    val images = remember(document) { document.blocks.count { it is NovelBlock.Image } }
+    val hasText = images < document.blocks.size
     val bookmarkMarks = remember(bookmarkedPositions, document) {
         bookmarkedPositions.asSequence().filter { document.blocks.getOrNull(it) is NovelBlock.Text }
             .map { PageSpread(it) }.toSet()
@@ -784,7 +822,13 @@ private fun NovelChapterReadingSurface(
                 update = ::applyAppearance, onClose = { inspector = null })
             NovelInspector.SEARCH -> NovelFindPanel(document, findQuery, { findQuery = it }, found?.takeIf { it.query == needle }, findFocusRequest,
                 active = active && inspector == NovelInspector.SEARCH, position = readingBlock,
-                onJump = { if (active && inspector == NovelInspector.SEARCH) jumpTo(it.index, it) }, onClose = { inspector = null })
+                onJump = { if (active && inspector == NovelInspector.SEARCH) jumpTo(it.index, it) },
+                onGoTo = { index ->
+                    if (active && inspector == NovelInspector.SEARCH && findQuery.trim().toIntOrNull() == index + 1) {
+                        findQuery = ""
+                        jumpTo(index)
+                    }
+                }, onClose = { inspector = null })
             NovelInspector.BOOKMARKS -> NovelBookmarkPanel(document, bookmarkedPositions, currentParagraph, onBookmark,
                 active = active && inspector == NovelInspector.BOOKMARKS,
                 onJump = { if (active && inspector == NovelInspector.BOOKMARKS && it in bookmarkedPositions) jumpTo(it) },
@@ -798,12 +842,29 @@ private fun NovelChapterReadingSurface(
     var armedMatch by remember(currentFind, inspector, selectedImage, active, windowFocused, toolsExpanded, seeking) {
         mutableStateOf<NovelFindMatch?>(null)
     }
+    var armedBookmark by remember(currentParagraph, bookmarkedPositions, inspector, selectedImage, active,
+        windowFocused, toolsExpanded, seeking, turning, pendingJump, railInput) { mutableStateOf<Int?>(null) }
     var escapeHeld by remember(active, windowFocused) { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize().background(paper).onPreviewKeyEvent { event ->
         if (!active || !windowFocused) return@onPreviewKeyEvent false
         if (event.key == Key.Escape && (escapeHeld || seeking)) {
             if (!escapeHeld && seeking) cancelSeek()
             escapeHeld = event.type != KeyEventType.KeyUp
+            true
+        } else if (keyboardReading && event.key == Key.D &&
+            (event.isCtrlPressed || event.type == KeyEventType.KeyUp && armedBookmark != null) && !event.isAltPressed &&
+            !event.isShiftPressed && !event.isMetaPressed && inspector == null && selectedImage == null &&
+            !seeking && !turning && !toolsExpanded && pendingJump == null && railInput == null &&
+            currentParagraph != null && onBookmark != null) {
+            if (event.type == KeyEventType.KeyDown) armedBookmark = currentParagraph
+            if (event.type == KeyEventType.KeyUp) {
+                val confirmed = armedBookmark == currentParagraph
+                armedBookmark = null
+                if (confirmed) {
+                    onBookmark(currentParagraph, currentParagraph !in bookmarkedPositions)
+                    controlsVisible = true
+                }
+            }
             true
         } else if (!seeking && keyboardReading && event.key == Key.Z && event.isCtrlPressed && !event.isAltPressed &&
             !event.isShiftPressed && !event.isMetaPressed && inspector == null && !toolsExpanded &&
@@ -977,7 +1038,7 @@ private fun NovelChapterReadingSurface(
                         contentPadding = PaddingValues(start = sidePadding, end = sidePadding,
                             top = safeTop + if (compactLandscape) 72.dp else 84.dp,
                             bottom = safeBottom + if (desktop && bodyWidth >= 680.dp * scale) 84.dp else 124.dp),
-                        verticalArrangement = Arrangement.spacedBy((8 + appearance.leading * 4).dp),
+                        verticalArrangement = Arrangement.spacedBy((8 + appearance.paragraphGap * 4).dp),
                     ) {
                         itemsIndexed(document.blocks, key = { index, _ -> index },
                             contentType = { _, block -> block is NovelBlock.Image }) { index, block ->
@@ -1074,6 +1135,7 @@ private fun NovelChapterReadingSurface(
                                     seeking -> if (keyboardReading) "预览中 · Esc 取消" else "预览中 · 返回取消"
                                     loadingChapterDirection < 0 -> "读取上一章 · 返回取消"
                                     loadingChapterDirection > 0 -> "读取下一章 · 返回取消"
+                                    atChapterStart && images > 0 -> "全章 ${document.blocks.size} 段 · 含 $images 张插图"
                                     atChapterStart && document.blocks.isNotEmpty() -> "全章 ${document.blocks.size} 段"
                                     atChapterStart && !compactTools -> chapterTitle
                                     else -> bookTitle
@@ -1092,7 +1154,7 @@ private fun NovelChapterReadingSurface(
                             if (!tiny && onBookmark != null) NovelReaderAction(
                                 if (currentParagraph != null && currentParagraph in bookmarkedPositions) Icons.Filled.Bookmark
                                 else Icons.Outlined.BookmarkBorder,
-                                "段落书签", toolsEnabled && hasText,
+                                if (keyboardReading) "段落书签 · Ctrl+D 切换" else "段落书签", toolsEnabled && hasText,
                                 active = inspector == NovelInspector.BOOKMARKS ||
                                     (currentParagraph != null && currentParagraph in bookmarkedPositions)
                             ) { toggleInspector(NovelInspector.BOOKMARKS) }
@@ -1356,6 +1418,7 @@ private fun NovelFindPanel(
     active: Boolean,
     position: Int,
     onJump: (NovelFindMatch) -> Unit,
+    onGoTo: (Int) -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1368,9 +1431,14 @@ private fun NovelFindPanel(
     val matches = results?.matches.orEmpty()
     val first = matches.getOrNull(nearest)
     val finding = rememberDelayedBusy(query.isNotBlank() && results == null)
+    val requested = query.trim().toIntOrNull()
+    val number = requested?.takeIf { it in 1..document.blocks.size }
+    var pressedNumber by remember(active, number, focusedWindow, focusRequest) { mutableStateOf<Int?>(null) }
     val summary = when {
-        query.isBlank() -> "输入关键词，查找本章正文"
+        query.isBlank() -> "本章共 ${document.blocks.size} 段，输入段号可直接跳转"
         results == null -> if (finding) "正在查找" else ""
+        matches.isEmpty() && requested != null && number == null -> "未找到正文，段号范围 1–${document.blocks.size}"
+        matches.isEmpty() && number != null -> "正文无匹配，可按段号跳转"
         matches.isEmpty() -> "本章没有匹配的段落"
         first?.index == position -> "第 ${nearest + 1} 个匹配段 · 共 ${matches.size} 段"
         else -> "匹配到 ${matches.size} 段"
@@ -1387,15 +1455,25 @@ private fun NovelFindPanel(
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val short = maxHeight < 300.dp * scale
         val tight = maxHeight < 188.dp * scale
+        val showArrows = number == null || maxWidth >= 360.dp * scale
         Column(Modifier.fillMaxWidth().padding(horizontal = if (short) 10.dp else 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(if (short) 4.dp else 8.dp)) {
             if (!short) ReaderPanelHeading("章内查找", "关闭章内查找", onClose)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                CatalogueKeywordField(query, onQuery, hint = "查找章内正文", enabled = active, focusRequester = focus,
+                CatalogueKeywordField(query, onQuery, hint = "查找正文或输入段号", enabled = active, focusRequester = focus,
                     modifier = Modifier.weight(1f).onPreviewKeyEvent { event ->
-                        if ((event.key != Key.Enter && event.key != Key.NumPadEnter) || !active || !focusedWindow || first == null ||
-                            event.isAltPressed || event.isCtrlPressed || event.isShiftPressed || event.isMetaPressed)
-                            return@onPreviewKeyEvent false
+                        if ((event.key != Key.Enter && event.key != Key.NumPadEnter) || !active || !focusedWindow ||
+                            event.isAltPressed || event.isShiftPressed || event.isMetaPressed) return@onPreviewKeyEvent false
+                        if (number != null && (event.isCtrlPressed || pressedNumber != null)) {
+                            if (event.type == KeyEventType.KeyDown) pressedNumber = number
+                            if (event.type == KeyEventType.KeyUp) {
+                                val confirmed = pressedNumber == number
+                                pressedNumber = null
+                                if (confirmed) onGoTo(number - 1)
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                        if (first == null || event.isCtrlPressed) return@onPreviewKeyEvent false
                         if (event.type == KeyEventType.KeyDown) pressedMatch = first
                         if (event.type == KeyEventType.KeyUp) {
                             val confirmed = pressedMatch === first
@@ -1406,15 +1484,20 @@ private fun NovelFindPanel(
                     })
                 if (short) NovelReaderAction(Icons.Outlined.Close, "关闭章内查找", active, onClick = onClose)
             }
-            if (!tight || matches.isEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (!tight || matches.isEmpty() || number != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (number != null) MotionTextButton(onClick = { onGoTo(number - 1) }, enabled = active,
+                    modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("转到第 $number 段", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 Column(Modifier.weight(1f).padding(horizontal = 4.dp, vertical = 4.dp)) {
                     Text(summary, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
                         maxLines = if (short) 1 else 2, overflow = TextOverflow.Ellipsis)
-                    if (!short && platformKind == PlatformKind.DESKTOP && first != null) {
-                        Text("回车定位第 ${first.index + 1} 段", color = colors.primary, style = MaterialTheme.typography.labelSmall)
+                    if (!short && platformKind == PlatformKind.DESKTOP) {
+                        val hint = if (number != null) "Ctrl+Enter 按段号跳转" else first?.let { "回车定位第 ${it.index + 1} 段" }
+                        if (hint != null) Text(hint, color = colors.primary, style = MaterialTheme.typography.labelSmall)
                     }
                 }
-                if (results != null && matches.size > 1) {
+                if (results != null && matches.size > 1 && showArrows) {
                     NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一匹配段", active) {
                         results.neighbour(position, true)?.let(onJump)
                     }
@@ -1530,21 +1613,24 @@ private fun NovelReadingSettings(
     Column(Modifier.fillMaxWidth().heightIn(max = 680.dp).padding(horizontal = 16.dp, vertical = 8.dp)) {
         ReaderPanelHeading("阅读设置", "关闭阅读设置", onClose)
         MotionTabs(page, listOf("排版", "纸张与操作"), onSelect = { page = it }, modifier = Modifier.fillMaxWidth(),
-            controlHeight = 42.dp * scale, foreground = colors.onSurface, muted = colors.onSurfaceVariant,
+            controlHeight = 44.dp * scale, foreground = colors.onSurface, muted = colors.onSurfaceVariant,
             selectedFontWeight = FontWeight.SemiBold, treatment = MotionTabTreatment.Underline)
-        if (saveFailed) Text("阅读设置未能保存", Modifier.padding(vertical = 4.dp),
-            color = colors.error, style = MaterialTheme.typography.bodySmall)
+        if (saveFailed) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("阅读设置未能保存", Modifier.weight(1f), color = colors.error, style = MaterialTheme.typography.bodySmall)
+            MotionTextButton(onClick = { update(appearance) }) { Text("重试") }
+        }
         key(page) {
             Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
-                .padding(top = 14.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                // Preview only the current paragraph. No duplicate text layout of the whole chapter.
-                val shape = RoundedCornerShape(14.dp)
+                .padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(if (page == 0) 8.dp else 16.dp)) {
+                // Keep the preview bounded even when a source sends a whole chapter as one paragraph.
+                val shape = RoundedCornerShape(12.dp)
                 Box(Modifier.fillMaxWidth().background(novelPaper(appearance.theme), shape)
-                    .border(1.dp, colors.outlineVariant, shape).padding(14.dp)) {
+                    .border(1.dp, colors.outlineVariant, shape).padding(16.dp)) {
                     Text(sample.take(180).trim(), color = novelInk(appearance.theme),
                         style = MaterialTheme.typography.bodyLarge.copy(
                             fontFamily = if (appearance.serif) FontFamily.Serif else MaterialTheme.typography.bodyLarge.fontFamily,
                             fontSize = appearance.textSize.sp,
+                            textAlign = if (appearance.justify) TextAlign.Justify else TextAlign.Start,
                             lineHeight = (appearance.textSize * (1.6f + appearance.leading * .23f)).sp,
                             textIndent = TextIndent(firstLine = if (appearance.indent) (appearance.textSize * 2).sp else 0.sp)),
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1559,11 +1645,23 @@ private fun NovelReadingSettings(
                     NovelTypeChoice("行距", appearance.leading, novelLineSpacings) {
                         update(appearance.copy(leading = it))
                     }
+                    NovelTypeChoice("段距", appearance.paragraphGap, novelLineSpacings) {
+                        update(appearance.copy(paragraphGap = it))
+                    }
+                    NovelTypeChoice("对齐", if (appearance.justify) 1 else 0, listOf("自然", "两端")) {
+                        update(appearance.copy(justify = it == 1))
+                    }
                     NovelTypeChoice("正文宽度", appearance.lineWidth, listOf("窄", "适中", "宽")) {
                         update(appearance.copy(lineWidth = it))
                     }
                     ReaderToggle("首行缩进", appearance.indent, "为没有前导空格的段落缩进两字。") {
                         update(appearance.copy(indent = it))
+                    }
+                    val defaults = appearance.copy(textSize = 18, leading = 1, paragraphGap = 1, lineWidth = 1,
+                        serif = false, indent = false, justify = false)
+                    MotionTextButton(onClick = { update(defaults) }, enabled = defaults != appearance,
+                        modifier = Modifier.align(Alignment.End).heightIn(min = 44.dp)) {
+                        Text("恢复默认排版")
                     }
                 } else {
                     NovelPaperSwatches(appearance.theme) { update(appearance.copy(theme = it)) }
@@ -1574,7 +1672,7 @@ private fun NovelReadingSettings(
                         update(appearance.copy(screenPaging = it))
                     }
                     if (platformKind == PlatformKind.DESKTOP) Text(
-                        "Ctrl+F 查找正文，F3 查看下一匹配段，Shift+F3 回到上一匹配段。跳转后按 Ctrl+Z 回到原位。",
+                        "Ctrl+D 切换当前段书签。Ctrl+F 查找正文或输入段号。F3 下一处，Shift+F3 上一处。Ctrl+Z 回到跳转前。",
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     if (platformKind == PlatformKind.ANDROID) ReaderToggle("保持常亮", appearance.keepScreenOn) {
                         update(appearance.copy(keepScreenOn = it))
@@ -1588,13 +1686,25 @@ private fun NovelReadingSettings(
 @Composable
 private fun NovelTypeChoice(label: String, selection: Int, options: List<String>, choose: (Int) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(label, style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
-        MotionTabs(selection, options, onSelect = choose, modifier = Modifier.fillMaxWidth(),
-            foreground = colors.onSurface, muted = colors.onSurfaceVariant, track = colors.onSurface.copy(alpha = .045f),
-            indicator = colors.primary.copy(alpha = .13f), treatment = MotionTabTreatment.Soft,
-            selectedFontWeight = FontWeight.SemiBold, fullWidthIndicator = true, role = Role.RadioButton,
-            controlHeight = 44.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val controls: @Composable (Modifier) -> Unit = { modifier ->
+        MotionTabs(selection, options, onSelect = choose, modifier = modifier,
+            foreground = colors.primary, muted = colors.onSurfaceVariant, indicator = colors.primary,
+            treatment = MotionTabTreatment.Underline, selectedFontWeight = FontWeight.SemiBold,
+            role = Role.RadioButton, controlHeight = 44.dp * scale, fontSize = 14.sp)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (maxWidth >= 316.dp * scale) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, Modifier.width(80.dp * scale), style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+                controls(Modifier.weight(1f))
+            }
+        } else {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(label, style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+                controls(Modifier.fillMaxWidth())
+            }
+        }
     }
 }
 

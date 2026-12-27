@@ -1,7 +1,9 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.outlined.Search
+import dev.mangaflow.ui.motion.MotionIconButton
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
@@ -43,46 +45,55 @@ private suspend fun overview(entries: List<TodayEntry>): Overview {
     if (lead != null) used += lead.key
     val updates = available.filter { it.updated && it.key !in used }.sortedByDescending { it.updatedAt }.take(6)
     updates.forEach { used += it.key }
-    return Overview(lead, recent, updates, suggestions.filterNot { it.entry.key in used }.take(8))
+    return Overview(lead, recent, updates, suggestions.filterNot { it.entry.key in used }.take(36))
 }
 
 @Composable
 internal fun TodayOverview(
     entries: List<TodayEntry>, position: LazyGridState, wide: Boolean,
     loading: Boolean, open: (TodayEntry) -> Unit, onAll: () -> Unit,
+    findTitle: (TodayEntry) -> Unit, relay: @Composable () -> Unit,
 ) {
     val state = remember(entries) { mutableStateOf<Overview?>(null) }
     LaunchedEffect(state) { state.value = withContext(Dispatchers.Default) { overview(entries) } }
     val panel = state.value ?: return
     val lead = panel.lead
+    val pool = panel.suggestions
+    val batch = if (wide) 6 else 4
+    var offset by remember(pool) { mutableIntStateOf(0) }
+    val shown = if (pool.size <= batch) pool else List(batch) { pool[(offset + it) % pool.size] }
     if (lead == null) {
-        if (entries.isNotEmpty()) {
-            TodayGrid(wide, position) {
+        TodayGrid(wide, position) {
+            item("relay", span = { GridItemSpan(maxLineSpan) }) { relay() }
+            if (entries.isNotEmpty()) {
                 section("最近打开", onAll)
-                items(entries.take(6), key = { it.key }) { TodayLine(it, null, open) }
+                items(entries.take(6), key = { it.key }) { TodayLine(it, null, open, findTitle) }
+            } else if (!loading) item("empty", span = { GridItemSpan(maxLineSpan) }) {
+                TodayEmpty("还没有收藏或进度", "收藏一部作品，或从任一专区开始阅读、观看或游玩。")
             }
-        } else if (!loading) TodayEmpty("还没有收藏或进度",
-            "收藏一部作品，或从任一专区开始阅读、观看或游玩。")
+        }
         return
     }
     TodayGrid(wide, position) {
-        item("lead", span = { GridItemSpan(maxLineSpan) }) { TodayLead(lead, wide, open) }
+        item("lead", span = { GridItemSpan(maxLineSpan) }) { TodayLead(lead, wide, open, findTitle) }
         if (panel.recent.isNotEmpty()) {
             section("上次打开", onAll)
             items(panel.recent, key = { "recent:" + it.key }, contentType = { "work" }) {
-                TodayLine(it, null, open)
+                TodayLine(it, null, open, findTitle)
             }
         }
+        item("relay", span = { GridItemSpan(maxLineSpan) }) { relay() }
         if (panel.updates.isNotEmpty()) {
             section("追更动态")
             items(panel.updates, key = { "fresh:" + it.key }, contentType = { "work" }) {
-                TodayLine(it, null, open)
+                TodayLine(it, null, open, findTitle)
             }
         }
-        if (panel.suggestions.isNotEmpty()) {
-            section("为你推荐")
-            items(panel.suggestions, key = { "suggest:" + it.entry.key }, contentType = { "work" }) {
-                TodayLine(it.entry, it.reason, open)
+        if (shown.isNotEmpty()) {
+            if (pool.size <= batch) section("为你推荐")
+            else section("为你推荐", { offset = (offset + batch) % pool.size }, "换一批")
+            items(shown, key = { "suggest:" + it.entry.key }, contentType = { "work" }) {
+                TodayLine(it.entry, it.reason, open, findTitle)
             }
         }
         if (panel.recent.isEmpty()) item("all", span = { GridItemSpan(maxLineSpan) }) {
@@ -93,13 +104,13 @@ internal fun TodayOverview(
     }
 }
 
-private fun LazyGridScope.section(label: String, onAll: (() -> Unit)? = null) {
+private fun LazyGridScope.section(label: String, onAll: (() -> Unit)? = null, action: String = "查看全部") {
     item(label, span = { GridItemSpan(maxLineSpan) }, contentType = "label") {
         Row(Modifier.fillMaxWidth().padding(top = 10.dp).heightIn(min = 44.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold)
-            if (onAll != null) MotionTextButton(onClick = onAll) { Text("查看全部") }
+            if (onAll != null) MotionTextButton(onClick = onAll) { Text(action) }
         }
     }
 }
@@ -127,20 +138,23 @@ internal fun TodayEmpty(title: String, message: String) {
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun Modifier.openWork(entry: TodayEntry, open: (TodayEntry) -> Unit): Modifier {
+private fun Modifier.openWork(entry: TodayEntry, open: (TodayEntry) -> Unit, findTitle: ((TodayEntry) -> Unit)?): Modifier {
     val interaction = remember(entry.key) { MutableInteractionSource() }
     return preferencePointerSurface(interaction).motionPress(interaction, entry.eligible, pressedScale = .986f)
-        .clickable(interactionSource = interaction, indication = null, enabled = entry.eligible,
+        .combinedClickable(interactionSource = interaction, indication = null, enabled = entry.eligible,
+            onLongClickLabel = if (findTitle == null) null else "查找同名作品",
+            onLongClick = if (findTitle == null) null else ({ findTitle(entry) }),
             role = Role.Button, onClickLabel = entry.action, onClick = { open(entry) })
 }
 
 @Composable
-private fun TodayLead(entry: TodayEntry, wide: Boolean, open: (TodayEntry) -> Unit) {
+private fun TodayLead(entry: TodayEntry, wide: Boolean, open: (TodayEntry) -> Unit, findTitle: (TodayEntry) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val bg = Brush.linearGradient(listOf(colors.primary.copy(alpha = .16f),
         colors.primary.copy(alpha = .055f), colors.tertiary.copy(alpha = .10f)))
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(bg).openWork(entry, open)
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(bg).openWork(entry, open, findTitle)
         .padding(if (wide) 24.dp else 16.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (wide) 28.dp else 16.dp)) {
         TodayCover(entry, Modifier.width(if (wide) 144.dp else 94.dp)
@@ -151,9 +165,14 @@ private fun TodayLead(entry: TodayEntry, wide: Boolean, open: (TodayEntry) -> Un
                 entry.resume || entry.lastAt > 0 -> "上次打开"
                 else -> "为你推荐"
             }
-            Text(entry.kind.label + "  ·  " + caption, color = colors.primary,
-                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(if (wide) 12.dp else 6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(entry.kind.label + "  ·  " + caption, Modifier.weight(1f), color = colors.primary,
+                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                MotionIconButton(onClick = { findTitle(entry) }, tooltip = "查找同名作品",
+                    modifier = Modifier.size(44.dp)) {
+                    Icon(Icons.Outlined.Search, "查找同名作品", Modifier.size(19.dp), tint = colors.primary)
+                }
+            }
             Text(entry.title, style = if (wide) MaterialTheme.typography.headlineMedium
                 else MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 2,
                 overflow = TextOverflow.Ellipsis)
@@ -176,14 +195,15 @@ private fun TodayLead(entry: TodayEntry, wide: Boolean, open: (TodayEntry) -> Un
 }
 
 @Composable
-internal fun TodayLine(entry: TodayEntry, reason: String?, open: (TodayEntry) -> Unit) {
+internal fun TodayLine(entry: TodayEntry, reason: String?, open: (TodayEntry) -> Unit,
+    findTitle: ((TodayEntry) -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     val detail = when {
         !entry.eligible -> entry.action
         !reason.isNullOrBlank() -> reason
         else -> entry.position.ifBlank { entry.subtitle }
     }
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).openWork(entry, open)
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).openWork(entry, open, findTitle)
         .padding(horizontal = 6.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         TodayCover(entry, Modifier.width(58.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(7.dp)))

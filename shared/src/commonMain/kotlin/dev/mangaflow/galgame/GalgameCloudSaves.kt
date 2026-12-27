@@ -4,9 +4,29 @@ import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.secureRandomBytes
 import dev.mangaflow.platform.sha256
 
-internal data class GalCloudSaveVersion(val name: String, val uploadedAt: Long, val size: Long?)
+internal data class GalCloudSaveVersion(
+    val name: String, val uploadedAt: Long, val size: Long?, val localKey: String,
+)
 
 internal data class GalCloudSaveListing(val versions: List<GalCloudSaveVersion>, val connection: String)
+
+/** Only application-authored transport messages may pass through to the UI.
+ * Filesystem, server and client failures can contain paths or credentials. */
+internal class GalCloudRequestFailure(message: String) : IllegalStateException(message)
+
+internal fun galCloudFailure(error: Exception): String {
+    if (error is GalCloudRequestFailure) return error.message ?: "云存档传输失败。"
+    return when (error.message) {
+        "WebDAV 连接已更改，请重新读取。", "WebDAV 线路已更改，请刷新后重试。",
+        "WebDAV 连接或配对码已更改，请重新读取云端版本。" -> "连接或配对已更改，请重新读取云端版本。"
+        "云端存档校验失败，请换一个版本。", "这份云端存档属于另一组配对，已停止导入。" ->
+            "文件校验或配对未通过。请刷新列表或选择其他版本。"
+        "该存档目录还没有文件。" -> "存档目录为空，请先在游戏中保存并退出。"
+        "存档目录超过 2 GB，请选择更具体的目录。" -> "存档超过 2 GB，请选择更具体的目录。"
+        "无法保存配对码，请检查本机存储空间。" -> "配对保存失败，请检查本机存储空间。"
+        else -> "云存档操作失败，请检查 WebDAV 配置、存档目录权限及本机剩余空间后重试。"
+    }
+}
 
 private val galCloudPairingPattern = Regex("[a-f0-9]{64}")
 

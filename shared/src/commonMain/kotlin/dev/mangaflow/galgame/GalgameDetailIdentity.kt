@@ -47,6 +47,7 @@ internal fun galDetailProgress(game: GalGame): String? {
 }
 
 private fun GalGame.detailBuild(): String = listOfNotNull(
+    resolveGalRunner(this).takeUnless { it == GalRunner.AUTO }?.displayTitle(),
     onlineSource?.title, androidPackageName,
     androidVersionCode?.let { "版本号 $it" },
     folderUri?.let { locationDetail() }?.takeUnless { it.isBlank() || it == title },
@@ -62,6 +63,7 @@ internal fun GalEditionSummary(
         version?.let { it.libraryBuildLabel() ?: it.engine.takeUnless { engine -> engine == GalEngine.UNKNOWN }?.title ?: it.title }
     }
     val information = listOfNotNull(
+        version?.let(::resolveGalRunner)?.takeUnless { it == GalRunner.AUTO }?.displayTitle(),
         mode?.takeUnless { it == GalEntryMode.READY }?.label,
         activity.takeIf { version != null },
     ).joinToString(" · ")

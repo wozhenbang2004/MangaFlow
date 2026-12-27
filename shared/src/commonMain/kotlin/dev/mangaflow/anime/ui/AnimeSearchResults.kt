@@ -69,7 +69,6 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.platform.platformKind
-import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopMenuAction
@@ -292,8 +291,6 @@ internal fun LazyListScope.animeSearchResults(
 ) {
     val groups = search.groups
     val providerNames = search.sources.associate { it.providerId to it.name }
-    val splitVersionFacts = !matchingReference && !search.indexOnly &&
-        (platformKind == PlatformKind.ANDROID || windowsPlatform)
     // Results can already be opened while other providers are queued, checking or retrying.
     // Count finished requests separately from matched works and failed requests.
     val total = search.sources.size + 1
@@ -302,7 +299,7 @@ internal fun LazyListScope.animeSearchResults(
     val returned = total - pending
     val cached = search.index.fromCache || search.sources.any { it.fromSearchCache }
     val loading = pending > 0 || search.grouping
-    val distinguishQueries = splitVersionFacts
+    val distinguishQueries = !matchingReference && !search.indexOnly
     item(key = "search-overview", contentType = "anime-search-overview") {
         val colors = MaterialTheme.colorScheme
         val owner = Triple(search.query, search.catalogProvider, search.indexOnly)
@@ -475,7 +472,12 @@ internal fun LazyListScope.animeSearchResults(
                     if (it.resume?.completed == true) action else action + " · " + animeWatchLocation(it)
                 },
                 onResume = entry?.let { saved -> { onResume(saved) } },
-                splitVersionFacts = splitVersionFacts, matchedQuery = search.query,
+                versionStatus = when {
+                    choose != null || onBrowseVersions == null || !distinguishQueries || search.sources.isEmpty() -> null
+                    loading -> "正在匹配播放版本"
+                    failureCount > 0 -> "部分来源未响应"
+                    else -> "当前来源未匹配到版本"
+                }, matchedQuery = search.query,
                 modifier = if (focusTarget != null && focusTarget.first == group.key)
                     Modifier.focusRequester(focusTarget.second) else Modifier,
                 onVersions = choose)
@@ -483,7 +485,7 @@ internal fun LazyListScope.animeSearchResults(
     }
     if (twoColumns) {
         items((groups.size + 1) / 2, key = { row -> groups[row * 2].key }, contentType = { "anime-result-pair" }) { row ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 for (index in row * 2..row * 2 + 1) {
                     val group = groups.getOrNull(index)
                     if (group == null) Spacer(Modifier.weight(1f)) else key(group.key) {
@@ -534,7 +536,7 @@ internal fun AnimeSearchWorkRow(
     catalogueResult: Boolean = false,
     resumeLabel: String? = null,
     onResume: (() -> Unit)? = null,
-    splitVersionFacts: Boolean = false,
+    versionStatus: String? = null,
     matchedQuery: String = "",
     posters: List<AnimeCover>? = null,
     resumeProgress: AnimeWatchProgress? = null,
@@ -545,8 +547,9 @@ internal fun AnimeSearchWorkRow(
     val interaction = remember(subject.id) { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
     val muted = colors.onSurfaceVariant
-    val target = modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).catalogueRowFeedback(interaction)
-        .motionPress(interaction, enabled = active, pressedScale = .985f)
+    val target = modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).catalogueRowFeedback(interaction)
+        .motionPress(interaction, enabled = active, pressedScale = if (catalogueResult) 1f else .985f,
+            releaseAccent = !catalogueResult)
         .combinedClickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = openLabel, onClick = onOpen, onLongClick = onLongClick,
             onLongClickLabel = longClickLabel.takeIf { onLongClick != null })
@@ -565,9 +568,9 @@ internal fun AnimeSearchWorkRow(
             val play = remember(subject.id) { MutableInteractionSource() }
             Box(Modifier.heightIn(min = 48.dp).clickable(enabled = active, interactionSource = play,
                 indication = null, role = Role.Button, onClickLabel = "播放${subject.title}", onClick = onResume)
-                .motionPress(play, active, pressedScale = .97f), contentAlignment = Alignment.CenterStart) {
-                Row(Modifier.background(colors.primary.copy(alpha = .09f), RoundedCornerShape(9.dp))
-                    .padding(horizontal = 9.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
+                .motionPress(play, active, pressedScale = 1f, releaseAccent = false), contentAlignment = Alignment.CenterStart) {
+                Row(Modifier.background(colors.primary.copy(alpha = .09f), RoundedCornerShape(8.dp))
+                    .padding(8.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (resumeProgress != null && !resumeProgress.completed && animeWatchFraction(resumeProgress) != null)
                         AnimeWatchProgressMark(resumeProgress, completed = false, modifier = Modifier.clearAndSetSemantics { }, size = 16.dp)
@@ -580,25 +583,12 @@ internal fun AnimeSearchWorkRow(
         }
     }
     val versions: @Composable () -> Unit = {
-        if (onVersions != null && splitVersionFacts) {
+        if (onVersions != null) {
             AnimeSearchVersionTrigger(sources, versionCount, active, onVersions)
-        } else if (onVersions != null) {
-            val label = when {
-                sources.size == 1 && versionCount == 1 -> sources.single().second + " · 查看版本"
-                sources.size > 1 && sources.size != versionCount -> "${sources.size} 个来源 · $versionCount 个版本"
-                else -> "查看 $versionCount 个版本"
-            }
-            Row(Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = active,
-                role = Role.Button, onClickLabel = "选择番剧版本", onClick = onVersions)
-                .heightIn(min = 48.dp).semantics(mergeDescendants = true) {
-                    contentDescription = label + "，" + sources.joinToString("、") { it.second }
-                }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                sources.take(if (LocalDensity.current.fontScale > 1.3f) 1 else 2).forEach { (id, name) ->
-                    AnimeSourceMark(id, name, size = 16.dp)
-                }
-                Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+        } else if (versionStatus != null) {
+            Box(Modifier.heightIn(min = 48.dp).padding(horizontal = 4.dp), contentAlignment = Alignment.CenterStart) {
+                Text(versionStatus, style = MaterialTheme.typography.labelMedium, color = muted,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         } else if (sources.isNotEmpty()) Row(Modifier.semantics { contentDescription = "收录来源：" + sources.joinToString("、") { it.second } },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -620,7 +610,7 @@ internal fun AnimeSearchWorkRow(
             if (posters == null) AnimePoster(subject, slot)
             else AnimePoster(posters, subject.title.ifBlank { subject.originalTitle }, slot)
         }, identity = identity, details = details, actions = versions,
-            hasContinuation = onResume != null && resumeLabel != null, manyActions = sources.size > 2)
+            hasContinuation = onResume != null && resumeLabel != null)
     } else {
         // The in-player rail and native version picker only need a small fixed poster.
         Row(target, verticalAlignment = Alignment.CenterVertically,
@@ -635,8 +625,7 @@ internal fun AnimeSearchWorkRow(
     }
 }
 
-/** The source is evidence about the result; the independent count describes the same existing action. */
-@OptIn(ExperimentalLayoutApi::class)
+/** A new provider changes the facts within one action. It must not move the next result under a finger. */
 @Composable
 private fun AnimeSearchVersionTrigger(
     sources: List<Pair<String, String>>, versionCount: Int, active: Boolean, onVersions: () -> Unit,
@@ -647,30 +636,30 @@ private fun AnimeSearchVersionTrigger(
     val first = known.firstOrNull()
     val action = "查看 $versionCount 个版本"
     val description = if (first == null) action else "$action。已识别来源：${known.joinToString("、") { it.second }}"
-    FlowRow(
-        Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val showSource = first != null && maxWidth >= 64.dp + 140.dp * scale
+        val narrow = maxWidth < 32.dp + 96.dp * scale
+        Row(Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(8.dp))
             .clickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
                 onClickLabel = "选择番剧版本", onClick = onVersions)
-            .motionPress(interaction, enabled = active, pressedScale = .985f)
+            .motionPress(interaction, enabled = active, pressedScale = 1f, releaseAccent = false)
             .semantics(mergeDescendants = true) { contentDescription = description }
-            .padding(horizontal = 4.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
-        itemVerticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (first != null) Row(Modifier.clearAndSetSemantics { },
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AnimeSourceMark(first.first, first.second, size = 16.dp)
-            // Long names can wrap within the source group: never replace them with a different source.
-            val source = first.second + if (known.size > 1) " · +${known.size - 1}" else ""
-            Text(source, Modifier.weight(1f, fill = false),
-                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-        }
-        Row(Modifier.clearAndSetSemantics { }, verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(action, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
-                color = colors.primary)
+            .padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (showSource && first != null) {
+                AnimeSourceMark(first.first, first.second, Modifier.clearAndSetSemantics { }, size = 16.dp)
+                Text(first.second, Modifier.weight(1f, fill = false).clearAndSetSemantics { },
+                    style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (known.size > 1) Text("+${known.size - 1}", Modifier.clearAndSetSemantics { },
+                    style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 1)
+            }
+            Text(if (narrow) "$versionCount 版" else action,
+                (if (showSource) Modifier else Modifier.weight(1f, fill = false)).clearAndSetSemantics { },
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = colors.primary)
         }
     }

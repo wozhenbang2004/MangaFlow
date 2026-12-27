@@ -622,6 +622,12 @@ fun SettingsScreen(
                     InterfaceGradientSettings(expandedSetting == "gradient", { toggleSetting("gradient") },
                         wallpaper = !hasGlassChoice && wallpaper.mediaPath != null && wallpaper.strength > 0f,
                         header = searchTarget("gradient"))
+                    if (desktop) Box(searchTarget("exterior-navigation")) {
+                        val external by rememberExteriorPreference()
+                        SettingsToggle("将专区切换放在窗口外", external, Icons.Outlined.ViewDay) {
+                            setExteriorNavigation(context, it)
+                        }
+                    }
                     if (hasGlassChoice) DesktopGlassMaterialSettings(searchTarget("glass-material"))
                     SettingsDisclosure("字体", if (desktop) interfaceFontSettingValue() else "", Icons.Outlined.TextFields,
                         expandedSetting == "fonts", { toggleSetting("fonts") }, headerModifier = searchTarget("fonts")) {
@@ -922,6 +928,7 @@ fun SettingsScreen(
         add(DesktopSettingsLink(1, "主题与配色", "皮肤 佳代子 绫波丽 渐变配色 背景 颜色 纯色 雾蓝 海盐 青松 紫藤 樱霞 琥珀 极光 石墨", Icons.Outlined.Palette) {
             openSetting("gradient")
         })
+        if (desktop) add(DesktopSettingsLink(1, "专区导航位置", "标题栏 外置 悬浮 窗口外 Kayo 菜单") { openSetting("exterior-navigation") })
         if (hasGlassChoice) add(DesktopSettingsLink(1, "玻璃材质", "透光 清透 磨砂 毛玻璃") { openSetting("glass-material") })
         add(DesktopSettingsLink(1, "字体", "字形 排版 导入") { openSetting("fonts") })
         add(DesktopSettingsLink(1, "壁纸", "图片 桌面 轮换 背景", Icons.Outlined.Image) { openSetting("wallpaper") })

@@ -109,7 +109,7 @@ import kotlinx.coroutines.delay
 
 internal data class DesktopDestination(
     val title: String, val icon: ImageVector, val groupHeading: String? = null, val utility: Boolean = false,
-    val account: Boolean = false, val accountName: String? = null,
+    val account: Boolean = false, val accountName: String? = null, val today: Boolean = false,
 )
 
 internal data class DesktopZone(
@@ -407,6 +407,8 @@ internal fun DesktopProfileNavigation(
         }
     }
     val motion = LocalMotionEnabled.current && !access.touchExploration && !access.increaseContrast
+    val unfold = animateFloatAsState(if (visible || overTrigger && !suppressed) 1f else 0f,
+        if (motion) tween(MangaMotion.Quick) else snap(), label = "zone-mark-fold")
     val rotation = animateFloatAsState(if (visible) 180f else 0f,
         if (motion) tween(MangaMotion.Quick) else snap(), label = "zone-picker-chevron")
     Box {
@@ -422,17 +424,20 @@ internal fun DesktopProfileNavigation(
                 stateDescription = if (visible) "已展开" else "已收起"
             }, enabled = enabled, shape = RoundedCornerShape(11.dp),
             colors = ButtonDefaults.textButtonColors(
-                containerColor = if (visible) colors.primary.copy(alpha = .12f)
-                    else colors.onSurface.copy(alpha = if (overTrigger) .085f else .045f)),
+                containerColor = when {
+                    visible -> colors.primary.copy(alpha = .12f)
+                    overTrigger -> colors.onSurface.copy(alpha = .065f)
+                    else -> Color.Transparent
+                }),
             contentPadding = PaddingValues(horizontal = if (compact) 3.dp else 6.dp)) {
             Box(Modifier.size(if (compact) 26.dp else 32.dp), contentAlignment = Alignment.Center) {
-                KayoMark(access.increaseContrast)
+                KayoMark(access.increaseContrast, unfold)
                 current?.activity?.invoke()
             }
             if (!compact) {
                 Spacer(Modifier.width(5.dp))
                 Text(title, Modifier.weight(1f).clearAndSetSemantics { },
-                    color = colors.onSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Icon(Icons.Outlined.ExpandMore, null, Modifier.size(if (compact) 14.dp else 16.dp)

@@ -140,7 +140,7 @@ internal suspend fun todayPicks(entries: List<TodayEntry>): List<TodayPick> = wi
             usedKinds += pick.entry.kind
             usedReasons += pick.reason
             chosen += pick
-            if (chosen.size == 12) return@withContext chosen
+            if (chosen.size == 48) return@withContext chosen
         }
     }
     chosen

@@ -273,6 +273,7 @@ private class DiscoveryHistory(
     val partial: Map<String, AnimeWatchProgress> = emptyMap(),
     val recent: List<AnimeLibraryEntry> = emptyList(),
     val featured: Map<String, AnimeLibraryEntry> = emptyMap(),
+    val followed: Set<String> = emptySet(),
 )
 
 /** One pass over saved entries. Only known subjects can display a checkpoint;
@@ -283,14 +284,18 @@ private fun rememberDiscoveryHistory(
     candidates: List<AnimeFeaturedEntry> = emptyList(),
 ): DiscoveryHistory {
     val requested = remember(candidates) { candidates.mapNotNull { it.discoveryItem.subject?.id }.toSet() }
+    val calendar = if (overview) state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.CALENDAR)] else null
+    val scheduled = remember(calendar?.items) { calendar?.items?.mapNotNull { it.subject?.id }?.toSet().orEmpty() }
     return remember(state.library, state.libraryReadUnavailable, state.dismissedResume, controller,
-        state.detail.takeIf { overview }, requested, overview) {
+        state.detail.takeIf { overview }, requested, scheduled, overview) {
         if (state.libraryReadUnavailable) return@remember DiscoveryHistory()
         val partial = mutableMapOf<String, AnimeWatchProgress>()
         val featured = mutableMapOf<String, AnimeLibraryEntry>()
         val recent = ArrayList<AnimeLibraryEntry>(WATCH_HISTORY_PREVIEW)
+        val followed = mutableSetOf<String>()
         for (entry in state.library) {
             val id = entry.subject.id
+            if (entry.followed && id.isNotBlank() && id in scheduled) followed += id
             val row = entry.resume ?: continue
             if (!row.completed && row.positionMs > 0L && row.belongsToWatchHistory(id) &&
                 row.updatedAt > (state.dismissedResume[id] ?: -1L)) partial[id] = row
@@ -307,7 +312,7 @@ private fun rememberDiscoveryHistory(
                 recent.add(position, entry)
             }
         }
-        DiscoveryHistory(partial, recent, featured)
+        DiscoveryHistory(partial, recent, featured, followed)
     }
 }
 
@@ -362,7 +367,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
     val recent = history.recent
     val featuredHistory = history.featured
     val queue = if (featuredHistory.values.any { it.resume?.localDownloadId != null })
-        rememberAnimeHistoryQueue(controller) else AnimeHistoryQueue()
+        rememberAnimeHistoryQueue(controller) else remember { AnimeHistoryQueue() }
     val featured = remember(candidates, featuredHistory, controller, queue) {
         candidates.map { candidate ->
             val subject = candidate.discoveryItem.subject
@@ -436,13 +441,13 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
                 }
             }.orEmpty()
             AnimeHomeDiscoveryShortcuts(state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.CALENDAR)],
-                animeCalendarToday(contentActive), rankingCaption, contentActive,
+                animeCalendarToday(contentActive), history.followed, rankingCaption, contentActive,
                 onOpenSchedule?.let { open -> { if (ownsHome() && !showFilters) open() } },
                 onOpenRanking?.let { open -> { if (ownsHome() && !showFilters) open() } })
         }),
         catalogueHeader = { gridWidth ->
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                AnimeHomeCatalogueHeader(query, backdrop, contentActive, refreshing = feed?.loading == true && feed.items.isNotEmpty(),
+                AnimeHomeCatalogueHeader(query, backdrop, contentActive,
                     onConfigure = ::configure, onFilter = { if (ownsHome()) showFilters = true },
                     gridActions = {
                         AnimeCatalogueGridActions(gridWidth, state.discoveryColumns, backdrop, contentActive,
@@ -459,7 +464,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
 
 @Composable
 private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeState, active: Boolean,
-    refreshing: Boolean, onConfigure: (AnimeDiscoveryQuery) -> Unit, onFilter: () -> Unit,
+    onConfigure: (AnimeDiscoveryQuery) -> Unit, onFilter: () -> Unit,
     gridActions: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val restrictions = remember(query) { query.catalogueFilters() }
@@ -492,7 +497,6 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
                 }, onDismiss = { showOrders = false }, backdrop = backdrop, alignToStart = true,
                     panelModifier = Modifier.selectableGroup(), maximumWidth = 184.dp)
             }
-            if (refreshing) Icon(Icons.Outlined.Sync, "正在更新", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
             gridActions()
             val filterLabel = if (restrictions.isEmpty()) "筛选番剧" else "筛选番剧，已选 ${restrictions.size} 项"
             MotionIconButton(onClick = onFilter, enabled = active, modifier = Modifier.size(44.dp), tooltip = filterLabel) {
@@ -649,8 +653,9 @@ internal fun AnimeCatalogueGridActions(width: Dp, preference: Int?, backdrop: Ha
         // Phone users already have the same pull-to-refresh action on the catalogue.
         if (platformKind == PlatformKind.DESKTOP && onRefresh != null) {
             MotionIconButton(onClick = onRefresh, enabled = active && !loading,
-                modifier = Modifier.size(44.dp), tooltip = "刷新当前栏目") {
-                Icon(Icons.Outlined.Refresh, "刷新当前栏目", Modifier.size(19.dp))
+                modifier = Modifier.size(44.dp), tooltip = if (loading) "正在加载" else "刷新当前栏目") {
+                if (loading) Icon(Icons.Outlined.Sync, "正在加载", Modifier.size(20.dp))
+                else Icon(Icons.Outlined.Refresh, "刷新当前栏目", Modifier.size(20.dp))
             }
         }
     }
@@ -862,10 +867,9 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                 top = contentTopPadding + 4.dp, bottom = contentBottomPadding),
             horizontalArrangement = Arrangement.spacedBy(animeDiscoveryGap(columns)),
             verticalArrangement = Arrangement.spacedBy(when {
-                gallery && frame.compact -> 10.dp
-                columns == 1 -> 9.dp
+                gallery && frame.compact || columns == 1 -> 8.dp
                 desktop -> 20.dp
-                columns >= 4 -> 13.dp
+                columns >= 4 -> 12.dp
                 else -> 16.dp
             })) {
             if (gallery) item(key = "featured", span = { GridItemSpan(maxLineSpan) }) {

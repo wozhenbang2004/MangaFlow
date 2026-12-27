@@ -371,8 +371,11 @@ internal fun ExpandingSearchBar(
         }
         // An empty title/author query is exactly the toolbar height, without an empty result gutter.
         val inputOnly = expanded && query.isBlank() && searchTarget != SearchTarget.TAG && !scopeCopyOnly && !showEmptyResults
-        val exposedWidth = remember(progress, panelWidth) {
-            derivedStateOf { 44.dp + (panelWidth - 44.dp) * progress.value }
+        // The desktop trigger lives in another row. Showing a second growing button
+        // made focus and hit testing follow a moving edge. Animate only this panel's ink.
+        val fixedPanel = desktopWorkspace && externalTrigger && present
+        val exposedWidth = remember(progress, panelWidth, fixedPanel) {
+            derivedStateOf { if (fixedPanel) panelWidth else 44.dp + (panelWidth - 44.dp) * progress.value }
         }
         // The field is laid out at its final width from frame one. Even an empty field has its
         // caret at the far start, outside the reveal until only the start padding is clipped.
@@ -413,9 +416,11 @@ internal fun ExpandingSearchBar(
                 },
                 surfaceShape = SearchShellShape,
                 role = GlassSurfaceRole.SEARCH,
-                interactionSource = if (expanded && active) searchInteraction else null,
+                // Caret placement, word selection and a press on the editor must not
+                // refract or compress the results beneath the pointer.
+                interactionSource = null,
                 softCard = true,
-                materialExpansion = { progress.value },
+                materialExpansion = { if (fixedPanel) 1f else progress.value },
             ) {}
             Box(Modifier.clip(SearchShellShape)
                 .then(if (editorActive) Modifier.pointerInput(Unit) {} else Modifier)
@@ -426,7 +431,7 @@ internal fun ExpandingSearchBar(
                         minWidth = fullWidth, maxWidth = fullWidth, maxHeight = rowHeight + resultsRoom.roundToPx()))
                     val liveWidth = exposedWidth.value.roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
                     val fullHeight = if (inputOnly) rowHeight else content.height
-                    val lowerEdge = searchRevealWindow(progress.value, .24f, 1f)
+                    val lowerEdge = if (fixedPanel) 1f else searchRevealWindow(progress.value, .24f, 1f)
                     val liveHeight = (44.dp + (fullHeight.toDp() - 44.dp) * lowerEdge).roundToPx()
                         .coerceIn(constraints.minHeight, constraints.maxHeight)
                     layout(liveWidth, liveHeight) {
@@ -510,7 +515,7 @@ internal fun ExpandingSearchBar(
                             decorationBox = { input ->
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
                                     if (displayedQuery.isEmpty()) Text(placeholder,
-                                        style = MaterialTheme.typography.bodyLarge,
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
                                         color = colors.onSurfaceVariant,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     input()

@@ -1513,10 +1513,16 @@ private fun AnimeWorkspaceContent(
                 val searchScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val twoColumns = mediaSearchFitsTwoColumns(maxWidth, height, searchScale)
                 val needHistory = ownsResults && !matchingReference && !state.libraryReadUnavailable && search.groups.isNotEmpty()
-                val historyBySubject = remember(state.library, needHistory) {
+                fun showsResume(entry: AnimeLibraryEntry, live: AnimeScreenState): Boolean {
+                    val row = entry.resume ?: return false
+                    val id = entry.subject.id
+                    return row.belongsToWatchHistory(id) && (row.completed || row.positionMs > 0L) &&
+                        row.updatedAt > (live.dismissedResume[id] ?: -1L)
+                }
+                val historyBySubject = remember(state.library, state.dismissedResume, needHistory) {
                     if (!needHistory) emptyMap()
                     else state.library.asSequence()
-                        .filter { it.resume?.belongsToWatchHistory(it.subject.id) == true }
+                        .filter { showsResume(it, state) }
                         .associateBy { it.subject.id }
                 }
                 val headingCount = if (matchingReference || shareIndex != null) 2 else 1
@@ -1606,8 +1612,9 @@ private fun AnimeWorkspaceContent(
                             history = historyBySubject, onResume = { entry ->
                                 val live = controller.state.value
                                 val current = controller.searchState.value
-                                if (inputActive && ownsInput() && !live.libraryReadUnavailable &&
-                                    current.query == currentQuery().trim() && !current.indexOnly && current.catalogProvider == search.catalogProvider &&
+                                if (inputActive && ownsInput() && !live.libraryReadUnavailable && showsResume(entry, live) &&
+                                    live.libraryRestoreEpoch == state.libraryRestoreEpoch && current.query == currentQuery().trim() &&
+                                    !current.indexOnly && current.catalogProvider == search.catalogProvider &&
                                     current.groups.any { it.subject?.id == entry.subject.id }) {
                                     live.library.firstOrNull { it.subject.id == entry.subject.id && it.resume == entry.resume }
                                         ?.let { releaseSearchInput(); resume(it) }

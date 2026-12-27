@@ -146,7 +146,8 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
     val mangaTracking = dev.mangaflow.tracking.MangaTrackingController(application, library, scope,
         aniListClientId = dev.mangaflow.tracking.MangaTrackingBuildConfig.aniListClientId)
     val novelTracking by lazy { dev.mangaflow.novel.NovelTrackingController(application, scope, mangaTracking) }
-    val novelReadingActivity by lazy { dev.mangaflow.novel.NovelReadingActivity(application, scope) }
+    val novelReadingAppearance by lazy { dev.mangaflow.reader.NovelReadingAppearanceStore(application, scope) }
+    val novelReadingActivity by lazy { dev.mangaflow.novel.NovelLibraryStore.get(application).readingActivity }
     val adultProgressSync = dev.mangaflow.account.AdultProgressSyncController(application, library, scope) {
         bodySources.entries.value.filter { it.adult }.mapTo(mutableSetOf()) { it.source.id }
     }

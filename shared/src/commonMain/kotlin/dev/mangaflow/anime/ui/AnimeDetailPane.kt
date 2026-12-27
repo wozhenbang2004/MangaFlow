@@ -349,6 +349,7 @@ internal fun AnimeDetailPane(
     val completed = entry?.completedEpisodeIds.orEmpty()
     var episodeTab by rememberSaveable(subject.id) { mutableIntStateOf(0) }
     var episodeReversed by rememberSaveable(subject.id) { mutableStateOf(false) }
+    var episodeFilter by rememberSaveable(subject.id, state.libraryRestoreEpoch) { mutableIntStateOf(0) }
     var episodeQuery by rememberSaveable(subject.id) { mutableStateOf("") }
     var episodeSearch by rememberSaveable(subject.id) { mutableStateOf(false) }
     var episodeListChoice by rememberSaveable(subject.id) { mutableStateOf<Boolean?>(null) }
@@ -397,8 +398,18 @@ internal fun AnimeDetailPane(
     val search = episodeQuery.trim().takeIf { episodeSearch }.orEmpty()
     val android = platformKind == PlatformKind.ANDROID
     val episodeIndex = rememberAnimeEpisodeLookup(detail.episodes, episodeSearch)
-    val episodes = remember(selectedEpisodes, episodeIndex, episodeReversed, search) {
-        val matches = if (search.isEmpty()) selectedEpisodes else episodeIndex?.find(search).orEmpty()
+    val filterAvailable = !state.libraryReadUnavailable && detail.episodes.size > 1
+    val watchFilter = if (filterAvailable && !episodeSearch) EpisodeView.entries.getOrNull(episodeFilter) ?: EpisodeView.ALL
+        else EpisodeView.ALL
+    // Explicit search still covers every episode and special. Skip all progress scans in the ordinary view.
+    val filtered = if (watchFilter == EpisodeView.ALL) selectedEpisodes else
+        remember(selectedEpisodes, watchFilter, completed, subject.id, state.episodeProgress) {
+            selectedEpisodes.filter { episode ->
+                episode.subjectId == subject.id && episode.viewState(completed, state.episodeProgress) == watchFilter
+            }
+        }
+    val episodes = remember(filtered, episodeIndex, episodeReversed, search) {
+        val matches = if (search.isEmpty()) filtered else episodeIndex?.find(search).orEmpty()
         if (episodeReversed) matches.asReversed() else matches
     }
     SearchLayerBackHandler(android && interactive && detailTab == 0 && episodeSearch && !statusPresent && episodeMenuOwner == null) {
@@ -532,7 +543,7 @@ internal fun AnimeDetailPane(
         } }
         val horizontal = if (wide) 24.dp else 16.dp
         val toolsWidth = if (state.detailError == null) 144.dp else 188.dp
-        val compactTools = phone || sectionWidth - horizontal * 2 < toolsWidth + 240.dp * fontScale
+        val compactTools = phone || sectionWidth - horizontal * 2 < toolsWidth + 288.dp * fontScale
         val locateInMenu = compactTools && detail.episodes.size > 1 && savedProgress != null &&
             main.isNotEmpty() && extra.isNotEmpty() && sectionWidth - horizontal * 2 < toolsWidth + 156.dp * fontScale
         val contentInsets = screenFitContentInsets()
@@ -573,6 +584,7 @@ internal fun AnimeDetailPane(
             val target = if (playable) stockFirst else savedEpisode
             target?.let { episodeTab = if (native || it.kind == AnimeEpisodeKind.MAIN) 0 else 1 }
             closeEpisodeSearch()
+            episodeFilter = 0
             locatePlayable = playable
             locateTargetId = if (playable) target?.id else savedProgress?.episodeId
             locateRevision++
@@ -1100,7 +1112,9 @@ internal fun AnimeDetailPane(
                                         if (desktop && wide) listOf("正片 · ${main.size}", "特别篇 · ${extra.size}") else listOf("正片", "特别篇"),
                                         onSelect = { episodeTab = it }, modifier = Modifier.weight(1f), compact = true,
                                         controlHeight = if (phone) 48.dp else 44.dp, treatment = MotionTabTreatment.Soft)
-                                    else AnimeEpisodeCount(selectedEpisodes, completed, Modifier.weight(1f))
+                                    else if (watchFilter == EpisodeView.ALL) AnimeEpisodeCount(selectedEpisodes, completed, Modifier.weight(1f))
+                                    else Text("${watchFilter.caption} · ${filtered.size} 集", Modifier.weight(1f),
+                                        style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     if (detail.episodes.isNotEmpty() && state.detailError != null)
                                         AnimeDetailRefreshNotice(state.detailError, backdrop, paneActive, controller::retryCurrentDetail)
                                     if (savedProgress != null && !locateInMenu) DetailAction(Icons.Outlined.MyLocation, "定位上次观看集",
@@ -1113,30 +1127,23 @@ internal fun AnimeDetailPane(
                                             compact = compactTools || sectionWidth < 560.dp * fontScale) {
                                             episodeReversed = !episodeReversed
                                         }
-                                        if (compactTools) Box {
-                                            var menu by remember { mutableStateOf(false) }
-                                            LaunchedEffect(interactive, detailTab) { if (!interactive || detailTab != 0) menu = false }
-                                            DetailAction(Icons.Outlined.MoreHoriz, "剧集排序与布局", selected = menu,
-                                                hitSize = if (desktop) 36.dp else 48.dp, enabled = paneActive, onClick = { menu = true })
-                                            AnchoredActionMenu(menu, if (!menu) emptyList() else buildList {
-                                                if (locateInMenu) add(ActionMenuEntry("定位上次观看集",
-                                                    icon = Icons.Outlined.MyLocation, onClick = ::locateSavedEpisode))
-                                                if (orderInMenu) add(ActionMenuEntry(if (episodeReversed) "恢复目录原序" else "倒序查看目录",
-                                                    icon = Icons.Outlined.SwapVert) { episodeReversed = !episodeReversed })
-                                                add(ActionMenuEntry(if (listPreference) "集数网格" else "分集列表",
-                                                    icon = if (listPreference) Icons.Outlined.GridView else Icons.Outlined.ViewList) {
-                                                    episodeListChoice = !listPreference
-                                                })
-                                            }, onDismiss = { menu = false }, backdrop = backdrop, maximumWidth = 194.dp)
-                                        } else {
-                                            DetailAction(if (listPreference) Icons.Outlined.GridView else Icons.Outlined.ViewList,
-                                                if (listPreference) "切换为集数网格" else "切换为分集列表", enabled = paneActive,
-                                                onClick = { episodeListChoice = !listPreference })
-                                        }
+                                        AnimeEpisodeViewOptions(subject.id, selectedEpisodes, completed, state.episodeProgress, watchFilter,
+                                            filterAvailable, compactTools, paneActive, backdrop,
+                                            onFilter = { selected ->
+                                                if (paneActive && ownsWork() && watchFilter != selected) {
+                                                    appliedLocate = locateRevision
+                                                    forgetEpisodeReturn()
+                                                    episodeFilter = selected.ordinal
+                                                }
+                                            },
+                                            locate = if (locateInMenu) ::locateSavedEpisode else null,
+                                            reverse = if (orderInMenu) ({ episodeReversed = !episodeReversed }) else null,
+                                            reversed = episodeReversed, list = listPreference,
+                                            onLayout = { episodeListChoice = !listPreference })
                                     }
                                 }
-                                groups.SaveableStateProvider("$selectedTab:${search.isNotEmpty()}:$episodeReversed") {
-                                    val position = if (selectedTab == 0 && search.isEmpty() && !episodeReversed) scroll
+                                groups.SaveableStateProvider("$selectedTab:${search.isNotEmpty()}:$episodeReversed:${watchFilter.ordinal}") {
+                                    val position = if (selectedTab == 0 && search.isEmpty() && !episodeReversed && watchFilter == EpisodeView.ALL) scroll
                                         else rememberLazyListState()
                                     SideEffect { if (target == detailTab) activeCatalogScroll = position }
                                     var lastSearch by rememberSaveable(subject.id) { mutableStateOf("") }
@@ -1151,10 +1158,15 @@ internal fun AnimeDetailPane(
                                         val columns = if (listRows && phone) 1
                                             else if (listRows) ((freeWidth + 8.dp) / (282.dp * fontScale + 8.dp)).toInt().coerceIn(1, 3)
                                             else animeEpisodeGridColumns(freeWidth, fontScale, wide)
-                                        val rows = remember(episodes, columns) { episodes.chunked(columns) }
+                                        val rows = remember(episodes, columns) {
+                                            List((episodes.size + columns - 1) / columns) { row ->
+                                                episodes.subList(row * columns, minOf(episodes.size, (row + 1) * columns))
+                                            }
+                                        }
                                         val showStatus = episodes.isEmpty()
                                         val missingResume = savedProgress != null && savedEpisode == null && !state.detailLoading
-                                        val showRanges = !episodeSearch && !native && selectedTab == 0 && rows.size > 9 &&
+                                        val showRanges = watchFilter == EpisodeView.ALL && !episodeSearch && !native &&
+                                            selectedTab == 0 && rows.size > 9 &&
                                             (!phone || !listRows || episodes.size > 24)
                                         val scrollRanges = showRanges && shortCatalogue
                                         val prefix = (if (state.libraryReadUnavailable) 1 else 0) + (if (showStatus) 1 else 0) +
@@ -1295,6 +1307,9 @@ internal fun AnimeDetailPane(
                                                                 AnimeDetailStatus("正在查找集数", Icons.Outlined.Search, loading = true)
                                                             search.isNotEmpty() -> AnimeDetailStatus("没有匹配的集数", Icons.Outlined.Search,
                                                                 actionLabel = "清除查找", actionIcon = Icons.Outlined.Close, onAction = { episodeQuery = "" })
+                                                            watchFilter != EpisodeView.ALL -> AnimeDetailStatus("当前分组没有${watchFilter.caption}的剧集",
+                                                                Icons.Outlined.FilterList, actionLabel = "显示全部剧集",
+                                                                actionIcon = Icons.Outlined.Close, onAction = { if (paneActive) episodeFilter = 0 })
                                                             else -> AnimeDetailStatus("暂无集数", Icons.Outlined.Info)
                                                         }
                                                     }
@@ -1662,8 +1677,10 @@ private fun AnimeDetailHero(
     val surface = colors.surface
     val facts = remember(subject, metadata) { animeDetailFacts(subject, metadata) }
     val title = subject.title.ifBlank { subject.originalTitle }
-    val alternate = listOfNotNull(subject.originalTitle, metadata?.originalTitle, metadata?.title)
-        .firstOrNull { it.isNotBlank() && it != title }
+    val alternate = remember(title, subject.originalTitle, metadata?.originalTitle, metadata?.title) {
+        listOfNotNull(subject.originalTitle, metadata?.originalTitle, metadata?.title)
+            .firstOrNull { it.isNotBlank() && it != title }
+    }
     val motion = LocalMotionEnabled.current
     val accessibility = LocalGlassAccessibilitySettings.current
     val opaque = accessibility.reduceTransparency || accessibility.increaseContrast
@@ -1673,7 +1690,7 @@ private fun AnimeDetailHero(
         val phone = !wide && maxWidth < 650.dp * scale
         val gutter = if (wide) 8.dp else if (maxWidth < 340.dp) 12.dp else 16.dp
         val innerWidth = (maxWidth - gutter * 2).coerceAtLeast(1.dp)
-        val gap = if (compact || scale > 1.2f) 10.dp else 14.dp
+        val gap = if (compact || scale > 1.2f) 8.dp else 16.dp
         // Keep a useful title measure. At large font scales the image is available in
         // the work profile; the first screen must still expose the list and play target.
         val posterPanel = wide && !compact && innerWidth < 248.dp * scale
@@ -1717,7 +1734,7 @@ private fun AnimeDetailHero(
             }
         }
         val identity: @Composable (Modifier) -> Unit = { slot ->
-            Column(slot, verticalArrangement = Arrangement.spacedBy(if (shortTitle) 3.dp else 5.dp)) {
+            Column(slot, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 MediaDetailTitle(title, Modifier.detailEntrance(arrival, DetailBeat.Title),
                     enabled = active, compact = shortTitle, maxLines = if (shortTitle) 2 else 3,
                     style = animeWorkTitleStyle(large = true).copy(
@@ -1739,8 +1756,8 @@ private fun AnimeDetailHero(
             }
         }
         Column(Modifier.fillMaxWidth().padding(start = gutter, end = gutter,
-            top = contentTopPadding + if (compact) 4.dp else 10.dp, bottom = if (compact) 4.dp else 8.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 7.dp)) {
+            top = contentTopPadding + if (compact) 4.dp else 12.dp, bottom = if (compact) 4.dp else 8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp)) {
             if (showPoster && posterPanel) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { poster() }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -1769,7 +1786,7 @@ private fun AnimeDetailCloudAction(controller: AnimeController, subjectId: Strin
     val indexed by controller.indexResults.collectAsStateWithLifecycle()
     val files = projected?.takeIf { it.first == subjectId }?.second
     val index = indexed?.takeIf { it.first == subjectId }?.second
-    val fileCount = remember(files?.items, focus?.id) { files?.cloudMatchCount(focus) ?: 0 }
+    val fileCount = remember(subjectId, files?.items, focus?.id) { files?.cloudMatchCount(focus) ?: 0 }
     val shares = remember(index?.rows) { index?.cloudShareCount ?: 0 }
     val count = fileCount + shares
     val scanning = !files?.running.isNullOrEmpty()
@@ -1778,12 +1795,13 @@ private fun AnimeDetailCloudAction(controller: AnimeController, subjectId: Strin
     val progress = index?.takeIf { it.busy && it.total > 0 && it.searched in 1 until it.total }
     val result = rememberSearchReceipt(subjectId to focus?.id, Unit.takeIf { count > 0 }, active)
     val status = remember(index, fileCount, scanning, failed) {
-        index?.cloudStatus(fileCount, scanning, failed) ?: "查找中"
+        index?.cloudStatus(fileCount, scanning, failed)
+            ?: if (fileCount == 0) "查找中" else "$fileCount 个文件 · 分享查找中"
     }
     if (short) {
         MotionIconButton(onOpen, Modifier.size(48.dp).semantics { stateDescription = status },
-            enabled = active, tooltip = "查看网盘来源") {
-            Icon(Icons.Outlined.Cloud, "查看网盘来源", Modifier.size(21.dp).searchReceipt(result),
+            enabled = active, tooltip = "网盘来源 · $status") {
+            Icon(Icons.Outlined.Cloud, "查看网盘来源", Modifier.size(20.dp).searchReceipt(result),
                 tint = if (!busy && (index?.error != null || failed) && count == 0)
                     MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
         }
@@ -1792,7 +1810,7 @@ private fun AnimeDetailCloudAction(controller: AnimeController, subjectId: Strin
     MotionTextButton(onOpen, enabled = active,
         modifier = Modifier.heightIn(min = 48.dp).semantics { stateDescription = status },
         contentPadding = PaddingValues(horizontal = 8.dp)) {
-        Box(Modifier.size(17.dp).searchReceipt(result), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(20.dp).searchReceipt(result), contentAlignment = Alignment.Center) {
             when {
                 active && progress != null -> MotionBusyIndicator({ progress.searched.toFloat() / progress.total },
                     Modifier.size(15.dp), strokeWidth = 1.5.dp)
@@ -1802,11 +1820,19 @@ private fun AnimeDetailCloudAction(controller: AnimeController, subjectId: Strin
                 else -> Icon(Icons.Outlined.Cloud, null)
             }
         }
-        Spacer(Modifier.width(5.dp))
+        Spacer(Modifier.width(4.dp))
         Text("网盘", maxLines = 1, softWrap = false)
-        if (count > 0) Text(if (count > 99) "99+" else count.toString(),
-            Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-            maxLines = 1, softWrap = false)
+        // Keep the neighboring source selector still as files and share hints arrive.
+        Box(Modifier.width(32.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)).clearAndSetSemantics { },
+            contentAlignment = Alignment.Center) {
+            Text(when {
+                count > 99 -> "99+"
+                count > 0 -> count.toString()
+                busy -> "…"
+                else -> "—"
+            }, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                maxLines = 1, softWrap = false)
+        }
     }
 }
 
@@ -1915,53 +1941,108 @@ private fun AnimeDetailSourceRow(
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val inline = maxWidth >= 564.dp * scale
-        val shortCloud = maxWidth < (if (managementInDock) 286.dp else 340.dp) * scale
+        val shortCloud = maxWidth < (if (managementInDock) 312.dp else 364.dp) * scale
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.weight(1f).clip(RoundedCornerShape(15.dp))
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
                 .background(if (problem) colors.errorContainer.copy(alpha = .62f) else colors.surfaceContainerLow)
                 .clickable(enabled = active, role = Role.Button, interactionSource = interaction, indication = null,
                     onClickLabel = if (episode == null) "查看作品来源" else "查看本集来源", onClick = onOpen)
-                .motionPress(interaction, enabled = active)
-                .heightIn(min = if (phone) 48.dp else if (compact) 44.dp else 50.dp)
-                .padding(horizontal = if (compact || phone) 8.dp else 12.dp, vertical = 6.dp)
-                .semantics(mergeDescendants = true) { },
+                .motionPress(interaction, enabled = active, pressedScale = 1f)
+                .heightIn(min = if (inline) 48.dp else 16.dp + 40.dp * scale)
+                .padding(horizontal = if (compact || phone) 8.dp else 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                when {
-                    busy && offline == null && total > 0 && checked in 1 until total ->
-                        MotionBusyIndicator({ checked.toFloat() / total }, Modifier.size(17.dp), strokeWidth = 1.5.dp)
-                    busy -> MotionBusyIndicator(Modifier.size(17.dp), strokeWidth = 1.5.dp)
-                    problem -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(19.dp), tint = colors.error)
-                    offline == AnimeDetailOffline.READY -> Icon(Icons.Outlined.DownloadDone, null,
-                        Modifier.size(19.dp), tint = colors.primary)
-                    badge != null -> AnimeSourceMark(badge.first, badge.second, size = 18.dp)
-                    else -> Icon(Icons.Outlined.SwapHoriz, null, Modifier.size(19.dp),
-                        tint = if (matched) colors.primary else colors.onSurfaceVariant)
+                Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                    when {
+                        busy && offline == null && total > 0 && checked in 1 until total ->
+                            MotionBusyIndicator({ checked.toFloat() / total }, Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                        busy -> MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                        problem -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(20.dp), tint = colors.error)
+                        offline == AnimeDetailOffline.READY -> Icon(Icons.Outlined.DownloadDone, null,
+                            Modifier.size(20.dp), tint = colors.primary)
+                        badge != null -> AnimeSourceMark(badge.first, badge.second, size = 20.dp)
+                        else -> Icon(Icons.Outlined.SwapHoriz, null, Modifier.size(20.dp),
+                            tint = if (matched) colors.primary else colors.onSurfaceVariant)
+                    }
                 }
                 val target = episode?.let(::animeEpisodeLabel)
                 val named = episode?.subjectId?.startsWith("native:") == true
-                val primary = if (target != null && !named) "$target · $caption" else caption
-                val supporting = listOfNotNull(target?.takeIf { named }, context.takeIf(String::isNotBlank)).joinToString(" · ")
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                val inlineNumber = inline && target != null && !named
+                val primary = if (inlineNumber) "$target · $caption" else caption
+                val supporting = when {
+                    inlineNumber || target == null -> context
+                    context.isBlank() -> target
+                    problem || busy -> "$context · $target"
+                    else -> "$target · $context"
+                }
+                val ink = if (problem) colors.onErrorContainer else colors.onSurfaceVariant
+                Column(Modifier.weight(1f)) {
                     Text(primary, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                        fontWeight = FontWeight.SemiBold, color = when {
-                            problem -> colors.onErrorContainer
-                            else -> colors.onSurface
-                        },
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (!inline && supporting.isNotBlank()) Text(supporting, color = if (problem) colors.onErrorContainer else colors.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold, color = if (problem) colors.onErrorContainer else colors.onSurface,
+                        maxLines = if (inline || supporting.isNotBlank()) 1 else 2, overflow = TextOverflow.Ellipsis)
+                    if (!inline && supporting.isNotBlank()) Text(supporting, color = ink,
                         style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (inline && supporting.isNotBlank()) Text(supporting, Modifier.weight(1f, fill = false),
-                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                    style = MaterialTheme.typography.labelMedium, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = ink)
             }
             cloudAction?.invoke(shortCloud)
             if (episode != null && !managementInDock)
                 DetailAction(Icons.Outlined.Link, "管理作品来源", enabled = active, onClick = onManage)
         }
     }
+}
+
+private enum class EpisodeView(val caption: String) { ALL("全部"), NEW("未看"), STARTED("在看"), FINISHED("已看") }
+
+private fun AnimeEpisode.viewState(completed: Set<String>, progress: Map<String, AnimeWatchProgress>): EpisodeView {
+    if (id in completed) return EpisodeView.FINISHED
+    val row = progress[id]
+    return if (row != null && row.subjectId == subjectId && row.episodeId == id && !row.completed && row.positionMs > 0L)
+        EpisodeView.STARTED else EpisodeView.NEW
+}
+
+/** Phone keeps the existing overflow target. Only an open menu needs counts for the entire selected group. */
+@Composable
+private fun AnimeEpisodeViewOptions(
+    subjectId: String, episodes: List<AnimeEpisode>, completed: Set<String>, progress: Map<String, AnimeWatchProgress>,
+    selected: EpisodeView, available: Boolean, compact: Boolean, active: Boolean, backdrop: HazeState,
+    onFilter: (EpisodeView) -> Unit, locate: (() -> Unit)?, reverse: (() -> Unit)?,
+    reversed: Boolean, list: Boolean, onLayout: () -> Unit,
+) {
+    if (compact || available) Box {
+        var menu by remember(subjectId, compact, active) { mutableStateOf(false) }
+        val filtered = selected != EpisodeView.ALL
+        val title = if (compact) "剧集筛选、排序与布局" else "筛选剧集"
+        if (filtered) MotionTextButton({ menu = true }, enabled = active,
+            contentPadding = PaddingValues(0.dp), modifier = Modifier.size(48.dp).semantics { stateDescription = title }) {
+            Text(selected.caption, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+        } else DetailAction(if (compact) Icons.Outlined.MoreHoriz else Icons.Outlined.FilterList,
+            title, selected = menu, hitSize = if (compact) 48.dp else 44.dp, enabled = active, onClick = { menu = true })
+        val counts = if (menu && available) remember(subjectId, episodes, completed, progress) {
+            IntArray(EpisodeView.entries.size).also { counts ->
+                for (episode in episodes) if (episode.subjectId == subjectId) {
+                    counts[EpisodeView.ALL.ordinal]++
+                    counts[episode.viewState(completed, progress).ordinal]++
+                }
+            }
+        } else null
+        AnchoredActionMenu(menu, if (!menu) emptyList() else buildList {
+            if (counts != null) EpisodeView.entries.forEach { view ->
+                add(ActionMenuEntry("${view.caption} · ${counts[view.ordinal]} 集", selected = view == selected) { onFilter(view) })
+            }
+            if (compact) {
+                if (locate != null) add(ActionMenuEntry("定位上次观看集", icon = Icons.Outlined.MyLocation, onClick = locate))
+                if (reverse != null) add(ActionMenuEntry(if (reversed) "恢复目录原序" else "倒序查看目录",
+                    icon = Icons.Outlined.SwapVert, onClick = reverse))
+                add(ActionMenuEntry(if (list) "集数网格" else "分集列表",
+                    icon = if (list) Icons.Outlined.GridView else Icons.Outlined.ViewList, onClick = onLayout))
+            }
+        }, onDismiss = { menu = false }, backdrop = backdrop, maximumWidth = 208.dp)
+    }
+    if (!compact) DetailAction(if (list) Icons.Outlined.GridView else Icons.Outlined.ViewList,
+        if (list) "切换为集数网格" else "切换为分集列表", enabled = active, onClick = onLayout)
 }
 
 @Composable

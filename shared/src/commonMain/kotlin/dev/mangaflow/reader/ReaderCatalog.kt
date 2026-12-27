@@ -272,7 +272,8 @@ internal fun ReaderChaptersDialog(
         // identity projection, while explicit searches always span the whole book.
         val members = remember(grouped, group) { nativeMemberOrder(grouped[group].orEmpty()) }
         val scope = if (searching) results else members
-        val options = chapterReadingOptions(!positions.isNullOrEmpty(), completedIds.isNotEmpty(), filter)
+        val options = chapterReadingOptions(positions != null && (positions.isNotEmpty() || completedIds.isNotEmpty()),
+            completedIds.isNotEmpty(), filter)
         val buckets = if (options.size > 1) rememberChapterBuckets(scope, positions, null, completedIds,
             mergeEditions = false) else null
         fun rowsFor(option: CatalogReading): List<Chapter>? = when {
@@ -287,7 +288,7 @@ internal fun ReaderChaptersDialog(
         val latestRows by rememberUpdatedState(shown)
         fun choose(id: String) {
             if (!visible || latestRows?.singleOrNull { it.id == id } == null) return
-            if (filter == CatalogReading.DOWNLOADED) {
+            if (filter.localOnly) {
                 val savedRun = saved[id]?.let(::DownloadRunIdentity) ?: return
                 if (downloadStore.mangaEntries(manga.id).none {
                     it.status == DownloadStatus.COMPLETED && savedRun.matches(it)
@@ -366,7 +367,7 @@ internal fun ReaderChaptersDialog(
                         Modifier.weight(1f).padding(vertical = if (compactField) 0.dp else 4.dp),
                         onOpenMatch = openMatch?.let { match -> { choose(match.id) } },
                         openMatchKey = openMatch?.let { match ->
-                            if (filter == CatalogReading.DOWNLOADED) saved[match.id]?.let(::DownloadRunIdentity) else match
+                            if (filter.localOnly) saved[match.id]?.let(::DownloadRunIdentity) else match
                         },
                         showKeyboardOnOpen = android, submitSingleMatch = true, acceptNumpadEnter = desktop,
                     )

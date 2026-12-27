@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.*
@@ -49,6 +50,7 @@ internal fun TodayHub(
     onAnime: (String, Boolean) -> Unit,
     onGame: (String) -> Unit,
     onOnline: (OnlineWork) -> Unit,
+    onLocal: (TodayKind) -> Unit,
     agendaTicket: Int,
 ) {
     var refresh by remember { mutableIntStateOf(0) }
@@ -69,7 +71,10 @@ internal fun TodayHub(
     val online = search?.let { session -> key(session) { rememberOnlineCatalog(model, session) } }
     val latestOnline by rememberUpdatedState(online)
     var selectedOnline by remember { mutableStateOf<OnlineWork?>(null) }
-    val active = selectedOnline == null && pending == null
+    var pendingRelay by remember { mutableStateOf<Boolean?>(null) }
+    var relay by remember { mutableStateOf<Boolean?>(null) }
+    var pendingLocal by remember { mutableStateOf<TodayKind?>(null) }
+    val active = selectedOnline == null && pending == null && pendingRelay == null && pendingLocal == null
     var focusTicket by remember { mutableIntStateOf(0) }
     val todayPosition = rememberLazyGridState()
     val workPosition = key(scope, query.trim(), search?.id) { rememberLazyGridState() }
@@ -88,8 +93,17 @@ internal fun TodayHub(
     val loading = catalog.loading || entries.size != liveRows.size
     val savedPages = rememberSaveableStateHolder()
     val current by rememberUpdatedState(catalog.entries)
+    val controller = model.services.lanReadingSync
+    if (relay != null) {
+        LanReadingSyncSheet(controller, reviewFirst = relay == true) { relay = null }
+        return
+    }
     MotionBottomSheet(
         onDismissRequest = {
+            val local = pendingLocal
+            pendingLocal = null
+            val openRelay = pendingRelay
+            pendingRelay = null
             // Re-resolve after the close animation. A changed or cleared checkpoint
             // must not silently turn a resume gesture into another action.
             val target = pending
@@ -103,6 +117,8 @@ internal fun TodayHub(
             }
             selectedOnline = null
             when {
+                local != null -> onLocal(local)
+                openRelay != null -> relay = openRelay
                 live != null -> (if (target?.detailOnly == true) live.copy(resume = false) else live)
                     .open(onManga, onNovel, onAnime, onGame)
                 remote != null -> onOnline(remote)
@@ -206,6 +222,23 @@ internal fun TodayHub(
                             Icon(Icons.Outlined.Search, "查找作品", Modifier.size(20.dp))
                         }
                     }
+                    Box {
+                        var expanded by remember(page) { mutableStateOf(false) }
+                        MotionIconButton(onClick = { expanded = !expanded }, tooltip = "下载与本地内容",
+                            modifier = Modifier.size(44.dp), enabled = active) {
+                            Icon(Icons.Outlined.FileDownload, "下载与本地内容", Modifier.size(20.dp))
+                        }
+                        AnchoredActionMenu(expanded && active, kinds.map { kind ->
+                            ActionMenuEntry(if (kind == TodayKind.GAME) "游戏存储" else kind.label + "下载") {
+                                if (accepting() && pending == null && selectedOnline == null &&
+                                    pendingRelay == null && pendingLocal == null) {
+                                    pendingLocal = kind
+                                    keyboard?.hide()
+                                    dismiss()
+                                }
+                            }
+                        }, { expanded = false }, backdrop)
+                    }
                     MotionIconButton(onClick = dismiss, tooltip = "关闭", modifier = Modifier.size(44.dp)) {
                         Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
                     }
@@ -222,7 +255,21 @@ internal fun TodayHub(
                 }
                 when (page) {
                     TodayPage.NOW -> TodayOverview(entries, todayPosition, wide, loading, open,
-                        onAll = { navigate(TodayPage.WORKS) })
+                        onAll = { navigate(TodayPage.WORKS) }, findTitle = { selected ->
+                            val title = current.firstOrNull { it.key == selected.key && it.title == selected.title }?.title
+                            if (!title.isNullOrBlank() && active && accepting()) {
+                                scope = 0
+                                query = title.trim()
+                                navigate(TodayPage.WORKS)
+                            }
+                        }, relay = {
+                            TodayRelay(controller) { review ->
+                                if (accepting() && pending == null && selectedOnline == null && pendingRelay == null) {
+                                    pendingRelay = review
+                                    dismiss()
+                                }
+                            }
+                        })
                     TodayPage.AGENDA -> key(agendaTicket) {
                         AgendaPanel(model, entries, loading, wide) { entry, progress ->
                             if (progress) open(entry)

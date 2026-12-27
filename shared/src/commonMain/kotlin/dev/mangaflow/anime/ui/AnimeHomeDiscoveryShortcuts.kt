@@ -1,5 +1,6 @@
 package dev.mangaflow.anime.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -31,20 +32,30 @@ import kotlinx.datetime.isoDayNumber
 
 /** Discovery previews retained facts; opening the shared schedule owns its actual load. */
 @Composable
-internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: LocalDate, rankingCaption: String, active: Boolean,
+internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: LocalDate, followed: Set<String>,
+    rankingCaption: String, active: Boolean,
     onSchedule: (() -> Unit)?, onRanking: (() -> Unit)?) {
     if (onSchedule == null && onRanking == null) return
     val weekday = today.dayOfWeek.isoDayNumber
-    val monday = today.minusDays((weekday - 1).toLong())
-    val todayItems = remember(calendar, today) {
+    val todayItems = remember(calendar?.items, calendar?.query, calendar?.fetchedAt, today) {
+        val monday = today.minusDays((weekday - 1).toLong())
         val loadedDate = calendar?.fetchedAt?.let(::localDateAt)
         val eligible = calendar?.query?.calendar == true && loadedDate != null && loadedDate in monday..today
         if (!eligible) emptyList() else calendar?.items.orEmpty().filter { work ->
             work.airWeekday == weekday || (work.airWeekday == null && calendar?.query?.weekday == weekday)
         }.distinctBy { it.key }
     }
+    // Match the canonical library identifier only. A similarly named title or remake is a different work.
+    val scheduled = remember(todayItems, followed) {
+        todayItems.mapNotNull { work ->
+            val id = work.subject?.id ?: return@mapNotNull null
+            if (id in followed) id to work.title else null
+        }.distinctBy { it.first }
+    }
+    val heading = if (scheduled.isEmpty()) "今日放送" else "今日放送 · 在追 ${scheduled.size} 部"
     val scheduleCaption = when {
-        todayItems.isEmpty() -> "${today.monthNumber} 月 ${today.dayOfMonth} 日"
+        scheduled.isNotEmpty() -> scheduled.first().second
+        todayItems.isEmpty() -> "${today.monthNumber} 月 ${today.dayOfMonth} 日 · 查看时间表"
         todayItems.size == 1 -> todayItems.first().title
         else -> "${todayItems.size} 部 · ${todayItems.first().title}"
     }
@@ -52,9 +63,9 @@ internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: L
     val ranking = onRanking?.takeIf { rankingCaption.isNotBlank() }
     if (onSchedule == null && ranking == null) return
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val showRanking = ranking != null && (onSchedule == null || maxWidth >= 640.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
+        val showRanking = ranking != null && (onSchedule == null || maxWidth >= 560.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (onSchedule != null) AnimeHomeShortcut("今日放送", scheduleCaption,
+            if (onSchedule != null) AnimeHomeShortcut(heading, scheduleCaption,
                 Icons.Outlined.CalendarMonth, Modifier.weight(1f), active, onSchedule)
             if (showRanking && ranking != null) AnimeHomeShortcut("榜单", rankingCaption,
                 Icons.Outlined.Leaderboard, Modifier.weight(1f), active, ranking)
@@ -70,14 +81,19 @@ private fun AnimeHomeShortcut(title: String, supporting: String, icon: ImageVect
     Row(modifier.clip(RoundedCornerShape(12.dp))
         .clickable(interactionSource = interaction, indication = null, enabled = active, role = Role.Button,
             onClickLabel = "查看$title", onClick = onClick)
-        .motionPress(interaction, enabled = active, pressedScale = .99f)
-        .heightIn(min = 44.dp).padding(horizontal = 5.dp),
+        .motionPress(interaction, enabled = active, pressedScale = 1f)
+        .heightIn(min = 56.dp).padding(horizontal = 4.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Icon(icon, null, Modifier.size(18.dp), tint = colors.primary)
-        Text(title, style = MaterialTheme.typography.labelLarge, color = colors.onSurface, fontWeight = FontWeight.SemiBold,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(supporting, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Box(Modifier.size(40.dp).background(colors.primary.copy(alpha = .09f), RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(20.dp), tint = colors.primary)
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.labelLarge, color = colors.onSurface,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(supporting, style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
     }
 }

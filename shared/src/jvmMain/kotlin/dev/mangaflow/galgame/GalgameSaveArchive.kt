@@ -77,6 +77,7 @@ internal suspend fun writeGalSaveArchive(
 
 internal suspend fun readGalSaveArchive(
     source: InputStream, backups: GalSaveSnapshots, expectedCloudPairing: String? = null,
+    cloudVersionKey: String? = null,
 ): GalSaveBackup {
     val job = currentCoroutineContext()
     return ZipInputStream(source.buffered()).use { zip ->
@@ -90,7 +91,7 @@ internal suspend fun readGalSaveArchive(
         val expectedFiles = manifest.optInt("fileCount", -1)
         val protection = manifest.optBoolean("preRestore")
         check(createdAt > 0 && expectedFiles in 0..20_000) { "备份时间或文件数量无效。" }
-        backups.create(protection, title, createdAt) { destination ->
+        backups.create(protection, title, createdAt, cloudVersionKey) { destination ->
             val limit = GalSaveCopyLimit()
             val names = hashSetOf<String>()
             while (true) {

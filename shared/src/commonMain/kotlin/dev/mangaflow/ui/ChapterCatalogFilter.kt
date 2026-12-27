@@ -17,7 +17,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 internal enum class CatalogReading(val label: String) {
-    ALL("全部"), NEW("未读"), STARTED("在读"), FINISHED("读完"), DOWNLOADED("已下载")
+    ALL("全部"), NEW("未读"), STARTED("在读"), FINISHED("读完"), DOWNLOADED("已下载"), OFFLINE_QUEUE("离线待看");
+
+    val localOnly: Boolean get() = this == DOWNLOADED || this == OFFLINE_QUEUE
 }
 
 @Composable
@@ -25,7 +27,11 @@ internal fun chapterReadingOptions(historyKnown: Boolean, hasCopies: Boolean, ap
     remember(historyKnown, hasCopies, applied) {
         CatalogReading.entries.filter { option ->
             option == CatalogReading.ALL || option == applied ||
-                if (option == CatalogReading.DOWNLOADED) hasCopies else historyKnown
+                when (option) {
+                    CatalogReading.DOWNLOADED -> hasCopies
+                    CatalogReading.OFFLINE_QUEUE -> historyKnown && hasCopies
+                    else -> historyKnown
+                }
         }
     }
 
@@ -47,6 +53,7 @@ internal class ChapterBuckets(val rows: List<Chapter>) {
     val started = mutableListOf<Chapter>()
     val finished = mutableListOf<Chapter>()
     val downloaded = mutableListOf<Chapter>()
+    val offlineQueue = mutableListOf<Chapter>()
 
     fun insert(row: Chapter, progress: ReadingProgress?) {
         when {
@@ -59,6 +66,7 @@ internal class ChapterBuckets(val rows: List<Chapter>) {
     fun readingRows(filter: CatalogReading): List<Chapter> = when (filter) {
         CatalogReading.ALL -> rows
         CatalogReading.DOWNLOADED -> downloaded
+        CatalogReading.OFFLINE_QUEUE -> offlineQueue
         CatalogReading.NEW -> unread
         CatalogReading.STARTED -> started
         CatalogReading.FINISHED -> finished
@@ -77,10 +85,14 @@ internal fun rememberChapterBuckets(
             if (index % 64 == 0) context.ensureActive()
             // The embedded reader can only change to an ID from its current session.
             // The detail view can also resolve a merged edition through its source owner.
-            if (positions != null) groups.insert(row,
-                if (mergeEditions) ChapterKeys(row).progress(positions, latest) else positions[row.id])
+            val progress = if (positions == null) null else
+                if (mergeEditions) ChapterKeys(row).progress(positions, latest) else positions[row.id]
+            if (positions != null) groups.insert(row, progress)
             if (completeIds.isNotEmpty() && (row.id in completeIds ||
-                    mergeEditions && row.variants.any { it.storageId in completeIds })) groups.downloaded.add(row)
+                    mergeEditions && row.variants.any { it.storageId in completeIds })) {
+                groups.downloaded.add(row)
+                if (positions != null && detailReadingFraction(progress) != 1f) groups.offlineQueue.add(row)
+            }
         }
         return groups
     }

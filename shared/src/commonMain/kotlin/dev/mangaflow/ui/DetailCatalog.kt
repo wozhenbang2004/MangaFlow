@@ -406,7 +406,7 @@ internal fun DetailCatalog(
     val matches = rowsFor(appliedFilter)
     fun openKey(match: Chapter?): Any? = when {
         match == null -> null
-        appliedFilter == CatalogReading.DOWNLOADED -> ChapterKeys(match).completed(downloaded)?.let(::DownloadRunIdentity)
+        appliedFilter.localOnly -> ChapterKeys(match).completed(downloaded)?.let(::DownloadRunIdentity)
         else -> match
     }
     val searchResults = if (searching) matches.orEmpty() else emptyList()
@@ -443,7 +443,7 @@ internal fun DetailCatalog(
         if (!active) return
         recordReturnFocus(chapter)
         if (!desktop && mobileSearch) keyboard?.hide()
-        if (appliedFilter == CatalogReading.DOWNLOADED) {
+        if (appliedFilter.localOnly) {
             ChapterKeys(chapter).completed(downloaded)?.let { onReadDownloaded(it, false) }
         } else onRead(chapter)
     }
@@ -698,12 +698,14 @@ internal fun DetailCatalog(
                 val started = rememberLazyGridState()
                 val finished = rememberLazyGridState()
                 val downloadedPosition = rememberLazyGridState()
+                val offlineQueuePosition = rememberLazyGridState()
                 when (appliedFilter) {
                     CatalogReading.ALL -> all
                     CatalogReading.NEW -> unread
                     CatalogReading.STARTED -> started
                     CatalogReading.FINISHED -> finished
                     CatalogReading.DOWNLOADED -> downloadedPosition
+                    CatalogReading.OFFLINE_QUEUE -> offlineQueuePosition
                 }
             }
             var landing by remember(grid) { mutableStateOf<ChapterLanding?>(null) }
@@ -906,7 +908,7 @@ internal fun DetailCatalog(
                                             cornerRadius = CornerRadius(10.dp.toPx()))
                                     })
                                 val keys = remember(chapter) { ChapterKeys(chapter) }
-                                val localEdition = appliedFilter == CatalogReading.DOWNLOADED
+                                val localEdition = appliedFilter.localOnly
                                 val entry = if (localEdition) keys.completed(downloaded) else keys.download(downloaded)
                                 val current = if (localEdition) entry != null && entry.chapter.id == (preferredChapterId ?: progress?.chapterId)
                                     else if (preferredResumeRowKey != null) rowKey == preferredResumeRowKey
@@ -1067,7 +1069,7 @@ internal fun DetailCatalog(
     }
     (closingChapter ?: selectedChapter)?.let { chapter ->
         val keys = remember(chapter) { ChapterKeys(chapter) }
-        val localOnly = appliedFilter == CatalogReading.DOWNLOADED
+        val localOnly = appliedFilter.localOnly
         val local = keys.completed(downloaded)
         val entry = if (localOnly) local else keys.download(downloaded)
         val saved = (if (localOnly) local?.let { keys.localProgress(it, chapterPositions, progress) }

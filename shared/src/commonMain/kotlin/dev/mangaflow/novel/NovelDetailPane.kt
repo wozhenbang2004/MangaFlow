@@ -146,6 +146,10 @@ import dev.mangaflow.ui.searchMatchText
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
+private enum class NovelChapterFilter(val label: String) {
+    ALL("全部"), STARTED("有记录"), NEW("无记录"), MARKED("有书签"), SAVED("已下载")
+}
+
 private enum class NovelDetailSheet { VOLUMES, INTRODUCTION, DOWNLOAD }
 
 private data class NovelDirectoryAnchor(val chapterId: String, val offset: Int)
@@ -170,6 +174,8 @@ internal fun NovelDetailPane(
     refreshError: String?,
     chapterPositions: Map<String, Int>,
     bookmarkCount: Int,
+    volumeMarks: Map<String, List<NovelBookmark>>,
+    onOpenBookmark: (NovelChapter, NovelBookmark) -> Unit,
     explicitVolume: Boolean,
     volumeResume: NovelCheckpoint?,
     saved: Boolean,
@@ -224,8 +230,7 @@ internal fun NovelDetailPane(
     var query by key(owner, openVolume) { rememberSaveable { mutableStateOf("") } }
     var searchOpen by key(owner, openVolume) { rememberSaveable { mutableStateOf(false) } }
     var searchFocus by key(owner, openVolume) { rememberSaveable { mutableIntStateOf(0) } }
-    var historyOnly by key(owner, openVolume) { rememberSaveable { mutableStateOf(false) } }
-    var offlineOnly by key(owner, openVolume) { rememberSaveable { mutableStateOf(false) } }
+    var filterName by key(owner, openVolume) { rememberSaveable { mutableStateOf(NovelChapterFilter.ALL.name) } }
     val searchable = if (query.isBlank()) emptyList() else remember(chapters, activeVolume?.title) {
         chapters.mapIndexed { index, chapter -> Chapter(chapter.id, chapter.title, index, activeVolume?.title.orEmpty()) }
     }
@@ -239,22 +244,35 @@ internal fun NovelDetailPane(
     var reversed by rememberSaveable(owner) { mutableStateOf(false) }
     val canFilter = !localEdition && !offlineDirectory && localCount > 0
     val known = remember(chapters, chapterPositions) { chapters.count { it.id in chapterPositions } }
-    val showingHistory = known > 0 && historyOnly
-    val filtered = canFilter && offlineOnly || showingHistory
+    val marked = remember(ordinals, volumeMarks) { volumeMarks.keys.count { it in ordinals } }
+    val filterOptions = remember(chapters.size, known, marked, canFilter, localCount) {
+        buildList {
+            add(NovelChapterFilter.ALL to chapters.size)
+            if (known > 0) add(NovelChapterFilter.STARTED to known)
+            if (known in 1 until chapters.size) add(NovelChapterFilter.NEW to chapters.size - known)
+            if (marked > 0) add(NovelChapterFilter.MARKED to marked)
+            if (canFilter) add(NovelChapterFilter.SAVED to localCount)
+        }
+    }
+    val filterIndex = filterOptions.indexOfFirst { it.first.name == filterName }.coerceAtLeast(0)
+    val filter = filterOptions[filterIndex].first
+    val filtered = filter != NovelChapterFilter.ALL
     val matches = remember(query, matching, chapters) {
         (if (query.isBlank()) chapters else matching.orEmpty().map { chapters[it.index] }).distinctBy(NovelChapter::id)
     }
-    val subset = when {
-        showingHistory -> remember(matches, chapterPositions) { matches.filter { it.id in chapterPositions } }
-        filtered -> remember(matches, downloaded) { matches.filter { it.id in downloaded } }
-        else -> matches
+    val subset = when (filter) {
+        NovelChapterFilter.ALL -> matches
+        NovelChapterFilter.STARTED -> remember(matches, chapterPositions) { matches.filter { it.id in chapterPositions } }
+        NovelChapterFilter.NEW -> remember(matches, chapterPositions) { matches.filterNot { it.id in chapterPositions } }
+        NovelChapterFilter.MARKED -> remember(matches, volumeMarks) { matches.filter { it.id in volumeMarks } }
+        NovelChapterFilter.SAVED -> remember(matches, downloaded) { matches.filter { it.id in downloaded } }
     }
     // Native ordering still owns chapter numbers, downloads and reader adjacency.
     val visible = if (reversed) remember(subset) { subset.asReversed() } else subset
     val savedDirectory = key(owner, openVolume, "chapters") { rememberLazyGridState() }
     val directory = if (chapterLoading && chapters.isEmpty()) remember { LazyGridState() } else savedDirectory
     val catalogueIndex = 1
-    val chapterList = if (filtered || searchOpen && query.isNotBlank()) key(owner, openVolume, query, offlineOnly, historyOnly) {
+    val chapterList = if (filtered || searchOpen && query.isNotBlank()) key(owner, openVolume, query, filter) {
         val position = rememberLazyGridState(initialFirstVisibleItemIndex = catalogueIndex)
         if (matching == null || chapterLoading && chapters.isEmpty()) remember { LazyGridState(catalogueIndex) } else position
     } else directory
@@ -268,7 +286,7 @@ internal fun NovelDetailPane(
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val first = remember(chapters, downloaded) { chapters.firstOrNull { !it.locked || it.id in downloaded } }
     val allowVolumeDownload = onDownloadVolume != null && !offlineDirectory && !chapterLoading && chapterError == null &&
-        refreshError == null && !directoryRefreshPending && !(canFilter && offlineOnly)
+        refreshError == null && !directoryRefreshPending && filter != NovelChapterFilter.SAVED
     val pendingVolume = remember(chapters, downloaded, downloading, downloadErrors, allowVolumeDownload) {
         if (!allowVolumeDownload) emptyList() else chapters.filter {
             !it.locked && it.id !in downloaded && it.id !in downloading && it.id !in downloadErrors
@@ -336,8 +354,7 @@ internal fun NovelDetailPane(
         }
         onVolume(id)
         searchOpen = false
-        historyOnly = false
-        offlineOnly = false
+        filterName = NovelChapterFilter.ALL.name
         query = ""
         jump = NovelDirectoryJump(id, chapterId, keyboardInput())
     }
@@ -441,10 +458,7 @@ internal fun NovelDetailPane(
             sheet != null -> sheet = null
             more -> more = false
             searchOpen -> chooseSearch()
-            filtered -> {
-                offlineOnly = false
-                historyOnly = false
-            }
+            filtered -> filterName = NovelChapterFilter.ALL.name
         }
     }
     NovelBookBackEffect(sheet != null || more || searchOpen || filtered, onLayerBackChange, dismissLayer)
@@ -577,23 +591,12 @@ internal fun NovelDetailPane(
                 horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
                 controls()
             }
-            if (canFilter || known > 0) {
-                val labels = buildList {
-                    add("全部")
-                    if (known > 0) add("有记录")
-                    if (canFilter) add("已下载")
-                }
-                val totals = buildList {
-                    add(chapters.size)
-                    if (known > 0) add(known)
-                    if (canFilter) add(localCount)
-                }
-                val selected = if (showingHistory) 1 else if (filtered) labels.lastIndex else 0
-                NovelCollectionBar(labels, selected, { index ->
-                    historyOnly = known > 0 && index == 1
-                    offlineOnly = canFilter && index == labels.lastIndex
+            if (filterOptions.size > 1) {
+                NovelCollectionBar(filterOptions.map { it.first.label }, filterIndex, { index ->
+                    jump = null
+                    filterName = filterOptions[index].first.name
                     feedback.perform(FeelEvent.Selection)
-                }, 0.dp, totals, active, unit = "章")
+                }, 0.dp, filterOptions.map { it.second }, active, unit = "章")
             }
             if (volumes.size > 1) NovelDetailVolumes(volumes, activeVolume?.id, checkpoint?.volumeId,
                 onSelect = { enterVolume(it) }, onAll = { sheet = NovelDetailSheet.VOLUMES })
@@ -716,8 +719,12 @@ internal fun NovelDetailPane(
                 backdrop = backdrop,
                 modifier = Modifier.padding(horizontal = inset, vertical = 6.dp).sceneArrival(arrival),
                 navigation = {
-                    val label = if (searchOpen) "关闭卷内查找" else "返回"
-                    MotionIconButton(if (searchOpen) dismissLayer else onBack, tooltip = label) {
+                    val label = when {
+                        searchOpen -> "关闭卷内查找"
+                        filtered -> "显示全部章节"
+                        else -> "返回"
+                    }
+                    MotionIconButton(if (searchOpen || filtered) dismissLayer else onBack, tooltip = label) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, label, Modifier.size(20.dp))
                     }
                 },
@@ -813,10 +820,10 @@ internal fun NovelDetailPane(
                                                 chapterError, retryLabel?.takeIf { retry != null }) { retry?.invoke() }
                                         }
                                         matching == null -> QuietLoading("正在查找本卷章节")
-                                        showingHistory -> EmptyMessage("阅读记录中没有匹配项", "保留当前关键词，查找整卷。",
-                                            "查看全部章节") { historyOnly = false }
-                                        filtered -> EmptyMessage("已下载章节中没有匹配项", "保留当前关键词，查找整卷。",
-                                            "查看全部章节") { offlineOnly = false }
+                                        filtered -> EmptyMessage("“" + filter.label + "”中没有匹配的章节",
+                                            "保留当前关键词，查找整卷。", "查看全部章节") {
+                                                filterName = NovelChapterFilter.ALL.name
+                                            }
                                         query.isNotBlank() -> EmptyMessage("本卷没有匹配的章节", "试试章名、章号或其他关键词。",
                                             "清空查找") { query = ""; searchFocus++ }
                                         detail.volumes.isNotEmpty() && openVolume == null ->
@@ -837,6 +844,11 @@ internal fun NovelDetailPane(
                                     modifier = Modifier.sceneArrival(if (index < 8) arrival else null, 4 + index / 3, 9.dp),
                                     isCurrent = checkpoint?.volumeId == openVolume && checkpoint?.chapter?.id == chapter.id,
                                     localEdition = localEdition,
+                                    marks = volumeMarks[chapter.id].orEmpty(), backdrop = backdrop, active = active,
+                                    onOpenMark = { mark ->
+                                        launchTarget = rowKey(chapter).takeIf { keyboardInput() }
+                                        onOpenBookmark(chapter, mark)
+                                    },
                                     onRead = { openChapter(chapter, rowKey(chapter)) }, onDownload = { onDownload(chapter) },
                                     onRestart = {
                                         launchTarget = rowKey(chapter).takeIf { keyboardInput() }
@@ -1151,6 +1163,7 @@ private fun NovelChapterRow(
     number: Int,
     searchTerm: String,
     savedBlock: Int?,
+    marks: List<NovelBookmark>, backdrop: HazeState, active: Boolean, onOpenMark: (NovelBookmark) -> Unit,
     isCurrent: Boolean,
     localEdition: Boolean,
     onRead: () -> Unit,
@@ -1169,7 +1182,8 @@ private fun NovelChapterRow(
         else -> null
     }
     val location = savedBlock?.let { (if (isCurrent) "上次阅读" else "读至") + " · 章内位置 ${it + 1L}" }
-    val status = if (transfer != null && location != null) "$location · $transfer" else transfer ?: location
+    val note = if (transfer != null && location != null) "$location · $transfer" else transfer ?: location
+    val status = if (marks.isEmpty()) note else listOfNotNull(note, "${marks.size} 枚书签").joinToString(" · ")
     val hovered by interaction.collectIsHoveredAsState()
     val highlight = when {
         isCurrent -> colors.primary.copy(alpha = .12f)
@@ -1179,14 +1193,14 @@ private fun NovelChapterRow(
     Row(modifier.fillMaxWidth().heightIn(min = 52.dp).background(highlight, RoundedCornerShape(12.dp)),
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).heightIn(min = 52.dp).clip(RoundedCornerShape(12.dp)).then(readingModifier)
-            .clickable(interaction, indication = null, enabled = readable, role = Role.Button,
+            .clickable(interaction, indication = null, enabled = active && readable, role = Role.Button,
                 onClickLabel = "阅读${chapter.title}", onClick = onRead)
             .semantics { if (isCurrent) stateDescription = "读到这里" }
-            .motionPress(interaction, enabled = readable, pressedScale = .985f)
+            .motionPress(interaction, enabled = active && readable, pressedScale = .985f)
             .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             if (isCurrent) Box(Modifier.width(26.dp), contentAlignment = Alignment.CenterStart) {
-                Icon(Icons.Filled.Bookmark, null, Modifier.size(18.dp), tint = colors.primary)
+                Icon(Icons.Outlined.MyLocation, null, Modifier.size(18.dp), tint = colors.primary)
             } else Text(number.toString().padStart(2, '0'), Modifier.widthIn(min = 26.dp),
                 color = DetailSecondary, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                 maxLines = 1)
@@ -1202,8 +1216,32 @@ private fun NovelChapterRow(
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
-        if (readable && savedBlock != null && savedBlock > 0)
-            DetailAction(Icons.Outlined.RestartAlt, "从头阅读${chapter.title}", onClick = onRestart)
+        val restart = savedBlock != null && savedBlock > 0
+        if (readable && marks.isNotEmpty()) Box {
+            var menu by remember(chapter, marks, active) { mutableStateOf(false) }
+            var page by remember(menu) { mutableIntStateOf(0) }
+            val direct = marks.size == 1 && !restart
+            val label = if (direct) "打开第 " + (marks.first().blockIndex + 1L) + " 段书签" else "选择本章书签或起点"
+            DetailAction(Icons.Filled.Bookmark, label, enabled = active, selected = true) {
+                if (direct) onOpenMark(marks.first()) else menu = !menu
+            }
+            val ordered = if (menu) remember(marks) { marks.sortedBy { it.blockIndex } } else emptyList()
+            AnchoredActionMenu(menu, if (!menu) emptyList() else buildList {
+                if (restart) add(ActionMenuEntry("从本章开头读", icon = Icons.Outlined.RestartAlt, onClick = onRestart))
+                val pageSize = 6
+                val start = page * pageSize
+                val end = minOf(start + pageSize, ordered.size)
+                if (start > 0) add(ActionMenuEntry("上一组书签", keepOpen = true) { page = (page - 1).coerceAtLeast(0) })
+                for (index in start until end) {
+                    val mark = ordered[index]
+                    add(ActionMenuEntry("书签 · 第 ${mark.blockIndex + 1L} 段", icon = Icons.Filled.Bookmark) { onOpenMark(mark) })
+                }
+                if (end < ordered.size) add(ActionMenuEntry("下一组书签 · 余 ${ordered.size - end} 枚", keepOpen = true) {
+                    page = (page + 1).coerceAtMost(ordered.lastIndex / pageSize)
+                })
+            }, onDismiss = { menu = false }, backdrop = backdrop)
+        } else if (readable && restart)
+            DetailAction(Icons.Outlined.RestartAlt, "从头阅读${chapter.title}", enabled = active, onClick = onRestart)
         when {
             downloading -> Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                 MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
@@ -1216,8 +1254,8 @@ private fun NovelChapterRow(
                 Icon(Icons.Outlined.Lock, null, Modifier.size(17.dp), tint = DetailSecondary)
             }
             downloadError != null -> DetailAction(Icons.Outlined.Refresh,
-                if (downloadError == "下载已暂停") "继续下载${chapter.title}" else "重试下载${chapter.title}", onClick = onDownload)
-            else -> DetailAction(Icons.Outlined.Download, "下载${chapter.title}", onClick = onDownload)
+                if (downloadError == "下载已暂停") "继续下载${chapter.title}" else "重试下载${chapter.title}", enabled = active, onClick = onDownload)
+            else -> DetailAction(Icons.Outlined.Download, "下载${chapter.title}", enabled = active, onClick = onDownload)
         }
     }
 }

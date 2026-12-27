@@ -236,8 +236,9 @@ private class AnimeAccess(
             progress?.updatedAt ?: 0L, row.followed, resume, tags = subject.tags,
             updated = airDate != null, updatedAt = airDate?.atStartOfDayIn(TimeZone.currentSystemDefault())?.toEpochMilliseconds() ?: 0L,
             recommendable = row.status == AnimeWatchStatus.WISH || row.status == AnimeWatchStatus.WATCHING,
-            durationMillis = row.visibleWatchMillis.coerceAtLeast(0L),
-            anime = if (row.resume === progress) row else row.copy(resume = null))
+            durationMillis = if (row.resume === progress) row.visibleWatchMillis.coerceAtLeast(0L) else 0L,
+            anime = if (row.resume === progress) row else row.copy(resume = null,
+                visibleWatchMillis = 0L, visibleWatchDays = emptyMap()))
     }
 }
 

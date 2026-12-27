@@ -103,7 +103,24 @@ private val androidGalRuntimes = listOf(
 private data class AndroidGalRuntimeSnapshot(
     val install: AndroidGalInstalledRuntime?,
     val coreLabels: List<String>?,
+    val failed: Boolean = false,
 )
+
+private suspend fun inspectRuntime(
+    context: PlatformContext, runner: GalRunner, engine: GalEngine?,
+): AndroidGalRuntimeSnapshot = withContext(Dispatchers.IO) {
+    try {
+        val installed = if (runner == GalRunner.PPSSPP) installedGalPspRuntime(context)
+            else androidGalInstalledRuntime(context, runner)
+        val cores = if (installed != null && runner == GalRunner.ENGINEHOST)
+            readEnginehostCores(context, engine) else null
+        AndroidGalRuntimeSnapshot(installed, cores)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        AndroidGalRuntimeSnapshot(null, null, failed = true)
+    }
+}
 
 @Composable
 internal actual fun GalRuntimeManagement(
@@ -132,34 +149,50 @@ internal actual fun GalRuntimeManagement(
     }
     var webCoreInstalled by remember(context, game?.id, game?.folderUri) { mutableStateOf<Boolean?>(null) }
     var webDataAvailable by remember(context, game?.id, game?.folderUri) { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(context, lifecycle, runtimes, showWebCore, game?.folderUri, game?.engine) {
+    var webCheckFailed by remember(context, game?.id, game?.folderUri) { mutableStateOf(false) }
+    var checkRequest by remember(context, game?.id) { mutableStateOf(0) }
+    LaunchedEffect(context, lifecycle, runtimes, showWebCore, game?.id, game?.folderUri, game?.engine, checkRequest) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshots = emptyMap()
-            if (showWebCore) {
-                webDataAvailable = game == null || game.folderUri?.let { androidKirikiriWebDataAvailable(context, it) } == true
-                webCoreInstalled = withContext(Dispatchers.IO) { isGalgameWebCoreInstalled(context) }
+            // A slow or inaccessible third-party core provider should not block
+            // the other runtime cards. Publish each result on the composition dispatcher.
+            runtimes.forEach { runtime ->
+                launch {
+                    val result = inspectRuntime(context, runtime.runner, game?.engine)
+                    snapshots = snapshots + (runtime.runner to result)
+                }
             }
-            snapshots = withContext(Dispatchers.IO) {
-                runtimes.associate { runtime ->
-                    val installed = if (runtime.runner == GalRunner.PPSSPP) {
-                        galPspRunnerIntent(context)?.let { AndroidGalInstalledRuntime(version = null, launchAvailable = true) }
-                    } else androidGalInstalledRuntime(context, runtime.runner)
-                    val cores = if (installed != null && runtime.runner == GalRunner.ENGINEHOST) {
-                        readEnginehostCores(context, game?.engine)
-                    } else null
-                    runtime.runner to AndroidGalRuntimeSnapshot(installed, cores)
+            if (showWebCore) launch {
+                webCheckFailed = false
+                webCoreInstalled = null
+                webDataAvailable = null
+                webDataAvailable = game == null || game.folderUri?.let { androidKirikiriWebDataAvailable(context, it) } == true
+                try {
+                    webCoreInstalled = withContext(Dispatchers.IO) { isGalgameWebCoreInstalled(context) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    webCheckFailed = true
                 }
             }
         }
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (runtimes.isNotEmpty() || showWebCore) {
+            val checking = snapshots.size < runtimes.size || showWebCore && !webCheckFailed && webCoreInstalled == null
+            MotionTextButton(onClick = { checkRequest++ }, enabled = !checking) {
+                Text(if (checking) "正在检查运行环境…" else "重新检查运行环境")
+            }
+        }
         if (showWebCore) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(GAL_WEB_TITLE, style = MaterialTheme.typography.titleMedium)
                 Text(if (webDataAvailable == false) "此发行版无法通过当前网页核心的游戏资源检查。" else "Kirikiri SDL2 · 按需下载，在 Kayo 内运行。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (webDataAvailable != false) MotionButton(
+                if (webCheckFailed) Text("核心状态读取失败，请检查本机存储后重新检查。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                else if (webDataAvailable != false) MotionButton(
                     enabled = webDataAvailable == true && webCoreInstalled != null,
                     onClick = {
                         if (!openGalgameWebSetup(context)) onNotice("无法打开吉里吉里核心管理。")
@@ -227,6 +260,7 @@ private fun GalRuntimeRow(
     val scope = rememberCoroutineScope()
     val asset = runtime.download
     val installed = snapshot?.install
+    val version = installed?.version?.filterNot(Char::isISOControl)?.trim()?.take(48)?.takeIf(String::isNotBlank)
     val transfer = downloads.states[asset.key]
     val compatibleAbi = Build.SUPPORTED_ABIS.any { it in runtime.supportedAbis }
     var verifying by remember(asset.key) { mutableStateOf(false) }
@@ -265,10 +299,11 @@ private fun GalRuntimeRow(
         Text(
             when {
                 snapshot == null -> "正在检查安装状态…"
+                snapshot.failed -> "暂时无法读取安装状态，请重新检查运行环境。"
                 installed == null && !compatibleAbi -> "此发布包不支持当前设备架构"
                 installed == null -> "未安装 · ${runtime.version} · 约 ${runtime.sizeMiB} MB"
-                installed.launchAvailable -> "已安装" + installed.version?.let { " · $it" }.orEmpty()
-                else -> "已安装，但此版本没有可用的外部启动入口"
+                installed.launchAvailable -> "已安装" + version?.let { " · $it" }.orEmpty()
+                else -> "已安装" + version?.let { " · $it" }.orEmpty() + " · 外部启动入口不可用"
             },
             style = MaterialTheme.typography.bodySmall,
         )
@@ -302,7 +337,7 @@ private fun GalRuntimeRow(
                     }
                 }) { Text(if (preparingCore) "正在打开…" else "准备所需核心并启动") }
             } else if (onPlayReady != null) MotionButton(onClick = onPlayReady) { Text("开始游戏") }
-        } else if (snapshot != null && compatibleAbi) {
+        } else if (snapshot != null && !snapshot.failed && compatibleAbi) {
             when (transfer?.phase) {
                 GalDownloadPhase.PREPARING -> Unit
                 GalDownloadPhase.WAITING, GalDownloadPhase.TRANSFERRING -> {
@@ -365,11 +400,15 @@ private fun readEnginehostCores(context: PlatformContext, engine: GalEngine?): L
         if (provider.packageName != "dev.enginehost" || !provider.exported) return null
         val uri = Uri.parse("content://$ENGINEHOST_CAPABILITIES/installed")
         context.contentResolver.query(uri, arrayOf("engine", "runtimeVersion"), null, null, null)?.use { cursor ->
+            val engineColumn = cursor.getColumnIndex("engine")
+            if (engineColumn < 0) return null
+            val versionColumn = cursor.getColumnIndex("runtimeVersion")
             buildList {
                 var rows = 0
                 while (rows < 48 && cursor.moveToNext()) {
                     rows += 1
-                    val id = cursor.getString(0)?.take(32) ?: continue
+                    val id = cursor.getString(engineColumn)?.take(32)?.filterNot(Char::isISOControl)
+                        ?.trim()?.takeIf(String::isNotBlank) ?: continue
                     if (family != null && id != family) continue
                     val name = when (id) {
                         "kirikiri2" -> "吉里吉里"
@@ -381,17 +420,17 @@ private fun readEnginehostCores(context: PlatformContext, engine: GalEngine?): L
                         "cmvs" -> "CMVS"
                         else -> id
                     }
-                    val version = cursor.getString(1)?.takeIf(String::isNotBlank)?.take(24)
+                    val version = if (versionColumn < 0) null else cursor.getString(versionColumn)?.take(24)
+                        ?.filterNot(Char::isISOControl)?.trim()?.takeIf(String::isNotBlank)
                     val label = name + version?.let { " $it" }.orEmpty()
                     if (label !in this) add(label)
                 }
             }
         }
-    } catch (_: IllegalArgumentException) {
-        null
-    } catch (_: SecurityException) {
-        null
-    } catch (_: IllegalStateException) {
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        // Package installation was confirmed independently of this provider.
         null
     }
 }

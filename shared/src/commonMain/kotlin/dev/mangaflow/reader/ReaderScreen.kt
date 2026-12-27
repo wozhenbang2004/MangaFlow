@@ -442,12 +442,21 @@ fun ReaderScreen(
         (mangaPreferences[manga.id] ?: globalPreferences).copy(pageTurnGesture = globalPreferences.pageTurnGesture)
     }
     var collectionLayout by remember(manga.id, initialCollection?.key) { mutableStateOf<ReaderPreferences?>(null) }
-    val preferences = remember(savedPreferences, presentedCollection, collectionLayout) {
+    val readerWindow = LocalMangaWindow.current
+    // Ignore inspector width and IME insets. A small dead band avoids alternating layouts at a resize boundary.
+    var automaticPair by remember(manga.id) {
+        mutableStateOf(readerWindow.width >= 580.dp && readerWindow.width >= readerWindow.height * 1.16f)
+    }
+    val wantsPair = if (automaticPair) readerWindow.width >= 552.dp && readerWindow.width >= readerWindow.height * 1.10f
+        else readerWindow.width >= 580.dp && readerWindow.width >= readerWindow.height * 1.16f
+    val preferences = remember(savedPreferences, presentedCollection, collectionLayout, automaticPair) {
         val layout = presentedCollection?.let {
             savedPreferences.copy(mode = collectionLayout?.mode ?: it.mode,
                 doublePage = collectionLayout?.doublePage ?: it.spread,
                 coverAlone = collectionLayout?.coverAlone ?: it.coverAlone)
-        } ?: savedPreferences
+        } ?: if (savedPreferences.adaptiveSpreads && savedPreferences.mode != ReadingMode.VERTICAL &&
+            (!PanelReadingAvailable || savedPreferences.panelEngine == PanelEngine.OFF))
+            savedPreferences.copy(doublePage = automaticPair) else savedPreferences
         if (PanelReadingAvailable) layout else layout.copy(panelEngine = PanelEngine.OFF, panelLearnedOrder = false)
     }
     val pageCollections by libraryStore.pageCollections.collectAsStateWithLifecycle()
@@ -576,7 +585,6 @@ fun ReaderScreen(
     var handledFindRequest by rememberSaveable(manga.id) { mutableIntStateOf(0) }
     var focusReadingAfterSelection by remember(manga.id) { mutableStateOf(false) }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val readerWindow = LocalMangaWindow.current
     val readerFontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val dockedPanels = desktop && readerWindow.width >= 960.dp * readerFontScale &&
         readerWindow.height >= 480.dp
@@ -1021,7 +1029,25 @@ fun ReaderScreen(
             chapterVisible(manga, chapter)
         }
     }
-    fun updatePreferences(next: ReaderPreferences) {
+    val allowPairChange = preferences.adaptiveSpreads && presentedCollection == null &&
+        preferences.mode != ReadingMode.VERTICAL && preferences.panelEngine == PanelEngine.OFF &&
+        readerForeground && !chapterChangeRequested && !leavingReader && !sourceLoading && targetLocation == null &&
+        !showSpreadAdjustment && !sourcePickerBlocking && chapterId == chapter.id && pages.isNotEmpty()
+    LaunchedEffect(modeHandoff, preferences.mode, allowPairChange, wantsPair, automaticPair) {
+        if (!allowPairChange || wantsPair == automaticPair) return@LaunchedEffect
+        delay(240L)
+        val settled = snapshotFlow { modeHandoff.settledPage?.invoke() }.filterNotNull().first()
+        if (latestReadingIdentity != (manga.id to sourceIdentity) || !modeHandoff.matches(pages, headers) ||
+            leavingReader || chapterChangeRequested || targetLocation != null) return@LaunchedEffect
+        modeHandoff.landing = ReaderModeLanding(preferences.mode, wantsPair, settled)
+        cursor.scrollOffset = 0
+        automaticPair = wantsPair
+    }
+    fun updatePreferences(requested: ReaderPreferences) {
+        val newlyAutomatic = requested.adaptiveSpreads && !preferences.adaptiveSpreads && presentedCollection == null
+        if (newlyAutomatic) automaticPair = wantsPair
+        val next = if (presentedCollection == null && requested.adaptiveSpreads && requested.mode != ReadingMode.VERTICAL &&
+            requested.panelEngine == PanelEngine.OFF) requested.copy(doublePage = automaticPair) else requested
         if (next.mode != preferences.mode || next.doublePage != preferences.doublePage) {
             val toStrip = next.mode == ReadingMode.VERTICAL
             val fromStrip = preferences.mode == ReadingMode.VERTICAL
@@ -1043,7 +1069,12 @@ fun ReaderScreen(
             theme = if (next.theme != preferences.theme) next.theme else savedPreferences.theme,
             keepScreenOn = if (next.keepScreenOn != preferences.keepScreenOn) next.keepScreenOn else savedPreferences.keepScreenOn,
             pageGap = if (next.pageGap != preferences.pageGap) next.pageGap else savedPreferences.pageGap,
-            doublePage = if (next.doublePage != preferences.doublePage) next.doublePage else savedPreferences.doublePage,
+            adaptiveSpreads = if (presentedCollection != null) savedPreferences.adaptiveSpreads else next.adaptiveSpreads,
+            doublePage = when {
+                next.adaptiveSpreads && presentedCollection == null -> savedPreferences.doublePage
+                next.doublePage != preferences.doublePage || next.adaptiveSpreads != preferences.adaptiveSpreads -> next.doublePage
+                else -> savedPreferences.doublePage
+            },
             coverAlone = if (next.coverAlone != preferences.coverAlone) next.coverAlone else savedPreferences.coverAlone,
             trimPageMargins = next.trimPageMargins,
             dimAmount = if (next.dimAmount != preferences.dimAmount) next.dimAmount else savedPreferences.dimAmount,
@@ -1220,6 +1251,7 @@ fun ReaderScreen(
     val settingsPanel: @Composable (Boolean) -> Unit = { embedded ->
         ReaderSettingsDialog(
             visible = showSettings && !showPanelModels, preferences = preferences, backdrop = readerBackdrop,
+            allowAdaptiveSpreads = presentedCollection == null,
             onModels = { showPanelModels = true }, embedded = embedded,
             sourceResumePolicy = sourceResumePolicy, onSourceResumePolicy = onSourceResumePolicy,
             onPageTurnGestureChange = { gesture ->
@@ -1986,7 +2018,7 @@ fun ReaderScreen(
             preferences.mode in setOf(ReadingMode.RIGHT_TO_LEFT, ReadingMode.LEFT_TO_RIGHT)
         val toggleSpread: () -> Unit = {
             cursor.scrollOffset = 0
-            updatePreferences(preferences.copy(doublePage = !preferences.doublePage))
+            updatePreferences(preferences.copy(doublePage = !preferences.doublePage, adaptiveSpreads = false))
             keyboardFocusRestore++
         }
         val openQuality: () -> Unit = { showEnhancement = true; controlsVisible = true }
@@ -3752,7 +3784,7 @@ private data class ReaderModeLanding(val mode: ReadingMode, val doublePage: Bool
 private class ReaderModeHandoff(val manifest: List<Page>, private val headers: Map<String, String>) {
     var landing: ReaderModeLanding? = null
     var activeSpreadResume: ReaderLiveSpreadResume? = null
-    var settledPage: (() -> Int?)? = null
+    var settledPage by mutableStateOf<(() -> Int?)?>(null)
         private set
 
     fun matches(pages: List<Page>, headers: Map<String, String>) = manifest === pages && this.headers == headers

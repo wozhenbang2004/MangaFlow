@@ -119,12 +119,12 @@ internal fun LanReadingInvitationDialog(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss: () -> Unit) {
+internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFirst: Boolean = false, onDismiss: () -> Unit) {
     val state by controller.state.collectAsStateWithLifecycle()
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
     var showScope by remember { mutableStateOf(false) }
-    var showConflicts by remember { mutableStateOf(false) }
+    var showConflicts by remember { mutableStateOf(reviewFirst) }
     val pairing = state.pairing
     val reviewing = showConflicts && state.conflicts.isNotEmpty() && pairing == null
     val list = rememberLazyListState()

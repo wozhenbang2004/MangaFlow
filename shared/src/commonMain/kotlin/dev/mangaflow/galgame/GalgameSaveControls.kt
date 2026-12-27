@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -23,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.PlatformKind
@@ -78,6 +81,8 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     var generation by remember(game.id) { mutableStateOf(0) }
     var filter by rememberSaveable(game.id) { mutableStateOf(0) }
     var page by rememberSaveable(game.id) { mutableStateOf(0) }
+    var focusedBackup by remember(game.id, backupsExpanded) { mutableStateOf<String?>(null) }
+    var reveal by remember(game.id, backupsExpanded) { mutableStateOf<String?>(null) }
     suspend fun refresh() {
         val request = ++generation
         reading = true
@@ -199,6 +204,17 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     val visible = remember(filtered, current) { filtered.subList(current * 6, minOf((current + 1) * 6, filtered.size)) }
     var pending by remember(game, backupsExpanded, canSelect, filter, current, inventory) { mutableStateOf<GalSaveBackup?>(null) }
 
+    fun showLocalBackup(id: String): Boolean {
+        val index = inventory?.backups?.indexOfFirst { it.id == id } ?: -1
+        if (index < 0 || readFailed || reading) return false
+        pending = null
+        filter = 0
+        page = index / 6
+        focusedBackup = id
+        reveal = id
+        return true
+    }
+
     DiscoveryHeading("本机备份", detail = if (inventory == null) null else "${backups.size} 份") {
         MotionTextButton(onClick = { scope.launch { refresh() } }, enabled = !reading && !mutating && !automaticBackupRunning) {
             Text(when {
@@ -229,11 +245,23 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         val source = backup.sourceTitle
         val empty = backup.fileCount == 0
         val details = listOfNotNull(
+            "云端导入".takeIf { backup.cloudVersionKey != null },
             "恢复前".takeIf { backup.preRestore },
             if (empty) "空目录" else "${backup.fileCount} 个文件",
             backup.payloadBytes?.let(::galTransferAmount),
         ).joinToString(" · ")
-        Text(date, style = MaterialTheme.typography.titleSmall)
+        if (focusedBackup == backup.id) {
+            val requester = remember { BringIntoViewRequester() }
+            LaunchedEffect(reveal) {
+                if (reveal == backup.id) {
+                    withFrameNanos { }
+                    requester.bringIntoView()
+                    if (reveal == backup.id) reveal = null
+                }
+            }
+            Text("已定位 · $date", Modifier.bringIntoViewRequester(requester),
+                style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+        } else Text(date, style = MaterialTheme.typography.titleSmall)
         Text(details, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (source != null) {
             val added = if (backup.addedAt != backup.createdAt) formatInstantMillis(backup.addedAt, "MM-dd HH:mm") + " " else ""
@@ -274,5 +302,6 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         Text("${current + 1} / $pages", style = MaterialTheme.typography.labelLarge)
         MotionTextButton(onClick = { page = current + 1 }, enabled = !mutating && current + 1 < pages) { Text("下一页") }
     }
-    GalCloudSaveControls(game, library, enabled = allowed, refreshLocal = ::refresh)
+    GalCloudSaveControls(game, library, enabled = allowed, refreshLocal = ::refresh,
+        backups = backups, canImport = canSelect && inventory != null, showLocalBackup = ::showLocalBackup)
 }

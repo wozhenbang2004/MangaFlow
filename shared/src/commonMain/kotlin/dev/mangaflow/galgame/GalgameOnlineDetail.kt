@@ -164,17 +164,24 @@ internal fun GalOnlinePanel(
     var detailError by remember(chosen.stageId) { mutableStateOf(false) }
     var detailAttempt by remember(chosen.stageId) { mutableStateOf(0) }
     var detailLoading by remember(chosen.stageId) { mutableStateOf(chosen.source in galDetailSources && chosen.stageId !in visitState.completed) }
-    LaunchedEffect(chosen.stageId, detailAttempt) {
+    LaunchedEffect(chosen.stageId, chosen.pageUrl, detailAttempt) {
         if (chosen.source !in galDetailSources || (chosen.stageId in visitState.completed && detailAttempt == 0)) return@LaunchedEffect
         detailLoading = true
         detailError = false
+        val owner = currentCoroutineContext()
+        val refreshing = chosen.stageId in visitState.completed
+        fun accepts(result: GalOnlineGame): Boolean =
+            result.stageId == chosen.stageId && !result.galCatalogIdentityConflict(chosen) &&
+                (visitState.choice ?: initial).stageId == chosen.stageId
         try {
             val detail = withTimeoutOrNull(24_000L) {
                 loadGalOnlineDetail(context, chosen) { partial ->
-                    if (partial.stageId == chosen.stageId) visitState.details = visitState.details + (chosen.stageId to partial)
+                    owner.ensureActive()
+                    if (!refreshing && accepts(partial)) visitState.details = visitState.details + (chosen.stageId to partial)
                 }
             }
-            if (detail != null && detail.stageId == chosen.stageId) {
+            owner.ensureActive()
+            if (detail != null && accepts(detail)) {
                 visitState.details = visitState.details + (chosen.stageId to detail)
                 visitState.completed = visitState.completed + chosen.stageId
             } else detailError = true
@@ -205,8 +212,7 @@ internal fun GalOnlinePanel(
             (chosen.stageId == initial.stageId && !game.galCatalogIdentityConflict(origin)) }
     }
     val records = remember(lookup, game, relatedEditions) {
-        (listOf(game) + relatedEditions).distinctBy(GalOnlineGame::stageId)
-            .flatMap(lookup::editions).distinctBy(GalGame::id).filterNot(GalGame::hidden)
+        lookup.visibleEditions((listOf(game) + relatedEditions).distinctBy(GalOnlineGame::stageId))
     }
     val installed = remember(records, device) {
         records.filter { it.isListedGalEdition(device) }.sortedByDescending { it.activityAt(GalRecentScope.ALL) }
@@ -220,10 +226,10 @@ internal fun GalOnlinePanel(
     val snapshot = library.items
     val stored = remember(lookup, snapshot, game, records, target, preferredId, editingId) {
         when {
-            editingId != null -> snapshot?.firstOrNull { it.id == editingId }
+            editingId != null -> snapshot?.firstOrNull { it.id == editingId && !it.hidden }
             target != null -> target
             preferredId != null -> records.firstOrNull { it.id == preferredId }
-            else -> lookup.entry(game)
+            else -> lookup.entry(game)?.takeIf { it in records }
         }
     }
     val imageOwner = if (needsChoice) null else stored?.takeIf { it in records }
@@ -366,8 +372,14 @@ internal fun GalOnlinePanel(
             when (tab) {
                 GalDetailTab.OVERVIEW -> {
                     if (detailError || game.profile.warnings.isNotEmpty()) {
+                        if (detailError && chosen.stageId in visitState.details) Text("更新失败，已保留上次读取的资料。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         MotionTextButton(onClick = { detailAttempt++ }, enabled = !detailLoading) {
-                            Text(if (detailError) "作品资料暂不可用 · 重试" else "重试补充资料")
+                            Text(when {
+                                detailLoading -> "正在更新作品资料…"
+                                detailError -> "重新读取作品资料"
+                                else -> "重试补充资料"
+                            })
                         }
                     }
                     if (target != null || needsChoice) {
@@ -420,7 +432,11 @@ internal fun GalOnlinePanel(
                             GalVersionList(game, library, visitState, checks, canSave, onDownload = { onDownload(game, it) },
                                 onPrepare = { downloadKey, password, destination -> onPrepare(game, downloadKey, password, destination) },
                                 onApk = { downloadKey, file -> onApk(game, downloadKey, file) },
-                                onPlay = onPlayInstalled, onEdit = onEdit, onBind = { onBind(game) })
+                                onPlay = onPlayInstalled, onEdit = onEdit, onBind = {
+                                    if (library.onlineEntry(game)?.hidden == true)
+                                        PlatformNotices.show("请先在游戏库中确认作品的可见性。")
+                                    else onBind(game)
+                                })
                         }
                     }
                     GalPublisherEditions(game, editionCatalog)
@@ -630,7 +646,7 @@ private fun GalSourceChoices(
             if (visit.matchIdentity == identity) {
                 val visible = if (result.error != null && !result.needsAuthorization && prior != null &&
                     result.confirmed.isEmpty() && result.candidates.isEmpty()) {
-                    result.copy(candidates = prior.candidates)
+                    result.copy(confirmed = prior.confirmed, candidates = prior.candidates)
                 } else result
                 visit.sourceMatches = visit.sourceMatches + (provider to visible)
                 retry.remove(provider)
@@ -712,6 +728,7 @@ private fun GalSourceChoices(
             val status = when {
                 provider in retry -> "核对中…"
                 result.needsAuthorization -> "请到来源设置更新授权"
+                result.confirmed.isNotEmpty() -> "已保留上次匹配"
                 result.candidates.isNotEmpty() -> "待核对 · 已保留候选"
                 else -> "暂未完成"
             }

@@ -187,13 +187,22 @@ class AnimeSourceBrowseController(
 
     fun selectCategory(key: String?) = command { changeCategory(key) }
 
-    fun setFilter(key: String, value: String?) = command {
+    /** Apply all edits as one request, only to the catalogue that supplied the options. */
+    internal fun applyCatalogueFilters(shown: AnimeSourceBrowseState, requested: Map<String, String>) = command {
+        val source = selection() ?: return@command
         val before = mutableState.value
-        val category = before.categories.firstOrNull { it.key == before.categoryKey } ?: return@command
-        val filter = category.filters.firstOrNull { it.key == key } ?: return@command
-        if (value != null && filter.options.none { it.value == value }) return@command
-        val filters = if (value == null) before.filters - key else before.filters + (key to value)
-        if (filters == before.filters) return@command
+        if (!current(source) || before.sourceId != shown.sourceId || before.sourceRevision != shown.sourceRevision ||
+            before.selectedTitle != null || before.categoryKey != shown.categoryKey || before.filters != shown.filters ||
+            before.filters == requested) return@command
+        val category = before.categories.singleOrNull { it.key == before.categoryKey } ?: return@command
+        if (shown.categories.singleOrNull { it.key == shown.categoryKey } != category) return@command
+        val filters = buildMap<String, String> {
+            for (filter in category.filters) {
+                val value = requested[filter.key] ?: continue
+                if (filter.options.any { it.value == value }) put(filter.key, value)
+            }
+        }
+        if (filters != requested) return@command
         resetPage()
         mutableState.value = mutableState.value.copy(filters = filters)
         loadPage(1)
@@ -503,7 +512,7 @@ class AnimeSourceBrowseController(
                 currentCoroutineContext().ensureActive()
                 if (ownsTitle()) {
                     checkCards(selection.source, related)
-                    mutableState.value = mutableState.value.copy(related = related.filter { it.id != title.id },
+                    mutableState.value = mutableState.value.copy(related = related.filter { it.id != title.id }.distinctBy { it.id },
                         relatedLoading = false, relatedError = null)
                 }
             } catch (cancelled: CancellationException) {

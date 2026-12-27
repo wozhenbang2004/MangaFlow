@@ -2,6 +2,7 @@ package dev.mangaflow.ui
 
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.storage.ReadingActivity
+import dev.mangaflow.novel.homeResumeKey
 import dev.mangaflow.ui.platform.daysBetween
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -22,6 +23,7 @@ internal data class FootprintPeriod(
     val peak: Pair<LocalDate, Long>?,
     val books: Int,
     val leaders: List<FootprintBook>,
+    val byKind: Map<TodayKind, Long>,
     val visits: Map<TodayKind, FootprintVisits>,
 ) {
     val visitCount get() = visits.values.sumOf { it.count }
@@ -34,12 +36,14 @@ internal data class FootprintArchive(val years: List<FootprintYear>, val cumulat
 private fun Long.addDuration(delta: Long): Long = this + delta.coerceIn(0L, Long.MAX_VALUE - this)
 
 private class PeriodBuilder {
+    private val kinds = mutableMapOf<TodayKind, Long>()
     private val dates = mutableMapOf<LocalDate, Long>()
     private val books = mutableMapOf<String, FootprintBook>()
     private val visits = mutableMapOf<TodayKind, FootprintVisits>()
     private var duration = 0L
 
     fun read(entry: TodayEntry, date: LocalDate, millis: Long) {
+        kinds[entry.kind] = (kinds[entry.kind] ?: 0L).addDuration(millis)
         dates[date] = (dates[date] ?: 0L).addDuration(millis)
         duration = duration.addDuration(millis)
         val previous = books[entry.key]?.duration ?: 0L
@@ -65,7 +69,7 @@ private class PeriodBuilder {
             prior = day
         }
         val leaders = books.values.sortedByDescending { it.duration }.take(3)
-        return FootprintPeriod(duration, dates.size, longest, peak, books.size, leaders, visits.toMap())
+        return FootprintPeriod(duration, dates.size, longest, peak, books.size, leaders, kinds.toMap(), visits.toMap())
     }
 }
 
@@ -86,6 +90,7 @@ private class YearBuilder {
  */
 internal suspend fun footprintArchive(
     entries: List<TodayEntry>, activity: List<ReadingActivity>, today: LocalDate,
+    novelDays: Map<String, Map<String, Long>>,
 ): FootprintArchive = withContext(Dispatchers.Default) {
     val years = mutableMapOf(today.year to YearBuilder())
     val visible = mutableMapOf<Pair<String, String>, TodayEntry>()
@@ -97,9 +102,23 @@ internal suspend fun footprintArchive(
         if (millis > 0) cumulative[kind] = (cumulative[kind] ?: 0L).addDuration(millis)
     }
 
+    suspend fun recordDays(entry: TodayEntry, days: Map<String, Long>) {
+        if (days.isEmpty()) return
+        currentCoroutineContext().ensureActive()
+        for ((key, millis) in days) {
+            if (millis <= 0L || key.length != 10) continue
+            val date = runCatching { LocalDate.parse(key) }.getOrNull() ?: continue
+            if (date.year < 1970 || date > today || date.toString() != key) continue
+            years.getOrPut(date.year) { YearBuilder() }.record(date) { it.read(entry, date, millis) }
+            if (entry.kind == TodayKind.NOVEL) addTotal(entry.kind, millis)
+        }
+    }
     for ((index, entry) in entries.withIndex()) {
         if (index % 64 == 0) currentCoroutineContext().ensureActive()
         entry.manga?.let { visible[it.sourceId to it.id] = entry }
+        entry.anime?.let { recordDays(entry, it.visibleWatchDays) }
+        entry.game?.let { recordDays(entry, it.playDays) }
+        entry.novel?.takeIf { entry.resume }?.let { recordDays(entry, novelDays[it.key.homeResumeKey()].orEmpty()) }
         if (entry.kind == TodayKind.ANIME || entry.kind == TodayKind.GAME) addTotal(entry.kind, entry.durationMillis)
         if (entry.lastAt !in 1L..now) continue
         val date = Instant.fromEpochMilliseconds(entry.lastAt).toLocalDateTime(zone).date
@@ -109,12 +128,7 @@ internal suspend fun footprintArchive(
         currentCoroutineContext().ensureActive()
         val entry = visible[record.manga.sourceId to record.manga.id] ?: continue
         addTotal(TodayKind.MANGA, record.totalMillis)
-        for ((key, millis) in record.days) {
-            if (millis <= 0 || key.length != 10) continue
-            val date = runCatching { LocalDate.parse(key) }.getOrNull() ?: continue
-            if (date.year < 1970 || date > today || date.toString() != key) continue
-            years.getOrPut(date.year) { YearBuilder() }.record(date) { it.read(entry, date, millis) }
-        }
+        recordDays(entry, record.days)
     }
     FootprintArchive(years.keys.sortedDescending().map { year ->
         val source = years.getValue(year)

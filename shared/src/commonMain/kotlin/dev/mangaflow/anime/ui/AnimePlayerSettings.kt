@@ -127,8 +127,6 @@ internal fun AnimePlayerSettings(
     var speedDraft by remember { mutableStateOf("") }
     var holdDraft by remember { mutableStateOf("") }
     var minutesDraft by remember { mutableStateOf("") }
-    var openingDraft by remember { mutableStateOf("") }
-    var endingDraft by remember { mutableStateOf("") }
     var seekStepDraft by remember { mutableStateOf("") }
     var minimumDraft by remember { mutableStateOf("") }
     var maximumDraft by remember { mutableStateOf("") }
@@ -165,7 +163,6 @@ internal fun AnimePlayerSettings(
             downloadReturnSection = AnimePlayerPanel.ADVANCED
             enhancementNavigation.reset(initialEnhancementPage)
             speedDraft = playback.speed.toString(); holdDraft = state.settings.longPressSpeed.toString()
-            openingDraft = state.settings.skipOpeningSeconds.toString(); endingDraft = state.settings.skipEndingSeconds.toString()
             seekStepDraft = state.settings.seekStepSeconds.toString()
             minimumDraft = bufferSeconds(state.settings.bufferMinMs); maximumDraft = bufferSeconds(state.settings.bufferMaxMs)
             startDraft = bufferSeconds(state.settings.bufferStartMs); rebufferDraft = bufferSeconds(state.settings.bufferRebufferMs)
@@ -183,6 +180,24 @@ internal fun AnimePlayerSettings(
     val target = state.playbackTarget
     val currentMedia = playback.takeIf {
         target == null && state.selectedEpisodeId != null && it.episodeId == state.selectedEpisodeId && it.assetKey != null
+    }
+    val customSkips = remember(state.library, state.detail?.subject?.id, localVideo) {
+        if (localVideo) null else state.library.firstOrNull { it.subject.id == state.detail?.subject?.id }?.episodeSkips
+    }
+    fun chooseTrack(kind: AnimeTrackKind, id: String?) {
+        val shown = currentMedia ?: return
+        val now = player.state.value
+        val screen = controller.state.value
+        if (!stillVisible || now.inPictureInPicture || screen.resolving || screen.playbackTarget != null ||
+            screen.pendingPlayback != null || screen.libraryRestoreEpoch != state.libraryRestoreEpoch ||
+            screen.detail?.subject?.id != state.detail?.subject?.id || screen.selectedEpisodeId != shown.episodeId ||
+            now.sessionGeneration != shown.sessionGeneration || now.episodeId != shown.episodeId ||
+            now.assetKey != shown.assetKey || now.tracks != shown.tracks) {
+            error = "播放内容或轨道已切换，请重新选择。"
+            return
+        }
+        error = null
+        player.selectTrack(kind, id)
     }
     val trackChoices = if ((section == AnimePlayerPanel.VIDEO_SOURCE || section == AnimePlayerPanel.AUDIO) &&
         currentMedia != null) {
@@ -488,7 +503,8 @@ internal fun AnimePlayerSettings(
                                     visible && countdownPaneActive, sectionScroll) { show(AnimePlayerPanel.SLEEP) }
                             }
                             item { AnimePlayerSettingLink(Icons.Outlined.SkipNext, "片头与片尾",
-                                state.settings.skipOpeningSeconds.toString() + " / " + state.settings.skipEndingSeconds + " 秒") { show(AnimePlayerPanel.SKIP) } }
+                                (if (customSkips == null) "全局 · " else "本番 · ") +
+                                    (customSkips ?: state.settings.defaultSkips).skipSummary()) { show(AnimePlayerPanel.SKIP) } }
                             item { AnimePlayerSettingLink(Icons.Outlined.FastForward, "快进／快退步长",
                                 state.settings.seekStepSeconds.toString() + " 秒") { show(AnimePlayerPanel.SEEK_STEP) } }
                             item { AnimePlayerSettingsSection("连续播放") }
@@ -594,11 +610,11 @@ internal fun AnimePlayerSettings(
                             if (currentMedia != null && videoTracks.isNotEmpty() && AnimePlayerCapability.VIDEO_TRACKS in capabilities) {
                                 item { AnimeSectionTitle("当前媒体的视频轨道") }
                                 item { AnimeSelection("自动选择", selected = trackChoices?.video == AnimeTrackMenuChoice.Automatic,
-                                    onClick = { controller.player.selectTrack(AnimeTrackKind.VIDEO, null) }) }
+                                    onClick = { chooseTrack(AnimeTrackKind.VIDEO, null) }) }
                                 val fixedTrack = (trackChoices?.video as? AnimeTrackMenuChoice.Fixed)?.trackId
                                 items(videoTracks, key = { "video:" + it.id }) { track ->
                                     AnimeSelection(track.label, selected = fixedTrack == track.id,
-                                        onClick = { controller.player.selectTrack(track.kind, track.id) })
+                                        onClick = { chooseTrack(track.kind, track.id) })
                                 }
                             }
                             if (currentMedia == null) item {
@@ -654,7 +670,7 @@ internal fun AnimePlayerSettings(
                         }
                         AnimePlayerPanel.AUDIO, AnimePlayerPanel.SUBTITLES -> {
                             val kind = if (section == AnimePlayerPanel.AUDIO) AnimeTrackKind.AUDIO else AnimeTrackKind.SUBTITLE
-                            val tracks = playback.tracks.filter { it.kind == kind }
+                            val tracks = currentMedia?.tracks.orEmpty().filter { it.kind == kind }
                             if (kind == AnimeTrackKind.AUDIO && AnimePlayerCapability.VOLUME in capabilities) item {
                                 AnimeSectionTitle("播放音量", (playback.volume * 100).roundToInt().toString() + "%")
                                 MotionSlider(playback.volume, onValueChange = controller.player::setVolume,
@@ -663,7 +679,8 @@ internal fun AnimePlayerSettings(
                             }
                             val supportsTracks = if (kind == AnimeTrackKind.AUDIO)
                                 AnimePlayerCapability.AUDIO_TRACKS in capabilities else AnimePlayerCapability.SUBTITLE_TRACKS in capabilities
-                            if (supportsTracks) {
+                            if (currentMedia == null) item { AnimeQuietLabel("开播后可选择当前视频的轨道。") }
+                            else if (supportsTracks) {
                                 val automaticAudio = kind == AnimeTrackKind.AUDIO &&
                                     AnimePlayerCapability.AUTOMATIC_AUDIO_TRACK in capabilities
                                 if (kind == AnimeTrackKind.AUDIO) item { AnimeSectionTitle("音轨") }
@@ -671,16 +688,16 @@ internal fun AnimePlayerSettings(
                                     AnimeSelection(if (kind == AnimeTrackKind.SUBTITLE) "关闭字幕" else "自动选择",
                                         selected = if (automaticAudio) trackChoices?.audio == AnimeTrackMenuChoice.Automatic
                                             else tracks.none { it.selected },
-                                        onClick = { controller.player.selectTrack(kind, null) })
+                                        onClick = { chooseTrack(kind, null) })
                                 }
                                 val fixedAudio = (trackChoices?.audio as? AnimeTrackMenuChoice.Fixed)?.trackId
                                 items(tracks, key = { it.id }) { track ->
                                     AnimeSelection(track.label, track.language,
                                         selected = if (automaticAudio) fixedAudio == track.id else track.selected,
-                                        onClick = { controller.player.selectTrack(kind, track.id) })
+                                        onClick = { chooseTrack(kind, track.id) })
                                 }
                                 if (tracks.isEmpty()) item { AnimeQuietLabel("当前资源尚未提供可选择的轨道。") }
-                            }
+                            } else if (kind == AnimeTrackKind.SUBTITLE) item { AnimeQuietLabel("当前播放器没有可选字幕。") }
                         }
                         AnimePlayerPanel.SPEED -> {
                             item {
@@ -722,16 +739,8 @@ internal fun AnimePlayerSettings(
                                 else { controller.setSleepTimer(minutes); error = null }
                             }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("开始计时") } }
                         }
-                        AnimePlayerPanel.SKIP -> {
-                            item { AnimeQuietLabel("每集跳过的秒数；设为 0 关闭。") }
-                            item { AnimeTextField(openingDraft, { openingDraft = it; error = null }, "片头秒数") }
-                            item { AnimeTextField(endingDraft, { endingDraft = it; error = null }, "片尾秒数") }
-                            item { MotionButton(onClick = {
-                                val opening = openingDraft.trim().toIntOrNull(); val ending = endingDraft.trim().toIntOrNull()
-                                if (opening == null || ending == null || opening < 0 || ending < 0) error = "秒数必须是非负整数。"
-                                else { controller.updatePlaybackSettings { it.copy(skipOpeningSeconds = opening,
-                                    skipEndingSeconds = ending) }; error = null }
-                            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("应用跳过设置") } }
+                        AnimePlayerPanel.SKIP -> item(key = "episode-skips") {
+                            AnimeSkipEditor(controller, state, currentMedia, customSkips, visible)
                         }
                         AnimePlayerPanel.SEEK_STEP -> {
                             val savedSeconds = state.settings.seekStepSeconds

@@ -28,6 +28,7 @@ import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.ui.DetailForeground
 import dev.mangaflow.ui.DetailSecondary
+import dev.mangaflow.ui.ManagementProgressTrack
 import dev.mangaflow.ui.MediaDetailName
 import dev.mangaflow.ui.MediaDetailNames
 import dev.mangaflow.ui.MediaDetailSheet
@@ -68,7 +69,8 @@ internal data class NovelDetailFacts(
     ).joinToString(" · ").ifBlank { "章节目录" }
     val latestLabel get() = if (local) "末章" else "最新"
     val activity = listOfNotNull(
-        if (recorded > 0) (if (volumes > 1) "本卷 $recorded 章有记录" else "$recorded 章有记录") else null,
+        if (recorded > 0 && chapters != null && !partial) "本卷 $recorded / $chapters 章有记录"
+        else if (recorded > 0) "$recorded 章有记录" else null,
         if (!local && !partial && downloads > 0) "已存 $downloads 章" else null,
         if (bookmarks > 0) "$bookmarks 枚书签" else null,
     ).joinToString(" · ")
@@ -189,10 +191,26 @@ internal fun NovelDetailHero(
                 favorite()
             }
         }
+        if (!split && !short && facts.recorded > 0) {
+            NovelRecordedTrack(facts, compact = true)
+        }
         if (split && (facts.checkpoint != null || facts.activity.isNotBlank())) {
             Spacer(Modifier.fillMaxWidth().height(1.dp).background(DetailForeground.copy(alpha = .09f)))
             NovelReadingOverview(facts, onLocate.takeIf { active })
         }
+    }
+}
+
+@Composable
+private fun NovelRecordedTrack(facts: NovelDetailFacts, compact: Boolean) {
+    val total = facts.chapters ?: return
+    if (facts.partial || total <= 0 || facts.recorded <= 0) return
+    val label = "本卷 " + facts.recorded + " / " + total + " 章有记录"
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (compact) Text(label, style = MaterialTheme.typography.labelMedium, color = DetailSecondary)
+        ManagementProgressTrack(facts.recorded.toFloat() / total, label, MaterialTheme.colorScheme.primary,
+            Modifier.weight(1f).height(4.dp), interpolateSteps = false)
     }
 }
 
@@ -218,6 +236,7 @@ private fun NovelReadingOverview(facts: NovelDetailFacts, locate: (() -> Unit)?)
             }
             if (facts.activity.isNotBlank()) Text(facts.activity, style = MaterialTheme.typography.bodySmall,
                 color = DetailSecondary)
+            NovelRecordedTrack(facts, compact = false)
         }
         if (locate != null) Icon(Icons.Outlined.MyLocation, null, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.primary)
     }

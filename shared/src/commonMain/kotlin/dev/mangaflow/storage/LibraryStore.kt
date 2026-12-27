@@ -1695,6 +1695,7 @@ class LibraryStore(context: Context) {
             doublePage = optBoolean("doublePage", false),
             coverAlone = optBoolean("coverAlone", true),
             trimPageMargins = optBoolean("trimPageMargins", false),
+            adaptiveSpreads = optBoolean("adaptiveSpreads", false),
             dimAmount = optDouble("dimAmount", 0.0).toFloat().coerceIn(0f, 0.65f),
             discoverColumns = optInt("discoverColumns", 3).coerceIn(1, 4),
             updateColumns = optInt("updateColumns", 3).coerceIn(1, 4),
@@ -1728,6 +1729,7 @@ class LibraryStore(context: Context) {
         put("doublePage", doublePage)
         put("coverAlone", coverAlone)
         put("trimPageMargins", trimPageMargins)
+        put("adaptiveSpreads", adaptiveSpreads)
         put("dimAmount", dimAmount.toDouble())
         put("discoverColumns", discoverColumns)
         put("updateColumns", updateColumns)

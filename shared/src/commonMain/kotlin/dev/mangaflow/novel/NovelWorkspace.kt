@@ -509,22 +509,6 @@ internal fun NovelWorkspace(
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val opened = documentResult?.getOrNull()
     val needsRestart = !restartChapter && opened != null && opened.position !in opened.document.blocks.indices
-    val trackingReadingTime = active && readingTarget != null && documentResult?.isSuccess == true &&
-        !needsRestart && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
-    LaunchedEffect(readingTarget, trackingReadingTime) {
-        if (!trackingReadingTime) return@LaunchedEffect
-        var since = monotonicTimeMillis()
-        try {
-            while (true) {
-                delay(15_000)
-                val now = monotonicTimeMillis()
-                readingActivity.add(now - since)
-                since = now
-            }
-        } finally {
-            readingActivity.add(monotonicTimeMillis() - since)
-        }
-    }
     suspend fun loadChapter(
         book: NovelBook, volume: String, chapter: NovelChapter, position: Int?, archive: NovelDownload?,
     ): NovelOpenedChapter {
@@ -631,6 +615,23 @@ internal fun NovelWorkspace(
     val bookOpen = reading != null || selection != null
     val dialogOpen = historyConfirmation != null || saveConfirmation != null || problem != null || imports.reportOpen || discussion != null ||
         trackingBook != null || personalSheet != null || sourceSheetOwner != null
+    val trackingReadingTime = pageActive && !dialogOpen && readingTarget != null && opened != null &&
+        !needsRestart && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+    LaunchedEffect(readingActivity, readingTarget, trackingReadingTime) {
+        if (!trackingReadingTime) return@LaunchedEffect
+        val owner = readingTarget?.book?.key ?: return@LaunchedEffect
+        var since = monotonicTimeMillis()
+        try {
+            while (true) {
+                delay(15_000)
+                val now = monotonicTimeMillis()
+                readingActivity.add(owner, now - since)
+                since = now
+            }
+        } finally {
+            readingActivity.add(owner, monotonicTimeMillis() - since)
+        }
+    }
     val localSurface = bookOpen || browseBack != null || dialogOpen || query.isNotEmpty() ||
         personalQuery != null || historyBook != null
     val nestedBack = localSurface || (navigationVisible && tab != NovelTab.DISCOVER)
@@ -978,8 +979,11 @@ internal fun NovelWorkspace(
                         .filter { it.book.key == detail.book.key && it.volumeId == volumeId && it.blockIndex >= 0 }
                 }
                 val chapterPositions = remember(volumeHistory) { volumeHistory.associate { it.chapter.id to it.blockIndex } }
-                val bookmarkCount = remember(library.bookmarks, detail.book.key) {
-                    library.bookmarks.count { it.book.key == detail.book.key }
+                val bookMarks = remember(library.bookmarks, detail.book.key) {
+                    library.bookmarks.filter { it.book.key == detail.book.key && it.blockIndex >= 0 }
+                }
+                val volumeMarks = remember(bookMarks, volumeId) {
+                    bookMarks.filter { it.volumeId == volumeId }.groupBy { it.chapter.id }
                 }
                 val intent = chosenVolume
                 fun ownsDirectory() = activeNow && selection === current && reading == null &&
@@ -1027,7 +1031,19 @@ internal fun NovelWorkspace(
                     chapterError = failure?.takeIf { chapters.isEmpty() },
                     refreshError = failure?.takeIf { chapters.isNotEmpty() && !offlineDirectory },
                     retryLabel = retryLabel,
-                    chapterPositions = chapterPositions, bookmarkCount = bookmarkCount,
+                    chapterPositions = chapterPositions, bookmarkCount = bookMarks.size,
+                    volumeMarks = volumeMarks, onOpenBookmark = { chapter, mark ->
+                        if (volumeId != null && ownsChapter(chapter)) {
+                            val latest = services.library.state.value
+                            val available = !chapter.locked || latest.downloads.any {
+                                it.book.key == detail.book.key && it.volumeId == volumeId && it.chapter.id == chapter.id
+                            }
+                            if (!available || mark !in latest.bookmarks || mark.book.key != detail.book.key ||
+                                mark.volumeId != volumeId || mark.chapter.id != chapter.id || mark.blockIndex < 0)
+                                problem = "这枚书签已变化或章节暂不可读，请重新选择。"
+                            else read(detail.book, volumeId, chapter, mark.blockIndex)
+                        }
+                    },
                     explicitVolume = explicitVolume, volumeResume = volumeResume,
                     offlineDirectory = offlineDirectory, offlineVolumesOnly = usingOffline,
                     onRetryDirectory = when {
@@ -1344,7 +1360,7 @@ internal fun NovelWorkspace(
         NovelPersonalSheet.WENKU_SHELF -> NovelWenkuShelfSheet(services.websiteAccounts,
             onOpen = { personalSheet = null; bookOriginSheet = NovelPersonalSheet.WENKU_SHELF; openBook(it) }, onDismiss = ::goBack)
         NovelPersonalSheet.STATISTICS -> saveable.SaveableStateProvider("personal/statistics") {
-            NovelStatsSheet(library, readingActivity, services::label, onOpen = { book ->
+            NovelStatsSheet(library, readingActivity, resumableBooks, services::label, onOpen = { book ->
                 if (active && personalSheet == NovelPersonalSheet.STATISTICS && selection == null) {
                     personalSheet = null
                     bookOriginSheet = NovelPersonalSheet.STATISTICS
@@ -1382,7 +1398,7 @@ internal fun NovelWorkspace(
     val prompt = when {
         !active -> null
         history != null -> ActionPrompt("删除阅读历史？",
-            "清除这本书的最近阅读和 ${history.chapters.size} 条章节进度，保留书签和离线内容。",
+            "清除最近阅读、${history.chapters.size} 条章节进度和这本书的逐日时长。保留累计时长、书签和离线内容。",
             subject = "${history.book.title} · ${services.label(history.book.sourceId)}\n" +
                 novelChapterLocation(history.recent.chapter, history.recent.blockIndex))
         offline != null -> {

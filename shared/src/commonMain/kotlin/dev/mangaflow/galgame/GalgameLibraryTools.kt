@@ -383,7 +383,7 @@ internal class GalRecordState {
     val saving get() = draft?.saving == true
 }
 
-internal class GalRecordDraft(private val original: GalGame) {
+internal class GalRecordDraft(val original: GalGame) {
     val gameId = original.id
     var status by mutableStateOf(original.playStatus)
     var tags by mutableStateOf(original.customTags.joinToString("，"))
@@ -432,12 +432,15 @@ internal fun GalLibraryRecordControls(
     }
     if (form == null || form.gameId != game.id) return
     val stale = !form.matchesRequest(game)
-    if (stale && !changed && !form.saving) {
+    val recordChanged = !game.sameRecordFields(form.original)
+    if ((stale || recordChanged) && !changed && !form.saving) {
         LaunchedEffect(form, game) {
             if (record.draft === form && !form.changed && !form.saving) record.draft = GalRecordDraft(game)
         }
     }
     with(form) {
+        if (recordChanged && changed && !saving) Text("游玩记录已在别处更新。请先复制需要保留的备注，再收起并重新打开。",
+            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         if (game.manualPlaytimeMillis > 0L) {
             Text("累计 ${galTrackedTime(game.playtimeMillis)}，含手动补记 ${galTrackedTime(game.manualPlaytimeMillis)}",
                 style = MaterialTheme.typography.bodySmall)
@@ -480,10 +483,10 @@ internal fun GalLibraryRecordControls(
         }
         MotionButton(onClick = {
             scope.launch {
-                if (saving || record.draft !== form || parsedMinutes == null || stale && timeChanged) return@launch
+                if (saving || recordChanged || record.draft !== form || parsedMinutes == null || stale && timeChanged) return@launch
                 saving = true
                 try {
-                    library.updatePlayRecord(game.id, status, normalizedTags, notes, score, hidden, locks, adjustment)
+                    library.updatePlayRecord(original, status, normalizedTags, notes, score, hidden, locks, adjustment)
                     if (record.draft === form) record.draft = null
                     PlatformNotices.show("游玩记录已保存。")
                 } catch (cancelled: CancellationException) {
@@ -494,7 +497,7 @@ internal fun GalLibraryRecordControls(
                     saving = false
                 }
             }
-        }, enabled = allowed && changed && parsedMinutes != null && !(stale && timeChanged)) { Text("保存游玩记录") }
+        }, enabled = allowed && changed && !recordChanged && parsedMinutes != null && !(stale && timeChanged)) { Text("保存游玩记录") }
     }
 }
 

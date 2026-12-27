@@ -6,6 +6,8 @@ import dev.mangaflow.platform.randomUuid
 import dev.mangaflow.platform.storage.Preferences
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.wallTimeMillis
+import dev.mangaflow.storage.addObservedDuration
+import dev.mangaflow.storage.readObservedDays
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +33,7 @@ internal data class GalHostReceipt(
     val evidenceGroup: String? = null,
     val directoryBinding: String? = null,
     val previousClosedFrame: Boolean = false,
+    val playDays: Map<String, Long> = emptyMap(),
 )
 
 private const val RECEIPTS = "galgame_host_receipts_v1"
@@ -58,6 +61,12 @@ internal class GalHostSession(context: PlatformContext, val gameId: String, edit
         evidenceGroup, directoryBinding)
     private var foreground = false
     private var since: TimeMark? = null
+    private var startedAt = 0L
+
+    private fun startSegment() {
+        startedAt = wallTimeMillis()
+        since = TimeSource.Monotonic.markNow()
+    }
 
     init {
         synchronized(receiptLock) {
@@ -83,7 +92,7 @@ internal class GalHostSession(context: PlatformContext, val gameId: String, edit
     fun firstFrame(): Unit = synchronized(receiptLock) {
         if (receipt.closedAt == null && receipt.firstFrameAt == null) {
             receipt = receipt.copy(firstFrameAt = wallTimeMillis())
-            if (foreground) since = TimeSource.Monotonic.markNow()
+            if (foreground) startSegment()
             persist()
         }
     }
@@ -91,7 +100,7 @@ internal class GalHostSession(context: PlatformContext, val gameId: String, edit
     fun setForeground(value: Boolean): Unit = synchronized(receiptLock) {
         if (value != foreground && receipt.closedAt == null) {
             foreground = value
-            if (value && receipt.firstFrameAt != null) since = TimeSource.Monotonic.markNow()
+            if (value && receipt.firstFrameAt != null) startSegment()
             if (!value && since != null) {
                 receipt = current()
                 since = null
@@ -103,7 +112,7 @@ internal class GalHostSession(context: PlatformContext, val gameId: String, edit
     fun checkpoint(): Unit = synchronized(receiptLock) {
         if (since != null && receipt.closedAt == null) {
             receipt = current()
-            since = TimeSource.Monotonic.markNow()
+            startSegment()
             persist()
         }
     }
@@ -121,13 +130,22 @@ internal class GalHostSession(context: PlatformContext, val gameId: String, edit
     // Menus pause the clock before reading. Opening a host or waiting for its first
     // presentation is not playtime, including after a failed launch.
     fun timeLabel(): String = synchronized(receiptLock) {
-        val sample = current()
-        if (sample.firstFrameAt == null) "等待游戏画面，尚未开始计时"
-        else "本次前台游玩 ${galTrackedTime(sample.activeMillis)}"
+        if (receipt.firstFrameAt == null) "等待游戏画面，尚未开始计时"
+        else "本次前台游玩 ${galTrackedTime(receipt.activeMillis + increment())}"
     }
 
-    internal fun current() = receipt.copy(activeMillis = receipt.activeMillis +
-        (since?.elapsedNow()?.inWholeMilliseconds ?: 0L).coerceIn(0, Long.MAX_VALUE - receipt.activeMillis))
+    private fun increment() =
+        (since?.elapsedNow()?.inWholeMilliseconds ?: 0L).coerceIn(0L, Long.MAX_VALUE - receipt.activeMillis)
+
+    // A sample may be read repeatedly before a checkpoint. Anchor each
+    // foreground interval independently, excluding pauses and delayed receipt delivery.
+    internal fun current(): GalHostReceipt {
+        val elapsed = increment()
+        if (elapsed == 0L) return receipt
+        val end = if (startedAt in 1L..(Long.MAX_VALUE - elapsed)) startedAt + elapsed else 0L
+        return receipt.copy(activeMillis = receipt.activeMillis + elapsed,
+            playDays = addObservedDuration(receipt.playDays, elapsed, end))
+    }
 
     private fun persist() {
         val update = prefs.edit().putString("session/" + receipt.sessionId, receipt.encode())
@@ -140,6 +158,7 @@ internal class GalHostSession(context: PlatformContext, val gameId: String, edit
 
 private fun GalHostReceipt.encode() = JSONObject().put("session", sessionId).put("game", gameId)
     .put("edition", editionId).put("core", core).put("active", activeMillis).put("frame", firstFrameAt)
+    .apply { if (playDays.isNotEmpty()) put("playDays", JSONObject(playDays)) }
     .put("closed", closedAt).put("save", saveResult).put("group", evidenceGroup)
     .put("binding", directoryBinding).put("earlier", previousClosedFrame).toString()
 
@@ -149,10 +168,12 @@ private fun Preferences.receipt(gameId: String, id: String): GalHostReceipt? =
             val json = JSONObject(raw)
             require(json.getString("game") == gameId && json.getString("session") == id)
             val closed = json.optLong("closed").takeIf { it > 0 }
+            val active = json.optLong("active").coerceAtLeast(0L)
             GalHostReceipt(id, gameId, json.getString("edition"), json.getString("core"),
-                json.optLong("frame").takeIf { it > 0 }, json.optLong("active").coerceAtLeast(0), closed,
+                json.optLong("frame").takeIf { it > 0 }, active, closed,
                 if (closed == null) "会话已中断，未收到退出和存档回执。" else json.optString("save", null),
-                json.optString("group", null), json.optString("binding", null), json.optBoolean("earlier"))
+                json.optString("group", null), json.optString("binding", null), json.optBoolean("earlier"),
+                playDays = readObservedDays(json.optJSONObject("playDays"), active))
         }.getOrNull()
     }
 

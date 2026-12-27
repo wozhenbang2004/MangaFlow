@@ -63,6 +63,33 @@ private const val GAL_BROWSE_FRESH_MS = 5 * 60_000L
 private const val GAL_BROWSE_HISTORY = 6
 private const val GAL_RETRY_GRACE_MS = 20_000L
 
+/** Stable buckets preserve provider order among equally relevant results.
+ * Score each title once, including alternate names from merged catalogue entries. */
+private fun List<GalCatalogGroup>.rankForSearch(query: String): List<GalCatalogGroup> {
+    if (query.isBlank() || size < 2) return this
+    val buckets = List(4) { mutableListOf<GalCatalogGroup>() }
+    fun rank(name: String) = when {
+        name.equals(query, ignoreCase = true) -> 0
+        name.startsWith(query, ignoreCase = true) -> 1
+        name.contains(query, ignoreCase = true) -> 2
+        else -> 3
+    }
+    for (group in this) {
+        var best = 3
+        for (origin in group.origins) {
+            best = minOf(best, rank(origin.title))
+            if (best == 0) break
+            for (alias in origin.aliases) {
+                best = minOf(best, rank(alias))
+                if (best == 0) break
+            }
+            if (best == 0) break
+        }
+        buckets[best].add(group)
+    }
+    return buckets.flatten()
+}
+
 internal class GalCatalogResults(
     val providers: List<GalSource>,
     val groups: List<GalCatalogGroup>,
@@ -146,7 +173,11 @@ internal fun rememberGalCatalogue(
                 val initial = if (queryText.isEmpty()) entries else entries.filter { game ->
                     game.title.contains(queryText, ignoreCase = true) || game.aliases.any { it.contains(queryText, ignoreCase = true) }
                 }
-                val live = feeds[provider]?.games.orEmpty().associateBy(GalOnlineGame::stageId)
+                // Provider pages are already verified and de-duplicated. Most
+                // searches have no curated rows to merge into those pages.
+                val fetched = feeds[provider]?.games.orEmpty()
+                if (initial.isEmpty()) return@remember fetched
+                val live = fetched.associateBy(GalOnlineGame::stageId)
                 val highlights = initial.map { seed ->
                     live[seed.stageId]?.let { fresh ->
                         fresh.copy(cover = seed.cover ?: fresh.cover, artwork = seed.artwork ?: fresh.artwork,
@@ -164,7 +195,7 @@ internal fun rememberGalCatalogue(
             }
         }
     }
-    val groups = remember(discoveredGames) { groupGalCatalog(discoveredGames) }
+    val groups = remember(discoveredGames, queryText) { groupGalCatalog(discoveredGames).rankForSearch(queryText) }
     fun retryDiscover(option: GalSource?, failuresOnly: Boolean) {
         val latest = browseHistory[queryText] ?: return
         val wanted = sourceList.filter {
@@ -202,8 +233,7 @@ private class GalCardCache {
 }
 
 private fun GalCatalogGroup.card(lookup: GalGameLibrary.DiscoveryLookup): GalCatalogCard {
-    val records = if (origins.none(lookup::mayContain)) emptyList() else
-        origins.flatMap(lookup::editions).distinctBy(GalGame::id).filterNot(GalGame::hidden)
+    val records = if (origins.none(lookup::mayContain)) emptyList() else lookup.visibleEditions(origins)
     val installed = records.filter { it.isListedGalEdition(currentGalDownloadPlatform) }
     // Never promote a different provider's matching VNDB ID straight to a launch shortcut.
     // A second version, including one awaiting configuration, must always expose the picker.
@@ -212,7 +242,7 @@ private fun GalCatalogGroup.card(lookup: GalGameLibrary.DiscoveryLookup): GalCat
     }
     val images = galCoverImages(main, origins, records.singleOrNull())
     val favorite = records.any(GalGame::favorite) &&
-        origins.any { lookup.entry(it)?.let { entry -> !entry.hidden && entry.favorite } == true }
+        origins.any { lookup.entry(it)?.let { entry -> entry in records && entry.favorite } == true }
     val game = stageGame(images, favorite)
     val providers = if (origins.size == 1) 1 else origins.distinctBy(GalOnlineGame::source).size
     return GalCatalogCard(game, images, installed.size, shortcut, providers)
@@ -316,6 +346,7 @@ internal fun GalCatalogueRail(
     BoxWithConstraints(modifier) {
         val roomy = maxWidth >= 660.dp * scale
         val compactStatus = maxWidth >= 300.dp * scale
+        val showRefresh = maxWidth >= 360.dp * scale
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             CollectionTabs(labels, selected, { index -> controls.onChoose(choices[index].first) },
                 modifier = Modifier.weight(1f), enabled = enabled)
@@ -336,9 +367,9 @@ internal fun GalCatalogueRail(
                     Icon(Icons.Outlined.Language, description, Modifier.size(19.dp), tint = ink)
                 }
             }
-            if (roomy) {
+            if (showRefresh) {
                 val label = if (controls.failed > 0) "重试异常来源" else "刷新所选来源"
-                if (onRefresh != null && count > 0) MotionIconButton(onClick = onRefresh, enabled = enabled,
+                if (onRefresh != null) MotionIconButton(onClick = onRefresh, enabled = enabled,
                     modifier = Modifier.size(44.dp), tooltip = label) {
                     Icon(Icons.Outlined.Refresh, label, Modifier.size(18.dp), tint = ink)
                 } else Spacer(Modifier.width(44.dp))

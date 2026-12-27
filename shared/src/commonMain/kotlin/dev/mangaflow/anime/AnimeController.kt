@@ -485,6 +485,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val libraryEpoch: Long,
         val openedAt: Long,
         val watchTime: AnimeWatchTimeCursor,
+        val skips: AnimeEpisodeSkips,
         val drive: DriveAttempt? = null,
         val quarkFile: CloudFile? = null,
         var requestedWatchMillis: Long = 0L,
@@ -7083,6 +7084,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             openedAt = monotonicTimeMillis(),
             watchTime = AnimeWatchTimeCursor(choice.detail.subject.id, libraryState.restoreEpoch,
                 libraryState.clearedHistoryAt[choice.detail.subject.id]),
+            // Editing a credits marker must not immediately finish the video under the editor.
+            skips = libraryState.entries[choice.detail.subject.id]?.episodeSkips?.takeUnless { choice.detail.isLocalVideo }
+                ?: libraryState.settings.defaultSkips,
             drive = choice.drive, quarkFile = choice.quarkFile,
             intent = playbackIntent?.takeIf { it.subjectId == choice.detail.subject.id && it.episodeId == choice.episode.id }
                 ?: recovering?.takeUnless { it.playbackStarted }?.intent?.takeIf { it.fromBeginning },
@@ -7696,15 +7700,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     // Honour deliberate visits to the opening or credits (including Undo).
                     // A natural arrival at the credits after a mid-episode seek still skips.
                     if (explicit != null) owner.openingSkipped = true
-                    if (!owner.openingSkipped && settings.skipOpeningSeconds > 0 && snapshot.durationMs > 0) {
+                    val skips = owner.skips.takeIf { it.fits(snapshot.durationMs) }
+                    if (!owner.openingSkipped && skips != null && skips.openingMs > 0L) {
                         owner.openingSkipped = true
-                        val target = settings.skipOpeningSeconds * 1_000L
-                        if (target < snapshot.durationMs && snapshot.positionMs < target) {
+                        val target = skips.openingMs
+                        if (snapshot.positionMs < target) {
                             engine.seekTo(target, userInitiated = false)
                             return@collect
                         }
                     }
-                    val endingSkip = (settings.skipEndingSeconds * 1_000L).takeIf { it in 1L until snapshot.durationMs } ?: 0L
+                    val endingSkip = skips?.endingMs ?: 0L
                     val remaining = snapshot.durationMs - endingSkip - snapshot.positionMs
                     if (!owner.endingSkipped && endingSkip > 0L && remaining <= 0L) {
                         owner.endingSkipped = true
@@ -7916,8 +7921,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 val rendition = preferredSourceAsset(asset, option.episode, target.preferredHeight)
                 check(rendition.url.isNotBlank() && animePlaybackFormatSupported(rendition))
                 val currentPlayback = engine.state.value
-                val endingSkip = (settings.skipEndingSeconds * 1_000L)
-                    .takeIf { it in 1L until currentPlayback.durationMs } ?: 0L
+                val endingSkip = owner.skips.takeIf { it.fits(currentPlayback.durationMs) }?.endingMs ?: 0L
                 val remainingMs = (currentPlayback.durationMs - endingSkip - currentPlayback.positionMs).coerceAtLeast(0L)
                 val speed = currentPlayback.speed.toDouble().takeIf { it.isFinite() && it > 0.0 } ?: 1.0
                 val untilSwitch = (remainingMs / speed).toLong()
@@ -8452,6 +8456,18 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     internal fun setSeekStepSeconds(seconds: Int) = mutate {
         library.updateSettings { it.copy(seekStepSeconds = seconds) }
+    }
+
+    internal suspend fun saveEpisodeSkips(subjectId: String?, epoch: Long, previous: AnimeEpisodeSkips?,
+        value: AnimeEpisodeSkips?) {
+        val detail = state.value.detail
+        val subject = if (subjectId == null) null else requireNotNull(
+            detail?.takeIf { it.subject.id == subjectId && !it.isLocalVideo }?.subject
+        ) { "播放作品已变化，请重新确认。" }
+        val visit = relatedSourceVisit
+        library.updateEpisodeSkips(subject, epoch, previous, value) {
+            relatedSourceVisit == visit && state.value.detail?.subject?.id == detail?.subject?.id
+        }
     }
 
     fun updatePlaybackSettings(change: (AnimePlaybackSettings) -> AnimePlaybackSettings) = mutate {

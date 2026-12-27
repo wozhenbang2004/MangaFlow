@@ -758,17 +758,19 @@ internal fun GalgameStage(
             }
             true
         }) {
-            if (platformKind == PlatformKind.DESKTOP && !LocalDesktopExteriorNavigationActive.current) {
-                desktopProfileNavigation?.invoke()
-            }
+            val zonePicker = if (platformKind == PlatformKind.DESKTOP && !LocalDesktopExteriorNavigationActive.current)
+                desktopProfileNavigation else null
+            val captionInset = if (dev.mangaflow.ui.LocalDesktopWindowControlsPresent.current &&
+                platformKind == PlatformKind.DESKTOP) (122.dp - side).coerceAtLeast(0.dp) else 0.dp
             GalStageHeader(
+                desktopPicker = zonePicker,
                 view = view,
                 query = query,
                 showSearch = showSearch,
                 wide = wideStage,
                 short = short,
                 compactLandscape = compactLandscape,
-                availableWidth = availableWidth,
+                availableWidth = (availableWidth - captionInset).coerceAtLeast(0.dp),
                 busy = busy,
                 side = side,
                 active = active,
@@ -804,7 +806,7 @@ internal fun GalgameStage(
                 onDownloads = onDownloads, onCalendar = onCalendar, onRankings = onRankings,
                 onOpenSearch = ::openSearch,
                 onCloseSearch = closeSearch,
-                modifier = Modifier.sceneArrival(stageScene, 0, (-8).dp).onFocusChanged {
+                modifier = Modifier.padding(end = captionInset).sceneArrival(stageScene, 0, (-8).dp).onFocusChanged {
                     if (it.hasFocus) {
                         focusedPrimary = false
                         focusedGameId = null
@@ -1315,6 +1317,7 @@ private fun GalDiscoveryIndex(
 
 @Composable
 private fun GalStageHeader(
+    desktopPicker: (@Composable () -> Unit)?,
     view: GalView,
     query: String,
     showSearch: Boolean,
@@ -1394,7 +1397,13 @@ private fun GalStageHeader(
         discover || listLayout -> Icons.Outlined.GridView
         else -> Icons.Outlined.ViewList
     }
-    val room = availableWidth - side * 2 - (if (showNavigation) 48.dp else 0.dp)
+    val pickerWidth = when {
+        desktopPicker == null -> 0.dp
+        availableWidth - side * 2 >= 632.dp * scale -> dev.mangaflow.ui.exteriorTriggerWidth(scale).dp - 12.dp
+        else -> 48.dp
+    }
+    val pickerRoom = if (pickerWidth > 0.dp) pickerWidth + 4.dp else 0.dp
+    val room = availableWidth - side * 2 - pickerRoom - (if (showNavigation) 48.dp else 0.dp)
     val directLayout = changeLayout != null && room >= 152.dp
     val labelGallery = directLayout && availableWidth >= 780.dp + 180.dp * (scale - 1f)
     val layoutWidth = when {
@@ -1411,7 +1420,7 @@ private fun GalStageHeader(
         else -> 0.dp
     }
     val directAdd = !discover && !showSearch && !short && room - layoutWidth >= 296.dp
-    val controlsWidth = 96.dp + (if (showNavigation) 48.dp else 0.dp) + layoutWidth +
+    val controlsWidth = 96.dp + pickerRoom + (if (showNavigation) 48.dp else 0.dp) + layoutWidth +
         toolsWidth + (if (directAdd) 48.dp else 0.dp)
     val naturalRailWidth = when {
         iconNavigation -> destinationTabsWidth(GalViewLabels)
@@ -1518,6 +1527,13 @@ private fun GalStageHeader(
             bottom = if (compactLandscape) 2.dp else if (inlineTabs) 6.dp else 4.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically) {
+            if (desktopPicker != null) {
+                MaterialTheme(colorScheme = GalCatalogColors) {
+                    Box(Modifier.width(pickerWidth).height(44.dp)
+                        .background(GalNight.copy(alpha = if (hasArtwork) .82f else 0f), RoundedCornerShape(12.dp)),
+                        contentAlignment = Alignment.Center) { desktopPicker() }
+                }
+            }
             Controls {
                 if (showNavigation) GalStageIcon("分区与工具", {
                     returnToTools = usingKeys()

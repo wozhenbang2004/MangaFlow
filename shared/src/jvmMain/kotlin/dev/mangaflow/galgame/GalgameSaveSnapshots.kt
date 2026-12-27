@@ -45,6 +45,7 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
         preRestore: Boolean,
         sourceTitle: String? = null,
         sourceCreatedAt: Long? = null,
+        cloudVersionKey: String? = null,
         copy: suspend (Path) -> GalSaveCopyLimit,
     ): GalSaveBackup {
         Files.createDirectories(directory)
@@ -56,10 +57,12 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
             val copied = copy(payload)
             check(copied.files > 0 || preRestore) { "该存档目录还没有文件。" }
             val now = wallTimeMillis()
-            val backup = GalSaveBackup(id, sourceCreatedAt ?: now, copied.files, preRestore, sourceTitle, copied.bytes, now)
+            val backup = GalSaveBackup(id, sourceCreatedAt ?: now, copied.files, preRestore, sourceTitle, copied.bytes, now,
+                cloudVersionKey)
             val metadata = JSONObject().put("createdAt", backup.createdAt).put("fileCount", copied.files)
                 .put("preRestore", preRestore).put("sourceTitle", sourceTitle)
                 .put("payloadBytes", copied.bytes).put("addedAt", now)
+            if (cloudVersionKey != null) metadata.put("cloudVersion", cloudVersionKey)
             Files.write(pending.resolve("version-1"), metadata.toString().encodeToByteArray())
             Files.move(pending, directory.resolve(id), ATOMIC_MOVE)
             return backup
@@ -85,7 +88,8 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
             val addedAt = stored.optLong("addedAt", createdAt)
             check(createdAt > 0 && addedAt > 0 && fileCount in 0..20_000 && (fileCount > 0 || preRestore))
             check(bytes == null || bytes in 0L..(2L * 1024 * 1024 * 1024) && (fileCount > 0 || bytes == 0L))
-            GalSaveBackup(id, createdAt, fileCount, preRestore, stored.optString("sourceTitle", null), bytes, addedAt)
+            GalSaveBackup(id, createdAt, fileCount, preRestore, stored.optString("sourceTitle", null), bytes, addedAt,
+                stored.optString("cloudVersion", null)?.takeIf(galCloudVersionKey::matches))
         }.getOrNull()
     }
 }
@@ -94,6 +98,7 @@ internal fun galBackupDirectoryName(gameId: String): String =
     MessageDigest.getInstance("SHA-256").digest(gameId.encodeToByteArray()).galCloudHex()
 
 private val galBackupId = Regex("[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+private val galCloudVersionKey = Regex("[0-9a-f]{64}")
 
 internal class GalSaveCopyLimit {
     var files: Int = 0

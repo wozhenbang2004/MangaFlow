@@ -95,6 +95,7 @@ internal fun ReaderSettingsDialog(
     sourceResumePolicy: String = "ask",
     onSourceResumePolicy: (String) -> Unit = {},
     embedded: Boolean = false,
+    allowAdaptiveSpreads: Boolean = true,
     onDismiss: () -> Unit,
 ) {
     var dimAmount by remember { mutableFloatStateOf(preferences.dimAmount) }
@@ -145,6 +146,7 @@ internal fun ReaderSettingsDialog(
                             update(preferences.copy(
                                 mode = if (index == 0) ReadingMode.VERTICAL else pagedMode,
                                 doublePage = if (index == 0) preferences.doublePage else index == 2,
+                                adaptiveSpreads = index == 0 && preferences.adaptiveSpreads,
                             ))
                         } else MotionTabs(
                             selected = modes.indexOfFirst { it.first == preferences.mode },
@@ -195,7 +197,14 @@ internal fun ReaderSettingsDialog(
                             if (preferences.panelEngine == PanelEngine.OFF && vertical) {
                                 ReaderToggle("页间留白", preferences.pageGap) { update(preferences.copy(pageGap = it)) }
                             } else if (preferences.panelEngine == PanelEngine.OFF) {
-                                if (!desktop) ReaderToggle("双页跨页", preferences.doublePage) { update(preferences.copy(doublePage = it)) }
+                                if (allowAdaptiveSpreads) ReaderToggle("宽屏自动双页 · 本作品", preferences.adaptiveSpreads,
+                                    if (preferences.adaptiveSpreads) {
+                                        if (preferences.doublePage) "当前为双页，缩窄窗口后切回单页" else "当前为单页，横向空间充足时并排阅读"
+                                    } else "跟随窗口和旋转切换，保留当前原图位置") {
+                                    update(preferences.copy(adaptiveSpreads = it))
+                                }
+                                if (!desktop && (!allowAdaptiveSpreads || !preferences.adaptiveSpreads))
+                                    ReaderToggle("双页跨页", preferences.doublePage) { update(preferences.copy(doublePage = it)) }
                                 if (preferences.doublePage) {
                                     ReaderToggle("封面独页", preferences.coverAlone) { update(preferences.copy(coverAlone = it)) }
                                 } else {

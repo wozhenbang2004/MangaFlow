@@ -654,6 +654,9 @@ internal fun GalgameWorkspace(
         true
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (conflict: GalLibraryConflict) {
+        notify(conflict.message ?: "游戏库已变化，请重新打开作品。")
+        false
     } catch (_: Exception) {
         notify("保存游戏记录失败。请检查存储空间后重试。")
         false
@@ -905,10 +908,9 @@ internal fun GalgameWorkspace(
     val pspPicker = rememberOpenDocumentPicker { uri ->
         if (uri != null) addAndroidEntry {
             val psp = readGalPspShortcut(context, uri)
-            val game = library.items.orEmpty().firstOrNull { it.pspDocumentUri == psp.documentUri }
+            library.items.orEmpty().firstOrNull { it.pspDocumentUri == psp.documentUri }
                 ?: library.newGame(psp.title).copy(pspDocumentUri = psp.documentUri, runner = GalRunner.PPSSPP)
-            library.save(game)
-            game
+                    .also { library.save(it, inserting = true) }
         }
     }
 
@@ -993,6 +995,7 @@ internal fun GalgameWorkspace(
     val pending = results.pending
     val onlineById = remember(groups) { groups.associateBy(GalCatalogGroup::id) }
     val lookup = remember(library, items) { library.DiscoveryLookup(items) }
+    val currentLookup by rememberUpdatedState(lookup)
     val catalogCards = if (discover) rememberGalCatalogCards(groups, lookup, catalogueScope, queryText) else null
     val stageItems = catalogCards?.games ?: libraryDisplay
     val discoverySelection = if (queryText.isEmpty()) selectedDiscoverId else selectedSearchId
@@ -1152,7 +1155,8 @@ internal fun GalgameWorkspace(
     fun openStageGame(game: GalGame, launch: Boolean, tab: GalDetailTab = GalDetailTab.OVERVIEW) {
         if (!discover) {
             val current = currentDisplay[game.id]?.takeIf { it.sameLaunchSettings(game) && it.hidden == game.hidden } ?: return
-            return openLocalOrDetail(current, launch)
+            // Display-only fallback artwork must not enter the editor baseline.
+            return openLocalOrDetail(currentRecords[current.id] ?: return, launch)
         }
         val online = currentOnline[game.id]?.main?.takeIf {
             it.source == game.onlineSource && it.pageUrl == game.onlinePage
@@ -1239,14 +1243,27 @@ internal fun GalgameWorkspace(
                 if (discover && (group == null || group.main.source != game.onlineSource || group.main.pageUrl != game.onlinePage))
                     return@save
                 val online = group?.main
-                val known = group?.origins.orEmpty().mapNotNull(library::onlineEntry).distinctBy(GalGame::id)
-                val existing = known.firstOrNull { !it.hidden && it.favorite } ?: known.firstOrNull { !it.hidden }
-                if (online != null && existing == null && known.isNotEmpty()) {
-                    notify("请先在游戏库中确认作品的可见性。")
+                val origins = group?.origins.orEmpty()
+                val index = currentLookup
+                val visible = index.visibleEditions(origins)
+                val known = origins.mapNotNull(index::existingEntry).distinctBy(GalGame::id)
+                val eligible = known.filter { it in visible && !it.hidden }
+                val existing = eligible.firstOrNull { it.favorite } ?: eligible.firstOrNull()
+                if (online != null && existing == null && (known.isNotEmpty() || visible.isNotEmpty())) {
+                    notify("请先在游戏库中确认作品的版本和可见性。")
                     return@save
                 }
-                if (online != null && existing == null) library.addOnline(online, favorite = true)
-                else library.toggleFavorite(existing?.id ?: game.id)
+                if (online != null && existing == null) library.addOnline(online, favorite = true, origins = origins)
+                else {
+                    val target = existing ?: currentRecords[game.id]?.takeIf {
+                        it.hidden == game.hidden && it.sameLaunchSettings(game)
+                    } ?: return@save
+                    if (target.favorite != game.favorite) {
+                        notify("收藏状态已变化，请重新确认。")
+                        return@save
+                    }
+                    library.toggleFavorite(target, origins)
+                }
             } } }, modifier = Modifier.fillMaxSize().then(if (visit == null) routeArrival else Modifier),
             active = acceptsStageInput, searchRequest = searchRequest, searchBlocked = !stageVisible || working,
             loadingLibrary = !discover && !library.loaded,
@@ -1545,6 +1562,7 @@ internal fun GalgameWorkspace(
     editor?.let { current -> key(current.game.id) {
         val storedGame = recordsById[current.game.id]
         val stored = storedGame != null
+        val initiallyStored = remember(current.inputs, library.loaded) { stored }
         fun showOverview(game: GalGame) {
             editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null, page = GalEditorPage.OVERVIEW)
         }
@@ -1629,8 +1647,8 @@ internal fun GalgameWorkspace(
                         try {
                             val records = library.items.orEmpty()
                             val existing = records.firstOrNull { it.id == game.id }
-                            if ((existing != null) != stored || existing != null && !existing.sameLaunchSettings(draft.original)) {
-                                notify("这条记录的启动设置已变化，请重新打开作品。")
+                            if ((existing != null) != initiallyStored || existing != null && !existing.sameEditorFields(draft.original)) {
+                                notify("这条记录的资料或启动设置已变化，请重新打开作品。")
                                 return@launch
                             }
                             if (existing?.sameFolderEntry(game) != true && game.folderConflict(records) != null) {
@@ -1646,7 +1664,8 @@ internal fun GalgameWorkspace(
                                 if (prior.inKayo && (existing.folderUri != game.folderUri || prior != resolveGalRunner(game)))
                                     protectGalCoreSwitch(context, existing.copy(runner = prior))
                             }
-                            if (save { library.save(game, expected = existing, inserting = !stored) } && editor?.inputs === draft.inputs) {
+                            if (save { library.save(game, expected = existing, inserting = !initiallyStored,
+                                    inspected = draft.folder != null) } && editor?.inputs === draft.inputs) {
                                 if (!stored) {
                                     selectView(GalView.STAGE)
                                     session.filters.getValue(GalView.STAGE).value = GalLibraryFilter()
@@ -1685,7 +1704,7 @@ internal fun GalgameWorkspace(
                         }
                         current.inputs.committing = true
                         try {
-                            if (save { library.remove(current.game.id) } && editor?.inputs === current.inputs) {
+                            if (save { library.remove(current.original) } && editor?.inputs === current.inputs) {
                                 librarySelections.filterValues { it == current.game.id }.keys.forEach { librarySelections.remove(it) }
                                 session.refinedSelections.filterValues { it.second == current.game.id }.keys.forEach {
                                     session.refinedSelections.remove(it)
@@ -1888,7 +1907,8 @@ private fun GalgameEditor(
     val titleMatches = titles[draft.title.trim().lowercase()].orEmpty()
     val location = remember(storedGame, peers, preview.folderUri, preview.runner, draft.folder,
         preview.androidEdition, draft.executable) { reviewGalLocation(draft, preview, storedGame, peers) }
-    val canSave = !busy && initiallyStored == stored && draft.title.isNotBlank() && location.pathIssue == null && location.conflict == null &&
+    val editConflict = initiallyStored != stored || storedGame?.sameEditorFields(draft.original) == false
+    val canSave = !busy && !editConflict && draft.title.isNotBlank() && location.pathIssue == null && location.conflict == null &&
         (stored || preview.folderUri != null || availableRunners.isNotEmpty() || preview.onlinePage != null)
     val urlsPending = coverUrl.isNotBlank() || artworkUrl.isNotBlank()
     fun leave(toOverview: Boolean) {
@@ -1980,7 +2000,7 @@ private fun GalgameEditor(
                 draft.game.onlinePage.takeIf { draft.game.onlineSource == GalSource.KUNGAL })
         }
 
-        if (stored) MotionTextButton(onClick = { deleteConfirmation = true }, enabled = !busy) { Text("移除游戏记录") }
+        if (stored) MotionTextButton(onClick = { deleteConfirmation = true }, enabled = !busy && !editConflict) { Text("移除游戏记录") }
     }
 
     GalPanel(if (stored) "编辑作品" else "确认导入", { leave(toOverview = false) }, dismissEnabled = !busy,
@@ -2003,10 +2023,11 @@ private fun GalgameEditor(
             }
         }) {
         if (deleteConfirmation) {
-            Text("从漫流移除《${draft.title}》的游戏库记录？本地文件会保留。")
+            Text("从游戏库移除《${draft.original.title}》的记录？本地文件会保留。")
+            if (editConflict) Text("游戏库已变化，请重新打开作品。", color = MaterialTheme.colorScheme.error)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 MotionTextButton(onClick = { deleteConfirmation = false }) { Text("返回") }
-                MotionButton(onClick = onRemove, enabled = !busy) { Text("移除记录") }
+                MotionButton(onClick = onRemove, enabled = !busy && !editConflict) { Text("移除记录") }
             }
             return@GalPanel
         }
@@ -2016,7 +2037,7 @@ private fun GalgameEditor(
         MangaFormField(draft.title, { onChange(draft.copy(title = it.take(200))) },
             enabled = !busy, label = { Text("作品名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
 
-        if (stored != initiallyStored) Text("游戏库记录已变化，请重新打开作品。", color = MaterialTheme.colorScheme.error)
+        if (editConflict) Text("作品资料或启动设置已变化。请先复制需要保留的内容，再重新打开作品。", color = MaterialTheme.colorScheme.error)
         val canSwitchRecord = !stored && !busy && !urlsPending &&
             !draft.copy(executable = initial.executable.orEmpty()).hasChanges(initial) &&
             draft.folder != null && draft.game.onlineSource == null

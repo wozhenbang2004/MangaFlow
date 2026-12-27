@@ -308,20 +308,20 @@ internal fun CopyExploreScreen(
                 BoxWithConstraints(Modifier.fillMaxSize()) {
                     val indexed = list && fitsDesktopIndex(maxWidth)
                     val gap = when {
-                        desktop && !compact -> 18.dp
+                        desktop && !compact -> 16.dp
                         desktop -> 12.dp
                         compact -> 8.dp
                         else -> 10.dp
                     }
                     val minimum = when {
                         topicList -> 286.dp
-                        desktop -> if (compact) 132.dp else 172.dp
+                        desktop -> if (compact) 128.dp else 164.dp
                         compact -> 76.dp
                         else -> 98.dp
                     }
                     val limit = when {
                         topicList -> 5
-                        desktop -> if (compact) 14 else 11
+                        desktop -> if (compact) 16 else 12
                         compact -> 8
                         else -> 6
                     }
@@ -443,7 +443,7 @@ internal fun CopyExploreScreen(
                                                 CoverTile(manga, repository, dense = compact || !desktop,
                                                     narrow = compact || !desktop && columns >= 4,
                                                     placement = placement, desktopCatalogue = desktop, saved = favorite,
-                                                    reserveTitle = true, showMetrics = false,
+                                                    reserveTitle = false, showMetrics = false,
                                                     onLongClick = { if (paneActive) actionsId = manga.id }, onClick = open)
                                                 if (record != null) key(record.chapterId, record.updatedAt) {
                                                     CopyResumeAction(record, paneActive, continueBook)
@@ -670,6 +670,7 @@ private fun CopyCatalogControls(
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = inset)) {
         val wide = maxWidth >= 688.dp * scale
         val condensed = maxWidth < 218.dp * scale
+        val showPins = maxWidth >= 176.dp * scale
         val label = when {
             issue -> "筛选"
             applied.isEmpty() -> "筛选"
@@ -695,6 +696,9 @@ private fun CopyCatalogControls(
                 }
                 Spacer(Modifier.width(4.dp))
             } else Spacer(Modifier.weight(1f))
+            if (showPins) {
+                CopyQuickFilters(state, active, backdrop, controller::applyCatalogFilters, onDirectory)
+            }
             MotionTextButton(onDirectory, Modifier.width(when {
                 condensed -> 44.dp
                 else -> 28.dp + 84.dp * scale
@@ -736,7 +740,8 @@ private fun CopyCatalogMetrics(manga: Manga, active: Boolean, onOpen: () -> Unit
         manga.totalPopularity != null || metrics.any { it.sourceId == "copy" && it.popularity != null })
     val ink = MaterialTheme.colorScheme.onSurfaceVariant
     val interaction = remember(manga.id) { MutableInteractionSource() }
-    Box(Modifier.fillMaxWidth().heightIn(min = 44.dp)
+    val desktop = platformKind == PlatformKind.DESKTOP
+    Box(Modifier.fillMaxWidth().heightIn(min = if (desktop) 32.dp else 44.dp)
         .clickable(interactionSource = interaction, indication = null, enabled = active, role = Role.Button,
             onClickLabel = "查看《${manga.title}》各站评分", onClick = onOpen)
         .motionPress(interaction, enabled = active), contentAlignment = Alignment.CenterStart) {

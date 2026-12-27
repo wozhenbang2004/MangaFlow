@@ -194,10 +194,13 @@ data class AnimeLibraryEntry(
     val metadataAutoMatchDisabled: Boolean = false,
     /** Stable Douban episode ownership survives disposable metadata-cache cleanup. */
     val catalogDetail: AnimeDetail? = null,
-    /** Observed wall time from visible Android playback; never derived from resume position. */
+    /** Observed wall time from visible video playback; never derived from resume position. */
     val visibleWatchMillis: Long = 0L,
     /** The user's source choice belongs to the work even when its current catalogue disappears. */
     val preferredPlaybackSourceId: String? = null,
+    val visibleWatchDays: Map<String, Long> = emptyMap(),
+    /** Null follows global timing. An explicit zero pair keeps the full video for this title. */
+    val episodeSkips: AnimeEpisodeSkips? = null,
 )
 
 data class AnimeSourceBinding(
@@ -329,6 +332,14 @@ internal data class AnimeWorkPlaybackMeasurements(
 
 enum class AnimeBrowseMode { POPULAR, NEWEST, CALENDAR }
 
+data class AnimeEpisodeSkips(val openingSeconds: Int, val endingSeconds: Int) {
+    init { require(openingSeconds >= 0 && endingSeconds >= 0) { "跳过时长应为非负整数。" } }
+
+    internal val openingMs = openingSeconds * 1_000L
+    internal val endingMs = endingSeconds * 1_000L
+    internal fun fits(durationMs: Long) = openingMs + endingMs < durationMs
+}
+
 data class AnimePlaybackSettings(
     val autoPlayNext: Boolean = true,
     val prepareNextEpisode: Boolean = true,
@@ -354,6 +365,8 @@ data class AnimePlaybackSettings(
     val bufferRefillNearTarget: Boolean = true,
     val seekStepSeconds: Int = 10,
 ) {
+    internal val defaultSkips = AnimeEpisodeSkips(skipOpeningSeconds, skipEndingSeconds)
+
     fun validate(): AnimePlaybackSettings {
         require(seekStepSeconds > 0) { "快进／快退步长必须大于零。" }
         require(skipOpeningSeconds >= 0 && skipEndingSeconds >= 0) { "跳过时长不能小于零。" }
