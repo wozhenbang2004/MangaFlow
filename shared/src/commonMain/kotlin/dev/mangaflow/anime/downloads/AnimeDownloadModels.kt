@@ -50,6 +50,8 @@ data class AnimeDownloadEntry(
     internal val taskGeneration: String? = null,
     /** The original manifest is intact. Its files may be available again after a storage remount. */
     internal val canRecheck: Boolean = false,
+    /** Previously saved drive subtitles that are missing from this device at the last check. */
+    internal val missingSubtitleCount: Int = 0,
 )
 
 /** A local playback session is tied to the exact downloaded original, even when

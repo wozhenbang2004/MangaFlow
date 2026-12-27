@@ -1064,8 +1064,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             episodeId = episode.id, title = video.name, headers = video.headers, edition = "原文件",
             driveFile = video.file.takeIf { download })
         if (download) {
-            downloads.enqueue(detail.subject, episode, asset, provider)
-            notice("已加入下载")
+            notice(when (downloads.enqueueWithReceipt(detail.subject, episode, asset, provider)) {
+                is AnimeDownloadEnqueueResult.Queued -> "已加入下载"
+                is AnimeDownloadEnqueueResult.AlreadySaved -> "本集已有离线原片，未重复下载。"
+            })
             return
         }
         restoreFullPlayback()
@@ -1153,6 +1155,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         scope.launch {
             enhancements
             var accepted = 0
+            var saved = 0
             var reason: String? = null
             for ((episode, item) in entries.distinctBy { it.first.id }) {
                 if (episode.subjectId != detail.subject.id || episode !in detail.episodes) continue
@@ -1162,15 +1165,19 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     val opened = media.resolve(detail, episode, item, download = true)
                     check(opened.account == owner && media.account(owner.id) == owner &&
                         opened.asset.route == media.route()) { "网盘账号或网络路线已变化，请重新选择文件" }
-                    downloads.enqueue(detail.subject, episode, opened.asset, opened.account.label)
-                    accepted++
+                    when (downloads.enqueueWithReceipt(detail.subject, episode, opened.asset, opened.account.label)) {
+                        is AnimeDownloadEnqueueResult.Queued -> accepted++
+                        is AnimeDownloadEnqueueResult.AlreadySaved -> saved++
+                    }
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (failure: Exception) {
                     reason = failure.driveMessage()
                     if (failure is DriveAuthRequired) break
                 }
             }
-            notice("已加入下载 $accepted 集" + (reason?.let { " · $it" } ?: ""))
+            notice(listOfNotNull("已加入下载 $accepted 集".takeIf { accepted > 0 },
+                "已有离线原片 $saved 集".takeIf { saved > 0 }, reason).joinToString(" · ")
+                .ifBlank { "剧集已变化，请重新选择下载。" })
         }
     }
 
@@ -9795,8 +9802,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun enqueueCurrentDownload(owner: ActivePlayback) {
         mutate {
-            saveEpisodeDownload(owner, null)
-            notice("已加入离线下载，可在下载列表查看进度。")
+            notice(when (saveEpisodeDownload(owner, null)) {
+                is AnimeDownloadEnqueueResult.Queued -> "已加入离线下载，可在下载列表查看进度。"
+                is AnimeDownloadEnqueueResult.AlreadySaved -> "本集已有离线原片，未重复下载。"
+            })
         }
     }
 
@@ -9829,6 +9838,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     // A stable media ID can outlive several attempts. Preserve the displayed owner
     // through library startup and the store's asynchronous command queue.
     internal fun pauseShownDownload(row: AnimeDownloadEntry) = mutate { downloads.pause(row.id, row) }
+    internal fun pauseShownDownloads(rows: List<AnimeDownloadEntry>) = mutate { downloads.pauseShown(rows) }
     internal fun resumeShownDownloads(rows: List<AnimeDownloadEntry>) = mutate { downloads.resumeShown(rows) }
     internal fun removeShownDownload(row: AnimeDownloadEntry) = requestDownloadRemoval(row.id, row)
 

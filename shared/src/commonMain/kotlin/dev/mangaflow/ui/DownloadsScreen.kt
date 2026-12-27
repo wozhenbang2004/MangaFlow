@@ -511,7 +511,8 @@ private fun DownloadDirectoryHeading(
 @Composable
 private fun DownloadSelectionActions(plan: DownloadTransferPlan?, backdrop: HazeState, expanded: Boolean,
     onOpen: (Boolean) -> Unit, enabled: Boolean,
-    onCommand: (QueueCommand, List<DownloadEntry>, Boolean) -> Unit, onEnhance: (List<DownloadEntry>) -> Unit) {
+    onCommand: (QueueCommand, List<DownloadEntry>, Boolean) -> Unit,
+    onCheck: (List<DownloadEntry>) -> Unit, onEnhance: (List<DownloadEntry>) -> Unit) {
     val trigger = remember { FocusRequester() }
     var targets by remember { mutableStateOf<DownloadTransferPlan?>(null) }
     var present by remember { mutableStateOf(false) }
@@ -553,6 +554,8 @@ private fun DownloadSelectionActions(plan: DownloadTransferPlan?, backdrop: Haze
                             onCommand(QueueCommand.RETRY, captured.retry, true)
                         })
                     }
+                    if (captured.saved.isNotEmpty()) add(ActionMenuEntry("核对已下载的 ${captured.saved.size} 话",
+                        icon = Icons.Outlined.CheckCircleOutline) { onCheck(captured.saved) })
                     if (captured.saved.isNotEmpty()) add(ActionMenuEntry("增强已下载的 ${captured.saved.size} 话",
                         icon = Icons.Outlined.AutoAwesome) { onEnhance(captured.saved) })
                 }
@@ -1032,6 +1035,17 @@ fun DownloadsScreen(
     val selectedPlan = remember(selectedEntries, refreshingIds) {
         if (selectedEntries.isEmpty()) null else DownloadTransferPlan(selectedEntries, refreshingIds)
     }
+    var batchCheck by remember(downloadScope, filter, workQuery) { mutableStateOf<DownloadBatchCheck?>(null) }
+    fun checkDownloads(captured: List<DownloadEntry>) {
+        if (batchCheck != null || captured.isEmpty() || !active || currentDownloadScope !== downloadScope ||
+            filter != renderedFilter || workQuery != renderedWorkQuery) return
+        val valid = resolveLiveTargets(DownloadTargetScope(captured, renderedFilter, completedOnly = true))
+        if (valid.size != captured.size) {
+            scope.launch { snackbar.showSnackbar("下载任务已变化，请重新选择") }
+            return
+        }
+        batchCheck = DownloadBatchCheck(valid.distinctBy { it.id })
+    }
     var selectedMenu by remember(downloadScope, managing, filter, selection) { mutableStateOf(false) }
     var queueRequest by remember(downloadScope) { mutableStateOf<DownloadQueueRequest?>(null) }
     fun dispatchQueue(command: QueueCommand, candidates: List<DownloadEntry>, useLatestRoute: Boolean = false) {
@@ -1257,12 +1271,12 @@ fun DownloadsScreen(
                     openImport(current)
                 }
             } else null,
-            checkFiles = { shown, mark ->
+            checkFiles = { shown, mark, progress ->
                 currentTarget(shown)?.let { target ->
                     val run = if (mark) DownloadRunIdentity(target) else null
                     if (run != null) repairRun = run
                     try {
-                        store.checkOfflineFiles(target, mark)
+                        store.checkOfflineFiles(target, mark, progress)
                     } finally {
                         // Cancellation before commit must not navigate on a later unrelated failure.
                         if (run != null && repairRun === run) {
@@ -1336,7 +1350,23 @@ fun DownloadsScreen(
         )
     }
 
-    BackHandler(enabled = managing) { managing = false; selectedTasks = emptyMap() }
+    BackHandler(enabled = managing && batchCheck == null) { managing = false; selectedTasks = emptyMap() }
+    batchCheck?.let { request ->
+        if (active && !queueActionsPresent && !selectedMenu) DownloadCheckSheet(
+            request, store, backdrop, entriesById, onOpen = { entry ->
+                if (batchCheck === request && currentDownloadScope === downloadScope && active &&
+                    filter == renderedFilter && workQuery == renderedWorkQuery) {
+                    val target = resolveLiveTargets(DownloadTargetScope(listOf(entry), filter, completedOnly = true))
+                        .singleOrNull()
+                    if (target != null) {
+                        batchCheck = null
+                        managing = false
+                        selectedTasks = emptyMap()
+                        inspectDownload(target, filter, selectWork = desktop)
+                    }
+                }
+            }, onClose = { if (batchCheck === request) batchCheck = null })
+    }
 
     fun importLocal(pending: PendingLocalImport, mangaTitle: String, chapterTitle: String, reviewed: ReviewedFolder?) {
         if (pendingImport !== pending || currentDownloadScope !== downloadScope || !active) return
@@ -1368,7 +1398,7 @@ fun DownloadsScreen(
 
     val openImported by rememberUpdatedState(onRead)
     val canOfferImport = active && localImportAllowed && !managing && !workSearchOpen && pendingDeletion == null &&
-        pendingImport == null && !showImportSources && !showQueueActions && inspection == null
+        pendingImport == null && !showImportSources && !showQueueActions && inspection == null && batchCheck == null
     LaunchedEffect(importOperation?.id, importOperation?.phase, canOfferImport, downloadScope) {
         val operation = importOperation ?: return@LaunchedEffect
         if (!canOfferImport || operation.active) return@LaunchedEffect
@@ -1518,6 +1548,8 @@ fun DownloadsScreen(
                                 if (managing && selection === selectedTasks && filter == renderedFilter && workQuery == renderedWorkQuery) {
                                     dispatchQueue(command, tasks, latest)
                                 }
+                            }, onCheck = { captured ->
+                                if (managing && selection === selectedTasks) checkDownloads(captured)
                             }, onEnhance = { captured ->
                                 if (managing && selection === selectedTasks && currentDownloadScope === downloadScope) {
                                     val valid = resolveLiveTargets(DownloadTargetScope(captured, completedOnly = true))
@@ -1634,6 +1666,10 @@ fun DownloadsScreen(
                                             if (acceptMenu(menu)) dispatchQueue(QueueCommand.RETRY, menu.retry, useLatestRoute = true)
                                         }
                                     }
+                                    if (menu.enhance.isNotEmpty()) CompactMenuAction(Icons.Outlined.CheckCircleOutline,
+                                        "核对离线文件 · ${menu.enhance.size} 话") {
+                                        if (acceptMenu(menu)) checkDownloads(menu.enhance)
+                                    }
                                     if (menu.enhance.isNotEmpty()) CompactMenuAction(Icons.Outlined.AutoAwesome,
                                         "增强已下载 · ${menu.enhance.size} 话") {
                                         if (acceptMenu(menu)) {
@@ -1664,7 +1700,7 @@ fun DownloadsScreen(
                     }
     }
 
-    val overlayFree = !selectedMenu && !showQueueActions && !queueActionsPresent && !filterMenuExpanded && !showNetworkSettings &&
+    val overlayFree = batchCheck == null && !selectedMenu && !showQueueActions && !queueActionsPresent && !filterMenuExpanded && !showNetworkSettings &&
         pendingDownloadedRead == null && !pendingParallelSettings && !showParallelSettings && !showEnhancement && !showImportSources &&
         pendingImport == null && pendingDeletion == null
     BoxWithConstraints(Modifier.fillMaxSize().onPreviewKeyEvent { event ->

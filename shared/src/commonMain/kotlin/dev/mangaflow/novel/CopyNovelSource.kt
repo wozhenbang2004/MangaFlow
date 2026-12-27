@@ -78,6 +78,11 @@ internal class CopyNovelSource(
             catalog.entries.map(Entry::chapter)
         }
 
+    override suspend fun readInVolume(bookId: String, volumeId: String, chapter: NovelChapter): NovelDocument {
+        require(chapter.locator.substringBefore(':') == volumeId) { "本章所属分卷已变化，请重新选择。" }
+        return read(bookId, chapter)
+    }
+
     override suspend fun read(bookId: String, chapter: NovelChapter): NovelDocument {
         if (chapter.locked) throw NovelAccessException("本卷未开放访问，请查看来源权限。")
         val volumeId = chapter.locator.substringBefore(':')

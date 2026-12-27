@@ -177,6 +177,8 @@ private class NovelReadingDirectory(
     }
 }
 
+internal const val NOVEL_ARCHIVE_CONFLICT = "请在下载页核对同号章节"
+
 private class NovelAdjacentRecord(val point: NovelCheckpoint?, val downloaded: Boolean)
 
 /** Read the neighbouring cursor off Main without collecting the whole pending history in the reader. */
@@ -208,7 +210,7 @@ private fun chapterAction(
                         files = state.downloads
                         downloaded = state.downloads.any {
                             it.chapter.id == location.chapterId && it.volumeId == location.volumeId &&
-                                it.book.key == location.owner && it.chapter.locator == chapter.locator
+                                it.book.sameDownloadEdition(target.book) && it.chapter.locator == chapter.locator
                         }
                     }
                     if (previous == null || previous.point != point || previous.downloaded != downloaded)
@@ -280,17 +282,14 @@ private fun NovelServices.readableCheckpoints(
     val sources = (online + local).mapTo(mutableSetOf(), NovelSource::id)
     // A single resume tap normally needs no archive index. The full shelf shares one index.
     val offline by lazy {
-        snapshot.downloads.associate { it.location to it.chapter.locator }
+        snapshot.downloads.associateBy { it.location }
     }
     return records.filter { point ->
         point.book.sourceId.isNotBlank() && point.book.id.isNotBlank() && point.volumeId.isNotBlank() &&
             point.chapter.id.isNotBlank() && point.blockIndex >= 0 &&
             (!point.chapter.locked && point.book.sourceId in sources ||
-                if (records.size > 1) offline[point.location] == point.chapter.locator
-                else snapshot.downloads.any {
-                    it.book.key == point.book.key && it.chapter.id == point.chapter.id && it.volumeId == point.volumeId &&
-                        it.chapter.locator == point.chapter.locator
-                })
+                if (records.size > 1) offline[point.location]?.matches(point) == true
+                else snapshot.downloads.any { it.matches(point) })
     }
 }
 
@@ -548,18 +547,18 @@ internal fun NovelWorkspace(
     // The public catalogue does not read download progress. For an open
     // book, changes to the job queue need only revisit this edition's files.
     val storedFiles = remember(library.downloads, currentKey) {
-        if (currentKey == null) emptyList() else library.downloads.filter {
-            it.book.sourceId == currentKey.sourceId && it.book.id == currentKey.id
-        }
+        if (currentKey == null) emptyList() else library.downloads.filter { it.book.key == currentKey }
     }
+    val onlineDetail = detailResult?.getOrNull() ?: directoryMemory?.detail
+    val archiveOwner = if (archiveOnly) current?.book else onlineDetail?.book ?: current?.book
     val archiveFiles: Map<NovelReadingLocation, NovelDownload> =
-        if (storedFiles.isEmpty()) emptyMap() else remember(storedFiles, transfers.keys) {
-            storedFiles.asSequence().filter { it.downloadKey !in transfers }.associateBy { it.location }
+        if (storedFiles.isEmpty() || archiveOwner == null) emptyMap() else remember(storedFiles, transfers.keys, archiveOwner.remoteUuid) {
+            storedFiles.asSequence().filter { it.downloadKey !in transfers && it.book.sameDownloadEdition(archiveOwner) }
+                .associateBy { it.location }
         }
     // A connected chapter with a complete online directory needs no sorted
     // offline catalogue. Keep its exact archive map for checkpoints and turns.
     val offlineVolumes by remember(archiveFiles) { lazy { archiveFiles.values.toList().offlineVolumes() } }
-    val onlineDetail = detailResult?.getOrNull() ?: directoryMemory?.detail
     val availableEditions = remember(current, versions, onlineDetail?.book) {
         if (current == null) emptyList() else {
             val seed = current.book
@@ -578,7 +577,7 @@ internal fun NovelWorkspace(
     val usingOffline = archiveOnly || onlineDetail?.volumes.isNullOrEmpty() && archiveFiles.isNotEmpty()
     val detail = when {
         current == null -> null
-        usingOffline -> NovelDetail(onlineDetail?.book ?: current.book, offlineVolumes)
+        usingOffline -> NovelDetail(archiveOwner ?: current.book, offlineVolumes)
         else -> onlineDetail ?: NovelDetail(current.book, emptyList())
     }
     // Only a real action owns chosenVolume. An incomplete offline catalogue may supply
@@ -615,7 +614,7 @@ internal fun NovelWorkspace(
     val connectedDirectory = remember(readingTarget, visit, onlineDetail, volume?.id, onlineChapters, archiveOnly) {
         val target = readingTarget ?: return@remember null
         if (archiveOnly || currentKey != target.book.key) return@remember null
-        val online = onlineDetail?.takeIf { it.book.key == target.book.key }?.volumes.orEmpty()
+        val online = onlineDetail?.takeIf { it.book.sameDownloadEdition(target.book) }?.volumes.orEmpty()
         val onlineIndex = online.indexOfFirst { it.id == target.volumeId }
         if (onlineIndex < 0 || volume?.id != target.volumeId || online.count { it.id == target.volumeId } != 1)
             return@remember null
@@ -816,19 +815,21 @@ internal fun NovelWorkspace(
         } else services.read(book, chapter, volume)
         val cursor = entry.checkpoint ?: original.chapter.takeIf { entry.position == null }
         val block = cursor?.blockIndex ?: entry.position ?: 0
-        val offset = if (cursor != null && cursor.location == location && cursor.chapter.locator == chapter.locator)
+        val offset = if (cursor != null && cursor.location == location && cursor.chapter.locator == chapter.locator &&
+            cursor.book.sameDownloadEdition(book))
             cursor.anchor?.resolve(body.blocks.getOrNull(block)) ?: 0 else 0
         // A short visit to a bookmark or a separate recent/chapter branch should
         // not make either cursor silently replace the other, even after a dwell.
         val matchesEntry = listOfNotNull(original.recent, original.chapter).all { point ->
             point.location != location || point.blockIndex == block &&
-                (point.anchor?.offset ?: 0) == offset && point.chapter.locator == chapter.locator
+                (point.anchor?.offset ?: 0) == offset && point.chapter.locator == chapter.locator && point.book.sameDownloadEdition(book)
         }
         val session = NovelReadingSession(location, original)
         val current = services.currentBaseline(location)
         if (!original.unchanged(current)) session.issue.value = NovelSaveIssue(current)
         return NovelOpenedChapter(body, block, offset, session, entry.allowEntrySave && (entry.restart || matchesEntry),
-            novelResumeWarning(body, chapter, block, cursor, offset))
+            if (cursor != null && !cursor.book.sameDownloadEdition(book)) "正文版本已变化，无法核实原来的位置。"
+            else novelResumeWarning(body, chapter, block, cursor, offset))
     }
     val readerWindow = LocalWindowInfo.current
     val resumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
@@ -889,7 +890,7 @@ internal fun NovelWorkspace(
             currentKey == book.key && (archiveMode || offlineDirectory && volumeKey == volumeId &&
                 archiveFiles[location]?.chapter?.locator == chapter.locator)
         val file = if (archiveRow) archiveFiles[location] else archive
-        if ((archiveRow && file == null) || file != null && (file.location != location ||
+        if ((archiveRow && file == null) || file != null && (!file.book.sameDownloadEdition(book) || file.location != location ||
                 file.chapter.locator != chapter.locator || file.downloadKey in services.downloads.value ||
                 services.library.state.value.downloads.none { it === file })) {
             problem = "离线章节已变化，请在本机目录重新选择。"
@@ -1343,15 +1344,27 @@ internal fun NovelWorkspace(
     })
 
     fun queueChapters(book: NovelBook, fromVolume: String, selected: List<NovelChapter>) {
+        if (services.downloadNotice.value == NovelDownloadQueue.QUEUE_UNAVAILABLE) {
+            problem = "下载队列暂时不可用，请在下载页重新读取。"
+            return
+        }
         val source = onlineDetail?.takeIf { it.book.key == book.key && volume?.id == fromVolume && !offlineDirectory }
+        if (selected.any { it.ambiguous } || source != null &&
+            (!source.book.sameDownloadEdition(book) || source.volumes.count { it.id == fromVolume } != 1)) {
+            problem = "卷章标识重复或版本已变化，请从最新目录重新选择。"
+            return
+        }
         val index = source?.volumes?.indexOfFirst { it.id == fromVolume } ?: -1
-        services.downloadVolume(book, fromVolume, selected, index, volume?.copy(chapters = chapters))
+        services.downloadVolume(book, fromVolume, selected, index, volume?.takeIf { source != null }?.copy(chapters = chapters))
     }
     val requestDownload: (NovelBook, String, NovelChapter) -> Unit = { book, fromVolume, chapter ->
-        val job = transfers[NovelChapterKey(book.key, fromVolume, chapter.id)]
-        val file = archiveFiles[NovelReadingLocation(book.key, fromVolume, chapter.id)]
+        val key = NovelChapterKey(book.key, fromVolume, chapter.id)
+        val job = transfers[key]
+        val file = storedFiles.firstOrNull { it.downloadKey == key } ?: library.damaged.firstOrNull { it.downloadKey == key }
         when {
-            file != null && file.chapter.locator != chapter.locator || job != null && job.chapter.locator != chapter.locator ->
+            file != null && (!file.book.sameDownloadEdition(book) || file.chapter.locator != chapter.locator) ||
+                job != null && (!job.book.sameDownloadEdition(book) || job.chapter.locator != chapter.locator ||
+                    job.issue == NovelTransferIssue.CONFLICT) ->
                 problem = "同号章节的地址已变化。请先在下载页核对原件，不会覆盖已有文件。"
             job == null -> queueChapters(book, fromVolume, listOf(chapter))
             job.volumeId != fromVolume -> Unit
@@ -1367,7 +1380,8 @@ internal fun NovelWorkspace(
         if (readingTarget != null) {
             val target = readingTarget
             if (opened == null) {
-                val damaged = if (offlineReader && documentResult?.isFailure == true) library.damaged.firstOrNull {
+                val damaged = if (offlineReader && documentResult?.isFailure == true &&
+                    transferNotice != NovelDownloadQueue.QUEUE_UNAVAILABLE) library.damaged.firstOrNull {
                     it === target.archive && !it.chapter.locked && it.book.sourceId != services.local.id &&
                         it.downloadKey !in transfers
                 } else null
@@ -1429,16 +1443,17 @@ internal fun NovelWorkspace(
                 val canComplete = remember(trackingState, target.book.key, target.volumeId, target.chapter.id) {
                     tracking.canAutoCompleteChapter(target.book.key, target.volumeId, target.chapter.id)
                 }
-                val chapterMarks = remember(library.bookmarks, target.book.key, target.volumeId, target.chapter) {
+                val chapterMarks = remember(library.bookmarks, target.book.key, target.book.remoteUuid, target.volumeId, target.chapter) {
                     library.bookmarks.asSequence().filter {
-                        it.book.key == target.book.key && it.volumeId == target.volumeId && it.chapter.id == target.chapter.id &&
+                        it.book.sameDownloadEdition(target.book) && it.volumeId == target.volumeId && it.chapter.id == target.chapter.id &&
                             it.chapter.locator == target.chapter.locator
                     }.associateBy(NovelBookmark::blockIndex)
                 }
                 val downloadKey = NovelChapterKey(target.book.key, target.volumeId, target.chapter.id)
                 val chapterJob = transfers[downloadKey]
-                val archived = remember(library.downloads, downloadKey) {
-                    library.downloads.any { it.downloadKey == downloadKey }
+                val archived = remember(storedFiles, downloadKey, target) {
+                    storedFiles.any { it.downloadKey == downloadKey && it.book.sameDownloadEdition(target.book) &&
+                        it.chapter.locator == target.chapter.locator }
                 }
                 val readerReady by rememberUpdatedState(pageActive && !dialogOpen && lifecycleState.isAtLeast(Lifecycle.State.RESUMED))
                 fun ownsChapter() = readerReady && reading === target && services.library.state.value.restoreEpoch == restoreEpoch
@@ -1484,7 +1499,7 @@ internal fun NovelWorkspace(
                             requestDownload(target.book, target.volumeId, target.chapter)
                     },
                     canDownload = !offlineReader && target.book.sourceId != services.local.id &&
-                        !archived &&
+                        !archived && !target.chapter.ambiguous && !target.chapter.locked &&
                         (chapterJob == null || chapterJob.volumeId == target.volumeId && !chapterJob.isActive),
                     bookmarkedPositions = chapterMarks.keys,
                     onBookmark = { index, marked ->
@@ -1539,7 +1554,7 @@ internal fun NovelWorkspace(
                 (if (archiveMode) "archive/" else "detail/") + detail.book.sourceId + "/" + detail.book.id
             ) {
                 val resume = resumableBooks[detail.book.key]?.takeIf {
-                    !archiveMode || archiveFiles[it.location]?.chapter?.locator == it.chapter.locator
+                    detail.book.sameDownloadEdition(it.book) && (!archiveMode || archiveFiles[it.location]?.matches(it) == true)
                 }
                 val otherResume = if (archiveMode || resume != null || availableEditions.size < 2) null else
                     remember(availableEditions, detail.book, resumableBooks) {
@@ -1550,26 +1565,34 @@ internal fun NovelWorkspace(
                         }.maxByOrNull { it.updatedAt }
                     }
                 val directoryRows = remember(directoryToken) { chapters.associateBy(NovelChapter::id) }
-                val workTransfers = remember(transfers, detail.book.key, volumeId, directoryToken) {
-                    transfers.filter { (key, task) -> key.book == detail.book.key && task.volumeId == volumeId &&
+                val workTransfers = remember(transfers, detail.book.key, detail.book.remoteUuid, volumeId, directoryToken) {
+                    transfers.filter { (key, task) -> task.book.sameDownloadEdition(detail.book) && task.volumeId == volumeId &&
                         directoryRows[key.chapterId]?.locator == task.chapter.locator }
                 }
-                val offline = remember(archiveFiles, directoryToken) {
+                val offline = remember(archiveFiles, directoryToken, detail.book.remoteUuid) {
                     archiveFiles.values.asSequence().filter {
-                        it.volumeId == volumeId && directoryRows[it.chapter.id]?.locator == it.chapter.locator
+                        it.volumeId == volumeId && it.book.sameDownloadEdition(detail.book) &&
+                            directoryRows[it.chapter.id]?.locator == it.chapter.locator
                     }
                         .mapTo(mutableSetOf()) { it.chapter.id }
                 }
-                val damaged = remember(library.damaged, archiveFiles, directoryToken) {
+                val damaged = remember(library.damaged, storedFiles, transfers.keys, workTransfers.keys, offline,
+                    directoryToken, detail.book.remoteUuid) {
                     buildMap {
                         library.damaged.forEach {
-                            if (it.book.key == detail.book.key && it.volumeId == volumeId &&
-                                directoryRows[it.chapter.id]?.locator == it.chapter.locator)
-                                put(it.chapter.id, "离线文件不完整")
+                            if (it.book.key == detail.book.key && it.volumeId == volumeId && it.chapter.id in directoryRows)
+                                put(it.chapter.id, if (it.book.sameDownloadEdition(detail.book) &&
+                                    directoryRows[it.chapter.id]?.locator == it.chapter.locator) "离线文件不完整"
+                                else NOVEL_ARCHIVE_CONFLICT)
                         }
-                        archiveFiles.values.forEach {
-                            if (it.volumeId == volumeId && it.chapter.id in directoryRows && it.chapter.id !in offline)
-                                put(it.chapter.id, "本机已存其他地址的同号章节")
+                        storedFiles.forEach {
+                            if (it.volumeId == volumeId &&
+                                it.chapter.id in directoryRows && it.chapter.id !in offline)
+                                put(it.chapter.id, NOVEL_ARCHIVE_CONFLICT)
+                        }
+                        transfers.keys.forEach { key ->
+                            if (key.book == detail.book.key && key.volumeId == volumeId && key.chapterId in directoryRows &&
+                                key !in workTransfers) put(key.chapterId, NOVEL_ARCHIVE_CONFLICT)
                         }
                     }
                 }
@@ -1580,12 +1603,13 @@ internal fun NovelWorkspace(
                     liveDirectory === directoryToken && chosenVolume == intent
                 val explicitVolume = intent != null && intent == volumeId
                 val volumeResume = if (volumeId != null && resume?.volumeId != volumeId)
-                    remember(records, volumeId, directoryRows, offline) {
+                    remember(records, volumeId, directoryRows, offline, detail.book.remoteUuid) {
                         // The position queue prepends the newest unsaved cursor. Only
                         // choose a chapter this specific live volume can still open.
                         records?.byVolume?.get(volumeId)?.values?.firstOrNull { point ->
                             val row = directoryRows[point.chapter.id]
-                            row != null && row.locator == point.chapter.locator && (!row.locked || row.id in offline)
+                            row != null && detail.book.sameDownloadEdition(point.book) &&
+                                row.locator == point.chapter.locator && (!row.locked || row.id in offline)
                         }
                     } else null
                 fun ownsChapter(chapter: NovelChapter) = ownsDirectory() && directoryRows[chapter.id] == chapter
@@ -1637,10 +1661,10 @@ internal fun NovelWorkspace(
                         if (volumeId != null && ownsChapter(chapter)) {
                             val latest = services.library.state.value
                             val available = !chapter.locked || latest.downloads.any {
-                                it.book.key == detail.book.key && it.volumeId == volumeId && it.chapter.id == chapter.id &&
+                                it.book.sameDownloadEdition(detail.book) && it.volumeId == volumeId && it.chapter.id == chapter.id &&
                                     it.chapter.locator == chapter.locator
                             }
-                            if (!available || mark !in latest.bookmarks || mark.book.key != detail.book.key ||
+                            if (!available || mark !in latest.bookmarks || !mark.book.sameDownloadEdition(detail.book) ||
                                 chapter.locator != mark.chapter.locator ||
                                 mark.volumeId != volumeId || mark.chapter.id != chapter.id || mark.blockIndex < 0)
                                 problem = "这枚书签已变化或章节暂不可读，请重新选择。"
@@ -1675,7 +1699,8 @@ internal fun NovelWorkspace(
                         if (volumeId != null && ownsChapter(chapter)) {
                             val location = NovelReadingLocation(detail.book.key, volumeId, chapter.id)
                             val point = services.currentBaseline(location).chapter
-                            if (point != expected || point != null && point.chapter.locator != chapter.locator) {
+                            if (point != expected || point != null && (!point.book.sameDownloadEdition(detail.book) ||
+                                point.chapter.locator != chapter.locator)) {
                                 problem = "本章记录或正文位置已变化，请重新选择章节或从头阅读。"
                             } else read(detail.book, volumeId, chapter, checkpoint = point)
                         }
@@ -1781,7 +1806,8 @@ internal fun NovelWorkspace(
                         }
                     },
                     downloadErrors = damaged + workTransfers.mapNotNull { (key, job) ->
-                        (job.error ?: "下载已暂停".takeIf { job.status == NovelDownloadStatus.PAUSED })?.let { key.chapterId to it }
+                        (if (job.issue == NovelTransferIssue.CONFLICT) NOVEL_ARCHIVE_CONFLICT else
+                            job.error ?: "下载已暂停".takeIf { job.status == NovelDownloadStatus.PAUSED })?.let { key.chapterId to it }
                     }.toMap(),
                     onDownloadVolume = if (local) null else ({ requested ->
                         if (volumeId != null && !offlineDirectory && ownsDirectory() && requested.isNotEmpty() &&
@@ -1946,9 +1972,8 @@ internal fun NovelWorkspace(
                 onResume = { resumeBook(it.book.key, it) },
                 onOpenDownload = { entry, position ->
                     val latest = services.readingSnapshot()
-                    val location = entry.location
-                    val cursor = latest.progress.firstOrNull { it.location == location }
-                        ?: latest.chapterProgress.firstOrNull { it.location == location }
+                    val cursor = latest.progress.firstOrNull(entry::matches)
+                        ?: latest.chapterProgress.firstOrNull(entry::matches)
                     if (entry.downloadKey in services.downloads.value ||
                         latest.downloads.none { it === entry } || latest.readUnavailable || cursor != position) {
                         problem = "离线章节或阅读位置已变化，请重新选择。"
@@ -2217,7 +2242,7 @@ internal fun NovelWorkspace(
             val area = if (count == 1) "本章" else if (offline.filtered) "本卷匹配的 $count 章" else "本卷的 $count 章"
             val size = offline.bytes?.let { "，预计释放 ${storageBytes(it)}" }.orEmpty()
             val point = resumableBooks[book.key]
-            val resume = if (point != null && offline.entries.any { it.location == point.location })
+            val resume = if (point != null && offline.entries.any { it.matches(point) })
                 "包含上次读到的章节，续读可能需要联网。" else ""
             ActionPrompt("删除离线章节？", "仅删除${area}的下载文件$size。\n${resume}保留进度、书签和本地导入副本。",
                 subject = "${book.title} · ${services.label(book.sourceId)}\n${offline.scope}",

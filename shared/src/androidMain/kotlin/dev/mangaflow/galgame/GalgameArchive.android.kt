@@ -18,15 +18,18 @@ internal actual suspend fun prepareGalDownloadedArchive(
     file: GalDownloadedFile,
     password: String?,
     destinationUri: String?,
+    onVerified: suspend () -> Unit,
     onProgress: (Long) -> Unit,
 ): GalPreparedPackage {
     require(destinationUri == null) { "此平台由 Kayo 管理游戏安装目录。" }
     var installedRoot: String? = null
     try {
         return withContext(Dispatchers.IO) {
-            val uri = storedGameUri(context, file) ?: error("下载文件已移动或不可读取。")
+            val uri = storedGameUri(context, file) ?: throw GalPackageUnavailable()
             val destination = galAndroidInstalls(context, create = true)
-            suspend fun unpack(input: Path): GalPreparedPackage {
+            suspend fun unpack(input: Path, descriptor: Boolean = false): GalPreparedPackage {
+                file.verifyArchive(input, descriptor)
+                onVerified()
                 val folder = unpackGalPackage(input, file.fileName.substringAfterLast('.').lowercase(), password,
                     destination, onProgress)
                 installedRoot = destination.resolve(destination.relativize(folder).getName(0)).toUri().toString()
@@ -37,7 +40,8 @@ internal actual suspend fun prepareGalDownloadedArchive(
             val direct = context.contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
                 // Duplicate a real seekable file while the provider keeps the original descriptor open.
                 val procPath = Paths.get("/proc/self/fd", descriptor.fd.toString())
-                if (descriptor.statSize > 0 && Files.isRegularFile(procPath) && Files.isReadable(procPath)) unpack(procPath)
+                if (descriptor.statSize > 0 && Files.isRegularFile(procPath) && Files.isReadable(procPath))
+                    unpack(procPath, descriptor = true)
                 else null
             }
             if (direct != null) return@withContext direct
@@ -47,14 +51,17 @@ internal actual suspend fun prepareGalDownloadedArchive(
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     Files.newOutputStream(staging).buffered(128 * 1024).use { output ->
                         val buffer = ByteArray(128 * 1024)
+                        var bytes = 0L
                         while (true) {
                             job.ensureActive()
                             val count = input.read(buffer)
                             if (count < 0) break
+                            bytes += count
+                            if (bytes > (file.bytes ?: GAL_PACKAGE_LIMIT)) throw GalPackageChanged()
                             output.write(buffer, 0, count)
                         }
                     }
-                } ?: error("无法读取下载文件。")
+                } ?: throw GalPackageUnavailable()
                 unpack(staging)
             } finally {
                 Files.deleteIfExists(staging)

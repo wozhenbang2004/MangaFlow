@@ -43,6 +43,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString.Companion.toByteString
+import okio.FileSystem
+import okio.SYSTEM
 
 internal data class NovelCheckpoint(
     val book: NovelBook,
@@ -62,7 +64,10 @@ internal data class NovelDownload(
     val order: NovelOfflineOrder? = null,
 )
 
-internal data class NovelArchiveCheck(val checked: Int, val damaged: Int)
+internal data class NovelArchiveCheck(val checked: Int, val damaged: Int, val partial: Int, val skipped: Int)
+internal typealias NovelArchiveInspector = suspend (List<NovelDownload>, (Int) -> Unit) -> NovelArchiveCheck
+
+internal class NovelDownloadConflict : Exception()
 
 // A selected recent cursor and an independently merged chapter cursor can
 // refer to different volumes. View lookups must include the volume as well.
@@ -74,6 +79,14 @@ internal val NovelDownload.downloadKey get() = NovelChapterKey(book.key, volumeI
 internal val NovelDownload.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
 internal val NovelCheckpoint.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
 internal val NovelBookmark.location get() = NovelReadingLocation(book.key, volumeId, chapter.id)
+
+// Some older records predate the provider's UUID. Never merge two known,
+// different editions just because the public book and chapter ids were reused.
+internal fun NovelBook.sameDownloadEdition(other: NovelBook): Boolean =
+    key == other.key && (remoteUuid.isBlank() || other.remoteUuid.isBlank() || remoteUuid == other.remoteUuid)
+
+internal fun NovelDownload.matches(point: NovelCheckpoint): Boolean =
+    location == point.location && chapter.locator == point.chapter.locator && book.sameDownloadEdition(point.book)
 
 /** The source catalogue owns reading order. Retries and single chapter downloads can finish out of order. */
 internal data class NovelOfflineOrder(val volume: Int, val chapter: Int, val volumeTitle: String) {
@@ -170,6 +183,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     }
 
     private var archives: Map<NovelChapterKey, Archive> = emptyMap()
+    private var persistedDamage: Set<NovelDownload> = emptySet()
     private val activeInstalls = mutableMapOf<NovelChapterKey, String>()
 
     init {
@@ -182,8 +196,10 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                         val document = file.openRead().use { JSONObject(it.bufferedReader().readText()) }
                         val loaded = decode(document)
                         archives = loaded.second
+                        persistedDamage = loaded.first.damaged
                         val missing = archives.values.filterNot {
-                            storageReady && novelResult { directory(it).novelDirectoryExists() && archiveManifest(it).isFile }
+                            storageReady && novelResult { directory(it).novelDirectoryExists() &&
+                                (archiveManifest(it).localFileSize() ?: 0L) in 1L..MAX_MANIFEST_BYTES }
                                 .getOrDefault(false)
                         }.mapTo(loaded.first.damaged.toMutableSet()) { it.entry }
                         lanLedger = document.optString("lanReading", null)
@@ -447,7 +463,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val mark = before.bookmarks.firstOrNull {
             it.book.key == book.key && it.volumeId == volumeId && it.chapter.id == chapter.id && it.blockIndex == blockIndex
         }
-        check(mark == null || mark.chapter.locator == chapter.locator) {
+        check(mark == null || mark.chapter.locator == chapter.locator && mark.book.sameDownloadEdition(book)) {
             "同号章节的原地址已有这段书签，请先在书签页核对。"
         }
         if (saved == (mark != null)) before
@@ -456,19 +472,42 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         else before.copy(bookmarks = before.bookmarks - checkNotNull(mark))
     }
 
+    // A process can stop between the archive commit and removing the job. Check
+    // that exact copy, including image hashes, without holding up reading saves.
+    internal suspend fun alreadyDownloaded(book: NovelBook, volumeId: String, chapter: NovelChapter): Boolean {
+        val key = NovelChapterKey(book.key, volumeId, chapter.id)
+        val archive = writer.withLock {
+            requireReadable()
+            val current = archives[key] ?: return false
+            if (!book.sameDownloadEdition(current.entry.book) || current.entry.chapter.locator != chapter.locator)
+                throw NovelDownloadConflict()
+            if (current.entry in mutableState.value.damaged) return false
+            current
+        }
+        val valid = novelResult { readArchive(archive, null, verifyImages = true) }.isSuccess
+        return writer.withLock {
+            currentCoroutineContext().ensureActive()
+            if (archives[key] !== archive || archive.entry in mutableState.value.damaged) return@withLock false
+            if (!valid) updateDamaged(mutableState.value.damaged + archive.entry)
+            valid
+        }
+    }
+
     suspend fun installDownload(
         book: NovelBook, volumeId: String, chapter: NovelChapter, document: NovelDocument,
-        order: NovelOfflineOrder? = null,
+        order: NovelOfflineOrder?, imageBytes: suspend (NovelBlock.Image) -> ByteArray, checkVersion: () -> Unit,
+        publish: suspend (commit: suspend () -> Unit) -> Unit,
     ): Unit = withContext(Dispatchers.IO) {
-        require(!chapter.locked && document.blocks.isNotEmpty()) { "章节尚未取得可保存的正文。" }
+        require(!chapter.locked && !chapter.ambiguous && document.blocks.isNotEmpty()) { "章节尚未取得可保存的正文。" }
         awaitLoaded()
         val key = NovelChapterKey(book.key, volumeId, chapter.id)
         val generation = randomUuid()
         val reserved = writer.withLock {
             requireReadable()
             val previous = archives[key]
-            if (previous != null && previous.entry !in mutableState.value.damaged &&
-                novelResult { readArchive(previous, null) }.isSuccess) false
+            if (previous != null && (!book.sameDownloadEdition(previous.entry.book) ||
+                previous.entry.chapter.locator != chapter.locator)) throw NovelDownloadConflict()
+            if (previous != null && previous.entry !in mutableState.value.damaged) false
             else {
                 check(key !in activeInstalls) { "这一章正在下载。" }
                 activeInstalls[key] = generation
@@ -491,7 +530,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                 when (block) {
                     is NovelBlock.Text -> blocks.put(JSONObject().put("text", block.text))
                     is NovelBlock.Image -> {
-                        val bytes = novelImageBytes(block, book.sourceId)
+                        val bytes = imageBytes(block)
+                        currentCoroutineContext().ensureActive()
                         require(bytes.isNotEmpty()) { "有插图未能下载，章节尚未保存。" }
                         val filename = "image-$index.data"
                         val image = StorageFile(folder, filename)
@@ -502,16 +542,22 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                     }
                 }
             }
+            currentCoroutineContext().ensureActive()
             val manifest = writeAtomic(StorageAtomicFile(archiveManifest(archive)),
-                JSONObject().put("format", FORMAT).put("blocks", blocks))
+                JSONObject().put("format", FORMAT).put("blocks", blocks), maxBytes = MAX_MANIFEST_BYTES)
             val complete = archive.copy(digest = sha256(manifest).toByteString().hex())
-            val retired = writer.withLock {
-                currentCoroutineContext().ensureActive()
-                if (activeInstalls[key] != generation) throw CancellationException("章节下载已移除。")
-                val previous = archives[key]
-                persist(mutableState.value, archives + (key to complete))
-                published = true
-                previous
+            var retired: Archive? = null
+            // Always acquire the queue writer before the library writer, as for
+            // deletion. A committed pause cannot race a later index replacement.
+            publish {
+                writer.withLock {
+                    currentCoroutineContext().ensureActive()
+                    if (activeInstalls[key] != generation) throw CancellationException("章节下载已移除。")
+                    checkVersion()
+                    retired = archives[key]
+                    persist(mutableState.value, archives + (key to complete))
+                    published = true
+                }
             }
             retired?.let { directory(it).retireNovelGeneration() }
         } finally {
@@ -526,6 +572,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
 
     suspend fun downloaded(
         key: NovelChapterKey, expected: NovelDownload? = null, readingLocator: String? = null,
+        readingBook: NovelBook? = null,
     ): NovelDocument? = withContext(Dispatchers.IO) {
         awaitLoaded()
         writer.withLock {
@@ -535,6 +582,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             // A listing can reuse the same native id at a new address. The saved body still
             // belongs to its own offline entry and must not be attributed to the new listing.
             if (readingLocator != null && archive.entry.chapter.locator != readingLocator) return@withLock null
+            if (readingBook != null && !readingBook.sameDownloadEdition(archive.entry.book)) return@withLock null
             val before = mutableState.value.damaged
             // A quick open validates sizes only for images. It must not clear
             // a digest mismatch found by the user's full check.
@@ -557,11 +605,11 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     }
 
     /** Explicit verification only. Never retain documents or hold the writer during the scan. */
-    suspend fun inspectDownloads(targets: List<NovelDownload>): NovelArchiveCheck = inspection.withLock {
-        withContext(Dispatchers.IO) { checkCopies(targets) }
+    suspend fun inspectDownloads(targets: List<NovelDownload>, progress: (Int) -> Unit): NovelArchiveCheck = inspection.withLock {
+        withContext(Dispatchers.IO) { checkCopies(targets, progress) }
     }
 
-    private suspend fun checkCopies(targets: List<NovelDownload>): NovelArchiveCheck {
+    private suspend fun checkCopies(targets: List<NovelDownload>, progress: (Int) -> Unit): NovelArchiveCheck {
         awaitRestoreReady()
         val (candidates, observedDamage) = writer.withLock {
             targets.mapNotNull { entry ->
@@ -571,30 +619,39 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             } to mutableState.value.damaged
         }
         val unreadable = mutableSetOf<NovelDownload>()
-        for (archive in candidates) {
+        val partial = mutableSetOf<NovelDownload>()
+        for ((index, archive) in candidates.withIndex()) {
             currentCoroutineContext().ensureActive()
-            if (novelResult { readArchive(archive, null, verifyImages = true) }.isFailure) unreadable.add(archive.entry)
+            val result = novelResult { readArchive(archive, null, verifyImages = true) }
+            if (result.isFailure) unreadable.add(archive.entry)
+            else if (!result.getOrThrow()) partial.add(archive.entry)
+            progress(index + 1)
         }
         return writer.withLock {
             currentCoroutineContext().ensureActive()
             val damaged = mutableState.value.damaged.toMutableSet()
             var checked = 0
             var broken = 0
+            var limited = 0
             for (archive in candidates) {
                 if (archives[archive.key] !== archive || archive.key in activeInstalls) continue
                 if ((archive.entry in observedDamage) != (archive.entry in damaged)) continue
                 if (archive.entry in unreadable) {
                     damaged.add(archive.entry)
                     broken++
-                } else damaged.remove(archive.entry)
+                } else {
+                    damaged.remove(archive.entry)
+                    if (archive.entry in partial) limited++
+                }
                 checked++
             }
             // A queued repair must survive restart even when the damaged
             // image has the right byte count. Persist once per explicit check.
-            if (damaged != mutableState.value.damaged) {
+            if (damaged != mutableState.value.damaged || damaged != persistedDamage) {
+                currentCoroutineContext().ensureActive()
                 persist(mutableState.value, archives, knownDamaged = damaged)
             }
-            NovelArchiveCheck(checked, broken)
+            NovelArchiveCheck(checked, broken, limited, targets.size - checked)
         }
     }
 
@@ -667,6 +724,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val downloads = if (archives === nextArchives && damaged == before.damaged) before.downloads
             else downloadEntries(nextArchives, damaged)
         archives = nextArchives
+        persistedDamage = damaged
         lanLedger = nextLanLedger
         mutableState.value = next.copy(downloads = downloads, damaged = damaged, followHistory = history)
         if (discardMissingDays && before.progress.isNotEmpty()) {
@@ -805,12 +863,22 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     private fun directory(archive: Archive) = StorageFile(offlineRoot, archive.generation)
     private fun archiveManifest(archive: Archive) = StorageFile(directory(archive), "chapter.json")
 
+    // Legacy manifests and images may lack receipts. They remain readable,
+    // but an explicit check must distinguish structural checks from full hashes.
     private suspend fun readArchive(
         archive: Archive, output: MutableList<NovelBlock>?, verifyImages: Boolean = false,
-    ) {
+    ): Boolean {
         val folder = directory(archive)
         check(offlineRoot.novelDirectoryExists() && folder.novelDirectoryExists()) { "离线章节已缺失。" }
-        val bytes = archiveManifest(archive).readBytes()
+        val manifest = archiveManifest(archive)
+        val size = manifest.localFileSize() ?: 0L
+        check(size in 1L..MAX_MANIFEST_BYTES) { "离线正文大小异常。" }
+        val bytes = FileSystem.SYSTEM.read(manifest.nativePath) {
+            val content = readByteArray(size)
+            check(exhausted()) { "离线正文已变化。" }
+            content
+        }
+        var verified = verifyImages && archive.digest != null
         if (archive.digest != null) check(sha256(bytes).toByteString().hex() == archive.digest) { "离线正文已损坏。" }
         val document = JSONObject(bytes.decodeToString())
         check(document.getInt("format") == FORMAT) { "离线章节版本不支持。" }
@@ -828,15 +896,16 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                 check(IMAGE_FILENAME.matches(filename)) { "离线插图文件名异常。" }
                 val image = StorageFile(folder, filename)
                 val expected = block.getLong("bytes")
-                check(expected > 0L && image.isFile && image.length() == expected) {
+                check(expected > 0L && image.localFileSize() == expected) {
                     "离线插图文件不完整。"
                 }
                 if (verifyImages && block.has("sha256")) {
                     check(sha256File(image.path) == block.getString("sha256")) { "离线插图已损坏。" }
-                }
+                } else verified = false
                 output?.add(NovelBlock.Image(image.toURI()))
             }
         }
+        return verified
     }
 
     private fun downloadEntries(stored: Map<NovelChapterKey, Archive>, damaged: Set<NovelDownload>): List<NovelDownload> =
@@ -893,8 +962,9 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         return locator.substringBefore('?').substringBefore('#').ifBlank { id }
     }
 
-    private fun writeAtomic(target: StorageAtomicFile, document: JSONObject): ByteArray {
+    private fun writeAtomic(target: StorageAtomicFile, document: JSONObject, maxBytes: Long = Long.MAX_VALUE): ByteArray {
         val bytes = document.toString().encodeToByteArray()
+        require(bytes.size.toLong() <= maxBytes) { "章节正文超过离线大小限制。" }
         val output = target.startWrite()
         try {
             output.write(bytes)
@@ -908,6 +978,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
 
     companion object {
         private const val FORMAT = 1
+        private const val MAX_MANIFEST_BYTES = 64L * 1024 * 1024
         private val GENERATION = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
         private val IMAGE_FILENAME = Regex("image-[0-9]+\\.data")
         private val instancesLock = StorageLock()

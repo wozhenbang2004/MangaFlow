@@ -7,6 +7,7 @@ import dev.mangaflow.net.NetworkResponse
 import dev.mangaflow.net.Request
 import dev.mangaflow.net.retryAfterMillis
 import dev.mangaflow.platform.sha256
+import dev.mangaflow.platform.sha256File
 import dev.mangaflow.platform.storage.StorageAtomicFile
 import dev.mangaflow.platform.storage.StorageFile
 import dev.mangaflow.platform.storage.StorageOutput
@@ -14,6 +15,10 @@ import dev.mangaflow.platform.storage.syncStorageFile
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import okio.IOException
+import okio.FileSystem
+import okio.HashingSink
+import okio.SYSTEM
+import okio.buffer
 
 /** Exact request identity survives pause/retry generations; generation still guards publication. */
 internal fun downloadPagePartial(destination: StorageFile, url: String, headers: Map<String, String>): StorageFile {
@@ -38,24 +43,30 @@ internal fun discardDownloadPartial(partial: StorageFile) {
 /** Stream exact unencoded bytes; append only after a matching strong validator and range. */
 internal suspend fun downloadPageFile(
     url: String, headers: Map<String, String>, partial: StorageFile, client: NetworkClient? = null,
+    onDigest: (String) -> Unit,
     onProgress: (DownloadPageProgress) -> Unit = {},
 ): Pair<Int, Int> {
     var target = url.toHttpUrlOrNull()?.takeIf { it.isHttps }
         ?: throw PermanentDownloadException("图片地址不是 HTTPS，已停止下载")
     var resume = readResume(partial, url)
+    val prior = resume?.checkpoint
+    if (prior != null && (partial.length() != prior.bytes || pageContentDigest(partial) != prior.digest)) resume = null
     if (resume == null) discardDownloadPartial(partial)
     var redirects = 0
     var restarted = false
     var requestHeaders = pageHeaders(headers)
     while (true) {
         currentCoroutineContext().ensureActive()
-        val saved = resume?.takeIf { it.target == target.toString() }
+        val targetKey = resumeAddress(target.toString())
+        val saved = resume?.takeIf { it.targetKey == targetKey }
         val offset = if (saved != null) partial.length() else 0L
         var writeOffset = offset
         var received = 0L
         var expectedBytes: Long? = null
         var expectedTotal: Long? = null
         var output: StorageOutput? = null
+        var hashing: HashingSink? = null
+        var returned = false
         onProgress(DownloadPageProgress(DownloadPhase.CONNECTING,
             retainedBytes = offset, expectedBytes = saved?.total))
         val request = Request.Builder().url(target).apply {
@@ -92,7 +103,8 @@ internal suspend fun downloadPageFile(
                             }
                             expectedBytes = range.last - range.first + 1L
                             expectedTotal = range.total
-                            resume = previous.copy(total = range.total)
+                            if (partial.length() != offset) throw InvalidRangeResponse("本地断点已变化")
+                            resume = previous.copy(total = range.total, checkpoint = null)
                             saveResume(partial, url, requireNotNull(resume))
                             output = writeToDisk { partial.outputStream(append = true) }
                         } else {
@@ -106,9 +118,13 @@ internal suspend fun downloadPageFile(
                             writeOffset = 0L
                             expectedBytes = length
                             expectedTotal = length
-                            output = writeToDisk { partial.outputStream() }
+                            output = writeToDisk {
+                                val sink = HashingSink.sha256(FileSystem.SYSTEM.sink(partial.nativePath))
+                                hashing = sink
+                                StorageOutput(sink.buffer())
+                            }
                             resume = response.header("ETag")?.trim()?.takeIf(::strongEtag)?.let {
-                                ResumeState(target.toString(), it, length)
+                                ResumeState(targetKey, it, length)
                             }
                             resume?.let { saveResume(partial, url, it) }
                         }
@@ -125,9 +141,24 @@ internal suspend fun downloadPageFile(
                     received += count
                     onProgress(DownloadPageProgress(DownloadPhase.TRANSFERRING,
                         receivedBytes = received, retainedBytes = writeOffset, expectedBytes = expectedTotal))
-                })
+                }).also { returned = true }
             } finally {
-                output?.let { stream -> writeToDisk { stream.close(); syncStorageFile(partial) } }
+                output?.let { stream ->
+                    writeToDisk { stream.close(); syncStorageFile(partial) }
+                    val state = resume
+                    val retained = partial.length()
+                    // On a controlled interruption keep the exact retained bytes. A process
+                    // death before this point still requires the strong HTTP validator.
+                    if (state != null && retained in 1L..MAX_PAGE_BYTES &&
+                        (!returned || expectedTotal?.let { it != retained } == true ||
+                            expectedBytes?.let { it != received } == true)) {
+                        if (retained != writeOffset + received) discardDownloadPartial(partial)
+                        else {
+                            val digest = hashing?.hash?.hex() ?: writeToDisk { sha256File(partial.path) }
+                            saveResume(partial, url, state.copy(checkpoint = PartialCheckpoint(retained, digest)))
+                        }
+                    }
+                }
             }
         } catch (invalid: InvalidRangeResponse) {
             discardDownloadPartial(partial)
@@ -167,11 +198,19 @@ internal suspend fun downloadPageFile(
             discardDownloadPartial(partial)
             throw DownloadValidationException("来源返回的内容不是可读取的图片")
         }
+        // No bytes from a previous range request may be omitted from the digest.
+        onDigest(hashing?.hash?.hex() ?: pageContentDigest(partial))
         return bounds
     }
 }
 
-private data class ResumeState(val target: String, val etag: String, val total: Long?)
+private data class PartialCheckpoint(val bytes: Long, val digest: String)
+private data class ResumeState(
+    val targetKey: String, val etag: String, val total: Long?, val checkpoint: PartialCheckpoint? = null,
+)
+private fun resumeAddress(url: String): String =
+    sha256(url.encodeToByteArray()).joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
+private fun String.isResumeDigest(): Boolean = length == 64 && all { it in '0'..'9' || it in 'a'..'f' }
 private data class ByteRange(val first: Long, val last: Long, val total: Long)
 private class InvalidRangeResponse(message: String) : IOException(message)
 
@@ -185,20 +224,38 @@ private fun parseRange(value: String?): ByteRange? {
 
 private fun strongEtag(value: String): Boolean = value.length in 2..4096 &&
     value.first() == '"' && value.last() == '"' &&
-    value.substring(1, value.lastIndex).none { it == '"' || it == '\r' || it == '\n' }
+    value.substring(1, value.lastIndex).all { it.code in 0x21..0x7e && it != '"' }
 
 private fun readResume(partial: StorageFile, url: String): ResumeState? = runCatching {
     val metadata = resumeFile(partial)
-    if (!partial.isFile || partial.length() !in 1L..MAX_PAGE_BYTES) return@runCatching null
-    if (!metadata.isFile || metadata.length() !in 1L..65536L) return@runCatching null
+    val info = FileSystem.SYSTEM.metadataOrNull(partial.nativePath) ?: return@runCatching null
+    val meta = FileSystem.SYSTEM.metadataOrNull(metadata.nativePath) ?: return@runCatching null
+    if (!info.isRegularFile || info.symlinkTarget != null || (info.size ?: 0L) !in 1L..MAX_PAGE_BYTES ||
+        !meta.isRegularFile || meta.symlinkTarget != null || (meta.size ?: 0L) !in 1L..65536L) return@runCatching null
     val json = JSONObject(StorageAtomicFile(metadata).openRead().bufferedReader().use { it.readText() })
-    if (json.optInt("schema") != 1 || json.optString("url") != url ||
-        json.optString("partial") != partial.name) return@runCatching null
-    val target = json.optString("target").toHttpUrlOrNull()?.takeIf { it.isHttps } ?: return@runCatching null
+    if (json.optString("partial") != partial.name) return@runCatching null
+    val targetKey = when (json.optInt("schema")) {
+        1 -> {
+            if (json.optString("url") != url) return@runCatching null
+            val original = json.optString("target").toHttpUrlOrNull()?.takeIf { it.isHttps } ?: return@runCatching null
+            resumeAddress(original.toString())
+        }
+        2 -> {
+            if (json.optString("originKey") != resumeAddress(url)) return@runCatching null
+            json.optString("targetKey").takeIf { it.isResumeDigest() } ?: return@runCatching null
+        }
+        else -> return@runCatching null
+    }
     val etag = json.optString("etag").takeIf(::strongEtag) ?: return@runCatching null
     val total = json.optLong("total", -1L).takeIf { it >= 0L }
     if (total != null && (total > MAX_PAGE_BYTES || partial.length() > total)) return@runCatching null
-    ResumeState(target.toString(), etag, total)
+    val checkpoint = if (!json.has("retained") && !json.has("digest")) null else {
+        val length = json.optLong("retained")
+        val digest = json.optString("digest")
+        if (length !in 1L..MAX_PAGE_BYTES || !digest.isResumeDigest()) return@runCatching null
+        PartialCheckpoint(length, digest)
+    }
+    ResumeState(targetKey, etag, total, checkpoint)
 }.getOrNull()
 
 private fun saveResume(partial: StorageFile, url: String, state: ResumeState) = writeToDisk {
@@ -206,8 +263,16 @@ private fun saveResume(partial: StorageFile, url: String, state: ResumeState) = 
     val stream = atomic.startWrite()
     try {
         stream.write(JSONObject().apply {
-            put("schema", 1); put("url", url); put("partial", partial.name)
-            put("target", state.target); put("etag", state.etag); put("total", state.total ?: -1L)
+            put("schema", 2)
+            put("originKey", resumeAddress(url))
+            put("partial", partial.name)
+            put("targetKey", state.targetKey)
+            put("etag", state.etag)
+            put("total", state.total ?: -1L)
+            state.checkpoint?.let {
+                put("retained", it.bytes)
+                put("digest", it.digest)
+            }
         }.toString().encodeToByteArray())
         atomic.finishWrite(stream)
     } catch (failure: Throwable) {

@@ -11,7 +11,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.selection.selectableGroup
@@ -729,9 +728,10 @@ internal fun SourceCapabilityDetailsSheet(
                             MotionSwitchThumb(value == "true", interaction)
                         }
                     }
-                } else if (setting.choices.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup()) {
-                    setting.choices.forEach { choice ->
-                        ManagementResultFilter(choice.title, value == choice.id, !busy) { value = choice.id }
+                } else if (setting.choices.isNotEmpty()) {
+                    key(source.id, source.revision, setting.key, setting.choices) {
+                        FittedChoiceTabs(setting.choices.map { it.title }, setting.choices.indexOfFirst { it.id == value },
+                            { index -> if (!busy) value = setting.choices[index].id }, !busy, Modifier.fillMaxWidth())
                     }
                 } else BasicTextField(value, { if (it.length <= 8192) value = it },
                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.onSurface.copy(alpha = .045f)).padding(12.dp),

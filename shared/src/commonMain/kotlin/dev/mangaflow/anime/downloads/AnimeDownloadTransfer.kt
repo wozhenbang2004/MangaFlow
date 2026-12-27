@@ -12,6 +12,7 @@ import dev.mangaflow.platform.storage.StorageAtomicFile
 import dev.mangaflow.platform.storage.StorageFile
 import dev.mangaflow.platform.storage.StorageOutput
 import dev.mangaflow.platform.storage.syncStorageFile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import okio.IOException
@@ -91,8 +92,9 @@ internal suspend fun downloadAnimeResource(
         require(receipt.length() in 1L..65_536L)
         val json = JSONObject(receipt.readText())
         val size = json.getLong("bytes")
-        if (json.getString("identity") == identity && complete.isFile && size > 0 && complete.length() == size)
-            AnimeSavedResource(plan.name, json.getString("mime"), size) else null
+        val mime = json.getString("mime")
+        if (json.getString("identity") == identity && complete.isFile && size > 0 && complete.length() == size &&
+            (!validateVideo || matchesAnimeVideo(complete, mime))) AnimeSavedResource(plan.name, mime, size) else null
     }.getOrNull()
     if (savedComplete != null) { guard(); onProgress(savedComplete.bytes, savedComplete.bytes); return savedComplete }
     var resume = runCatching {
@@ -111,8 +113,9 @@ internal suspend fun downloadAnimeResource(
         currentCoroutineContext().ensureActive(); guard()
         // Redirect tokens may rotate. A partial DAV file still needs the same strong ETag
         // and an exact Content-Range below before any bytes can be appended.
-        val saved = resume?.takeIf { asset.driveFile != null || it.target == animeDigest(target.toString()) }
-        val offset = if (saved != null) partial.length() else 0L
+        val saved = resume?.takeIf { !restarted && (asset.driveFile != null || it.target == animeDigest(target.toString())) }
+        val checkpointBytes = if (resume != null) partial.length() else 0L
+        val offset = if (saved != null) checkpointBytes else 0L
         var received = 0L
         var retained = offset
         var expectedBytes: Long? = null
@@ -136,7 +139,9 @@ internal suspend fun downloadAnimeResource(
             header("Accept-Encoding", "identity")
             if (offset > 0 && saved != null) { header("Range", "bytes=$offset-"); header("If-Range", saved.etag) }
         }.build()
-        onProgress(offset, total)
+        // A redirect or a forced full request cannot append yet. The existing checkpoint
+        // still belongs to this task until beginWrite(false) actually replaces it.
+        onProgress(checkpointBytes, resume?.total)
         val response = try {
             try {
                 client.downloadWithHeaders(request, Long.MAX_VALUE, onResponse = { response ->
@@ -233,7 +238,12 @@ internal suspend fun downloadAnimeResource(
             throw hls
         } catch (invalid: InvalidAnimeRange) {
             if (replacingCheckpoint && output == null) throw invalid
-            discard(); resume = null
+            // Reject unexpected appended bytes outright. A header-only refusal leaves
+            // the old prefix intact if the subsequent full request fails or is paused.
+            if (output != null) {
+                discard()
+                resume = null
+            }
             if (restarted) throw invalid
             restarted = true
             continue
@@ -244,7 +254,7 @@ internal suspend fun downloadAnimeResource(
             target = checkedDownloadRedirect(target, response.header("Location"))
             continue
         }
-        if (response.code == 416 && !restarted) { discard(); resume = null; restarted = true; continue }
+        if (response.code == 416 && !restarted) { restarted = true; continue }
         if (asset.driveFile != null && (response.code == 401 || response.code == 403)) throw DriveLinkExpired()
         require(response.code == 200 || response.code == 206) { when (response.code) {
             401, 403 -> "来源授权或下载地址已失效（HTTP ${response.code}），请重新打开线路后下载"
@@ -313,6 +323,12 @@ private fun rejectRemotePlaylist(bytes: ByteArray, mayDetectHls: Boolean) {
     require(!text.startsWith('<')) { "来源返回了网页或 XML，未保存为离线视频" }
 }
 
+/** Use the same container check on explicit verification and receipt reuse. */
+internal fun matchesAnimeVideo(file: StorageFile, mime: String): Boolean = try {
+    sniffAnimeVideo(file) == mime
+} catch (failure: CancellationException) { throw failure }
+catch (_: Exception) { false }
+
 internal fun sniffAnimeVideo(file: StorageFile, fragment: Boolean = false): String {
     val bytes = ByteArray(4096)
     val count = file.inputStream().use { it.read(bytes) }.coerceAtLeast(0)
@@ -359,6 +375,12 @@ internal suspend fun saveDriveSubtitle(ticket: dev.mangaflow.anime.cloud.MediaAc
         require(response.code == 200 && response.bytes.isNotEmpty() &&
             (file.size == null || file.size == response.bytes.size.toLong()) &&
             response.header("Content-Type")?.contains("html", true) != true)
+        // An expired share can return a sign-in page with HTTP 200 and a generic MIME type.
+        val start = response.bytes.decodeToString(0, minOf(response.bytes.size, 512))
+            .trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        require(!start.startsWith("<!doctype", true) && !start.startsWith("<html", true) &&
+            !start.startsWith("#EXTM3U"))
+        currentCoroutineContext().ensureActive()
         guard()
         val atomic = StorageAtomicFile(StorageFile(folder, name))
         val output = atomic.startWrite()

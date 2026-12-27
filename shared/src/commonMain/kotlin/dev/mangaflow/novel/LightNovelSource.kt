@@ -70,13 +70,21 @@ internal class LightNovelSource : NovelSource {
         }
     }
 
-    override suspend fun read(bookId: String, chapter: NovelChapter): NovelDocument {
+    override suspend fun read(bookId: String, chapter: NovelChapter): NovelDocument =
+        readChapter(bookId, chapter, null)
+
+    override suspend fun readInVolume(bookId: String, volumeId: String, chapter: NovelChapter): NovelDocument =
+        readChapter(bookId, chapter, remoteId(volumeId))
+
+    private suspend fun readChapter(bookId: String, chapter: NovelChapter, volumeId: String?): NovelDocument {
         if (chapter.locked) throw NovelAccessException("该章未开放访问，请查看来源权限。")
         val book = remoteId(bookId)
         val chapterId = remoteId(chapter.locator)
         if (chapterId != chapter.id) malformed("章节标识")
         val data = request(CHAPTER, JSONObject(mapOf("book_id" to book, "chapter_id" to chapterId)), "小说正文")
         if (remoteId(data.opt("book_id")) != book || remoteId(data.opt("chapter_id")) != chapterId) malformed("章节归属")
+        if (volumeId != null && !data.isNull("volume_id") && remoteId(data.opt("volume_id")) != volumeId)
+            malformed("章节所属分卷")
         when (data.optInt("locked", -1)) {
             0 -> Unit
             1 -> throw NovelAccessException("该章未开放访问，请查看来源权限。")

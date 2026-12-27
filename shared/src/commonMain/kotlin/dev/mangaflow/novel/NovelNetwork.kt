@@ -3,11 +3,13 @@ package dev.mangaflow.novel
 import com.fleeksoft.ksoup.nodes.Element
 import com.fleeksoft.ksoup.nodes.Node
 import com.fleeksoft.ksoup.nodes.TextNode
+import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.plugins.publicPluginUrl
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.net.NetworkClient
 import dev.mangaflow.net.Request
+import dev.mangaflow.net.retryAfterMillis
 
 internal expect fun decodeNovelText(bytes: ByteArray, encoding: String): String
 internal expect fun encodeNovelQuery(query: String, encoding: String): String
@@ -87,7 +89,14 @@ internal suspend fun novelImageBytes(image: NovelBlock.Image, sourceId: String):
         }
         val response = client.execute(request.build(), maximumBytes = 16L * 1024 * 1024)
         val type = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase().orEmpty()
-        require(response.isSuccessful && response.bytes.isNotEmpty() &&
+        if (!response.isSuccessful) {
+            val retry = if (response.code == 429 || response.code == 503)
+                retryAfterMillis(response.header("Retry-After"))?.let { (it + 999L) / 1_000L }
+                    ?: if (response.code == 429) 60L else 30L
+            else 0L
+            throw SourceException("来源未返回插图。", retryAfterSeconds = retry, httpStatus = response.code)
+        }
+        require(response.bytes.isNotEmpty() &&
             (type.startsWith("image/") && type != "image/svg+xml" || type == "application/octet-stream" && hasNovelImageHeader(response.bytes))) {
             "插图下载失败或格式不受支持（HTTP ${response.code}）"
         }

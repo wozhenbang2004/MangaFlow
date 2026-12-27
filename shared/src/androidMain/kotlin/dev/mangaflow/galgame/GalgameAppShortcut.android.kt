@@ -46,7 +46,7 @@ internal actual suspend fun readGalApkShortcut(context: PlatformContext, file: G
     val uri = requireNotNull(withContext(Dispatchers.IO) { approvedDownloadedGalApkUri(context, file) }) {
         "游戏包的位置已失效。"
     }
-    return inspectGalApk(context, uri)
+    return inspectGalApk(context, uri, expectedHash = file.sha256)
 }
 
 internal actual suspend fun readGalApkShortcut(context: PlatformContext, uri: String): GalAppShortcut =
@@ -95,7 +95,7 @@ internal suspend fun inspectGalApk(context: PlatformContext, uri: Uri, expectedH
         currentCoroutineContext().ensureActive()
         if (digest != null) {
             val hash = digest.digest().joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
-            check(hash.equals(expectedHash, ignoreCase = true)) { "文件与已发布的 SHA-256 不匹配，请重新下载。" }
+            if (!hash.equals(expectedHash, ignoreCase = true)) throw GalPackageChanged()
         }
         val app = inspectStagedGalApk(context, staging, ticket)
         // Already-current signed packages need no install handoff and occupy no staging space.

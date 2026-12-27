@@ -82,7 +82,9 @@ enum class DownloadCommandResult { ACCEPTED, SAVED, FAILED, CANCELLED, CHANGED }
 
 enum class DownloadStatus { QUEUED, RUNNING, WAITING, PAUSED, COMPLETED, FAILED }
 
-internal data class OfflineFileReport(val pages: Int, val missing: Int, val examples: List<Int>)
+internal data class OfflineFileReport(
+    val pages: Int, val missing: Int, val examples: List<Int>, val matched: Int,
+)
 
 data class DownloadEntry(
     val id: String,
@@ -170,6 +172,7 @@ internal data class DownloadRecord(
     val route: DownloadRouteSnapshot? = null,
     val networkAttempts: Int = 0,
     val localDigests: List<String> = emptyList(),
+    val pageProofs: Map<Int, DownloadPageProof> = emptyMap(),
 )
 
 /** Exact prepared manifest ownership, used only to settle a cancellation at handoff. */
@@ -207,6 +210,9 @@ class DownloadStore private constructor(context: Context) {
     // infer durability from a generation synthesized by readRecord or publication.
     private val persistedGenerations = mutableMapOf<String, String>()
     private val verifiedPageFiles = linkedMapOf<PageTransferKey, VerifiedPageFile>()
+    // A read-only scan must not edit a manifest. Keep failed comparisons in
+    // memory so the next read or explicit retry cannot trust the same timestamp.
+    private val mismatches = mutableMapOf<String, MutableMap<Int, String>>()
     private val reconcileLock = Mutex()
     private val pageWriteVersions = mutableMapOf<String, MutableMap<Int, Long>>()
     private val _entries = MutableStateFlow(DownloadQueueSnapshot())
@@ -317,7 +323,8 @@ class DownloadStore private constructor(context: Context) {
             // all remaining image headers are checked by background validation.
             val presentBytes = restored?.pages?.indices?.mapNotNull { index ->
                 val metadata = FileSystem.SYSTEM.metadataOrNull(pageFile(id, index).nativePath)
-                metadata?.takeIf { it.isRegularFile }?.size?.takeIf { it > 0L }?.let { index to it }
+                metadata?.takeIf { it.isRegularFile && it.symlinkTarget == null &&
+                    restored?.pageProofs?.get(index)?.suspect != true }?.size?.takeIf { it > 0L }?.let { index to it }
             }.orEmpty().toMap()
             val present = presentBytes.keys.toMutableSet()
             val bytes = presentBytes.values.sum()
@@ -375,7 +382,8 @@ class DownloadStore private constructor(context: Context) {
     }
 
     /** An explicit, cancelable file/header check. Never fetch data, prune partials or infer page order. */
-    internal suspend fun checkOfflineFiles(expected: DownloadEntry, markMissing: Boolean): OfflineFileReport? = withContext(Dispatchers.IO) {
+    internal suspend fun checkOfflineFiles(expected: DownloadEntry, markMissing: Boolean,
+        onProgress: suspend (Int, Int) -> Unit): OfflineFileReport? = withContext(Dispatchers.IO) {
         awaitReady()
         val id = expected.id
         validationLocks.getOrPut(id) { Mutex() }.withLock {
@@ -393,18 +401,25 @@ class DownloadStore private constructor(context: Context) {
             val present = if (markMissing) mutableSetOf<Int>() else null
             var bytes = 0L
             var missing = 0
+            var matched = 0
+            var lastUpdate = monotonicTimeMillis()
             for (index in snapshot.pages.indices) {
                 currentCoroutineContext().ensureActive()
                 if (index % 32 == 0 && synchronized(lock) { records[id] !== snapshot }) return@withLock null
                 val page = pageFile(id, index)
-                val file = readablePageFile(snapshot, index, page)
-                val digest = snapshot.localDigests.getOrNull(index)
-                if (file == null || digest != null && sha256File(page.path) != digest) {
+                val file = readablePageFile(snapshot, index, page, deep = true)
+                if (file == null) {
                     missing++
                     if (examples.size < 5) examples.add(index + 1)
-                } else if (present != null) {
-                    present.add(index)
+                } else {
+                    if (index in snapshot.pageProofs || index in snapshot.localDigests.indices) matched++
+                    present?.add(index)
                     bytes += file.bytes
+                }
+                val now = monotonicTimeMillis()
+                if (now - lastUpdate >= 90L || index == snapshot.pages.lastIndex) {
+                    lastUpdate = now
+                    onProgress(index + 1, snapshot.pages.size)
                 }
             }
             // Only an explicit second action may demote a stale completion. Recheck every page first.
@@ -414,16 +429,21 @@ class DownloadStore private constructor(context: Context) {
                 if (records[id] !== snapshot) return@withLock null
                 if (present != null && missing > 0) {
                     if (id in writers || pageTransfers.keys.any { it.id == id }) return@withLock null
-                    save(snapshot.copy(entry = snapshot.entry.copy(
+                    // A file can retain a valid header, size and timestamp after corruption.
+                    // Require a content check across restart/retry until those bytes are replaced.
+                    val proofs = snapshot.pageProofs.mapValues { (index, proof) ->
+                        if (index in present) proof else proof.copy(suspect = true)
+                    }
+                    save(snapshot.copy(pageProofs = proofs, entry = snapshot.entry.copy(
                         status = DownloadStatus.FAILED, completedPages = present.size, downloadedBytes = bytes,
                         progress = snapshot.entry.progress.copy(failureReason = DownloadFailureReason.IMAGE),
-                        error = "有 $missing 页缺失或图片不可读，可重试补齐。已保留其余原图。",
+                        error = "有 $missing 页缺失或未通过核对，可重试补齐。已保留其余原图。",
                     )))
                     availablePages[id] = present
                     validatedGenerations[id] = snapshot.generation
                 }
             }
-            OfflineFileReport(snapshot.pages.size, missing, examples)
+            OfflineFileReport(snapshot.pages.size, missing, examples, matched)
         }
     }
 
@@ -671,6 +691,7 @@ class DownloadStore private constructor(context: Context) {
                         progress = latest.entry.progress.copy(failureReason = null, httpStatus = null)))
                     save(repaired)
                     verifiedPageFiles.keys.removeAll { it.id == id }
+                    mismatches.remove(id)
                     validatedGenerations[id] = repaired.generation
                     availablePages[id] = repaired.pages.indices.toMutableSet()
                     records.getValue(id).publishedEntry()
@@ -838,7 +859,13 @@ class DownloadStore private constructor(context: Context) {
                 if (old != null && !sameContent) directory(id).listFiles()?.filter { it.name != "manifest.json" }?.forEach {
                     if (!it.delete() && it.exists()) throw IOException("无法替换本地章节图片")
                 }
-                val present = pages.indices.filter { isReadableImage(pageFile(id, it)) }.toMutableSet()
+                val proofs = change?.detached?.pageProofs?.takeIf { sameContent }.orEmpty()
+                if (!sameContent) mismatches.remove(id)
+                val present = pages.indices.filter { index ->
+                    val file = pageFile(id, index)
+                    val proof = proofs[index]
+                    (proof == null || proof.matchesMetadata(file.length(), file.lastModified())) && isReadableImage(file)
+                }.toMutableSet()
                 val files = present.map { pageFile(id, it) }
                 availablePages[id] = present
                 val complete = files.size == pages.size
@@ -854,7 +881,7 @@ class DownloadStore private constructor(context: Context) {
                     postAction = postAction ?: old?.entry?.postAction,
                 )
                 prunePartialDownloads(id, pages, headers)
-                save(DownloadRecord(entry, pages, headers, route = capturedRoute))
+                save(DownloadRecord(entry, pages, headers, route = capturedRoute, pageProofs = proofs))
                 if (!complete) schedule(id, userInitiated = true)
                 records[id]?.let(onAccepted)
             }
@@ -983,6 +1010,7 @@ class DownloadStore private constructor(context: Context) {
                     val target = directory(id)
                     if (!target.deleteRecursively() && target.exists()) throw IOException("本地章节未完全删除，请重试")
                     records.remove(id)
+                    mismatches.remove(id)
                     persistedGenerations.remove(id)
                     availablePages.remove(id)
                     readerPositions.remove(id)
@@ -1406,7 +1434,7 @@ class DownloadStore private constructor(context: Context) {
         }
     }
 
-    private fun localPage(snapshot: DownloadRecord, index: Int): Page? {
+    private suspend fun localPage(snapshot: DownloadRecord, index: Int): Page? {
         val page = snapshot.pages.getOrNull(index) ?: return null
         val file = pageFile(snapshot.entry.id, index)
         val verifiedFile = readablePageFile(snapshot, index, file)
@@ -1414,7 +1442,8 @@ class DownloadStore private constructor(context: Context) {
             synchronized(lock) {
                 val current = records[snapshot.entry.id]
                 val present = availablePages[snapshot.entry.id]
-                if (current?.generation == snapshot.generation && present?.remove(index) == true) {
+                if (current?.generation == snapshot.generation && current.pageProofs[index] == snapshot.pageProofs[index] &&
+                    current.pages.getOrNull(index) == page && present?.remove(index) == true) {
                     save(current.copy(entry = current.entry.copy(
                         completedPages = present.size,
                         downloadedBytes = present.sumOf { pageFile(snapshot.entry.id, it).length() },
@@ -1427,7 +1456,8 @@ class DownloadStore private constructor(context: Context) {
             return null
         }
         return synchronized(lock) {
-            if (records[snapshot.entry.id]?.generation != snapshot.generation) null
+            val current = records[snapshot.entry.id]
+            if (current?.generation != snapshot.generation || current.pageProofs[index] != snapshot.pageProofs[index]) null
             else page.copy(url = file.toURI().toString())
         }
     }
@@ -1492,6 +1522,7 @@ class DownloadStore private constructor(context: Context) {
                 file
             } else null
             val decoded = if (scriptSource) null else (jm ?: ownedJm)?.read(page)
+            var streamDigest: String? = null
             val bounds = if (scriptFile != null) {
                 // Script transfers retain complete pages on interruption. Their HTTP/TLS
                 // transport stays in the restricted source host, including plain images.
@@ -1511,9 +1542,11 @@ class DownloadStore private constructor(context: Context) {
                 syncStorageFile(partial)
                 storageImageBounds(partial)
                     ?: throw PermanentDownloadException("解码后的图片不完整")
-            } else downloadPageFile(page.url, imageHeaders, partial, client ?: ownedClient) { observed ->
+            } else downloadPageFile(page.url, imageHeaders, partial, client ?: ownedClient,
+                onDigest = { streamDigest = it }) { observed ->
                 recordPageProgress(key, observed)
             }
+            val digest = streamDigest ?: pageContentDigest(partial)
             val savedBytes = partial.length()
             recordPageProgress(key, DownloadPageProgress(DownloadPhase.COMMITTING, expectedBytes = savedBytes, retainedBytes = savedBytes))
             currentCoroutineContext().ensureActive()
@@ -1529,7 +1562,9 @@ class DownloadStore private constructor(context: Context) {
                 // rather than stat every prior image after each transfer in a long volume.
                 val downloadedBytes = if (newlyAvailable) current.entry.downloadedBytes + savedBytes
                     else available.sumOf { pageFile(key.id, it).length() }
-                rememberVerifiedPage(key, destination, savedBytes)
+                val proof = DownloadPageProof(digest, savedBytes, destination.lastModified())
+                mismatches[key.id]?.remove(key.index)
+                rememberVerifiedPage(key, destination, savedBytes, proof.modified, proof)
                 val versions = pageWriteVersions.getOrPut(key.id) { mutableMapOf() }
                 versions[key.index] = (versions[key.index] ?: 0L) + 1L
                 val updatedPages = current.pages.mapIndexed { position, value ->
@@ -1538,7 +1573,8 @@ class DownloadStore private constructor(context: Context) {
                 val complete = available.size == current.pages.size && validatedGenerations[key.id] == current.generation
                 pageProgress.remove(key)
                 pageTransferRates.remove(key)
-                save(current.copy(pages = updatedPages, entry = current.entry.copy(
+                save(current.copy(pages = updatedPages, pageProofs = current.pageProofs + (key.index to proof),
+                    entry = current.entry.copy(
                     completedPages = available.size,
                     downloadedBytes = downloadedBytes,
                     status = if (complete) DownloadStatus.COMPLETED else current.entry.status,
@@ -1619,7 +1655,12 @@ class DownloadStore private constructor(context: Context) {
         val writer = writers[record.entry.id]
         clearProgress(record.entry.id)
         val now = wallTimeMillis()
-        val detached = record.copy(workId = "", generation = randomUuid(), entry = record.entry.copy(status = DownloadStatus.PAUSED, error = "",
+        val rejected = mismatches[record.entry.id]
+        val proofs = if (rejected.isNullOrEmpty()) record.pageProofs else record.pageProofs.mapValues { (index, value) ->
+            if (rejected?.get(index) == value.digest) value.copy(suspect = true) else value
+        }
+        val detached = record.copy(pageProofs = proofs, workId = "", generation = randomUuid(),
+            entry = record.entry.copy(status = DownloadStatus.PAUSED, error = "",
             progress = DownloadProgress(phase = DownloadPhase.PAUSED, updatedAt = now, phaseStartedAt = now,
                 routeLabel = record.entry.progress.routeLabel))).withProgressState()
         save(detached)
@@ -1648,7 +1689,7 @@ class DownloadStore private constructor(context: Context) {
 
     private class ChapterWriter(val workId: String, val finished: CompletableDeferred<Unit> = CompletableDeferred())
     private data class PageTransferKey(val id: String, val generation: String, val index: Int)
-    private data class VerifiedPageFile(val bytes: Long, val modifiedAt: Long?)
+    private data class VerifiedPageFile(val bytes: Long, val modifiedAt: Long?, val proof: DownloadPageProof?)
     private data class TransferFailure(val generation: String, val error: Exception)
     private data class FileChange(
         val previous: DownloadRecord, val detached: DownloadRecord, val workIds: List<String>,
@@ -1885,42 +1926,64 @@ class DownloadStore private constructor(context: Context) {
     }
 
     /** Cache only a checked file version; replacement, truncation or deletion forces validation again. */
-    private fun readablePageFile(snapshot: DownloadRecord, index: Int, file: File): VerifiedPageFile? {
+    private suspend fun readablePageFile(
+        snapshot: DownloadRecord, index: Int, file: File, deep: Boolean = false,
+    ): VerifiedPageFile? {
         val key = PageTransferKey(snapshot.entry.id, snapshot.generation, index)
         val metadata = FileSystem.SYSTEM.metadataOrNull(file.nativePath)
-        val bytes = metadata?.takeIf { it.isRegularFile }?.size?.takeIf { it > 0L }
+        val bytes = metadata?.takeIf { it.isRegularFile && it.symlinkTarget == null }?.size?.takeIf { it > 0L }
         val modifiedAt = metadata?.lastModifiedAtMillis
-        if (bytes == null) {
+        val proof = snapshot.pageProofs[index]
+        fun invalid(): VerifiedPageFile? {
             synchronized(lock) { verifiedPageFiles.remove(key) }
             return null
         }
-        if (modifiedAt != null) {
+        if (bytes == null || proof != null && bytes != proof.bytes) return invalid()
+        val reference = snapshot.localDigests.getOrNull(index) ?: proof?.digest
+        val rejected = reference != null && synchronized(lock) { mismatches[key.id]?.get(index) == reference }
+        if (!deep && !rejected && modifiedAt != null) {
             val cached = synchronized(lock) {
-                verifiedPageFiles[key]?.takeIf { it.bytes == bytes && it.modifiedAt == modifiedAt }?.also {
+                verifiedPageFiles[key]?.takeIf { it.bytes == bytes && it.modifiedAt == modifiedAt && it.proof == proof }?.also {
                     verifiedPageFiles.remove(key)
                     verifiedPageFiles[key] = it
                 }
             }
             if (cached != null) return cached
         }
-        val bounds = storageImageBounds(file)
-        if (bounds == null) {
-            synchronized(lock) { verifiedPageFiles.remove(key) }
-            return null
+        if (storageImageBounds(file) == null) return invalid()
+        // Startup and prefetch do not hash the entire shelf. A changed file must
+        // match the stored original. Explicit inspection bypasses both caches.
+        val expected = if (deep || rejected) reference
+            else proof?.takeUnless { it.matchesMetadata(bytes, modifiedAt) }?.digest
+        if (expected != null) {
+            val digest = try { pageContentDigest(file) } catch (_: IOException) { return invalid() }
+            val after = FileSystem.SYSTEM.metadataOrNull(file.nativePath)
+            if (after == null || !after.isRegularFile || after.symlinkTarget != null ||
+                after.size != bytes || after.lastModifiedAtMillis != modifiedAt) return invalid()
+            synchronized(lock) {
+                val live = records[key.id]
+                if (live?.generation == key.generation &&
+                    (live.localDigests.getOrNull(index) ?: live.pageProofs[index]?.digest) == expected) {
+                    if (digest != expected) mismatches.getOrPut(key.id) { mutableMapOf() }[index] = expected
+                    else mismatches[key.id]?.remove(index)
+                }
+            }
+            if (digest != expected) return invalid()
         }
-        if (modifiedAt != null) rememberVerifiedPage(key, file, bytes, modifiedAt)
-        return VerifiedPageFile(bytes, modifiedAt)
+        if (modifiedAt != null) rememberVerifiedPage(key, file, bytes, modifiedAt, proof)
+        return VerifiedPageFile(bytes, modifiedAt, proof)
     }
 
-    private fun rememberVerifiedPage(key: PageTransferKey, file: File, bytes: Long, modifiedAt: Long? = null) {
+    private fun rememberVerifiedPage(key: PageTransferKey, file: File, bytes: Long, modifiedAt: Long,
+        proof: DownloadPageProof?) {
         val metadata = FileSystem.SYSTEM.metadataOrNull(file.nativePath) ?: return
         val actualModified = metadata.lastModifiedAtMillis ?: return
         if (!metadata.isRegularFile || bytes <= 0L || metadata.size != bytes ||
-            modifiedAt != null && actualModified != modifiedAt) return
+            metadata.symlinkTarget != null || actualModified != modifiedAt) return
         synchronized(lock) {
             if (records[key.id]?.generation != key.generation) return@synchronized
             verifiedPageFiles.remove(key)
-            verifiedPageFiles[key] = VerifiedPageFile(bytes, actualModified)
+            verifiedPageFiles[key] = VerifiedPageFile(bytes, actualModified, proof)
             while (verifiedPageFiles.size > MAX_VERIFIED_PAGES) verifiedPageFiles.remove(verifiedPageFiles.keys.first())
         }
     }
@@ -2108,6 +2171,7 @@ private fun DownloadRecord.toJson() = JSONObject().apply {
     put("generation", generation)
     put("networkAttempts", networkAttempts)
     if (localDigests.isNotEmpty()) put("localDigests", JSONArray(localDigests))
+    writePageProofs(pageProofs)
     put("progress", JSONObject().apply {
         put("phase", entry.progress.phase.name)
         put("phaseStartedAt", entry.progress.phaseStartedAt)
@@ -2174,6 +2238,7 @@ private fun readRecord(json: JSONObject): DownloadRecord {
         generation = json.optString("generation").ifBlank { randomUuid() },
         route = route,
         networkAttempts = json.optInt("networkAttempts").coerceIn(0, 4),
+        pageProofs = json.pageProofs(pages.size),
         // Damaged or pre-upgrade optional metadata must never make a readable chapter disappear.
         localDigests = json.optJSONArray("localDigests")?.takeIf { it.length() == pages.size && pages.size in 1..5000 }
             ?.let { digest -> pages.indices.map { digest.opt(it) as? String ?: "" } }

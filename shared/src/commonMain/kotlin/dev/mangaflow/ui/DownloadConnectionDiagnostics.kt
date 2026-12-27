@@ -1,8 +1,6 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -241,17 +239,18 @@ internal fun NetworkAutoCheckWorkspace(
                 }
                 if (desktop && state.rows.isNotEmpty() && !state.running && !state.restoring) item("filter") {
                     val options = CheckResultFilter.entries
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                        options.forEach { option ->
-                            val count = when (option) {
-                                CheckResultFilter.ALL -> state.rows.size
-                                CheckResultFilter.CHANGE -> changes.size
-                                CheckResultFilter.UNVERIFIED -> unverified.size
-                            }
-                            val label = if (option == CheckResultFilter.CHANGE && (state.historyOnly || state.stale)) "当时建议" else option.label
-                            ManagementResultFilter("$label $count", option == filter, active) { filter = option }
+                    val labels = options.map { option ->
+                        val count = when (option) {
+                            CheckResultFilter.ALL -> state.rows.size
+                            CheckResultFilter.CHANGE -> changes.size
+                            CheckResultFilter.UNVERIFIED -> unverified.size
                         }
+                        val label = if (option == CheckResultFilter.CHANGE && (state.historyOnly || state.stale))
+                            "当时建议" else option.label
+                        "$label $count"
                     }
+                    FittedChoiceTabs(labels, filter.ordinal, { filter = options[it] }, active,
+                        Modifier.fillMaxWidth(), height = 38.dp)
                 }
                 if (state.rows.isNotEmpty() && visibleRows.isEmpty()) item("no-match") {
                     Text(if (filter == CheckResultFilter.CHANGE) "当前没有已验证的改线建议" else "每个项目都有已验证的可用线路",

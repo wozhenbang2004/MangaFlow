@@ -83,7 +83,7 @@ internal fun NovelPersonalPane(
     onResume: (NovelCheckpoint) -> Unit,
     onOpenDownload: (NovelDownload, NovelCheckpoint?) -> Unit,
     onRemoveDownload: (NovelOfflineRemoval) -> Unit,
-    onInspectDownloads: suspend (List<NovelDownload>) -> NovelArchiveCheck,
+    onInspectDownloads: NovelArchiveInspector,
     onRepairDownloads: (List<NovelDownload>) -> Unit,
     onRemoveHistory: (NovelHistorySelection) -> Unit,
     onChangeDownloads: NovelDownloadAction,

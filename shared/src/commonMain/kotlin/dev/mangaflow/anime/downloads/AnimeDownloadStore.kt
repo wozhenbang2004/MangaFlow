@@ -153,10 +153,19 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         // Transient read failures never rewrite the successful on-disk manifest. Keep the
         // exact receipt and generation in memory until a new attempt actually takes over.
         val originalForCheck: AnimeDownloadEntry? = null,
+        // Omit unavailable sidecars from leases, never from the persisted receipt.
+        val missingSubtitles: Set<String> = emptySet(),
     ) {
         // Reuse the published row until this record changes. Other writers can report
         // progress without copying metadata for all completed downloads.
-        val published = entry.copy(taskGeneration = generation, canRecheck = originalForCheck != null)
+        val published = if (missingSubtitles.isEmpty()) {
+            entry.copy(taskGeneration = generation, canRecheck = originalForCheck != null)
+        } else {
+            val available = resources.sumOf { if (it.name in missingSubtitles) 0L else it.bytes }
+            val count = resources.size - missingSubtitles.size
+            entry.copy(taskGeneration = generation, missingSubtitleCount = missingSubtitles.size,
+                downloadedBytes = available, totalBytes = available, completedFiles = count, totalFiles = count)
+        }
 
         fun matches(expected: AnimeDownloadEntry?) = expected == null ||
             entry.id == expected.id && generation == expected.taskGeneration && entry.status == expected.status
@@ -210,15 +219,20 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                     currentCoroutineContext().ensureActive()
                     try {
                         val manifest = StorageFile(folder, "manifest.json")
-                        val saved = decode(readAnimeManifest(manifest, MAX_MANIFEST_BYTES, "postAction", POST_ACTION_BYTES) {
-                            StorageAtomicFile(manifest).openRead().use { it.bufferedReader().readText() }
-                        })
+                        // AtomicFile can restore a legacy backup on open. Apply the size cap
+                        // to that exact file, even if the interrupted write left no base file.
+                        val saved = StorageAtomicFile(manifest).openRead().use { input ->
+                            decode(readAnimeManifest(manifest, MAX_MANIFEST_BYTES, "postAction", POST_ACTION_BYTES) {
+                                input.bufferedReader().readText()
+                            })
+                        }
                         require(saved.entry.id == folder.name)
                         if (saved.removed) {
                             if (folder.deleteRecursively()) runCatching { deleteSecret(this@AnimeDownloadStore.context, secretKey(saved.entry.id)) }
                             return@forEach
                         }
-                        val valid = saved.entry.status == AnimeDownloadStatus.COMPLETED && filesValid(saved)
+                        val checked = if (saved.entry.status == AnimeDownloadStatus.COMPLETED) saved.checkedFiles() else null
+                        val valid = checked != null
                         // Only online resumption is retired. Keep the original manifest, any
                         // partial bytes and ordinary validated local playback unchanged.
                         val retired = isRetiredAnimeSource(saved.entry.sourceId)
@@ -245,7 +259,7 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                         val original = if (!valid && saved.entry.status == AnimeDownloadStatus.COMPLETED)
                             saved.entry.copy(completedGeneration = saved.generation) else null
                         synchronized(lock) {
-                            records[entry.id] = saved.copy(entry = entry, desired = pending, originalForCheck = original)
+                            records[entry.id] = (checked ?: saved).copy(entry = entry, desired = pending, originalForCheck = original)
                         }
                     } catch (cancel: CancellationException) { throw cancel }
                     catch (_: Exception) { unreadable = true }
@@ -282,26 +296,35 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         sourceName: String = asset.sourceId, postAction: AnimeDownloadPostAction? = null): String =
         enqueueWithReceipt(subject, episode, asset, sourceName, postAction).id
 
+    private fun downloadId(subject: AnimeSubject, episode: AnimeEpisode, asset: AnimePlaybackAsset): String =
+        animeDigest(listOf(subject.id, episode.id, asset.sourceEpisodeId, asset.playbackIdentity())
+            .joinToString("") { "${it.length}:$it" })
+
     internal suspend fun enqueueWithReceipt(subject: AnimeSubject, episode: AnimeEpisode, asset: AnimePlaybackAsset,
         sourceName: String = asset.sourceId, postAction: AnimeDownloadPostAction? = null): AnimeDownloadEnqueueResult = withContext(Dispatchers.IO) {
         check(!isRetiredAnimeSource(asset.sourceId)) { RETIRED_SOURCE_DOWNLOAD }
         ready.await()
-        require(episode.subjectId == subject.id && asset.episodeId == episode.id) { "下载内容与当前番剧或剧集不匹配" }
+        require(episode.subjectId == subject.id && asset.episodeId == episode.id &&
+            (asset.subjectId.isBlank() || asset.subjectId == subject.id)) { "下载内容与当前番剧或剧集不匹配" }
         require(episode.id.isNotBlank() && episode.number.isFinite() && asset.sourceId.isNotBlank()) { "离线任务缺少有效身份" }
         AnimeDocumentCodec.subject(AnimeDocumentCodec.subject(subject))
+        AnimeDocumentCodec.validateDetail(AnimeDetail(subject, listOf(episode)))
         checkAnimeDownloadInput(asset, ::requireSupportedFormat)
-        val id = animeDigest(listOf(subject.id, episode.id, asset.sourceEpisodeId, asset.playbackIdentity())
-            .joinToString("") { "${it.length}:$it" })
+        val id = downloadId(subject, episode, asset)
         synchronized(lock) {
             val previous = records[id]
             check(previous?.removed != true) { "这份离线内容正在释放，稍后再下载" }
-            if (previous != null && (previous.entry.status == AnimeDownloadStatus.COMPLETED ||
-                    previous.originalForCheck != null) && filesValid(previous)) {
-                if (previous.originalForCheck != null) {
-                    records[id] = previous.copy(entry = previous.originalForCheck, originalForCheck = null)
+            check(previous == null || previous.entry.represents(episode)) {
+                "同一资源的集数或类型已变化，请先核对原下载。"
+            }
+            val existing = previous?.takeIf { it.entry.status == AnimeDownloadStatus.COMPLETED ||
+                it.originalForCheck != null }?.checkedFiles(inspectVideo = true)
+            if (existing != null) {
+                if (existing !== previous) {
+                    records[id] = existing
                     publish()
                 }
-                return@synchronized AnimeDownloadEnqueueResult.AlreadySaved(id, previous.generation)
+                return@synchronized AnimeDownloadEnqueueResult.AlreadySaved(id, existing.generation)
             }
             check(!inUse(id)) { "这集仍在播放或处理，请退出后再替换离线文件" }
             val folder = directory(id)
@@ -335,17 +358,38 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
 
     internal fun pause(id: String, expected: AnimeDownloadEntry?) = action {
         synchronized(lock) {
-            val old = records[id]?.takeUnless { it.removed || it.entry.status == AnimeDownloadStatus.COMPLETED ||
-                it.originalForCheck != null } ?: return@synchronized
-            // Queue admission can promote a waiting episode before the pause reaches us.
-            // It is still the same writer, but a failure or a new attempt must stay untouched.
-            if (expected != null && (expected.id != id || old.generation != expected.taskGeneration ||
-                    expected.status !in PENDING_STATUSES || old.entry.status !in PENDING_STATUSES)) return@synchronized
-            val next = old.copy(generation = randomUuid(), desired = false,
-                entry = old.entry.copy(status = AnimeDownloadStatus.PAUSED, error = null, updatedAt = wallTimeMillis()))
-            save(next); records[id] = next
-            activeDownloads[id]?.job?.cancel()
-            publish()
+            if (pauseLocked(id, expected)) publish()
+        }
+    }
+
+    private fun pauseLocked(id: String, expected: AnimeDownloadEntry?): Boolean {
+        val old = records[id]?.takeIf { !it.removed && it.entry.status in PENDING_STATUSES } ?: return false
+        // Queue admission can promote a waiting episode before the pause reaches us.
+        // It is still the same writer, but a failure or a new attempt must stay untouched.
+        if (expected != null && (expected.id != id || old.generation != expected.taskGeneration ||
+                expected.status !in PENDING_STATUSES)) return false
+        val next = old.copy(generation = randomUuid(), desired = false,
+            entry = old.entry.copy(status = AnimeDownloadStatus.PAUSED, error = null, updatedAt = wallTimeMillis()))
+        save(next); records[id] = next
+        activeDownloads[id]?.job?.cancel()
+        return true
+    }
+
+    internal fun pauseShown(rows: List<AnimeDownloadEntry>) = action {
+        var paused = 0
+        var failures = 0
+        for (row in rows) {
+            try {
+                if (synchronized(lock) { pauseLocked(row.id, row) }) paused++
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { failures++ }
+        }
+        synchronized(lock) {
+            val skipped = rows.size - paused - failures
+            if (failures == 0 && skipped == 0) publish()
+            else publish(listOfNotNull("已暂停 $paused 集",
+                "$failures 集未能保存暂停状态".takeIf { failures > 0 },
+                "$skipped 集已变化，跳过".takeIf { skipped > 0 }).joinToString(" · "))
         }
     }
 
@@ -390,8 +434,8 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             ?: return false
         if (!old.matches(expected) || expected != null && old.entry.status != AnimeDownloadStatus.PAUSED &&
             old.entry.status != AnimeDownloadStatus.FAILED) return false
-        if (old.originalForCheck != null && filesValid(old)) {
-            records[id] = old.copy(entry = old.originalForCheck, originalForCheck = null)
+        if (old.originalForCheck != null) old.checkedFiles(inspectVideo = true)?.let { restored ->
+            records[id] = restored
             publish("已重新找到本集离线文件，可直接播放。")
             return false
         }
@@ -531,10 +575,11 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         synchronized(lock) {
             val active = records[id]?.takeUnless { it.removed }
             active.checkPreparationOwner(preparation)
-            val record = checkNotNull(active) { "这份离线内容已删除" }
-            check(record.entry.status == AnimeDownloadStatus.COMPLETED && validateForPlayback(record)) {
-                if (isRetiredAnimeSource(record.entry.sourceId)) RETIRED_SOURCE_DOWNLOAD
-                else "离线文件尚未完成或已损坏，请继续下载"
+            checkNotNull(active) { "这份离线内容已删除" }
+            val record = checkNotNull(active.takeIf { it.entry.status == AnimeDownloadStatus.COMPLETED }
+                ?.let(::validateForPlayback)) {
+                if (isRetiredAnimeSource(active.entry.sourceId)) RETIRED_SOURCE_DOWNLOAD
+                else "离线文件尚未完成或校验异常，请在下载任务中检查文件或继续下载"
             }
             val row = record.entry
             val media = record.resources.single { it.name == record.entryName }
@@ -548,15 +593,17 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 completedDownloadGeneration = record.generation,
                 downloadRecipeReceipt = (row.postAction as? AnimeDownloadPostAction.Enhance)?.receipt) {
                 synchronized(lock) {
-                    val current = records[id]
-                    current.checkPreparationOwner(preparation)
-                    check(current != null && !current.removed && current.generation == record.generation &&
-                        current.entry.status == AnimeDownloadStatus.COMPLETED && validateForPlayback(current)) {
+                    val latest = records[id]
+                    latest.checkPreparationOwner(preparation)
+                    val current = checkNotNull(latest?.takeIf { !it.removed && it.generation == record.generation &&
+                        it.entry.status == AnimeDownloadStatus.COMPLETED }?.let(::validateForPlayback)) {
                         "离线内容已变化或删除，请重新打开"
                     }
                     readers[id] = (readers[id] ?: 0) + 1
                     if (readers[id] == 1) readerIds.value = readers.keys.toSet()
-                    AnimeLocalMediaLease(checkNotNull(current.entryName), current.resources.associate { resource ->
+                    val resources = if (current.missingSubtitles.isEmpty()) current.resources
+                        else current.resources.filterNot { it.name in current.missingSubtitles }
+                    AnimeLocalMediaLease(checkNotNull(current.entryName), resources.associate { resource ->
                         resource.name to AnimeLocalResource(StorageFile(directory(id), resource.name), resource.mimeType,
                             resource.bytes, label = resource.label)
                     }) {
@@ -614,8 +661,8 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             val action = current.entry.postAction as? AnimeDownloadPostAction.Enhance ?: return@synchronized false
             if (action.receipt != receipt) return@synchronized false
             action.outcome?.let { return@synchronized it == outcome }
-            if (!filesValid(current)) return@synchronized false
-            val next = current.copy(entry = current.entry.copy(postAction = action.copy(outcome = outcome)))
+            val verified = current.checkedFiles() ?: return@synchronized false
+            val next = verified.copy(entry = verified.entry.copy(postAction = action.copy(outcome = outcome)))
             save(next); records[id] = next; publish()
             true
         }
@@ -820,6 +867,10 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             guard()
             val encoded = readSecret(context, secretKey(id)) ?: error("下载凭据已失效，请重新解析同一来源的这集后下载")
             val stored = decodeAsset(JSONObject(encoded))
+            check(stored.episodeId == initial.entry.episode.id &&
+                downloadId(initial.entry.subject, initial.entry.episode, stored) == id) {
+                "下载记录与原番剧或剧集不一致，请重新选择下载。"
+            }
             // Reacquire the account at execution time. A queued task cannot outlive a revoked grant.
             suspend fun reacquire(): AnimePlaybackAsset {
                 val quarkFile = stored.driveFile
@@ -888,26 +939,36 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 val account = asset.driveFile?.accountId
                 if (account != null && asset.driveSubtitles.isNotEmpty()) {
                     val provider = drive?.provider(account)
+                    var remaining = SUBTITLE_BUDGET_MS
                     asset.driveSubtitles.forEachIndexed { index, file ->
-                        if (provider == null || file.accountId != account || !file.isSubtitle) return@forEachIndexed
+                        if (remaining <= 0L || provider == null || file.accountId != account || !file.isSubtitle)
+                            return@forEachIndexed
                         guard()
                         try {
                             val savedTrack = mediaTransfer {
-                                // Only a provider's optional ticket may time out independently.
-                                // Task cancellation, pause and grant checks remain authoritative.
-                                val ticket = try {
-                                    withTimeoutOrNull(8_000L) { provider.subtitle(file) }
-                                } catch (cancel: CancellationException) {
-                                    currentCoroutineContext().ensureActive()
-                                    null
+                                // Only count time spent on optional tracks. Waiting for a shared
+                                // transfer slot is independent of the provider's response time.
+                                val started = monotonicTimeMillis()
+                                try {
+                                    withTimeoutOrNull(minOf(remaining, SUBTITLE_TRACK_MS)) track@{
+                                        val ticket = withTimeoutOrNull(8_000L) { provider.subtitle(file) }
+                                            ?: return@track null
+                                        if (!ticket.file.isSubtitle || ticket.file.key != file.key ||
+                                            checkedAnimeDownloadUrl(ticket.url) == checkedAnimeDownloadUrl(asset.url))
+                                            return@track null
+                                        saveDriveSubtitle(ticket, index + 1, transport, folder, ::guard)
+                                    }
+                                } finally {
+                                    remaining -= (monotonicTimeMillis() - started).coerceAtLeast(0L)
                                 }
-                                if (ticket == null || !ticket.file.isSubtitle || ticket.file.key != file.key)
-                                    return@mediaTransfer null
-                                saveDriveSubtitle(ticket, index + 1, transport, folder, ::guard)
                             }
                             if (savedTrack != null) subtitles += savedTrack
-                        } catch (cancel: CancellationException) { throw cancel }
-                        catch (_: Exception) { /* Keep the complete video and report missing tracks below. */ }
+                        } catch (_: Exception) {
+                            // A provider can cancel its own request. Never absorb a user pause,
+                            // shutdown, transfer replacement, grant change or playback deferral.
+                            currentCoroutineContext().ensureActive()
+                            guard()
+                        }
                     }
                 }
                 saved = resources + subtitles
@@ -1003,16 +1064,15 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 requireSupportedFormat(saved.single { it.name == entryName }.mimeType)
                 val old = records.getValue(id)
                 val bytes = saved.sumOf { it.bytes }
+                val missingTracks = asset.driveSubtitles.size - saved.count { it.label != null }
                 val complete = old.copy(desired = false, entryName = entryName, resources = saved,
                     entry = old.entry.copy(status = AnimeDownloadStatus.COMPLETED, downloadedBytes = bytes,
                         totalBytes = bytes, completedFiles = saved.size, totalFiles = saved.size,
                         completedGeneration = generation,
-                        error = "部分外挂字幕未能保存，视频可离线播放".takeIf {
-                            asset.driveSubtitles.size > saved.count { it.label != null }
-                        },
+                        error = "$missingTracks 条外挂字幕未能保存，视频可离线播放".takeIf { missingTracks > 0 },
                         updatedAt = wallTimeMillis()))
-                check(filesValid(complete)) { "离线文件尚未完整保存" }
-                save(complete); records[id] = complete; publish()
+                val verified = checkNotNull(complete.checkedFiles()) { "离线文件尚未完整保存" }
+                save(verified); records[id] = verified; publish()
             }
         } catch (cancel: CancellationException) {
             withContext(NonCancellable + Dispatchers.IO) { synchronized(lock) {
@@ -1071,34 +1131,52 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         }
     }
 
-    /** One stat per resource, including every HLS child and saved subtitle. */
-    private fun filesValid(record: Record, checking: Job? = null): Boolean {
-        val entry = record.entryName ?: return false
-        val folder = directory(record.entry.id)
-        val seen = HashSet<String>(record.resources.size)
-        for (resource in record.resources) {
+    /** Startup only stats files. On demand, also check the progressive video header
+     * against the transfer receipt without scanning the full video or every HLS segment. */
+    private fun Record.checkedFiles(checking: Job? = null, inspectVideo: Boolean = false): Record? {
+        val primary = entryName ?: return null
+        if (primary != "media.bin" && primary != "media.m3u8") return null
+        val folder = directory(entry.id)
+        val seen = HashSet<String>(resources.size)
+        val missing = mutableSetOf<String>()
+        for (resource in resources) {
             checking?.ensureActive()
-            if (resource.bytes <= 0 || !resource.name.matches(FILE_NAME) || !seen.add(resource.name)) return false
+            if (resource.bytes <= 0 || !resource.name.matches(FILE_NAME) || !seen.add(resource.name)) return null
             val file = StorageFile(folder, resource.name)
-            val metadata = FileSystem.SYSTEM.metadataOrNull(file.nativePath) ?: return false
-            if (!metadata.isRegularFile || metadata.size != resource.bytes) return false
+            val metadata = try { FileSystem.SYSTEM.metadataOrNull(file.nativePath) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { null }
+            if (metadata == null || !metadata.isRegularFile || metadata.symlinkTarget != null || metadata.size != resource.bytes) {
+                // The name whitelist above only permits subtitleNNN.{srt,ass,ssa,vtt}.
+                // A label alone must never make a damaged video, HLS part or playlist optional.
+                if (entry.sourceId != CLOUD_SOURCE || primary != "media.bin" ||
+                    !resource.name.startsWith("subtitle") || resource.label.isNullOrBlank()) return null
+                missing += resource.name
+            } else if (inspectVideo && resource.name == "media.bin" && !matchesAnimeVideo(file, resource.mimeType)) {
+                return null
+            }
         }
-        return entry in seen
+        if (primary !in seen) return null
+        if (originalForCheck == null && missing == missingSubtitles) return this
+        return copy(entry = originalForCheck ?: entry, originalForCheck = null, missingSubtitles = missing)
     }
 
     private fun Record.unavailable(): Record = copy(originalForCheck = entry, desired = false,
+        missingSubtitles = emptySet(),
         entry = entry.copy(status = AnimeDownloadStatus.FAILED, completedGeneration = null,
             postAction = entry.postAction.retainedForOriginalRetry(previouslyCompleted = true),
             error = if (isRetiredAnimeSource(entry.sourceId)) RETIRED_SOURCE_DOWNLOAD
-                else "离线文件缺失或大小改变，接回存储后可重新检查，或重试下载。"))
+                else "离线文件缺失或校验异常，接回存储后可重新检查，或重试下载。"))
 
     // Called under the writer lock. A stale green row should not keep offering a dead
     // Play action after an external file removal, even when no explicit check was run.
-    private fun validateForPlayback(record: Record): Boolean {
-        if (filesValid(record)) return true
-        records[record.entry.id] = record.unavailable()
-        publish()
-        return false
+    private fun validateForPlayback(record: Record): Record? {
+        val verified = record.checkedFiles(inspectVideo = true)
+        if (verified !== record) {
+            records[record.entry.id] = verified ?: record.unavailable()
+            publish()
+        }
+        return verified
     }
 
     /** Check only the captured selection, with no network, secret access or file changes.
@@ -1113,22 +1191,24 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 records[shown.id]?.takeIf { !it.removed && it.matches(shown) &&
                     (it.entry.status == AnimeDownloadStatus.COMPLETED || it.originalForCheck != null) }
             } ?: return@mapNotNull null
-            snapshot to filesValid(snapshot, job)
+            snapshot to snapshot.checkedFiles(job, inspectVideo = true)
         }
         synchronized(lock) {
             job?.ensureActive()
             var intact = 0
+            var missingTracks = 0
             var unavailable = 0
             var restored = 0
             var changed = false
-            for ((record, valid) in inspected) {
+            for ((record, verified) in inspected) {
                 val id = record.entry.id
                 if (records[id] !== record) continue
-                if (valid) {
-                    intact++
-                    if (record.originalForCheck != null) {
-                        records[id] = record.copy(entry = record.originalForCheck, originalForCheck = null)
-                        restored++
+                if (verified != null) {
+                    if (verified.missingSubtitles.isEmpty()) intact++ else missingTracks++
+                    if (verified !== record) {
+                        records[id] = verified
+                        if (record.originalForCheck != null ||
+                            record.missingSubtitles.isNotEmpty() && verified.missingSubtitles.isEmpty()) restored++
                         changed = true
                     }
                 } else {
@@ -1140,9 +1220,10 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 }
             }
             if (changed) publish()
-            val skipped = rows.size - intact - unavailable
-            listOfNotNull("$intact 集文件齐全、大小相符",
-                "其中恢复 $restored 集".takeIf { restored > 0 },
+            val skipped = rows.size - intact - missingTracks - unavailable
+            listOfNotNull("$intact 集已存文件大小相符".takeIf { intact > 0 },
+                "$missingTracks 集缺少外挂字幕，视频可播放".takeIf { missingTracks > 0 },
+                "恢复 $restored 集".takeIf { restored > 0 },
                 "$unavailable 集异常，见失败列表".takeIf { unavailable > 0 },
                 "$skipped 集已变化，跳过".takeIf { skipped > 0 }).joinToString(" · ")
         }
@@ -1258,6 +1339,8 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         val ID = Regex("[a-f0-9]{64}")
         val FILE_NAME = Regex("(?:subtitle[0-9]{3}\\.(?:srt|ass|ssa|vtt)|media\\.bin|(?:media|video|audio)\\.m3u8|(?:segment|init)-[0-9]+\\.bin)")
         val PENDING_STATUSES = setOf(AnimeDownloadStatus.QUEUED, AnimeDownloadStatus.DOWNLOADING, AnimeDownloadStatus.WAITING)
+        const val SUBTITLE_TRACK_MS = 15_000L
+        const val SUBTITLE_BUDGET_MS = 45_000L
         const val CONCURRENT_EPISODES_KEY = "concurrent_episodes"
         const val HLS_SEGMENTS_KEY = "hls_segments_per_episode"
         const val REMOVAL_IN_USE = "本集仍在播放或处理中，已保留下载。请先关闭播放器或等待处理结束后再移除。"

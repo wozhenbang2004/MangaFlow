@@ -1000,20 +1000,27 @@ internal fun GalgameWorkspace(
         }
     }
 
-    suspend fun registerArchive(online: GalOnlineGame?, prepared: GalPreparedPackage): String {
+    fun sourceAllowed(source: GalSource) = source.name !in hiddenSources &&
+        (source != GalSource.TOUCHGAL || touchGalConfigured && touchGalAccessCurrent(accountRevision))
+
+    suspend fun registerArchive(online: GalOnlineGame?, prepared: GalPreparedPackage): GalGame {
         val folder = prepared.folder
         check(folder.hasGalDeviceLaunchTarget()) {
             if (currentGalDownloadPlatform == GalDownloadPlatform.ANDROID) "此压缩包未找到 Kayo 支持的 Android 游戏入口。"
             else "此压缩包未找到 Windows 启动文件。"
         }
         library.load()
+        if (online != null && !sourceAllowed(online.source)) throw CancellationException("来源已停用")
         val installed = if (online == null) {
             val game = library.newGame(folder.title).withGalFolder(folder)
             library.matchFolder(folder.uri, game.executable) ?: game.also { library.save(it, inserting = true) }
         } else library.registerOnlineFolder(online, folder)
-        notify(if (installed.hasWindowsFolder && installed.executable != null) "《${installed.title}》已入库，点击「开始游戏」即可游玩。"
-            else "《${installed.title}》已解压并加入游戏库。")
-        return installed.id
+        // A dismissed window must not turn a committed registration into an extraction rollback.
+        if (!installed.hidden && (online == null || sourceAllowed(online.source))) runCatching {
+            notify(if (installed.hasWindowsFolder && installed.executable != null) "《${installed.title}》已入库，点击「开始游戏」即可游玩。"
+                else "《${installed.title}》已解压并加入游戏库。")
+        }
+        return installed
     }
 
     // Sorting is independent of typing, the status tabs and the history date range.
@@ -1291,9 +1298,6 @@ internal fun GalgameWorkspace(
         searches.owner === touchGalSessionChanges.value && input.term.trim() == (if (discover) queryText else localTerm) &&
         (!discover || onlineInput.open == searching && (if (onlineInput.open) searchSource else sourceName ?: "all") == rangeName)
 
-    fun sourceAllowed(source: GalSource) = source.name !in hiddenSources &&
-        (source != GalSource.TOUCHGAL || touchGalConfigured && touchGalAccessCurrent(accountRevision))
-
     fun showDiscoveryTool(tool: GalDiscoveryTool) {
         if (!workspaceActive || working || viewName != view.name || !discover || discoveryTool != null ||
             detailHistory.isNotEmpty() || !(stageAvailable || sourcePickerOpen) ||
@@ -1320,21 +1324,23 @@ internal fun GalgameWorkspace(
     }
 
     suspend fun addDownloadedApk(owner: GalOnlineGame?, key: String, file: GalDownloadedFile) {
+        fun stillAllowed() = workspaceActive && reviewAccount === touchGalSessionChanges.value &&
+            (owner == null || sourceAllowed(owner.source)) && library.downloads.gameState(key)?.file == file
         if (currentGalDownloadPlatform != GalDownloadPlatform.ANDROID || galBinaryPlatform(file.fileName) != GalDownloadPlatform.ANDROID ||
-            library.downloads.gameState(key)?.file != file) return
+            !stillAllowed()) return
         library.load()
         val app = readGalApkShortcut(context, file)
-        if (library.downloads.gameState(key)?.file != file) return
+        if (!stillAllowed()) return
         val decision = reviewApp(app)
-        if (library.downloads.gameState(key)?.file != file) return
+        if (!stillAllowed()) return
         currentCoroutineContext().ensureActive()
         withContext(NonCancellable) {
             val game = library.registerAndroidApp(owner, app, decision)
-            save { library.downloads.noteAndroidGame(key, file, game.id) }
+            save { library.downloads.noteAndroidGame(key, file, game) }
         }
         currentCoroutineContext().ensureActive()
         val ready = isGalAppShortcutInstalled(context, app.packageName, app.signingKey, app.versionCode)
-        if (!ready && lifecycle == Lifecycle.State.RESUMED && library.downloads.gameState(key)?.file == file &&
+        if (!ready && lifecycle == Lifecycle.State.RESUMED && stillAllowed() &&
             !openGalInspectedApk(context, app)) notify("已入库。系统暂时无法打开 APK 安装器。")
     }
 
@@ -1593,7 +1599,11 @@ internal fun GalgameWorkspace(
                         state = tabUiState, visitState = visit.state, modifier = routeArrival,
                         onDismiss = { closeDetail(visit) }, onOpen = ::openSourcePage,
                         onRelatedWork = ::openRelatedDetail,
-                        onDownload = { owner, item -> library.downloads.startGame(item, owner) { registerArchive(owner, it) } },
+                        onDownload = { owner, item ->
+                            library.downloads.startGame(item, owner, allowed = { sourceAllowed(owner.source) }) {
+                                registerArchive(owner, it)
+                            }
+                        },
                         onPrepare = { owner, downloadKey, password, destination ->
                             library.downloads.prepare(downloadKey, password, destination) { registerArchive(owner, it) }
                         },
@@ -2133,7 +2143,7 @@ internal fun GalgameWorkspace(
                 website == null && windowsEntryChoice == null && lifecycle.isAtLeast(Lifecycle.State.STARTED) &&
                 (platformKind != PlatformKind.ANDROID || lifecycle == Lifecycle.State.RESUMED) &&
                 touchGalSessionChanges.value === accountRevision
-            GalDownloadQueue(library, onDismiss = ::dismissDownloads,
+            GalDownloadQueue(library, installationChecks, enabledSources, onDismiss = ::dismissDownloads,
                 onViewWork = viewWork@{ work ->
                     if (!ownsQueue()) return@viewWork
                     if (!sourceAllowed(work.source)) {
@@ -2146,18 +2156,30 @@ internal fun GalgameWorkspace(
                         nextDetailSerial++, returnToDownloads = true)
                 },
                 onPlay = { game ->
-                    if (ownsQueue() && !game.hidden && library.items?.contains(game) == true) {
+                    if (ownsQueue() && !game.hidden && game.sourcesAvailable(enabledSources) && library.items?.contains(game) == true) {
                         dismissDownloads()
                         openLocalOrDetail(game, launch = true)
                     }
                 },
                 onEdit = { game ->
-                    if (ownsQueue() && !game.hidden && library.items?.contains(game) == true) editor = GalEditor(game)
+                    if (ownsQueue() && !game.hidden && game.sourcesAvailable(enabledSources) &&
+                        library.items?.contains(game) == true) editor = GalEditor(game)
+                },
+                onRetry = retry@{ owner, asset ->
+                    if (!ownsQueue() || !sourceAllowed(owner.source) || galOffline(context)) return@retry
+                    val state = library.downloads.gameState(asset.key) ?: return@retry
+                    if (state.work != owner || state.authorRetry(asset.key) != asset) return@retry
+                    val work = galDirectCatalog.singleOrNull { it.stageId == owner.stageId && it.pageUrl == owner.pageUrl }
+                        ?.let(::galAuthorGameForDevice) ?: return@retry
+                    library.downloads.startGame(asset, work, allowed = { sourceAllowed(work.source) }) { registerArchive(work, it) }
                 },
                 onPrepare = { owner, key, password, destination ->
-                    library.downloads.prepare(key, password, destination) { registerArchive(owner, it) }
+                    if (ownsQueue() && (owner == null || sourceAllowed(owner.source)))
+                        library.downloads.prepare(key, password, destination) { registerArchive(owner, it) }
                 },
-                onInstallApk = ::addDownloadedApk)
+                onInstallApk = { owner, key, file ->
+                    if (ownsQueue() && (owner == null || sourceAllowed(owner.source))) addDownloadedApk(owner, key, file)
+                })
         }
     }
     website?.let { page ->

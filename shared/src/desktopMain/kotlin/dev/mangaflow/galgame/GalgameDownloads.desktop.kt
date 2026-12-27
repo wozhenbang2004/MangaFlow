@@ -11,6 +11,7 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -25,7 +26,6 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.HexFormat
 
-private const val GalDownloadLimit = 64L * 1024 * 1024 * 1024
 private const val GalDownloadDirectory = "galgame-downloads"
 private val GalRedirects = setOf(301, 302, 303, 307, 308)
 private val GalReservedFilename = Regex("(?i)(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\\$|CONOUT\\$)")
@@ -41,7 +41,8 @@ internal actual suspend fun downloadGalPackage(
     check(galPlatformAvailable && item.platform == GalDownloadPlatform.WINDOWS) { "此安装包不适用于当前平台。" }
     val filename = galWindowsFilename(item.fileName)
     val expected = item.sha256?.also { require(GalExpectedDigest.matches(it)) { "下载来源提供的校验值无效。" } }
-    val digest = expected?.let { MessageDigest.getInstance("SHA-256") }
+    val digest = MessageDigest.getInstance("SHA-256")
+    var completed: GalPackageInfo? = null
     var target = publicPluginUrl(item.url)
     val route = DownloadRoutingStore.get(context).sourceSnapshot("galgame-download")
     val directory = galPackageDirectory(context, create = true)
@@ -83,12 +84,13 @@ internal actual suspend fun downloadGalPackage(
                             "下载来源没有提供原始安装包字节。"
                         }
                         val mime = response.headers["Content-Type"]?.substringBefore(';')?.trim()?.lowercase()
-                        check(mime != "text/html" && mime != "application/xhtml+xml") {
+                        check(mime != "text/html" && mime != "application/xhtml+xml" && mime != "application/json" &&
+                            mime != "application/problem+json") {
                             "下载来源返回了网页，请重新打开作品的官方下载入口。"
                         }
                         val sizeText = response.headers["Content-Length"]
                         val total = sizeText?.toLongOrNull()
-                        check(sizeText == null || total != null && total in 1L..GalDownloadLimit) {
+                        check(sizeText == null || total != null && total in 1L..GAL_PACKAGE_LIMIT) {
                             "文件长度无效或超出 64 GiB 下载上限。"
                         }
                         val space = Files.getFileStore(directory).usableSpace
@@ -105,11 +107,11 @@ internal actual suspend fun downloadGalPackage(
                                 if (count < 0) break
                                 if (count == 0) continue
                                 received += count
-                                check(received <= GalDownloadLimit && (total == null || received <= total)) {
+                                check(received <= GAL_PACKAGE_LIMIT && (total == null || received <= total)) {
                                     "接收到的文件超过声明长度或下载上限。"
                                 }
                                 output.write(buffer, 0, count)
-                                digest?.update(buffer, 0, count)
+                                digest.update(buffer, 0, count)
                                 val now = monotonicTimeMillis()
                                 if (now - reportedAt >= 170L) {
                                     onProgress(received, total)
@@ -119,10 +121,9 @@ internal actual suspend fun downloadGalPackage(
                             stream.closedCause?.let { throw it }
                         }
                         check(received > 0L && (total == null || received == total)) { "下载未接收到完整文件。" }
-                        if (expected != null) {
-                            val actual = HexFormat.of().formatHex(requireNotNull(digest).digest())
-                            check(actual.equals(expected, ignoreCase = true)) { "SHA-256 校验不一致，游戏包已丢弃。" }
-                        }
+                        val actual = HexFormat.of().formatHex(digest.digest())
+                        check(expected == null || actual.equals(expected, ignoreCase = true)) { "SHA-256 校验不一致，游戏包已丢弃。" }
+                        completed = GalPackageInfo(received, actual)
                         onProgress(received, total)
                         null
                     }
@@ -135,18 +136,30 @@ internal actual suspend fun downloadGalPackage(
         }
         currentCoroutineContext().ensureActive()
         check(galPackageDirectory(context, create = false) == directory) { "游戏包下载目录已变化。" }
+        val info = checkNotNull(completed)
+        check(Files.size(temporary) == info.bytes) { "下载文件不完整。" }
         val finished = publishGalPackage(temporary, directory, filename)
-        GalDownloadedFile(location = finished.toUri().toString(), fileName = finished.fileName.toString()).also(onPublished)
+        GalDownloadedFile(finished.toUri().toString(), finished.fileName.toString(),
+            bytes = info.bytes, sha256 = info.sha256, sourceChecked = expected != null).also(onPublished)
     } finally {
         runCatching { Files.deleteIfExists(temporary) }
     }
 }
 
-internal actual suspend fun inspectGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): GalPackageInfo? =
-    withContext(Dispatchers.IO) {
-        val path = readableGalPackage(context, file) ?: return@withContext null
-        runCatching { Files.size(path) }.getOrNull()?.takeIf { it > 0L }?.let { GalPackageInfo(it) }
+internal actual suspend fun inspectGalDownloadedFile(
+    context: PlatformContext, file: GalDownloadedFile, verifyContent: Boolean,
+): GalPackageInfo? = withContext(Dispatchers.IO) {
+    val path = readableGalPackage(context, file) ?: return@withContext null
+    try {
+        val size = Files.size(path).takeIf { it > 0L } ?: return@withContext null
+        if (!verifyContent || file.sha256 == null || file.bytes != null && file.bytes != size) GalPackageInfo(size)
+        else Files.newInputStream(path, NOFOLLOW_LINKS).use { it.galPackageInfo(file.bytes) }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
     }
+}
 
 internal actual fun openGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): Boolean = runCatching {
     if (galBinaryPlatform(file.fileName) != GalDownloadPlatform.WINDOWS ||

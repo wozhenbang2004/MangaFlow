@@ -50,6 +50,8 @@ import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadFailureReason
 import dev.mangaflow.storage.OfflineFileReport
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.enhancement.DownloadedMangaReadChoice
@@ -130,15 +132,22 @@ private fun DownloadReceivingFacts(entry: DownloadEntry, clock: State<Long>) {
     }
 }
 
+internal typealias CheckDownloadedPages = suspend (
+    DownloadEntry, Boolean, suspend (Int, Int) -> Unit,
+) -> OfflineFileReport?
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OfflineFileCheck(
-    task: DownloadEntry, enabled: Boolean, check: suspend (DownloadEntry, Boolean) -> OfflineFileReport?,
+    task: DownloadEntry, enabled: Boolean, check: CheckDownloadedPages,
     onRestoreLocal: ((DownloadEntry) -> Unit)?,
 ) {
     var running by remember { mutableStateOf(false) }
     var offerRepair by remember { mutableStateOf(false) }
     var localDamage by remember { mutableStateOf(false) }
     var markMissing by remember { mutableStateOf(false) }
+    var inspected by remember { mutableIntStateOf(0) }
+    var total by remember { mutableIntStateOf(task.totalPages) }
     var result by remember { mutableStateOf<String?>(null) }
     val colors = MaterialTheme.colorScheme
     LaunchedEffect(running, enabled) {
@@ -149,7 +158,12 @@ private fun OfflineFileCheck(
         }
         result = try {
             offerRepair = false
-            val report = check(task, markMissing)
+            val report = check(task, markMissing) { done, count ->
+                withContext(Dispatchers.Main) {
+                    inspected = done
+                    total = count
+                }
+            }
             localDamage = report != null && report.missing > 0 && task.canRepairLocal
             offerRepair = report != null && report.missing > 0 && !markMissing &&
                 task.status == DownloadStatus.COMPLETED && task.manga.sourceUrl != LOCAL_SOURCE_URL
@@ -157,11 +171,13 @@ private fun OfflineFileCheck(
                 report == null -> "任务已变化，请重新核对"
                 report.pages == 0 -> "尚未取得本话的图片列表"
                 report.missing == 0 && task.canRepairLocal -> "${report.pages} 页均与导入时一致"
-                report.missing == 0 -> "已核对 ${report.pages} 页，文件和图片尺寸均可读取"
+                report.missing == 0 && report.matched == report.pages -> "${report.pages} 页均与下载时一致"
+                report.missing == 0 && report.matched > 0 -> "${report.matched} 页与下载时一致，其余 ${report.pages - report.matched} 页无原始校验值，已检查可读性"
+                report.missing == 0 -> "${report.pages} 页的图片尺寸均可读取。没有原始校验值，无法核对内容是否变化"
                 else -> {
                     val examples = report.examples.joinToString("、")
                     val suffix = if (report.missing > report.examples.size) " 等" else ""
-                    "共 ${report.missing} 页缺失或损坏 · 第 $examples 页$suffix"
+                    "共 ${report.missing} 页缺失、损坏或内容变化 · 第 $examples 页$suffix"
                 }
             }
         } catch (cancel: CancellationException) {
@@ -172,20 +188,26 @@ private fun OfflineFileCheck(
         running = false
     }
     Column(Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MotionTextButton(enabled = enabled, modifier = Modifier.heightIn(min = 48.dp),
                 onClick = {
                     result = null
+                    inspected = 0
                     markMissing = false
                     running = !running
                 }) {
-                if (running) {
+                if (running && inspected == 0) {
                     MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
                     Spacer(Modifier.width(8.dp))
                 }
                 Text(if (running) "取消核对" else if (result == null) "核对离线文件" else "重新核对")
             }
+            if (running && total > 0) Text(mangaNumberText("已核对 $inspected / $total 页"),
+                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
         }
+        if (running && total > 0) ManagementProgressTrack(inspected.toFloat() / total, "核对离线文件进度",
+            colors.primary, Modifier.fillMaxWidth().height(3.dp), interpolateSteps = false)
         result?.let { text ->
             Text(mangaNumberText(text), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
@@ -199,9 +221,10 @@ private fun OfflineFileCheck(
             MotionTextButton(enabled = enabled, modifier = Modifier.heightIn(min = 48.dp), onClick = {
                 result = null
                 markMissing = true
+                inspected = 0
                 running = true
             }) { Text("复核并转到失败栏") }
-            Text("复核后若仍缺页，可在失败栏选择线路重试。已保存的图片会保留。",
+            Text("复核未通过的页面可在失败栏重试。已核对的其他原图会保留。",
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
     }
@@ -235,7 +258,7 @@ internal fun DownloadTaskDetails(
     onResumeEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
     onCancelEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
     onQualitySettings: (() -> Unit)? = null,
-    checkFiles: (suspend (DownloadEntry, Boolean) -> OfflineFileReport?)? = null,
+    checkFiles: CheckDownloadedPages? = null,
     onRestoreLocal: ((DownloadEntry) -> Unit)? = null,
     onClosed: (() -> Unit)? = null,
 ) {

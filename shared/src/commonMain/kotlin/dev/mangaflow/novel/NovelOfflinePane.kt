@@ -41,6 +41,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.experience.ExperiencePolicyStore
+import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
@@ -57,7 +59,26 @@ import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.rememberReadingMatches
 import dev.mangaflow.ui.searchMatchText
 import dev.mangaflow.ui.storageBytes
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+
+private class OfflineInspection(val targets: List<NovelDownload>) {
+    // Only the small progress caption observes this flow. A new check cannot
+    // inherit late scan updates after a filter change, cancellation or exit.
+    val scanned = MutableStateFlow(0)
+}
+
+@Composable
+private fun OfflineInspectionProgress(check: OfflineInspection, inset: Dp) {
+    val scanned by check.scanned.collectAsState()
+    Text("检查正文与插图 · $scanned / ${check.targets.size} 章",
+        Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 6.dp),
+        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+}
 
 private enum class OfflineFilter(val label: String) {
     ALL("全部"), PENDING("未完成"), SAVED("已下载"), PAUSED("暂停"), FAILED("异常"), ACTIVE("进行中");
@@ -119,7 +140,7 @@ private class OfflineReading(
             val key = entry.book.key
             val id = entry.location
             val last = recent[key]
-            val point = last?.takeIf { it.location == id } ?: chapters[id] ?: continue
+            val point = last?.takeIf(entry::matches) ?: chapters[id]?.takeIf(entry::matches) ?: continue
             points[id] = point
             val current = resume[key]?.let(::position)
             if (current == null || point === last || current !== last && point.updatedAt > current.updatedAt) {
@@ -174,6 +195,54 @@ private fun offlineArchiveIndex(
         }
     }
 
+private class OfflineDirectory(
+    val rows: List<NovelDownload>, damaged: Set<NovelDownload>, readable: List<NovelDownload>,
+    positions: Map<NovelBookKey, NovelCheckpoint>, chapters: Lazy<Map<NovelReadingLocation, NovelCheckpoint>>,
+) {
+    val books = offlineArchiveIndex(rows, damaged)
+    val reading = if (readable.isEmpty()) null else OfflineReading(readable, positions, chapters.value)
+}
+
+/** Keep the current list mounted during a normal download (newest first).
+ * Never retain removed/repaired generations, different queries or old cursors. */
+@Composable
+private fun rememberOfflineDirectory(
+    rows: List<NovelDownload>, damaged: Set<NovelDownload>, readable: List<NovelDownload>,
+    positions: Map<NovelBookKey, NovelCheckpoint>, progress: List<NovelCheckpoint>,
+    filter: OfflineFilter, terms: List<String>, active: Boolean,
+): OfflineDirectory? {
+    if (rows.isEmpty()) return null
+    val chapters = remember(progress) { lazy { progress.associateBy { it.location } } }
+    val visible = if (filter == OfflineFilter.FAILED) emptyList() else readable
+    if (rows.size <= 300 && (visible.isEmpty() || progress.size <= 500)) {
+        return remember(rows, damaged, positions, chapters) { OfflineDirectory(rows, damaged, visible, positions, chapters) }
+    }
+    var ready by remember(filter, terms, damaged, positions, chapters) { mutableStateOf<OfflineDirectory?>(null) }
+    LaunchedEffect(active, rows, filter, terms, damaged, positions, chapters) {
+        if (active && ready?.rows != rows) {
+            ready = withContext(Dispatchers.Default) { OfflineDirectory(rows, damaged, visible, positions, chapters) }
+        }
+    }
+    val result = ready ?: return null
+    return remember(rows, result) {
+        val shift = rows.size - result.rows.size
+        result.takeIf { shift >= 0 && result.rows.indices.all { i -> result.rows[i] === rows[i + shift] } }
+    }
+}
+
+// WorkManager may be waiting for connectivity before it even starts the worker.
+// Only this caption observes the passive system signal, never the whole list.
+@Composable
+private fun OfflineQueueCaption(text: String, modifier: Modifier, waiting: Boolean) {
+    val offline = if (waiting) {
+        val policy = ExperiencePolicyStore.get(LocalMangaContext.current)
+        val signal = remember(policy) { policy.usage.map { it.resources.networkAvailable == false }.distinctUntilChanged() }
+        signal.collectAsState(policy.usage.value.resources.networkAvailable == false).value
+    } else false
+    Text(if (offline) "等待联网 · $text" else text, modifier, style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
 // Queue entries keep their original instances for the writer's identity checks on retry.
 private fun offlineWorks(
     jobs: List<NovelDownloadJob>, archives: Map<NovelBookKey, List<OfflineVolume>>,
@@ -205,7 +274,7 @@ internal fun NovelOfflinePane(
     onResume: (NovelCheckpoint) -> Unit,
     onOpenDownload: (NovelDownload, NovelCheckpoint?) -> Unit,
     onRemoveDownload: (NovelOfflineRemoval) -> Unit,
-    onInspectDownloads: suspend (List<NovelDownload>) -> NovelArchiveCheck,
+    onInspectDownloads: NovelArchiveInspector,
     onRepairDownloads: (List<NovelDownload>) -> Unit,
     onChangeDownloads: NovelDownloadAction,
     onRestartDownloads: () -> Unit,
@@ -240,7 +309,7 @@ internal fun NovelOfflinePane(
     }
     val searching = terms.isNotEmpty()
     val hits = if (searching) rememberOfflineHits(queue, available, terms, sourceLabel) else null
-    val pending = searching && (hits == null || filter == OfflineFilter.ALL && imports == null)
+    val searchingNow = searching && (hits == null || filter == OfflineFilter.ALL && imports == null)
     // Apply the search to all statuses before narrowing. Actions use these live
     // job objects, never the records captured by the asynchronous text index.
     val matchingJobs = remember(queue, hits, searching) {
@@ -285,37 +354,38 @@ internal fun NovelOfflinePane(
         else emptyList()
     }
     // Entering a queue-only filter never needs an archive or history index.
-    val matchingArchives = remember(matchingSaved, damaged) { lazy { offlineArchiveIndex(matchingSaved, damaged) } }
-    val archives = if (visibleSaved === matchingSaved) matchingArchives.value
-        else remember(visibleSaved, damaged) { offlineArchiveIndex(visibleSaved, damaged) }
-    val works = remember(jobs, archives) { offlineWorks(jobs, archives) }
-    val chapters = remember(chapterProgress) { lazy { chapterProgress.associateBy { it.location } } }
-    val cursors = remember(readable, positions, chapters) {
-        lazy { OfflineReading(readable, positions, chapters.value) }
+    val directory = rememberOfflineDirectory(visibleSaved, damaged, readable, positions, chapterProgress, filter, terms, active)
+    val pending = searchingNow || visibleSaved.isNotEmpty() && directory == null
+    val works = remember(jobs, directory) { offlineWorks(jobs, directory?.books.orEmpty()) }
+    val reading = directory?.reading
+    val awaitingWorker = remember(jobs) {
+        jobs.any { it.status == NovelDownloadStatus.QUEUED } && jobs.none { it.status == NovelDownloadStatus.DOWNLOADING }
     }
-    val reading = if (visibleSaved.isEmpty() || filter == OfflineFilter.FAILED) null else cursors.value
     val measured = if (filter == OfflineFilter.ALL && !searching) installed else visibleSaved
     val visibleBytes = remember(measured, inventory.chapters) { measured.measuredBytes(inventory.chapters) }
-    var inspection by remember(terms, filter, active) { mutableStateOf<List<NovelDownload>?>(null) }
-    var report by remember(terms, filter) { mutableStateOf<String?>(null) }
+    var inspection by remember(terms, filter, active) { mutableStateOf<OfflineInspection?>(null) }
+    val canChangeFiles = active && !loading && inspection == null && notice != NovelDownloadQueue.QUEUE_UNAVAILABLE
+    var report by remember(terms, filter, active) { mutableStateOf<String?>(null) }
     LaunchedEffect(inspection) {
         val requested = inspection ?: return@LaunchedEffect
-        report = novelResult { onInspectDownloads(requested) }.fold(
+        report = novelResult { onInspectDownloads(requested.targets) { requested.scanned.value = it } }.fold(
             onSuccess = { result ->
                 inventory.refreshChapters()
-                when {
-                    result.checked == 0 -> "所选章节已变化，请重新检查"
-                    result.damaged > 0 -> "已检查 ${result.checked} 章 · ${result.damaged} 章文件异常"
-                    else -> "已检查 ${result.checked} 章，正文和插图未发现异常"
-                }
+                if (result.checked == 0) "所选章节已变化或正在处理，请稍后重新检查"
+                else listOfNotNull(
+                    "已检查 ${result.checked} 章",
+                    if (result.damaged > 0) "${result.damaged} 章文件异常" else "未发现异常",
+                    "${result.partial} 章旧档缺少完整校验值".takeIf { result.partial > 0 },
+                    "已跳过 ${result.skipped} 章正在处理或已变化的记录".takeIf { result.skipped > 0 },
+                ).joinToString(" · ")
             },
-            onFailure = { it.novelMessage("检查失败，请重试") },
+            onFailure = { "未能完成文件检查，请核对存储空间后重试" },
         )
         inspection = null
     }
     LaunchedEffect(report) {
         if (report != null) {
-            delay(4_000)
+            delay(7_000)
             report = null
         }
     }
@@ -335,8 +405,16 @@ internal fun NovelOfflinePane(
             counts = if (pending || loading) emptyList() else counts, enabled = active, unit = "章") {
             if (visibleSaved.isNotEmpty() || inspection != null) {
                 val description = if (inspection == null) "检查当前结果中 ${visibleSaved.size} 章的正文和插图" else "停止检查"
-                val inspect = { inspection = if (inspection == null) visibleSaved else null }
-                val canInspect = active && !pending && !loading
+                val inspect = {
+                    if (inspection == null) {
+                        report = null
+                        inspection = OfflineInspection(visibleSaved)
+                    } else {
+                        inspection = null
+                        report = "已停止检查"
+                    }
+                }
+                val canInspect = active && (inspection != null || !pending && !loading)
                 if (shortLabels) MotionIconButton(inspect, Modifier.size(44.dp), enabled = canInspect, tooltip = description) {
                     Icon(if (inspection == null) Icons.Outlined.CheckCircle else Icons.Outlined.Close, description,
                         Modifier.size(20.dp))
@@ -346,6 +424,7 @@ internal fun NovelOfflinePane(
                 }
             }
         }
+        inspection?.let { OfflineInspectionProgress(it, inset) }
         val status = inventory.error ?: report
         if (status != null) Row(Modifier.fillMaxWidth().padding(horizontal = inset),
             verticalAlignment = Alignment.CenterVertically) {
@@ -360,9 +439,10 @@ internal fun NovelOfflinePane(
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(notice, Modifier.weight(1f).padding(vertical = 6.dp),
                 style = MaterialTheme.typography.bodySmall, color = colors.error)
-            if (notice == NovelDownloadQueue.SCHEDULE_FAILED && queue.any(NovelDownloadJob::isActive)) {
-                MotionTextButton(onClick = onRestartDownloads, enabled = active, contentPadding = PaddingValues(6.dp)) {
-                    Text("重启队列")
+            val reload = notice == NovelDownloadQueue.QUEUE_UNAVAILABLE
+            if (reload || notice == NovelDownloadQueue.SCHEDULE_FAILED && queue.any(NovelDownloadJob::isActive)) {
+                MotionTextButton(onClick = onRestartDownloads, enabled = active && !loading, contentPadding = PaddingValues(6.dp)) {
+                    Text(if (reload) "重新读取" else "重启队列")
                 }
             }
         }
@@ -385,7 +465,8 @@ internal fun NovelOfflinePane(
                 val wide = maxWidth - inset * 2 >= 560.dp * scale
                 val tight = maxWidth - inset * 2 < 285.dp * scale
                 when {
-                    pending -> if (rememberDelayedBusy(true)) QuietLoading("正在查找下载记录") else Unit
+                    pending -> if (rememberDelayedBusy(true)) QuietLoading(
+                        if (searchingNow) "正在查找下载记录" else "正在整理离线目录") else Unit
                     empty && loading -> QuietLoading("正在恢复下载队列")
                     empty && filter == OfflineFilter.ALL && inventory.imports == null && inventory.error == null ->
                         if (rememberDelayedBusy(true)) QuietLoading("正在读取本地导入") else Unit
@@ -405,9 +486,9 @@ internal fun NovelOfflinePane(
                                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     val size = visibleBytes?.takeIf { measured.isNotEmpty() }?.let { " · ${storageBytes(it)}" }.orEmpty()
-                                    Text("${works.size} 部 · ${jobs.size + visibleSaved.size} 章$size", Modifier.weight(1f),
-                                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                                    if (jobs.size > 1) OfflineCommands(jobs, backdrop, active, onChangeDownloads)
+                                    OfflineQueueCaption("${works.size} 部 · ${jobs.size + visibleSaved.size} 章$size",
+                                        Modifier.weight(1f), active && awaitingWorker)
+                                    if (jobs.size > 1) OfflineCommands(jobs, terms, backdrop, active, tight, onChangeDownloads)
                                     if (works.size > 1) {
                                         val label = if (allFolded) "展开全部" else "收起全部"
                                         OfflineAction(if (allFolded) Icons.Outlined.ExpandMore else Icons.Outlined.ExpandLess,
@@ -426,7 +507,8 @@ internal fun NovelOfflinePane(
                                         style = MaterialTheme.typography.bodySmall, color = colors.error)
                                     MotionTextButton(onClick = { onRepairDownloads(repairable) },
                                         modifier = Modifier.semantics { contentDescription = "联网补下匹配的 ${repairable.size} 章" },
-                                        enabled = active && !loading && inspection == null) {
+                                        contentPadding = PaddingValues(horizontal = 6.dp),
+                                        enabled = canChangeFiles) {
                                         Text(if (compact) "联网补下" else "联网补下 ${repairable.size} 章")
                                     }
                                 }
@@ -460,7 +542,7 @@ internal fun NovelOfflinePane(
                                     item(volumeKey, contentType = "volume") {
                                         val size = remember(volume, inventory.chapters) { volume.entries.measuredBytes(inventory.chapters) }
                                         OfflineVolumeHeader(title, volume.entries.size, size, highlight, closed,
-                                            point?.volumeId == volume.id, compact,
+                                            point?.volumeId == volume.id, compact, canChangeFiles,
                                             toggle = { closedVolumes = if (closed) closedVolumes - volumeKey else closedVolumes + volumeKey },
                                             remove = { onRemoveDownload(NovelOfflineRemoval(volume.entries, size, damaged, title,
                                                 filtered = searching || filter != OfflineFilter.ALL)) })
@@ -497,9 +579,9 @@ internal fun NovelOfflinePane(
                                             }
                                             if (brokenFile && !entry.chapter.locked && entry.book.sourceId != "local_novel")
                                                 OfflineAction(Icons.Outlined.Refresh, "联网补下本章", "联网补下${entry.chapter.title}",
-                                                    enabled = active && !loading && inspection == null) { onRepairDownloads(listOf(entry)) }
+                                                    enabled = canChangeFiles) { onRepairDownloads(listOf(entry)) }
                                             OfflineAction(Icons.Outlined.DeleteOutline, "删除离线章节", "删除$title · ${entry.chapter.title}的离线文件",
-                                                enabled = active && !loading) {
+                                                enabled = canChangeFiles) {
                                                 onRemoveDownload(NovelOfflineRemoval(listOf(entry), size, damaged, title))
                                             }
                                         }
@@ -519,7 +601,7 @@ internal fun NovelOfflinePane(
 @Composable
 private fun OfflineVolumeHeader(
     title: String, count: Int, bytes: Long?, highlight: String, closed: Boolean,
-    containsPoint: Boolean, compact: Boolean, toggle: () -> Unit, remove: () -> Unit,
+    containsPoint: Boolean, compact: Boolean, canRemove: Boolean, toggle: () -> Unit, remove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -545,8 +627,8 @@ private fun OfflineVolumeHeader(
         }
         if (count > 1) {
             val label = "清理《$title》中的 $count 章"
-            if (compact) OfflineAction(Icons.Outlined.CleaningServices, "清理 $count 章", label, action = remove)
-            else MotionTextButton(onClick = remove, contentPadding = PaddingValues(horizontal = 8.dp),
+            if (compact) OfflineAction(Icons.Outlined.CleaningServices, "清理 $count 章", label, enabled = canRemove, action = remove)
+            else MotionTextButton(onClick = remove, enabled = canRemove, contentPadding = PaddingValues(horizontal = 8.dp),
                 modifier = Modifier.semantics { contentDescription = label }) {
                 Text("清理 $count 章")
             }
@@ -556,10 +638,11 @@ private fun OfflineVolumeHeader(
 
 @Composable
 private fun OfflineCommands(
-    jobs: List<NovelDownloadJob>, backdrop: HazeState, enabled: Boolean, change: NovelDownloadAction,
+    jobs: List<NovelDownloadJob>, terms: List<String>, backdrop: HazeState, enabled: Boolean, tight: Boolean,
+    change: NovelDownloadAction,
 ) {
     val trigger = remember { FocusRequester() }
-    var captured by remember(enabled) { mutableStateOf<List<NovelDownloadJob>?>(null) }
+    var captured by remember(enabled, terms) { mutableStateOf<List<NovelDownloadJob>?>(null) }
     var restore by remember { mutableStateOf(false) }
     var present by remember { mutableStateOf(false) }
     LaunchedEffect(restore, present) {
@@ -575,18 +658,28 @@ private fun OfflineCommands(
                 .semantics { stateDescription = if (captured == null) "已收起" else "已展开" },
             contentPadding = PaddingValues(horizontal = 6.dp),
         ) {
-            Text("批量")
-            Spacer(Modifier.width(4.dp))
+            if (!tight) {
+                Text("批量")
+                Spacer(Modifier.width(4.dp))
+            }
             Icon(Icons.Outlined.MoreHoriz, "管理当前筛选的下载", Modifier.size(18.dp))
         }
         val targets = captured
-        val actions = remember(targets, change) {
+        var confirming by remember(targets) { mutableStateOf(false) }
+        val actions = remember(targets, change, confirming) {
             // Keep the exact targets even as other chapters finish behind the menu.
             buildList<ActionMenuEntry> {
                 if (targets == null) return@buildList
+                if (confirming) {
+                    add(ActionMenuEntry("保留任务", keepOpen = true) { confirming = false })
+                    add(ActionMenuEntry("确认移除 ${targets.size} 个任务", destructive = true) {
+                        change(NovelDownloadCommand.REMOVE, targets)
+                    })
+                    return@buildList
+                }
                 val running = targets.filter(NovelDownloadJob::isActive)
                 val paused = targets.filter { it.status == NovelDownloadStatus.PAUSED }
-                val failed = targets.filter { it.status == NovelDownloadStatus.FAILED }
+                val failed = targets.filter { it.status == NovelDownloadStatus.FAILED && it.issue != NovelTransferIssue.CONFLICT }
                 if (running.isNotEmpty()) add(ActionMenuEntry("暂停 ${running.size} 章", icon = Icons.Outlined.Pause) {
                     change(NovelDownloadCommand.PAUSE, running)
                 })
@@ -596,6 +689,8 @@ private fun OfflineCommands(
                 if (failed.isNotEmpty()) add(ActionMenuEntry("重试失败的 ${failed.size} 章", icon = Icons.Outlined.Refresh) {
                     change(NovelDownloadCommand.RETRY, failed)
                 })
+                add(ActionMenuEntry("移除任务 · 保留已下载文件", icon = Icons.Outlined.Close,
+                    destructive = true, keepOpen = true) { confirming = true })
             }
         }
         AnchoredActionMenu(visible = targets != null && enabled, actions = actions, backdrop = backdrop,
@@ -618,7 +713,8 @@ private fun OfflineWorkHeader(
         .padding(end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).novelAction("打开作品目录", onBook).padding(10.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (!tight) NovelCover(book, Modifier.size(coverWidth, coverWidth * 1.5f).mangaCoverCard(7.dp, 3.dp), miniature = true)
+            if (!tight) NovelCover(book, Modifier.size(coverWidth, coverWidth * 1.5f).mangaCoverCard(7.dp, 3.dp),
+                miniature = true, cacheOnly = true)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(book.title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold, maxLines = if (wide) 2 else 3, overflow = TextOverflow.Ellipsis)
@@ -650,8 +746,8 @@ private fun OfflineTask(
 ) {
     val colors = MaterialTheme.colorScheme
     val status = when (job.status) {
-        NovelDownloadStatus.QUEUED -> "排队中"
-        NovelDownloadStatus.DOWNLOADING -> "正在下载"
+        NovelDownloadStatus.QUEUED -> job.waiting ?: "排队中"
+        NovelDownloadStatus.DOWNLOADING -> job.stage?.collectAsState()?.value ?: "正在下载"
         NovelDownloadStatus.PAUSED -> "已暂停"
         NovelDownloadStatus.FAILED -> job.error?.takeIf(String::isNotBlank) ?: "下载失败"
     }
@@ -686,12 +782,14 @@ private fun OfflineTask(
                 })
         }
         val subject = listOf(volume, job.chapter.title).filter(String::isNotBlank).joinToString(" · ")
-        if (compact) OfflineAction(when {
-            failed -> Icons.Outlined.Refresh
-            job.isActive -> Icons.Outlined.Pause
-            else -> Icons.Outlined.PlayArrow
-        }, label + "下载", "${label}下载 $subject", action = operate)
-        else MotionTextButton(operate, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(label) }
+        if (job.issue != NovelTransferIssue.CONFLICT) {
+            if (compact) OfflineAction(when {
+                failed -> Icons.Outlined.Refresh
+                job.isActive -> Icons.Outlined.Pause
+                else -> Icons.Outlined.PlayArrow
+            }, label + "下载", "${label}下载 $subject", action = operate)
+            else MotionTextButton(operate, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(label) }
+        }
         val remove = if (failed) "移除失败记录" else "取消下载"
         OfflineAction(if (failed) Icons.Outlined.DeleteOutline else Icons.Outlined.Close, remove, "$remove $subject") {
             change(NovelDownloadCommand.REMOVE, listOf(job))

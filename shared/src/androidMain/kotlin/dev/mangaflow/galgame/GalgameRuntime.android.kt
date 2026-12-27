@@ -38,6 +38,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.openPlatformUrl
+import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -184,6 +185,12 @@ internal actual fun GalRuntimeManagement(
                 Text(if (checking) "正在检查运行环境…" else "重新检查运行环境")
             }
         }
+        if (runtimes.isNotEmpty() && (downloads.restoreFailed || downloads.saveFailed)) {
+            val scope = rememberCoroutineScope()
+            MotionTextButton(onClick = { scope.launch { downloads.retryReceipts() } }) {
+                Text(if (downloads.restoreFailed) "下载记录读取失败 · 重新读取" else "下载记录未保存 · 重试保存")
+            }
+        }
         if (showWebCore) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(GAL_WEB_TITLE, style = MaterialTheme.typography.titleMedium)
@@ -283,7 +290,7 @@ private fun GalRuntimeRow(
                 val verified = verifyAndroidGalRuntimeApk(context, file, digest)
                 if (downloads.states[asset.key] !== expected) return@launch
                 if (!verified) {
-                    downloads.markUnavailable(asset.key, expected, "校验未通过。检查文件后重新安装，或移除记录再下载。")
+                    downloads.markVerificationFailed(asset.key, expected)
                 } else if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
                     !openAndroidGalRuntimeInstaller(context, file, digest)) {
                     onNotice("无法打开系统安装器。")
@@ -344,16 +351,19 @@ private fun GalRuntimeRow(
                     val current = requireNotNull(transfer)
                     val received = current.received
                     val total = current.total?.takeIf { it > 0 }
-                    if (total == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else LinearProgressIndicator(
-                        progress = { (received.toDouble() / total).toFloat().coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(
-                        if (current.phase == GalDownloadPhase.WAITING) "等待下载"
-                        else "已下载 ${received / 1_048_576} MB" + total?.let { " / ${it / 1_048_576} MB" }.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+                    val amount = "已接收 ${galTransferAmount(received)}"
+                    if (current.phase == GalDownloadPhase.WAITING) {
+                        if (!current.cancelling) MotionTextButton(onClick = { downloads.toggleWaiting(asset.key, current) }) {
+                            Text(if (current.held) "已暂停 · 继续排队" else "等待下载 · 暂停排队")
+                        }
+                    } else if (total == null) GalLoadingLine(amount)
+                    else {
+                        LinearProgressIndicator(
+                            progress = { (received.toDouble() / total).toFloat().coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text("$amount / ${galTransferAmount(total)}", style = MaterialTheme.typography.bodySmall)
+                    }
                     MotionTextButton(onClick = { downloads.cancel(asset.key, current) }, enabled = !current.cancelling) {
                         Text(if (current.cancelling) "正在取消…" else "取消下载")
                     }
@@ -369,14 +379,17 @@ private fun GalRuntimeRow(
                     }
                 }
                 GalDownloadPhase.FAILED, null -> {
-                    transfer?.message?.let { Text(it, color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall) }
-                    MotionButton(onClick = {
+                    val offline = rememberGalOffline(context)
+                    if (transfer != null) GalTransferFailure(transfer)
+                    RecoveryHint(active = offline || transfer?.connectionIssue == true)
+                    MotionButton(enabled = downloads.restored && !offline, onClick = {
+                        if (galOffline(context) || downloads.states[asset.key] !== transfer ||
+                            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@MotionButton
                         downloads.start(asset) {
                             downloads.states[asset.key]?.file?.let(::requestInstall)
                         }
                     }) {
-                        Text(if (transfer == null) "下载并安装" else "重新下载")
+                        Text(if (offline) "联网后下载" else if (transfer == null) "下载并安装" else "重新下载并安装")
                     }
                 }
             }

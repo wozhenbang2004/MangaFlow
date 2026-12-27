@@ -2,7 +2,8 @@ package dev.mangaflow.galgame
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.LinearProgressIndicator
@@ -109,6 +110,7 @@ internal expect fun GalWebsiteContent(
     onQuarkLogin: (String) -> Unit = {},
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalWebsitePanel(
     page: GalWebsitePage,
@@ -124,7 +126,7 @@ internal fun GalWebsitePanel(
     var pending by remember(page) { mutableStateOf<GalDirectDownload?>(null) }
     GalPanel(page.title, onDismiss, maximumWidth = 1160.dp, scrollContent = false) {
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 MotionTextButton(onClick = { message = null; backRequest++ }, enabled = canGoBack) { Text("网页后退") }
                 MotionTextButton(onClick = { message = null; reloadRequest++ }) { Text("刷新") }
                 MotionTextButton(onClick = onShowDownloads) { Text("游戏下载") }
@@ -133,11 +135,11 @@ internal fun GalWebsitePanel(
             message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             pending?.let { item ->
                 Text(item.fileName, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MotionButton(onClick = {
                         onDownload(item)
                         pending = null
-                        message = "已加入${item.platform.title}游戏下载。"
+                        message = "请在「游戏下载」中核对${item.platform.title}文件和进度。"
                     }) { Text("下载") }
                     MotionTextButton(onClick = { pending = null }) { Text("取消") }
                 }
@@ -149,7 +151,7 @@ internal fun GalWebsitePanel(
                     val platform = galNamedResourcePlatform(file)
                     val item = if (url == null || platform == null) null else GalDirectDownload(
                         file, url, file, platform,
-                        keyHint = "galgame-web/${url.substringBefore('?').substringBefore('#')}/$file",
+                        keyHint = galWebReceiptKey("galgame-web/${url.substringBefore('#')}/$file"),
                         webSession = session,
                     ).takeIf(GalDirectDownload::isUsable)
                     if (item == null) {

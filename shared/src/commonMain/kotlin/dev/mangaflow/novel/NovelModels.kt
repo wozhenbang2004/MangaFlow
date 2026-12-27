@@ -84,6 +84,10 @@ internal interface NovelSource {
     suspend fun detail(bookId: String): NovelDetail
     suspend fun chapters(bookId: String, volume: NovelVolume): List<NovelChapter> = volume.chapters
     suspend fun read(bookId: String, chapter: NovelChapter): NovelDocument
+    // Most sources only expose a book-relative chapter address. Where the
+    // provider supplies a volume as well, check it before attributing the body.
+    suspend fun readInVolume(bookId: String, volumeId: String, chapter: NovelChapter): NovelDocument =
+        read(bookId, chapter)
 }
 
 internal data class NovelSourceOption(val id: String, val label: String, val available: Boolean)

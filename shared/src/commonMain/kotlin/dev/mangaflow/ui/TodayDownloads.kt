@@ -11,6 +11,7 @@ import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.anime.sources.AnimeSourceRepository
 import dev.mangaflow.galgame.GalDownloadPhase
 import dev.mangaflow.novel.downloadKey
+import dev.mangaflow.novel.sameDownloadEdition
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -80,13 +81,14 @@ private suspend fun animeDownloads(
 }
 
 private fun novelDownloads(model: MangaViewModel, works: List<TodayEntry>): Flow<Int> {
-    val visible = works.mapNotNullTo(mutableSetOf()) { it.novel?.key }
+    val visible = works.mapNotNull { it.novel }.groupBy { it.key }
     val novels = model.services.novels
     return combine(novels.library.state, novels.downloads, novels.downloadLoading) { shelf, pending, loading ->
         if (loading || shelf.readUnavailable) return@combine 0
         // A queued repair can still have an old archive in the library.
         shelf.downloads.count { row ->
-            row.book.key in visible && row.book.sourceId != novels.local.id && row !in shelf.damaged &&
+            visible[row.book.key]?.any { it.sameDownloadEdition(row.book) } == true &&
+                row.book.sourceId != novels.local.id && row !in shelf.damaged &&
                 row.downloadKey !in pending
         }
     }
@@ -109,6 +111,7 @@ private suspend fun gameDownloads(model: MangaViewModel, works: List<TodayEntry>
             val owner = row.installedGameId ?: row.work?.stageId ?: continue
             val game = visible[owner] ?: continue
             if (current[owner] != game) continue
+            if (row.installedGameId != null && row.installedEntry(current) != game) continue
             val work = row.work
             if (work != null && work.source != game.onlineSource && work.source != game.catalogReference?.source) continue
             if (row.installedGameId == null && work?.pageUrl != game.onlinePage) continue

@@ -13,13 +13,16 @@ internal actual suspend fun prepareGalDownloadedArchive(
     file: GalDownloadedFile,
     password: String?,
     destinationUri: String?,
+    onVerified: suspend () -> Unit,
     onProgress: (Long) -> Unit,
 ): GalPreparedPackage {
     var installedRoot: String? = null
     try {
         return withContext(Dispatchers.IO) {
-            val archive = readableGalPackage(context, file) ?: error("下载文件已移动或不可读取。")
+            val archive = readableGalPackage(context, file) ?: throw GalPackageUnavailable()
             val destination = galWindowsInstalls(context, destinationUri)
+            file.verifyArchive(archive)
+            onVerified()
             val folder = unpackGalPackage(archive, file.fileName.substringAfterLast('.').lowercase(), password,
                 destination, onProgress)
             installedRoot = destination.resolve(destination.relativize(folder).getName(0)).toUri().toString()

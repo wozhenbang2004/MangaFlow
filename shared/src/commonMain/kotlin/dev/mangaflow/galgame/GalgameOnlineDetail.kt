@@ -1010,8 +1010,13 @@ private fun GalVersionList(
     @Composable
     fun Actions(label: String, downloadKey: String, password: String?, start: () -> Unit) {
         val state = downloads.gameState(downloadKey)
+        if (state != null && (state.work?.let { it.stageId == game.stageId && it.sameGalWork(game) } != true ||
+            state.installedGameId?.let { id -> id !in recordsById && library.items?.any { it.id == id } == true } == true)) {
+            Text("$label · 关联版本已变化，请在游戏下载中核对。", style = MaterialTheme.typography.bodySmall)
+            return
+        }
         // A receipt can outlive a rebind or a visibility change. It never establishes work identity.
-        val saved = state?.installedGameId?.let(recordsById::get)
+        val saved = state?.installedEntry(recordsById)
         val installed = saved?.takeIf { it.hasGalLaunchTarget() && it.isListedGalEdition(device) }
         val mode = if (installed != null) galEntryMode(installed, library, checks) else null
         val registered = installed?.takeUnless { mode == GalEntryMode.MISSING }
@@ -1019,7 +1024,9 @@ private fun GalVersionList(
         GalFileActions(label, state, registered, mode, onStart = {
             if (ownsPage() && downloads.gameState(downloadKey) === state && !galOffline(context) &&
                 lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) start()
-        }, onCancel = { downloads.cancel(downloadKey, state) },
+        }, onCancel = { downloads.cancel(downloadKey, state) }, onHold = {
+            if (state != null) downloads.toggleWaiting(downloadKey, state)
+        },
             installer = { file -> GalInstallerButton(downloads, downloadKey, file, canInstall, scope) { onApk(downloadKey, file) } },
             recovery = { if (state != null) GalFileRecovery(downloads, downloadKey, state) },
             onBind = onBind, canBind = canBind,
@@ -1212,6 +1219,7 @@ private fun GalFileActions(
     mode: GalEntryMode?,
     onStart: () -> Unit,
     onCancel: () -> Unit,
+    onHold: () -> Unit,
     installer: @Composable (GalDownloadedFile) -> Unit,
     recovery: @Composable () -> Unit,
     onBind: () -> Unit,
@@ -1238,16 +1246,26 @@ private fun GalFileActions(
                 GalTransferRow("$label · 已下载，等待解压", "取消解压", onCancel)
                 return
             }
+            if (current.phase == GalDownloadPhase.WAITING) {
+                Text("$label · " + if (current.held) "已暂停排队" else "排队中", style = MaterialTheme.typography.bodySmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MotionTextButton(onClick = onHold) { Text(if (current.held) "继续排队" else "暂停排队") }
+                    MotionTextButton(onClick = onCancel) { Text("取消下载") }
+                }
+                return
+            }
             if (total != null) ManagementProgressTrack((current.received.toDouble() / total).toFloat().coerceIn(0f, 1f),
                 "$label · 下载进度", MaterialTheme.colorScheme.primary, Modifier.fillMaxWidth().height(3.dp), interpolateSteps = false)
             else GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
-            val status = if (current.phase == GalDownloadPhase.WAITING) "$label · 排队中" else "$label · ${galTransferAmount(current.received)}" +
+            val status = "$label · ${galTransferAmount(current.received)}" +
                 (total?.let { " / ${galTransferAmount(it)}" } ?: "")
             GalTransferRow(status, "取消下载", onCancel)
         }
         GalDownloadPhase.PREPARING -> {
             GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
-            GalTransferRow("$label · 正在解压 · ${galTransferAmount(requireNotNull(state).received)}", "取消解压", onCancel)
+            val current = requireNotNull(state)
+            if (current.verifying) GalTransferRow("$label · 正在核对下载包", "取消检查", onCancel)
+            else GalTransferRow("$label · 正在解压 · ${galTransferAmount(current.received)}", "取消解压", onCancel)
         }
         GalDownloadPhase.READY -> state?.file?.let { file ->
             Text(if (installed == null) "已下载 · ${file.fileName}" else "已入库 · ${installed.title}",

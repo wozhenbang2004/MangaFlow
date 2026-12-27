@@ -4,8 +4,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -63,6 +61,7 @@ private data class SourceConnectionResult(
 private enum class SourceCheckSignal { WAITING, RUNNING, USABLE, FAILED, STOPPED }
 
 /** Explicit, bounded catalogue checks use the same frozen source route as real browsing. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SourceConnectionChecks(
     repository: UnifiedMangaRepository,
@@ -231,8 +230,8 @@ internal fun SourceConnectionChecks(
         val detailsContent: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             if (desktop && shown.size > 1) {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     ManagementResultFilter("全部 ${shown.size}", !failedOnly, active) { failedOnly = false; showAll = false }
                     ManagementResultFilter("失败 $failed", failedOnly, active) { failedOnly = true; showAll = false }
                     if (failed > 0) MotionTextButton(onClick = { start(failures.map { it.source }, replace = false) },

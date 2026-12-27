@@ -1,8 +1,6 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.*
@@ -127,11 +125,8 @@ internal fun NetworkRouteDirectory(repository: UnifiedMangaRepository?, registry
                 if (query.isNotEmpty()) MotionIconButton({ query = "" }, enabled = active, modifier = Modifier.size(40.dp),
                     tooltip = "清除筛选") { Icon(Icons.Outlined.Close, "清除筛选", Modifier.size(16.dp)) }
             }
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                RouteScopeFilter.entries.forEach { option ->
-                    ManagementResultFilter(option.label, option == scopeFilter, active) { scopeFilter = option }
-                }
-            }
+            FittedChoiceTabs(RouteScopeFilter.entries.map { it.label }, scopeFilter.ordinal,
+                { scopeFilter = RouteScopeFilter.entries[it] }, active, Modifier.fillMaxWidth(), height = 38.dp)
         }
         Text("默认线路适用于未单设的来源。锁定后仍可检测和手动改线。", style = MaterialTheme.typography.labelSmall,
             color = colors.onSurfaceVariant)

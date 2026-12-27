@@ -353,7 +353,7 @@ internal fun NovelDetailPane(
     val allowVolumeDownload = onDownloadVolume != null && !offlineDirectory && !chapterLoading && chapterError == null &&
         refreshError == null && !directoryRefreshPending && filter != NovelChapterFilter.SAVED
     fun canDownload(row: NovelChapter) =
-        !row.locked && row.id !in downloaded && row.id !in downloading && row.id !in downloadErrors
+        !row.locked && !row.ambiguous && row.id !in downloaded && row.id !in downloading && row.id !in downloadErrors
     val offerDownload = remember(chapters, downloaded, downloading, downloadErrors, allowVolumeDownload) {
         allowVolumeDownload && chapters.any(::canDownload)
     }
@@ -961,6 +961,7 @@ internal fun NovelDetailPane(
                                     chapter, isDownloaded, isDownloading, error,
                                     number = ordinals[chapter.id] ?: index + 1,
                                     searchTerm = query.trim(), position = chapterPositions[chapter.id],
+                                    edition = book,
                                     modifier = Modifier.sceneArrival(if (index < 8) arrival else null, 4 + index / 3, 9.dp),
                                     recent = checkpoint?.takeIf { it.volumeId == openVolume && it.chapter.id == chapter.id },
                                     landing = when (chapter.id) {
@@ -969,7 +970,9 @@ internal fun NovelDetailPane(
                                         else -> null
                                     },
                                     localEdition = localEdition,
-                                    marks = volumeMarks[chapter.id].orEmpty(), backdrop = backdrop, active = active && records != null,
+                                    marks = volumeMarks[chapter.id].orEmpty().filter {
+                                        it.book.sameDownloadEdition(book) && it.chapter.locator == chapter.locator
+                                    }, backdrop = backdrop, active = active && records != null,
                                     onOpenMark = { mark ->
                                         launchTarget = rowKey(chapter).takeIf { keyboardInput() }
                                         onOpenBookmark(chapter, mark)
@@ -1522,6 +1525,7 @@ private fun NovelChapterRow(
     downloaded: Boolean,
     downloading: Boolean,
     downloadError: String?,
+    edition: NovelBook,
     number: Int,
     searchTerm: String,
     position: NovelCheckpoint?,
@@ -1540,13 +1544,14 @@ private fun NovelChapterRow(
     val interaction = remember { MutableInteractionSource() }
     val readable = !chapter.locked || downloaded
     val transfer = when {
+        chapter.ambiguous && !downloaded -> "同号章节有歧义，暂不能下载"
         downloading -> "下载中"
         downloadError != null && !downloaded -> downloadError
         !readable -> "来源限制此章"
         else -> null
     }
     val current = recent?.takeIf { it.chapter.locator == chapter.locator }
-    val held = position?.takeIf { it.chapter.locator == chapter.locator }
+    val held = position?.takeIf { it.chapter.locator == chapter.locator && it.book.sameDownloadEdition(edition) }
     val isCurrent = current != null
     val separate = held?.takeIf { current != null && !it.sameParagraph(current) }
     val cursor = current ?: held
@@ -1630,6 +1635,7 @@ private fun NovelChapterRow(
                 Icon(Icons.Outlined.Check, "已下载，可离线阅读", Modifier.size(17.dp), tint = colors.primary)
             }
             localEdition -> Unit
+            chapter.ambiguous || downloadError == NOVEL_ARCHIVE_CONFLICT -> Unit
             chapter.locked -> Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                 Icon(Icons.Outlined.Lock, null, Modifier.size(17.dp), tint = DetailSecondary)
             }

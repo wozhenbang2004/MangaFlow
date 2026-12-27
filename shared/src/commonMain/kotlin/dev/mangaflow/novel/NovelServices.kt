@@ -4,6 +4,7 @@ import dev.mangaflow.account.CopyAccountRepository
 import dev.mangaflow.data.CopyAnonymousIdentityStore
 import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.experience.contentCachePreferences
+import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.wallTimeMillis
@@ -47,8 +48,15 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     private val registered = (online + local).associateBy(NovelSource::id)
     val library = NovelLibraryStore.get(context)
     private val followChecks = NovelFollowChecks(this, scope)
-    private val downloadQueue = NovelDownloadQueue(context, scope, library) { book, chapter, volume ->
-        read(book, chapter, volume)
+    private val downloadQueue = NovelDownloadQueue(context, scope, library, version = { id ->
+        // A restored WorkManager job may run before the first UI composition.
+        DownloadRoutingStore.get(context)
+        NovelSourceVersion(DownloadRoutingStore.sourceRevision(novelRouteId(id)),
+            if (id == "wenku8") websiteAccounts.wenku8State.value.generation else 0L)
+    }) { book, chapter, volume ->
+        // Queue recovery has already verified the exact archive (including images).
+        // A damaged copy must not be served to its own replacement.
+        readFromSource(book, chapter, volume)
     }
     val downloads = downloadQueue.entries
     val downloadLoading = downloadQueue.loading
@@ -219,13 +227,15 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     }
 
     suspend fun read(book: NovelBook, chapter: NovelChapter, volumeId: String): NovelDocument =
-        library.downloaded(NovelChapterKey(book.key, volumeId, chapter.id), readingLocator = chapter.locator)
-            ?: withContext(Dispatchers.IO) {
-                if (chapter.locked) throw NovelAccessException("这章需要在来源完成授权后阅读。")
-                source(book.sourceId).read(book.id, chapter).also {
-                    require(it.blocks.isNotEmpty()) { "来源未返回可读正文。" }
-                }
-            }
+        library.downloaded(NovelChapterKey(book.key, volumeId, chapter.id), readingLocator = chapter.locator, readingBook = book)
+            ?: withContext(Dispatchers.IO) { readFromSource(book, chapter, volumeId) }
+
+    private suspend fun readFromSource(book: NovelBook, chapter: NovelChapter, volumeId: String): NovelDocument {
+        if (chapter.locked) throw NovelAccessException("这章需要在来源完成授权后阅读。")
+        return source(book.sourceId).readInVolume(book.id, volumeId, chapter).also {
+            require(it.blocks.isNotEmpty()) { "来源未返回可读正文。" }
+        }
+    }
 
     fun saveProgress(
         session: NovelReadingSession, book: NovelBook, volumeId: String, chapter: NovelChapter,

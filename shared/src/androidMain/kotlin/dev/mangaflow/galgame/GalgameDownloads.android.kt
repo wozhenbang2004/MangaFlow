@@ -11,6 +11,7 @@ import androidx.core.content.FileProvider
 import dev.mangaflow.data.plugins.JvmScriptNetwork
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.randomUuid
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -130,6 +131,12 @@ private suspend fun receiveGamePackage(
                         ?: error("游戏下载返回了无效的跳转地址。")
                 } else {
                     check(response.code == 200) { "游戏下载失败，服务器状态为 ${response.code}。" }
+                    check(response.header("Content-Range") == null) { "下载来源返回了不完整的文件。" }
+                    response.header("Content-Length")?.let {
+                        check(it.toLongOrNull()?.let { size -> size in 1L..GAL_PACKAGE_LIMIT } == true) {
+                            "文件长度无效或超出 64 GiB 下载上限。"
+                        }
+                    }
                     val body = requireNotNull(response.body) { "服务器未返回游戏包。" }
                     val contentType = body.contentType()
                     val encoding = response.header("Content-Encoding")
@@ -171,14 +178,15 @@ private suspend fun saveToAndroidDownloads(
     var published = false
     try {
         val stream = resolver.openOutputStream(uri, "w") ?: error("无法写入系统下载目录。")
-        stream.buffered().use { copyAndCheckGamePackage(body, it, expectedHash, onProgress) }
+        val info = stream.buffered().use { copyAndCheckGamePackage(body, it, expectedHash, onProgress) }
         val actualName = resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
             ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: name
         currentCoroutineContext().ensureActive()
         check(resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
             null, null) == 1) { "系统未能发布已下载的游戏包。" }
         published = true
-        return GalDownloadedFile(uri.toString(), actualName)
+        return GalDownloadedFile(uri.toString(), actualName, bytes = info.bytes, sha256 = info.sha256,
+            sourceChecked = expectedHash != null)
     } finally {
         if (!published) runCatching { resolver.delete(uri, null, null) }
     }
@@ -201,12 +209,14 @@ private suspend fun saveToPrivateDownloads(
     try {
         val staging = File.createTempFile(".game-", ".part", directory)
         part = staging
-        staging.outputStream().buffered().use { copyAndCheckGamePackage(body, it, expectedHash, onProgress) }
+        val info = staging.outputStream().buffered().use { copyAndCheckGamePackage(body, it, expectedHash, onProgress) }
+        check(staging.length() == info.bytes) { "游戏包下载不完整，请重试。" }
         currentCoroutineContext().ensureActive()
         check(staging.renameTo(saved)) { "无法保存已下载的游戏包。" }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", saved)
         complete = true
-        return GalDownloadedFile(uri.toString(), name)
+        return GalDownloadedFile(uri.toString(), name, bytes = info.bytes, sha256 = info.sha256,
+            sourceChecked = expectedHash != null)
     } finally {
         if (!complete) {
             part?.delete()
@@ -221,9 +231,9 @@ private suspend fun copyAndCheckGamePackage(
     output: OutputStream,
     expectedHash: String?,
     onProgress: suspend (Long, Long?) -> Unit,
-) {
+): GalPackageInfo {
     val total = body.contentLength().takeIf { it > 0 }
-    val digest = expectedHash?.let { MessageDigest.getInstance("SHA-256") }
+    val digest = MessageDigest.getInstance("SHA-256")
     var received = 0L
     var lastReport = SystemClock.elapsedRealtime()
     onProgress(0L, total)
@@ -233,9 +243,12 @@ private suspend fun copyAndCheckGamePackage(
             currentCoroutineContext().ensureActive()
             val count = input.read(buffer)
             if (count < 0) break
-            output.write(buffer, 0, count)
-            digest?.update(buffer, 0, count)
             received += count
+            check(received <= GAL_PACKAGE_LIMIT && (total == null || received <= total)) {
+                "文件长度无效或超出 64 GiB 下载上限。"
+            }
+            output.write(buffer, 0, count)
+            digest.update(buffer, 0, count)
             val now = SystemClock.elapsedRealtime()
             if (now - lastReport >= 250L) {
                 onProgress(received, total)
@@ -244,24 +257,30 @@ private suspend fun copyAndCheckGamePackage(
         }
     }
     check(received > 0 && (total == null || received == total)) { "游戏包下载不完整，请重试。" }
-    if (digest != null) {
-        val actual = digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        check(actual.equals(expectedHash, ignoreCase = true)) { "游戏包 SHA-256 不匹配，文件已丢弃。" }
-    }
+    val actual = digest.digest().galCloudHex()
+    check(expectedHash == null || actual.equals(expectedHash, ignoreCase = true)) { "游戏包 SHA-256 不匹配，文件已丢弃。" }
     onProgress(received, total ?: received)
+    return GalPackageInfo(received, actual)
 }
 
 internal actual suspend fun inspectGalDownloadedFile(
     context: PlatformContext,
     file: GalDownloadedFile,
+    verifyContent: Boolean,
 ): GalPackageInfo? = withContext(Dispatchers.IO) {
     val uri = storedGameUri(context, file) ?: return@withContext null
-    runCatching {
-        context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { descriptor ->
+    try {
+        val info = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { descriptor ->
             val length = descriptor.length
             if (length == 0L) null else GalPackageInfo(length.takeIf { it > 0L })
-        }
-    }.getOrNull()
+        } ?: return@withContext null
+        if (!verifyContent || file.sha256 == null || file.bytes != null && info.bytes != null && file.bytes != info.bytes) info
+        else context.contentResolver.openInputStream(uri)?.use { it.galPackageInfo(file.bytes) }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
 }
 
 internal actual fun openGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): Boolean {
@@ -275,20 +294,10 @@ internal suspend fun verifyAndroidGalRuntimeApk(
     expectedHash: String,
 ): Boolean = withContext(Dispatchers.IO) {
     val uri = approvedDownloadedGalApkUri(context, file) ?: return@withContext false
-    val digest = MessageDigest.getInstance("SHA-256")
     try {
         val stream = context.contentResolver.openInputStream(uri) ?: return@withContext false
-        stream.use { input ->
-            val buffer = ByteArray(128 * 1024)
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val count = input.read(buffer)
-                if (count < 0) break
-                digest.update(buffer, 0, count)
-            }
-        }
-        digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-            .equals(expectedHash, ignoreCase = true)
+        val info = stream.use { it.galPackageInfo(file.bytes) }
+        info?.sha256.equals(expectedHash, ignoreCase = true)
     } catch (_: IOException) {
         false
     } catch (_: SecurityException) {
@@ -304,7 +313,6 @@ internal fun approvedDownloadedGalApkUri(context: PlatformContext, file: GalDown
     if (file.nativeId != null || galBinaryPlatform(name) != GalDownloadPlatform.ANDROID ||
         name.any { it == '/' || it == '\\' || it.isISOControl() }) return null
     val uri = storedGameUri(context, file) ?: return null
-    if (uri.encodedQuery != null || uri.encodedFragment != null) return null
     if (uri.authority == "media") {
         if (Build.VERSION.SDK_INT < 29 || !isPublishedGalMediaApk(context, uri, name)) return null
     } else {
@@ -331,7 +339,7 @@ private fun isPublishedGalMediaApk(context: PlatformContext, uri: Uri, name: Str
 
 internal fun storedGameUri(context: PlatformContext, file: GalDownloadedFile): Uri? {
     val uri = Uri.parse(file.location)
-    if (uri.scheme != "content") return null
+    if (uri.scheme != "content" || uri.encodedQuery != null || uri.encodedFragment != null) return null
     val parts = uri.pathSegments
     return uri.takeIf {
         if (uri.authority == "media") {

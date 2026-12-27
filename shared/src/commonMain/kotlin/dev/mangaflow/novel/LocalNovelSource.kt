@@ -106,7 +106,7 @@ private data class LocalChapterIndex(
     val id: String, val length: Long, val modified: Long, val count: Int, val layout: Int,
 )
 
-private fun StorageFile.localFileSize(): Long? {
+internal fun StorageFile.localFileSize(): Long? {
     val info = FileSystem.SYSTEM.metadataOrNull(nativePath) ?: return null
     check(info.isRegularFile && info.symlinkTarget == null) { "本地小说文件类型异常。" }
     return info.size ?: error("无法读取本地小说文件大小。")
