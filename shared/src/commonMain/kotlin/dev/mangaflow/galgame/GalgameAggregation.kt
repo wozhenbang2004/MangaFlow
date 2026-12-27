@@ -81,6 +81,7 @@ internal data class GalRelatedResults(
     val hint: String? = null,
     val needsAuthorization: Boolean = false,
     val accessDenied: Boolean = false,
+    val connectionIssue: Boolean = false,
 )
 
 // One provider owns the complete operation. Timing out a secondary lookup must leave
@@ -96,6 +97,7 @@ internal suspend fun readRelatedGalSource(
     var error: String? = null
     var needsAuthorization = false
     var accessDenied = false
+    var connectionIssue = false
     try {
         val finished = withTimeoutOrNull(25_000L) {
             if (source in setOf(GalSource.NEXTMOE, GalSource.SHIONLIB) && vndb != null) {
@@ -107,11 +109,15 @@ internal suspend fun readRelatedGalSource(
                             // Distinguish a genuine no-match response from a timeout.
                             listOfNotNull(work)
                         }
-                    }.also { if (it == null) error = "作品编号核对超时，请稍后重试。" }?.singleOrNull()
+                    }.also { if (it == null) {
+                        error = "作品编号核对超时，请稍后重试。"
+                        connectionIssue = true
+                    } }?.singleOrNull()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
                     error = galSourceFailure(failure)
+                    connectionIssue = failure.galConnectionFailure()
                     null
                 }
                 if (exact != null && exact.source == source && galProviderPage(source, exact.pageUrl) != null &&
@@ -126,6 +132,7 @@ internal suspend fun readRelatedGalSource(
                     error = result.error
                     needsAuthorization = result.needsAuthorization
                     accessDenied = result.accessDenied
+                    connectionIssue = result.connectionIssue
                     // Do not immediately repeat a failed or rate-limited request with another alias.
                     break
                 }
@@ -151,18 +158,23 @@ internal suspend fun readRelatedGalSource(
             }
             true
         }
-        if (finished == null) error = "跨站核对超时，请稍后重试。"
+        if (finished == null) {
+            error = "跨站核对超时，请稍后重试。"
+            connectionIssue = true
+        }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
         error = galSourceFailure(failure)
+        connectionIssue = failure.galConnectionFailure()
     }
     val (confirmed, candidates) = matches.values.filterNot(game::galCatalogIdentityConflict).partition(game::sameGalWork)
     val hint = if (searchable.isEmpty() && confirmed.isEmpty() && error == null)
         terms.firstNotNullOfOrNull { source.queryHint(it) } else null
     if (needsAuthorization || accessDenied) GalRelatedResults(error = error,
         needsAuthorization = needsAuthorization, accessDenied = accessDenied)
-    else GalRelatedResults(confirmed.take(4), candidates.take(5), error.takeIf { confirmed.isEmpty() }, hint)
+    else GalRelatedResults(confirmed.take(4), candidates.take(5), error.takeIf { confirmed.isEmpty() }, hint,
+        connectionIssue = connectionIssue)
 }
 
 internal fun GalGame.storedGalOnlineGame(): GalOnlineGame? {

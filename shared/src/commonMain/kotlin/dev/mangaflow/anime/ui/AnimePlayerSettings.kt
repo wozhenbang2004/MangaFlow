@@ -842,10 +842,21 @@ internal fun AnimePlayerSettings(
                                 AnimeSectionTitle("当前准备", state.detail?.episodes?.firstOrNull {
                                     it.id == preparation.episodeId }?.let(::animeEpisodeLabel))
                                 AnimeQuietLabel(animePreparationLabel(preparation))
-                                AnimeQuietLabel("从 ${animeTime(preparation.positionMs)} 准备 · 原片 ${animeBytes(preparation.cachedBytes)} · 连续时长 ${
-                                    preparation.bufferedDurationMs?.let(::animeTime) ?: "—"}")
+                                if (preparation.addressResolved) AnimeQuietLabel(buildList {
+                                    add("从 ${animeTime(preparation.positionMs)} 准备")
+                                    if (preparation.cachedBytes > 0L) add("原片 ${animeBytes(preparation.cachedBytes)}")
+                                    preparation.bufferedDurationMs?.let { add("连续可播 ${animeTime(it)}") }
+                                }.joinToString(" · "))
                                 preparation.detail?.let { Text(it, style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                                if (preparation.canRetryMedia && currentMedia != null) {
+                                    RecoveryHint(active = stillVisible)
+                                    MotionTextButton(onClick = {
+                                        if (stillVisible) controller.retryNextMedia(currentMedia, preparation)
+                                    }, modifier = Modifier.heightIn(min = 44.dp), enabled = stillVisible) {
+                                        Text("重试下一集预读")
+                                    }
+                                }
                             } }
                             item { AnimeTextField(leadDraft, { leadDraft = it; error = null }, "片尾前多久开始（秒）",
                                 emptyHint = "自动 · ${preparationBudget.nextEpisodeLeadMs / 1000L}") }

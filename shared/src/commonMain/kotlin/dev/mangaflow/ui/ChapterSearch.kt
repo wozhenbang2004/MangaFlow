@@ -245,6 +245,7 @@ internal fun ChapterSearchField(
     submitSingleMatch: Boolean = false,
     subject: String = "章节",
     paneFocus: DesktopSearchFocus? = null,
+    refreshingDirectory: Boolean = false,
     shortcut: ((KeyEvent) -> Boolean)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -276,7 +277,9 @@ internal fun ChapterSearchField(
     Row(modifier.heightIn(min = if (showKeyboardOnOpen) 48.dp else 36.dp)
         .then(fieldSurface)
         .padding(start = 10.dp, end = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Outlined.Search, null, Modifier.size(17.dp),
+        if (refreshingDirectory) dev.mangaflow.ui.motion.MotionBusyIndicator(
+            Modifier.size(17.dp).semantics { contentDescription = "正在更新目录" }, strokeWidth = 1.6.dp)
+        else Icon(Icons.Outlined.Search, null, Modifier.size(17.dp),
             tint = if (active && (focused || query.isNotEmpty())) colors.primary else colors.onSurfaceVariant)
         BasicTextField(shown, onValueChange = {
             if (it.composition != null || it.text != editor.value.text) pressedEnter = null

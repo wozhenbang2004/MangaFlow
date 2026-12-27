@@ -638,33 +638,39 @@ internal fun AnimeDiscoverySectionHeading(title: String, caption: String, refres
 
 @Composable
 internal fun AnimeDiscoveryInlineStatus(text: String, retry: (() -> Unit)? = null, retryLabel: String = "重试",
-    showIssue: Boolean = retry != null, detail: String? = null) {
+    showIssue: Boolean = retry != null, detail: String? = null, networkRetry: Boolean = false) {
     if (text.isBlank()) return
     var expanded by remember(text, detail) { mutableStateOf(false) }
     var overflow by remember(text) { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth()) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (showIssue) Icon(Icons.Outlined.CloudOff, null, Modifier.size(16.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(text, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
-            onTextLayout = { if (!expanded) overflow = it.hasVisualOverflow })
-        if (expanded || overflow || !detail.isNullOrBlank()) MotionIconButton(onClick = { expanded = !expanded }, modifier = Modifier.size(44.dp),
-            tooltip = if (expanded) "收起详情" else "查看完整详情") {
-            Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                if (expanded) "收起详情" else "查看完整详情", Modifier.size(18.dp))
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val stacked = retry != null && maxWidth < 104.dp + 158.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val action: @Composable () -> Unit = {
+            if (retry != null) MotionTextButton(onClick = retry, modifier = Modifier.heightIn(min = 44.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
+                contentPadding = PaddingValues(horizontal = 10.dp)) { Text(retryLabel) }
         }
-        if (retry != null) MotionTextButton(onClick = retry, modifier = Modifier.heightIn(min = 44.dp),
-            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
-            contentPadding = PaddingValues(horizontal = 10.dp)) {
-            Text(retryLabel)
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (showIssue) Icon(Icons.Outlined.CloudOff, null, Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(text, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { if (!expanded) overflow = it.hasVisualOverflow })
+                if (expanded || overflow || !detail.isNullOrBlank()) MotionIconButton(onClick = { expanded = !expanded },
+                    modifier = Modifier.size(44.dp), tooltip = if (expanded) "收起详情" else "查看完整详情") {
+                    Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        if (expanded) "收起详情" else "查看完整详情", Modifier.size(18.dp))
+                }
+                if (!stacked) action()
+            }
+            CopyShelfReveal(expanded && !detail.isNullOrBlank()) {
+                AnimeQuietLabel(detail.orEmpty(), Modifier.padding(start = 24.dp, end = 8.dp, bottom = 8.dp))
+            }
+            RecoveryHint(active = networkRetry && retry != null)
+            if (stacked) action()
         }
-    }
-    CopyShelfReveal(expanded && !detail.isNullOrBlank()) {
-        AnimeQuietLabel(detail.orEmpty(), Modifier.padding(start = 24.dp, end = 8.dp, bottom = 8.dp))
-    }
     }
 }
 
@@ -943,7 +949,7 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                 val detail = listOfNotNull(feed.error,
                     timestamp?.let { "当前内容更新于 $it" }).joinToString("\n")
                 AnimeDiscoveryInlineStatus(status, onRetry.takeIf { active && !feed.loading },
-                    retryLabel = if (feed.retryScheduled) "立即重试" else "重试", detail = detail)
+                    retryLabel = if (feed.retryScheduled) "立即重试" else "重试", detail = detail, networkRetry = true)
             }
             if (feed != null && hasScopedErrors && feed.moreError == null) item(
                 key = "partial", span = { GridItemSpan(maxLineSpan) }) {
@@ -1025,7 +1031,8 @@ internal fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, pref
                 AnimeDiscoveryInlineStatus(if (feed.retryScheduled) "${provider}下一页将自动重试 · 第 ${feed.retryAttempt} 次"
                     else if (combined) "下一页暂未载入" else "${provider}第 ${feed.page.toLong() + 1} 页暂未载入",
                     onRetry.takeIf { active && !feed.loadingMore },
-                    retryLabel = if (feed.retryScheduled) "立即重试" else "重试本页", detail = feed.moreError)
+                    retryLabel = if (feed.retryScheduled) "立即重试" else "重试本页", detail = feed.moreError,
+                    networkRetry = true)
             }
             if (feed != null && (feed.hasMore || feed.loadingMore) && (combined || feed.moreError == null)) item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
                 if (desktop || hasScopedErrors || feed.moreError != null || feed.items.isEmpty()) MotionTextButton(onClick = onMore,
@@ -1154,7 +1161,7 @@ private fun AnimeDiscoveryPartialStatus(feed: AnimeDiscoveryFeed, onRetry: (() -
         "${animeDiscoveryProviderLabel(source)} · $error"
     }
     AnimeDiscoveryInlineStatus(status, retry = onRetry, retryLabel = if (paging) "重试" else "重试资料",
-        showIssue = true, detail = detail)
+        showIssue = true, detail = detail, networkRetry = true)
 }
 
 private fun animeDiscoverySeasonTitle(query: AnimeDiscoveryQuery): String =

@@ -1,6 +1,9 @@
 package dev.mangaflow.ui
 
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
@@ -41,9 +44,19 @@ internal fun ChapterReadingTabs(
     sizeOf: (CatalogReading) -> Int?, modifier: Modifier, onSelect: (CatalogReading) -> Unit,
 ) {
     val counts = options.map { sizeOf(it) }
-    CollectionTabs(labels = options.map { it.label }, selected = options.indexOf(applied),
-        onSelect = { index -> onSelect(options[index]) }, enabled = enabled,
-        counts = counts, unit = "章", modifier = modifier)
+    val names = options.map { it.label }
+    BoxWithConstraints(modifier) {
+        val compact = maxWidth < (options.size * 46 + 42).dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val labels = if (compact) options.map {
+            when (it) {
+                CatalogReading.DOWNLOADED -> "本地"
+                CatalogReading.OFFLINE_QUEUE -> "待看"
+                else -> it.label
+            }
+        } else names
+        CollectionTabs(labels, options.indexOf(applied), { index -> onSelect(options[index]) },
+            enabled = enabled, counts = counts, unit = "章", descriptions = names)
+    }
 }
 
 // The reading groups share one snapshot of chapter identity and reading progress. Switching a tab

@@ -27,7 +27,7 @@ import androidx.compose.foundation.lazy.items
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.LinearProgressIndicator
+import dev.mangaflow.ui.RecoveryHint
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -181,6 +181,10 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     val list = key(query) { rememberLazyListState() }
     var failure by remember(query) { mutableStateOf<String?>(null) }
     var restart by remember(query) { mutableStateOf(false) }
+    var connectionIssue by remember(query) { mutableStateOf(false) }
+    var settled by remember(query) { mutableStateOf<GalRankRequest?>(null) }
+    val offline = rememberGalOffline(context)
+    val foreground = galInForeground()
 
     fun fetch(cursor: String?) {
         if (loading) return
@@ -189,13 +193,20 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     }
 
     val fetching = request
-    LaunchedEffect(query, fetching) {
-        if (fetching.revision == 0 && ranks != null) return@LaunchedEffect
+    LaunchedEffect(query, fetching, offline, foreground) {
+        if (!foreground || fetching == settled || fetching.revision == 0 && ranks != null) return@LaunchedEffect
         loading = true
         failure = null
         restart = false
+        connectionIssue = false
         try {
             delay(140)
+            if (offline || galOffline(context)) {
+                failure = if (ranks == null) "尚未读取本期榜单。" else "尚未更新，已保留当前榜单。"
+                connectionIssue = true
+                settled = fetching
+                return@LaunchedEffect
+            }
             val cursor = fetching.cursor
             val ready = loadGalNextMoeRankPage(context, query, cursor)
             currentCoroutineContext().ensureActive()
@@ -215,10 +226,13 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            failure = error.message?.take(140) ?: "暂时无法读取未萌榜单。"
+            currentCoroutineContext().ensureActive()
+            failure = galSourceFailure(error)
+            connectionIssue = error.galConnectionFailure()
         } finally {
             loading = false
         }
+        settled = fetching
     }
 
     val labels = remember { rankSourceKeys.map { if (it == "consensus") "共识" else nextMoeSourceLabel(it) } }
@@ -317,10 +331,12 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
                 Text("这页暂无可显示的作品。", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             item("footer") {
-                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (loading) GalLoadingLine(if (request.cursor == null) "正在读取未萌榜单…" else "正在读取下一页…")
                 failure?.let { problem ->
                     Text(problem, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    MotionTextButton(onClick = { fetch(if (restart) null else request.cursor) }, enabled = !loading) {
+                    RecoveryHint(active = connectionIssue || offline)
+                    MotionTextButton(onClick = { fetch(if (restart) null else request.cursor) },
+                        enabled = foreground && !loading && !offline) {
                         Text(if (restart) "更新榜单" else "重试")
                     }
                 }

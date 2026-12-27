@@ -128,6 +128,7 @@ import dev.mangaflow.ui.ChapterOrderControl
 import dev.mangaflow.ui.ChapterSearchField
 import dev.mangaflow.ui.DetailAction
 import dev.mangaflow.ui.DetailTag
+import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.MediaDetailTitle
 import dev.mangaflow.ui.MediaDetailSynopsis
 import dev.mangaflow.ui.screenFitContentInsets
@@ -1459,10 +1460,13 @@ internal fun AnimeDetailPane(
                                                         when {
                                                             state.detailLoading -> AnimeDetailStatus(if (detail.episodes.isEmpty()) "正在加载集数" else "正在更新集数",
                                                                 Icons.Outlined.Info, loading = true)
-                                                            state.detailError != null && detail.episodes.isEmpty() -> AnimeDetailStatus("集数暂不可用",
-                                                                Icons.Outlined.CloudOff, detail = state.detailError,
-                                                                actionLabel = "重新加载".takeUnless { retiredNativeSource },
-                                                                onAction = controller::retryCurrentDetail)
+                                                            state.detailError != null && detail.episodes.isEmpty() -> Column {
+                                                                AnimeDetailStatus("集数暂不可用", Icons.Outlined.CloudOff,
+                                                                    detail = state.detailError,
+                                                                    actionLabel = "重新加载".takeUnless { retiredNativeSource },
+                                                                    onAction = controller::retryCurrentDetail)
+                                                                RecoveryHint(active = paneActive && !retiredNativeSource)
+                                                            }
                                                             pendingNativeCatalog != null -> AnimeDetailStatus(if (missingSelectedGroup) "原线路暂不可用" else "原线路尚未加载完整",
                                                                 Icons.Outlined.Info, detail = pendingNativeCatalog.notice,
                                                                 actionLabel = if (missingSelectedGroup) null else "继续加载原线路",

@@ -103,10 +103,11 @@ internal fun NovelCover(
 internal class NovelDetailCover(val pigment: State<Color?>, val draw: @Composable (Modifier) -> Unit)
 
 @Composable
-internal fun rememberNovelDetailCover(book: NovelBook): NovelDetailCover {
+internal fun rememberNovelDetailCover(book: NovelBook, cacheOnly: Boolean = false): NovelDetailCover {
     val pixels = if (LocalDensity.current.density >= 2.25f) 576 else 384
     var retry by remember(book.key, book.cover) { mutableIntStateOf(0) }
-    val image = rememberNovelCoverRequest(book, detailWidth = pixels, refresh = retry > 0, sample = true)
+    val image = rememberNovelCoverRequest(book, detailWidth = pixels, refresh = !cacheOnly && retry > 0,
+        sample = true, cacheOnly = cacheOnly)
     val painter = if (image == null) null else key(book.key, image, retry) {
         rememberAsyncImagePainter(model = image, contentScale = ContentScale.Fit)
     }
@@ -131,7 +132,8 @@ internal fun rememberNovelDetailCover(book: NovelBook): NovelDetailCover {
                 when (state.coverStatus()) {
                     CoverStatus.READY -> Image(painter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                     CoverStatus.LOADING -> MediaCoverLoading()
-                    CoverStatus.FAILED -> MissingNovelCover(book, miniature = false) { retry++ }
+                    CoverStatus.FAILED -> MissingNovelCover(book, miniature = false,
+                        retry = if (cacheOnly) null else ({ retry++ }))
                 }
             }
         }
@@ -141,19 +143,20 @@ internal fun rememberNovelDetailCover(book: NovelBook): NovelDetailCover {
 @Composable
 private fun rememberNovelCoverRequest(
     book: NovelBook, animate: Boolean = LocalMotionEnabled.current, detailWidth: Int? = null,
-    refresh: Boolean = false, sample: Boolean = false,
+    refresh: Boolean = false, sample: Boolean = false, cacheOnly: Boolean = false,
 ): ImageRequest? {
     val context = LocalMangaContext.current
     val url = remember(book.sourceId, book.cover) { novelCoverUrl(book) }
     val origin = remember(book.sourceId, book.url, url) {
         if (url?.startsWith("https://") == true) novelCoverOrigin(book) else null
     }
-    return remember(context, book.key, origin, url, animate, detailWidth, refresh, sample) {
+    return remember(context, book.key, origin, url, animate, detailWidth, refresh, sample, cacheOnly) {
         url?.let { address ->
             val cacheKey = "novel-cover:${novelResultKey(book)}:$address"
             ImageRequest.Builder(imagePlatformContext(context)).data(address).sourceNetwork(novelRouteId(book.sourceId))
                 .memoryCacheKey(cacheKey)
                 .apply {
+                    if (cacheOnly) networkCachePolicy(CachePolicy.DISABLED)
                     // Only manual retries bypass a cached spacer. Successful
                     // replacements populate the ordinary edition cache again.
                     if (refresh) {

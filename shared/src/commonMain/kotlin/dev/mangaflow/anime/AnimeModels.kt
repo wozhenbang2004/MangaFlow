@@ -323,6 +323,7 @@ data class AnimePlaybackTarget(
     val recoveringPlayback: Boolean = false,
     val sourceId: String? = null,
     val requestedSourceId: String? = null,
+    val pausedInBackground: Boolean = false,
 )
 
 data class AnimePlaybackFailure(
@@ -439,6 +440,8 @@ data class AnimeNextEpisodePreparation(
     val targetDurationMs: Long = 0L,
     val maximumBytes: Long = 0L,
     val detail: String? = null,
+    /** Only retries the media for a still valid address. Never starts an episode or chooses a line. */
+    val canRetryMedia: Boolean = false,
 )
 
 enum class AnimeSourceMeasurementPhase(internal val evidencePriority: Int = 0) {

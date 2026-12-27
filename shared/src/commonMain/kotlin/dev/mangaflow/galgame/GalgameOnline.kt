@@ -100,7 +100,11 @@ internal data class GalSourceResults(
     val needsAuthorization: Boolean = false,
     val hint: String? = null,
     val accessDenied: Boolean = false,
+    val connectionIssue: Boolean = false,
+    val deferred: Boolean = false,
 )
+
+internal fun GalSource.localCatalogue(term: String) = this == GalSource.AUTHOR || this == GalSource.GALZY && term.isEmpty()
 
 // Only issue a request when the adapter can search the actual submitted term. A skipped
 // provider must not look like a successful zero-match response or search a truncated prefix.
@@ -213,14 +217,14 @@ internal suspend fun browseGalSource(
                 if (owner !== touchGalSessionChanges.value) GalSourceResults(emptyList(), "账户已变更，请重新搜索。")
                 else readGalCatalogPage(context, source, term, refresh, owner)
             }
-        } ?: GalSourceResults(emptyList(), "请求超时，请检查线路后重试。")
+        } ?: GalSourceResults(emptyList(), "请求超时，请检查线路后重试。", connectionIssue = true)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
         val denied = failure as? GalTouchGalAccessDenied
         GalSourceResults(emptyList(), galSourceFailure(failure),
             needsAuthorization = denied != null && denied.state != TouchGalState.FORBIDDEN,
-            accessDenied = denied != null)
+            accessDenied = denied != null, connectionIssue = failure.galConnectionFailure())
     }
 }
 

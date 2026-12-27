@@ -86,6 +86,7 @@ internal class StandardBrowseActions(private val model: MangaViewModel) : Browse
     }
     override fun refresh() { if (active) model.refresh() }
     override fun retryBrowse() { if (active) model.retryBrowse() }
+    fun resumeDiscovery(request: Long) { if (active) model.resumeDiscovery(request) }
     override fun retrySearchSource(key: String, shown: List<FederatedSearchSource>) { if (active) model.retrySearchSource(key, shown) }
     override fun loadMore() { if (active) model.loadMore() }
     override fun browseBackground(selection: BrowseState): BrowseState = model.browseBackground(selection)

@@ -381,6 +381,7 @@ internal fun ReaderImageRecovery(
                 overflow = TextOverflow.Ellipsis)
             if (pending) ReaderWaitCaption(startedAt, true, foreground.copy(alpha = .64f))
         }
+        if (!pending && attempt.acceptsResult) dev.mangaflow.ui.RecoveryHint(active = true, tint = foreground.copy(alpha = .78f))
         if (byteFraction != null) LinearProgressIndicator(progress = { byteFraction },
             modifier = Modifier.width(188.dp).padding(vertical = 5.dp).height(3.dp)
                 .semantics { contentDescription = "当前页传输进度" },

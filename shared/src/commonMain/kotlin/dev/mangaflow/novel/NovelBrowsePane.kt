@@ -134,6 +134,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.BrowseTabs
 import dev.mangaflow.ui.CatalogueState
+import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.SearchProviderLine
 import dev.mangaflow.ui.ActionMenuEntry
@@ -1195,6 +1196,7 @@ private fun NovelBrowseResults(
         }
         Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
             CatalogueState(title, detail, Modifier.widthIn(max = 620.dp).padding(horizontal = 10.dp)) {
+                RecoveryHint(panelActive && !selectedUnavailable && failed.values.any { it.network }, Modifier.fillMaxWidth())
                 if (retryable.isNotEmpty()) MotionTextButton({ retryable.forEach(onRetry) }, enabled = panelActive) {
                     Text(if (retryable.size == 1) "重试${names[retryable.first()] ?: "此来源"}" else "重试 ${retryable.size} 个失败来源")
                 }
@@ -2116,6 +2118,7 @@ private fun NovelPageAction(
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         if (failed.isNotEmpty()) {
             val single = failed.entries.singleOrNull()
+            RecoveryHint(enabled && failed.values.any { it.network })
             val label = if (single != null)
                 "${names[single.key] ?: single.key} · 第 ${single.value.page + 1} 页${single.value.reason}"
                 else "${failed.size} 个来源翻页失败"

@@ -183,6 +183,8 @@ data class BrowseState(
     val discoveryRevision: String? = null,
     /** Only failed sources in this live batch. Cached failures can wait for the next batch. */
     val liveFailures: Set<String> = emptySet(),
+    /** Only for one failed foreground discovery read. Never persisted in BrowseSnapshot. */
+    val reconnectRequest: Long? = null,
 ) {
     val isSearch: Boolean get() = searchTarget != SearchTarget.TITLE || query.isNotBlank() || selectedTags.isNotEmpty()
     // An empty author/group field and the TAG directory filter are not source queries.
@@ -465,6 +467,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val sameSource: () -> Boolean)
     private var preparedDiscoveryPage: PreparedDiscoveryPage? = null
     private var lastDiscoveryPreparation = -1L
+    private class DiscoveryInterruption(
+        val request: Long, val cache: Long, val revision: String, val key: String,
+        val page: Int, val restart: Boolean,
+    )
+    private var interruptedFeed: DiscoveryInterruption? = null
     private val metricJobs = mutableMapOf<String, Job>()
     private data class MetricReference(val manga: Manga, val count: Int)
     private val metricReferences = mutableMapOf<String, MetricReference>()
@@ -473,6 +480,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private var clearingMetadata = false
     @Volatile private var metricsRequestId = 0L
     private var detailJob: Job? = null
+    private var detailRetryJob: Job? = null
     private var reviewJob: Job? = null
     private var readingCatalogJob: Job? = null
     private var libraryOpenJob: Job? = null
@@ -1122,6 +1130,12 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     internal fun revalidateDiscoveryOnEntry() {
         val state = _browse.value
         if (state.isSearch || browseJob?.isActive == true) return
+        // Re-entering a failed feed must not discard a failed continuation cursor or
+        // issue a fresh range of requests whenever the user comes back from a book.
+        val interruption = interruptedFeed
+        if (interruption != null && interruption.request == browseRequestId &&
+            state.cacheKey == interruption.key && state.failedPage == interruption.page &&
+            interruption.revision == discoveryRevision() && interruption.cache == browseCache.generation) return
         if (state.items.isNotEmpty() && state.error == null && state.failedPage == null &&
             canReuseDiscovery(state, state.updatedAt, state.discoveryRevision)) return
         refreshBrowse()
@@ -1143,7 +1157,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
 
     /** A visible mobile feed may stage one page. Only the normal release/footer action publishes it. */
     internal suspend fun prepareDiscoveryPage(expected: BrowseState) {
-        if (expected.isSearch || expected.items.isEmpty() || !expected.hasMore) return
+        if (expected.isSearch || expected.items.isEmpty() || !expected.hasMore ||
+            ExperiencePolicyStore.get(application).usage.value.resources.networkAvailable == false) return
         val request = browseRequestId
         val generation = browseCache.generation
         val route = DownloadRoutingStore.sourceRevision("copy")
@@ -1215,6 +1230,24 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
 
     fun retryBrowse() = retryBrowse(null)
 
+    /** The reconnect button grants one retry of the same public feed. A search, profile
+     * change, explicit refresh or route edit revokes the grant, even if the title matches. */
+    internal fun resumeDiscovery(request: Long) {
+        val state = _browse.value
+        val grant = interruptedFeed ?: return
+        if (request != grant.request || request != browseRequestId || state.isSearch ||
+            state.cacheKey != grant.key || state.reconnectRequest != request ||
+            state.failedPage != grant.page || state.loading || state.refreshing || state.loadingMore ||
+            state.error == null) return
+        if (grant.cache != browseCache.generation || grant.revision != discoveryRevision()) {
+            _browse.value = state.copy(reconnectRequest = null, error = "来源、线路或缓存已变化，请手动刷新。")
+            interruptedFeed = null
+            return
+        }
+        if (ExperiencePolicyStore.get(application).usage.value.resources.networkAvailable != true) return
+        retryBrowse()
+    }
+
     internal fun retrySearchSource(key: String, shown: List<FederatedSearchSource>) {
         val state = _browse.value
         if (state.cacheKey == key && state.isFederatedSearch) retryBrowse(shown)
@@ -1263,15 +1296,23 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
         if (only != null) return
         val page = state.failedPage ?: return
+        val retry = interruptedFeed?.takeIf { !state.isSearch && it.request == browseRequestId &&
+            it.key == state.cacheKey && it.page == page }
+        if (retry != null && (retry.cache != browseCache.generation || retry.revision != discoveryRevision())) {
+            refreshBrowse(restartDiscovery = true)
+            return
+        }
         if (!state.isSearch && page > 0 && state.discoveryRevision != discoveryRevision()) {
             refreshBrowse()
             return
         }
         _browse.update { it.copy(loading = page == 0 && it.items.isEmpty(),
-            refreshing = page == 0 && it.items.isNotEmpty(), loadingMore = page > 0, error = null, failedPage = null) }
+            refreshing = page == 0 && it.items.isNotEmpty(), loadingMore = page > 0, error = null, failedPage = null,
+            reconnectRequest = null) }
         val requestId = ++browseRequestId
         val generation = browseCache.generation
-        browseJob = viewModelScope.launch { loadBrowse(state, page, requestId, generation, forceRefresh = true) }
+        val target = if (retry?.restart == true) state.copy(page = 0) else state
+        browseJob = viewModelScope.launch { loadBrowse(target, page, requestId, generation, forceRefresh = true) }
     }
 
     private suspend fun loadBrowse(state: BrowseState, page: Int, requestId: Long, generation: Long,
@@ -1285,9 +1326,16 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             return
         }
         val revision = if (state.isSearch) null else discoveryRevision()
+        val restart = page == 0 && state.page == 0 && _browse.value.page > 0
+        interruptedFeed = null
         try {
             if (page > 0 && revision != null && state.discoveryRevision != revision)
                 throw SourceException("来源或线路已变更，请刷新列表。")
+            // This provider's page zero is always a public API call. Hydrated rows are
+            // already on screen. Honor explicit refresh even on a stale system sample.
+            if (!forceRefresh && revision != null && page == 0 &&
+                ExperiencePolicyStore.get(application).usage.value.resources.networkAvailable == false)
+                throw SourceException("设备网络未连接。")
             val (result, replacement, loadedPage) = foregroundRequest("漫画列表") {
                 val query = state.query.trim()
                 var result = when {
@@ -1330,7 +1378,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         } else items },
                     loading = false, refreshing = false, loadingMore = false, error = null, failedPage = null,
                     fromCache = false,
-                    hasMore = result.hasMore, page = loadedPage, discoveryRevision = revision,
+                    hasMore = result.hasMore, page = loadedPage, discoveryRevision = revision, reconnectRequest = null,
                     updatedAt = if (page == 0 || current.updatedAt <= 0) wallTimeMillis() else current.updatedAt,
                 )
             }
@@ -1347,10 +1395,21 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             currentCoroutineContext().ensureActive()
             if (requestId != browseRequestId || generation != browseCache.generation) return
             if (!state.isSearch) failedDiscoveryKeys.add(state.cacheKey)
-            val message = if (failure is CancellationException) "列表请求已中断，请重试。"
-                else failure.message ?: "暂时无法读取漫画"
+            val response = failure as? SourceException
+            val sameFeed = revision != null && revision == discoveryRevision()
+            if (revision != null) interruptedFeed = DiscoveryInterruption(
+                requestId, generation, revision, state.cacheKey, page, restart)
+            val networkFailure = sameFeed && failure !is CancellationException &&
+                response?.httpStatus == null && (response?.retryAfterSeconds ?: 0L) == 0L &&
+                dev.mangaflow.data.sourceFailureSummary(dev.mangaflow.data.SourceStage.CATALOGUE, failure).kind ==
+                    dev.mangaflow.data.SourceFailureKind.NETWORK
+            val message = when {
+                failure is CancellationException -> "列表请求已中断，请重试。"
+                networkFailure -> "暂时连不上漫画来源，请检查网络或线路。"
+                else -> failure.message ?: "暂时无法读取漫画"
+            }
             _browse.update { it.copy(loading = false, refreshing = false, loadingMore = false,
-                error = message, failedPage = page) }
+                error = message, failedPage = page, reconnectRequest = requestId.takeIf { networkFailure }) }
         }
     }
 
@@ -1512,10 +1571,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         invalidateCopySearchDirectory()
         retainedBrowse = null
         failedDiscoveryKeys.clear()
+        interruptedFeed = null
         preparedDiscoveryPage?.result?.cancel()
         preparedDiscoveryPage = null
         _browse.update { it.copy(loading = false, refreshing = false, loadingMore = false,
-            error = null, failedPage = null, updatedAt = 0, fromCache = false, discoveryRevision = null,
+            error = null, failedPage = null, updatedAt = 0, fromCache = false, discoveryRevision = null, reconnectRequest = null,
             emptySearchRecheckPending = false) }
         browseCache.clear()
         siteRankings.clearCache()
@@ -2037,6 +2097,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
         cancelLibraryReading()
         detailJob?.cancel()
+        detailRetryJob?.cancel()
         reviewJob?.cancel()
         reviewPageJobs.values.toList().forEach { it.cancel() }
         reviewPageJobs.clear()
@@ -2056,6 +2117,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     throw RankedSourceIdentityMismatch()
             }
             var supplementaryStarted = false
+            var directoryReady = false
+            val offlineOpening = !forceRefresh &&
+                ExperiencePolicyStore.get(application).usage.value.resources.networkAvailable == false
             var restoringDirectory: Job? = null
             try {
                 val offline = downloadedChapters(manga.id)
@@ -2078,9 +2142,14 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         detail = initialChapters.takeIf { it.isNotEmpty() }?.let { MangaDetail(restoredManga, it) },
                         loading = !reuseCatalog, followDirectory = if (reuseCatalog) cached?.chapters.orEmpty() else emptyList())
                 }
-                discoverWorkSources(restoredManga)
-                loadReviews(restoredManga, requestId)
-                supplementaryStarted = true
+                if (!offlineOpening) {
+                    discoverWorkSources(restoredManga)
+                    loadReviews(restoredManga, requestId)
+                    supplementaryStarted = true
+                } else _detail.update { current ->
+                    if (requestId == detailRequestId && current?.manga?.id == manga.id)
+                        current.copy(reviewsLoading = false) else current
+                }
                 if (reuseCatalog) {
                     if (continueChapterId != null) findSourceChapter(initialChapters, continueChapterId)?.let(::readChapter)
                     return@launch
@@ -2106,6 +2175,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     }
                     if (requestId != detailRequestId) return@launch
                 }
+                if (offlineOpening) throw SourceException("设备离线，目录尚未更新。")
                 val loaded = repository.detail(manga.id) { metadata ->
                     checkRankedIdentity(metadata)
                     _detail.update { current ->
@@ -2134,18 +2204,21 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                             followDirectory = loaded.chapters)
                     }
                 }
+                directoryReady = true
                 if (continueChapterId != null) {
                     val chapter = _detail.value?.detail?.chapters?.let { findSourceChapter(it, continueChapterId) }
                     if (chapter != null) readChapter(chapter)
                     else messages.send("阅读记录中的章节不在当前目录中，请从目录选择章节。")
                 }
-                readerCatalogs.save(loaded)
+                readerCatalogs.save(loaded) { requestId == detailRequestId }
                 if (requestId != detailRequestId) return@launch
                 discoverWorkSources(loaded.manga)
                 recordDetailMetrics(manga.id, requestId)
-            } catch (cancel: CancellationException) {
-                throw cancel
             } catch (failure: Exception) {
+                // An independently cancelled shared transport is a failed read. Only
+                // propagate cancellation of the job that owns this visible directory.
+                currentCoroutineContext().ensureActive()
+                if (requestId != detailRequestId || directoryReady) return@launch
                 // A fast network error must not drag an available offline directory out with it.
                 restoringDirectory?.join()
                 if (failure is RankedSourceIdentityMismatch && rankedFrom != null) {
@@ -2163,7 +2236,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     }
                     return@launch
                 }
-                if (!supplementaryStarted && requestId == detailRequestId) {
+                if (!supplementaryStarted && !offlineOpening && requestId == detailRequestId) {
                     _detail.value?.manga?.let { current ->
                         discoverWorkSources(current)
                         loadReviews(current, requestId)
@@ -2174,7 +2247,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     if (current?.manga?.id != manga.id || requestId != detailRequestId) current
                     else {
                         val chapters = retainedChapters(current.detail?.chapters.orEmpty(), offline)
-                        current.copy(loading = false, error = failure.message ?: "暂时无法读取线上目录",
+                        current.copy(loading = false, reviewsLoading = supplementaryStarted && current.reviewsLoading,
+                            error = if (failure is CancellationException) "章节目录读取已中断，请重试。"
+                                else failure.message ?: "暂时无法读取线上目录",
                             detail = chapters.takeIf { it.isNotEmpty() }?.let { MangaDetail(current.manga, it) })
                     }
                 }
@@ -3117,18 +3192,30 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
     }
 
-    fun retryDetail(keepLocalDirectory: Boolean = false) {
-        _detail.value?.rankedWork?.let { searchRankedSources(it.key, it.manga.title.take(120)); return }
-        val work = _detail.value?.manga ?: return
-        if (keepLocalDirectory && work.sourceUrl == LOCAL_SOURCE_URL) {
+    fun retryDetail() {
+        val shown = _detail.value ?: return
+        shown.rankedWork?.let { searchRankedSources(it.key, it.manga.title.take(120)); return }
+        val work = shown.manga
+        if (work.sourceUrl == LOCAL_SOURCE_URL) {
             openMangaDirectory(work)
             return
         }
-        openManga(work, forceRefresh = true)
-        viewModelScope.launch {
-            try { repository.refreshLinked(work.id); refreshUnifiedProjection() }
-            catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { messages.send(failure.message ?: "正文来源刷新失败，可继续阅读已保存章节。") }
+        val event = shown.agendaTarget?.takeIf { target ->
+            library.isFavorite(work.id) && library.favoriteAddedAt(work.id) == target.addedAt &&
+                library.shelfStates.value[work.id] == dev.mangaflow.storage.ShelfState.FOLLOWING &&
+                repository.sourceRequestAllowed(target.selected.sourceId, adult = false)
+        }
+        openManga(work, null, true, shown.rankedSourceWork, event)
+        val request = detailRequestId
+        fun current() = request == detailRequestId && _detail.value?.manga?.id == work.id
+        detailRetryJob = viewModelScope.launch {
+            try {
+                repository.refreshLinked(work.id)
+                if (current()) refreshUnifiedProjection()
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (current()) messages.send("正文来源未能刷新，可继续阅读已保存章节。")
+            }
         }
     }
 
@@ -3141,6 +3228,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         closeSourceManagement()
         closeAuthor()
         detailJob?.cancel()
+        detailRetryJob?.cancel()
         reviewJob?.cancel()
         reviewPageJobs.values.toList().forEach { it.cancel() }
         reviewPageJobs.clear()

@@ -375,7 +375,8 @@ private fun sourceFailure(id: String, page: Int, failure: Exception, supplementa
         else -> "失败"
     }
     val detail = if (supplemental) "原词没有匹配，分词检索未完成。$message" else message
-    return NovelSourceFailure(page, detail, automatic = !restricted && !limited, account = login, reason = reason)
+    return NovelSourceFailure(page, detail, automatic = !restricted && !limited, account = login, reason = reason,
+        network = !restricted && !limited && failure.novelConnectionFailure())
 }
 
 private data class Candidate(val book: NovelBook) {

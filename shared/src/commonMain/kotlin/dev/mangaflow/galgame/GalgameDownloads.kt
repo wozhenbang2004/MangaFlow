@@ -21,6 +21,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -102,9 +103,11 @@ internal data class GalDownloadState(
     val registering: Boolean = false,
     val progress: GalTransferProgress = GalTransferProgress(),
     val fileBytes: Long? = null,
+    val connectionIssue: Boolean = false,
 ) {
     val received: Long get() = progress.received
     val total: Long? get() = progress.total
+    val interrupted: Boolean get() = phase == GalDownloadPhase.FAILED && received > 0L
 
     val filePlatform: GalDownloadPlatform? get() = platform ?: file?.fileName?.let(::galNamedResourcePlatform)
 
@@ -115,6 +118,26 @@ internal data class GalDownloadState(
             target.canDownloadGalFile(it.fileName) && (key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX) ||
                 target.acceptsGalResourceName(it.fileName))
         } ?: true
+    }
+}
+
+// Ktor and platform exceptions can include a signed address, local path or session data.
+// Classify known failures without rendering or keeping raw transport messages.
+private fun transferIssue(failure: Exception, offline: Boolean): Pair<String, Boolean> {
+    val text = failure.message.orEmpty()
+    val status = Regex("(?:HTTP |服务器状态为 )([1-5][0-9]{2})").find(text)?.groupValues?.get(1)
+    return when {
+        "SHA-256" in text -> "游戏包校验失败，请核对发布来源与版本后重新下载。" to false
+        "剩余空间" in text || "ENOSPC" in text -> "下载目录剩余空间不足，请清理后重试。" to false
+        "64 GiB" in text -> "游戏包长度无效或超过 64 GiB 下载上限。" to false
+        "网页" in text -> "返回了网页，请从原发布页重新选择游戏包直链。" to false
+        "加密连接" in text -> "无法验证下载服务器的加密连接，请核对来源。" to false
+        status == "401" || status == "403" -> "下载被拒（HTTP $status），请返回来源核对权限或更新地址。" to false
+        status != null -> "来源未提供完整文件（HTTP $status），请稍后重试。" to false
+        "不完整" in text || "未接收到完整" in text -> "未收到完整游戏包，请重新下载。" to true
+        offline || failure.galConnectionFailure() || failure is CancellationException ->
+            "下载连接中断，请检查网络后重新下载。" to true
+        else -> "下载未完成，请检查来源、设备平台和存储空间后重试。" to false
     }
 }
 
@@ -220,6 +243,14 @@ internal class GalDownloadCenter(context: PlatformContext) {
     ) {
         val key = item.key
         if (!item.isUsable() || key in jobs || key in opening) return
+        fun recordFailure(failure: Exception) {
+            val current = states[key]
+            if (current?.file != null || current?.phase == GalDownloadPhase.READY) return
+            val (message, network) = transferIssue(failure, galOffline(application))
+            val sample = current?.takeIf { it.phase == GalDownloadPhase.TRANSFERRING }?.progress
+            set(key, GalDownloadState(GalDownloadPhase.FAILED, message = message, label = item.label,
+                work = work, platform = item.platform, progress = sample ?: GalTransferProgress(), connectionIssue = network))
+        }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 restore()
@@ -242,8 +273,16 @@ internal class GalDownloadCenter(context: PlatformContext) {
                     val retained = generateSequence(base) { "$it/previous" }.first { it !in states }
                     states = states - key + (retained to existing)
                 }
-                set(key, GalDownloadState(GalDownloadPhase.WAITING, label = item.label, work = work, platform = item.platform))
+                // A fresh request owns its own progress and origin. Website downloads must not
+                // inherit the artwork or recovery target of an older failed transfer.
+                states = states + (key to GalDownloadState(GalDownloadPhase.WAITING,
+                    label = item.label, work = work, platform = item.platform))
                 val file = permits.withPermit {
+                    if (galOffline(application)) {
+                        set(key, GalDownloadState(GalDownloadPhase.FAILED, connectionIssue = true,
+                            message = "未连接网络，下载尚未开始。请联网后手动重试。"))
+                        return@launch
+                    }
                     val transfer = set(key, GalDownloadState(GalDownloadPhase.TRANSFERRING))
                     // IO may publish successfully just before cancellation discards its return value.
                     // Only the platform's confirmed file is recoverable. Never infer it from 100%.
@@ -276,12 +315,14 @@ internal class GalDownloadCenter(context: PlatformContext) {
                     onFinished()
                 }
             } catch (cancelled: CancellationException) {
-                if (states[key]?.file == null) states = states - key
+                // Transport timeout may cancel a child while the user's job is still alive.
+                // Explicit cancellation removes only unpublished work.
+                if (currentCoroutineContext().isActive) recordFailure(cancelled)
+                else if (states[key]?.file == null) states = states - key
                 throw cancelled
             } catch (failure: Exception) {
-                if (states[key]?.phase != GalDownloadPhase.READY) set(key, GalDownloadState(GalDownloadPhase.FAILED,
-                    message = failure.message?.take(130) ?: "文件下载失败，请重试。", label = item.label,
-                    work = work, platform = item.platform))
+                if (states[key]?.cancelling == true && states[key]?.file == null) states = states - key
+                else recordFailure(failure)
             } finally {
                 jobs.remove(key)
             }

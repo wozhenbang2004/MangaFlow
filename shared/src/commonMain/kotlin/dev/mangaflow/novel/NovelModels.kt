@@ -97,6 +97,7 @@ internal class NovelSourceFailure(
     val automatic: Boolean,
     val account: Boolean = false,
     val reason: String = "失败",
+    val network: Boolean = false,
 )
 
 internal data class NovelBrowseState(

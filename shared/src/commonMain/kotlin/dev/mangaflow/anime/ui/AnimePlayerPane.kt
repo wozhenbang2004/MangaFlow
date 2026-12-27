@@ -1280,6 +1280,9 @@ internal fun AnimePlayerPane(
                             resolving = blockingResolution, recoveringHere = recoveringHere, autoMatching = state.autoMatching,
                             sourceName = if (target == null) playbackSource else target.sourceName,
                             failure = failure, incident = incident, playback = playback,
+                            pausedInBackground = target?.pausedInBackground == true,
+                            networkRetry = active && !obscured && detail?.isLocalVideo != true &&
+                                (target != null || currentOption != null) && incident?.unsupported != true,
                             hasAudioAlternative = hasAudioAlternative,
                             localVideo = detail?.isLocalVideo == true,
                             nextVideoName = controller.playingLocalQueue?.file(next?.id)?.label?.substringAfterLast('/'),
@@ -2043,7 +2046,7 @@ private fun AnimeWatchingSynopsis(state: AnimeScreenState, episode: AnimeEpisode
 @Composable
 private fun AnimeVideoStatus(
     resolving: Boolean, recoveringHere: Boolean, autoMatching: Boolean, sourceName: String?, failure: String?,
-    incident: AnimePlaybackFailure?,
+    incident: AnimePlaybackFailure?, pausedInBackground: Boolean, networkRetry: Boolean,
     playback: AnimePlaybackChrome, hasAudioAlternative: Boolean, canChooseSource: Boolean, canRetry: Boolean,
     compact: Boolean, next: AnimeEpisode?, nextUpcoming: Boolean, nextLocal: Boolean?,
     localVideo: Boolean, nextVideoName: String?,
@@ -2088,7 +2091,8 @@ private fun AnimeVideoStatus(
             .padding(horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val desktop = platformKind == PlatformKind.DESKTOP
-            PlayerStageMessage("本集暂时无法播放", failure.takeUnless { desktop }, maxLines = if (compact) 3 else 5,
+            PlayerStageMessage(if (pausedInBackground) "本集准备已暂停" else "本集暂时无法播放",
+                failure.takeUnless { desktop }, maxLines = if (compact) 3 else 5,
                 incident = incident)
             var expanded by remember(playback.sessionGeneration, failure) { mutableStateOf(false) }
             var clipped by remember(playback.sessionGeneration, failure) { mutableStateOf(false) }
@@ -2096,6 +2100,7 @@ private fun AnimeVideoStatus(
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
                 onTextLayout = { clipped = it.hasVisualOverflow })
+            RecoveryHint(active = !pausedInBackground && networkRetry && canRetry)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (canRetry) {

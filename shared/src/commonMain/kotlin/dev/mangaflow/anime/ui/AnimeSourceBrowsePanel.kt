@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
+import dev.mangaflow.anime.sources.AnimeBrowseRetry
 import dev.mangaflow.anime.sources.AnimeSourceBrowseState
 import dev.mangaflow.anime.sources.lanerc.LanercCategory
 import dev.mangaflow.anime.sources.lanerc.LanercFilter
@@ -181,7 +182,7 @@ internal fun AnimeSourceBrowsePane(controller: AnimeController, backdrop: HazeSt
                     if (current && owner.state.value.sameCatalogue(snapshot)) owner.retryRelated()
                 })
             else AnimeSourceCatalogue(snapshot, columns, scrolls, contentBottomPadding, current, onOpen = openTitle,
-                onRetry = { if (current && owner.state.value.sameCatalogue(snapshot)) owner.retryPage() },
+                onRetry = { part -> if (current) owner.retryPage(snapshot, part) },
                 onReset = { if (current) applyFilters(emptyMap()) },
                 onMore = {
                     val live = owner.state.value
@@ -202,7 +203,7 @@ internal fun AnimeSourceBrowsePane(controller: AnimeController, backdrop: HazeSt
 @Composable
 private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?, scrolls: AnimeDiscoveryScrolls,
     contentBottomPadding: Dp, active: Boolean, onOpen: (AnimeSourceTitle) -> Unit,
-    onRetry: () -> Unit, onReset: () -> Unit, onMore: () -> Unit) {
+    onRetry: (AnimeBrowseRetry) -> Unit, onReset: () -> Unit, onMore: () -> Unit) {
     val source = state.sources.firstOrNull { it.id == state.sourceId && it.revision == state.sourceRevision }
     val latest = source?.capabilities?.contains("latest") == true
     val scrollKey = remember(state.sourceId, state.sourceRevision, state.categoryKey, state.filters) {
@@ -234,12 +235,13 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
             contentPadding = PaddingValues(start = inset, end = inset, top = 8.dp, bottom = contentBottomPadding),
             horizontalArrangement = Arrangement.spacedBy(animeDiscoveryGap(columns)), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             if (state.categoryError != null) item(key = "category-error", span = { GridItemSpan(maxLineSpan) }) {
-                AnimeDiscoveryInlineStatus(state.categoryError, onRetry)
+                AnimeDiscoveryInlineStatus(state.categoryError, { onRetry(AnimeBrowseRetry.CATEGORIES) },
+                    retryLabel = "重试分类")
             }
             if (latest || state.categoryKey != null) {
                 if (state.error != null) item(key = "error", span = { GridItemSpan(maxLineSpan) }) {
                     AnimeDiscoveryInlineStatus(if (state.items.isEmpty()) "暂时无法读取片源目录" else "更新失败，保留上次结果",
-                        onRetry, detail = state.error)
+                        { onRetry(AnimeBrowseRetry.PAGE) }, detail = state.error, networkRetry = active)
                 }
                 if (state.items.isEmpty() && state.error == null && state.categoryError == null) item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
                     if (state.loading) AnimeDiscoveryLoading("正在载入番剧")
@@ -254,7 +256,8 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
                     AnimeQuietLabel("更新中")
                 }
                 if (state.moreError != null) item(key = "more-error", span = { GridItemSpan(maxLineSpan) }) {
-                    AnimeDiscoveryInlineStatus("暂时无法取得更多番剧", onRetry, detail = state.moreError)
+                    AnimeDiscoveryInlineStatus("暂时无法取得更多番剧", { onRetry(AnimeBrowseRetry.MORE) },
+                        retryLabel = "重试本页", detail = state.moreError, networkRetry = active)
                 }
                 if (state.hasMore && state.moreError == null) item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
                     MotionTextButton(onClick = onMore, enabled = paging,
@@ -265,7 +268,8 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
                 }
             } else {
                 if (state.homeError != null) item(key = "home-error", span = { GridItemSpan(maxLineSpan) }) {
-                    AnimeDiscoveryInlineStatus("暂时无法读取片源目录", onRetry, detail = state.homeError)
+                    AnimeDiscoveryInlineStatus(if (home.isEmpty()) "暂时无法读取片源目录" else "更新失败，保留上次目录",
+                        { onRetry(AnimeBrowseRetry.HOME) }, detail = state.homeError, networkRetry = active)
                 }
                 if (state.home.isEmpty() && state.homeError == null && state.categoryError == null) item(
                     key = "empty", span = { GridItemSpan(maxLineSpan) }) {
@@ -329,7 +333,8 @@ private fun AnimeSourcePreview(title: AnimeSourceTitle, sourceName: String, vide
                             AnimeDiscoverySectionHeading("相关番剧", "", refreshing = state.relatedLoading)
                         }
                         if (state.relatedError != null) item(key = "related-error", span = { GridItemSpan(maxLineSpan) }) {
-                            AnimeDiscoveryInlineStatus("暂时无法读取相关番剧", onRetry, detail = state.relatedError)
+                            AnimeDiscoveryInlineStatus("暂时无法读取相关番剧", onRetry, detail = state.relatedError,
+                                networkRetry = true)
                         } else if (!state.relatedLoading && state.related.isEmpty()) item(key = "related-empty",
                             span = { GridItemSpan(maxLineSpan) }) {
                             AnimeQuietLabel("此来源暂无相关番剧")

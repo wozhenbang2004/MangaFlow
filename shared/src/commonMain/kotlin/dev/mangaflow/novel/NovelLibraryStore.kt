@@ -445,6 +445,9 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val mark = before.bookmarks.firstOrNull {
             it.book.key == book.key && it.volumeId == volumeId && it.chapter.id == chapter.id && it.blockIndex == blockIndex
         }
+        check(mark == null || mark.chapter.locator == chapter.locator) {
+            "同号章节的原地址已有这段书签，请先在书签页核对。"
+        }
         if (saved == (mark != null)) before
         else if (saved) before.copy(bookmarks =
             listOf(NovelBookmark(book, volumeId, chapter, blockIndex, wallTimeMillis())) + before.bookmarks)

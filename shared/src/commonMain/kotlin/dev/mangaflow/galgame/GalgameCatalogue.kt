@@ -6,6 +6,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.SportsEsports
+import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -18,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,12 +71,13 @@ internal data class GalBrowseBatch(
     val pending: Set<GalSource> = emptySet(),
     val completedAt: Map<GalSource, Long> = emptyMap(),
     val routes: Map<GalSource, String> = emptyMap(),
+    val acceptedAt: Map<GalSource, Long> = emptyMap(),
 ) {
     fun retain(allowed: Map<GalSource, String>): GalBrowseBatch {
         if (routes.all { (source, version) -> allowed[source] == version }) return this
         val current = routes.filter { (source, version) -> allowed[source] == version }
         return GalBrowseBatch(results.filterKeys { it in current }, pending.intersect(current.keys),
-            completedAt.filterKeys { it in current }, current)
+            completedAt.filterKeys { it in current }, current, acceptedAt.filterKeys { it in current })
     }
 }
 private const val GAL_BROWSE_FRESH_MS = 5 * 60_000L
@@ -97,16 +101,18 @@ internal class GalCatalogueMemory {
         val emptyProfile = GalWorkProfile()
         history.value = history.value.filterKeys { it.isEmpty() || it == term }.mapValues { (_, batch) ->
             val keep = batch.routes.filterKeys { source ->
-                val completed = batch.completedAt[source] ?: return@filterKeys false
                 val page = batch.results[source] ?: return@filterKeys false
-                source != GalSource.TOUCHGAL && source != GalSource.AUTHOR && source !in batch.pending &&
-                    now - completed in 0L until GAL_BROWSE_FRESH_MS && page.error == null && !page.needsAuthorization &&
+                val accepted = batch.acceptedAt[source]
+                // A refresh does not invalidate the prior public page. Its original success
+                // time still bounds retention, regardless of later failures or interruptions.
+                source != GalSource.TOUCHGAL && source != GalSource.AUTHOR && !page.needsAuthorization && !page.accessDenied &&
+                    (page.deferred && page.games.isEmpty() || accepted != null && now - accepted in 0L until GAL_BROWSE_FRESH_MS) &&
                     page.games.all {
                         it.synopsis.length <= 2048 && it.directFiles.isEmpty() && it.profile == emptyProfile && it.info.screenshots.isEmpty() &&
                             '?' !in it.pageUrl && '?' !in it.cover.orEmpty() && '?' !in it.artwork.orEmpty()
                     }
             }
-            batch.retain(keep)
+            batch.retain(keep).copy(pending = emptySet())
         }.filterValues { it.results.isNotEmpty() }
     }
 }
@@ -145,12 +151,15 @@ internal class GalCatalogResults(
     val pending: Set<GalSource>,
     val slow: Set<GalSource>,
     val suggestions: List<String>,
+    val offline: Boolean,
     val retry: (GalSource?, Boolean) -> Unit,
     val forget: (String?) -> Unit,
 ) {
     val failed = feeds.filter { (provider, result) -> result.error != null && provider !in pending }
     val retryCount = failed.values.count { !it.needsAuthorization }
     val retainedCount = failed.values.count { it.games.isNotEmpty() }
+    val deferredCount = failed.values.count { it.deferred }
+    val connectionIssue = offline || failed.values.any { it.connectionIssue }
 }
 
 @Composable
@@ -160,6 +169,9 @@ internal fun rememberGalCatalogue(
     recents: List<String>, highlightsBySource: Map<GalSource, List<GalOnlineGame>>,
 ): GalCatalogResults {
     val memory = catalogueScope.catalogue
+    val offline = rememberGalOffline(context)
+    val currentRange by rememberUpdatedState(range)
+    val visible by rememberUpdatedState(active && !drafting)
     var browseHistory by memory.history
     DisposableEffect(catalogueScope) {
         onDispose {
@@ -193,19 +205,37 @@ internal fun rememberGalCatalogue(
     val slow = mutableSetOf<GalSource>()
     if (active && !drafting) for (provider in sourceList) key(provider) {
         val version = revisions.getValue(provider)
-        var delayed by remember(catalogueScope, queryText, version, retries[provider]) { mutableStateOf(false) }
+        val paused = offline && !provider.localCatalogue(queryText)
+        var delayed by remember(catalogueScope, queryText, version, retries[provider], paused) { mutableStateOf(false) }
         if (delayed && provider in pending) slow.add(provider)
-        LaunchedEffect(catalogueScope, queryText, version, retries[provider]) {
+        LaunchedEffect(catalogueScope, queryText, version, retries[provider], paused) {
             val last = browseHistory[queryText]?.retain(revisions) ?: GalBrowseBatch()
+            val prior = last.results[provider]
+            // Do not send a title entered offline simply because connectivity changed.
+            if (prior?.deferred == true && provider !in last.pending) return@LaunchedEffect
             val completed = last.completedAt[provider]
             val ttl = if (last.results[provider]?.error == null) GAL_BROWSE_FRESH_MS else GAL_RETRY_GRACE_MS
             if (completed != null && provider !in last.pending &&
                 monotonicTimeMillis() - completed in 0L until ttl) return@LaunchedEffect
-            // Missing results are already pending. Avoid writing a cache entry for every keystroke.
+            // Missing results are already pending. Debounce actual searches, but mark an
+            // offline term immediately so a network change cannot submit it during the delay.
             if (completed != null && provider !in last.pending) publishBatch(last.copy(pending = last.pending + provider))
-            if (queryText.isNotEmpty() && completed == null) delay(280)
+            if (!paused && queryText.isNotEmpty() && completed == null) delay(280)
             if (catalogueScope.owner !== touchGalSessionChanges.value || catalogueScope.online.composing ||
-                queryText != catalogueScope.online.term.trim()) return@LaunchedEffect
+                queryText != catalogueScope.online.term.trim() || provider.routeRevision() != version) return@LaunchedEffect
+            if (paused || !provider.localCatalogue(queryText) && galOffline(context)) {
+                val current = browseHistory[queryText] ?: GalBrowseBatch()
+                val page = when {
+                    prior != null && (prior.accessDenied || prior.needsAuthorization) -> prior
+                    prior?.error != null -> prior.copy(deferred = true)
+                    else -> GalSourceResults(prior?.games.orEmpty(), error = "尚未联网读取，请手动重试。",
+                        connectionIssue = true, deferred = true)
+                }
+                publishBatch(current.copy(results = current.results + (provider to page),
+                    pending = current.pending - provider, routes = current.routes + (provider to version),
+                    completedAt = current.completedAt + (provider to monotonicTimeMillis())))
+                return@LaunchedEffect
+            }
             val timer = launch { delay(GAL_SLOW_MS); delayed = true }
             val result = try {
                 browseGalSource(context, provider, queryText, refresh = provider in last.pending, owner = catalogueScope.owner)
@@ -213,14 +243,21 @@ internal fun rememberGalCatalogue(
                 timer.cancel()
             }
             currentCoroutineContext().ensureActive()
-            if (catalogueScope.owner !== touchGalSessionChanges.value || provider.routeRevision() != version)
+            if (catalogueScope.owner !== touchGalSessionChanges.value || provider.routeRevision() != version ||
+                queryText != catalogueScope.online.term.trim() || catalogueScope.online.composing)
                 return@LaunchedEffect
             val current = browseHistory[queryText] ?: GalBrowseBatch()
             val preserved = current.results[provider]?.takeIf { current.routes[provider] == version }?.games.orEmpty()
             val next = if (result.error != null && !result.needsAuthorization && !result.accessDenied)
                 result.copy(games = preserved) else result
+            val now = monotonicTimeMillis()
+            val accepted = when {
+                next.error == null -> current.acceptedAt + (provider to now)
+                next.accessDenied || next.needsAuthorization -> current.acceptedAt - provider
+                else -> current.acceptedAt
+            }
             publishBatch(current.copy(results = current.results + (provider to next), pending = current.pending - provider,
-                completedAt = current.completedAt + (provider to monotonicTimeMillis()), routes = current.routes + (provider to version)))
+                acceptedAt = accepted, completedAt = current.completedAt + (provider to now), routes = current.routes + (provider to version)))
         }
     }
     val suggestions = if (drafting) remember(range, revisions, browseHistory[""], recents, highlightsBySource) {
@@ -262,7 +299,8 @@ internal fun rememberGalCatalogue(
     }
     val groups = remember(discoveredGames, queryText) { groupGalCatalog(discoveredGames).rankForSearch(queryText) }
     fun retryDiscover(option: GalSource?, failuresOnly: Boolean) {
-        if (catalogueScope.owner !== touchGalSessionChanges.value || queryText != catalogueScope.online.term.trim()) return
+        if (!visible || currentRange !== range || catalogueScope.online.composing || galOffline(context) ||
+            catalogueScope.owner !== touchGalSessionChanges.value || queryText != catalogueScope.online.term.trim()) return
         val latest = browseHistory[queryText] ?: return
         val wanted = sourceList.filter {
             val result = latest.results[it]
@@ -280,7 +318,8 @@ internal fun rememberGalCatalogue(
         if (!drafting) return
         browseHistory = browseHistory.filterKeys { it.isEmpty() || term != null && !it.equals(term, true) }
     }
-    return GalCatalogResults(sourceList, groups, feeds, pending, slow, suggestions, ::retryDiscover, ::forget)
+    return GalCatalogResults(sourceList, groups, feeds, pending, slow, suggestions, offline,
+        ::retryDiscover, ::forget)
 }
 
 internal data class GalCatalogCard(
@@ -398,6 +437,9 @@ internal class GalSearchPositions {
 }
 
 internal class GalCatalogControls(
+    val offline: Boolean,
+    val connectionIssue: Boolean,
+    val onLocalGames: () -> Unit,
     val range: GalCatalogScope,
     val catalogueName: String,
     val position: GalSearchPosition,
@@ -448,11 +490,13 @@ internal fun GalCatalogueRail(
     val full = galCollectionTabsWidth(labels)
     val minimum = galCollectionTabsWidth(compactLabels)
     val selected = choices.indexOfFirst { it.first == range.name }.coerceAtLeast(0)
-    val problem = controls.failed > 0 || range.sources.isEmpty()
+    val problem = !controls.offline && controls.failed > 0 || range.sources.isEmpty()
+    val statusIcon = if (controls.offline) Icons.Outlined.WifiOff else Icons.Outlined.Language
     val ink = if (problem) colors.error else colors.onSurfaceVariant
     val description = listOfNotNull(range.title, "$count 部作品".takeIf { count > 0 }, status, "管理来源").joinToString("，")
     val total = controls.sourceCount
     val summary = when {
+        controls.offline -> "离线"
         total == 0 -> "选择来源"
         controls.slow > 0 -> "${controls.slow} 较慢"
         controls.waiting > 0 -> "${total - controls.waiting}/$total"
@@ -478,7 +522,7 @@ internal fun GalCatalogueRail(
                     modifier = Modifier.width((if (roomy) 218.dp else 88.dp) * scale).heightIn(min = 44.dp)
                         .semantics { contentDescription = description },
                     contentPadding = PaddingValues(horizontal = 6.dp)) {
-                    Icon(Icons.Outlined.Language, null, Modifier.size(16.dp), tint = ink)
+                    Icon(statusIcon, null, Modifier.size(16.dp), tint = ink)
                     Spacer(Modifier.width(6.dp))
                     Text(if (roomy) listOfNotNull("$count 部".takeIf { count > 0 }, status).joinToString(" · ") else summary,
                         color = ink, style = MaterialTheme.typography.labelMedium,
@@ -486,12 +530,15 @@ internal fun GalCatalogueRail(
                 }
             } else {
                 MotionIconButton(onClick = onStatus, enabled = enabled, tooltip = description) {
-                    Icon(Icons.Outlined.Language, description, Modifier.size(19.dp), tint = ink)
+                    Icon(statusIcon, description, Modifier.size(19.dp), tint = ink)
                 }
             }
             if (showRefresh) {
                 val label = if (controls.failed > 0) "重试异常来源" else "刷新所选来源"
-                if (onRefresh != null) MotionIconButton(onClick = onRefresh, enabled = enabled,
+                if (controls.offline && controls.searching) MotionIconButton(onClick = controls.onLocalGames,
+                    enabled = enabled, modifier = Modifier.size(44.dp), tooltip = "本机游戏") {
+                    Icon(Icons.Outlined.SportsEsports, "本机游戏", Modifier.size(19.dp), tint = colors.primary)
+                } else if (onRefresh != null) MotionIconButton(onClick = onRefresh, enabled = enabled,
                     modifier = Modifier.size(44.dp), tooltip = label) {
                     Icon(Icons.Outlined.Refresh, label, Modifier.size(18.dp), tint = ink)
                 } else Spacer(Modifier.width(44.dp))

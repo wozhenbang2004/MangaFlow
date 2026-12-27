@@ -7,6 +7,7 @@ import dev.mangaflow.net.DownloadRouteException
 internal enum class WenkuStatus(val label: String, val description: String, val attention: Boolean = false) {
     EMPTY("未连接", "可通过轻小说文库官网登录，其他站点仅提供官网入口。"),
     SAVED("本机已保存", "尚未核验当前登录，可手动验证或查看源站书架。"),
+    ACCESSED("书架可用", "已成功读取文库书架，可手动核对账号身份。"),
     VERIFIED("已验证", "轻小说文库已确认账号身份。"),
     EXPIRED("需要重新登录", "文库要求重新登录，已停止使用原会话。本机书架和阅读记录保留。", true),
     DENIED("访问受限", "文库拒绝了本次访问。请查看官网提示，原登录已保留。", true),

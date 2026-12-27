@@ -3093,7 +3093,7 @@ private fun MangaFlowContent(
                                 loadVolumeCover = { chapter, refresh -> model.volumeCover(current.state.manga.id, chapter, refresh) },
                                 volumeImageHeaders = { chapter -> model.repository.imageHeaders(chapterSourceMangaId(current.state.manga.id, chapter), chapter.id) },
                                 onBack = model::closeDetail,
-                                onRetry = { model.retryDetail(keepLocalDirectory = desktop) },
+                                onRetry = model::retryDetail,
                                 onToggleFavorite = { model.toggleFavorite(current.state.manga) },
                                 onFavoriteResult = { changed -> model.toggleFavorite(current.state.manga, changed) },
                                 onReadDownloaded = model::readCatalogDownload,
@@ -3397,6 +3397,7 @@ private fun MangaFlowContent(
                                             onRefresh = browseActions::refresh,
                                             onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
                                             prepareNextPage = if (restrictedMode) null else model::prepareDiscoveryPage,
+                                            onReconnect = if (restrictedMode) null else ordinaryBrowse::resumeDiscovery,
                                             onManageSources = if (restrictedMode) manageProfileSources else null,
                                             onExplore = if (restrictedMode) null else {
                                                 {

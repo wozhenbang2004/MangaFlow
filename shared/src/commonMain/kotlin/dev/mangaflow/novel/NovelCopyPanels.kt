@@ -245,8 +245,10 @@ internal fun NovelCopyCloudSheet(
 ) {
     val profile by account.profile.collectAsStateWithLifecycle()
     val access by account.access.collectAsStateWithLifecycle()
+    var retired by remember(account, expectedVersion) { mutableStateOf(false) }
     val owner = profile?.let { PanelAccount(it.username, account.sessionVersion) }
-        ?.takeIf { it.version == expectedVersion && it.isCurrent(account) && access != CopySessionAccess.REJECTED }
+        ?.takeIf { !retired && it.version == expectedVersion && it.isCurrent(account) && access != CopySessionAccess.REJECTED }
+    LaunchedEffect(owner) { if (owner == null) retired = true }
     val scope = rememberCoroutineScope()
     val lifetime = remember(account, owner) { PanelLifetime() }
     val shelf = remember(lifetime) { PanelPages<CopyNovelCloudEntry> { it.book.key } }

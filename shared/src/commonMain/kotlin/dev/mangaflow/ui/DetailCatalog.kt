@@ -78,7 +78,6 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
@@ -117,9 +116,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -424,7 +421,7 @@ internal fun DetailCatalog(
     var filterOpen by rememberSaveable(mangaId) { mutableStateOf(false) }
     val canShowFilters = if (desktop) filterOpen || search.isNotEmpty() else mobileSearch
     // A reading state is a query in its own right. Blank text never needs a title index.
-    var readingFilter by rememberSaveable(mangaId, canShowFilters) { mutableStateOf(CatalogReading.ALL) }
+    var readingFilter by rememberSaveable(mangaId) { mutableStateOf(CatalogReading.ALL) }
     val appliedFilter = if (canShowFilters) readingFilter else CatalogReading.ALL
     val searching = search.isNotEmpty() || appliedFilter != CatalogReading.ALL
     val textMatches = rememberMatchingChapters(chapters, search)
@@ -477,6 +474,18 @@ internal fun DetailCatalog(
         filterOpen = false
         mobileSearch = false
         if (!desktop) keyboard?.hide()
+        focus.clearFocus()
+    }
+    fun openOfflineDirectory() {
+        if (!active || completeIds.isEmpty()) return
+        if (android) locateSupersededBySearch = liveLocateRevision()
+        if (!desktop && !mobileSearch) {
+            onOpenMobileSearch()
+            mobileFindRequest = 0
+            mobileSearch = true
+        }
+        chooseReadingFilter(CatalogReading.DOWNLOADED)
+        keyboard?.hide()
         focus.clearFocus()
     }
     fun recordReturnFocus(chapter: Chapter) {
@@ -588,7 +597,7 @@ internal fun DetailCatalog(
                             } else false
                         },
                         onOpenMatch = single?.let { match -> { readChapter(match) } }, showFindShortcut = roomy,
-                        openMatchKey = openKey(single), acceptNumpadEnter = true)
+                        openMatchKey = openKey(single), acceptNumpadEnter = true, refreshingDirectory = showBusy && !emptyCatalog)
                 }
                 if (showOrder) ChapterOrderControl(reversed, active && !sourcePresent, compact = !roomy, onToggle = ::toggleOrder)
                 if (canRevealFilters) DetailAction(Icons.Outlined.Tune,
@@ -657,7 +666,7 @@ internal fun DetailCatalog(
                             ChapterSearchField(chapterQuery, ::editSearch, mobileFindRequest, canAct,
                                 Modifier.weight(1f), showKeyboardOnOpen = true,
                                 onOpenMatch = single?.let { match -> { readChapter(match) } }, openMatchKey = openKey(single),
-                                submitSingleMatch = true)
+                                submitSingleMatch = true, refreshingDirectory = showBusy && !emptyCatalog)
                             if (searching && matches != null && !canBatch && !compact) Text("${searchResults.size} 章",
                                 style = MaterialTheme.typography.labelSmall, color = DetailMuted)
                             if (!compact && chapters.size > 1)
@@ -670,7 +679,9 @@ internal fun DetailCatalog(
                                     DetailAction(Icons.Outlined.Search, "查找章节", enabled = canAct, onClick = openSearch)
                                 else TextButton(onClick = openSearch, enabled = canAct,
                                     modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                    Icon(Icons.Outlined.Search, null, Modifier.size(16.dp))
+                                    if (showBusy) MotionBusyIndicator(Modifier.size(16.dp)
+                                        .semantics { contentDescription = "正在更新目录" }, strokeWidth = 1.6.dp)
+                                    else Icon(Icons.Outlined.Search, null, Modifier.size(16.dp))
                                     Spacer(Modifier.width(5.dp))
                                     Text("查找章节", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                                 }
@@ -727,20 +738,26 @@ internal fun DetailCatalog(
                     onClick = { appliedLocate = locateRevision })
             }
         }
-        if (catalogFailure != null && !emptyCatalog) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
-            DetailAction(Icons.Outlined.Info, "目录加载提示", enabled = active && !sourcePresent,
-                onClick = { shownError = catalogFailure })
-            DetailAction(Icons.Outlined.Refresh, "重新加载目录", enabled = active && !sourcePresent && !loading,
-                onClick = onRetry)
-        }
-        Box(Modifier.fillMaxWidth().height(2.dp).padding(horizontal = 16.dp)) {
-            if (showBusy && motion) LinearProgressIndicator(
-                modifier = Modifier.fillMaxSize(), color = DetailSecondary, trackColor = Color.Transparent)
-            else if (showBusy) Spacer(Modifier.fillMaxSize().background(DetailSecondary.copy(alpha = .48f)).semantics {
-                contentDescription = "正在读取章节"
-                progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
-            })
+        if (catalogFailure != null && !emptyCatalog) {
+            val canAct = active && !sourcePresent && !loading
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    TextButton(onClick = { shownError = catalogFailure }, enabled = canAct,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Icon(Icons.Outlined.Info, "目录加载提示", Modifier.size(16.dp), tint = DetailMuted)
+                        Text("显示已有章节", Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium,
+                            color = DetailMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (completeIds.isNotEmpty() && !appliedFilter.localOnly && !downloadMode && search.isEmpty())
+                    TextButton(onClick = ::openOfflineDirectory, enabled = canAct,
+                        modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text("只看已下载", style = MaterialTheme.typography.labelMedium)
+                    }
+                DetailAction(Icons.Outlined.Refresh, "重新加载目录", enabled = canAct, onClick = onRetry)
+            }
         }
         MotionTabContent(
             selected = group, modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -815,6 +832,10 @@ internal fun DetailCatalog(
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (emptyCatalog && showBusy) MotionBusyIndicator(Modifier.size(18.dp),
+                            color = DetailSecondary, strokeWidth = 1.8.dp)
+                        if (emptyCatalog && !loading && catalogFailure != null)
+                            RecoveryHint(paneActive, tint = DetailMuted)
                         Text(when {
                             loading && emptyCatalog -> "正在读取章节"
                             catalogFailure != null && emptyCatalog -> catalogFailure
@@ -1243,6 +1264,8 @@ private fun detailCatalogFailureLabel(error: String): String = when (error) {
     "再漫画限制了本作品的匿名访问，请查看原站权限说明。" -> "此来源未向匿名访问开放完整目录"
     "包子要求站点验证或拒绝当前访问；当前来源没有自动验证能力。" -> "此来源要求站点验证或限制当前访问"
     "包子要求先完成站点验证，未把验证页当成空目录。" -> "此来源要求完成站点验证"
+    "设备离线，目录尚未更新。" -> "目录尚未更新，联网后可重试"
+    "章节目录读取已中断，请重试。" -> "章节目录读取已中断，请重试"
     "章节目录 超时，请检查网络后重试。" -> "等待章节目录超时"
     "章节目录 连接或数据读取失败，请检查网络后重试。" -> "未能连接来源或完整读取目录"
     "章节目录 来源暂时繁忙，请稍后重试。" -> "来源暂时繁忙"

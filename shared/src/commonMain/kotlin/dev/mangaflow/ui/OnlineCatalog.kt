@@ -10,6 +10,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import dev.mangaflow.MangaViewModel
 import dev.mangaflow.anime.ui.AnimePoster
@@ -93,6 +95,8 @@ private suspend fun OnlineProvider.request(query: String, limit: Int, retry: Boo
     }
 }
 
+private enum class SearchConnection { ACTIVE, BACKGROUND, OFFLINE }
+
 private class OnlineSection(val kind: TodayKind) {
     var group by mutableStateOf(OnlineGroup(kind, emptyList(), loading = true))
         private set
@@ -112,7 +116,7 @@ private class OnlineSection(val kind: TodayKind) {
     /** Keep successful provider results and completion order. A return from detail
      * is local-only, including when the last provider was interrupted on the way out. */
     private suspend fun fetch(
-        sources: List<OnlineProvider>, connection: Flow<Boolean>, previous: OnlineGroup?, query: String,
+        sources: List<OnlineProvider>, connection: Flow<SearchConnection>, previous: OnlineGroup?, query: String,
     ) {
         val requested = linkedSetOf<String>()
         val running = mutableSetOf<String>()
@@ -142,20 +146,28 @@ private class OnlineSection(val kind: TodayKind) {
             }
             val problems = states.mapNotNull { state -> state.problem?.let { state.name + " · " + it } }
             group = OnlineGroup(kind, rows, loading = running.isNotEmpty(),
-                error = if (offline) "网络已断开，保留已返回结果" else problems.joinToString("  ").ifBlank { null },
+                error = when {
+                    !offline -> problems.joinToString("  ").ifBlank { null }
+                    rows.isEmpty() -> "设备离线，联网后可重试"
+                    else -> "设备离线，已保留返回的作品"
+                },
                 sources = states, offline = offline)
         }
         var first = previous == null
-        connection.collectLatest { offline ->
-            if (offline) {
+        connection.collectLatest { state ->
+            if (state != SearchConnection.ACTIVE) {
+                // A stopped window must release its permits and never restart the
+                // search automatically. Results already returned remain selectable.
+                val offline = state == SearchConnection.OFFLINE
                 if (first) requested.addAll(initial.map { it.id })
                 first = false
                 for (id in requested) {
                     if (id in running || id !in answers)
-                        answers[id] = OnlineAnswer(answers[id]?.rows.orEmpty(), "联网后可重试")
+                        answers[id] = OnlineAnswer(answers[id]?.rows.orEmpty(),
+                            if (offline) "查询已中断" else "查询已暂停")
                 }
                 running.clear()
-                publish(offline = true)
+                publish(offline = offline)
             } else coroutineScope {
                 fun start(source: OnlineProvider) {
                     if (source.id in running) return
@@ -190,7 +202,7 @@ private class OnlineSection(val kind: TodayKind) {
         }
     }
 
-    suspend fun load(context: PlatformContext, model: MangaViewModel, request: OnlineQuery) {
+    suspend fun load(context: PlatformContext, model: MangaViewModel, request: OnlineQuery, lifecycle: Lifecycle) {
         val query = request.query.trim()
         if (query.length !in 1..120) {
             group = OnlineGroup(kind, emptyList(), false, "请输入 1 至 120 个字")
@@ -222,8 +234,15 @@ private class OnlineSection(val kind: TodayKind) {
             }
             // Changing settings may revoke a source mid-request. Drop the old
             // results and require another tap before sending a term elsewhere.
-            val connection = ExperiencePolicyStore.get(context).usage
-                .map { it.resources.networkAvailable == false }.distinctUntilChanged()
+            val connection = combine(ExperiencePolicyStore.get(context).usage
+                .map { it.resources.networkAvailable == false }.distinctUntilChanged(),
+                lifecycle.currentStateFlow) { offline, state ->
+                when {
+                    !state.isAtLeast(Lifecycle.State.STARTED) -> SearchConnection.BACKGROUND
+                    offline -> SearchConnection.OFFLINE
+                    else -> SearchConnection.ACTIVE
+                }
+            }.distinctUntilChanged()
             var started = false
             combine(routing.state, availability) { _, _ -> sources.all { it.current() } }
                 .distinctUntilChanged().flowOn(Dispatchers.IO).collectLatest { valid ->
@@ -250,13 +269,14 @@ internal fun rememberOnlineCatalog(model: MangaViewModel, request: OnlineQuery):
         val sections = remember {
             TodayKind.entries.filter { it in request.kinds }.map { OnlineSection(it) }
         }
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
         sections.forEach { section ->
-            LaunchedEffect(section, section.attempt) { section.load(context, model, request) }
+            LaunchedEffect(section, section.attempt, lifecycle) { section.load(context, model, request, lifecycle) }
         }
         val groups = sections.map { it.group }
         OnlineCatalog(groups) { kind, id ->
             val index = sections.indexOfFirst { it.kind == kind }
-            if (index >= 0) sections[index].request(groups[index], id)
+            if (index >= 0 && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) sections[index].request(groups[index], id)
         }
     }
 }

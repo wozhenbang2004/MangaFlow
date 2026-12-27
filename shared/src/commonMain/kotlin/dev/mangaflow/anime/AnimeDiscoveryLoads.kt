@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 internal class AnimeDiscoveryLoads(
     private val scope: CoroutineScope,
     private val repository: AnimeDiscoveryRepository,
+    private val offline: () -> Boolean,
     private val currentFeed: (String) -> AnimeDiscoveryFeed?,
     private val publishFeed: (String, AnimeDiscoveryFeed) -> Unit,
 ) {
@@ -50,6 +51,19 @@ internal class AnimeDiscoveryLoads(
     private val retained = linkedMapOf<RetainedKey, Slot>()
     private var visibleFeeds = emptyMap<String, VisibleFeed>()
     private var visitSequence = 0L
+
+    /** Losing connectivity retires only scheduled reads. Existing cards, page cursors and
+     * a user-initiated request that could still yield a cached page remain valid. */
+    fun stopOfflineRetries() {
+        (slots.values + retained.values).forEach { slot ->
+            slot.sources.forEach { source ->
+                source.retryAt = null
+                source.retryRequest = null
+                source.retryAfterVisit = null
+                source.recovery?.cancel()
+            }
+        }
+    }
 
     fun visible(keys: Set<String>) {
         val previous = visibleFeeds
@@ -337,7 +351,7 @@ internal class AnimeDiscoveryLoads(
         // A cancelled retry was already eligible; a new failure still needs typed evidence.
         val canReopen = remaining == null && isEmptyHomeRead(key, source, request)
         val backoff = remaining ?: RETRY_DELAYS.last().takeIf { canReopen }
-        val wait = backoff?.let {
+        val wait = backoff?.takeUnless { offline() }?.let {
             if (failure == null) it else discoveryRetryDelay(failure, transientDelay = it)?.coerceAtLeast(it)
         }
         source.retryAt = wait?.let { monotonicTimeMillis() + it }
@@ -366,7 +380,7 @@ internal class AnimeDiscoveryLoads(
         recovery = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 delay((deadline - monotonicTimeMillis()).coerceAtLeast(1L))
-                if (slots[key] === slot && currentFeed(key)?.query == slot.query && source.generation == generation &&
+                if (!offline() && slots[key] === slot && currentFeed(key)?.query == slot.query && source.generation == generation &&
                     source.retryRequest === retry && visibleFeeds[key] === view) {
                     if (slot.cacheEpoch != repository.cacheEpoch || source.route != routeFor(source.query)) {
                         ensure(key)

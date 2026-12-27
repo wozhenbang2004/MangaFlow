@@ -80,6 +80,7 @@ import dev.mangaflow.ui.catalogueRowFeedback
 import dev.mangaflow.ui.searchMatchText
 import dev.mangaflow.ui.rememberSearchReceipt
 import dev.mangaflow.ui.searchReceipt
+import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MangaMotion
@@ -715,6 +716,7 @@ internal fun AnimeSearchProgressSheet(
                 Text("重试 $failed 项", style = MaterialTheme.typography.labelMedium, maxLines = 1)
             }
         }
+        RecoveryHint(active = failed > 0 && filter != 1)
         AnimePaneLayout(Modifier.fillMaxWidth().heightIn(max = 460.dp), minimumWidth = 600.dp, selectionKey = filter,
             showSidebar = search.sources.isNotEmpty(), compactHeader = {
                 if (search.sources.isNotEmpty()) {

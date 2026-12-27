@@ -397,6 +397,7 @@ fun DiscoverScreen(
     adultProfile: Boolean = false,
     active: Boolean = true,
     prepareNextPage: (suspend (BrowseState) -> Unit)? = null,
+    onReconnect: ((Long) -> Unit)? = null,
     onArtworkVisibility: (Boolean) -> Unit = {},
     history: List<ReadingProgress> = emptyList(),
     favorites: List<Manga> = emptyList(),
@@ -478,7 +479,7 @@ fun DiscoverScreen(
                 active = unobscured && selectedPane,
                 canAutoAdvance = canAutoAdvance,
                 onRefresh = onRefresh, onRetry = onRetry, onMore = onMore, onOpen = onOpen,
-                prepareNextPage = prepareNextPage,
+                prepareNextPage = prepareNextPage, onReconnect = onReconnect,
                 onManageSources = onManageSources, onExplore = onExplore,
                 sourceHeader = sourceHeader, onRetrySourceFilters = onRetrySourceFilters.takeIf { selectedPane },
                 adultProfile = adultProfile,
@@ -1123,6 +1124,7 @@ private fun SearchFeedback(search: BrowseState, index: Boolean, adult: Boolean, 
                     tag != null -> "可以移除最近选中的标签「${tag.name}」，扩大查找范围。"
                     else -> "试试缩短关键词，或使用作品的其他译名。"
                 }
+                if (search.error != null || failures.isNotEmpty()) RecoveryHint(active)
                 CatalogueState(title, detail, selectableDetail = search.error != null) {
                     if (search.error != null || failures.isNotEmpty()) TextButton(onClick = onRetry, enabled = active,
                         modifier = Modifier.heightIn(min = 48.dp)) {
@@ -1343,6 +1345,7 @@ private fun DiscoveryPane(
     onMore: () -> Unit,
     onManageSources: (() -> Unit)?,
     prepareNextPage: (suspend (BrowseState) -> Unit)?,
+    onReconnect: ((Long) -> Unit)?,
     onExplore: (() -> Unit)?,
     sourceHeader: (@Composable () -> Unit)?,
     onRetrySourceFilters: (() -> Unit)?,
@@ -1855,6 +1858,7 @@ private fun DiscoveryPane(
                         }
                         TextButton(onClick = onRetry, enabled = active) { Text("重试") }
                     }
+                    RecoveryHint(active, request = state.reconnectRequest, onReconnect = onReconnect)
                     if (expanded) Text(state.error, style = MaterialTheme.typography.bodySmall, color = muted,
                         modifier = Modifier.padding(bottom = 8.dp))
                 }
@@ -1888,7 +1892,10 @@ private fun DiscoveryPane(
                         EmptyMessage("来源尚未就绪", state.error,
                             action = onManageSources?.let { "选择来源" },
                             onAction = { onManageSources?.invoke() })
-                    else -> EmptyMessage("暂时没能加载", state.error, "重试", onRetry)
+                    else -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        EmptyMessage("暂时没能加载", state.error, "重试", onRetry)
+                        RecoveryHint(active, request = state.reconnectRequest, onReconnect = onReconnect)
+                    }
                 }
             }
         } else if (state.items.isEmpty()) {
@@ -2003,7 +2010,8 @@ private fun DiscoveryPane(
                 else if (state.error != null) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(state.error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        TextButton(onClick = onRetry) { Text("重试") }
+                        RecoveryHint(active, request = state.reconnectRequest, onReconnect = onReconnect)
+                        TextButton(onClick = onRetry, enabled = active) { Text("重试本页") }
                     }
                 } else {
                     if (state.hasMore || state.loadingMore) Box(Modifier.fillMaxWidth().height(48.dp),

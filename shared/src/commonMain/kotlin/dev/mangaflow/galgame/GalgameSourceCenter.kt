@@ -9,6 +9,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import dev.mangaflow.ui.RecoveryHint
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -87,7 +88,7 @@ internal fun GalSourceCenter(
             }
             GalChoiceMenu("更多浏览工具", overflowGlyph = 18.dp) {
                 if (!drafting && feeds.values.any { !it.needsAuthorization }) add(ActionMenuEntry("刷新当前范围",
-                    enabled = pending.isEmpty(), icon = Icons.Outlined.Refresh) { retryDiscover() })
+                    enabled = pending.isEmpty() && !results.offline, icon = Icons.Outlined.Refresh) { retryDiscover() })
                 add(ActionMenuEntry("鲲站筛选", icon = Icons.Outlined.Tune) { onTool(GalDiscoveryTool.KUNGAL_BROWSER) })
                 add(ActionMenuEntry("发行日历", icon = Icons.Outlined.CalendarMonth) { onTool(GalDiscoveryTool.CALENDAR) })
                 add(ActionMenuEntry("NextMoe 榜单", icon = Icons.Outlined.Leaderboard) { onTool(GalDiscoveryTool.NEXTMOE_RANKINGS) })
@@ -96,26 +97,34 @@ internal fun GalSourceCenter(
         if (!drafting && range.sources.isNotEmpty()) {
             val summary = listOfNotNull(
                 range.title,
-                "已响应 ${sourceList.size - pending.size} / ${sourceList.size}".takeIf { sourceList.isNotEmpty() },
+                "已读取 ${sourceList.size - pending.size - failedCount} / ${sourceList.size}".takeIf { sourceList.isNotEmpty() },
                 "${results.slow.size} 个响应较慢".takeIf { results.slow.isNotEmpty() },
-                "$failedCount 个异常".takeIf { failedCount > 0 },
+                "${results.deferredCount} 个待读取".takeIf { results.deferredCount > 0 },
+                "${failedCount - results.deferredCount} 个异常".takeIf { failedCount > results.deferredCount },
                 "$retainedCount 个保留上次结果".takeIf { retainedCount > 0 },
                 (if (queryText.isEmpty()) "$unsupported 个仅供搜索" else "$unsupported 个需调整关键词")
                     .takeIf { unsupported > 0 },
             ).joinToString(" · ")
+            RecoveryHint(active = results.connectionIssue)
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 itemVerticalAlignment = Alignment.CenterVertically) {
                 Text(summary, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (retryCount > 0) MotionTextButton(onClick = { retryDiscover(failuresOnly = true) }) {
-                    Text("重试 $retryCount 个失败来源")
+                if (retryCount > 0 && !results.offline) MotionTextButton(onClick = { retryDiscover(failuresOnly = true) }) {
+                    Text(if (results.deferredCount > 0) "重新读取 $retryCount 个来源" else "重试 $retryCount 个失败来源")
+                }
+                if (results.connectionIssue) MotionTextButton(onClick = {
+                    if (ownsPage()) { catalogue.onLocalGames(); onDismiss() }
+                }) {
+                    Text("查看本机游戏")
                 }
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             ManagementResultFilter("全部类型", categoryName == null, true) { categoryName = null }
             if (issuesOnly || issueCount > 0) {
-                ManagementResultFilter("异常 · $issueCount", issuesOnly, true) { categoryName = "issues" }
+                ManagementResultFilter(if (results.deferredCount > 0) "待处理 · $issueCount" else "异常 · $issueCount",
+                    issuesOnly, true) { categoryName = "issues" }
             }
             GalSourceKind.entries.forEach { kind ->
                 ManagementResultFilter(kind.title, category == kind, true) { categoryName = kind.name }
@@ -141,10 +150,11 @@ internal fun GalSourceCenter(
                     provider in pending -> "重试中…"
                     authorize -> account.status
                     result.games.isNotEmpty() -> "保留 ${result.games.size} 部"
+                    result.deferred -> "待读取"
                     else -> "读取失败"
                 }
                 SearchProviderLine(provider.title, status, result.error,
-                    onRetry = if (provider in pending) null else ({
+                    onRetry = if (provider in pending || results.offline && !authorize) null else ({
                         if (authorize) touchGalSettings = !touchGalSettings else retryDiscover(provider)
                     }), actionLabel = if (authorize) (if (touchGalSettings) "收起" else "授权") else "重试") {
                     Icon(if (authorize) Icons.Outlined.Lock else Icons.Outlined.Language, null,
@@ -175,11 +185,14 @@ internal fun GalSourceCenter(
                     !enabled -> "已停用"
                     option in results.slow -> if (result?.games.isNullOrEmpty()) "响应较慢，仍在读取" else "刷新较慢 · 保留上次结果"
                     option in pending -> if (result?.games.isNullOrEmpty()) "读取中" else "正在刷新 · 保留上次结果"
+                    result?.deferred == true && result.games.isEmpty() -> "待读取"
+                    result?.deferred == true -> "保留 ${result.games.size} 部 · 待更新"
                     result?.error != null -> if (result.games.isEmpty()) result.error
                         else "${result.error} 已保留 ${result.games.size} 部。"
                     result != null && result.games.isEmpty() -> if (queryText.isEmpty()) "目录暂无条目" else "未匹配"
-                    result != null && (option == GalSource.AUTHOR || option == GalSource.GALZY && queryText.isEmpty()) ->
+                    result != null && option.localCatalogue(queryText) ->
                         "预置 · ${result.games.size} 部"
+                    result != null && results.offline -> "缓存 · ${result.games.size} 部"
                     result != null -> "${result.games.size} 部"
                     option == GalSource.TOUCHGAL -> "${account.status} · 搜索 3 至 100 字"
                     !drafting && option in range.sources -> option.queryHint(queryText)
@@ -188,7 +201,8 @@ internal fun GalSourceCenter(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     GalSourceChoice(option.title, status, source == option && enabled, enabled = enabled, modifier = Modifier.weight(1f),
                         alignStatus = result?.error == null && status.orEmpty().length <= 10,
-                        problem = option in failed || option == GalSource.TOUCHGAL && account.needsAttention) {
+                        problem = option in failed && result?.deferred != true ||
+                            option == GalSource.TOUCHGAL && account.needsAttention) {
                         chooseScope(option.name)
                         onDismiss()
                     }
@@ -197,7 +211,7 @@ internal fun GalSourceCenter(
                         MotionIconButton(onClick = { touchGalSettings = !touchGalSettings }, tooltip = action) {
                             Icon(Icons.Outlined.Lock, action, Modifier.size(18.dp))
                         }
-                    } else if (option in failed && enabled) {
+                    } else if (option in failed && enabled && !results.offline) {
                         MotionIconButton(onClick = { retryDiscover(option) }, tooltip = "重试${option.title}") {
                             Icon(Icons.Outlined.Refresh, "重试${option.title}", Modifier.size(18.dp),
                                 tint = MaterialTheme.colorScheme.error)

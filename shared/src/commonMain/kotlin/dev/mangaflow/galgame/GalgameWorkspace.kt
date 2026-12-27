@@ -95,7 +95,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 internal enum class ArtTarget { COVER, BACKDROP }
-internal enum class GalDiscoveryTool { CALENDAR, KUNGAL_BROWSER, NEXTMOE_RANKINGS }
+internal enum class GalDiscoveryTool(val provider: GalSource) {
+    CALENDAR(GalSource.KUNGAL), KUNGAL_BROWSER(GalSource.KUNGAL), NEXTMOE_RANKINGS(GalSource.NEXTMOE),
+}
 
 // Only the open tool's results survive its child detail. Never save network payloads to the bundle.
 internal sealed interface GalToolPage
@@ -500,11 +502,11 @@ internal fun GalgameWorkspace(
     LaunchedEffect(library) { library.load(); library.downloads.restore() }
     val items = library.items.orEmpty()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    // Both personal shelves are opt-in. Leaving this view/account discards their selection.
+    // Personal shelves are opt-in. Leaving this view/account discards their selection.
     val personalPicks by rememberUpdatedState(rememberPersonalPicksEnabled(TodayKind.GAME))
     var shelf by remember(library, view, active, catalogueScope, range) { mutableStateOf<GalShelfPage?>(null) }
     LaunchedEffect(lifecycle, personalPicks, shelf, input.open) {
-        if (!lifecycle.isAtLeast(Lifecycle.State.STARTED) || input.open || !personalPicks && shelf == GalShelfPage.PICKS)
+        if (!lifecycle.isAtLeast(Lifecycle.State.STARTED) || !personalPicks && shelf == GalShelfPage.PICKS)
             shelf = null
     }
     var lastLaunchedId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1069,8 +1071,9 @@ internal fun GalgameWorkspace(
     }
     val filtersHideResults = !discover && !resetTimeline && libraryFilter != clearFilter && filtered.isEmpty() &&
         localResults?.hasVisibleMatch == true
+    val showSourcePicker = sourcePickerOpen && discoveryTool == null && !downloadQueueOpen && visit == null && website == null
     val results = rememberGalCatalogue(context, catalogueScope, range, sourceList, queryText, drafting,
-        active = discover && active && !onlineInput.composing && (stageVisible || sourcePickerOpen) &&
+        active = discover && active && !onlineInput.composing && (stageVisible || showSourcePicker) &&
             lifecycle.isAtLeast(Lifecycle.State.STARTED),
         recents = recents, highlightsBySource = highlightsBySource)
     val groups = results.groups
@@ -1180,9 +1183,18 @@ internal fun GalgameWorkspace(
     val unsupported = range.sources.size - sourceList.size
     fun retryDiscover(option: GalSource? = null, failuresOnly: Boolean = false) = results.retry(option, failuresOnly)
     val canExpandSearch = discover && queryText.isNotEmpty() && !range.all &&
+        !results.offline &&
         enabledSources.any { it !in range.sources && it.queryHint(queryText) == null } &&
         (slow.isNotEmpty() || pending.isEmpty() && feeds.size == sourceList.size)
     val catalogue = GalCatalogControls(
+        offline = results.offline, connectionIssue = results.connectionIssue,
+        onLocalGames = {
+            if (discover && viewName == view.name && workspaceActive && !working && !input.composing &&
+                (stageVisible || showSourcePicker) && accountRevision === touchGalSessionChanges.value) {
+                sourcePickerOpen = false
+                shelf = GalShelfPage.LOCAL
+            }
+        },
         range = range, catalogueName = catalogueKey, searching = searching, position = searchPosition,
         failed = failedCount, waiting = pending.size, slow = slow.size, sourceCount = sourceList.size,
         selectedOrigin = discoverySelection.takeIf { activeSelection != null }, onChoose = ::chooseScope,
@@ -1264,6 +1276,14 @@ internal fun GalgameWorkspace(
     fun sourceAllowed(source: GalSource) = source.name !in hiddenSources &&
         (source != GalSource.TOUCHGAL || touchGalConfigured && touchGalAccessCurrent(accountRevision))
 
+    fun showDiscoveryTool(tool: GalDiscoveryTool) {
+        if (!workspaceActive || working || viewName != view.name || !discover || discoveryTool != null ||
+            detailHistory.isNotEmpty() || !(stageAvailable || sourcePickerOpen) ||
+            touchGalSessionChanges.value !== accountRevision) return
+        if (sourceAllowed(tool.provider)) discoveryTool = tool
+        else notify("${tool.provider.title} 已停用，请先在目录来源中启用。")
+    }
+
     fun openStageGame(game: GalGame, launch: Boolean, tab: GalDetailTab = GalDetailTab.OVERVIEW) {
         if (!ownsRows()) return
         if (!discover) {
@@ -1317,8 +1337,8 @@ internal fun GalgameWorkspace(
         GalgameStage(stageItems, selected, view, input, working || (!discover && !library.loaded),
             onNavigate = onNavigate, onView = ::selectView,
             onDownloads = { downloadQueueOpen = true },
-            onCalendar = { discoveryTool = GalDiscoveryTool.CALENDAR },
-            onRankings = { discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS },
+            onCalendar = { showDiscoveryTool(GalDiscoveryTool.CALENDAR) },
+            onRankings = { showDiscoveryTool(GalDiscoveryTool.NEXTMOE_RANKINGS) },
             onImport = {
                 if (library.unreadable) notify("无法读取既有游戏库，已保留原数据。") else { importIssue = null; importing = true }
             },
@@ -1467,6 +1487,8 @@ internal fun GalgameWorkspace(
                     selectedSource.queryHint(queryText)?.let { "${selectedSource.title} · $it" }
                 }
                     ?: if (queryText.isEmpty()) "请输入标题搜索这些来源" else "请缩短关键词或切换来源"
+                results.offline -> "当前范围没有可显示的本机目录或缓存作品"
+                results.deferredCount > 0 -> "还有 ${results.deferredCount} 个来源尚未读取，可手动重试"
                 waitingLabel != null -> "已响应 ${sourceList.size - pending.size} / ${sourceList.size} · $waitingLabel"
                 pending.isNotEmpty() || feeds.size < sourceList.size -> "正在加载线上作品…"
                 allDiscoverSourcesFailed -> failed.values.singleOrNull()?.error ?: "所选来源暂时不可用，可在来源中查看原因"
@@ -1485,6 +1507,8 @@ internal fun GalgameWorkspace(
                 range.sources.isEmpty() -> "选择来源"
                 sourceList.isEmpty() -> if (queryText.isEmpty()) "仅搜索" else "调整关键词"
                 drafting -> "${sourceList.size} 个来源"
+                results.offline -> "离线 · 本机目录与缓存"
+                results.deferredCount > 0 -> "${results.deferredCount} 个来源待读取"
                 waitingLabel != null -> "${sourceList.size - pending.size}/${sourceList.size} · $waitingLabel"
                 pending.isNotEmpty() -> "已响应 ${sourceList.size - pending.size} / ${sourceList.size}" +
                     if (failedCount > 0) " · $failedCount 异常" else ""
@@ -1494,13 +1518,13 @@ internal fun GalgameWorkspace(
                 else -> "${sourceList.size} 个来源"
             },
             onRefreshSources = when {
-                !discover || drafting -> null
+                !discover || drafting || results.offline -> null
                 retryCount > 0 -> ({ retryDiscover(failuresOnly = true) })
                 pending.isEmpty() && failedCount == 0 && feeds.isNotEmpty() -> ({ retryDiscover() })
                 else -> null
             },
             onExpandSearch = if (canExpandSearch) ({ chooseScope("all") }) else null,
-            onRetryEmpty = if (discover && retryCount > 0)
+            onRetryEmpty = if (discover && retryCount > 0 && !results.offline)
                 ({ retryDiscover(failuresOnly = true) }) else null)
 
         visit?.takeIf { session.credentials === accountRevision }?.let { visit ->
@@ -1609,7 +1633,7 @@ internal fun GalgameWorkspace(
 
     val page = shelf
     val recentAvailable = page != null && (page != GalShelfPage.PICKS || personalPicks) &&
-        active && toolsClosed && !storageOpen && selectedOnlineDetail == null && !input.open && input.term.isEmpty() &&
+        active && toolsClosed && !storageOpen && selectedOnlineDetail == null &&
         lifecycle.isAtLeast(Lifecycle.State.STARTED)
     // A panel reopened on the same tab has a different owner, even if its data is identical.
     val panelOwner = remember(recentAvailable, page, library, view, range, accountRevision) { Any() }
@@ -1622,7 +1646,7 @@ internal fun GalgameWorkspace(
         val offered = if (discover && !searching && discoveryFilter == GalDiscoveryFilter.ALL) groups else emptyList()
         GalRecentPanel(library, installationChecks, hiddenSources, touchGalConfigured, enabled = canChoose(),
             page = page, personalPicks = personalPicks, catalog = offered,
-            onPage = { if (canChoose() && personalPicks) shelf = it },
+            onPage = { if (canChoose() && (it != GalShelfPage.PICKS || personalPicks)) shelf = it },
             onDismiss = { if (currentPanel === panelOwner) shelf = null },
             onLibrary = if (view == GalView.LIBRARY) null else ({
                 if (canChoose()) {
@@ -1643,7 +1667,7 @@ internal fun GalgameWorkspace(
                 if (!canChoose() || library.items !== items || !game.todayVisible(hiddenSources, touchGalConfigured) ||
                     library.items?.firstOrNull { it.id == game.id } != game) return@choose
                 // A stale window action must never start a replacement process, even for the same edition.
-                if (launch && (page != GalShelfPage.RECENT || library.runningGame(game.id) !== expected ||
+                if (launch && (page == GalShelfPage.PICKS || library.runningGame(game.id) !== expected ||
                         expected != null && expected.display == null ||
                         expected == null && (!game.hasGalLaunchTarget() || game.id in library.activeSessions ||
                             library.isStarting(game.id) || library.activeSaveGame == game.id))) return@choose
@@ -1656,7 +1680,6 @@ internal fun GalgameWorkspace(
                 }
             })
     }
-    val showSourcePicker = sourcePickerOpen && discoveryTool == null && !downloadQueueOpen && visit == null && website == null
     val sourcePickerState = rememberSaveableStateHolder()
     if (showSourcePicker) sourcePickerState.SaveableStateProvider("providers") {
         CompositionLocalProvider(websiteOpener) {
@@ -1687,7 +1710,7 @@ internal fun GalgameWorkspace(
                     }
                 },
                 onDownloads = { downloadQueueOpen = true },
-                onTool = { discoveryTool = it },
+                onTool = ::showDiscoveryTool,
                 onDismiss = {
                     sourcePickerOpen = false
                     sourcePickerState.removeState("providers")
@@ -1695,10 +1718,12 @@ internal fun GalgameWorkspace(
         }
     }
 
-    if (selectedOnlineDetail == null) discoveryTool?.let { tool ->
+    if (selectedOnlineDetail == null && active) discoveryTool?.let { tool ->
         discoveryToolState.SaveableStateProvider(tool.name) {
             val openWork: (GalOnlineGame) -> Unit = { work ->
-                if (discoveryTool == tool && detailHistory.isEmpty()) openDetail(work)
+                if (discoveryTool == tool && workspaceActive && detailHistory.isEmpty() &&
+                    work.source == tool.provider && sourceAllowed(work.source) &&
+                    touchGalSessionChanges.value === accountRevision) openDetail(work)
             }
             val dismissTool = {
                 if (discoveryTool == tool && detailHistory.isEmpty()) {
@@ -1706,7 +1731,9 @@ internal fun GalgameWorkspace(
                     discoveryTool = null
                 }
             }
-            when (tool) {
+            if (!sourceAllowed(tool.provider)) {
+                GalPanel("来源已停用", dismissTool) { Text("请先在目录来源中启用${tool.provider.title}。") }
+            } else when (tool) {
                 GalDiscoveryTool.CALENDAR -> GalKungalReleaseCalendar(openWork, dismissTool, session.toolMemory)
                 GalDiscoveryTool.KUNGAL_BROWSER -> GalKungalDiscovery(openWork, dismissTool, session.toolMemory)
                 GalDiscoveryTool.NEXTMOE_RANKINGS -> GalNextMoeRankings(openWork, dismissTool, session.toolMemory)
@@ -2072,15 +2099,31 @@ internal fun GalgameWorkspace(
     } }
     if (downloadQueueOpen && editor == null && website == null && windowsEntryChoice == null) {
         downloadQueueState.SaveableStateProvider("queue") {
+            fun ownsQueue() = downloadQueueOpen && workspaceActive && !working && editor == null &&
+                website == null && windowsEntryChoice == null && lifecycle.isAtLeast(Lifecycle.State.STARTED) &&
+                (platformKind != PlatformKind.ANDROID || lifecycle == Lifecycle.State.RESUMED) &&
+                touchGalSessionChanges.value === accountRevision
             GalDownloadQueue(library, onDismiss = ::dismissDownloads,
-                onViewWork = { work ->
+                onViewWork = viewWork@{ work ->
+                    if (!ownsQueue()) return@viewWork
+                    if (!sourceAllowed(work.source)) {
+                        notify("此来源暂不可用，请先核对来源设置和授权。")
+                        return@viewWork
+                    }
                     downloadQueueOpen = false
                     val edition = galDirectCatalog.firstOrNull { it.stageId == work.stageId }?.let(::galAuthorGameForDevice) ?: work
                     detailHistory = detailHistory + GalDetailVisit(edition, GalDetailTab.EDITIONS,
                         nextDetailSerial++, returnToDownloads = true)
                 },
-                onPlay = { game -> dismissDownloads(); openLocalOrDetail(game, launch = true) },
-                onEdit = { game -> editor = GalEditor(game) },
+                onPlay = { game ->
+                    if (ownsQueue() && !game.hidden && library.items?.contains(game) == true) {
+                        dismissDownloads()
+                        openLocalOrDetail(game, launch = true)
+                    }
+                },
+                onEdit = { game ->
+                    if (ownsQueue() && !game.hidden && library.items?.contains(game) == true) editor = GalEditor(game)
+                },
                 onPrepare = { owner, key, password, destination ->
                     library.downloads.prepare(key, password, destination) { registerArchive(owner, it) }
                 },

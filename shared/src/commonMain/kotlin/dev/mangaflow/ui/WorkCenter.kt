@@ -1,8 +1,6 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -22,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.semantics.*
@@ -289,6 +288,7 @@ private fun OnlineHeading(
 ) {
     val colors = MaterialTheme.colorScheme
     val failed = group.sources.count { it.problem != null }
+    val retrySource = source?.takeIf { it.problem != null && !it.loading }
     val retry = !group.offline && (failed > 0 || group.error != null && group.sources.isEmpty() && !group.loading)
     val status = when {
         source != null -> "${source.name} · ${source.status}"
@@ -305,43 +305,83 @@ private fun OnlineHeading(
                 liveRegion = LiveRegionMode.Polite
             }, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (rememberDelayedBusy(group.loading)) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-            if (retry) MotionTextButton(onClick = { onRequest(null) }, modifier = Modifier.heightIn(min = 44.dp)) {
+            if (retry) MotionTextButton(onClick = { onRequest(retrySource?.id) }, modifier = Modifier.heightIn(min = 44.dp)) {
                 Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
-                Text(if (failed > 1) "重试 $failed 个来源" else "重试")
+                Text(when {
+                    retrySource != null -> "重试此来源"
+                    failed > 1 -> "重试 $failed 个来源"
+                    else -> "重试"
+                })
             }
         }
-        if (group.sources.size > 1) DirectoryOptions {
-            DirectoryFilter("全部", "${group.rows.size} 项", source == null, enabled = true) { onSource(null) }
-            group.sources.forEach { item -> key(item.id) {
-                val hasRows = !item.keys.isNullOrEmpty()
-                val query = !item.requested || item.problem != null && !hasRows
-                val subtitle = when {
-                    !item.requested -> "点按搜索"
-                    query && !group.offline -> "点按重试"
-                    else -> item.status
-                }
-                DirectoryFilter(item.name, subtitle, source?.id == item.id,
-                    enabled = hasRows || query && !group.offline && !item.loading,
-                    failed = item.problem != null) {
-                    if (query) onRequest(item.id) else onSource(item.id)
-                }
-            } }
+        if (group.sources.size > 1) DirectoryOptions(group, source, onSource, onRequest)
+        val details = when {
+            group.offline -> group.error
+            source?.problem != null -> source.problem
+            failed > 1 -> null
+            else -> group.error
         }
-        if (group.error != null) Text(group.error, Modifier.padding(top = 5.dp),
+        if (details != null) Text(details, Modifier.padding(top = 5.dp),
             color = if (group.offline) colors.onSurfaceVariant else colors.error, style = MaterialTheme.typography.bodySmall)
+        if (!group.offline && failed > 1 && source?.problem == null) {
+            var expanded by remember(group.kind, group.sources.map { it.id }) { mutableStateOf(false) }
+            MotionTextButton(onClick = { expanded = !expanded }, modifier = Modifier.heightIn(min = 44.dp)) {
+                Text(if (expanded) "收起原因" else "查看 $failed 个来源的失败原因")
+                Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(16.dp))
+            }
+            if (expanded) group.sources.forEach { item ->
+                if (item.problem != null) Text("${item.name} · ${item.problem}", Modifier.padding(vertical = 3.dp),
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+        }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DirectoryOptions(content: @Composable () -> Unit) {
-    // Desktop users can reach every provider without a horizontal-scroll gesture.
-    if (dev.mangaflow.platform.platformKind == dev.mangaflow.platform.PlatformKind.DESKTOP) {
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)) { content() }
-    } else {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) { content() }
+private fun DirectoryOptions(
+    group: OnlineGroup, source: OnlineSourceStatus?, onSource: (String?) -> Unit, onRequest: (String?) -> Unit,
+) {
+    val all = ActionMenuEntry("全部来源 · ${group.rows.size} 项", selected = source == null) { onSource(null) }
+    val commands = group.sources.map { item ->
+        val hasRows = !item.keys.isNullOrEmpty()
+        val query = !item.requested || item.problem != null && !hasRows
+        val label = when {
+            query && group.offline -> "设备离线"
+            !item.requested -> "点按搜索"
+            query -> "点按重试"
+            else -> item.status
+        }
+        ActionMenuEntry("${item.name} · $label", enabled = hasRows || query && !group.offline && !item.loading,
+            selected = source?.id == item.id) {
+            if (query) onRequest(item.id) else onSource(item.id)
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val wide = maxWidth >= 112.dp * (1 + commands.size) * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        if (wide) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                DirectoryFilter("全部", "${group.rows.size} 项", source == null, enabled = true, action = all.onClick)
+                group.sources.forEachIndexed { i, item -> key(item.id) {
+                    val command = commands[i]
+                    DirectoryFilter(item.name, command.label.removePrefix("${item.name} · "), command.selected == true,
+                        enabled = command.enabled, failed = item.problem != null, action = command.onClick)
+                } }
+            }
+        } else {
+            var open by remember(group.kind, group.sources.map { it.id }) { mutableStateOf(false) }
+            val returned = group.sources.count { it.requested && !it.loading && it.problem == null }
+            Box {
+                MotionTextButton(onClick = { open = true }, modifier = Modifier.heightIn(min = 44.dp)) {
+                    Text(source?.name ?: "全部来源")
+                    Text("已返回 $returned / ${group.sources.size}", Modifier.padding(horizontal = 8.dp),
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Icon(Icons.Outlined.ExpandMore, "选择或搜索来源", Modifier.size(17.dp))
+                }
+                AnchoredActionMenu(open, listOf(all) + commands, { open = false }, alignToStart = true)
+            }
+        }
     }
 }
 
@@ -356,7 +396,7 @@ private fun DirectoryFilter(
         .preferencePointerSurface(interaction)
         .semantics { selected = active }
         .clickable(interaction, null, enabled = enabled, role = Role.Button, onClick = action)
-        .motionPress(interaction, enabled = enabled).widthIn(min = 68.dp).heightIn(min = 48.dp)
+        .motionPress(interaction, enabled = enabled, pressedScale = 1f).widthIn(min = 68.dp).heightIn(min = 48.dp)
         .padding(horizontal = 12.dp, vertical = 5.dp), verticalArrangement = Arrangement.Center) {
         Text(name, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
             color = if (active) colors.onPrimaryContainer else colors.onSurface)

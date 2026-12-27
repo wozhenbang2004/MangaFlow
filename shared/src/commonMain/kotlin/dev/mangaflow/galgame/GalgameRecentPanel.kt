@@ -25,8 +25,13 @@ import kotlinx.coroutines.withContext
 /** Only confirmed opens on a registered local edition or a live embedded window qualify.
  * A launch request, an imported duration or another edition of the same title never does. */
 private fun recentGames(
-    records: List<GalGame>, windows: Map<String, Long>, hidden: Set<String>, authorized: Boolean,
+    records: List<GalGame>, windows: Map<String, Long>, hidden: Set<String>, authorized: Boolean, local: Boolean,
 ): List<GalGame> {
+    if (local) return records.filter { game ->
+        game.todayVisible(hidden, authorized) && (game.id in windows || game.hasGalLaunchTarget() &&
+            (game.folderUri != null || game.androidPackageName != null || game.pspDocumentUri != null))
+    }.sortedWith(compareByDescending<GalGame> { it.id in windows }
+        .thenByDescending { windows[it.id] ?: it.lastOpenedAt }.thenByDescending { it.addedAt })
     val limit = maxOf(5, windows.size)
     val selected = ArrayList<GalGame>(limit + 1)
     fun time(game: GalGame) = windows[game.id] ?: game.lastOpenedAt
@@ -44,7 +49,7 @@ private fun recentGames(
     return selected
 }
 
-internal enum class GalShelfPage(val title: String) { RECENT("继续游戏"), PICKS("为你选") }
+internal enum class GalShelfPage(val title: String) { RECENT("继续游戏"), LOCAL("本机入口"), PICKS("为你选") }
 
 @Composable
 internal fun GalRecentPanel(
@@ -54,18 +59,20 @@ internal fun GalRecentPanel(
     onCatalog: (GalCatalogGroup) -> Unit,
     onChoose: (GalGame, GalRunningSession?, Boolean) -> Unit,
 ) {
-    GalPanel(if (personalPicks) "本机游戏" else "本机续玩", onDismiss, maximumWidth = 680.dp,
+    GalPanel("本机游戏", onDismiss, maximumWidth = 680.dp,
         footerInHeader = true, footer = if (onLibrary == null) null else ({
             MotionTextButton(onClick = onLibrary, enabled = enabled) { Text("打开游戏库") }
         })) {
-        if (personalPicks) CollectionTabs(GalShelfPage.entries.map { it.title }, page.ordinal,
-            { onPage(GalShelfPage.entries[it]) }, Modifier.fillMaxWidth(), enabled = enabled)
+        val pages = GalShelfPage.entries.filter { it != GalShelfPage.PICKS || personalPicks }
+        CollectionTabs(pages.map { it.title }, pages.indexOf(page).coerceAtLeast(0),
+            { onPage(pages[it]) }, Modifier.fillMaxWidth(), enabled = enabled)
         val items = library.items
         when {
             library.unreadable -> Text("暂时无法读取游戏库，已有记录已保留。")
             items == null -> Text("正在读取本机记录…")
-            page == GalShelfPage.RECENT ->
-                GalRecentRows(items, library, checks, hidden, authorized, enabled, onChoose)
+            page != GalShelfPage.PICKS -> key(page) {
+                GalRecentRows(items, library, checks, hidden, authorized, enabled, page == GalShelfPage.LOCAL, onChoose)
+            }
             personalPicks -> GalPickDeck(items, library.activeSessions.toSet(), hidden, authorized, catalog, enabled) { pick ->
                 if (pick.group != null) onCatalog(pick.group) else onChoose(pick.game, null, false)
             }
@@ -77,7 +84,7 @@ internal fun GalRecentPanel(
 @Composable
 private fun GalRecentRows(
     items: List<GalGame>, library: GalGameLibrary, checks: GalAppChecks, hidden: Set<String>, authorized: Boolean,
-    enabled: Boolean, onChoose: (GalGame, GalRunningSession?, Boolean) -> Unit,
+    enabled: Boolean, local: Boolean, onChoose: (GalGame, GalRunningSession?, Boolean) -> Unit,
 ) {
     val windows = buildMap {
         for (id in library.activeSessions) {
@@ -88,16 +95,18 @@ private fun GalRecentRows(
     // Immediately drop stale rows when visibility or the library changes, including during an IO restore.
     var rows by remember(items, windows, hidden, authorized) { mutableStateOf<List<GalGame>?>(null) }
     LaunchedEffect(items, windows, hidden, authorized) {
-        rows = withContext(Dispatchers.Default) { recentGames(items, windows, hidden, authorized) }
+        rows = withContext(Dispatchers.Default) { recentGames(items, windows, hidden, authorized, local) }
     }
     val games = rows.orEmpty()
     var choice by remember { mutableStateOf<GalVersionSelection?>(null) }
+    var shown by remember { mutableIntStateOf(10) }
     val selected = games.firstOrNull { choice?.matches(it) == true } ?: games.firstOrNull()
     val ink = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (selected == null) {
             Text(when {
                 rows == null -> "正在读取本机记录…"
+                local -> "暂无已关联的启动入口。可在游戏库添加目录或关联已安装的应用。"
                 else -> "暂无可继续的本机游戏。仅发出启动请求的记录可在「最近」中查看。"
             }, style = MaterialTheme.typography.bodyMedium)
         } else {
@@ -129,7 +138,7 @@ private fun GalRecentRows(
                 }
                 ResumeSpotlight(
                     modifier = Modifier.bringIntoViewRequester(reveal),
-                    title = game.title, kicker = caption, position = time.orEmpty(),
+                    title = game.title, kicker = caption, position = time ?: galLibraryLocationLabel(game),
                     action = if (details) "查看本机版本" else mode.title(game),
                     enabled = enabled && (mode.playable || details),
                     onResume = { onChoose(game, active, mode.playable) },
@@ -141,10 +150,12 @@ private fun GalRecentRows(
                     },
                 )
             }
+            if (local) Text("仅列出本机已关联的入口。部分游戏启动时仍需联网。",
+                color = ink.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             if (games.size > 1) {
                 Text("切换作品或版本", Modifier.semantics { heading() }, color = ink.onSurfaceVariant,
                     style = MaterialTheme.typography.labelLarge)
-                for (game in games) if (game.id != selected.id) key(game.id, game.addedAt) {
+                for (game in games.take(if (local) shown else games.size)) if (game.id != selected.id) key(game.id, game.addedAt) {
                     MotionTextButton(onClick = { choice = GalVersionSelection(game) }, enabled = enabled,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
@@ -160,6 +171,9 @@ private fun GalRecentRows(
                         }
                         Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp))
                     }
+                }
+                if (local && shown < games.size) MotionTextButton(onClick = { shown += 10 }, enabled = enabled) {
+                    Text("更多本机入口 · $shown / ${games.size}")
                 }
             }
         }

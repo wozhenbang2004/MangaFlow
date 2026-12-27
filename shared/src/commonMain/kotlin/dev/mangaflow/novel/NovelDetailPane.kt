@@ -137,6 +137,7 @@ import dev.mangaflow.ui.motion.LocalMotionSheetAcceptsCallbacks
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
@@ -254,6 +255,10 @@ internal fun NovelDetailPane(
     findRequest: Int = 0,
     offlineDirectory: Boolean = false,
     offlineVolumesOnly: Boolean = false,
+    archiveMode: Boolean = false,
+    archiveCount: Int = 0,
+    onViewDownloads: (() -> Unit)? = null,
+    networkFailure: Boolean = false,
     directoryRefreshPending: Boolean = false,
     onRetryDirectory: (() -> Unit)? = null,
     onLayerBackChange: ((() -> Unit)?) -> Unit = {},
@@ -261,7 +266,7 @@ internal fun NovelDetailPane(
     val book = detail.book
     val context = LocalMangaContext.current
     val sourceName = sourceLabel(book.sourceId)
-    val cover = rememberNovelDetailCover(book)
+    val cover = rememberNovelDetailCover(book, cacheOnly = archiveMode)
     val owner = remember(book.key) { "novel:${book.key.homeResumeKey()}" }
     val arrival = rememberSceneArrival(owner, canRestoreFocus && !sourceSheetOpen)
     val volumes = remember(detail.volumes) {
@@ -704,21 +709,29 @@ internal fun NovelDetailPane(
             }
             if (staleResume) Text("续读章节的地址或权限已变化，请从本卷目录选择。",
                 Modifier.padding(vertical = 4.dp), color = DetailSecondary, style = MaterialTheme.typography.bodySmall)
-            if (offlineDirectory) {
-                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(if (onRetryDirectory == null) "已显示离线章节，正在更新目录" else "仅显示已下载的章节",
-                        Modifier.weight(1f), color = DetailSecondary, style = MaterialTheme.typography.bodySmall)
-                    if (onRetryDirectory != null) MotionTextButton(onClick = onRetryDirectory) { Text("重试完整目录") }
+            if (offlineDirectory || refreshError != null) {
+                val status = when {
+                    archiveMode -> "本机目录 · 本版已下载 $archiveCount 章，章节可能不连续"
+                    offlineDirectory && refreshError != null -> "仅显示已下载的章节 · $refreshError"
+                    offlineDirectory && directoryRefreshPending -> "正在更新完整目录，可先读已下载的章节"
+                    offlineDirectory -> "仅显示已下载的章节"
+                    else -> "目录更新失败，保留上次目录 · $refreshError"
                 }
-            }
-            if (refreshError != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("目录更新失败 · $refreshError", Modifier.weight(1f), color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(status, Modifier.fillMaxWidth().padding(top = 6.dp),
+                    color = if (refreshError == null) DetailSecondary else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall)
+                RecoveryHint(active && (networkFailure || offlineDirectory))
                 if (onRetryDirectory != null && retryLabel != null)
-                    MotionTextButton(onRetryDirectory, enabled = active) { Text(retryLabel) }
+                    MotionTextButton(onRetryDirectory, enabled = active) {
+                        Text(when {
+                            archiveMode -> "查看完整目录"
+                            offlineDirectory -> "重试完整目录"
+                            else -> retryLabel
+                        })
+                    }
             }
+            if (onViewDownloads != null && chapterError == null)
+                MotionTextButton(onViewDownloads, enabled = active) { Text("本版已下载 · $archiveCount 章") }
             Spacer(Modifier.height(8.dp))
         }
         val searchField: @Composable () -> Unit = {
@@ -915,9 +928,17 @@ internal fun NovelDetailPane(
                                         chapterLoading -> QuietLoading("正在读取${sourceName}目录")
                                         chapterError != null -> {
                                             val retry = onRetryVolume ?: openVolume?.let { id -> { onVolume(id) } }
-                                            EmptyMessage(if (localEdition) "本地目录暂时无法打开" else "章节读取失败",
-                                                chapterError, retryLabel?.takeIf { retry != null }) { retry?.invoke() }
+                                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                                NovelReadingRecovery(
+                                                    if (localEdition) "本地目录暂时无法打开" else "章节读取失败",
+                                                    chapterError, active && networkFailure,
+                                                    retryLabel?.takeIf { retry != null }, { if (active) retry?.invoke() },
+                                                    archiveCount, onViewDownloads?.takeIf { active },
+                                                )
+                                            }
                                         }
+                                        archiveMode && chapters.isEmpty() -> EmptyMessage("没有可读的下载",
+                                            "本机副本已变化，可返回完整目录查看。")
                                         matching == null -> QuietLoading("正在查找本卷章节")
                                         filtered -> EmptyMessage("“" + filter.label + "”中没有匹配的章节",
                                             "保留当前关键词，查找整卷。", "查看全部章节") {

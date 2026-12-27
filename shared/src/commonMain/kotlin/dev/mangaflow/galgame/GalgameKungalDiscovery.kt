@@ -19,7 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
+import dev.mangaflow.ui.RecoveryHint
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,6 +46,8 @@ import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 private const val KUNGAL_DISCOVERY_LIMIT = 16
 private const val KUNGAL_DISCOVERY_MAX_PAGE = 10000 / KUNGAL_DISCOVERY_LIMIT
@@ -225,22 +227,38 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     var more by rememberSaveable { mutableStateOf(false) }
     var page by rememberSaveable { mutableStateOf(1) }
     var retry by remember { mutableStateOf(0) }
-    var result by remember(context, device, filters, page, retry) {
+    val pages = remember(context, device, filters, memory) {
         val prior = (memory.page as? KungalBrowseSnapshot)?.takeIf {
-            it.device == device && it.filters == filters && it.page == page
+            it.device == device && it.filters == filters
         }
-        mutableStateOf(prior?.result)
+        linkedMapOf<Int, KungalBrowsePage>().apply { if (prior != null) put(prior.page, prior.result) }
     }
+    var result by remember(context, device, filters, page, memory) { mutableStateOf(pages[page]) }
     val rows = androidx.compose.runtime.key(device, filters, page) { rememberLazyListState() }
     var failure by remember(context, device, filters, page, retry) { mutableStateOf<String?>(null) }
+    var connectionIssue by remember(context, device, filters, page, retry) { mutableStateOf(false) }
+    val offline = rememberGalOffline(context)
+    val foreground = galInForeground()
 
-    LaunchedEffect(context, device, filters, page, retry) {
-        if (result != null) return@LaunchedEffect
+    LaunchedEffect(context, device, filters, page, retry, offline, foreground) {
+        if (!foreground || result != null || failure != null) return@LaunchedEffect
+        if (offline || galOffline(context)) {
+            connectionIssue = true
+            failure = "第 $page 页尚未读取。"
+            return@LaunchedEffect
+        }
+        val requested = page
         try {
-            result = readKungalBrowsePage(context, device, filters, page)
+            val loaded = readKungalBrowsePage(context, device, filters, requested)
+            currentCoroutineContext().ensureActive()
+            if (pages.size >= 4) pages.remove(pages.keys.first())
+            pages[requested] = loaded
+            result = loaded
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            connectionIssue = error.galConnectionFailure()
             failure = when ((error as? AnimeSourceException)?.httpStatus) {
                 429 -> "鲲站请求过于频繁，请稍后重试。"
                 503 -> "鲲站暂时繁忙，请稍后重试。"
@@ -283,9 +301,10 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
                 when {
                     failure != null -> item {
                         Text(failure.orEmpty(), color = MaterialTheme.colorScheme.error)
-                        MotionTextButton(onClick = { retry++ }) { Text("重试这一页") }
+                        RecoveryHint(active = connectionIssue || offline)
+                        MotionTextButton(onClick = { retry++ }, enabled = foreground && !offline) { Text("重试这一页") }
                     }
-                    shown == null -> item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    shown == null -> item { GalLoadingLine("正在读取鲲站第 $page 页…") }
                     else -> {
                         if (shown.works.isEmpty()) item {
                             Text(when {

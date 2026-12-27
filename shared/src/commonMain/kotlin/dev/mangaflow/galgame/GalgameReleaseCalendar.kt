@@ -28,7 +28,7 @@ import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.NewReleases
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.material3.LinearProgressIndicator
+import dev.mangaflow.ui.RecoveryHint
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -103,7 +103,7 @@ private data class GalCalendarSnapshot(val request: GalCalendarRequest, val data
 
 private sealed interface GalCalendarResult {
     data class Ready(val data: GalCalendarData) : GalCalendarResult
-    data object Failed : GalCalendarResult
+    data class Failed(val message: String, val connectionIssue: Boolean) : GalCalendarResult
 }
 
 private val galCalendarSite = animePublicUrl("https://www.kungal.com/api/v1/release-calendar")
@@ -224,17 +224,26 @@ internal fun GalKungalReleaseCalendar(onOpen: (GalOnlineGame) -> Unit, onDismiss
         }
     }
     var refresh by remember(request) { mutableIntStateOf(0) }
-    LaunchedEffect(context, request, refresh) {
-        if (request in results) return@LaunchedEffect
-        val result = try {
+    val offline = rememberGalOffline(context)
+    val foreground = galInForeground()
+    LaunchedEffect(context, request, refresh, offline, foreground) {
+        if (!foreground || request in results) return@LaunchedEffect
+        val result = if (offline || galOffline(context)) {
+            GalCalendarResult.Failed("尚未读取本期发售日历。", true)
+        } else try {
             GalCalendarResult.Ready(loadGalCalendar(context, request))
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            GalCalendarResult.Failed
+        } catch (failure: Exception) {
+            GalCalendarResult.Failed(galSourceFailure(failure), failure.galConnectionFailure())
         }
         currentCoroutineContext().ensureActive()
-        if (results.size >= 16) results.keys.firstOrNull()?.let { results.remove(it) }
+        if (results.size >= 16) {
+            // Prefer replacing an error over a readable month.
+            val victim = results.keys.firstOrNull { results[it] is GalCalendarResult.Failed }
+                ?: results.keys.firstOrNull()
+            if (victim != null) results.remove(victim)
+        }
         results[request] = result
     }
     val result = results[request]
@@ -292,13 +301,13 @@ internal fun GalKungalReleaseCalendar(onOpen: (GalOnlineGame) -> Unit, onDismiss
                     verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     if (!split) item("calendar-controls") { Column { CalendarOptions() } }
                     when (result) {
-                        null -> item {
-                            LinearProgressIndicator(Modifier.fillMaxWidth())
-                            Text("正在读取鲲 Galgame 日历…", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
-                        }
-                        GalCalendarResult.Failed -> item {
-                            Text("暂时无法读取鲲 Galgame 日历。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            MotionTextButton(onClick = { results.remove(request); refresh++ }) { Text("重试") }
+                        null -> item { GalLoadingLine("正在读取鲲 Galgame 日历…") }
+                        is GalCalendarResult.Failed -> item {
+                            Text(result.message, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            RecoveryHint(active = result.connectionIssue || offline)
+                            MotionTextButton(onClick = {
+                                if (results[request] === result) { results.remove(request); refresh++ }
+                            }, enabled = foreground && !offline) { Text("重试本期日历") }
                         }
                         is GalCalendarResult.Ready -> {
                             val data = result.data

@@ -44,6 +44,8 @@ data class AnimeBrowseSource(
     val capabilities: Set<String>,
 )
 
+internal enum class AnimeBrowseRetry { HOME, CATEGORIES, PAGE, MORE }
+
 data class AnimeSourceBrowseState(
     val sources: List<AnimeBrowseSource> = emptyList(),
     val sourceId: String? = null,
@@ -218,14 +220,21 @@ class AnimeSourceBrowseController(
 
     fun loadMore() = command { loadNextPage() }
 
-    fun retryPage() = command {
+    internal fun retryPage(shown: AnimeSourceBrowseState, part: AnimeBrowseRetry) = command {
         val selection = selection() ?: return@command
         val before = mutableState.value
-        if (before.homeError != null) loadHome(selection, force = true)
-        if (before.categoryError != null) loadCategories(selection)
-        when {
-            before.error != null -> loadPage(1, force = true)
-            before.moreError != null -> loadNextPage()
+        if (!current(selection) || before.selectedTitle != null || before.sourceId != shown.sourceId ||
+            before.sourceRevision != shown.sourceRevision || before.categoryKey != shown.categoryKey ||
+            before.filters != shown.filters) return@command
+        when (part) {
+            AnimeBrowseRetry.HOME -> if (!before.homeLoading && before.homeError != null &&
+                shown.homeError == before.homeError) loadHome(selection, force = true)
+            AnimeBrowseRetry.CATEGORIES -> if (!before.categoriesLoading && before.categoryError != null &&
+                shown.categoryError == before.categoryError) loadCategories(selection)
+            AnimeBrowseRetry.PAGE -> if (!before.loading && !before.loadingMore && before.error != null &&
+                shown.error == before.error && before.page == shown.page) loadPage(1, force = true)
+            AnimeBrowseRetry.MORE -> if (before.moreError != null && shown.moreError == before.moreError &&
+                before.page == shown.page) loadNextPage()
         }
     }
 
@@ -373,11 +382,8 @@ class AnimeSourceBrowseController(
                     sections.forEach { checkCards(selection.source, it.items) }
                     mutableState.value = mutableState.value.copy(home = sections, homeLoading = false, homeError = null)
                 }
-            } catch (cancelled: CancellationException) {
-                if (current(selection) && request == homeGeneration)
-                    mutableState.value = mutableState.value.copy(homeLoading = false)
-                throw cancelled
             } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
                 if (current(selection) && request == homeGeneration)
                     mutableState.value = mutableState.value.copy(homeLoading = false, homeError = sourceError(failure))
             }
@@ -413,11 +419,8 @@ class AnimeSourceBrowseController(
                     if (mutableState.value.categoryKey == null && "homeSections" !in selection.source.capabilities &&
                         "searchFiltered" in selection.source.capabilities) categories.firstOrNull()?.let { changeCategory(it.key) }
                 }
-            } catch (cancelled: CancellationException) {
-                if (current(selection) && request == categoryGeneration)
-                    mutableState.value = mutableState.value.copy(categoriesLoading = false)
-                throw cancelled
             } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
                 if (current(selection) && request == categoryGeneration)
                     mutableState.value = mutableState.value.copy(categoriesLoading = false, categoryError = sourceError(failure))
             }
@@ -481,10 +484,8 @@ class AnimeSourceBrowseController(
                         hasMore = morePages && cards.isNotEmpty(),
                         loading = false, loadingMore = false, error = null, moreError = null)
                 }
-            } catch (cancelled: CancellationException) {
-                if (ownsPage()) mutableState.value = mutableState.value.copy(loading = false, loadingMore = false)
-                throw cancelled
             } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
                 if (ownsPage()) mutableState.value = mutableState.value.copy(loading = false, loadingMore = false,
                     error = if (append) mutableState.value.error else sourceError(failure),
                     moreError = if (append) sourceError(failure) else null)
@@ -515,10 +516,8 @@ class AnimeSourceBrowseController(
                     mutableState.value = mutableState.value.copy(related = related.filter { it.id != title.id }.distinctBy { it.id },
                         relatedLoading = false, relatedError = null)
                 }
-            } catch (cancelled: CancellationException) {
-                if (ownsTitle()) mutableState.value = mutableState.value.copy(relatedLoading = false)
-                throw cancelled
             } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
                 if (ownsTitle()) mutableState.value = mutableState.value.copy(relatedLoading = false, relatedError = sourceError(failure))
             }
         }
@@ -664,10 +663,9 @@ class AnimeSourceBrowseController(
                 publishFeed(observed)
                 homeCache.write(observed, currentRoute, cacheGeneration)
                 Result.success(sections)
-            } catch (cancelled: CancellationException) {
-                if (ownsFeed()) mutableHomeFeeds.value[id]?.let { publishFeed(it.copy(loading = false, queued = false)) }
-                throw cancelled
             } catch (failure: Exception) {
+                // A provider timeout may cancel its own child while this request still owns the page.
+                currentCoroutineContext().ensureActive()
                 if (ownsFeed()) mutableHomeFeeds.value[id]?.let {
                     publishFeed(it.copy(loading = false, error = sourceError(failure), queued = false))
                 }
@@ -688,6 +686,7 @@ class AnimeSourceBrowseController(
     }
 
     private fun sourceError(failure: Exception): String = when (failure) {
+        is CancellationException -> "片源读取中断，请重试。"
         is AnimeSourceException, is LanercCapabilityException, is DownloadRouteException ->
             failure.message ?: "来源内容暂时无法读取，请重试。"
         else -> "来源内容未能完成读取或解析，请重试或更新来源。"

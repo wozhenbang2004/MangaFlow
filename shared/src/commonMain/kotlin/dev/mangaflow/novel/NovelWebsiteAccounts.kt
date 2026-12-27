@@ -195,8 +195,8 @@ internal class NovelWebsiteAccounts private constructor(private val context: Pla
                 session.confirmations.incrementAndGet()
                 mutableState.value = previous.copy(status = WenkuStatus.VERIFIED, verifiedAt = wallTimeMillis(),
                     detail = WenkuStatus.VERIFIED.description)
-            } else if (previous.attention) {
-                val status = if (previous.verifiedAt == 0L) WenkuStatus.SAVED else WenkuStatus.VERIFIED
+            } else if (previous.attention || previous.status == WenkuStatus.SAVED) {
+                val status = if (previous.verifiedAt == 0L) WenkuStatus.ACCESSED else WenkuStatus.VERIFIED
                 mutableState.value = previous.copy(status = status, detail = status.description)
             }
         }

@@ -41,6 +41,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import dev.mangaflow.ui.discoveryFrame
+import dev.mangaflow.ui.RecoveryHint
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -846,7 +847,8 @@ internal fun GalgameStage(
             @Composable
             fun DiscoveryActions(frame: Modifier) {
                 GalDiscoveryHeading(catalogCards, discoveryFilter, games.size, enabled, onDiscoveryFilter,
-                    onRecentGames, onPicks, onCalendar, onRankings, frame)
+                    if (catalogue.offline) catalogue.onLocalGames else onRecentGames, onPicks, onCalendar, onRankings,
+                    catalogue.offline, frame)
             }
             // On the default feed, actions scroll with the recommendations. Keep them reachable
             // on an empty or offline catalogue and while applying a local filter.
@@ -894,6 +896,7 @@ internal fun GalgameStage(
                     onImport, { searchInput.replace("") }, { onView(GalView.LIBRARY) }, if (noMatches) null else onRetryEmpty,
                     if (noMatches) ({ onDiscoveryFilter(GalDiscoveryFilter.ALL) }) else onClearFilters,
                     if (noMatches) "查看全部目录" else clearFiltersLabel, onExpandSearch,
+                    if (discover && catalogue.connectionIssue) catalogue.onLocalGames else null,
                     Modifier.weight(1f).fillMaxWidth().sceneArrival(stageScene, 2)
                         .windowInsetsPadding(safeBottom).padding(horizontal = side).then(emptyGroup)
                         .dismissSearchKeyboardOnScroll(showSearch && active))
@@ -1329,7 +1332,7 @@ private fun GalCollectionRail(
 private fun GalDiscoveryHeading(
     cards: GalCatalogCards?, filter: GalDiscoveryFilter, count: Int, enabled: Boolean,
     onFilter: (GalDiscoveryFilter) -> Unit, onRecentGames: () -> Unit, onPicks: (() -> Unit)?,
-    onCalendar: () -> Unit, onRankings: () -> Unit, modifier: Modifier,
+    onCalendar: () -> Unit, onRankings: () -> Unit, offline: Boolean, modifier: Modifier,
 ) {
     MaterialTheme(colorScheme = GalCatalogColors) {
         BoxWithConstraints(modifier) {
@@ -1380,12 +1383,13 @@ private fun GalDiscoveryHeading(
                         }
                         Text("为你选", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
+                    val localLabel = if (offline) "本机入口" else "本机续玩"
                     MotionTextButton(onClick = onRecentGames, enabled = enabled,
-                        modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = "本机续玩" },
+                        modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = localLabel },
                         contentPadding = PaddingValues(horizontal = 8.dp)) {
                         Icon(Icons.Outlined.SportsEsports, null, Modifier.size(19.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text(if (roomy) "本机续玩" else "续玩", style = MaterialTheme.typography.labelLarge,
+                        Text(if (roomy) localLabel else if (offline) "本机" else "续玩", style = MaterialTheme.typography.labelLarge,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Shortcut("发行日历", "日历", Icons.Outlined.CalendarMonth, onCalendar)
@@ -2909,6 +2913,7 @@ private fun GalStageEmpty(
     onClearFilters: (() -> Unit)?,
     clearFiltersLabel: String,
     onExpandSearch: (() -> Unit)?,
+    onLocalGames: (() -> Unit)?,
     modifier: Modifier,
 ) {
     val hasQuery = query.isNotBlank()
@@ -2951,12 +2956,18 @@ private fun GalStageEmpty(
                     else MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
                 modifier = Modifier.widthIn(max = 440.dp))
+            if (onLocalGames != null) MaterialTheme(colorScheme = GalCatalogColors) {
+                RecoveryHint(active = true)
+            }
             if (!loadingLibrary && action != null) MotionButton(onClick = onClick, enabled = !busy,
                 colors = ButtonDefaults.buttonColors(containerColor = GalAccent, contentColor = GalOnAccent)) {
                 Text(action)
             }
             if (onExpandSearch != null && onRetry != null) {
                 MotionTextButton(onClick = onRetry, enabled = !busy) { Text("重试当前来源", color = GalInk) }
+            }
+            if (onLocalGames != null && hasQuery) {
+                MotionTextButton(onClick = onLocalGames, enabled = !busy) { Text("查看本机游戏", color = GalInk) }
             }
         }
     }

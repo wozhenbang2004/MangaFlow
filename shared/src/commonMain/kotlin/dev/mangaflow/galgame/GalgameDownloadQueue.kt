@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import dev.mangaflow.ui.RecoveryHint
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -185,6 +186,7 @@ internal fun GalDownloadQueue(
                     LazyColumn(Modifier.fillMaxWidth().padding(end = if (desktop) 12.dp else 0.dp),
                         state = list, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (tight) item { Filters() }
+                        if (filtered.any { it.value.connectionIssue }) item { RecoveryHint(active = true) }
                         if (files.keys.isNotEmpty()) item {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -290,7 +292,7 @@ private fun GalQueueItem(
                 prepare -> "已下载 · 待解压"
                 else -> "已下载"
             }
-            GalDownloadPhase.FAILED -> "下载失败"
+            GalDownloadPhase.FAILED -> if (state.interrupted) "下载未完成" else "下载失败"
         }
         val signal = if (state.queueGroup == GalQueueGroup.ATTENTION) ManagementSignal.ATTENTION else when (state.phase) {
             GalDownloadPhase.WAITING -> ManagementSignal.QUEUED
@@ -299,7 +301,8 @@ private fun GalQueueItem(
             GalDownloadPhase.FAILED -> ManagementSignal.ATTENTION
         }
         GalQueueProgress(title, phase, state, signal)
-        if (state.fileIssue != null) GalFileRecovery(downloads, id, state)
+        if (state.phase == GalDownloadPhase.FAILED) GalTransferFailure(state)
+        else if (state.fileIssue != null) GalFileRecovery(downloads, id, state)
         else state.message?.let {
             Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
@@ -315,9 +318,11 @@ private fun GalQueueItem(
                     modifier = Modifier.semantics { contentDescription = "$cancelLabel · $title" }) { Text(cancelLabel) }
             }
             if (!active && game != null && playable) {
-                MotionButton(onClick = { onPlay(game) }) { Text(game.playLabel()) }
+                MotionButton(onClick = { if (downloads.gameState(id) === state) onPlay(game) }) { Text(game.playLabel()) }
             } else if (!active && device != null && game?.folderUri != null) {
-                MotionTextButton(onClick = { onEdit(game) }) { Text(if (device == GalDownloadPlatform.WINDOWS) "选择启动文件" else "选择运行方式") }
+                MotionTextButton(onClick = { if (downloads.gameState(id) === state) onEdit(game) }) {
+                    Text(if (device == GalDownloadPlatform.WINDOWS) "选择启动文件" else "选择运行方式")
+                }
             }
             if (prepare) {
                 MotionButton(onClick = {
@@ -332,8 +337,8 @@ private fun GalQueueItem(
                 }
                 if (!enterPassword) MotionTextButton(onClick = { enterPassword = true }) { Text("输入解压密码") }
             }
-            if (owner != null) MotionTextButton(onClick = { onViewWork(owner) }) {
-                Text(if (state.phase == GalDownloadPhase.FAILED) "回版本页重试" else "查看作品版本")
+            if (owner != null) MotionTextButton(onClick = { if (downloads.gameState(id) === state) onViewWork(owner) }) {
+                Text(if (state.phase == GalDownloadPhase.FAILED) "重新选择版本" else "查看作品版本")
             }
             if (file != null && state.fileIssue == null && !active && !playable && device != null && galBinaryPlatform(file.fileName) == device) {
                 GalInstallerButton(downloads, id, file, libraryReady, scope) { onInstallApk(owner, id, file) }
@@ -357,10 +362,24 @@ internal fun galTransferAmount(bytes: Long): String = when {
 }
 
 @Composable
+internal fun GalTransferFailure(state: GalDownloadState) {
+    state.message?.let {
+        Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+    }
+    if (state.interrupted) {
+        val amount = listOfNotNull(galTransferAmount(state.received), state.total?.let(::galTransferAmount)).joinToString(" / ")
+        Text("上次接收 $amount，未生成可用文件。重试将从头下载。",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
 private fun GalQueueProgress(title: String, phase: String, state: GalDownloadState, signal: ManagementSignal) {
     val total = state.total?.takeIf { state.phase == GalDownloadPhase.TRANSFERRING }
     val amount = when {
         total != null -> "${measuredTransferPercent(state.received, total)}%"
+        state.interrupted -> null
         state.phase == GalDownloadPhase.READY && state.fileIssue == null -> state.fileBytes?.let(::galTransferAmount)
         state.received > 0 -> galTransferAmount(state.received)
         else -> null
