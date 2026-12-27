@@ -153,6 +153,7 @@ internal fun MediaDetailSynopsis(
     lines: Int = 2, enabled: Boolean = true, onOpen: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     // A source can put an entire chapter here. Shape a bounded preview, keep the original in the sheet.
     val preview = remember(text) {
         val excerpt = text.take(640).trimEnd { it.isHighSurrogate() }.replace(SynopsisSpace, " ").trim()
@@ -167,10 +168,10 @@ internal fun MediaDetailSynopsis(
             onClickLabel = "展开简介与作品资料", onClick = onOpen)
         .motionPress(interaction, enabled = enabled, pressedScale = .985f).padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(preview, fontFamily = mangaFontFamily(MangaFontScene.READING), color = color.copy(alpha = .84f),
+        Text(preview, fontFamily = mangaFontFamily(MangaFontScene.READING), color = color.copy(alpha = if (contrast) 1f else .88f),
             fontSize = 14.sp, lineHeight = 22.sp, maxLines = lines, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f))
-        Icon(Icons.Outlined.ChevronRight, null, tint = color.copy(alpha = .64f), modifier = Modifier.size(16.dp))
+        Icon(Icons.Outlined.ChevronRight, null, tint = color.copy(alpha = if (contrast) 1f else .72f), modifier = Modifier.size(16.dp))
     }
 }
 
@@ -186,7 +187,7 @@ private fun synopsisEnd(text: String, start: Int): Int {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ProfileSynopsis(text: String, split: Boolean) {
+internal fun ProfileSynopsis(text: String, split: Boolean, heading: String = "简介", active: Boolean = true) {
     val colors = MaterialTheme.colorScheme
     var expanded by remember(text) { mutableStateOf(false) }
     var truncated by remember(text, split) { mutableStateOf(false) }
@@ -198,8 +199,9 @@ private fun ProfileSynopsis(text: String, split: Boolean) {
     val preview = remember(text) { text.take(720).trimEnd { it.isHighSurrogate() } }
     val revealHeading = remember(text) { BringIntoViewRequester() }
     var reveal by remember(text) { mutableIntStateOf(0) }
-    LaunchedEffect(reveal, revealHeading) {
-        if (reveal > 0) {
+    LaunchedEffect(reveal, revealHeading, active) {
+        if (!active) reveal = 0
+        else if (reveal > 0) {
             withFrameNanos { }
             revealHeading.bringIntoView()
         }
@@ -207,12 +209,12 @@ private fun ProfileSynopsis(text: String, split: Boolean) {
     val more = end < text.length
     val paged = page > 0 || more
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(if (expanded && paged) "简介 · 第 ${page + 1} 部分" else "简介",
-            Modifier.bringIntoViewRequester(revealHeading).semantics { heading() },
+        Text(if (expanded && paged) "$heading · 第 ${page + 1} 部分" else heading,
+            Modifier.bringIntoViewRequester(revealHeading).semantics { this.heading() },
             style = MaterialTheme.typography.titleSmall, color = colors.primary)
         SelectionContainer {
             val displayed = if (expanded) piece else preview
-            Text(displayed.ifBlank { if (text.length > preview.length) "展开查看内容" else "暂无简介" },
+            Text(displayed.ifBlank { if (text.length > preview.length) "展开查看内容" else "暂无$heading" },
                 fontFamily = mangaFontFamily(MangaFontScene.READING), fontSize = 16.sp, lineHeight = 28.sp,
                 color = if (displayed.isBlank()) colors.onSurfaceVariant else colors.onSurface,
                 maxLines = if (expanded) Int.MAX_VALUE else if (split) 12 else 6,
@@ -221,7 +223,7 @@ private fun ProfileSynopsis(text: String, split: Boolean) {
         }
         key(page, expanded) {
             if (expanded && paged) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                MotionTextButton({ if (page > 0) { page--; reveal++ } }, enabled = page > 0,
+                MotionTextButton({ if (page > 0) { page--; reveal++ } }, enabled = active && page > 0,
                     modifier = Modifier.weight(1f).heightIn(min = 44.dp)) { Text("上一部分") }
                 MotionTextButton({
                     if (more && starts[page] == start) {
@@ -229,15 +231,15 @@ private fun ProfileSynopsis(text: String, split: Boolean) {
                         page++
                         reveal++
                     }
-                }, enabled = more, modifier = Modifier.weight(1f).heightIn(min = 44.dp)) { Text("下一部分") }
+                }, enabled = active && more, modifier = Modifier.weight(1f).heightIn(min = 44.dp)) { Text("下一部分") }
             }
             if (truncated || expanded || text.length > preview.length) MotionTextButton(
                 onClick = {
                     expanded = !expanded
                     if (!expanded) page = 0
                     reveal++
-                }, modifier = Modifier.heightIn(min = 44.dp)) {
-                Text(if (expanded) "收起简介" else if (paged) "分段查看简介" else "展开完整简介")
+                }, enabled = active, modifier = Modifier.heightIn(min = 44.dp)) {
+                Text(if (expanded) "收起$heading" else if (paged) "分段查看$heading" else "展开完整$heading")
             }
         }
     }
@@ -296,25 +298,35 @@ internal fun MediaDetailSheet(
             val split = maxWidth >= 660.dp * scale
             val pinHeader = maxHeight >= 260.dp * scale
             val showCover = cover != null && maxWidth >= 256.dp * scale
-            val stack = showCover && (maxWidth < 350.dp * scale || landscape && !split)
             val inset = if (split) 28.dp else 18.dp
+            val portrait = when {
+                split -> 122.dp
+                maxWidth - inset * 2 < 260.dp * scale -> 68.dp
+                else -> 90.dp
+            }
+            val stack = showCover && (if (landscape) !split else
+                maxWidth - inset * 2 - portrait - 16.dp < 150.dp * scale)
             val moveAction = headerAction != null && maxWidth < 410.dp * scale
-            val keepCopy = maxWidth >= 288.dp * scale
             val collapsed by remember(scroll) {
                 derivedStateOf { scroll.value > scroll.viewportSize / 3 && scroll.value > 0 }
             }
             val header: @Composable () -> Unit = {
                 Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (pinHeader && collapsed) title else "${sectionName}资料", Modifier.weight(1f).semantics { heading() },
-                        style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (!moveAction) headerAction?.invoke(dismiss)
-                    if (pinHeader && collapsed) MotionIconButton(onClick = {
+                    // The copy and close targets never exchange places with a scroll action.
+                    val back = pinHeader && collapsed
+                    val goToTop = if (!back) Modifier else Modifier.clickable(
+                        role = Role.Button, onClickLabel = "回到资料顶部") {
                         scope.launch { if (motion) scroll.animateScrollTo(0) else scroll.scrollTo(0) }
-                    }, modifier = Modifier.size(48.dp), tooltip = "回到资料顶部") {
-                        Icon(Icons.Outlined.KeyboardArrowUp, "回到资料顶部", Modifier.size(22.dp))
                     }
-                    if (title.isNotBlank() && (keepCopy || !pinHeader || !collapsed))
+                    Row(Modifier.weight(1f).heightIn(min = 48.dp).then(goToTop),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (back) Icon(Icons.Outlined.KeyboardArrowUp, null, Modifier.size(22.dp))
+                        Text(if (back) title else "${sectionName}资料", Modifier.weight(1f).semantics { heading() },
+                            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (!moveAction) headerAction?.invoke(dismiss)
+                    if (title.isNotBlank())
                         MotionIconButton(onClick = copy, modifier = Modifier.size(48.dp),
                         tooltip = "复制作品名") {
                         Icon(Icons.Outlined.ContentCopy, "复制作品名", Modifier.size(19.dp))
@@ -343,16 +355,17 @@ internal fun MediaDetailSheet(
                         Column(Modifier.fillMaxWidth().profilePaper(pigment, image)
                             .padding(horizontal = inset, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             if (stack) {
-                                cover?.invoke(if (landscape) Modifier.fillMaxWidth().height(132.dp)
-                                    else Modifier.size(78.dp, 112.dp))
                                 titleBlock()
+                                if (landscape) cover?.invoke(Modifier.fillMaxWidth().height(132.dp))
+                                else Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    cover?.invoke(Modifier.size(100.dp, 146.dp))
+                                }
                             } else {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(if (split) 24.dp else 16.dp)) {
                                     if (cover != null && showCover) {
-                                        val width = if (split) 122.dp else 90.dp
                                         cover(if (landscape) Modifier.size(224.dp, 132.dp)
-                                            else Modifier.size(width, width * 1.46f))
+                                            else Modifier.size(portrait, portrait * 1.46f))
                                     }
                                     Box(Modifier.weight(1f)) { titleBlock() }
                                 }

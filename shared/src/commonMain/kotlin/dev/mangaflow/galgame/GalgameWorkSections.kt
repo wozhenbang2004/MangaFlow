@@ -94,14 +94,29 @@ internal class GalProfileSummary(game: GalOnlineGame) {
 
 @Composable
 internal fun GalProfileSynopsis(
-    synopsis: GalWorkDescription?, alternatives: Int, active: Boolean, onProfile: () -> Unit,
+    owner: String, synopsis: GalWorkDescription?, summary: GalProfileSummary, profileVisible: Boolean,
+    active: Boolean, onProfile: () -> Unit,
 ) {
-    if (synopsis != null && (synopsis.machine || alternatives > 1)) {
-        GalProfileNote(listOfNotNull(synopsis.provenance().takeIf(String::isNotBlank),
-            "可选择 $alternatives 份简介".takeIf { alternatives > 1 }).joinToString(" · "))
+    // Limit the fallback to ordinary release data. Other provider fields stay in
+    // the full profile until the user chooses to open it.
+    val excerpt = remember(synopsis, summary) {
+        synopsis?.text ?: summary.facts.firstOrNull {
+            it.label in setOf("平台", "发行平台", "资源平台", "支持平台", "语言", "年龄分级")
+        }?.let { "${it.label} · ${it.value}" }
+            ?: summary.titles.firstOrNull()?.let { "其他标题 · ${it.name}" }
+            ?: summary.facts.takeIf { it.isNotEmpty() }?.let { "查看作品资料 · ${it.size} 项" }
+    } ?: return
+    val alternatives = summary.descriptions.size
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (synopsis != null && (synopsis.machine || alternatives > 1)) {
+            GalProfileNote(listOfNotNull(synopsis.provenance().takeIf(String::isNotBlank),
+                "可选择 $alternatives 份简介".takeIf { alternatives > 1 }).joinToString(" · "))
+        }
+        GalProfileTarget(owner, profileVisible, active, onProfile) { frame, open ->
+            MediaDetailSynopsis(excerpt, modifier = frame, lines = if (LocalGalCompactDetail.current) 2 else 3,
+                enabled = active, onOpen = open)
+        }
     }
-    MediaDetailSynopsis(synopsis?.text.orEmpty(), lines = if (LocalGalCompactDetail.current) 2 else 3,
-        enabled = active, onOpen = onProfile)
 }
 
 @Composable
@@ -125,7 +140,7 @@ internal fun GalProfileDataSheet(
         MediaCoverRetry(title = work.title, onRetry = picture::retry)
     }) else null
     MediaDetailSheet(work.title, selected?.text.orEmpty(), onDismiss, byline = work.source.title,
-        section = MediaCoverSection.GALGAME, image = picture.decoded?.detailImage, landscape = art?.wide == true,
+        section = MediaCoverSection.GALGAME, pigment = art?.pigment, landscape = art?.wide == true,
         cover = cover, headerAction = retry, identityExtra = {
             val byline = listOfNotNull(work.info.developer, work.released).filter(String::isNotBlank).distinct()
                 .filterNot { value -> summary.facts.any { it.value == value } }

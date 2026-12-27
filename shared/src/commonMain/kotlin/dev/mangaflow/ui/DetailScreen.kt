@@ -17,7 +17,6 @@ import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.rememberSplineBasedDecay
@@ -32,6 +31,7 @@ import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.gestures.stopScroll
 import dev.mangaflow.ui.motion.rememberTabLabelPixels
+import dev.mangaflow.ui.motion.TabMeasurements
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -143,7 +143,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -760,7 +759,8 @@ fun DetailScreen(
             val cursor = if (successor != null) successor.position else resume?.takeIf {
                 (preferredChapterId == null || it.chapterId == preferredChapterId) && it.pageIndex in 0 until it.pageCount
             }
-            if (chapters.isEmpty() || fixedDetail && activeSection == 0 && !continuing) null
+            // With the catalogue already visible, a second "view catalogue" line adds no destination.
+            if (chapters.isEmpty() || !continuing && (!fixedDetail || activeSection == 0)) null
             else BookLocator(chapters.size, continuing, successor != null,
                 targetId ?: resume?.chapterId,
                 preferredResumeChapter?.takeIf { preferredChapterId != null }?.title
@@ -907,6 +907,9 @@ fun DetailScreen(
                                     compact = compactHero, artworkHeadroom = artworkHeadroom, adultProfile = adultProfile,
                                     interactive = active,
                                     shortArtwork = shortArtwork,
+                                    summaryBudget = (unobscuredHeight - artworkHeadroom - sceneBottom -
+                                        maxOf(72.dp, 38.dp * fontScale + 26.dp) - 98.dp * fontScale)
+                                        .coerceAtLeast(0.dp),
                                     onPosterHeight = { posterHeightPx.intValue = it },
                                     onIntroduction = { fullIntroduction = true },
                                     onRatings = if (adultProfile) null else ({ fullRatings = true }),
@@ -1195,12 +1198,13 @@ private fun ArtworkToolbar(
                         verticalAlignment = Alignment.CenterVertically) {
                         Text("评论", color = DetailForeground, fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold)
-                        commentCount?.let { Text(it, color = DetailSecondary, fontSize = 11.sp) }
+                        commentCount?.let { Text(it, color = DetailSecondary, style = mangaMetricValueStyle(),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     }
                     Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
                         color = if (showComments) DetailSecondary else DetailForeground,
-                        fontSize = if (showComments) 11.sp else 15.sp,
-                        lineHeight = if (showComments) 15.sp else 20.sp,
+                        fontSize = if (showComments) 12.sp else 15.sp,
+                        lineHeight = if (showComments) 16.sp else 20.sp,
                         fontWeight = FontWeight.Medium, maxLines = 1,
                         overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
                 }
@@ -1334,6 +1338,7 @@ private fun HeroBookInformation(
     adultProfile: Boolean = false,
     interactive: Boolean = true,
     shortArtwork: Boolean = false,
+    summaryBudget: Dp = Dp.Infinity,
     desktopSummary: Boolean = false,
     coverFailed: Boolean,
     desktopHeroHeight: Dp? = null,
@@ -1346,7 +1351,8 @@ private fun HeroBookInformation(
     val density = LocalDensity.current
     val coverSize = cover.intrinsicSize
     val actualAspect = if (coverSize != Size.Unspecified && coverSize.width.isFinite() && coverSize.height.isFinite() &&
-        coverSize.width > 0f && coverSize.height > 0f) coverSize.width / coverSize.height else null
+        coverSize.width > 0f && coverSize.height > 0f) (coverSize.width / coverSize.height)
+        .takeIf { it.isFinite() && it > 0f }?.coerceIn(.24f, 4f) else null
     val coverHost = LocalMangaCoverTransition.current
     val route = coverHost?.visibility?.transition
     val copyArrival = if (route != null && coverHost?.selected?.mangaId == manga.id && LocalMotionEnabled.current)
@@ -1396,13 +1402,18 @@ private fun HeroBookInformation(
             editorial -> .40f
             else -> .38f
         }
+        // Budget for the reading dock and the first chapter separately. Do not derive the
+        // budget from the measured hero: image loading and IME insets must not resize it.
+        val scale = density.fontScale.coerceAtLeast(1f)
+        val tight = summaryBudget < 246.dp * scale
         val posterLimit = if (phone) {
             // A tall artwork or a wide phone should still leave room to choose a chapter.
-            val maxHeight = (LocalMangaWindow.current.height * .255f).coerceIn(136.dp, 232.dp)
-            (maxHeight * (2f / 3f)).coerceIn(56.dp, 164.dp)
+            val target = (LocalMangaWindow.current.height * .255f).coerceIn(136.dp, 232.dp)
+            minOf(target, (summaryBudget * .61f).coerceAtLeast(100.dp)) * (2f / 3f)
         } else if (editorial) 260.dp else 224.dp
-        val posterWidth = if (shortArtwork) 76.dp else
-            minOf(contentWidth * posterShare, posterLimit, (contentWidth - 136.dp).coerceAtLeast(72.dp))
+        val posterWidth = if (shortArtwork) 76.dp else minOf(
+            minOf(contentWidth * posterShare, posterLimit, (contentWidth - 136.dp).coerceAtLeast(72.dp)),
+            (summaryBudget * .46f).coerceAtLeast(72.dp))
         val infoWidth = with(density) {
             (contentWidth.roundToPx() - posterWidth.roundToPx() - contentGap.roundToPx()).coerceAtLeast(1).toDp()
         }
@@ -1413,11 +1424,28 @@ private fun HeroBookInformation(
         val fullWidthLocator = titleAbove || phone || infoWidth < 228.dp * typeScale
         val posterHeight = if (shortArtwork) 94.dp else (posterWidth * 1.5f).coerceAtMost(388.dp)
         val fittedWidth = minOf(posterWidth - 2.dp, (posterHeight - 2.dp) * posterAspect).coerceAtLeast(1.dp)
+        val titleLines = when { shortArtwork || tight -> 2; phone -> 3; else -> 4 }
+        val titleReserve = with(density) { titleStyle.lineHeight.toDp() * titleLines }
+        val metaReserve = (if (tight) 48.dp else 100.dp) * scale
+        val identityReserve = when {
+            stacked -> titleReserve + posterHeight + metaReserve
+            titleAbove -> titleReserve + maxOf(metaReserve, posterHeight)
+            else -> maxOf(titleReserve + metaReserve, posterHeight)
+        }
+        val trailSpace = if (fullWidthLocator && locator != null) 72.dp * scale else 0.dp
+        val extra = summaryBudget - identityReserve - trailSpace - 20.dp
+        val synopsisLines = if (extra >= 62.dp * scale) 2 else 1
+        val synopsisHeight = maxOf(44.dp, 22.dp * synopsisLines * scale + 4.dp) + 6.dp
+        val showSynopsis = extra >= synopsisHeight && manga.description.isNotBlank()
+        val tagSpace = extra - if (showSynopsis) synopsisHeight else 0.dp
+        val showTags = manga.tags.isNotEmpty() && tagSpace >= 55.dp * scale
+        val ratingSpace = tagSpace - if (showTags) 55.dp * scale else 0.dp
+        val showRating = onRatings != null && ratingSpace >= 50.dp * scale
         // Measure the content independently of the display-height floor so long text
         // can expand through the existing scroll without a size-feedback loop.
         val heading: @Composable () -> Unit = {
             MediaDetailTitle(manga.title, Modifier.fillMaxWidth(), color = ink, style = titleStyle,
-                maxLines = when { shortArtwork -> 2; phone -> 3; else -> 4 },
+                maxLines = titleLines,
                 enabled = infoVisible, onOpen = onIntroduction)
         }
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (phone) 6.dp else 9.dp)) {
@@ -1427,7 +1455,8 @@ private fun HeroBookInformation(
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(Modifier.size(posterWidth, posterHeight).onSizeChanged { onPosterHeight(it.height) }
                     .sceneArrival(directEntry, 0, 8.dp), contentAlignment = Alignment.Center) {
-                    LiquidGlassSurface(backdrop, Modifier.size(fittedWidth + 2.dp, fittedWidth / posterAspect + 2.dp)
+                    LiquidGlassSurface(backdrop, Modifier.size((fittedWidth + 2.dp).coerceAtLeast(44.dp),
+                            (fittedWidth / posterAspect + 2.dp).coerceAtLeast(44.dp))
                         .mangaSharedCover(manga.id)
                         .clickable(interactionSource = coverInteraction, indication = null, enabled = infoVisible,
                             role = Role.Button, onClickLabel = "查看作品资料", onClick = onIntroduction)
@@ -1453,22 +1482,22 @@ private fun HeroBookInformation(
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (!shortArtwork || adultProfile) MangaBrowseSource(manga, foreground = ink.copy(alpha = .78f))
                     if (!titleAbove) heading()
-                    if (!shortArtwork) AuthorNames(manga.authors, ink, enabled = infoVisible, onAuthor = onAuthor,
+                    if (!shortArtwork && !tight) AuthorNames(manga.authors, ink, enabled = infoVisible, onAuthor = onAuthor,
                         maxNames = if (phone) 1 else 2, onMore = onIntroduction)
-                    BookPublication(manga, ink, shortArtwork, informationTone = informationTone)
+                    BookPublication(manga, ink, shortArtwork || tight, informationTone = informationTone)
                     if (!shortArtwork && !fullWidthLocator && locator != null) ChapterLocator(locator, ink, infoVisible, openContents)
                 }
             }
             if (!shortArtwork) {
                 if (fullWidthLocator && locator != null) ChapterLocator(locator, ink, infoVisible, openContents)
-                MediaDetailSynopsis(manga.description, color = ink, enabled = infoVisible,
-                    onOpen = onIntroduction, lines = if (phone && compact) 1 else 2,
+                if (showSynopsis) MediaDetailSynopsis(manga.description, color = ink, enabled = infoVisible,
+                    onOpen = onIntroduction, lines = synopsisLines,
                     modifier = Modifier.sceneArrival(scene, 2))
-                Column(Modifier.fillMaxWidth().sceneArrival(scene, 3, 10.dp)) {
-                    DetailTags(manga, includeState = false, enabled = infoVisible, onTag = onTag,
+                if (showTags || showRating) Column(Modifier.fillMaxWidth().sceneArrival(scene, 3, 10.dp)) {
+                    if (showTags) DetailTags(manga, includeState = false, enabled = infoVisible, onTag = onTag,
                         largeTouchTarget = adultProfile || phone,
                         maximumVisible = if (phone) 4 else 6, onMore = onIntroduction)
-                    if (onRatings != null) DetailRatingStrip(manga, ink.copy(alpha = .86f), enabled = infoVisible,
+                    if (showRating && onRatings != null) DetailRatingStrip(manga, ink.copy(alpha = .86f), enabled = infoVisible,
                         compact = true, onExpand = onRatings)
                 }
             }
@@ -1586,7 +1615,7 @@ private fun DesktopBookSummary(
         if (locator != null) ChapterLocator(locator, ink, interactive, openContents)
     }
     val details: @Composable () -> Unit = {
-        MediaDetailSynopsis(manga.description, color = ink, enabled = interactive,
+        if (manga.description.isNotBlank()) MediaDetailSynopsis(manga.description, color = ink, enabled = interactive,
             onOpen = onIntroduction, lines = if (heroHeight != null || artworkStageHeight != null) 3 else 4,
             modifier = Modifier.sceneArrival(scene, 2))
         DetailTags(manga, Modifier.sceneArrival(scene, 3, 10.dp), includeState = false, enabled = interactive,
@@ -1874,7 +1903,14 @@ private fun AuthorNames(authors: List<String>, color: Color, enabled: Boolean = 
     }
 }
 
+/** Keep the exact total (and the partial-result suffix) in the accessible caption. */
+private fun detailBadge(value: String?): String? {
+    val number = value?.removeSuffix("+")?.toLongOrNull() ?: return null
+    return if (number > 999L) "999+" else value
+}
+
 /** One section row owns navigation and the actions relevant to the selected section. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailSections(
     modifier: Modifier, selected: Int, chapterCount: Int, commentCount: String?, onSelect: (Int) -> Unit, active: Boolean,
@@ -1889,71 +1925,103 @@ private fun DetailSections(
 ) {
     val labels = if (commentsAvailable) listOf("章节", "评论") else listOf("章节")
     val density = LocalDensity.current
-    val measurer = rememberTextMeasurer()
-    val mobile = platformKind == PlatformKind.ANDROID
-    val countStyle = MaterialTheme.typography.labelSmall.copy(fontSize = if (mobile) 12.sp else 10.sp)
+    val countStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp)
     BoxWithConstraints(modifier.fillMaxWidth().motionInputGate(active).padding(horizontal = 16.dp).padding(bottom = 2.dp)) {
         val availableWidth = maxWidth
         val scale = density.fontScale.coerceAtLeast(1f)
         val desktopLabels = platformKind == PlatformKind.DESKTOP && availableWidth >= 425.dp * scale
-        val sourceLabel = when {
-            localImport -> "本地导入"
-            pendingSourceCount > 0 -> "待确认 $pendingSourceCount"
-            sourceCount == 0 -> "来源"
-            desktopLabels || mobile && availableWidth >= 294.dp * scale -> "来源 $sourceCount"
-            else -> sourceCount.toString()
-        }
-        val sourceLabelWidth = with(density) {
-            measurer.measure(sourceLabel, countStyle, maxLines = 1).size.width.toDp()
-        }
         val comments = commentsAvailable && selected == 1
-        val sourceWidth = (sourceLabelWidth + if (localImport) 29.dp else 46.dp).coerceAtLeast(48.dp)
-            .coerceAtMost((availableWidth - 120.dp).coerceAtLeast(48.dp))
-        // Keep action width and the tab track continuous while the whole
-        // section rail travels with the shrinking artwork above it.
-        val touchSize = if (platformKind == PlatformKind.DESKTOP) 44.dp else 48.dp
+        val metric = mangaMetricValueStyle(12.sp, 16.sp)
+        val labelPixels = rememberTabLabelPixels(labels, 15.sp, FontWeight.SemiBold, FontWeight.Medium)
+        val touchSize = maxOf(if (platformKind == PlatformKind.DESKTOP) 44.dp else 48.dp,
+            with(density) { 15.sp.toDp() * 1.3f + 16.dp })
+        val minCell = maxOf(touchSize, with(density) { (labelPixels.maxOrNull() ?: 0f).toDp() } + 12.dp)
+        val minTabs = minCell * labels.size
+        // No new layout when a review provider answers or a second catalogue is discovered.
+        // Budget for all digits, including a partially known total ending with a plus sign.
+        val digits = metricSlotWidth("888+", metric) + 2.dp
+        val slot = digits + 4.dp
+        val tabWithCounts = (minCell + slot) * labels.size
         val toolWidth = if (desktopLabels) maxOf(92.dp * scale, touchSize) else touchSize
-        val chapterActionsWidth = sourceWidth + toolWidth + 4.dp
-        val actionsWidth by animateDpAsState(
-            targetValue = if (comments) { if (sourceComments) 0.dp else toolWidth } else chapterActionsWidth,
-            animationSpec = if (LocalMotionEnabled.current)
-                spring(dampingRatio = MangaMotion.NavigationDamping, stiffness = 430f)
-                else snap(),
-            label = "detail-section-actions-width",
-        )
-        // Keep targets full size when a split-phone window cannot fit both groups.
-        // Base the decision on the widest actual section, not its animating width.
-        val stack = availableWidth < touchSize * labels.size + chapterActionsWidth + 16.dp
-        val preferredTabsWidth = ((if (commentsAvailable) 164f else 82f) * scale).dp
-        val tabWidth = preferredTabsWidth.coerceAtMost(if (stack) availableWidth
-            else (availableWidth - actionsWidth - 16.dp).coerceAtLeast(0.dp))
+        val full = (metricSlotWidth(if (localImport) "本地导入" else "待确认 888+", countStyle) +
+            if (localImport) 32.dp else 48.dp).coerceAtLeast(touchSize)
+        val short = if (localImport) full else (metricSlotWidth("888+", countStyle) + 48.dp).coerceAtLeast(touchSize)
+        val gap = 8.dp
+        val fitSource = availableWidth - toolWidth - 4.dp - minTabs - gap
+        val stack = fitSource < touchSize
+        val sourceBudget = if (stack) (availableWidth - toolWidth - 4.dp).coerceAtLeast(0.dp) else fitSource
+        val tiny = !localImport && sourceBudget < touchSize
+        val sourceWidth = when {
+            sourceBudget >= full && (stack || sourceBudget - full >= tabWithCounts - minTabs ||
+                sourceBudget - short < tabWithCounts - minTabs) -> full
+            sourceBudget >= short -> short
+            else -> touchSize
+        }
+        val shortCount = detailBadge((if (pendingSourceCount > 0) pendingSourceCount else sourceCount).toString())
+        val sourceLabel = when {
+            sourceWidth < short -> ""
+            localImport -> "本地导入"
+            sourceWidth < full -> if (pendingSourceCount > 0 || sourceCount > 0) shortCount.orEmpty() else ""
+            pendingSourceCount > 0 -> "待确认 $shortCount"
+            sourceCount == 0 -> "来源"
+            else -> "来源 $shortCount"
+        }
+        val actionsWidth = sourceWidth + toolWidth + 4.dp
+        val room = if (stack) availableWidth else availableWidth - actionsWidth - gap
+        val withCounts = room >= tabWithCounts
+        val cell = minCell + if (withCounts) slot else 0.dp
+        val tabWidth = minOf(room, maxOf(cell, (if (withCounts) 90.dp else 64.dp) * scale) * labels.size)
+        val values = listOf(chapterCount.takeIf { it > 0 }?.toString(), commentCount)
+        val captions = labels.mapIndexed { i, name -> listOfNotNull(name, values[i]).joinToString("，") }
+        val titleSize = with(density) { (labelPixels.maxOrNull() ?: 0f).toDp() } + 1.dp
+        val fit = remember(labelPixels, cell, withCounts, slot, density) {
+            val extra = if (withCounts) with(density) { slot.toPx() } else 0f
+            TabMeasurements(labelPixels.map { it + extra }, List(labels.size) { cell })
+        }
         val tabs: @Composable () -> Unit = {
-            MotionTabs(if (comments) 1 else 0, labels, { index -> if (active) onSelect(index) },
-                modifier = Modifier.width(tabWidth),
+            if (!commentsAvailable) {
+                Row(Modifier.width(tabWidth).height(touchSize).clearAndSetSemantics {
+                    heading()
+                    contentDescription = captions.first()
+                }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(labels.first(), color = DetailForeground, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (withCounts) detailBadge(values.first())?.let {
+                        Text(it, color = DetailSecondary, style = metric, maxLines = 1)
+                    }
+                }
+            } else if (room < minTabs) {
+                ChoiceMenu(labels, if (comments) 1 else 0, onSelect, active,
+                    Modifier.width(tabWidth).then(commentTab.modifier),
+                    captions = captions, height = touchSize, accent = DetailForeground, muted = DetailSecondary)
+            } else MotionTabs(if (comments) 1 else 0, labels, { index -> if (active) onSelect(index) },
+                modifier = Modifier.width(tabWidth), enabled = active,
                 foreground = DetailForeground, muted = DetailSecondary,
                 track = Color.Transparent, indicator = DetailForeground.copy(alpha = .85f),
-                compact = true, controlHeight = touchSize, fontSize = 13.sp,
-                treatment = MotionTabTreatment.Underline,
+                controlHeight = touchSize, fontSize = 15.sp, measurements = fit, tooltips = captions,
+                singleAndroidTouchFeedback = true, treatment = MotionTabTreatment.Underline,
                 itemContent = { index, chosen, color ->
-                    val count = if (index == 0) chapterCount.takeIf { it > 0 }?.toString() else commentCount
-                    Row(Modifier.then(if (index == 1) commentTab.modifier else Modifier).semantics(mergeDescendants = true) {
-                        contentDescription = listOfNotNull(labels[index], count).joinToString("，")
-                    }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(labels[index], color = color, fontSize = 15.sp,
-                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        count?.let { Text(it, Modifier.weight(1f, fill = false),
-                            color = color.copy(alpha = .80f), style = mangaMetricValueStyle(12.sp, 16.sp),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    Row(Modifier.then(if (index == 1) commentTab.modifier else Modifier).clearAndSetSemantics {
+                        contentDescription = captions[index]
+                    }, verticalAlignment = Alignment.CenterVertically) {
+                        Text(labels[index], Modifier.width(titleSize), color = color, fontSize = 15.sp,
+                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1)
+                        if (withCounts) Box(Modifier.width(slot).padding(start = 4.dp)) {
+                            detailBadge(values[index])?.let { count ->
+                                Text(count, color = color.copy(alpha = .80f), style = metric, maxLines = 1)
+                            }
+                        }
                     }
                 })
         }
         val tools: @Composable () -> Unit = {
-            MotionSwap(comments, Modifier.width(actionsWidth).height(touchSize), scaleContent = false) { showingComments ->
-                Row(Modifier.fillMaxWidth().motionInputGate(active && showingComments == comments),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    if (!showingComments) {
+            MotionSwap(comments, Modifier.width(actionsWidth).height(if (tiny) touchSize * 2 else touchSize),
+                scaleContent = false) { showingComments ->
+                val enabled = active && showingComments == comments
+                FlowRow(Modifier.fillMaxWidth().motionInputGate(enabled),
+                    maxItemsInEachRow = if (tiny) 1 else 2,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
+                    if (!showingComments && (!localImport || sourceLabel.isNotEmpty())) {
                         if (localImport) Row(
                             Modifier.width(sourceWidth).height(touchSize).padding(horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1964,7 +2032,7 @@ private fun DetailSections(
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         } else DetailSourceAction(
                             sourceId, sourceName, sourceCount, pendingSourceCount, sourceLabel,
-                            sourceLoading, sourcesChecking, sourceWidth, touchSize, active, onManageSources)
+                            sourceLoading, sourcesChecking, sourceWidth, touchSize, enabled, onManageSources)
                     }
                     if (!showingComments || !sourceComments) {
                         val icon = if (showingComments) Icons.Outlined.FilterList
@@ -1974,7 +2042,8 @@ private fun DetailSections(
                         } else if (downloadMode) "退出下载" else "下载章节"
                         val action = if (showingComments) onToggleFilter else onToggleDownload
                         val chosen = if (showingComments) filterOpen || filterChanged else downloadMode
-                        if (desktopLabels) MotionTextButton(onClick = action, enabled = active, modifier = Modifier.width(toolWidth),
+                        if (desktopLabels) MotionTextButton(onClick = action, enabled = enabled,
+                            modifier = Modifier.width(toolWidth).height(touchSize),
                             contentPadding = PaddingValues(horizontal = 6.dp)) {
                             val tint = if (chosen) MaterialTheme.colorScheme.primary else DetailSecondary
                             Icon(icon, null, Modifier.size(16.dp), tint = tint)
@@ -1983,7 +2052,7 @@ private fun DetailSections(
                         } else DetailAction(icon, if (showingComments) {
                             if (filterOpen) "收起评论筛选" else "筛选评论"
                         } else if (downloadMode) "退出连续下载" else "连续下载章节", selected = chosen,
-                            enabled = active, hitSize = touchSize, onClick = action)
+                            enabled = enabled, hitSize = touchSize, onClick = action)
                     }
                 }
             }
@@ -1991,7 +2060,7 @@ private fun DetailSections(
         if (stack) {
             Column(Modifier.fillMaxWidth()) {
                 tabs()
-                if (actionsWidth > 0.dp) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { tools() }
+                if (!comments || !sourceComments) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { tools() }
             }
         } else {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2028,9 +2097,9 @@ private fun DetailSourceAction(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         BodySourceMark(sourceId, sourceName, Modifier.size(17.dp), muted = true)
-        Text(label,
+        if (label.isNotEmpty()) Text(label,
             Modifier.weight(1f), color = color, style = MaterialTheme.typography.labelSmall,
-            fontSize = if (platformKind == PlatformKind.ANDROID) 12.sp else 10.sp,
+            fontSize = 12.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         Box(Modifier.size(13.dp), contentAlignment = Alignment.Center) {
             when {

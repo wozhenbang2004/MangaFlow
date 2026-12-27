@@ -12,12 +12,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -26,12 +28,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.GameAgendaInfo
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -55,28 +59,35 @@ internal fun GalLocalOverview(
 ) {
     val recordChanged = record.changed
     val savingRecord = record.saving
-    var confirm by remember(game.id) { mutableStateOf(false) }
-    var showProfile by remember(game.id) { mutableStateOf(false) }
-    val enabled = !busy && !savingRecord && !recordChanged && !showProfile
-    val retryInstall = mode == GalEntryMode.MISSING && onlineEnabled && game.storedGalOnlineGame() != null
+    var confirm by remember(game.id, game.addedAt) { mutableStateOf(false) }
+    var showProfile by remember(game.id, game.addedAt) { mutableStateOf(false) }
+    val enabled = !busy && !savingRecord && !recordChanged && !showProfile && !confirm
+    val retryInstall = remember(mode, onlineEnabled, catalogSource, game) {
+        mode == GalEntryMode.MISSING && onlineEnabled && (catalogSource != null ||
+            game.storedGalOnlineGame()?.let { it.validWorkPage() && !game.hasOnlineIdConflict(it) } == true)
+    }
     val configure = mode == GalEntryMode.CONFIGURE || mode == GalEntryMode.MISSING && !retryInstall ||
         !onlineEnabled && mode == GalEntryMode.READY && !game.hasGalLaunchTarget()
     val launchLabel = when {
-        retryInstall -> "查看安装"
+        retryInstall -> "查看安装版本"
         configure -> if (game.folderUri == null) "管理游戏" else "选择运行方式"
-        mode == GalEntryMode.READY && !game.hasGalLaunchTarget() && game.browserPlayable -> "网页版游玩"
         else -> mode.title(game)
     }
+    val launchIcon = when {
+        retryInstall -> Icons.Outlined.Layers
+        configure -> Icons.Outlined.Tune
+        else -> mode.glyph(game)
+    }
     GalPanel("本机作品", onDismiss = { if (record.changed) confirm = true else if (!record.saving) onDismiss() },
-        dismissEnabled = !busy && !savingRecord && !showProfile, maximumWidth = 920.dp,
+        dismissEnabled = !busy && !savingRecord && !showProfile, maximumWidth = 1056.dp,
         supportingContent = {
             Text("记录与攻略", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
             if (release != null) Text(release.summary, style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             GalLibraryRecordControls(game, library, record, enabled = !busy && !showProfile) {
                 if (release != null && release.work.source != catalogSource) MotionTextButton(onClick = onRelease,
-                    enabled = enabled && !confirm) { Text("查看${release.work.source.title}发售资料") }
-                if (catalogSource != null) MotionTextButton(onClick = onCatalog, enabled = enabled && !confirm) {
+                    enabled = enabled) { Text("查看${release.work.source.title}发售资料") }
+                if (catalogSource != null) MotionTextButton(onClick = onCatalog, enabled = enabled) {
                     Text("查看${catalogSource.title}资料")
                 }
             }
@@ -88,20 +99,29 @@ internal fun GalLocalOverview(
         },
         footer = {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                val tight = maxWidth < 328.dp * scale
-                val roomForIcon = maxWidth >= 223.dp * scale
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                val style = MaterialTheme.typography.labelLarge
+                val widths = rememberTabLabelPixels(listOf(launchLabel, "编辑作品"), style.fontSize,
+                    FontWeight.SemiBold, FontWeight.Medium, style)
+                val tight = maxWidth < with(LocalDensity.current) { widths.sum().toDp() } + 152.dp
+                val primarySpace = maxWidth - if (configure) 0.dp else 56.dp
+                val roomForIcon = primarySpace >= with(LocalDensity.current) { widths.first().toDp() } + 48.dp
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically) {
-                    MotionButton(onClick = if (configure) onEdit else onPlay,
-                        modifier = if (tight) Modifier.weight(1f) else Modifier,
-                        contentPadding = PaddingValues(horizontal = if (tight) 10.dp else 20.dp, vertical = 9.dp),
-                        enabled = enabled && (mode.playable || configure || retryInstall)) {
-                        if (mode.playable && roomForIcon) {
-                            Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(5.dp))
+                    // A late installation check must not convert a held press into a launch.
+                    key(game.id, game.addedAt, mode, retryInstall, configure, launchLabel) {
+                        MotionButton(onClick = when {
+                            retryInstall -> onFind
+                            configure -> onEdit
+                            else -> onPlay
+                        }, modifier = if (tight) Modifier.weight(1f) else Modifier,
+                            contentPadding = PaddingValues(horizontal = if (tight) 10.dp else 20.dp, vertical = 9.dp),
+                            enabled = enabled && (mode.playable || configure || retryInstall)) {
+                            if (roomForIcon) {
+                                Icon(launchIcon, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Text(launchLabel, maxLines = 2, style = style, overflow = TextOverflow.Ellipsis)
                         }
-                        Text(launchLabel, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     if (!configure && tight) {
                         MotionIconButton(onClick = onEdit, enabled = enabled, tooltip = "编辑作品") {
@@ -118,8 +138,9 @@ internal fun GalLocalOverview(
         GalLocalIdentity(game, onlineEnabled, profileVisible = showProfile, enabled = !busy && !confirm && !savingRecord,
             onOpen = { showProfile = true },
             onDismiss = { showProfile = false }) {
-            GalEditionSummary(game, mode, 1, library, enabled, local = true, onOpen = onFind.takeIf { onlineEnabled })
-            GalEditionActions(library, game, enabled && !confirm) {
+            GalEditionSummary(game, mode, 1, library, enabled, local = true,
+                onOpen = onFind.takeIf { onlineEnabled && !retryInstall })
+            GalEditionActions(library, game, enabled) {
                 !record.changed && !record.saving && !confirm && !showProfile &&
                     library.items?.any { it == game } == true
             }

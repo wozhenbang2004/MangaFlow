@@ -15,12 +15,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionInRoot
@@ -51,6 +51,7 @@ import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.MediaDetailSynopsis
 import dev.mangaflow.ui.glass.mangaHazeSource
+import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -88,7 +89,6 @@ internal fun Modifier.animeDetailDockPresence(toolbar: Boolean, ownsAction: Bool
         if (toolbar) position else 1f - position
     }
     alpha = presence
-    translationY = if (toolbar && motion) (1f - presence) * 6.dp.toPx() else 0f
 }.then(if (ownsAction) Modifier else Modifier.clearAndSetSemantics {})
 
 internal fun animeDetailFacts(subject: AnimeSubject, metadata: AnimeSubject?): String = listOfNotNull(
@@ -103,6 +103,31 @@ internal fun animeDetailFacts(subject: AnimeSubject, metadata: AnimeSubject?): S
     (subject.episodeCount ?: metadata?.episodeCount)?.takeIf { it > 0 }?.let { "$it 集" },
 ).joinToString(" · ")
 
+/** Only the paper borrows the poster colour. Keep both the title and the lighter
+ * metadata readable, even when a saturated key art arrives after the first frame. */
+@Composable
+internal fun animeDetailPaper(hue: Color?, strength: Float): Color {
+    val colors = MaterialTheme.colorScheme
+    val access = LocalGlassAccessibilitySettings.current
+    val surface = colors.surface
+    val ink = colors.onSurface
+    val secondary = colors.onSurfaceVariant
+    if (hue == null || access.reduceTransparency || access.increaseContrast) return surface
+    return remember(surface, ink, secondary, hue, strength) {
+        val title = ink.luminance()
+        val facts = secondary.luminance()
+        fun contrast(a: Float, b: Float) = (maxOf(a, b) + .05f) / (minOf(a, b) + .05f)
+        var fraction = strength
+        while (fraction > .01f) {
+            val tint = lerp(surface, hue, fraction)
+            val light = tint.luminance()
+            if (contrast(title, light) >= 4.5f && contrast(facts, light) >= 4.5f) return@remember tint
+            fraction *= .5f
+        }
+        surface
+    }
+}
+
 @Composable
 internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubject?, scores: List<AnimeSourceScore>,
     active: Boolean, modifier: Modifier = Modifier) {
@@ -110,12 +135,16 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
     val open = { ratings.open(AnimeRatingRequest(subject.id, subject.title, subject, scores)) }
     if (scores.isNotEmpty()) AnimeRatingBadges(subject.id, scores, modifier,
         onExpand = open.takeIf { active && ratings.active })
-    else if (metadata != null || subject.canonicalDoubanId() != null) MotionTextButton(
-        onClick = open, enabled = active && ratings.active, contentPadding = PaddingValues(0.dp),
-        modifier = modifier.heightIn(min = 44.dp)) {
-        Icon(Icons.Outlined.StarOutline, null, Modifier.size(16.dp))
-        Spacer(Modifier.width(5.dp))
-        Text("各站评分", style = MaterialTheme.typography.labelMedium)
+    else if (metadata != null || subject.canonicalDoubanId() != null) BoxWithConstraints(modifier) {
+        val named = maxWidth >= 24.dp + 56.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        MotionTextButton(onClick = open, enabled = active && ratings.active, contentPadding = PaddingValues(0.dp),
+            modifier = Modifier.heightIn(min = 44.dp)) {
+            Icon(Icons.Outlined.StarOutline, if (named) null else "各站评分", Modifier.size(16.dp))
+            if (named) {
+                Spacer(Modifier.width(5.dp))
+                Text("各站评分", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            }
+        }
     }
 }
 
@@ -193,48 +222,66 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
     val painter = art.painter
     val aspect = image?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width.toFloat() / it.height }
     val landscape = aspect != null && aspect >= 1.18f
-    val expectsArtwork = art.visible
     val hue = art.hue
     val accessibility = LocalGlassAccessibilitySettings.current
     val colors = MaterialTheme.colorScheme
     val opaque = accessibility.reduceTransparency || accessibility.increaseContrast
-    val paper = animateColorAsState(
-        if (opaque || hue == null) colors.surface else lerp(colors.surface, hue, .16f),
-        if (opaque || !LocalMotionEnabled.current) snap() else tween(260, easing = MangaMotion.EnterEasing),
-        label = "poster-ink")
+    val target = animeDetailPaper(hue, .14f)
+    val paper = key(colors.surface, colors.onSurface) {
+        animateColorAsState(target,
+            if (opaque || !LocalMotionEnabled.current) snap() else tween(260, easing = MangaMotion.EnterEasing),
+            label = "poster-ink")
+    }
+    val title = subject.title.ifBlank { subject.originalTitle }
     val facts = remember(subject, metadata) { animeDetailFacts(subject, metadata) }
-    val alternate = listOf(subject.originalTitle, metadata?.originalTitle.orEmpty(), metadata?.title.orEmpty())
-        .firstOrNull { it.isNotBlank() && it != subject.title }
+    val alternate = remember(title, subject.originalTitle, metadata?.originalTitle, metadata?.title) {
+        listOfNotNull(subject.originalTitle, metadata?.originalTitle, metadata?.title)
+            .firstOrNull { it.isNotBlank() && it != title }
+    }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    Box(Modifier.fillMaxWidth().heightIn(min = if (expectsArtwork && !opaque) stageHeight else 0.dp).clipToBounds()
+    // A missing poster uses the same slot as a delayed or failed image. The play
+    // control and the left text edge never depend on the aspect ratio of a response.
+    Box(Modifier.fillMaxWidth().heightIn(min = stageHeight).clipToBounds()
         .then(if (collapsed) Modifier.clearAndSetSemantics {} else Modifier)) {
-        Box(Modifier.matchParentSize().mangaHazeSource(backdrop).drawBehind { drawRect(paper.value) }) {
-            if (expectsArtwork) {
-                BoxWithConstraints(Modifier.align(Alignment.CenterEnd)
-                    .fillMaxWidth(if (landscape && !opaque) .74f else .45f).fillMaxHeight().clipToBounds()) {
-                    val viewportRatio = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
-                    val bleed = aspect != null && landscape && !opaque && viewportRatio in (aspect * .76f)..(aspect * 1.32f)
-                    // A sideways image only bleeds when its original proportions fit the actual art region.
-                    // Otherwise it stays on its own side of the text, entirely visible.
-                    val artSlot = if (bleed) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd)
-                        .fillMaxWidth(if (landscape && !opaque) .60f else 1f).fillMaxHeight()
-                        .padding(top = topInset + 4.dp, end = if (compact) 16.dp else 28.dp, bottom = 14.dp)
-                    Box(artSlot.detailEntrance(arrival, DetailBeat.Title), contentAlignment = Alignment.Center) {
-                        if (image == null) art.Placeholder(subject.title.ifBlank { subject.originalTitle },
-                            active && !collapsed, Modifier.aspectRatio(2f / 3f, matchHeightConstraintsFirst = true))
-                        else Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
-                            alignment = if (bleed) BiasAlignment(0f, -.24f) else Alignment.Center,
-                            contentScale = if (bleed) ContentScale.Crop else ContentScale.Fit)
+        Box(Modifier.matchParentSize().mangaHazeSource(backdrop).drawWithCache {
+            val wash = if (!opaque && hue != null) {
+                val rtl = layoutDirection == LayoutDirection.Rtl
+                Brush.horizontalGradient(
+                    .54f to hue.copy(alpha = 0f), .78f to hue.copy(alpha = .18f), 1f to hue.copy(alpha = .07f),
+                    startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width)
+            } else null
+            onDrawBehind {
+                drawRect(paper.value)
+                if (wash != null) drawRect(wash)
+            }
+        }) {
+            BoxWithConstraints(Modifier.align(Alignment.CenterEnd)
+                .fillMaxWidth(if (landscape && !opaque) .74f else .45f).fillMaxHeight().clipToBounds()) {
+                val viewportRatio = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
+                val bleed = aspect != null && landscape && !opaque && viewportRatio in (aspect * .76f)..(aspect * 1.32f)
+                // A sideways image only bleeds when its original proportions fit the actual art region.
+                // Otherwise it stays on its own side of the text, entirely visible.
+                val artSlot = if (bleed) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd)
+                    .fillMaxWidth(if (landscape && !opaque) .60f else 1f).fillMaxHeight()
+                    .padding(top = topInset + 4.dp, end = if (compact) 16.dp else 28.dp, bottom = 14.dp)
+                Box(artSlot.detailEntrance(arrival, DetailBeat.Title), contentAlignment = Alignment.Center) {
+                    if (bleed) Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
+                        alignment = BiasAlignment(0f, -.24f), contentScale = ContentScale.Crop)
+                    else {
+                        val portrait = Modifier.aspectRatio(aspect ?: (2f / 3f), matchHeightConstraintsFirst = true)
+                            .mangaCoverCard(if (compact) 10.dp else 14.dp, shadowRadius = if (opaque) 0.dp else 8.dp)
+                        if (image == null) art.Placeholder(title, active && !collapsed, portrait)
+                        else Image(painter, contentDescription = null, modifier = portrait, contentScale = ContentScale.Fit)
                     }
-                    if (bleed) Box(Modifier.matchParentSize().drawWithCache {
-                        val rtl = layoutDirection == LayoutDirection.Rtl
-                        val protection = Brush.horizontalGradient(
-                            0f to paper.value, .38f to paper.value, .52f to paper.value.copy(alpha = .46f),
-                            .72f to paper.value.copy(alpha = 0f),
-                            startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width)
-                        onDrawBehind { drawRect(protection) }
-                    })
                 }
+                if (bleed) Box(Modifier.matchParentSize().drawWithCache {
+                    val rtl = layoutDirection == LayoutDirection.Rtl
+                    val protection = Brush.horizontalGradient(
+                        0f to paper.value, .38f to paper.value, .52f to paper.value.copy(alpha = .46f),
+                        .72f to paper.value.copy(alpha = 0f),
+                        startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width)
+                    onDrawBehind { drawRect(protection) }
+                })
             }
             if (!opaque) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .height(if (compact) 12.dp else 22.dp).drawWithCache {
@@ -242,21 +289,22 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
                     onDrawBehind { drawRect(edge) }
                 })
         }
-        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (expectsArtwork) .54f else .82f)
+        Column(Modifier.align(Alignment.TopStart).fillMaxWidth(.54f)
             .padding(start = if (compact) 22.dp else 30.dp, end = 14.dp,
                 top = topInset + if (compact) 6.dp else 14.dp, bottom = if (compact) 10.dp else 16.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
-            MediaDetailTitle(subject.title.ifBlank { subject.originalTitle }, Modifier.detailEntrance(arrival, DetailBeat.Title),
-                style = animeWorkTitleStyle(large = true).copy(fontSize = if (compact) 27.sp else 33.sp,
-                    lineHeight = if (compact) 33.sp else 40.sp),
-                enabled = active && !collapsed, maxLines = 2, onOpen = onSummary)
-            if (!compact && alternate != null && trail == null) Text(alternate, Modifier.detailEntrance(arrival, DetailBeat.Title), color = colors.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(Modifier.fillMaxWidth().detailEntrance(arrival, DetailBeat.Title), verticalAlignment = Alignment.CenterVertically,
+            val short = compact || scale > 1.2f
+            MediaDetailTitle(title, Modifier.fillMaxWidth().detailEntrance(arrival, DetailBeat.Title),
+                style = animeWorkTitleStyle(large = true).copy(fontSize = if (short) 26.sp else 32.sp,
+                    lineHeight = if (short) 33.sp else 40.sp),
+                enabled = active && !collapsed, maxLines = if (short || trail != null) 2 else 3, onOpen = onSummary)
+            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).detailEntrance(arrival, DetailBeat.Title),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (facts.isNotEmpty()) Text(facts, Modifier.weight(1f, fill = false), color = colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (facts.isNotEmpty()) Text(facts, Modifier.weight(1f, fill = false),
+                    color = if (accessibility.increaseContrast) colors.onSurface else colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
                 AnimeDetailRatingLinks(subject, metadata, scores, active && !collapsed, Modifier.weight(1f, fill = false))
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -267,8 +315,11 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
                 follow()
             }
             if (trail != null) trail()
-            else if (!compact) MediaDetailSynopsis(summary, Modifier.detailEntrance(arrival, DetailBeat.Episodes),
-                enabled = active && !collapsed, onOpen = onSummary)
+            else if (!short && summary.isNotBlank()) MediaDetailSynopsis(summary,
+                Modifier.detailEntrance(arrival, DetailBeat.Episodes), enabled = active && !collapsed, onOpen = onSummary)
+            else if (alternate != null && !compact) Text(alternate, Modifier.detailEntrance(arrival, DetailBeat.Title),
+                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

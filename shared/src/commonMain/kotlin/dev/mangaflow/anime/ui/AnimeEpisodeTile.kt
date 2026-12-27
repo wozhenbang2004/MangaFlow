@@ -126,6 +126,7 @@ internal fun AnimeEpisodeTile(
     numberGrid: Boolean = false,
     delivery: AnimeEpisodeDelivery? = null,
     localAvailable: Boolean? = null,
+    narrowIdentity: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember(episode.id) { MutableInteractionSource() }
@@ -142,7 +143,10 @@ internal fun AnimeEpisodeTile(
     val showNumber = !listRow && episode.kind == AnimeEpisodeKind.MAIN && !episode.subjectId.startsWith("native:")
     val subtitle = animeEpisodeSubtitle(episode)
     val desktopRow = listRow && platformKind == PlatformKind.DESKTOP
-    val ordinal = if ((desktopRow || mobileDirectory && listRow) && subtitle != null && episode.kind == AnimeEpisodeKind.MAIN &&
+    // On a narrow row the number is part of the caption, leaving the title
+    // the whole text column beside the source action.
+    val ordinal = if (!narrowIdentity && (desktopRow || mobileDirectory && listRow) &&
+        subtitle != null && episode.kind == AnimeEpisodeKind.MAIN &&
         !episode.subjectId.startsWith("native:") && episode.number.isFinite() && episode.number > 0)
         animeEpisodeNumber(episode.number) else null
     val sourceState = if (localAvailable == true) "可离线" else if (localAvailable == false &&
@@ -154,7 +158,7 @@ internal fun AnimeEpisodeTile(
         AnimeEpisodeAvailability.MATCHED -> null
     }
     val headline = if (titleFirst || ordinal != null) subtitle ?: label else if (showNumber) animeEpisodeNumber(episode.number) else label
-    val caption = if (mobileDirectory && listRow) {
+    val caption = if ((mobileDirectory || narrowIdentity) && listRow) {
         val position = progress?.takeIf { !watched && !it.completed && it.positionMs > 0 }?.let { "看至 " + animeTime(it.positionMs) }
         val identity = label.takeIf { subtitle != null && ordinal == null }
         val availabilityNote = when (availability) {
@@ -242,7 +246,7 @@ internal fun AnimeEpisodeTile(
                     if (enabled) customActions = listOf(CustomAccessibilityAction(sourcesLabel) { onSources(); true })
                 }
                 .heightIn(min = if (desktopRow || mobileDirectory && listRow) 58.dp else if (listRow) 52.dp else 48.dp)
-                .padding(horizontal = if (listRow) 12.dp else 8.dp, vertical = 6.dp),
+                .padding(horizontal = if (listRow && !narrowIdentity) 12.dp else 8.dp, vertical = 6.dp),
                 contentAlignment = Alignment.CenterStart) {
                 val hasProgress = watched || progress != null
                 val details: @Composable (Modifier) -> Unit = { textArea ->
@@ -266,7 +270,7 @@ internal fun AnimeEpisodeTile(
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                             if (caption != null) Text(caption, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
                                 color = if (selectedEpisode && !desktopRow) colors.onPrimaryContainer else colors.onSurfaceVariant,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                maxLines = if (narrowIdentity) 2 else 1, overflow = TextOverflow.Ellipsis)
                             else Spacer(Modifier.weight(1f))
                             if (!listRow) playMark(10.dp)
                             if (!listRow && hasProgress) AnimeWatchProgressMark(progress, watched,

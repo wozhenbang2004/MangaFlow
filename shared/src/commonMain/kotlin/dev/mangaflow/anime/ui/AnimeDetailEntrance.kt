@@ -12,7 +12,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -24,8 +23,8 @@ import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 internal enum class DetailBeat { Title, Play, Episodes }
 private val curve = CubicBezierEasing(.2f, .72f, .28f, 1f)
 private val desktop = platformKind == PlatformKind.DESKTOP
-private val overlapStep = if (desktop) 44 else 66
-private val duration = if (desktop) 225 else 340
+private val overlapStep = if (desktop) 20 else 30
+private val duration = if (desktop) 160 else 200
 
 @Composable
 internal fun rememberDetailEntrance(subject: String, active: Boolean): State<Float>? {
@@ -52,12 +51,9 @@ internal fun Modifier.detailEntrance(clock: State<Float>?, beat: DetailBeat): Mo
     if (clock == null) return this
     return graphicsLayer {
         val progress = curve.transform(((clock.value - beat.ordinal * overlapStep) / duration).coerceIn(0f, 1f))
-        // Keep the controls readable and enabled even when the user clicks at once.
-        val floor = when (beat) {
-            DetailBeat.Play -> .64f
-            else -> if (desktop) .42f else .20f
-        }
+        // Fade the visit in place. A fast press must land on the same object
+        // throughout arrival, including the very first visible frame.
+        val floor = if (beat == DetailBeat.Episodes) .84f else .92f
         alpha = floor + (1f - floor) * progress
-        translationY = (if (desktop) 5.dp else 10.dp).toPx() * (1f - progress)
     }
 }

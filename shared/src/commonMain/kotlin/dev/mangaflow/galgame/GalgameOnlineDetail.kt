@@ -78,6 +78,7 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.useLandscapeDestinationTabs
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -106,7 +107,20 @@ internal enum class GalEntryMode(val label: String, val playable: Boolean = fals
     STARTING("正在启动游戏"), SAVING("正在处理存档"), FINISHING("正在结算游玩"), CHECKING("检查安装中"),
     MISSING("安装未确认"), CONFIGURE("选择运行方式");
 
-    fun title(game: GalGame) = if (this == READY) game.playLabel() else label
+    fun title(game: GalGame) = when {
+        this != READY -> label
+        !game.hasGalLaunchTarget() && game.browserPlayable -> "网页版游玩"
+        else -> game.playLabel()
+    }
+
+    fun glyph(game: GalGame): ImageVector = when {
+        this == MISSING -> Icons.Outlined.Layers
+        this == CONFIGURE -> Icons.Outlined.Tune
+        !playable -> Icons.Outlined.Schedule
+        this == READY && game.hasWindowsFolder && resolveGalRunner(game) == GalRunner.AUTO -> Icons.Outlined.Tune
+        this == READY && !game.hasGalLaunchTarget() && game.browserPlayable -> Icons.Outlined.Language
+        else -> Icons.Outlined.PlayArrow
+    }
 }
 
 internal fun GalGame.isListedGalEdition(device: GalDownloadPlatform?): Boolean =
@@ -138,7 +152,7 @@ private enum class GalWorkAction(val title: String, val icon: ImageVector) {
     WAIT("正在读取游戏库", Icons.Outlined.Schedule),
     PLAY("开始游戏", Icons.Outlined.PlayArrow),
     CONFIGURE("选择运行方式", Icons.Outlined.Tune),
-    WEB("网页版游玩", Icons.Outlined.PlayArrow),
+    WEB("网页版游玩", Icons.Outlined.Language),
     DOWNLOAD("下载本机版", Icons.Outlined.Download),
     EDITIONS("查看本机版本", Icons.Outlined.Layers),
     SOURCE("打开作品页", Icons.Outlined.Language),
@@ -342,6 +356,11 @@ internal fun GalOnlinePanel(
     val configurable = target?.takeIf { mode == GalEntryMode.CONFIGURE }
     val singleFile = if (game.source == GalSource.AUTHOR && canSave)
         game.directFiles.singleOrNull(GalDirectDownload::isUsable) else null
+    val fileState = singleFile?.let { library.downloads.gameState(it.key) }
+    val currentFile = fileState?.takeIf { receipt ->
+        receipt.work?.let { it.stageId == game.stageId && it.sameGalWork(game) } == true &&
+            receipt.installedGameId?.let { it in recordsById } != false
+    }
     val primaryAction = when {
         !library.loaded -> GalWorkAction.WAIT
         primary != null -> GalWorkAction.PLAY
@@ -349,7 +368,7 @@ internal fun GalOnlinePanel(
         mode != null && mode != GalEntryMode.MISSING -> GalWorkAction.WAIT
         needsChoice || target != null -> GalWorkAction.EDITIONS
         game.browserPlayable -> GalWorkAction.WEB
-        !offline && singleFile != null && library.downloads.gameState(singleFile.key) == null -> GalWorkAction.DOWNLOAD
+        !offline && singleFile != null && library.downloads.restored && fileState == null -> GalWorkAction.DOWNLOAD
         device != null && (game.source in galReleaseListSources ||
             game.directFiles.any(GalDirectDownload::isUsable) || editionCatalog.remote ||
             editionCatalog.editions.isNotEmpty()) -> GalWorkAction.EDITIONS
@@ -382,12 +401,14 @@ internal fun GalOnlinePanel(
     fun openProfile() {
         if (acceptsDetailInput && !leaving && pendingTab == null) showProfile = true
     }
-    fun stageAction(editionsVisible: Boolean) =
-        if (editionsVisible && primaryAction == GalWorkAction.EDITIONS) GalWorkAction.SOURCE else primaryAction
-    fun actionLabel(action: GalWorkAction): String = when {
+    fun actionLabel(action: GalWorkAction, editionsVisible: Boolean): String = when {
         action == GalWorkAction.WAIT -> mode?.label ?: action.title
+        action == GalWorkAction.EDITIONS && editionsVisible -> "定位版本列表"
         action == GalWorkAction.EDITIONS && needsChoice -> "选择库内版本"
-        action == GalWorkAction.EDITIONS && mode == GalEntryMode.MISSING -> "查看安装"
+        action == GalWorkAction.EDITIONS && mode == GalEntryMode.MISSING -> "查看安装版本"
+        action == GalWorkAction.EDITIONS && currentFile?.fileIssue != null -> "核对下载包"
+        action == GalWorkAction.EDITIONS && currentFile?.phase == GalDownloadPhase.READY -> "查看下载包"
+        action == GalWorkAction.EDITIONS && currentFile != null -> "查看下载任务"
         action == GalWorkAction.EDITIONS && records.isEmpty() -> "查看版本与资源"
         action == GalWorkAction.PLAY && primary != null -> mode?.title(primary) ?: primary.playLabel()
         else -> action.title
@@ -409,43 +430,60 @@ internal fun GalOnlinePanel(
         GalWorkDetailLayout(game, picture, initial.stageId, initialTab, tab, ::selectTab, ::dismissDetail,
             active && entity == null, detailLoading, state, modifier,
             profileVisible = showProfile && active, onProfile = ::openProfile, stageActivity = activity,
-            primaryLabel = actionLabel(stageAction(tab == GalDetailTab.EDITIONS)),
+            primaryLabel = actionLabel(primaryAction, tab == GalDetailTab.EDITIONS),
             profileSheet = { art ->
                 GalProfileDataSheet(game, summary, synopsis, { description = it }, art, picture, onDismiss = { showProfile = false })
             },
             primary = { editionsVisible, openEditions ->
-                val action = stageAction(editionsVisible)
+                val action = primaryAction
                 val compact = LocalGalCompactDetail.current
-                key(game.stageId, action, target?.id, mode, singleFile?.key) {
-                    MotionButton(onClick = activate@{
-                        if (!acceptsDetailInput || !currentAction() ||
-                            !recordSettled() && action != GalWorkAction.EDITIONS) return@activate
-                        when (action) {
-                            GalWorkAction.WAIT -> Unit
-                            GalWorkAction.PLAY -> primary?.takeIf(::stillSelected)?.let(onPlayInstalled)
-                            GalWorkAction.CONFIGURE -> configurable?.takeIf { stillSelected(it) && selectVersion(it) }?.let(onEdit)
-                            GalWorkAction.WEB, GalWorkAction.SOURCE -> onOpen(game)
-                            GalWorkAction.EDITIONS -> openEditions()
-                            GalWorkAction.DOWNLOAD -> singleFile?.let { file ->
-                                onDownload(game, file)
-                                openEditions()
+                val label = actionLabel(action, editionsVisible)
+                val style = MaterialTheme.typography.labelLarge
+                val width = rememberTabLabelPixels(listOf(label), style.fontSize,
+                    FontWeight.SemiBold, FontWeight.Medium, style).first()
+                BoxWithConstraints {
+                    val space = maxWidth
+                    val tight = space < with(LocalDensity.current) { width.toDp() } + 72.dp
+                    val icon = space >= with(LocalDensity.current) { width.toDp() } + 44.dp
+                    val download = singleFile?.takeIf { action == GalWorkAction.DOWNLOAD }
+                    key(game.stageId, action, target?.id, target?.addedAt, mode, download?.key) {
+                        MotionButton(onClick = {
+                            if (acceptsDetailInput && currentAction() && (recordSettled() || action == GalWorkAction.EDITIONS)) {
+                                when (action) {
+                                    GalWorkAction.WAIT -> Unit
+                                    GalWorkAction.PLAY -> primary?.takeIf(::stillSelected)?.let(onPlayInstalled)
+                                    GalWorkAction.CONFIGURE -> configurable?.takeIf { stillSelected(it) && selectVersion(it) }?.let(onEdit)
+                                    GalWorkAction.WEB, GalWorkAction.SOURCE -> onOpen(game)
+                                    GalWorkAction.EDITIONS -> openEditions()
+                                    GalWorkAction.DOWNLOAD -> download?.let { file ->
+                                        if (!galOffline(context) && library.downloads.restored &&
+                                            library.downloads.gameState(file.key) == null) onDownload(game, file)
+                                        openEditions()
+                                    }
+                                }
                             }
+                        }, enabled = action != GalWorkAction.WAIT && (canOpenWork ||
+                            action == GalWorkAction.EDITIONS && acceptsDetailInput && !savingRecord),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25),
+                                disabledContainerColor = Color(0xFF383E47), disabledContentColor = Color(0xFFD9DCE3)),
+                            contentPadding = PaddingValues(horizontal = when {
+                                tight -> 8.dp
+                                compact -> 12.dp
+                                else -> 20.dp
+                            }, vertical = if (compact) 6.dp else 10.dp)) {
+                            if (icon) {
+                                val glyph = if (action == GalWorkAction.PLAY && primary != null && mode != null)
+                                    mode.glyph(primary) else action.icon
+                                Icon(glyph, null, modifier = Modifier.size(if (compact) 16.dp else 18.dp))
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis, style = style)
                         }
-                    }, enabled = action != GalWorkAction.WAIT && (canOpenWork ||
-                        action == GalWorkAction.EDITIONS && acceptsDetailInput && !savingRecord),
-                        colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25)),
-                        contentPadding = if (compact) PaddingValues(horizontal = 14.dp, vertical = 5.dp)
-                            else ButtonDefaults.ContentPadding) {
-                        Icon(action.icon, null, modifier = Modifier.size(if (compact) 16.dp else 18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(actionLabel(action), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.labelLarge)
                     }
                 }
             },
-            secondary = { asMenu, editionsVisible ->
-                val action = stageAction(editionsVisible)
+            secondary = { asMenu ->
+                val action = primaryAction
                 key(game.stageId) {
                     GalDetailTools(asMenu, canOpenWork, canWrite, needsChoice, ::openProfile,
                         originLabel = if (action == GalWorkAction.WEB || action == GalWorkAction.SOURCE) null
@@ -506,7 +544,7 @@ internal fun GalOnlinePanel(
                             })
                         }
                     }
-                    GalProfileSynopsis(synopsis, summary.descriptions.size, acceptsDetailInput, ::openProfile)
+                    GalProfileSynopsis(game.stageId, synopsis, summary, showProfile, acceptsDetailInput, ::openProfile)
                     GalDetailSourceLink(game, acceptsDetailInput) { selectTab(GalDetailTab.SOURCES) }
                     if (stored != null && showRecord) {
                         if (device == GalDownloadPlatform.ANDROID && (stored.requestedRunner != null ||
@@ -1195,7 +1233,7 @@ private fun GalVersionList(
         val installed = saved?.takeIf { it.hasGalLaunchTarget() && it.isListedGalEdition(device) }
         val mode = if (installed != null) galEntryMode(installed, library, checks) else null
         val registered = installed?.takeUnless { mode == GalEntryMode.MISSING }
-        val configure = saved?.takeIf { it.folderUri != null && registered == null }
+        val configure = saved?.takeIf { mode == GalEntryMode.CONFIGURE || it.folderUri != null && registered == null }
         GalFileActions(label, state, registered, mode, onStart = {
             if (currentRelease() && (!needsLink || releaseSettled && !game.source.paused(account)) &&
                 downloads.gameState(downloadKey) === state && !galOffline(context) &&
@@ -1208,8 +1246,10 @@ private fun GalVersionList(
             onBind = onBind, canBind = canBind,
             onPrepare = { entered, destination ->
                 if (downloads.gameState(downloadKey) === state) onPrepare(downloadKey, entered ?: password, destination)
-            }, onPlay = { if (downloads.gameState(downloadKey) === state) onPlay(it) },
-            onConfigure = configure?.let { entry -> { if (downloads.gameState(downloadKey) === state) onEdit(entry) } },
+            }, onPlay = { if (currentRelease() && downloads.gameState(downloadKey) === state) onPlay(it) },
+            onConfigure = configure?.let { entry -> {
+                if (canBind && currentRelease() && downloads.gameState(downloadKey) === state) onEdit(entry)
+            } },
             resolving = resolving == downloadKey, canStart = visible && !offline && resolving == null && downloads.restored &&
                 (!needsLink || releaseSettled && wait == null))
     }
@@ -1422,9 +1462,7 @@ private fun GalFileActions(
     var password by remember(state?.file?.location) { mutableStateOf("") }
     var enterPassword by remember(state?.file?.location) { mutableStateOf(false) }
     if (state != null && (state.cancelling || state.registering)) {
-        GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
-        Text(if (state.cancelling) "$label · 正在取消…" else "$label · 正在入库…",
-            style = MaterialTheme.typography.bodySmall)
+        GalLoadingLine(if (state.cancelling) "$label · 正在取消…" else "$label · 正在入库…")
         return
     }
     when (state?.phase) {
@@ -1445,24 +1483,36 @@ private fun GalFileActions(
             }
             if (total != null) ManagementProgressTrack((current.received.toDouble() / total).toFloat().coerceIn(0f, 1f),
                 "$label · 下载进度", MaterialTheme.colorScheme.primary, Modifier.fillMaxWidth().height(3.dp), interpolateSteps = false)
-            else GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
             val status = "$label · ${galTransferAmount(current.received)}" +
                 (total?.let { " / ${galTransferAmount(it)}" } ?: "")
-            GalTransferRow(status, "取消下载", onCancel)
+            GalTransferRow(status, "取消下载", onCancel, busy = total == null)
         }
         GalDownloadPhase.PREPARING -> {
-            GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
             val current = requireNotNull(state)
-            if (current.verifying) GalTransferRow("$label · 正在核对下载包", "取消检查", onCancel)
-            else GalTransferRow("$label · 正在解压 · ${galTransferAmount(current.received)}", "取消解压", onCancel)
+            if (current.verifying) GalTransferRow("$label · 正在核对下载包", "取消检查", onCancel, busy = true)
+            else GalTransferRow("$label · 正在解压 · ${galTransferAmount(current.received)}", "取消解压", onCancel, busy = true)
         }
         GalDownloadPhase.READY -> state?.file?.let { file ->
             Text(if (installed == null) "已下载 · ${file.fileName}" else "已入库 · ${installed.title}",
                 style = MaterialTheme.typography.bodyMedium)
-            if (installed != null && mode != null) MotionButton(onClick = { onPlay(installed) }, enabled = mode.playable) {
-                Text(mode.title(installed))
+            if (onConfigure != null) {
+                val configure = if (currentGalDownloadPlatform == GalDownloadPlatform.WINDOWS &&
+                    mode != GalEntryMode.CONFIGURE) "选择启动文件" else "选择运行方式"
+                MotionButton(onClick = onConfigure, enabled = canBind) {
+                    Icon(Icons.Outlined.Tune, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(configure)
+                }
+            } else if (installed != null && mode != null) {
+                if (mode.playable) key(installed.id, installed.addedAt, mode) {
+                    MotionButton(onClick = { onPlay(installed) }) {
+                        Icon(mode.glyph(installed), null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(mode.title(installed))
+                    }
+                } else Text(mode.label, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (onConfigure != null) MotionButton(onClick = onConfigure, enabled = canBind) { Text(if (currentGalDownloadPlatform == GalDownloadPlatform.WINDOWS) "选择启动文件" else "选择运行方式") }
             if (state.fileIssue != null) {
                 recovery()
                 return@let
@@ -1504,21 +1554,41 @@ private fun GalFileActions(
                 state != null -> "重试"
                 else -> "下载"
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                MotionTextButton(onClick = onStart, enabled = canStart && !waiting && !resolving,
-                    modifier = Modifier.semantics { contentDescription = "$action · $label" },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text(action) }
-            }
+            GalTransferRow(label, action, onStart, enabled = canStart && !waiting && !resolving, resource = true)
         }
     }
 }
 
 @Composable
-private fun GalTransferRow(status: String, action: String, onCancel: () -> Unit) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-        MotionTextButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text(action) }
+private fun GalTransferRow(
+    status: String, action: String, onAction: () -> Unit, enabled: Boolean = true, resource: Boolean = false,
+    busy: Boolean = false,
+) {
+    val style = MaterialTheme.typography.labelLarge
+    val button = rememberTabLabelPixels(listOf(action), style.fontSize, FontWeight.SemiBold, FontWeight.Medium, style).first()
+    val labelStyle = if (resource) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val width = maxWidth
+        val stack = width < with(LocalDensity.current) {
+            maxOf(52.dp, button.toDp() + 20.dp) + 132.dp * fontScale.coerceAtLeast(1f) + (if (busy) 24.dp else 0.dp)
+        }
+        @Composable
+        fun Status(frame: Modifier) {
+            if (busy) Column(frame) { GalLoadingLine(status) } else Text(status, frame, style = labelStyle)
+        }
+        @Composable
+        fun Action() {
+            MotionTextButton(onClick = onAction, enabled = enabled,
+                modifier = Modifier.semantics { contentDescription = "$action · $status" },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text(action) }
+        }
+        if (stack) Column(Modifier.fillMaxWidth()) {
+            Status(Modifier.fillMaxWidth())
+            Action()
+        } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Status(Modifier.weight(1f))
+            Action()
+        }
     }
 }
