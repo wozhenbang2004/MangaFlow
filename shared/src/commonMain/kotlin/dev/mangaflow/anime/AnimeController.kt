@@ -1758,6 +1758,28 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         rows: List<AnimeDownloadEntry>? = null): String? =
         if (row.localDownloadId == null) null else historyOriginal(subjectId, row, rows ?: downloads.state.value.entries)?.completedGeneration
 
+    /** A work ID alone cannot authorize expanding a mini player for a resume action. */
+    internal fun restoreCompactCheckpoint(subjectId: String, checkpoint: AnimeWatchProgress): Boolean {
+        if (playbackPresentation.value == AnimePlaybackPresentation.FULL || checkpoint.completed) return false
+        val owner = active ?: return false
+        val playerState = playerInstance?.state?.value ?: return false
+        val screen = mutableState.value
+        if (owner.detail.subject.id != subjectId || owner.episode.id != checkpoint.episodeId ||
+            screen.detail?.subject?.id != subjectId || screen.selectedEpisodeId != checkpoint.episodeId ||
+            screen.resolving || screen.playbackTarget != null || screen.pendingPlayback != null ||
+            !belongsTo(owner, playerState) || !usableCurrentVideo(playerState) || !handoffCurrent(owner) ||
+            !historyChoiceCurrent(subjectId, checkpoint, owner.libraryEpoch, latest = true) ||
+            owner.asset.sourceId != checkpoint.sourceId || owner.asset.id != checkpoint.assetId ||
+            checkpoint.resumeLineKey != null && checkpoint.resumeLineKey != owner.resumeLineKey ||
+            owner.localMedia?.downloadId != checkpoint.localDownloadId) return false
+        if (owner.localMedia != null) {
+            val generation = historyDownloadGeneration(subjectId, checkpoint) ?: return false
+            if (!owner.localMedia.matchesManualOriginal(generation)) return false
+        }
+        restoreFullPlayback()
+        return true
+    }
+
     internal data class OfflineContinuation(val previous: AnimeWatchProgress, val previousGeneration: String,
         val next: AnimeDownloadEntry)
 
@@ -9826,7 +9848,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     }?.positionMs ?: 0L
                 discussion.open(null)
                 playingLocalQueue = selectedVideo?.queue
-                if (selectedVideo != null) restoreFullPlayback()
+                // A history selection can replace a different minimized player. Lift the new
+                // view only after both the selected checkpoint and original file still match.
+                if (selectedVideo != null || fallback != null || following != null) restoreFullPlayback()
                 mutableState.update { it.copy(detail = detail, detailLoading = false, detailError = null,
                     detailInformationLoading = false,
                     episodeProgress = refreshCatalogueLegacyOffsets(it, detail), detailFirstConfirmedLineMs = null,

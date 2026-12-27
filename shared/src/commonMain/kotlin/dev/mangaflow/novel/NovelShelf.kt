@@ -298,7 +298,7 @@ internal fun NovelShelf(
                                     { onOpen(book) }, onResume, status = note)
                                 return@itemsIndexed
                             }
-                            val byline = listOf(book.author, sourceLabel(book.sourceId)).distinct()
+                            val byline = listOf(sourceLabel(book.sourceId), book.author).distinct()
                                 .filter(String::isNotBlank).joinToString(" · ")
                             val failure = failed[key]
                             val error = unavailable || failure != null
@@ -422,7 +422,7 @@ private fun NovelShelfLine(
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             },
             details = {
-                if (position != null) Text(searchMatchText(novelChapterLocation(position.chapter, position.blockIndex),
+                if (position != null) Text(searchMatchText(position.chapterPosition(),
                     highlight, colors.primary), style = MaterialTheme.typography.bodySmall,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (note != null) Text(note, color = if (error) colors.error else colors.primary,
@@ -436,7 +436,7 @@ private fun NovelShelfLine(
                         Text(action.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     if (position != null) CompactSearchResumeButton(
-                        novelChapterLocation(position.chapter, position.blockIndex), book.title, active, null,
+                        position.chapterPosition(), book.title, active, null,
                     ) { onResume(position) }
                     more()
                 }

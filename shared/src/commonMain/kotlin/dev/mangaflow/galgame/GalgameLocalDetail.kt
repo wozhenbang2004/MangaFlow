@@ -42,6 +42,8 @@ internal fun GalLocalOverview(
     record: GalRecordState,
     locationIssue: String?,
     onlineEnabled: Boolean,
+    catalogSource: GalSource?,
+    onCatalog: () -> Unit,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onRelocate: () -> Unit,
@@ -66,7 +68,11 @@ internal fun GalLocalOverview(
         dismissEnabled = !busy && !savingRecord && !showProfile, maximumWidth = 920.dp,
         supportingContent = {
             Text("记录与攻略", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
-            GalLibraryRecordControls(game, library, record, enabled = !busy && !showProfile)
+            GalLibraryRecordControls(game, library, record, enabled = !busy && !showProfile) {
+                if (catalogSource != null) MotionTextButton(onClick = onCatalog, enabled = enabled && !confirm) {
+                    Text("查看${catalogSource.title}资料")
+                }
+            }
             if (recordChanged && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (game.id in library.failedPlaytimes) GalLastPlaySummary(game, library, enabled)

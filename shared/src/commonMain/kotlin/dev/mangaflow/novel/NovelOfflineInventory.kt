@@ -138,7 +138,7 @@ internal fun LazyListScope.novelImportRows(
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(listOfNotNull("请重选原件恢复".takeIf { book == null }, copy.format,
                         copy.chapters?.let { "$it 章" }, storageBytes(copy.bytes), book?.author?.takeIf { it.isNotBlank() },
-                        point?.let { novelChapterLocation(it.chapter, it.blockIndex) }).joinToString(" · "),
+                        point?.chapterPosition()).joinToString(" · "),
                         style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }

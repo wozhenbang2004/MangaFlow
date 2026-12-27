@@ -185,7 +185,7 @@ internal class LightNovelSource : NovelSource {
             is String -> value
             else -> malformed("来源标识")
         }
-        if (!identifier.matches(key)) malformed("来源标识")
+        if (!isLightNovelId(key)) malformed("来源标识")
         return key
     }
 
@@ -200,6 +200,8 @@ internal class LightNovelSource : NovelSource {
         const val SEARCH_PAGE_SIZE = 20
         const val CATALOG_PAGE_SIZE = 50
         const val MAX_PAGES = 100
-        val identifier = Regex("[1-9][0-9]{0,31}")
     }
 }
+
+private val lightNovelId = Regex("[1-9][0-9]{0,31}")
+internal fun isLightNovelId(value: String): Boolean = lightNovelId.matches(value)

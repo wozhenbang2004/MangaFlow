@@ -325,7 +325,7 @@ private fun GalCatalogGroup.card(
     // Never promote a different provider's matching VNDB ID straight to a launch shortcut.
     // A second version, including one awaiting configuration, must always expose the picker.
     val shortcut = installed.singleOrNull()?.takeIf { local ->
-        records.size == matches.size && local.hasGalLaunchTarget() &&
+        records.size == 1 && records.size == matches.size && local.hasGalLaunchTarget() &&
             origins.any { it.source == local.onlineSource && it.pageUrl == local.onlinePage }
     }
     val images = galCoverImages(main, origins, records.singleOrNull())

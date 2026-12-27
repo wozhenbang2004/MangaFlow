@@ -55,6 +55,8 @@ internal data class NovelDetailFacts(
     val downloads: Int,
     val bookmarks: Int,
     val checkpoint: NovelCheckpoint?,
+    val otherResume: NovelCheckpoint?,
+    val otherSource: String,
     val readingVolume: String,
     val sameVolume: Boolean,
     val complete: Boolean,
@@ -159,8 +161,13 @@ internal fun NovelDetailHero(
                 }
             }
         }
-        if (facts.checkpoint != null || facts.recorded > 0)
+        if (facts.checkpoint != null || facts.recorded > 0) {
             NovelReadingOverview(facts, onLocate.takeIf { active }, Modifier.sceneArrival(arrival, 2), split)
+        } else if (facts.otherResume != null && onSources != null) {
+            MediaDetailTrail(MediaCoverSection.NOVEL, "其他版本有进度 · " + facts.otherSource,
+                facts.otherResume.chapterPosition(), Modifier.sceneArrival(arrival, 2), ink = DetailForeground,
+                enabled = active, actionLabel = "核对版本与阅读位置", onClick = onSources)
+        }
         if (book.summary.isNotBlank() && !short) MediaDetailSynopsis(
             book.summary, Modifier.sceneArrival(arrival, 2), color = DetailForeground,
             enabled = active, lines = synopsisLines, onOpen = onIntroduction,

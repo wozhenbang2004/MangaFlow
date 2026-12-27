@@ -59,8 +59,8 @@ private fun GalGame.detailBuild(): String = listOfNotNull(
     resolveGalRunner(this).takeUnless { it == GalRunner.AUTO }?.displayTitle(),
     onlineSource?.title, androidPackageName,
     androidVersionCode?.let { "版本号 $it" },
-    folderUri?.let { locationDetail() }?.takeUnless { it.isBlank() || it == title },
-    executable?.takeIf(String::isNotBlank),
+    folderUri?.let { locationDetail().substringAfterLast('/').substringAfterLast('\\') }?.takeUnless { it.isBlank() || it == title },
+    executable?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf(String::isNotBlank),
 ).distinct().joinToString(" · ")
 
 @Composable
@@ -69,8 +69,8 @@ internal fun GalEditionSummary(
     enabled: Boolean, local: Boolean = false, onOpen: (() -> Unit)?,
 ) {
     if (version == null) {
-        MediaDetailTrail(MediaCoverSection.GALGAME, "本机已入库 · $count 版",
-            "选择版本后可查看对应的游玩记录和存档", enabled = enabled, actionLabel = "选择本机版本", onClick = onOpen)
+        MediaDetailTrail(MediaCoverSection.GALGAME, "游戏库 · $count 版",
+            "选择版本后可查看对应的游玩记录和存档", enabled = enabled, actionLabel = "对比并选择版本", onClick = onOpen)
         return
     }
     val live = library.runningGame(version.id)
@@ -87,9 +87,8 @@ internal fun GalEditionSummary(
         val action = when {
             onOpen == null -> "本机版本 · 来源未启用"
             local -> "查找版本与资源"
-            count > 1 -> "切换版本 · 共 $count 版"
-            count > 0 -> "本机版本"
-            else -> "查看版本与资源"
+            count > 1 -> "库内记录 · ${version.title}"
+            else -> "已入库 · 查看记录"
         }
         if (build.isBlank()) action else "$action · $build"
     }
@@ -100,7 +99,7 @@ internal fun GalEditionSummary(
     ).joinToString(" · ").ifBlank { "尚无游玩记录" }
     key(version.id) {
         MediaDetailTrail(MediaCoverSection.GALGAME, identity, detail, enabled = enabled,
-            actionLabel = if (local) "查找资源与其他版本" else "查看版本与资源", onClick = onOpen)
+            actionLabel = if (local) "查找资源与其他版本" else "打开本机记录", onClick = onOpen)
     }
 }
 
@@ -171,8 +170,8 @@ internal fun GalEditionActions(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalEditionOption(
-    version: GalGame, entry: GalEntryMode, selected: Boolean, canChoose: Boolean, active: Boolean, canEdit: Boolean,
-    onSelect: () -> Unit, onPlay: () -> Unit, onEdit: () -> Unit,
+    version: GalGame, entry: GalEntryMode?, selected: Boolean, active: Boolean, canEdit: Boolean,
+    onSelect: () -> Unit, onLocal: () -> Unit, onPlay: () -> Unit, onEdit: () -> Unit, modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val build = remember(version) { version.detailBuild() }
@@ -181,28 +180,35 @@ internal fun GalEditionOption(
     val label = listOfNotNull(version.title, build.takeIf(String::isNotBlank)).joinToString(" · ")
     val activity = galDetailProgress(version)
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    BoxWithConstraints(Modifier.fillMaxWidth().background(
+    BoxWithConstraints(modifier.fillMaxWidth().background(
         if (selected) colors.primary.copy(alpha = .09f) else colors.surfaceVariant.copy(alpha = .35f),
         RoundedCornerShape(14.dp)).padding(horizontal = 12.dp, vertical = 9.dp)
         .semantics { this.selected = selectedVersion }) {
-        val stacked = maxWidth < 318.dp * scale
+        val stacked = maxWidth < 440.dp * scale
         @Composable
         fun Identity(modifier: Modifier) {
             Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (build.isNotBlank()) Text(build, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
-                if (activity != null) Text(activity, style = MaterialTheme.typography.bodySmall)
-                if (!entry.playable) Text(entry.label, style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                Text(activity ?: "尚无游玩记录", style = MaterialTheme.typography.bodySmall)
+                val status = listOfNotNull(
+                    if (entry == null) "仅库记录" else entry.label.takeUnless { entry.playable },
+                    "已收藏".takeIf { version.favorite }, version.personalScore?.let { "评分 $it/10" },
+                    when {
+                        version.autoSnapshotOnExit -> "退出自动备份"
+                        version.saveFolderUri != null -> "已关联存档"
+                        else -> null
+                    })
+                if (status.isNotEmpty()) Text(status.joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = colors.primary)
             }
         }
         @Composable
         fun Actions() {
             FlowRow(verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                if (canChoose) MotionTextButton(onClick = onSelect, enabled = active) {
-                    Text(if (selected) "查看记录" else "选用此版本")
-                }
-                if (entry.playable) MotionIconButton(onClick = onPlay, enabled = active, tooltip = entry.title(version)) {
+                if (!selected) MotionTextButton(onClick = onSelect, enabled = active) { Text("选用此版本") }
+                MotionTextButton(onClick = onLocal, enabled = active) { Text("库内记录") }
+                if (entry?.playable == true) MotionIconButton(onClick = onPlay, enabled = active, tooltip = entry.title(version)) {
                     Icon(Icons.Outlined.PlayArrow, "${entry.title(version)} · $label")
                 }
                 MotionIconButton(onClick = onEdit, enabled = active && canEdit, tooltip = "编辑版本 · $label") {
@@ -210,7 +216,7 @@ internal fun GalEditionOption(
                 }
             }
         }
-        if (stacked || canChoose) Column(Modifier.fillMaxWidth()) {
+        if (stacked || !selected) Column(Modifier.fillMaxWidth()) {
             Identity(Modifier.fillMaxWidth())
             Actions()
         } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

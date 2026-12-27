@@ -432,5 +432,5 @@ private suspend fun groupNovelResults(
 }
 
 private val novelComparisonSpaces = Regex("[\\s\\u3000]+")
-private fun novelComparisonText(value: String) =
+internal fun novelComparisonText(value: String) =
     normalizeNfkc(value.trim()).lowercase().replace(novelComparisonSpaces, "")

@@ -88,6 +88,10 @@ private fun sourceSeason(value: String): SourceSeason? {
 
 internal fun animeWrittenSeasonNumber(value: String): Int? = sourceSeason(value)?.takeIf { it.written }?.number
 
+/** Display grouping only. Never strip a plain sequel number or use a series name for playback. */
+internal fun animeWrittenSeriesName(value: String): String? =
+    sourceSeason(value)?.takeIf { it.written && it.base.length >= 3 }?.base
+
 private fun sourceSeasonName(value: String): Pair<String, Int>? =
     sourceSeason(value)?.takeIf { it.base.length >= 2 }?.let { it.base to it.number }
 

@@ -1,6 +1,8 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -13,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -20,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,34 +40,35 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun WorkCenter(
     model: MangaViewModel, local: List<TodayEntry>, library: List<TodayEntry>, position: LazyGridState,
-    wide: Boolean, loading: Boolean, query: String, filter: TodayKind?, catalog: OnlineCatalog?,
+    state: WorkCenterState, scope: Int, wide: Boolean, loading: Boolean,
+    query: String, filter: TodayKind?, catalog: OnlineCatalog?,
     onLocal: (TodayEntry) -> Unit, onRemote: (OnlineWork) -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
     val groups = catalog?.groups.orEmpty().filter { filter == null || it.kind == filter }
     val remote = remember(groups) { groups.flatMap { it.rows } }
     // Building a catalogue index can traverse years of history. Never keep a previous
     // snapshot's resume targets alive while the new visibility rules are being indexed.
-    var progress by remember(library, catalog != null) { mutableStateOf<WorkProgress?>(null) }
-    LaunchedEffect(library, catalog != null) {
-        if (catalog != null) progress = withContext(Dispatchers.Default) { WorkProgress(library) }
+    val games = if (catalog != null && model.galLibrary.isInitialized()) model.galLibrary.value.items.orEmpty() else emptyList()
+    var progress by remember(library, games, remote) { mutableStateOf<WorkProgress?>(null) }
+    LaunchedEffect(library, games, remote) {
+        if (remote.isNotEmpty()) progress = withContext(Dispatchers.Default) { WorkProgress(library, games, remote) }
     }
-    val sourceFilters = remember(query, filter, catalog == null) { mutableStateMapOf<TodayKind, String>() }
-    val requestedSource = remember(query, filter, catalog == null) { mutableStateMapOf<TodayKind, String>() }
+    val sourceFilters = state.sourceFilters
+    val requestedSource = remember(state) { mutableStateMapOf<TodayKind, String>() }
     // Keep the previous rows under the pointer until the requested provider has usable
     // results. A later selection always wins, including "all" during a slow request.
     LaunchedEffect(groups, requestedSource.toMap()) {
         for (group in groups) {
             val id = requestedSource[group.kind] ?: continue
             val source = group.sources.firstOrNull { it.id == id }
-            if (source != null && source.keys == null && source.problem == null) continue
+            if (source != null && source.loading) continue
             if (!source?.keys.isNullOrEmpty()) sourceFilters[group.kind] = id
             requestedSource.remove(group.kind)
         }
     }
-    var expanded by remember(query, filter, catalog == null) { mutableStateOf(setOf<TodayKind>()) }
-    var showAll by remember(query, filter, catalog == null) { mutableStateOf(false) }
-    var chosen by remember(query, filter) { mutableStateOf<String?>(null) }
+    val expanded = state.expanded
+    val showAll = state.showAll
+    val chosen = state.chosen
     val matchRelations = filter == null && (remote.isNotEmpty() || library.size > 1)
     val relations = remember(query, remote, library, filter) { mutableStateOf<List<RelatedWorks>?>(null) }
     if (matchRelations) {
@@ -74,78 +79,94 @@ internal fun WorkCenter(
         }
     }
     val links = relations.value.orEmpty()
-    var showLinks by remember(query, filter) { mutableStateOf(false) }
+    val showLinks = state.showLinks
     val linking = matchRelations && relations.value == null
     if (local.isEmpty() && links.isEmpty() && catalog == null && !loading && !linking) {
         TodayEmpty(if (query.isBlank()) "这个范围还没有收藏或进度" else "本机没有匹配的作品",
             if (query.isBlank()) "输入标题后，可选择专区联网搜索。" else "可试试作者、拼音首字母，或点「联网搜」。")
         return
     }
-    TodayGrid(wide, position) {
-        if (filter == null && (catalog != null || library.size > 1)) item("relations", span = { GridItemSpan(maxLineSpan) }) {
-            val selected = links.firstOrNull { it.key == chosen }
-            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Keep the results anchored while independent providers arrive. Only an
-                // explicit expansion moves the list down to display related works.
-                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    val message = when {
-                        links.isNotEmpty() -> "发现 ${links.size} 组可能相关的作品"
-                        linking || groups.any { it.loading } -> "正在查找跨区作品"
-                        catalog != null -> "当前结果未发现跨区关联"
-                        else -> "漫画、番剧、轻小说与游戏"
-                    }
-                    Text(message, Modifier.weight(1f).semantics { heading() },
-                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (links.isNotEmpty()) MotionTextButton(onClick = { showLinks = !showLinks },
-                        modifier = Modifier.heightIn(min = 44.dp)) {
-                        Text(if (showLinks) "收起关联" else "查看关联")
-                    }
-                }
-                if (showLinks && links.isNotEmpty()) {
-                    LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(links, key = { it.key }) { group ->
-                            RelationTile(group, selected == group, wide) {
-                                chosen = if (selected == group) null else group.key
-                            }
-                        }
-                    }
+    val hasRelations = filter == null && (catalog != null || library.size > 1)
+    val selected = if (showLinks) links.firstOrNull { it.key == chosen } else null
+    val localLimit = if (wide) 4 else 2
+    val collapse = catalog != null && local.size > localLimit
+    val personal = if (collapse && !showAll) local.take(localLimit) else local
+    val sections = groups.map { group ->
+        val source = group.sources.firstOrNull { it.id == sourceFilters[group.kind] && !it.keys.isNullOrEmpty() }
+        val rows = source?.keys?.let { keys -> group.rows.filter { it.key in keys } } ?: group.rows
+        val limit = if (filter != null) Int.MAX_VALUE else if (wide) 4 else 3
+        WorkSection(group, source, rows, limit, group.kind in expanded)
+    }
+
+    // Resolve the previous visible key after each independent library has published.
+    // Never pull a user back after they started scrolling during a slow return.
+    var restore by remember(position) { mutableStateOf(state.position(scope)) }
+    val anchor = restore
+    if (anchor != null) {
+        val waiting = loading || groups.any { it.loading && it.sources.isEmpty() } || (showLinks && linking)
+        LaunchedEffect(position, waiting, position.isScrollInProgress) {
+            if (position.isScrollInProgress) restore = null
+            else if (!waiting) {
+                val keys = buildList {
+                    if (hasRelations) add("relations")
                     if (selected != null) {
-                        Text(selected.reason, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                        selected.local.forEach { work -> key("local", work.key) { TodayLine(work, null, onLocal) } }
-                        selected.online.forEach { work -> key("online", work.key) { OnlineLine(model, work, onRemote) } }
+                        selected.local.forEach { add("linked:" + it.key) }
+                        selected.online.forEach { add("linked-remote:" + it.key) }
+                    }
+                    if (personal.isNotEmpty()) add("personal")
+                    personal.forEach { add("personal:" + it.key) }
+                    for (section in sections) {
+                        add("headline:${section.group.kind}")
+                        section.visible.forEach { add("remote:" + it.key) }
+                        if (section.more) add("more:${section.group.kind}")
                     }
                 }
+                val index = anchor.key?.let { keys.indexOf(it) }?.takeIf { it >= 0 } ?: anchor.index
+                if (keys.isNotEmpty()) position.scrollToItem(index.coerceIn(keys.indices), anchor.offset)
+                restore = null
+            }
+        }
+    }
+    TodayGrid(wide, position) {
+        if (hasRelations) item("relations", span = { GridItemSpan(maxLineSpan) }) {
+            RelationShelf(model, links, selected, wide, showLinks, linking || groups.any { it.loading },
+                onToggle = {
+                    if (!showLinks && links.none { it.key == chosen }) state.chosen = links.firstOrNull()?.key
+                    state.showLinks = !showLinks
+                },
+                onSelect = { state.chosen = if (chosen == it.key) null else it.key })
+        }
+        if (selected != null) {
+            items(selected.local, key = { "linked:" + it.key }, contentType = { "local" }) {
+                TodayLine(it, it.subtitle, onLocal)
+            }
+            items(selected.online, key = { "linked-remote:" + it.key }, contentType = { "remote" }) {
+                OnlineLine(model, it, onRemote, progress?.get(it), onLocal)
             }
         }
         if (local.isNotEmpty()) {
-            val limit = if (wide) 4 else 2
-            val collapse = catalog != null && local.size > limit
             item("personal", span = { GridItemSpan(maxLineSpan) }) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("本机 · ${local.size}", Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleMedium)
-                    if (collapse) MotionTextButton(onClick = { showAll = !showAll }) {
-                        Text(if (showAll) "收起" else "展开全部")
+                    if (collapse) MotionTextButton(onClick = { state.showAll = !showAll }) {
+                        Text(if (showAll) "收起" else "其余 ${local.size - localLimit} 部")
                     }
                 }
             }
-            items(if (collapse && !showAll) local.take(limit) else local, key = { "personal:" + it.key },
-                contentType = { "local" }) { TodayLine(it, null, onLocal) }
+            items(personal, key = { "personal:" + it.key }, contentType = { "local" }) { entry ->
+                TodayLine(entry, entry.subtitle.takeIf { entry.resume }, onLocal)
+            }
         } else if (loading) item("local-busy", span = { GridItemSpan(maxLineSpan) }) {
             Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
                 if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
             }
         }
-        groups.forEach { group ->
+        sections.forEach { section ->
+            val group = section.group
             val medium = group.kind
-            val source = group.sources.firstOrNull { it.id == sourceFilters[medium] && !it.keys.isNullOrEmpty() }
-            val rows = source?.keys?.let { keys -> group.rows.filter { it.key in keys } } ?: group.rows
-            val limit = if (filter != null) Int.MAX_VALUE else if (wide) 4 else 3
-            val all = medium in expanded
             item("headline:$medium", span = { GridItemSpan(maxLineSpan) }) {
-                OnlineHeading(group, source, onSource = { id ->
+                OnlineHeading(group, section.source, onSource = { id ->
                     requestedSource.remove(medium)
                     if (id == null) sourceFilters.remove(medium) else sourceFilters[medium] = id
                 }, onRequest = { id ->
@@ -153,14 +174,90 @@ internal fun WorkCenter(
                     catalog?.request?.invoke(medium, id)
                 })
             }
-            items(if (all) rows else rows.take(limit), key = { "remote:" + it.key },
+            items(section.visible, key = { "remote:" + it.key },
                 contentType = { "remote" }) { work -> OnlineLine(model, work, onRemote, progress?.get(work), onLocal) }
-            if (rows.size > limit) item("more:$medium", span = { GridItemSpan(maxLineSpan) }) {
-                MotionTextButton(onClick = { expanded = if (all) expanded - medium else expanded + medium },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
-                    Text(if (all) "收起${medium.label}" else "查看其余 ${rows.size - limit} 项")
-                    Icon(if (all) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
+            if (section.more) item("more:$medium", span = { GridItemSpan(maxLineSpan) }) {
+                MotionTextButton(onClick = {
+                    state.expanded = if (section.all) expanded - medium else expanded + medium
+                }, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+                    Text(if (section.all) "收起${medium.label}" else "查看其余 ${section.rows.size - section.limit} 项")
+                    Icon(if (section.all) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
                 }
+            }
+        }
+    }
+}
+
+private class WorkSection(
+    val group: OnlineGroup, val source: OnlineSourceStatus?, val rows: List<OnlineWork>, val limit: Int, val all: Boolean,
+) {
+    val visible = if (all || rows.size <= limit) rows else rows.take(limit)
+    val more = rows.size > limit
+}
+
+@Composable
+private fun RelationShelf(
+    model: MangaViewModel, links: List<RelatedWorks>, selected: RelatedWorks?, wide: Boolean, expanded: Boolean,
+    busy: Boolean, onToggle: () -> Unit, onSelect: (RelatedWorks) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val active = links.isNotEmpty()
+    val open = expanded && active
+    val interaction = remember { MutableInteractionSource() }
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp).clip(RoundedCornerShape(20.dp))
+        .background(Brush.horizontalGradient(listOf(colors.primaryContainer.copy(alpha = .62f),
+            colors.tertiaryContainer.copy(alpha = .38f), colors.surfaceContainer)))) {
+        Row(Modifier.fillMaxWidth().preferencePointerSurface(interaction)
+            .clickable(interaction, null, enabled = active, role = Role.Button,
+                onClickLabel = if (open) "收起关联作品" else "展开关联作品", onClick = onToggle)
+            .motionPress(interaction, enabled = active, pressedScale = .99f)
+            .heightIn(min = 76.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (active) {
+                val first = selected ?: links.first()
+                RelationPosters(model, first)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(if (active) "跨区关联 · ${links.size} 组" else "跨区关联",
+                    Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium,
+                    color = colors.onSurface, fontWeight = FontWeight.SemiBold)
+                val detail = when {
+                    selected != null -> selected.title + " · " + selected.reason
+                    active -> links.first().title + " · " + links.first().reason
+                    busy -> "正在对照作品名、原名和系列资料"
+                    else -> "暂未发现跨区关联"
+                }
+                Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (active) Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                null, tint = colors.primary)
+        }
+        if (open) {
+            LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(links, key = { it.key }) { group ->
+                    RelationTile(group, selected?.key == group.key, wide) { onSelect(group) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RelationPosters(model: MangaViewModel, group: RelatedWorks) {
+    val local = group.local.distinctBy { it.kind }.take(3)
+    val kinds = local.map { it.kind }
+    val remote = group.online.filterNot { it.kind in kinds }.distinctBy { it.kind }.take(3 - local.size)
+    val count = local.size + remote.size
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.width((40 + (count - 1) * 16).dp).height(56.dp)) {
+        for (index in 0 until count) {
+            Box(Modifier.offset(x = (16 * index).dp).size(40.dp, 56.dp)
+                .background(colors.surface, RoundedCornerShape(8.dp)).padding(2.dp)
+                .clip(RoundedCornerShape(6.dp)).background(colors.surfaceContainerHigh)) {
+                if (index < local.size) TodayCover(local[index], Modifier.fillMaxSize())
+                else OnlineCover(remote[index - local.size], model, Modifier.fillMaxSize())
             }
         }
     }
@@ -171,17 +268,17 @@ private fun RelationTile(group: RelatedWorks, open: Boolean, wide: Boolean, onCl
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val kinds = (group.local.map { it.kind } + group.online.map { it.kind }).distinct()
-    Column(Modifier.width(if (wide) 252.dp else 208.dp).clip(RoundedCornerShape(14.dp))
-        .background(if (open) colors.primaryContainer else colors.surfaceContainerHigh)
+    Column(Modifier.width(if (wide) 230.dp else 186.dp).clip(RoundedCornerShape(14.dp))
+        .background(if (open) colors.primary else colors.surface)
         .preferencePointerSurface(interaction).motionPress(interaction)
         .semantics { selected = open }
         .clickable(interaction, null, role = Role.Button, onClickLabel = if (open) "收起" else "查看关联作品", onClick = onClick)
-        .padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        .padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(group.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
-            color = if (open) colors.onPrimaryContainer else colors.onSurface,
+            color = if (open) colors.onPrimary else colors.onSurface,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(kinds.joinToString(" · ") { it.label }, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            color = if (open) colors.onPrimaryContainer else colors.primary, style = MaterialTheme.typography.labelMedium)
+            color = if (open) colors.onPrimary else colors.primary, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -191,6 +288,8 @@ private fun OnlineHeading(
     onSource: (String?) -> Unit, onRequest: (String?) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val failed = group.sources.count { it.problem != null }
+    val retry = !group.offline && (failed > 0 || group.error != null && group.sources.isEmpty() && !group.loading)
     val status = when {
         source != null -> "${source.name} · ${source.status}"
         group.loading && group.rows.isEmpty() -> "查询中"
@@ -198,44 +297,75 @@ private fun OnlineHeading(
         group.error != null -> "未取得结果"
         else -> "未找到匹配项"
     }
-    Row(Modifier.padding(top = 16.dp, bottom = 4.dp).fillMaxWidth().heightIn(min = 48.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("${group.kind.label} · $status", Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite },
-                style = MaterialTheme.typography.titleMedium)
-            if (group.sources.size > 1) Text(group.sources.filter { it.requested }.joinToString("  ") { "${it.name} ${it.status}" },
-                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            group.error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
-        }
-        if (rememberDelayedBusy(group.loading)) {
-            MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 1.5.dp)
-        }
-        if (group.sources.size > 1) {
-            var menu by remember(group.kind) { mutableStateOf(false) }
-            Box {
-                MotionTextButton(onClick = { menu = true }) {
-                    Text(if (group.sources.any { !it.requested }) "更多来源" else "来源")
-                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp))
-                }
-                AnchoredActionMenu(menu, if (menu) buildList {
-                    add(ActionMenuEntry("全部结果 · ${group.rows.size} 项", selected = source == null) { onSource(null) })
-                    for (item in group.sources) {
-                        val query = !item.requested || item.problem != null
-                        val label = when {
-                            !item.requested -> "搜索 · ${item.name}"
-                            item.problem != null -> "重试 · ${item.name}"
-                            else -> "${item.name} · ${item.status}"
-                        }
-                        add(ActionMenuEntry(label, enabled = if (query) !group.offline else !item.keys.isNullOrEmpty(),
-                            selected = if (query) null else item.id == source?.id) {
-                            if (query) onRequest(item.id) else onSource(item.id)
-                        })
-                    }
-                } else emptyList(), { menu = false })
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("${group.kind.label} · $status", Modifier.weight(1f).semantics {
+                heading()
+                liveRegion = LiveRegionMode.Polite
+            }, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (rememberDelayedBusy(group.loading)) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+            if (retry) MotionTextButton(onClick = { onRequest(null) }, modifier = Modifier.heightIn(min = 44.dp)) {
+                Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
+                Text(if (failed > 1) "重试 $failed 个来源" else "重试")
             }
-        } else if (group.error != null && !group.loading && !group.offline) {
-            MotionTextButton(onClick = { onRequest(null) }) { Text("重试") }
         }
+        if (group.sources.size > 1) DirectoryOptions {
+            DirectoryFilter("全部", "${group.rows.size} 项", source == null, enabled = true) { onSource(null) }
+            group.sources.forEach { item -> key(item.id) {
+                val hasRows = !item.keys.isNullOrEmpty()
+                val query = !item.requested || item.problem != null && !hasRows
+                val subtitle = when {
+                    !item.requested -> "点按搜索"
+                    query && !group.offline -> "点按重试"
+                    else -> item.status
+                }
+                DirectoryFilter(item.name, subtitle, source?.id == item.id,
+                    enabled = hasRows || query && !group.offline && !item.loading,
+                    failed = item.problem != null) {
+                    if (query) onRequest(item.id) else onSource(item.id)
+                }
+            } }
+        }
+        if (group.error != null) Text(group.error, Modifier.padding(top = 5.dp),
+            color = if (group.offline) colors.onSurfaceVariant else colors.error, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DirectoryOptions(content: @Composable () -> Unit) {
+    // Desktop users can reach every provider without a horizontal-scroll gesture.
+    if (dev.mangaflow.platform.platformKind == dev.mangaflow.platform.PlatformKind.DESKTOP) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) { content() }
+    } else {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) { content() }
+    }
+}
+
+@Composable
+private fun DirectoryFilter(
+    name: String, detail: String, active: Boolean, enabled: Boolean, failed: Boolean = false, action: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    Column(Modifier.clip(RoundedCornerShape(12.dp))
+        .background(if (active) colors.primaryContainer else colors.surfaceContainer)
+        .preferencePointerSurface(interaction)
+        .semantics { selected = active }
+        .clickable(interaction, null, enabled = enabled, role = Role.Button, onClick = action)
+        .motionPress(interaction, enabled = enabled).widthIn(min = 68.dp).heightIn(min = 48.dp)
+        .padding(horizontal = 12.dp, vertical = 5.dp), verticalArrangement = Arrangement.Center) {
+        Text(name, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+            color = if (active) colors.onPrimaryContainer else colors.onSurface)
+        Text(detail, style = MaterialTheme.typography.labelSmall, color = when {
+            failed -> colors.error
+            active -> colors.onPrimaryContainer
+            enabled -> colors.primary
+            else -> colors.onSurfaceVariant
+        })
     }
 }
 
@@ -246,10 +376,11 @@ private fun OnlineLine(
 ) {
     val interaction = remember(work.key) { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp).clip(RoundedCornerShape(16.dp))
+        .background(if (local != null) colors.tertiaryContainer.copy(alpha = .24f) else colors.surfaceContainerLow)
         .preferencePointerSurface(interaction).motionPress(interaction, pressedScale = .985f)
         .clickable(interaction, null, role = Role.Button, onClickLabel = "查看详情") { open(work) }
-        .padding(horizontal = 6.dp, vertical = 8.dp),
+        .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         OnlineCover(work, model, Modifier.width(64.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {

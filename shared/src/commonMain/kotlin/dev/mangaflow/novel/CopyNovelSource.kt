@@ -23,6 +23,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.random.Random
 
+internal fun isCopyNovelSegment(value: String): Boolean =
+    value.length in 1..256 && value != "." && value != ".." &&
+        value.none { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f || it in "/?#:\\" }
+
 /** Public novel contract documented by Kira at 480ddf3. Account and asset requests stay separate. */
 internal class CopyNovelSource(
     private val identityProvider: (() -> CopyAnonymousIdentity)? = null,
@@ -371,8 +375,7 @@ internal class CopyNovelSource(
     }
 
     private fun segment(value: String): String {
-        if (value.length !in 1..256 || value == "." || value == ".." ||
-            value.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f || it in "/?#:\\" }) malformed("来源标识")
+        if (!isCopyNovelSegment(value)) malformed("来源标识")
         return value
     }
 

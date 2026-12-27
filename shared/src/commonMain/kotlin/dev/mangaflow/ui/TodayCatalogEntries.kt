@@ -4,6 +4,8 @@ import dev.mangaflow.anime.AnimeEpisode
 import dev.mangaflow.anime.AnimeEpisodeKind
 import dev.mangaflow.anime.AnimeLibraryState
 import dev.mangaflow.anime.AnimeWatchProgress
+import dev.mangaflow.anime.canonicalBangumiId
+import dev.mangaflow.novel.paragraphPosition
 import dev.mangaflow.anime.AnimeWatchStatus
 import dev.mangaflow.anime.LOCAL_VIDEO_SOURCE
 import dev.mangaflow.anime.cloud.CLOUD_SOURCE
@@ -129,7 +131,8 @@ internal fun todayManga(
         } ?: work.latestChapter
         TodayEntry("manga:$key", TodayKind.MANGA, work.title, line(work.authors.firstOrNull().orEmpty(), source),
             position, if (record != null) "续读" else "查看",
-            terms(work.title, source, aliases = work.alternativeTitles + work.authors + work.authorAliases, tags = work.tags),
+            terms(work.title, source, aliases = work.alternativeTitles + work.authors + work.authorAliases +
+                work.originals.map { it.name }, tags = work.tags),
             record?.updatedAt ?: 0L, key in saved, record != null, tags = work.tags,
             recommendable = shelf[work.id] != ShelfState.PAUSED, manga = work, mangaRepository = repository, chapter = record)
     }
@@ -154,13 +157,13 @@ internal fun todayNovels(
         val check = checks[key]
         val updated = key in library.following && check != null && check.observed === book && check.updated
         val position = when {
-            point != null -> line(point.chapter.title, "第 ${point.blockIndex.toLong() + 1} 段")
+            point != null -> line(point.chapter.title, point.paragraphPosition())
             updated && book.latest.isNotBlank() -> "更新至 ${book.latest}"
             else -> book.latest
         }
         TodayEntry("novel:${key.homeResumeKey()}", TodayKind.NOVEL, book.title, line(book.author, source),
             position, if (point != null) "续读" else "查看", terms(book.title, book.author, source),
-            point?.updatedAt ?: 0L, key in saved, point != null, updated = updated, novel = book)
+            point?.updatedAt ?: 0L, key in saved, point != null, updated = updated, novel = book, novelPosition = point)
     }
     return TodayCatalog(entries, false)
 }
@@ -247,13 +250,17 @@ private class AnimeAccess(
             progress != null -> progress.progressLabel(current)
             else -> animeStatusLabel(row.status)
         }
+        val relatedNames = row.nativeMetadata?.takeIf { it.canonicalBangumiId() != null }?.let {
+            listOf(it.title, it.originalTitle) + it.aliases
+        }.orEmpty()
         return TodayEntry("anime:$id", TodayKind.ANIME, title, line(subject.year?.toString().orEmpty(), provider).ifBlank { "追番" },
             position, if (resume) "续播" else "查看",
-            terms(title, subject.originalTitle, provider, aliases = subject.aliases, tags = subject.tags),
+            terms(title, subject.originalTitle, provider, aliases = subject.aliases + relatedNames, tags = subject.tags),
             progress?.updatedAt ?: 0L, row.followed, resume, tags = subject.tags,
             updated = airDate != null, updatedAt = airDate?.atStartOfDayIn(TimeZone.currentSystemDefault())?.toEpochMilliseconds() ?: 0L,
             recommendable = row.status == AnimeWatchStatus.WISH || row.status == AnimeWatchStatus.WATCHING,
             durationMillis = if (row.resume === progress) row.visibleWatchMillis.coerceAtLeast(0L) else 0L,
+            animeContinuationId = next?.id,
             anime = if (row.resume === progress) row else row.copy(resume = null,
                 visibleWatchMillis = 0L, visibleWatchDays = emptyMap()))
     }

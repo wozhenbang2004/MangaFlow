@@ -99,6 +99,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
@@ -161,9 +162,24 @@ private enum class NovelVolumeFilter(val label: String) {
 private enum class NovelDetailSheet { VOLUMES, INTRODUCTION, DOWNLOAD }
 
 private sealed interface NovelEditionIntent {
-    class Open(val edition: NovelBook) : NovelEditionIntent
-    class Resume(val point: NovelCheckpoint) : NovelEditionIntent
-    class Locate(val comparison: NovelEditionComparison, val match: NovelEditionMatch) : NovelEditionIntent
+    val edition: NovelBook
+    class Open(override val edition: NovelBook) : NovelEditionIntent
+    class Resume(override val edition: NovelBook, val point: NovelCheckpoint) : NovelEditionIntent
+    class Locate(val comparison: NovelEditionComparison, val match: NovelEditionMatch) : NovelEditionIntent {
+        override val edition get() = match.edition
+    }
+}
+
+private class NovelEditionReview(
+    val intent: NovelEditionIntent, val position: NovelCheckpoint?, val baseline: NovelReadingBaseline?,
+) {
+    val location = intent.location()
+}
+
+private fun NovelEditionIntent.location(): NovelReadingLocation? = when (this) {
+    is NovelEditionIntent.Open -> null
+    is NovelEditionIntent.Resume -> point.location
+    is NovelEditionIntent.Locate -> NovelReadingLocation(edition.key, match.volume.id, match.chapter.id)
 }
 
 /** Build the shared search rows when ChapterSearchIndex consumes them on its worker.
@@ -204,6 +220,7 @@ internal fun NovelDetailPane(
     saved: Boolean,
     following: Boolean,
     resume: NovelCheckpoint?,
+    otherResume: NovelCheckpoint?,
     downloaded: Set<String>,
     downloading: Set<String>,
     localEdition: Boolean,
@@ -340,6 +357,7 @@ internal fun NovelDetailPane(
         (checkpoint.volumeId != openVolume || checkpoint.chapter.id in ordinals || directoryRefreshPending)
     val facts = NovelDetailFacts(
         source = sourceName, editions = sourceCount, volumes = volumes.size, volume = activeVolume?.title.orEmpty(),
+        otherResume = otherResume, otherSource = otherResume?.let { sourceLabel(it.book.sourceId) }.orEmpty(),
         chapters = chapters.size.takeUnless { chapters.isEmpty() && (chapterLoading || chapterError != null) },
         recorded = known, downloads = localCount, bookmarks = records?.bookmarkCount ?: 0, checkpoint = checkpoint,
         sameVolume = checkpoint?.volumeId == openVolume, complete = !directoryRefreshPending &&
@@ -1173,17 +1191,23 @@ internal fun NovelBookSourceSheet(
     book: NovelBook,
     sources: List<NovelBook>,
     sourceLabel: (String) -> String,
-    backdrop: HazeState,
+    backdrop: HazeState?,
     onSource: (NovelBook) -> Unit,
     onDismiss: () -> Unit,
     progress: Map<NovelBookKey, NovelCheckpoint> = emptyMap(),
-    onResumeEdition: ((NovelCheckpoint) -> Unit)? = null,
+    onResumeEdition: ((NovelCheckpoint, NovelReadingBaseline?) -> Unit)? = null,
     currentEdition: NovelBookKey? = null,
     notes: Map<NovelBookKey, String> = emptyMap(),
     ownsSelection: () -> Boolean = { true },
     comparison: NovelEditionComparison? = null,
+    fromReader: Boolean = false,
+    reviewOwner: Any? = null,
+    inspect: ((NovelReadingLocation) -> NovelReadingBaseline)? = null,
 ) {
-    var pending by remember(book.key, currentEdition) { mutableStateOf<NovelEditionIntent?>(null) }
+    var pending by remember(book.key, currentEdition, reviewOwner) { mutableStateOf<NovelEditionReview?>(null) }
+    var reviewing by remember(book.key, currentEdition, sources, reviewOwner) { mutableStateOf<NovelEditionReview?>(null) }
+    val list = rememberLazyListState()
+    val context = LocalMangaContext.current
     var comparing by remember(comparison) { mutableStateOf<NovelBook?>(null) }
     var revision by remember(comparison) { mutableIntStateOf(0) }
     var result by remember(comparison) { mutableStateOf<Result<NovelEditionMatch>?>(null) }
@@ -1200,28 +1224,63 @@ internal fun NovelBookSourceSheet(
     val narrow = window.width < 370.dp * scale
     val inset = if (narrow) 12.dp else 20.dp
     val sameSource = remember(sources) { sources.groupBy { it.sourceId } }
+    fun valid(review: NovelEditionReview): Boolean {
+        val choice = review.intent
+        if (choice.edition !in sources || progress[choice.edition.key] != review.position) return false
+        if (review.baseline != null) {
+            val latest = review.location?.let { inspect?.invoke(it) } ?: return false
+            if (!review.baseline.unchanged(latest)) return false
+        }
+        return when (choice) {
+            is NovelEditionIntent.Open -> true
+            is NovelEditionIntent.Resume -> choice.point == review.position &&
+                (review.baseline == null || review.baseline.recent == choice.point)
+            is NovelEditionIntent.Locate -> choice.comparison === comparison && choice.match === result?.getOrNull()
+        }
+    }
+    fun stale() {
+        reviewing = null
+        showPlatformMessage(context, "版本、目录或进度已变化，请重新选择。")
+    }
     MotionBottomSheet(onDismissRequest = {
         val owned = ownsSelection()
         val chosen = pending
+        val accepted = owned && chosen != null && valid(chosen)
         onDismiss()
         // A changed selection can invalidate the requested action while the sheet
         // closes. Never fall back to a different edition or a different kind of action.
-        if (owned) when (chosen) {
-            is NovelEditionIntent.Open -> if (chosen.edition.key != currentEdition && chosen.edition in sources)
-                onSource(chosen.edition)
-            is NovelEditionIntent.Resume -> if (sources.any { it.key == chosen.point.book.key } &&
-                progress[chosen.point.book.key] == chosen.point) onResumeEdition?.invoke(chosen.point)
-            is NovelEditionIntent.Locate -> if (comparison === chosen.comparison &&
-                chosen.match === result?.getOrNull() && chosen.match.edition in sources)
-                chosen.comparison.locate(chosen.match)
-            null -> Unit
-        }
+        if (accepted && chosen != null) {
+            when (val action = chosen.intent) {
+                is NovelEditionIntent.Open -> if (action.edition.key != currentEdition) onSource(action.edition)
+                is NovelEditionIntent.Resume -> onResumeEdition?.invoke(action.point, chosen.baseline)
+                is NovelEditionIntent.Locate -> action.comparison.locate(action.match)
+            }
+        } else if (owned && chosen != null) stale()
     }, backdrop = backdrop, desktopCloseButton = true) { dismiss ->
         val acceptsCallbacks = LocalMotionSheetAcceptsCallbacks.current
-        fun choose(intent: NovelEditionIntent) {
+        fun accept(review: NovelEditionReview) {
             if (pending != null || !acceptsCallbacks() || !ownsSelection()) return
-            pending = intent
+            if (!valid(review)) return stale()
+            pending = review
             dismiss()
+        }
+        fun choose(intent: NovelEditionIntent) {
+            if (pending != null || reviewing != null || !acceptsCallbacks() || !ownsSelection()) return
+            val review = NovelEditionReview(intent, progress[intent.edition.key], intent.location()?.let { inspect?.invoke(it) })
+            if (currentEdition == null || currentEdition == intent.edition.key) accept(review)
+            else {
+                if (intent !is NovelEditionIntent.Locate) comparing = null
+                if (valid(review)) reviewing = review else stale()
+            }
+        }
+        val review = reviewing
+        if (review != null) {
+            key(review) {
+                NovelEditionConfirmation(review, sourceLabel(book.sourceId), sourceLabel(review.intent.edition.sourceId),
+                    inset = inset, onCancel = { if (pending == null && acceptsCallbacks()) reviewing = null },
+                    onConfirm = { if (reviewing === review) accept(review) })
+            }
+            return@MotionBottomSheet
         }
         Column(Modifier.padding(start = inset, end = inset, bottom = if (short) 4.dp else 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1229,18 +1288,21 @@ internal fun NovelBookSourceSheet(
                 style = MaterialTheme.typography.titleLarge, color = DetailForeground)
             if (!short) Text(book.title, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodyMedium, color = DetailSecondary)
-            if (!short) Text(if (comparison != null) "比对基准 · ${comparison.origin.chapter.title} · 仅定位目录"
+            if (!short) Text(if (comparison != null) "比对基准 · ${comparison.volumeTitle} · ${comparison.origin.chapter.title}"
                 else "各版本单独保存进度和下载", style = MaterialTheme.typography.labelMedium, color = DetailSecondary,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         LazyColumn(
             Modifier.heightIn(max = 456.dp).weight(1f, fill = false),
+            state = list,
             verticalArrangement = Arrangement.spacedBy(6.dp),
             contentPadding = PaddingValues(start = inset, end = inset, bottom = 18.dp),
         ) {
             items(sources, key = { it.key.homeResumeKey() }) { source ->
                 val selected = source.key == currentEdition
-                val point = progress[source.key]?.takeIf { it.book.key == source.key }
+                val point = progress[source.key]?.takeIf {
+                    source.acceptsEditionPosition(it) && book.compatibleWith(it.book)
+                }
                 val display = if (selected) book else source
                 val group = sameSource[source.sourceId].orEmpty()
                 val site = sourceLabel(source.sourceId)
@@ -1257,9 +1319,9 @@ internal fun NovelBookSourceSheet(
                             choose(NovelEditionIntent.Open(source))
                         }
                     }
-                    if (point != null && onResumeEdition != null) key(point) {
+                    if (point != null && onResumeEdition != null && !(selected && fromReader)) key(point) {
                         CompactSearchResumeButton(point.chapter.title + " · " + point.paragraphPosition(),
-                            "$title · ${source.title}", pending == null, null) { choose(NovelEditionIntent.Resume(point)) }
+                            "$title · ${source.title}", pending == null, null) { choose(NovelEditionIntent.Resume(source, point)) }
                     }
                 }
                 if (!selected && comparison != null && comparison.origin.book.sourceId != source.sourceId) {
@@ -1290,7 +1352,7 @@ internal fun NovelBookSourceSheet(
                                 MotionTextButton(onClick = {
                                     if (result?.getOrNull() === match)
                                         choose(NovelEditionIntent.Locate(comparison, match))
-                                }) { Text("切换并定位") }
+                                }) { Text("核对并定位") }
                             } else MotionTextButton(onClick = {
                                 if (acceptsCallbacks() && ownsSelection()) {
                                     result = null
@@ -1302,6 +1364,73 @@ internal fun NovelBookSourceSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+/** Switching editions is a separate decision from inspecting a match. Keep the
+ * native target and its observed cursors together through the dismissal animation. */
+@Composable
+private fun NovelEditionConfirmation(
+    review: NovelEditionReview, from: String, to: String, inset: Dp,
+    onCancel: () -> Unit, onConfirm: () -> Unit,
+) {
+    val action = review.intent
+    val destination = if (action is NovelEditionIntent.Locate) action.match.detail.book else action.edition
+    val colors = MaterialTheme.colorScheme
+    val recent = review.baseline?.recent ?: review.position
+    val recorded = review.baseline?.chapter
+    val details = when (action) {
+        is NovelEditionIntent.Locate -> "只在目标目录定位，不打开正文。两版进度各自保留。"
+        is NovelEditionIntent.Resume -> "从这个版本自己的记录继续。翻页、滚动或朗读后才更新它的进度。"
+        is NovelEditionIntent.Open -> "仅打开这个版本的目录。进度、书签和下载各自保留。"
+    }
+    val confirm = when (action) {
+        is NovelEditionIntent.Locate -> "切换并定位"
+        is NovelEditionIntent.Resume -> "切换并续读"
+        is NovelEditionIntent.Open -> "切换到此目录"
+    }
+    Column(Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState())
+        .padding(start = inset, end = inset, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("切换阅读版本", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ChapterSourceLogo(destination.sourceId, to, Modifier.size(24.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("$from → $to", color = colors.primary, style = MaterialTheme.typography.labelLarge)
+                Text(destination.title, style = MaterialTheme.typography.titleMedium)
+                if (destination.author.isNotBlank()) Text(destination.author, color = DetailSecondary,
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Column(Modifier.fillMaxWidth().background(colors.surfaceContainerHigh, RoundedCornerShape(14.dp))
+            .padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (action is NovelEditionIntent.Locate) {
+                val match = action.match
+                Text("原版 · ${action.comparison.volumeTitle} · ${action.comparison.origin.chapter.title}",
+                    style = MaterialTheme.typography.bodySmall, color = DetailSecondary)
+                Text("定位到 · ${match.volume.title} · ${match.chapter.title}",
+                    style = MaterialTheme.typography.titleSmall)
+            }
+            if (recent != null) {
+                val recentVolume = if (action is NovelEditionIntent.Locate) {
+                    action.match.detail.volumes.singleOrNull { it.id == recent.volumeId }?.title
+                        ?.takeIf(String::isNotBlank) ?: "分卷待核对"
+                } else null
+                Text(listOfNotNull("目标版上次阅读", recentVolume, recent.chapterPosition()).joinToString(" · "),
+                    style = MaterialTheme.typography.bodyMedium)
+            } else Text("目标版暂无可续读记录", style = MaterialTheme.typography.bodyMedium)
+            if (recorded != null && recorded != recent) Text("目标章节另有记录 · " + recorded.chapterPosition(),
+                style = MaterialTheme.typography.bodySmall, color = DetailSecondary)
+            if (action is NovelEditionIntent.Locate && listOfNotNull(recent, recorded).any {
+                    it.location == review.location && it.chapter.locator != action.match.chapter.locator
+                }) Text("目标章节正文地址已变化，请在目录中核对。", color = colors.error,
+                style = MaterialTheme.typography.bodySmall)
+        }
+        Text(details, style = MaterialTheme.typography.bodyMedium, color = DetailSecondary)
+        MotionButton(onClick = onConfirm, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(confirm) }
+        MotionTextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+            Text("返回版本列表")
         }
     }
 }

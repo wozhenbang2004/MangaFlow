@@ -65,6 +65,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Undo
@@ -376,6 +377,7 @@ internal fun NovelReaderPane(
     offlineDirectory: Boolean = false,
     onLayerBackChange: ((() -> Unit)?) -> Unit = {},
     active: Boolean = true,
+    onOpenEditions: (() -> Unit)? = null,
 ) {
     val context = LocalMangaContext.current
     val settings = remember(context) { MangaApplicationServices.get(context).novelReadingAppearance }
@@ -387,7 +389,7 @@ internal fun NovelReaderPane(
             settings.appearance, settings.saveFailed,
             settings::update, onPosition, onBack, onDirectory, onPrevious, onNext, startListening, onDownload,
             bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead, loadingChapterDirection,
-            offlineDirectory, onLayerBackChange, active)
+            offlineDirectory, onLayerBackChange, active, onOpenEditions)
     }
 }
 
@@ -420,6 +422,7 @@ private fun NovelChapterReadingSurface(
     offlineDirectory: Boolean,
     onLayerBackChange: ((() -> Unit)?) -> Unit,
     active: Boolean,
+    onOpenEditions: (() -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     val paper = novelPaper(appearance.theme)
@@ -899,6 +902,13 @@ private fun NovelChapterReadingSurface(
         saveAtExit()
         action()
     }
+    fun showEditions() {
+        val open = onOpenEditions ?: return
+        if (!active || turning || seeking || selectedImage != null || inspector != null ||
+            pendingJump != null || railInput != null) return
+        toolsExpanded = false
+        leave(open)
+    }
     fun advance(listen: Boolean) {
         val next = onNext ?: return
         if (!canTurn || !window.isWindowFocused || listen && (!speechEnded || !next.canListen || saveIssue != null)) return
@@ -1028,7 +1038,7 @@ private fun NovelChapterReadingSurface(
             fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold)
         val spreadChrome = (desktop || compactLandscape) && maxWidth >= 420.dp
         val compactTools = maxWidth < 224.dp + 118.dp * scale + ReaderDockActionSize *
-            ((if (images > 0) 1 else 0) + (if (hasText) 2 else 0))
+            ((if (images > 0) 1 else 0) + (if (hasText) 2 else 0) + (if (onOpenEditions != null) 1 else 0))
         val tiny = maxWidth < 248.dp
         LaunchedEffect(compactTools, controlsVisible) {
             if (!compactTools || !controlsVisible) toolsExpanded = false
@@ -1275,6 +1285,8 @@ private fun NovelChapterReadingSurface(
                             }
                         }, tools = {
                             val toolsEnabled = interactive && active && !seeking && !turning
+                            val editionsEnabled = toolsEnabled && pendingJump == null && railInput == null &&
+                                inspector == null && selectedImage == null
                             val speechIcon = if (speech.playing) Icons.Outlined.Pause else Icons.Outlined.VolumeUp
                             val speechTitle = when {
                                 !canNarrate -> "后面没有可朗读的正文"
@@ -1303,6 +1315,8 @@ private fun NovelChapterReadingSurface(
                                 active = inspector == NovelInspector.BOOKMARKS ||
                                     (currentParagraph != null && currentParagraph in bookmarkedPositions)
                             ) { toggleInspector(NovelInspector.BOOKMARKS) }
+                            if (!compactTools && onOpenEditions != null) NovelReaderAction(
+                                Icons.Outlined.SwapHoriz, "切换版本", editionsEnabled, onClick = ::showEditions)
                             if (compactTools) {
                                 Box(Modifier.semantics { stateDescription = if (toolsExpanded) "已展开" else "已收起" }) {
                                     NovelReaderAction(Icons.Outlined.MoreHoriz, "阅读工具", toolsEnabled, active = toolsExpanded) {
@@ -1326,6 +1340,8 @@ private fun NovelChapterReadingSurface(
                                             enabled = hasText, icon = Icons.Outlined.BookmarkBorder) {
                                             showInspector(NovelInspector.BOOKMARKS)
                                         })
+                                        if (onOpenEditions != null) add(ActionMenuEntry("切换版本",
+                                            enabled = editionsEnabled, icon = Icons.Outlined.SwapHoriz, onClick = ::showEditions))
                                         add(ActionMenuEntry("阅读设置", icon = Icons.Rounded.Tune) { showInspector(NovelInspector.SETTINGS) })
                                         if (tiny && canDownload) add(ActionMenuEntry("下载本章", icon = Icons.Outlined.FileDownload, onClick = onDownload))
                                     }, onDismiss = { toolsExpanded = false }, backdrop = backdrop,

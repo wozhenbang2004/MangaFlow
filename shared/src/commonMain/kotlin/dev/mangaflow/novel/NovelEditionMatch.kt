@@ -1,9 +1,42 @@
 package dev.mangaflow.novel
 
-import dev.mangaflow.platform.normalizeNfkc
 import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+/** A mixed search is a flat set of public results. Do not let a missing author
+ * bridge different works, or choose between two plausible ids on one site. */
+internal suspend fun NovelServices.workCenterEditions(
+    selected: NovelBook, results: List<NovelBook>,
+): List<NovelBook> = withContext(Dispatchers.Default) {
+    val single = listOf(selected)
+    if (selected !in results || !canOpenOnlineBook(selected)) return@withContext single
+    val title = novelComparisonText(selected.title)
+    if (title.isBlank()) return@withContext single
+    val available = results.filter { canOpenOnlineBook(it) }.groupBy(NovelBook::key)
+    val candidates = available.values.mapNotNull { it.distinct().singleOrNull() }
+        .filter { novelComparisonText(it.title) == title }
+    val bylines = candidates.associate { it.key to novelComparisonText(it.author) }
+    val author = bylines[selected.key] ?: return@withContext single
+    val conflict = bylines.values.filter(String::isNotBlank).distinct().size > 1
+    if (author.isBlank() && conflict) return@withContext single
+    val compatible = candidates.filter { !conflict || bylines[it.key] == author }
+        .groupBy(NovelBook::sourceId)
+    if (compatible[selected.sourceId]?.singleOrNull() != selected) return@withContext single
+    single + compatible.values.mapNotNull { it.singleOrNull() }.filter { it.key != selected.key }
+}
+
+/** Directory metadata can be richer than a search card. Recheck it when showing
+ * other editions, without giving the same title permission to redirect progress. */
+internal fun NovelBook.compatibleWith(other: NovelBook): Boolean {
+    val titleKey = novelComparisonText(title)
+    return titleKey.isNotBlank() && titleKey == novelComparisonText(other.title) &&
+        (author.isBlank() || other.author.isBlank() || novelComparisonText(author) == novelComparisonText(other.author))
+}
+
+internal fun NovelBook.acceptsEditionPosition(point: NovelCheckpoint): Boolean =
+    point.book.key == key && !point.chapter.ambiguous && point.chapter.locator.isNotBlank() &&
+        compatibleWith(point.book)
 
 /** A directory suggestion, never a progress mapping. Keep the target's native locators. */
 internal class NovelEditionMatch(
@@ -27,16 +60,18 @@ internal class NovelEditionLanding(
     }
 }
 
+internal data class NovelEditionOrigin(val book: NovelBook, val volumeId: String, val chapter: NovelChapter)
+
 internal class NovelEditionComparison(
-    val origin: NovelCheckpoint,
+    val origin: NovelEditionOrigin,
+    val volumeTitle: String,
     val compare: suspend (NovelBook) -> NovelEditionMatch,
     val locate: (NovelEditionMatch) -> Unit,
 )
 
 internal class NovelMatchRefusal(val reason: String) : Exception(reason)
 
-private val spaces = Regex("[\\s\\u3000]+")
-private fun label(value: String) = normalizeNfkc(value).lowercase().replace(spaces, "")
+private fun label(value: String) = novelComparisonText(value)
 private val ordinal = Regex("^第?([0-9]+(?:\\.[0-9]+)?|[一二三四五六七八九十]{1,3})(卷|巻|册|冊|章|话|話|回)")
 private val chineseOrdinals = buildMap {
     val digits = "零一二三四五六七八九"
@@ -78,26 +113,29 @@ private fun List<NovelChapter>.matchingChapter(key: Heading): NovelChapter {
     if (any { it.ambiguous }) refuse("这一卷有重复且不一致的章节标识，请手动核对目录。")
     val candidate = singleOrNull { heading(it.title, false) == key }
         ?: refuse("本卷没有唯一对应的章节，请自行查看目录。")
-    if (candidate.id.isBlank() || count { it.id == candidate.id } != 1 ||
+    if (candidate.id.isBlank() || candidate.locator.isBlank() || count { it.id == candidate.id } != 1 ||
         key.number == null && (key.name.isBlank() || key.name in genericChapters))
         refuse("章名过于笼统，请自行查看目录。")
     return candidate
 }
 
 internal suspend fun NovelServices.compareEdition(
-    origin: NovelCheckpoint, from: NovelDetail, currentRows: List<NovelChapter>, candidate: NovelBook,
+    origin: NovelEditionOrigin, from: NovelDetail, currentRows: List<NovelChapter>, candidate: NovelBook,
     stillCurrent: () -> Boolean,
 ): NovelEditionMatch {
     val volume = from.volumes.singleOrNull { it.id == origin.volumeId } ?: refuse("原分卷已变化。")
     val volumeKey = heading(volume.title, true)
     val chapterKey = heading(origin.chapter.title, false)
     if (from.book.key != origin.book.key || from.book.sourceId == candidate.sourceId ||
-        from.book.sourceId == local.id || candidate.sourceId == local.id) refuse("无法跨版本比对。")
+        origin.chapter.ambiguous || from.book.sourceId == local.id || candidate.sourceId == local.id)
+        refuse("无法跨版本比对。")
     withContext(Dispatchers.Default) {
         val row = currentRows.matchingChapter(chapterKey)
         if (from.volumes.matchingVolume(volumeKey).id != volume.id ||
-            row.id != origin.chapter.id || row.locator != origin.chapter.locator)
+            row.id != origin.chapter.id || row.locator != origin.chapter.locator || row.locked != origin.chapter.locked)
             refuse("原章节已变化，请重新定位。")
+        if (!from.book.compatibleWith(candidate) || !origin.book.compatibleWith(candidate))
+            refuse("作品名称或作者不一致，请核对版本。")
     }
     if (!stillCurrent()) refuse("阅读位置或来源已变化，请重试。")
     val target = detail(candidate)

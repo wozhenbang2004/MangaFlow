@@ -2,6 +2,9 @@ package dev.mangaflow.ui
 
 import dev.mangaflow.MangaViewModel
 import dev.mangaflow.anime.canonicalBangumiId
+import dev.mangaflow.anime.canonicalDoubanId
+import dev.mangaflow.anime.searchPublicDouban
+import dev.mangaflow.anime.sources.DOUBAN_PROVIDER
 import dev.mangaflow.anime.sources.AnimeMetadataRepository
 import dev.mangaflow.anime.sources.BANGUMI_PROVIDER
 import dev.mangaflow.data.sourceDisplayName
@@ -18,6 +21,7 @@ import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.novel.novelRouteId
+import dev.mangaflow.novel.canOpenOnlineBook
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
@@ -51,12 +55,16 @@ internal fun GalOnlineGame.onlineVisible(items: List<GalGame>?, hidden: Set<Stri
     }
 }
 
+internal data class OnlineAnswer(val rows: List<OnlineWork> = emptyList(), val problem: String? = null)
+
 internal class OnlineProvider(
     val id: String,
     val label: String,
     private val category: DownloadCategory? = null,
     private val allowed: () -> Boolean = { true },
-    val read: suspend (retry: Boolean) -> List<OnlineWork>,
+    val manual: Boolean = false,
+    val timeoutMillis: Long = 18_000L,
+    val read: suspend (retry: Boolean) -> OnlineAnswer,
 ) {
     // A broken proxy for one provider should not block its neighbours. A null
     // snapshot never permits a request, including the default system route.
@@ -107,26 +115,36 @@ internal suspend fun onlineProviders(
         OnlineProvider(id, label, allowed = { model.canSearchComic(id) }) { retry ->
             val page = model.repository.searchSource(id, query, page = 0, forceRefresh = retry, adult = false)
             val sources = model.bodySources.entries.value.filter { it.source.id == id }
-            page.items.verified { it.sourceId == id && it.todayVisible(sources, emptyList()) }
-                .map { OnlineWork.Comic(it, label) }
+            OnlineAnswer(page.items.verified { it.sourceId == id && it.todayVisible(sources, emptyList()) }
+                .map { OnlineWork.Comic(it, label) })
         }
     }
-    TodayKind.ANIME -> listOf(OnlineProvider(BANGUMI_PROVIDER, "Bangumi", DownloadCategory.ANIME) { retry ->
-        val metadata = AnimeMetadataRepository(context)
-        val generation = metadata.cacheGeneration
-        val page = metadata.browse(query = query, page = 1, forceRefresh = retry)
-        check(generation == metadata.cacheGeneration && page.error.isNullOrBlank())
-        page.items.verified { it.canonicalBangumiId() != null && (it.title.isNotBlank() || it.originalTitle.isNotBlank()) }
-            .map { OnlineWork.Show(it, "Bangumi") }
-    })
+    TodayKind.ANIME -> listOf(
+        OnlineProvider(BANGUMI_PROVIDER, "Bangumi", DownloadCategory.ANIME) { retry ->
+            val metadata = AnimeMetadataRepository(context)
+            val generation = metadata.cacheGeneration
+            val page = metadata.browse(query = query, page = 1, forceRefresh = retry)
+            check(generation == metadata.cacheGeneration && page.error.isNullOrBlank())
+            OnlineAnswer(page.items.verified {
+                it.canonicalBangumiId() != null && (it.title.isNotBlank() || it.originalTitle.isNotBlank())
+            }.map { OnlineWork.Show(it, "Bangumi") })
+        },
+        // This secondary directory may verify individual records. Query only on a direct tap.
+        OnlineProvider(DOUBAN_PROVIDER, "豆瓣", DownloadCategory.ANIME, manual = true, timeoutMillis = 23_000L) { retry ->
+            val (subjects, problem) = searchPublicDouban(context, query, retry)
+            OnlineAnswer(subjects.verified {
+                it.canonicalDoubanId() != null && (it.title.isNotBlank() || it.originalTitle.isNotBlank())
+            }.map { OnlineWork.Show(it, "豆瓣") }, problem)
+        },
+    )
     TodayKind.NOVEL -> if (platformKind == PlatformKind.IOS) emptyList() else {
-        val sources = model.services.novels.online.filter { it.canSearch }.associateBy { it.id }
+        val services = model.services.novels
+        val sources = services.online.filter { it.canSearch }.associateBy { it.id }
         onlineNovelSources.mapNotNull { sources[it] }.map { source ->
             OnlineProvider(novelRouteId(source.id), source.label) {
-                source.search(query, page = 0).books.verified {
-                    it.sourceId == source.id && it.id.isNotBlank() && it.title.isNotBlank()
-                }
-                    .map { OnlineWork.Book(it, source.label) }
+                OnlineAnswer(source.search(query, page = 0).books.verified {
+                    it.sourceId == source.id && services.canOpenOnlineBook(it)
+                }.map { OnlineWork.Book(it, source.label) })
             }
         }
     }
@@ -148,8 +166,8 @@ internal suspend fun onlineProviders(
                     page.error.orEmpty()
                 }
                 check(source.name !in context.hiddenGameSources())
-                page.games.filter { it.source == source && it.onlineVisible(privateRows, hidden) }
-                    .map { OnlineWork.Game(it, source.title) }
+                OnlineAnswer(page.games.filter { it.source == source && it.onlineVisible(privateRows, hidden) }
+                    .map { OnlineWork.Game(it, source.title) })
             }
         }
     }

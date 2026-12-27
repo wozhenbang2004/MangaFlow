@@ -4,6 +4,7 @@ import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.data.Manga
 import dev.mangaflow.galgame.GalOnlineGame
 import dev.mangaflow.novel.NovelBook
+import dev.mangaflow.net.DownloadRouteSnapshot
 
 /** A result always carries the original repository object. The displayed title is never a route. */
 internal sealed interface OnlineWork {
@@ -29,7 +30,7 @@ internal sealed interface OnlineWork {
         override val subtitle = listOfNotNull(subject.year?.takeIf { it > 0 }?.toString(),
             subject.episodeCount?.takeIf { it > 0 }?.let { "$it 集" }).joinToString(" · ")
     }
-    data class Book(val book: NovelBook, override val source: String) : OnlineWork {
+    data class Book(val book: NovelBook, override val source: String, val editions: List<NovelBook> = emptyList()) : OnlineWork {
         override val kind = TodayKind.NOVEL
         override val key = "book:${book.sourceId.length}:${book.sourceId}:${book.id}"
         override val title get() = book.title
@@ -45,14 +46,21 @@ internal sealed interface OnlineWork {
     }
 }
 
-internal data class OnlineQuery(val id: Int, val query: String, val kinds: Set<TodayKind>)
+/** No saved-state or disk serialization. Returning from a work restores only reviewed results. */
+internal class OnlineQuery(
+    val id: Int, val query: String, val kinds: Set<TodayKind>, val returning: List<OnlineGroup>? = null,
+)
 internal data class OnlineSourceStatus(
     val id: String, val name: String, val requested: Boolean, val keys: Set<String>?, val problem: String?,
+    val route: DownloadRouteSnapshot?, val loading: Boolean,
 ) {
     val status get() = when {
         !requested -> "未搜索"
+        loading && !keys.isNullOrEmpty() -> "更新中"
+        loading -> "查询中"
+        problem != null && !keys.isNullOrEmpty() -> "${keys.size} 项 · 部分失败"
         problem != null -> "失败"
-        keys == null -> "查询中"
+        keys == null -> "等待重试"
         keys.isEmpty() -> "无匹配"
         else -> "${keys.size} 项"
     }

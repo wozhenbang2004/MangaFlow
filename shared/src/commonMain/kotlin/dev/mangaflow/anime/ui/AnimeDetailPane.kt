@@ -95,6 +95,7 @@ import dev.mangaflow.anime.AnimeEpisodeKind
 import dev.mangaflow.anime.AnimeLibraryEntry
 import dev.mangaflow.anime.AnimeNativeMetadataSearch
 import dev.mangaflow.anime.AnimeRelatedSourceRequest
+import dev.mangaflow.anime.AnimeRelatedSubject
 import dev.mangaflow.anime.AnimeScreenState
 import dev.mangaflow.anime.AnimeSourceScore
 import dev.mangaflow.anime.AnimeSourceTitle
@@ -136,6 +137,7 @@ import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.*
+import dev.mangaflow.ui.platform.PlatformNotices
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -157,7 +159,7 @@ internal fun AnimeDetailPane(
     backdrop: HazeState,
     scroll: LazyListState,
     onPlay: (AnimeEpisode) -> Unit,
-    onOpenRelated: (AnimeSubject) -> Unit,
+    onOpenRelated: (AnimeSubject, AnimeWatchProgress?) -> Unit,
     onTag: (AnimeSubject, String) -> Unit,
     onOpenSourceRelated: (AnimeRelatedSourceRequest, AnimeSourceTitle) -> Unit,
     onSources: (AnimeEpisode?) -> Unit,
@@ -223,7 +225,11 @@ internal fun AnimeDetailPane(
     var episodeMenuOwner by remember(subject.id) { mutableStateOf<String?>(null) }
     val sections = rememberSaveableStateHolder()
     val groups = rememberSaveableStateHolder()
-    val detailTabs = listOf("选集", "简介", "评论", "相关")
+    val hasSeries = remember(canonicalInfo?.id, state.related) {
+        canonicalInfo != null && state.related.referenceId == canonicalInfo.id &&
+            state.related.items.any { it.relation == "前传" || it.relation == "续集" }
+    }
+    val detailTabs = listOf("选集", "简介", "评论", if (hasSeries) "系列" else "相关")
     LaunchedEffect(controller, subject.id, controller.relatedSourceVisit, active, detailTab, canReadRelated) {
         if (active && canReadRelated) controller.ensureDetailInformation(subject.id)
     }
@@ -943,6 +949,24 @@ internal fun AnimeDetailPane(
                                         grouped[label]?.let { label to it }
                                     }
                                 }
+                                val editions = rememberRelatedEditions(relatedItems, state, controller)
+                                var chosenRelation by rememberSaveable(relatedReferenceId) { mutableStateOf<String?>(null) }
+                                val relationFilter = chosenRelation?.takeIf { label ->
+                                    relatedGroups.size > 1 && relatedGroups.any { it.first == label }
+                                }
+                                fun openEdition(item: AnimeRelatedSubject,
+                                    checkpoint: AnimeWatchProgress?, generation: String?) {
+                                    val live = controller.state.value.related
+                                    if (!paneActive || !ownsWork() || detailTab != 3 || relatedReferenceId == null ||
+                                        live.referenceId != relatedReferenceId || item !in live.items ||
+                                        item.subject.canonicalBangumiId() == null) return
+                                    if (checkpoint != null && !controller.canResumeRelated(item.subject.id, checkpoint,
+                                            generation, state.libraryRestoreEpoch)) {
+                                        PlatformNotices.show("观看记录或片源已变化，请打开详情核对。")
+                                        return
+                                    }
+                                    onOpenRelated(item.subject, checkpoint)
+                                }
                                 val sourceRows = sourceRecommendations?.items.orEmpty()
                                 val checkingSources = state.detailLoading || sourceSearchInProgress
                                 val awaitingRelations = !state.libraryReadUnavailable && relatedItems.isEmpty() &&
@@ -957,8 +981,9 @@ internal fun AnimeDetailPane(
                                     val gap = animeDiscoveryGap(columns)
                                     val inset = maxOf(horizontal, animeDiscoveryInset(maxWidth, state.discoveryColumns, columns))
                                     val relationColumns = if (desktop && wide && maxWidth - inset * 2 >= 600.dp * fontScale) 2 else 1
-                                    val relationRows = remember(relatedGroups, relationColumns) {
-                                        relatedGroups.map { (label, group) -> label to group.chunked(relationColumns) }
+                                    val relationRows = remember(relatedGroups, relationColumns, relationFilter) {
+                                        relatedGroups.filter { relationFilter == null || it.first == relationFilter }
+                                            .map { (label, group) -> label to group.chunked(relationColumns) }
                                     }
                                     val recommendationRows = remember(sourceRows, columns) { sourceRows.chunked(columns) }
                                     // Status and choice slots keep their indices while refreshing either section.
@@ -975,8 +1000,21 @@ internal fun AnimeDetailPane(
                                             state = position, userScrollEnabled = paneActive,
                                             contentPadding = PaddingValues(start = inset, end = inset, bottom = listEnd)) {
                                             item(key = "related-heading") {
-                                                AnimeSectionTitle("作品关联", subtitle = "Bangumi",
-                                                    modifier = Modifier.semantics { heading() })
+                                                Column(Modifier.fillMaxWidth()) {
+                                                    AnimeSectionTitle("作品关联", subtitle = "Bangumi",
+                                                        modifier = Modifier.semantics { heading() })
+                                                    if (relatedGroups.size > 1) AnimeChoiceStrip(
+                                                        labels = listOf("全部") + relatedGroups.map { (label, items) ->
+                                                            "$label ${items.size}"
+                                                        },
+                                                        selected = relatedGroups.indexOfFirst { it.first == relationFilter } + 1,
+                                                        active = paneActive, onSelect = { index ->
+                                                            if (paneActive && ownsWork() && detailTab == 3) {
+                                                                chosenRelation = relatedGroups.getOrNull(index - 1)?.first
+                                                                position.requestScrollToItem(0)
+                                                            }
+                                                        })
+                                                }
                                             }
                                             item(key = "related-status") {
                                                 when {
@@ -1010,11 +1048,11 @@ internal fun AnimeDetailPane(
                                                 items(rows, key = { "related:${it.first().subject.id}:${it.first().relation}" }) { row ->
                                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
                                                         row.forEach { entry -> key(entry.subject.id, entry.relation) {
-                                                            val summary = animeSubjectSummary(entry.subject)
-                                                            AnimeSubjectRow(entry.subject,
-                                                                listOf(entry.relation, summary).filter(String::isNotBlank).joinToString(" · "),
-                                                                modifier = Modifier.weight(1f),
-                                                                onOpen = { if (paneActive) onOpenRelated(entry.subject) })
+                                                            val edition = editions[entry.subject.id]
+                                                            AnimeRelatedEditionRow(entry, edition, paneActive,
+                                                                modifier = Modifier.weight(1f)) { checkpoint ->
+                                                                openEdition(entry, checkpoint, edition?.generation)
+                                                            }
                                                         } }
                                                         if (row.size < relationColumns) Spacer(Modifier.weight(1f))
                                                     }

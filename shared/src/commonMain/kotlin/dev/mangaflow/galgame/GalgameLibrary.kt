@@ -678,10 +678,11 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         // A local-only visit does not need three extra catalogue indexes. Keep the same
         // immutable snapshot for the initial lookup and every later edition comparison.
         private val byPage by lazy { rows.filter { it.onlinePage != null }.groupBy { it.onlinePage } }
+        private val byReference by lazy { rows.filter { it.catalogReference != null }.groupBy { it.catalogReference?.page } }
         private val byVndb by lazy { rows.filter { it.vndbId != null }.groupBy { it.vndbId } }
         private val byBangumi by lazy { rows.filter { (it.bangumiId ?: 0) > 0 }.groupBy { it.bangumiId } }
 
-        fun mayContain(game: GalOnlineGame): Boolean = game.stageId in byId || game.pageUrl in byPage ||
+        fun mayContain(game: GalOnlineGame): Boolean = game.stageId in byId || game.pageUrl in byPage || game.pageUrl in byReference ||
             (game.vndbId != null && normalizedGalVndbId(game.vndbId) in byVndb) ||
             (game.bangumiId != null && game.bangumiId in byBangumi)
 
@@ -693,21 +694,25 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
         /** Includes hidden records only to prevent accidental re-creation. */
         fun existingEntry(game: GalOnlineGame): GalGame? {
-            return (listOfNotNull(byId[game.stageId]) + byPage[game.pageUrl].orEmpty() + indexedMatches(game))
+            return (listOfNotNull(byId[game.stageId]) + byPage[game.pageUrl].orEmpty() +
+                byReference[game.pageUrl].orEmpty() + indexedMatches(game))
                 .distinctBy(GalGame::id).findOnline(game)
         }
 
         // A secondary source may know only one ID. It cannot override a
         // conflicting ID supplied by another source for the same catalogue card.
         fun visibleEditions(origins: List<GalOnlineGame>): List<GalGame> = origins.flatMap { game ->
-            val exact = byPage[game.pageUrl].orEmpty().filter { it.isSameProviderWork(game) }
+            val exact = (byPage[game.pageUrl].orEmpty() + byReference[game.pageUrl].orEmpty())
+                .filter { it.isSameProviderWork(game) }
             exact + indexedMatches(game).matchingCatalogEditions(game)
         }.distinctBy(GalGame::id).filter { entry ->
             !entry.hidden && origins.none { entry.hasOnlineIdConflict(it) }
         }
     }
 
-    suspend fun setOnlineArtwork(online: GalOnlineGame, chosen: GalWorkImage, expected: GalGame?) {
+    suspend fun setOnlineArtwork(
+        online: GalOnlineGame, chosen: GalWorkImage, expected: GalGame?, origins: List<GalOnlineGame>,
+    ) {
         val url = checkNotNull(galPublicWorkUrl(chosen.url)) { "无法使用这张图片。" }
         mutate { current ->
             // The selected build can belong to a linked source. Never redirect artwork to
@@ -715,7 +720,11 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             val matched = current.findOnline(online)
             val existing = if (expected == null) matched else current.firstOrNull { it.id == expected.id }
             existing.requireVisibleOnlineRecord()
-            check(existing == expected) { "游戏库记录已变化，请重新选择版本后再更换图片。" }
+            val lookup = DiscoveryLookup(current)
+            if (existing != expected || online !in origins ||
+                existing == null && origins.any(lookup::mayContain) ||
+                existing != null && existing !in lookup.visibleEditions(origins))
+                throw GalLibraryConflict("游戏库记录已变化，请重新选择版本后再更换图片。")
             val base = when {
                 existing == null -> online.newOnlineEntry(current)
                 matched?.id == existing.id -> existing.withOnlineDetails(online)
@@ -736,8 +745,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         existing.requireVisibleOnlineRecord()
         if (favorite || origins.isNotEmpty()) {
             val lookup = DiscoveryLookup(current)
-            if (existing != null || origins.any { lookup.existingEntry(it) != null } ||
-                lookup.visibleEditions(origins).isNotEmpty())
+            if (existing != null || origins.any(lookup::mayContain))
                 throw GalLibraryConflict("游戏库已变化，请重新核对要操作的版本。")
         }
         if (existing == null) current + game.newOnlineEntry(current).copy(favorite = favorite)
@@ -751,20 +759,11 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     }
 
     private fun List<GalGame>.findOnline(game: GalOnlineGame): GalGame? {
-        firstOrNull { it.id == game.stageId && it.onlineSource == game.source && !it.hasOnlineIdConflict(game) }
+        firstOrNull { it.id == game.stageId && it.isSameProviderWork(game) }
             ?.let { return it }
         val exact = filter { it.isSameProviderWork(game) }
         if (exact.isNotEmpty()) return exact.singleOrNull()
         return matchingCatalogEditions(game).singleOrNull()
-    }
-
-    private fun GalGame.isSameProviderWork(game: GalOnlineGame): Boolean =
-        onlineSource == game.source && onlinePage == game.pageUrl && !hasOnlineIdConflict(game)
-
-    private fun GalGame.hasOnlineIdConflict(game: GalOnlineGame): Boolean {
-        val candidateVndbId = normalizedGalVndbId(game.vndbId)
-        return (vndbId != null && candidateVndbId != null && vndbId != candidateVndbId) ||
-            (bangumiId != null && game.bangumiId != null && bangumiId != game.bangumiId)
     }
 
     private fun GalGame.isSameCatalogWork(game: GalOnlineGame): Boolean =

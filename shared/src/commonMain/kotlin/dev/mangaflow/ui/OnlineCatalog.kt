@@ -20,6 +20,7 @@ import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.novel.NovelCover
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.normalizeNfkc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -41,23 +42,43 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-private const val GROUP_LIMIT = 12
+private const val SOURCE_LIMIT = 18
 private const val FIRST_SOURCES = 2
-private val onlineRequests = Semaphore(5)
+// Reserve room for a first answer from every section, even when extra catalogues are slow.
+private val onlineRequests = Semaphore(6)
+private val extraRequests = Semaphore(2)
 
-private data class OnlineAnswer(val rows: List<OnlineWork> = emptyList(), val problem: String? = null)
+/** Stable order within the same evidence level. Titles guide presentation only. */
+private fun rankedCatalogueRows(
+    input: List<OnlineWork>, query: String, limit: Int,
+): List<OnlineWork> {
+    val term = compactReadingName(normalizeNfkc(query).lowercase())
+    fun relevance(item: OnlineWork): Int {
+        if (term.isBlank()) return 0
+        val title = compactReadingName(normalizeNfkc(item.title).lowercase())
+        return when {
+            title == term -> 0
+            item.aliases.take(12).any { compactReadingName(normalizeNfkc(it).lowercase()) == term } -> 1
+            title.startsWith(term) -> 2
+            term in title -> 3
+            else -> 4
+        }
+    }
+    return input.asSequence().filter { it.title.isNotBlank() }.distinctBy { it.key }
+        .take(160).map { relevance(it) to it }.sortedBy { it.first }.take(limit).map { it.second }.toList()
+}
 
-private suspend fun OnlineProvider.request(limit: Int, retry: Boolean): OnlineAnswer {
+private suspend fun OnlineProvider.request(query: String, limit: Int, retry: Boolean): OnlineAnswer {
     if (route == null) return OnlineAnswer(problem = "请检查来源线路设置")
     return try {
         onlineRequests.withPermit {
-            withTimeoutOrNull(18_000L) {
+            withTimeoutOrNull(timeoutMillis) {
                 withContext(Dispatchers.IO) {
                     check(current())
-                    val rows = read(retry).asSequence().filter { it.title.isNotBlank() }
-                        .distinctBy { it.key }.take(limit).toList()
+                    val reply = read(retry)
+                    val rows = rankedCatalogueRows(reply.rows, query, limit)
                     check(current())
-                    OnlineAnswer(rows)
+                    reply.copy(rows = rows)
                 }
             } ?: OnlineAnswer(problem = "查询超时")
         }
@@ -88,46 +109,73 @@ private class OnlineSection(val kind: TodayKind) {
         attempt++
     }
 
-    private suspend fun fetch(sources: List<OnlineProvider>, connection: Flow<Boolean>) {
-        val requested = mutableSetOf<String>()
+    /** Keep successful provider results and completion order. A return from detail
+     * is local-only, including when the last provider was interrupted on the way out. */
+    private suspend fun fetch(
+        sources: List<OnlineProvider>, connection: Flow<Boolean>, previous: OnlineGroup?, query: String,
+    ) {
+        val requested = linkedSetOf<String>()
+        val running = mutableSetOf<String>()
         val answers = linkedMapOf<String, OnlineAnswer>()
-        val limit = GROUP_LIMIT / minOf(FIRST_SOURCES, sources.size)
-        fun publish() {
-            // Keep visible rows in place as slower catalogues finish. Reserve
-            // space for each rather than replacing the first result page.
-            val rows = answers.values.flatMap { it.rows.take(limit) }.distinctBy { it.key }
+        val initial = sources.filterNot { it.manual }.take(FIRST_SOURCES)
+        val interrupted = OnlineAnswer(problem = "查询已暂停，点按重试")
+        if (previous != null) {
+            val old = previous.sources.filter { it.requested }
+            if (old.isEmpty()) initial.forEach { requested += it.id; answers[it.id] = interrupted }
+            for (status in old.sortedBy { state ->
+                previous.rows.indexOfFirst { it.key in state.keys.orEmpty() }.let { if (it < 0) Int.MAX_VALUE else it }
+            }) {
+                val provider = sources.firstOrNull { it.id == status.id } ?: continue
+                requested += status.id
+                answers[status.id] = if (status.route != provider.route) OnlineAnswer(problem = "线路已变化，请重新搜索")
+                else OnlineAnswer(previous.rows.filter { it.key in status.keys.orEmpty() },
+                    if (status.loading) interrupted.problem else status.problem)
+            }
+        }
+        fun publish(offline: Boolean = false) {
+            val rows = answers.values.flatMap { it.rows }.distinctBy { it.key }
             val states = sources.map { source ->
                 val answer = answers[source.id]
                 OnlineSourceStatus(source.id, source.label, source.id in requested,
-                    answer?.rows?.mapTo(mutableSetOf()) { it.key }, answer?.problem)
+                    answer?.rows?.mapTo(mutableSetOf()) { it.key },
+                    answer?.problem?.takeUnless { source.id in running }, source.route, source.id in running)
             }
             val problems = states.mapNotNull { state -> state.problem?.let { state.name + " · " + it } }
-            group = OnlineGroup(kind, rows, loading = answers.size < requested.size,
-                error = problems.joinToString("  ").ifBlank { null }, sources = states)
+            group = OnlineGroup(kind, rows, loading = running.isNotEmpty(),
+                error = if (offline) "网络已断开，保留已返回结果" else problems.joinToString("  ").ifBlank { null },
+                sources = states, offline = offline)
         }
-        var first = true
+        var first = previous == null
         connection.collectLatest { offline ->
-            // Cancelling only this online interval leaves complete rows and the explicit
-            // list of requested sources intact. Reconnection must not resubmit a term.
             if (offline) {
-                if (first) requested.addAll(sources.take(FIRST_SOURCES).map { it.id })
+                if (first) requested.addAll(initial.map { it.id })
                 first = false
-                for (id in requested) if (id !in answers) answers[id] = OnlineAnswer(problem = "联网后可重试")
-                publish()
-                group = group.copy(error = "网络已断开，已保留返回的结果", offline = true)
+                for (id in requested) {
+                    if (id in running || id !in answers)
+                        answers[id] = OnlineAnswer(answers[id]?.rows.orEmpty(), "联网后可重试")
+                }
+                running.clear()
+                publish(offline = true)
             } else coroutineScope {
                 fun start(source: OnlineProvider) {
+                    if (source.id in running) return
                     val retry = !requested.add(source.id)
-                    if (retry && answers[source.id]?.problem == null) return
-                    answers.remove(source.id)
+                    val saved = answers[source.id]
+                    if (retry && saved?.problem == null) return
+                    running += source.id
                     launch {
-                        val answer = source.request(limit, retry || attempt > 0)
+                        val refresh = retry || attempt > 0
+                        val answer = if (source === initial.firstOrNull()) source.request(query, SOURCE_LIMIT, refresh)
+                            else extraRequests.withPermit { source.request(query, SOURCE_LIMIT, refresh) }
                         currentCoroutineContext().ensureActive()
-                        answers[source.id] = answer
+                        running.remove(source.id)
+                        answers[source.id] = if (answer.problem != null && saved != null && saved.rows.isNotEmpty())
+                            answer.copy(rows = (answer.rows + saved.rows).distinctBy { it.key }.take(SOURCE_LIMIT))
+                        else answer
                         publish()
                     }
                 }
-                if (first) sources.take(FIRST_SOURCES).forEach(::start)
+                if (first) initial.forEach(::start)
                 first = false
                 publish()
                 choose = { id ->
@@ -137,16 +185,13 @@ private class OnlineSection(val kind: TodayKind) {
                         publish()
                     }
                 }
-                try {
-                    awaitCancellation()
-                } finally {
-                    choose = null
-                }
+                try { awaitCancellation() } finally { choose = null }
             }
         }
     }
 
-    suspend fun load(context: PlatformContext, model: MangaViewModel, query: String) {
+    suspend fun load(context: PlatformContext, model: MangaViewModel, request: OnlineQuery) {
+        val query = request.query.trim()
         if (query.length !in 1..120) {
             group = OnlineGroup(kind, emptyList(), false, "请输入 1 至 120 个字")
             return
@@ -164,6 +209,11 @@ private class OnlineSection(val kind: TodayKind) {
                 })
                 return
             }
+            val previous = if (attempt == 0 && request.returning != null) withContext(Dispatchers.IO) {
+                val old = request.returning.firstOrNull { it.kind == kind } ?: OnlineGroup(kind, emptyList(), false)
+                // Check current visibility, including hidden games and manga profiles, before the first paint.
+                old.copy(rows = old.rows.filter { row -> row.kind == kind && row.canVisit(model, context) })
+            } else null
             val availability: Flow<Unit> = when (kind) {
                 TodayKind.MANGA -> model.bodySources.entries.map { Unit }
                 TodayKind.GAME -> combine(snapshotFlow { model.galLibrary.value.items },
@@ -179,7 +229,7 @@ private class OnlineSection(val kind: TodayKind) {
                 .distinctUntilChanged().flowOn(Dispatchers.IO).collectLatest { valid ->
                     val first = !started
                     started = true
-                    if (first && valid) fetch(sources, connection)
+                    if (first && valid) fetch(sources, connection, previous, query)
                     else group = OnlineGroup(kind, emptyList(), false, "来源或线路已变化，请重新搜索")
                 }
         } catch (cancelled: CancellationException) {
@@ -201,7 +251,7 @@ internal fun rememberOnlineCatalog(model: MangaViewModel, request: OnlineQuery):
             TodayKind.entries.filter { it in request.kinds }.map { OnlineSection(it) }
         }
         sections.forEach { section ->
-            LaunchedEffect(section, section.attempt) { section.load(context, model, request.query.trim()) }
+            LaunchedEffect(section, section.attempt) { section.load(context, model, request) }
         }
         val groups = sections.map { it.group }
         OnlineCatalog(groups) { kind, id ->

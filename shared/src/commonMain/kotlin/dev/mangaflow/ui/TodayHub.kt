@@ -25,6 +25,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.MangaViewModel
+import dev.mangaflow.anime.AnimeWatchProgress
+import dev.mangaflow.novel.NovelCheckpoint
 import dev.mangaflow.data.Manga
 import dev.mangaflow.galgame.galPlatformAvailable
 import dev.mangaflow.platform.PlatformKind
@@ -36,10 +38,10 @@ import dev.mangaflow.ui.platform.localToday
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private enum class TodayPage(val label: String) { NOW("今天"), WORKS("找作品"), AGENDA("追更"), STATS("足迹") }
+private enum class TodayPage(val label: String) { NOW("今天"), WORKS("作品中心"), AGENDA("追更"), STATS("足迹") }
 
 private sealed interface TodaySelection {
-    data class Local(val key: String, val resume: Boolean, val event: AgendaEvent?) : TodaySelection
+    class Local(val entry: TodayEntry, val event: AgendaEvent?) : TodaySelection
     data class Remote(val work: OnlineWork) : TodaySelection
     data class Downloads(val kind: TodayKind, val fromSummary: Boolean) : TodaySelection
     data class Relay(val review: Boolean) : TodaySelection
@@ -53,35 +55,53 @@ internal fun TodayHub(
     backdrop: HazeState?,
     onDismiss: () -> Unit,
     onManga: (Manga, ReadingProgress?) -> Unit,
-    onNovel: (String, Boolean) -> Unit,
-    onAnime: (String, Boolean) -> Unit,
-    onGame: (String) -> Unit,
+    onNovel: (String, Boolean, NovelCheckpoint?) -> Unit,
+    onAnime: (String, Boolean, AnimeWatchProgress?, String?) -> Unit,
+    onGame: (String, Long) -> Unit,
     onOnline: (OnlineWork) -> Unit,
     onLocal: (kind: TodayKind, gameStorage: Boolean) -> Unit,
     agendaTicket: Int,
+    returning: WorkCenterReturn?,
+    onLeaveWorks: (WorkCenterReturn?) -> Unit,
 ) {
     var refresh by remember { mutableIntStateOf(0) }
     val animeSources = rememberTodayAnimeSources(refresh)
     val catalog = rememberTodayCatalog(model, favorites, history, refresh, animeSources)
     var pending by remember { mutableStateOf<TodaySelection?>(null) }
-    var page by remember { mutableStateOf(if (agendaTicket != 0) TodayPage.AGENDA else TodayPage.NOW) }
-    var query by remember { mutableStateOf("") }
-    var scope by remember { mutableIntStateOf(0) }
+    var page by remember { mutableStateOf(when {
+        agendaTicket != 0 -> TodayPage.AGENDA
+        returning != null -> TodayPage.WORKS
+        else -> TodayPage.NOW
+    }) }
+    var query by remember { mutableStateOf(returning?.query.orEmpty()) }
+    var scope by remember { mutableIntStateOf(returning?.scope ?: 0) }
     val kinds = remember {
         TodayKind.entries.filter {
             (it != TodayKind.GAME || galPlatformAvailable) &&
                 (it != TodayKind.NOVEL || platformKind != PlatformKind.IOS)
         }
     }
-    var ticket by remember { mutableIntStateOf(0) }
-    var request by remember { mutableStateOf<OnlineQuery?>(null) }
+    var ticket by remember { mutableIntStateOf(returning?.search?.id ?: 0) }
+    var request by remember { mutableStateOf(returning?.search) }
     val search = request?.takeIf { page == TodayPage.WORKS && it.query == query.trim() }
     val online = search?.let { session -> key(session) { rememberOnlineCatalog(model, session) } }
     val latestOnline by rememberUpdatedState(online)
     val active = pending == null
     var focusTicket by remember { mutableIntStateOf(0) }
     val todayPosition = rememberLazyGridState()
-    val workPosition = key(scope, query.trim(), search?.id) { rememberLazyGridState() }
+    val workState = remember(query.trim(), search?.id) {
+        returning?.takeIf { it.query == query && it.search === search }?.state ?: WorkCenterState()
+    }
+    val workPosition = remember(workState, scope) { LazyGridState() }
+    fun retainWorkResults() {
+        if (page != TodayPage.WORKS) {
+            onLeaveWorks(null)
+            return
+        }
+        workState.leave(scope, workPosition)
+        val localOnly = search?.let { OnlineQuery(it.id, it.query, it.kinds, latestOnline?.groups.orEmpty()) }
+        onLeaveWorks(WorkCenterReturn(query, scope, localOnly, workState))
+    }
     val requester = remember { FocusRequester() }
     // Retain the current rows while a newly available source joins the catalogue.
     // A row replaced or removed during sorting loses its click authority immediately.
@@ -119,18 +139,28 @@ internal fun TodayHub(
             pending = null
             when (target) {
                 is TodaySelection.Local -> {
-                    val entry = current[target.key]
+                    val entry = current[target.entry.key]
                     val event = target.event
                     val detail = event?.opensProgress == false
-                    if (entry == null || !entry.eligible || !detail && entry.resume != target.resume ||
+                    if (entry == null || !entry.eligible || !detail && entry.resume != target.entry.resume ||
                         event != null && (event.owner != entry.key || event !in latestAgenda?.events.orEmpty())) {
                         onDismiss()
-                    } else (if (detail) entry.copy(resume = false) else entry).open(onManga, onNovel, onAnime, onGame)
+                    } else {
+                        retainWorkResults()
+                        // Destination stores compare the originally offered cursor before acting.
+                        (if (detail) entry.copy(resume = false) else target.entry).open(onManga, onNovel, onAnime, onGame)
+                    }
                 }
                 is TodaySelection.Remote -> {
                     val work = target.work
-                    if (latestOnline?.groups?.any { it.kind == work.kind && work in it.rows } == true)
-                        onOnline(work) else onDismiss()
+                    val group = latestOnline?.groups?.firstOrNull { it.kind == work.kind && work in it.rows }
+                    if (group == null) onDismiss() else {
+                        retainWorkResults()
+                        val destination = if (work is OnlineWork.Book)
+                            work.copy(editions = group.rows.filterIsInstance<OnlineWork.Book>().map { it.book })
+                        else work
+                        onOnline(destination)
+                    }
                 }
                 is TodaySelection.Downloads -> {
                     if (target.fromSummary && target.kind !in latestDownloads) onDismiss()
@@ -162,12 +192,12 @@ internal fun TodayHub(
             }
         }
         val open: (TodayEntry) -> Unit = { entry ->
-            if (entry.eligible) select(TodaySelection.Local(entry.key, entry.resume, null))
+            if (entry.eligible) select(TodaySelection.Local(entry, null))
         }
         val openEvent: (AgendaEvent) -> Unit = { event ->
             val entry = latestAgenda?.visible?.get(event.owner)
             if (entry != null && event in latestAgenda?.events.orEmpty())
-                select(TodaySelection.Local(entry.key, entry.resume, event))
+                select(TodaySelection.Local(entry, event))
         }
         LaunchedEffect(agendaTicket) {
             if (agendaTicket > 0) navigate(TodayPage.AGENDA)
@@ -298,6 +328,7 @@ internal fun TodayHub(
                         val kind = kinds.getOrNull(scope - 1)
                         val selectScope: (Int) -> Unit = { next ->
                             if (active && accepting() && scope != next) {
+                                workState.leave(scope, workPosition)
                                 if (search?.kinds?.size == 1) request = null
                                 scope = next
                             }
@@ -353,11 +384,36 @@ internal fun TodayHub(
                         val filtered = remember(results, kind) {
                             if (kind == null) results else results.filter { it.kind == kind }
                         }
-                        if (!short) CollectionTabs(tabs, scope, selectScope,
-                            Modifier.fillMaxWidth().padding(horizontal = gutter), enabled = active)
+                        if (!short) {
+                            val byKind = remember(results) { results.groupingBy { it.kind }.eachCount() }
+                            val counts = remember(byKind, online?.groups, kinds, matches == null) {
+                                val numbers = kinds.map { medium ->
+                                    val group = online?.groups?.firstOrNull { it.kind == medium }
+                                    when {
+                                        group != null && group.rows.isEmpty() && group.loading -> null
+                                        group != null -> group.rows.size
+                                        matches == null -> null
+                                        else -> byKind[medium] ?: 0
+                                    }
+                                }
+                                listOf(numbers.filterNotNull().sum().takeIf { numbers.any { it != null } }) + numbers
+                            }
+                            Row(Modifier.fillMaxWidth().padding(horizontal = gutter),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                val showingOnline = online?.groups?.size == kinds.size
+                                CollectionTabs(tabs, scope, selectScope, Modifier.weight(1f), enabled = active,
+                                    counts = counts.takeIf { online == null || showingOnline },
+                                    unit = if (showingOnline) "项联网结果" else "部本机作品")
+                                if (wide) Text(if (online == null && platformKind == PlatformKind.DESKTOP)
+                                    "本机 · Ctrl + Enter 联网搜索" else if (online == null) "本机作品"
+                                    else if (showingOnline) "联网结果 · 按来源筛选" else "联网 · ${kind?.label.orEmpty()}",
+                                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
                         if (query.trim().length > 120) Text("联网查询最多 120 字", Modifier.padding(horizontal = gutter),
                             style = MaterialTheme.typography.bodySmall, color = colors.error)
-                        WorkCenter(model, filtered, entries, workPosition, wide, loading || matches == null,
+                        WorkCenter(model, filtered, entries, workPosition, workState, scope, wide, loading || matches == null,
                             query.trim(), kind, online, open, remoteOpen)
                     }
                 }

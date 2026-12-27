@@ -3,11 +3,13 @@ package dev.mangaflow.galgame
 import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -145,7 +147,8 @@ internal fun GalOnlinePanel(
     canSave: Boolean,
     checks: GalAppChecks,
     lookup: GalGameLibrary.DiscoveryLookup,
-    preferredGameId: String?,
+    preferredVersion: GalVersionSelection?,
+    ownsVisit: () -> Boolean,
     active: Boolean,
     state: SaveableStateHolder,
     visitState: GalWorkVisitState,
@@ -158,8 +161,9 @@ internal fun GalOnlinePanel(
     onPlayInstalled: (GalGame) -> Unit,
     onBind: (GalOnlineGame, GalGame?) -> Unit,
     onEdit: (GalGame) -> Unit,
+    onLocal: (GalGame) -> Unit,
     onSave: (GalOnlineGame, List<GalOnlineGame>) -> Unit,
-    onArtwork: (GalOnlineGame, GalWorkImage, GalGame?) -> Unit,
+    onArtwork: (GalOnlineGame, GalWorkImage, GalGame?, List<GalOnlineGame>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalMangaContext.current
@@ -176,8 +180,8 @@ internal fun GalOnlinePanel(
         }
         return
     }
-    fun ownsWork() = account === touchGalSessionChanges.value && chosen.source in currentSources &&
-        (visitState.choice ?: initial).stageId == chosen.stageId
+    fun ownsWork() = ownsVisit() && account === touchGalSessionChanges.value && chosen.source in currentSources &&
+        (visitState.choice ?: initial) == chosen
     var detailError by remember(chosen.stageId) { mutableStateOf(false) }
     var detailAttempt by remember(chosen.stageId) { mutableStateOf(0) }
     var detailLoading by remember(chosen.stageId) { mutableStateOf(chosen.source in galDetailSources && chosen.stageId !in visitState.completed) }
@@ -189,6 +193,7 @@ internal fun GalOnlinePanel(
         val refreshing = chosen.stageId in visitState.completed
         fun accepts(result: GalOnlineGame): Boolean =
             result.stageId == chosen.stageId && !result.galCatalogIdentityConflict(chosen) &&
+                (chosen.source.kind != GalSourceKind.METADATA || result.pageUrl == chosen.pageUrl && result.matchesCatalogPage()) &&
                 ownsWork()
         try {
             val detail = withTimeoutOrNull(24_000L) {
@@ -217,9 +222,10 @@ internal fun GalOnlinePanel(
     val synopsis = description?.takeIf { it in summary.descriptions } ?: summary.descriptions.firstOrNull()
     var showProfile by remember(game.stageId) { mutableStateOf(false) }
     val record = visitState.record
-    val editingId = record.draft?.gameId
-    val preferredId = editingId ?: visitState.selectedBuilds[game.stageId]
-        ?: preferredGameId.takeIf { chosen.stageId == initial.stageId }
+    fun selection() = record.draft?.original?.let(::GalVersionSelection) ?: visitState.selectedBuilds[game.stageId]
+        ?: preferredVersion.takeIf { chosen.stageId == initial.stageId }
+    val preferred = selection()
+    val preferredId = preferred?.id
     val device = currentGalDownloadPlatform
     val prelinked = remember(anchor, catalogOrigins, enabledSources) {
         (listOf(anchor) + catalogOrigins.filterNot(anchor::galCatalogIdentityConflict))
@@ -234,26 +240,22 @@ internal fun GalOnlinePanel(
     val records = remember(matches, enabledSources) { matches.filter { !it.hidden && it.sourcesAvailable(enabledSources) } }
     val recordsById = remember(records) { records.associateBy(GalGame::id) }
     val latestRecords by rememberUpdatedState(recordsById)
+    val snapshot = library.items
     val canCreate = remember(lookup, origins, matches, preferredId) {
-        preferredId == null && matches.isEmpty() && origins.none { lookup.existingEntry(it) != null }
+        preferredId == null && matches.isEmpty() && origins.none(lookup::mayContain)
     }
-    val installed = remember(records, device) {
-        records.filter { it.isListedGalEdition(device) }.sortedByDescending { it.activityAt(GalRecentScope.ALL) }
-    }
-    // The edition chosen in the library or on this visit owns both the launch and the record.
-    // A package check finishing earlier or a new most-recent edition must never retarget either.
-    val target = if (preferredId != null) installed.firstOrNull { it.id == preferredId }
-        else installed.singleOrNull { library.runningGame(it.id)?.display != null }
-            ?: installed.singleOrNull()?.takeIf { records.size == matches.size }
-    val mode = target?.let { key(it.id) { galEntryMode(it, library, checks) } }
-    val needsChoice = installed.isNotEmpty() && target == null
-    val stored = remember(lookup, game, recordsById, target, preferredId) {
-        when {
-            target != null -> target
-            preferredId != null -> recordsById[preferredId]
-            else -> lookup.entry(game)?.takeIf { recordsById[it.id] == it }
+    // A record with no launch target can still own a score, progress or saves. Never
+    // borrow the installed sibling's progress or silently choose the most recent one.
+    val automatic = remember(records, matches, game, snapshot) {
+        records.singleOrNull()?.takeIf { version ->
+            records.size == matches.size && (game.source.kind != GalSourceKind.METADATA ||
+                game.visibleLibraryMatch(snapshot.orEmpty()) == version)
         }
     }
+    val stored = if (preferred != null) recordsById[preferred.id]?.takeIf(preferred::matches) else automatic
+    val target = stored?.takeIf { it.isListedGalEdition(device) }
+    val mode = target?.let { key(it.id) { galEntryMode(it, library, checks) } }
+    val needsChoice = records.isNotEmpty() && stored == null
     val canWrite = canSave && (stored != null || canCreate)
     val imageOwner = if (needsChoice) null else stored?.takeIf { it in records }
     val images = remember(game, prelinked, imageOwner) {
@@ -277,6 +279,13 @@ internal fun GalOnlinePanel(
         if (record.saving) return
         if (record.changed) leaving = true else onDismiss()
     }
+    LaunchedEffect(active, visitState.requestedTab) {
+        val request = visitState.requestedTab ?: return@LaunchedEffect
+        if (active && ownsWork()) {
+            visitState.requestedTab = null
+            selectTab(request)
+        }
+    }
     val guide = game.takeIf { it.source == GalSource.KUNGAL }
         ?: relatedEditions.firstOrNull { it.source == GalSource.KUNGAL }
     val editionCatalog = rememberGalEditionCatalog(game, active && tab == GalDetailTab.EDITIONS)
@@ -290,12 +299,12 @@ internal fun GalOnlinePanel(
         primary != null -> GalWorkAction.PLAY
         configurable != null -> GalWorkAction.CONFIGURE
         mode != null && mode != GalEntryMode.MISSING -> GalWorkAction.WAIT
-        installed.isNotEmpty() -> GalWorkAction.EDITIONS
+        needsChoice || target != null -> GalWorkAction.EDITIONS
         game.browserPlayable -> GalWorkAction.WEB
         singleFile != null && library.downloads.gameState(singleFile.key) == null -> GalWorkAction.DOWNLOAD
         device != null && (game.source in galReleaseListSources ||
             game.directFiles.any(GalDirectDownload::isUsable) || editionCatalog.remote ||
-            editionCatalog.editions.isNotEmpty() || installed.isNotEmpty()) -> GalWorkAction.EDITIONS
+            editionCatalog.editions.isNotEmpty()) -> GalWorkAction.EDITIONS
         else -> GalWorkAction.SOURCE
     }
     val acceptsDetailInput = active && entity == null && !showProfile
@@ -303,24 +312,24 @@ internal fun GalOnlinePanel(
     // through a launch, an editor or a linked work while its record is being changed.
     fun recordSettled() = !record.saving && !record.changed && !leaving && pendingTab == null
     val canOpenWork = acceptsDetailInput && recordSettled()
-    val showRecord = !needsChoice || editingId != null
+    val showRecord = !needsChoice
     val activity = when {
-        target != null -> galDetailProgress(target)
-        needsChoice -> "已入库 ${installed.size} 个版本 · 请先选择版本"
+        stored != null -> galDetailProgress(stored) ?: "已入库 · 尚无游玩记录"
+        needsChoice -> "库内关联 ${records.size} 个版本 · 请先核对"
         else -> null
     }
-    fun currentVersion(candidate: GalGame): Boolean = ownsWork() && currentActive && !showProfile && recordSettled() &&
-        !candidate.hidden && candidate.sourcesAvailable(currentSources) && latestRecords[candidate.id] == candidate &&
-        library.items?.any { it == candidate } == true
+    fun currentAction(): Boolean = ownsWork() && currentActive && !showProfile && entity == null &&
+        (visitState.details[chosen.stageId] ?: chosen) == game && library.items === snapshot
+    fun currentVersion(candidate: GalGame): Boolean = currentAction() && recordSettled() &&
+        !candidate.hidden && candidate.sourcesAvailable(currentSources) && latestRecords[candidate.id] == candidate
     fun selectVersion(version: GalGame): Boolean {
         if (!currentVersion(version)) return false
-        visitState.selectedBuilds[game.stageId] = version.id
+        record.draft = null
+        visitState.selectedBuilds[game.stageId] = GalVersionSelection(version)
         return true
     }
     fun stillSelected(candidate: GalGame): Boolean {
-        val selectedId = record.draft?.gameId ?: visitState.selectedBuilds[game.stageId]
-            ?: preferredGameId.takeIf { chosen.stageId == initial.stageId }
-        return (selectedId == null || selectedId == candidate.id) && currentVersion(candidate)
+        return selection()?.matches(candidate) != false && currentVersion(candidate)
     }
     fun openProfile() {
         if (acceptsDetailInput && !leaving && pendingTab == null) showProfile = true
@@ -352,12 +361,12 @@ internal fun GalOnlinePanel(
                 val compact = LocalGalCompactDetail.current
                 key(game.stageId, action, target?.id, mode, singleFile?.key) {
                     MotionButton(onClick = activate@{
-                        if (!acceptsDetailInput || showProfile || (visitState.choice ?: initial).stageId != game.stageId ||
+                        if (!acceptsDetailInput || !currentAction() ||
                             !recordSettled() && action != GalWorkAction.EDITIONS) return@activate
                         when (action) {
                             GalWorkAction.WAIT -> Unit
                             GalWorkAction.PLAY -> primary?.takeIf(::stillSelected)?.let(onPlayInstalled)
-                            GalWorkAction.CONFIGURE -> configurable?.takeIf(::stillSelected)?.let(onEdit)
+                            GalWorkAction.CONFIGURE -> configurable?.takeIf { stillSelected(it) && selectVersion(it) }?.let(onEdit)
                             GalWorkAction.WEB, GalWorkAction.SOURCE -> onOpen(game)
                             GalWorkAction.EDITIONS -> openEditions()
                             GalWorkAction.DOWNLOAD -> singleFile?.let { file ->
@@ -375,9 +384,9 @@ internal fun GalOnlinePanel(
                         Spacer(Modifier.width(6.dp))
                         val label = when {
                             action == GalWorkAction.WAIT -> mode?.label ?: action.title
-                            action == GalWorkAction.EDITIONS && needsChoice -> "选择本机版本"
+                            action == GalWorkAction.EDITIONS && needsChoice -> "选择库内版本"
                             action == GalWorkAction.EDITIONS && mode == GalEntryMode.MISSING -> "查看安装"
-                            action == GalWorkAction.EDITIONS && installed.isEmpty() -> "查看版本与资源"
+                            action == GalWorkAction.EDITIONS && records.isEmpty() -> "查看版本与资源"
                             action == GalWorkAction.PLAY && primary != null -> mode?.title(primary) ?: primary.playLabel()
                             else -> action.title
                         }
@@ -391,11 +400,11 @@ internal fun GalOnlinePanel(
                     GalDetailTools(asMenu, canOpenWork, canWrite, needsChoice, ::openProfile,
                         originLabel = if (action == GalWorkAction.WEB || action == GalWorkAction.SOURCE) null
                             else if (game.browserPlayable) "网页版游玩" else "打开${game.source.title}作品页",
-                        onOrigin = { if (recordSettled()) onOpen(game) }, stored = stored != null,
+                        onOrigin = { if (currentAction() && recordSettled()) onOpen(game) }, stored = stored != null,
                         onLibrary = {
-                            if (recordSettled() && ownsWork() && currentActive && canWrite) {
+                            if (recordSettled() && currentAction() && canWrite) {
                                 if (stored == null && canCreate) onSave(game, origins)
-                                else stored?.takeIf(::stillSelected)?.let(onEdit)
+                                else stored?.takeIf { stillSelected(it) && selectVersion(it) }?.let(onEdit)
                             }
                         })
                 }
@@ -406,19 +415,22 @@ internal fun GalOnlinePanel(
                         Text("原先选择的本机版本已不可用，请重新核对游戏库。", style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (stored != null || needsChoice) {
-                        GalEditionSummary(stored.takeIf { showRecord }, mode, installed.size, library, acceptsDetailInput) {
-                            selectTab(GalDetailTab.EDITIONS)
+                        GalEditionSummary(stored, mode, records.size, library, canOpenWork) {
+                            if (stored != null && stillSelected(stored) && selectVersion(stored)) onLocal(stored)
+                            else if (stored == null && currentAction()) selectTab(GalDetailTab.EDITIONS)
                         }
                     }
                     if (canWrite && canCreate && showRecord) {
                         GalEditionActions(library, null, canOpenWork, game, origins) {
-                            ownsWork() && currentActive && recordSettled()
+                            currentAction() && recordSettled()
                         }
                     }
                     if (stored != null && showRecord) {
                         if (stored.id in library.failedPlaytimes)
                             GalLastPlaySummary(stored, library, enabled = canSave && recordSettled())
                         GalLibraryRecordControls(stored, library, record, canSave && acceptsDetailInput) {
+                            if (records.size > 1) MotionTextButton(onClick = { selectTab(GalDetailTab.EDITIONS) },
+                                enabled = canOpenWork) { Text("切换版本 · ${records.size}") }
                             GalEditionActions(library, stored, canWrite && canOpenWork, game, origins, inRow = true) {
                                 stillSelected(stored)
                             }
@@ -449,23 +461,36 @@ internal fun GalOnlinePanel(
                     if (stored != null && showRecord) GalTrackingControls(stored, library, canSave && recordSettled())
                 }
                 GalDetailTab.EDITIONS -> {
-                    if (installed.isNotEmpty()) {
-                        val ordered = remember(installed, target) {
-                            if (target == null || installed.first() == target) installed
-                            else listOf(target) + installed.filterNot { it.id == target.id }
+                    if (records.isNotEmpty()) {
+                        val ordered = remember(records, stored?.id, device) {
+                            records.sortedWith(compareByDescending<GalGame> { it.id == stored?.id }
+                                .thenByDescending { it.isListedGalEdition(device) }
+                                .thenByDescending { it.activityAt(GalRecentScope.ALL) })
                         }
-                        Text("本机已入库 · ${installed.size} 版", style = MaterialTheme.typography.labelLarge,
+                        Text("游戏库 · ${records.size} 版 · 本机入口 ${ordered.count { it.isListedGalEdition(device) }}",
+                            style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         val shown = rememberSaveable(game.stageId) { mutableStateOf(4) }
-                        for (version in ordered.take(shown.value)) key(version.id) {
-                            val entry = if (version.id == target?.id && mode != null) mode else galEntryMode(version, library, checks)
-                            GalEditionOption(version, entry, selected = version.id == target?.id,
-                                canChoose = needsChoice || installed.size > 1, active = canOpenWork, canEdit = canSave,
-                                onSelect = { if (selectVersion(version)) selectTab(GalDetailTab.OVERVIEW) },
-                                onPlay = { if (selectVersion(version)) onPlayInstalled(version) },
-                                onEdit = { if (selectVersion(version)) onEdit(version) })
+                        BoxWithConstraints(Modifier.fillMaxWidth()) {
+                            val split = ordered.size > 1 && maxWidth >= 620.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                            val width = if (split) (maxWidth - 10.dp) / 2 else maxWidth
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                for (version in ordered.take(shown.value)) key(version.id, version.addedAt) {
+                                    val entry = when {
+                                        version == target -> mode
+                                        version.isListedGalEdition(device) -> galEntryMode(version, library, checks)
+                                        else -> null
+                                    }
+                                    GalEditionOption(version, entry, selected = version == stored,
+                                        active = canOpenWork, canEdit = canSave, modifier = Modifier.width(width),
+                                        onSelect = { if (selectVersion(version)) selectTab(GalDetailTab.OVERVIEW) },
+                                        onLocal = { if (selectVersion(version)) onLocal(version) },
+                                        onPlay = { if (selectVersion(version)) onPlayInstalled(version) },
+                                        onEdit = { if (selectVersion(version)) onEdit(version) })
+                                }
+                            }
                         }
-                        GalMoreVersions(shown, ordered.size, "本机版本", canOpenWork)
+                        GalMoreVersions(shown, ordered.size, "库内版本", canOpenWork)
                         Spacer(Modifier.height(6.dp))
                     }
                     val cnGalEditionsLoaded = game.source == GalSource.CNGAL && (detailLoading || editionCatalog.editions.isNotEmpty())
@@ -486,7 +511,7 @@ internal fun GalOnlinePanel(
                                 },
                                 onPlay = { if (selectVersion(it)) onPlayInstalled(it) },
                                 onEdit = { if (selectVersion(it)) onEdit(it) }, onBind = {
-                                    if (canWrite && ownsWork() && currentActive && recordSettled() && !needsChoice &&
+                                    if (canWrite && currentAction() && recordSettled() && !needsChoice &&
                                         (stored?.let(::stillSelected) ?: canCreate)) onBind(game, stored)
                                     else PlatformNotices.show("请先核对本机版本和可见性。")
                                 })
@@ -507,10 +532,10 @@ internal fun GalOnlinePanel(
                 GalDetailTab.PEOPLE -> GalProfilePeople(game)
                 GalDetailTab.GALLERY -> {
                     val needsVersion = needsChoice || (preferredId != null && stored == null)
-                    if (needsChoice || target != null && installed.size > 1) {
+                    if (needsChoice || stored != null && records.size > 1) {
                         MotionTextButton(onClick = { selectTab(GalDetailTab.EDITIONS) }, enabled = acceptsDetailInput) {
-                            Text(if (target == null) "选择要更换图片的本机版本"
-                                else "图片用于 · ${target.libraryBuildLabel() ?: target.title} · 切换版本")
+                            Text(if (stored == null) "选择要更换图片的库内版本"
+                                else "图片用于 · ${stored.libraryBuildLabel() ?: stored.title} · 切换版本")
                         }
                     } else if (needsVersion) {
                         Text("原版本已不可用，请重新打开对应的库记录后更换图片。",
@@ -518,16 +543,16 @@ internal fun GalOnlinePanel(
                     }
                     // Dismiss an open preview if a newly found local install changes its destination.
                     key(stored?.id) {
-                            GalProfileGallery(game, canWrite && canOpenWork && !needsVersion) { image ->
+                        GalProfileGallery(game, canWrite && canOpenWork && !needsVersion) { image ->
                             if (canWrite && canOpenWork && !needsVersion && recordSettled() && !showProfile &&
-                                ownsWork() && currentActive && (stored == null || stillSelected(stored))) {
-                                onArtwork(game, image, stored)
+                                currentAction() && (stored == null || stillSelected(stored))) {
+                                onArtwork(game, image, stored, origins)
                             }
                         }
                     }
                 }
                 GalDetailTab.RELATED -> GalProfileRelations(game, { work ->
-                    if (canOpenWork && recordSettled()) onRelatedWork(work)
+                    if (canOpenWork && currentAction() && recordSettled()) onRelatedWork(work)
                 })
                 GalDetailTab.REVIEWS -> GalWorkReviewSection(game, guide)
                 GalDetailTab.GUIDES -> {
@@ -536,6 +561,11 @@ internal fun GalOnlinePanel(
                 }
                 GalDetailTab.SOURCES -> {
                     GalSourceChoices(anchor, game, prelinked, enabledSources, acceptsDetailInput, visitState) { selected, confirmed ->
+                        if (!currentAction() || !recordSettled() || selected.source !in currentSources) return@GalSourceChoices
+                        if (confirmed && stored != null && stillSelected(stored) && selected.sameGalWork(game) &&
+                            stored in lookup.visibleEditions(listOf(selected))) {
+                            visitState.selectedBuilds[selected.stageId] = GalVersionSelection(stored)
+                        }
                         visitState.choice = selected.takeUnless { it.stageId == anchor.stageId }
                         selectTab(if (confirmed && returnToVersions) GalDetailTab.EDITIONS else GalDetailTab.OVERVIEW)
                     }

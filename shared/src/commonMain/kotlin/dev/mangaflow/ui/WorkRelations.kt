@@ -1,8 +1,11 @@
 package dev.mangaflow.ui
 
 import dev.mangaflow.anime.animeWorkTitlesConflict
+import dev.mangaflow.anime.animeWrittenSeriesName
 import dev.mangaflow.data.Manga
 import dev.mangaflow.galgame.normalizedGalVndbId
+import dev.mangaflow.galgame.GalGame
+import dev.mangaflow.galgame.visibleLibraryMatch
 import dev.mangaflow.platform.normalizeNfkc
 import dev.mangaflow.platform.transliterate
 import kotlinx.coroutines.Dispatchers
@@ -16,7 +19,7 @@ internal data class RelatedWorks(
 )
 
 private const val GROUP_LIMIT = 6
-private const val MEMBER_LIMIT = 8
+private const val MEMBER_LIMIT = 24
 private const val NAME_LIMIT = 320
 
 /** A key is only for removing the exact same catalogue entry. Neither an equal title
@@ -47,7 +50,7 @@ private fun TodayEntry.acceptsOnlineEdition(work: OnlineWork): Boolean {
 }
 
 /** Progress belongs to the exact provider edition, even inside a suggested relation. */
-internal class WorkProgress(entries: List<TodayEntry>) {
+internal class WorkProgress(entries: List<TodayEntry>, games: List<GalGame>, remote: List<OnlineWork>) {
     private val records = buildMap {
         for (entry in entries) {
             if (!entry.eligible || entry.game?.hidden == true) continue
@@ -56,11 +59,20 @@ internal class WorkProgress(entries: List<TodayEntry>) {
         }
     }
 
-    operator fun get(work: OnlineWork): TodayEntry? =
-        records[work.catalogueId()]?.takeIf { it.acceptsOnlineEdition(work) }
+    private val gamesByWork = buildMap {
+        val visible = records.values.mapNotNull { entry -> entry.game?.let { it.id to entry } }.toMap()
+        if (visible.isNotEmpty()) for (row in remote.filterIsInstance<OnlineWork.Game>()) {
+            val match = row.game.visibleLibraryMatch(games) ?: continue
+            val entry = visible[match.id]?.takeIf { it.game == match } ?: continue
+            put(row.key, entry)
+        }
+    }
+
+    operator fun get(work: OnlineWork): TodayEntry? = if (work is OnlineWork.Game) gamesByWork[work.key]
+        else records[work.catalogueId()]?.takeIf { it.acceptsOnlineEdition(work) }
 }
 
-private enum class Evidence { TITLE, ORIGINAL, ALIAS, ORIGINAL_WORK, SERIES }
+private enum class Evidence { TITLE, ORIGINAL, ALIAS, ORIGINAL_WORK, SERIES, SEASON }
 private data class WorkName(val display: String, val evidence: Evidence)
 
 private class WorkMember(val id: CatalogueId, val local: TodayEntry?) {
@@ -92,6 +104,13 @@ private class WorkMember(val id: CatalogueId, val local: TodayEntry?) {
         if (item != null) name(item.title, if (local == null) Evidence.TITLE else Evidence.ALIAS)
         local?.anime?.subject?.let { name(it.originalTitle, Evidence.ORIGINAL) }
         if (item is OnlineWork.Show) name(item.subject.originalTitle, Evidence.ORIGINAL)
+        if (id.kind == TodayKind.ANIME) {
+            // Insert before weak aliases. A base title mentioned by a numbered season
+            // is a series suggestion only, never a match for that edition's progress.
+            names.filter { it.evidence <= Evidence.ORIGINAL }.forEach { primary ->
+                animeWrittenSeriesName(primary.display)?.let { name(it, Evidence.SEASON) }
+            }
+        }
         local?.anime?.let { aliases(it.subject.aliases) }
         local?.anime?.nativeMetadata?.let {
             name(it.title, Evidence.ALIAS)
@@ -191,6 +210,8 @@ private fun relationGroup(key: String, hits: List<NameHit>, query: String): Rela
     val kinds = hits.mapTo(mutableSetOf()) { it.member.id.kind }
     if (kinds.size < 2) return null
     val direct = hits.filter { it.name.evidence <= Evidence.ALIAS }
+    if (hits.any { it.name.evidence == Evidence.SEASON } &&
+        direct.none { it.member.id.kind != TodayKind.ANIME && it.name.evidence <= Evidence.ORIGINAL }) return null
     val named = direct.mapTo(mutableSetOf()) { it.member.id.kind }
     // Two adaptations citing the same label are not evidence for one another. A named
     // work must be present. An alias-only match needs a nontrivial shared name.
@@ -217,6 +238,7 @@ private fun RelationGroup.forDisplay(): RelatedWorks {
         Evidence.ALIAS -> "别名相符"
         Evidence.ORIGINAL_WORK -> "原作标签相符"
         Evidence.SERIES -> "系列名相符"
+        Evidence.SEASON -> "系列名相符，分季保留进度"
     }
     return RelatedWorks(
         key = "works:$key", title = strongest.name.display, reason = "$reason · 可能相关",

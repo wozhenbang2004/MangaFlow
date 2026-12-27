@@ -17,6 +17,8 @@ import dev.mangaflow.anime.ui.AnimePoster
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.galgame.GalCoverImages
+import dev.mangaflow.anime.AnimeWatchProgress
+import dev.mangaflow.novel.NovelCheckpoint
 import dev.mangaflow.galgame.GalCoverPicture
 import dev.mangaflow.galgame.GalCoverState
 import dev.mangaflow.galgame.GalGame
@@ -72,6 +74,8 @@ internal data class TodayEntry(
     val anime: AnimeLibraryEntry? = null,
     val novel: NovelBook? = null,
     val game: GalGame? = null,
+    val animeContinuationId: String? = null,
+    val novelPosition: NovelCheckpoint? = null,
 )
 
 internal data class TodayCatalog(
@@ -219,16 +223,18 @@ internal fun TodayCover(entry: TodayEntry, modifier: Modifier) {
 
 internal fun TodayEntry.open(
     onManga: (Manga, ReadingProgress?) -> Unit,
-    onNovel: (String, Boolean) -> Unit,
-    onAnime: (String, Boolean) -> Unit,
-    onGame: (String) -> Unit,
+    onNovel: (String, Boolean, NovelCheckpoint?) -> Unit,
+    onAnime: (String, Boolean, AnimeWatchProgress?, String?) -> Unit,
+    onGame: (String, Long) -> Unit,
 ) {
     // Workspace handlers resolve the key against the current library at execution.
     if (!eligible) return
     when (kind) {
         TodayKind.MANGA -> manga?.let { onManga(it, chapter.takeIf { resume }) }
-        TodayKind.ANIME -> anime?.let { onAnime(it.subject.id, resume) }
-        TodayKind.NOVEL -> novel?.let { onNovel(it.key.homeResumeKey(), resume) }
-        TodayKind.GAME -> game?.takeUnless { it.hidden }?.let { onGame(it.id) }
+        TodayKind.ANIME -> anime?.let {
+            onAnime(it.subject.id, resume, it.resume.takeIf { resume }, animeContinuationId.takeIf { resume })
+        }
+        TodayKind.NOVEL -> novel?.let { onNovel(it.key.homeResumeKey(), resume, novelPosition.takeIf { resume }) }
+        TodayKind.GAME -> game?.takeUnless { it.hidden }?.let { onGame(it.id, it.addedAt) }
     }
 }

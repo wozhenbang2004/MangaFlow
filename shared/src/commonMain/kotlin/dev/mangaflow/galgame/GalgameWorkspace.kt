@@ -146,12 +146,13 @@ private fun GalEditor.hasChanges(original: GalGame): Boolean =
         cover != original.cover || artwork != original.artwork || synopsis != original.synopsis ||
         bangumiId != original.bangumiId || vndbId != original.vndbId || aliases != original.aliases ||
         game.folderUri != original.folderUri || game.localeLauncherUri != original.localeLauncherUri ||
+        game.onlineSource != original.onlineSource || game.onlinePage != original.onlinePage ||
         game.preferEmbeddedWindow != original.preferEmbeddedWindow || game.catalogReference != original.catalogReference ||
         explicitInspection && identificationChanged(original)
 
 internal data class GalDetailVisit(val game: GalOnlineGame, val openingTab: GalDetailTab, val serial: Int,
     val state: GalWorkVisitState = GalWorkVisitState(), val returnToDownloads: Boolean = false,
-    val preferredGameId: String? = null)
+    val preferredVersion: GalVersionSelection? = null, val fromWorkCentre: Boolean = false)
 
 /** The metadata adapters use the key for state and the page for detail lookups.
  * Refuse a result whose two identities disagree, even when both are well formed. */
@@ -303,6 +304,9 @@ internal fun GalgameWorkspace(
     navigation: GalNavigationState? = null,
     homeOnlineGame: GalOnlineGame? = null,
     homeDownloads: Boolean = false,
+    onNestedContentChange: (Boolean) -> Unit = {},
+    onHomeOpenRejected: () -> Unit = {},
+    homeGameAddedAt: Long? = null,
 ) {
     val rootNavigation = navigation ?: remember(library) { GalNavigationState() }
     val session = remember(rootNavigation, library) {
@@ -396,17 +400,26 @@ internal fun GalgameWorkspace(
         detailHistory.drop(from).forEach { detailUiState.removeState("detail:${it.serial}") }
         detailHistory = detailHistory.take(from)
     }
-    fun openDetail(game: GalOnlineGame, tab: GalDetailTab = GalDetailTab.OVERVIEW, preferredGameId: String? = null) {
+    fun openDetail(game: GalOnlineGame, tab: GalDetailTab = GalDetailTab.OVERVIEW, preferred: GalGame? = null) {
         discardDetails(0)
-        detailHistory = listOf(GalDetailVisit(game, tab, nextDetailSerial++, preferredGameId = preferredGameId))
+        detailHistory = listOf(GalDetailVisit(game, tab, nextDetailSerial++, preferredVersion = preferred?.let(::GalVersionSelection)))
     }
     // The editor can be reached from a related detail or the queue. Opening the local game's
     // editions is a child visit, so closing it restores that route and its source/scroll state.
-    fun openLocalEditions(game: GalOnlineGame, preferredId: String) {
+    fun openLocalEditions(game: GalOnlineGame, preferred: GalGame, tab: GalDetailTab = GalDetailTab.EDITIONS) {
         val fromDownloads = downloadQueueOpen
+        val owner = detailHistory.lastOrNull()
+        val origin = owner?.state?.choice ?: owner?.game
+        if (!fromDownloads && owner != null && origin != null && origin.stageId == game.stageId && origin.pageUrl == game.pageUrl &&
+            !origin.galCatalogIdentityConflict(game) && !owner.state.record.changed && !owner.state.record.saving) {
+            owner.state.record.draft = null
+            owner.state.selectedBuilds[game.stageId] = GalVersionSelection(preferred)
+            owner.state.requestedTab = tab
+            return
+        }
         if (fromDownloads) downloadQueueOpen = false
-        detailHistory = detailHistory + GalDetailVisit(game, GalDetailTab.EDITIONS, nextDetailSerial++,
-            returnToDownloads = fromDownloads, preferredGameId = preferredId)
+        detailHistory = detailHistory + GalDetailVisit(game, tab, nextDetailSerial++,
+            returnToDownloads = fromDownloads, preferredVersion = GalVersionSelection(preferred))
     }
     fun closeDetail(closing: GalDetailVisit) {
         if (detailHistory.lastOrNull() !== closing) return
@@ -482,6 +495,7 @@ internal fun GalgameWorkspace(
     var importIssue by remember(library) { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
     var editor by session.editor
+    var localLaunch by remember(library) { mutableStateOf(false) }
     var launching by remember { mutableStateOf<Pair<String, GalRunner>?>(null) }
     var launchIssue by remember { mutableStateOf<GalLaunchIssue?>(null) }
     var windowsEntryChoice by remember { mutableStateOf<GalWindowsEntryChoice?>(null) }
@@ -591,7 +605,18 @@ internal fun GalgameWorkspace(
     }
     var stageBack by remember { mutableStateOf(false) }
     val allowsRoutes = acceptsStageInput && !stageBack
-    SideEffect { if (active) onBrowseRoutesVisible(allowsRoutes) }
+    // Detail ownership survives its child sheets. A search field, filter or queue can
+    // also intercept Back, but must not claim the work centre's return destination.
+    val launchOverlay = localLaunch && (working || gameSurface != null || website != null ||
+        windowsEntryChoice != null || launchIssue != null || launching != null)
+    val nestedContent = visit != null || launchOverlay || editor?.game?.let { recordsById[it.id]?.addedAt == it.addedAt } == true
+    SideEffect {
+        if (localLaunch && !launchOverlay) localLaunch = false
+        if (active) {
+            onBrowseRoutesVisible(allowsRoutes)
+            onNestedContentChange(nestedContent)
+        }
+    }
     val hasLocalBack = active && (!allowsRoutes || previousViews.isNotEmpty())
     val reportNestedBack by rememberUpdatedState(onNestedBackChange)
     DisposableEffect(hasLocalBack) {
@@ -600,47 +625,55 @@ internal fun GalgameWorkspace(
     }
     BackHandler(acceptsStageInput && !stageBack && previousViews.isNotEmpty(), onBack = ::previousView)
     val consumeHomeGame by rememberUpdatedState(onHomeGameConsumed)
+    val rejectHomeOpen by rememberUpdatedState(onHomeOpenRejected)
 
-    LaunchedEffect(library, homeGameId, homeOnlineGame, homeDownloads, active, stageVisible, working, library.loaded,
+    LaunchedEffect(library, homeGameId, homeGameAddedAt, homeOnlineGame, homeDownloads, active, stageVisible, working, library.loaded,
         touchGalLoaded, touchGalReadFailed, touchGalConfigured, hiddenSources) {
         if (!active || !library.loaded) return@LaunchedEffect
-        if (homeDownloads) {
+        fun reject(message: String) {
+            rejectHomeOpen()
             consumeHomeGame()
+            PlatformNotices.show(message)
+        }
+        if (homeDownloads) {
             if (!downloadQueueOpen) {
                 if (stageVisible && !working) downloadQueueOpen = true
-                else PlatformNotices.show("请先完成当前游戏操作，再打开下载记录。")
+                else return@LaunchedEffect reject("请先完成当前游戏操作，再打开下载记录。")
             }
+            consumeHomeGame()
             return@LaunchedEffect
         }
         if (homeOnlineGame != null) {
-            consumeHomeGame()
             when {
                 working || storageOpen || !canOpenDetail || visit?.state?.record?.saving == true ->
-                    PlatformNotices.show("请先完成当前游戏操作，再重新选择作品。")
+                    return@LaunchedEffect reject("请先完成当前游戏操作，再重新选择作品。")
                 homeOnlineGame.source !in enabledSources || !homeOnlineGame.onlineVisible(library.items, hiddenSources) ->
-                    PlatformNotices.show("游戏或来源已变化，请重新选择作品。")
+                    return@LaunchedEffect reject("游戏或来源已变化，请重新选择作品。")
                 // A previously visited detail can own an unsaved draft. Keep it on Back.
-                selectedOnlineDetail != null -> detailHistory = detailHistory +
-                    GalDetailVisit(homeOnlineGame, GalDetailTab.OVERVIEW, nextDetailSerial++)
-                else -> openDetail(homeOnlineGame)
+                else -> detailHistory = detailHistory + GalDetailVisit(homeOnlineGame, GalDetailTab.OVERVIEW,
+                    nextDetailSerial++, fromWorkCentre = true)
             }
+            consumeHomeGame()
             return@LaunchedEffect
         }
         val id = homeGameId ?: return@LaunchedEffect
         val game = library.items?.firstOrNull { it.id == id }
+        if (homeGameAddedAt != null && game?.addedAt != homeGameAddedAt)
+            return@LaunchedEffect reject("这条游戏记录已变化，请返回作品中心重新选择。")
         val needsAccount = game?.onlineSource == GalSource.TOUCHGAL || game?.catalogReference?.source == GalSource.TOUCHGAL
         if (needsAccount && !touchGalLoaded && !touchGalReadFailed) return@LaunchedEffect
-        // Home opens a library preview; starting the runner is still an explicit stage action.
+        // Open the exact library record. Starting a runner still requires a separate action.
         if (!stageVisible || working) {
-            PlatformNotices.show("请先完成当前游戏操作，再重新选择作品。")
+            return@LaunchedEffect reject("请先完成当前游戏操作，再重新选择作品。")
         } else if (game == null || !game.todayVisible(hiddenSources, touchGalConfigured)) {
-            PlatformNotices.show("游戏或来源已变化，请重新选择作品。")
+            return@LaunchedEffect reject("游戏或来源已变化，请重新选择作品。")
         } else {
             previousViews = arrayListOf()
             viewName = GalView.STAGE.name
             searches.inputs.getValue(GalView.STAGE).dismiss()
             session.filters.getValue(GalView.STAGE).value = GalLibraryFilter()
             librarySelections[GalView.STAGE.name] = id
+            editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null, page = GalEditorPage.OVERVIEW)
         }
         consumeHomeGame()
     }
@@ -1212,10 +1245,9 @@ internal fun GalgameWorkspace(
                     ensureActive()
                     if (!workspaceActive || lifecycle != Lifecycle.State.RESUMED) return@launch
                     val current = library.items.orEmpty().firstOrNull { it.id == game.id } ?: return@launch
-                    if (current.androidPackageName != game.androidPackageName || current.androidSigningKey != game.androidSigningKey ||
-                        current.androidVersionCode != game.androidVersionCode || current.runner != game.runner ||
-                        current.onlineSource != game.onlineSource || current.onlinePage != game.onlinePage) return@launch
-                    if (ready) play(current) else openLocalEditions(online, current.id)
+                    if (!current.sameSaveLink(game) || !current.sourcesAvailable(enabledSources) ||
+                        touchGalSessionChanges.value !== accountRevision) return@launch
+                    if (ready) play(current) else openLocalEditions(online, current)
                 }
             }
             launch && game.hasGalLaunchTarget() -> play(game)
@@ -1223,7 +1255,7 @@ internal fun GalgameWorkspace(
                 notify("此来源暂不可用，请检查来源设置和账号授权。")
             launch && game.browserPlayable -> play(game)
             launch && game.folderUri != null -> editor = GalEditor(game)
-            online != null && (launch || !game.hidden) -> openDetail(online, if (launch) GalDetailTab.EDITIONS else GalDetailTab.OVERVIEW, game.id)
+            online != null && (launch || !game.hidden) -> openDetail(online, if (launch) GalDetailTab.EDITIONS else GalDetailTab.OVERVIEW, game)
             launch && game.onlinePage != null -> searchTitle(game.title)
             else -> editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null,
                 page = if (launch) GalEditorPage.EDIT else GalEditorPage.OVERVIEW)
@@ -1344,7 +1376,12 @@ internal fun GalgameWorkspace(
                 val visible = index.visibleEditions(origins)
                 val known = origins.mapNotNull(index::existingEntry).distinctBy(GalGame::id)
                 val eligible = known.filter { it in visible && it.todayVisible(hiddenSources, touchGalConfigured) }
-                val existing = eligible.firstOrNull { it.favorite } ?: eligible.firstOrNull()
+                if (online != null && visible.size > 1) {
+                    if (!working && ownsRows()) openDetail(online, GalDetailTab.EDITIONS)
+                    notify("请先选择要更改收藏的版本。")
+                    return@save
+                }
+                val existing = eligible.singleOrNull()
                 if (online != null && existing == null && (known.isNotEmpty() || visible.isNotEmpty())) {
                     notify("请先在游戏库中确认作品的版本和可见性。")
                     return@save
@@ -1473,12 +1510,23 @@ internal fun GalgameWorkspace(
 
         visit?.takeIf { session.credentials === accountRevision }?.let { visit ->
             val online = visit.game
-            val catalogOrigins = groupsByOrigin[online.stageId]?.origins.orEmpty()
+            val catalogOrigins = groupsByOrigin[online.stageId]?.origins.orEmpty().let { group ->
+                if (visit.fromWorkCentre) group.filter(online::sameGalWork) else group
+            }
             detailUiState.SaveableStateProvider("detail:${visit.serial}") {
+                val centreGame = visit.state.details[online.stageId] ?: online
+                if (visit.fromWorkCentre && (!online.onlineVisible(library.items, hiddenSources) ||
+                    !centreGame.onlineVisible(library.items, hiddenSources))) {
+                    GalPanel("作品暂不可用", onDismiss = { closeDetail(visit) }) {
+                        Text("游戏或来源已变化，请返回作品中心重新选择。")
+                    }
+                    return@SaveableStateProvider
+                }
                 val tabUiState = rememberSaveableStateHolder()
                 CompositionLocalProvider(websiteOpener) {
                     GalOnlinePanel(online, visit.openingTab, catalogOrigins, enabledSources, library, library.loaded && !library.unreadable,
-                        checks = installationChecks, lookup = lookup, preferredGameId = visit.preferredGameId,
+                        checks = installationChecks, lookup = lookup, preferredVersion = visit.preferredVersion,
+                        ownsVisit = { detailHistory.lastOrNull() === visit && session.credentials === touchGalSessionChanges.value },
                         active = active && !storageOpen && gameSurface == null && editor == null && launchIssue == null && website == null &&
                             !downloadQueueOpen && !runtimePanelOpen && !appPickerOpen && windowsEntryChoice == null && !working,
                         state = tabUiState, visitState = visit.state, modifier = routeArrival,
@@ -1496,11 +1544,21 @@ internal fun GalgameWorkspace(
                             chooseFolder()
                         },
                         onEdit = { game -> editor = GalEditor(game) },
+                        onLocal = { game ->
+                            if (detailHistory.lastOrNull() === visit && editor == null && !working &&
+                                game.todayVisible(hiddenSources, touchGalConfigured) && library.items?.contains(game) == true)
+                                editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null,
+                                    page = GalEditorPage.OVERVIEW)
+                        },
                         onSave = { owner, origins -> scope.launch {
+                            if (detailHistory.lastOrNull() !== visit || !workspaceActive ||
+                                touchGalSessionChanges.value !== accountRevision || library.items !== items) return@launch
                             if (save { library.addOnline(owner, origins = origins) }) notify("已加入游戏库。")
                         } },
-                        onArtwork = { owner, image, edition -> scope.launch {
-                            if (save { library.setOnlineArtwork(owner, image, edition) })
+                        onArtwork = { owner, image, edition, origins -> scope.launch {
+                            if (detailHistory.lastOrNull() !== visit || !workspaceActive ||
+                                touchGalSessionChanges.value !== accountRevision || library.items !== items) return@launch
+                            if (save { library.setOnlineArtwork(owner, image, edition, origins) })
                                 notify(if (image.kind == GalWorkImageKind.COVER) "已设为库封面。" else "已设为库横版图。")
                         } })
                 }
@@ -1705,7 +1763,12 @@ internal fun GalgameWorkspace(
         fun showOverview(game: GalGame) {
             editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null, page = GalEditorPage.OVERVIEW)
         }
-        if (current.page == GalEditorPage.OVERVIEW && storedGame != null) {
+        if (storedGame != null && (storedGame.addedAt != current.original.addedAt ||
+            storedGame.hidden && !current.original.hidden)) {
+            GalPanel("记录已变化", { if (editor?.inputs === current.inputs) editor = null }) {
+                Text("请返回游戏库，重新选择需要查看的记录。")
+            }
+        } else if (current.page == GalEditorPage.OVERVIEW && storedGame != null) {
             val detached = session.detachedRecords[storedGame.id]
             LaunchedEffect(current.inputs, storedGame.id, detached?.saving) {
                 val record = detached ?: return@LaunchedEffect
@@ -1717,24 +1780,40 @@ internal fun GalgameWorkspace(
                 }
             }
             val mode = galEntryMode(storedGame, library, installationChecks)
+            val linked = remember(storedGame, enabledSources) { storedGame.linkedCatalogue(enabledSources) }
+            fun acceptsLocal() = editor?.inputs === current.inputs && workspaceActive && !working &&
+                !current.inputs.record.changed && !current.inputs.record.saving &&
+                library.items?.contains(storedGame) == true && touchGalSessionChanges.value === accountRevision
             CompositionLocalProvider(LocalGalWebsiteOpener provides ::openWebsite) {
                 GalLocalOverview(storedGame, library, mode, working || library.activeSaveGame == storedGame.id,
                     current.inputs.record, current.inputs.locationIssue,
                     onlineEnabled = storedGame.sourcesAvailable(enabledSources),
-                    onDismiss = { editor = null },
-                    onEdit = { editor = GalEditor(storedGame, steamOnly = current.steamOnly, page = GalEditorPage.EDIT_FROM_OVERVIEW) },
-                    onRelocate = {
+                    catalogSource = linked?.source,
+                    onCatalog = {
+                        if (linked != null && acceptsLocal()) {
+                            editor = null
+                            openLocalEditions(linked, storedGame, GalDetailTab.OVERVIEW)
+                        }
+                    },
+                    onDismiss = { if (editor?.inputs === current.inputs) editor = null },
+                    onEdit = { if (acceptsLocal()) editor = GalEditor(storedGame, steamOnly = current.steamOnly, page = GalEditorPage.EDIT_FROM_OVERVIEW) },
+                    onRelocate = relocate@{
+                        if (!acceptsLocal()) return@relocate
                         editor = GalEditor(storedGame, page = GalEditorPage.EDIT_FROM_OVERVIEW)
                         chooseFolder()
                     },
-                    onPlay = {
+                    onPlay = launchLocal@{
+                        if (!acceptsLocal()) return@launchLocal
+                        localLaunch = true
                         editor = null
                         openLocalOrDetail(storedGame, launch = true)
                     },
-                    onFind = {
+                    onFind = editions@{
+                        if (!acceptsLocal() || !storedGame.sourcesAvailable(enabledSources)) return@editions
                         editor = null
-                        val origin = storedGame.storedGalOnlineGame()?.takeIf { it.source in enabledSources }
-                        if (origin != null) openLocalEditions(origin, storedGame.id)
+                        val origin = storedGame.storedGalOnlineGame()?.takeIf { it.source in enabledSources && !storedGame.hasOnlineIdConflict(it) }
+                            ?: linked
+                        if (origin != null) openLocalEditions(origin, storedGame)
                         else searchTitle(storedGame.title)
                     })
             }
@@ -1743,6 +1822,9 @@ internal fun GalgameWorkspace(
                 Text(if (!library.loaded) "正在读取游戏库…" else "暂时无法读取这条游戏记录。")
             }
         } else GalgameEditor(current, storedGame, library, items, working || current.inputs.committing,
+            enabledSources = enabledSources, lookup = lookup,
+            metadataCurrent = { workspaceActive && !working && editor === current && library.items === items &&
+                touchGalSessionChanges.value === accountRevision && !current.inputs.committing },
             metadataLocks = storedGame?.lockedMetadata.orEmpty(),
             onUseExisting = { existing, bind ->
                 if (!working && editor?.inputs === current.inputs && !current.inputs.committing &&
@@ -2057,6 +2139,9 @@ private fun GalgameEditor(
     library: GalGameLibrary,
     records: List<GalGame>,
     busy: Boolean,
+    enabledSources: List<GalSource>,
+    lookup: GalGameLibrary.DiscoveryLookup,
+    metadataCurrent: () -> Boolean,
     onUseExisting: (GalGame, Boolean) -> Unit,
     metadataLocks: Set<GalMetadataField>,
     openWebsite: (String, String) -> Boolean,
@@ -2161,28 +2246,35 @@ private fun GalgameEditor(
         Text("作品资料", style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             draft.game.catalogReference?.let { ref ->
-                MotionTextButton(onClick = { openWebsite(ref.page, ref.source.title) }) { Text("查看${ref.source.title}关联资料") }
+                if (ref.source in enabledSources) MotionTextButton(onClick = { openWebsite(ref.page, ref.source.title) }) {
+                    Text("查看${ref.source.title}关联资料")
+                }
                 MotionTextButton(onClick = { onChange(draft.copy(game = draft.game.copy(catalogReference = null))) }) { Text("取消资料页关联") }
             }
             draft.bangumiId?.let { id ->
-                MotionTextButton(onClick = { openWebsite("https://bgm.tv/subject/$id", "Bangumi") }) { Text("查看 Bangumi 条目") }
+                if (GalSource.BANGUMI in enabledSources) MotionTextButton(onClick = { openWebsite("https://bgm.tv/subject/$id", "Bangumi") }) { Text("查看 Bangumi 条目") }
                 MotionTextButton(onClick = { onChange(draft.copy(bangumiId = null)) }) { Text("解除 Bangumi 关联") }
             }
             draft.vndbId?.let { id ->
-                MotionTextButton(onClick = { openWebsite("https://vndb.org/$id", "VNDB") }) { Text("查看 VNDB 条目") }
+                if (GalSource.VNDB in enabledSources) MotionTextButton(onClick = { openWebsite("https://vndb.org/$id", "VNDB") }) { Text("查看 VNDB 条目") }
                 MotionTextButton(onClick = { onChange(draft.copy(vndbId = null)) }) { Text("解除 VNDB 关联") }
             }
         }
         MangaFormField(draft.synopsis, { onChange(draft.copy(synopsis = it.take(6000))) },
             enabled = !busy, label = { Text("简介") }, maxLines = 4, modifier = Modifier.fillMaxWidth())
         CompositionLocalProvider(LocalGalWebsiteOpener provides openWebsite) {
-            GalMetadataPicker(draft.game.id, draft.title) { match ->
-                val reference = galProviderPage(match.source, match.pageUrl)?.let { GalCatalogReference(match.source, it) }
-                onChange(draft.copy(game = draft.game.copy(catalogReference = reference), title = draft.title.ifBlank { match.title }.take(200),
+            GalMetadataPicker(draft, enabledSources, lookup, { !editConflict && metadataCurrent() }) { match, replace ->
+                val reference = GalCatalogReference(match.source, match.pageUrl)
+                // Preserve download sources. A conflicting metadata-only origin must not
+                // continue to attach this edition to the old work after explicit relinking.
+                val linked = if (replace && draft.game.onlineSource?.kind == GalSourceKind.METADATA)
+                    draft.game.copy(onlineSource = match.source, onlinePage = match.pageUrl) else draft.game
+                onChange(draft.copy(game = linked.copy(catalogReference = reference), title = draft.title.ifBlank { match.title }.take(200),
                     synopsis = if (GalMetadataField.SYNOPSIS in metadataLocks) draft.synopsis else draft.synopsis.ifBlank { match.synopsis }.take(6000),
                     cover = if (GalMetadataField.COVER in metadataLocks) draft.cover else draft.cover ?: match.cover,
                     artwork = if (GalMetadataField.ARTWORK in metadataLocks) draft.artwork else draft.artwork ?: match.artwork,
-                    bangumiId = match.bangumiId ?: draft.bangumiId, vndbId = match.vndbId ?: draft.vndbId,
+                    bangumiId = match.bangumiId ?: draft.bangumiId.takeUnless { replace },
+                    vndbId = match.vndbId ?: draft.vndbId.takeUnless { replace },
                     aliases = normalizedGalAliases(draft.aliases + match.aliases + listOf(match.title).filterNot { it == draft.title })))
             }
             GalPatchControls(draft.title, draft.vndbId, draft.aliases, draft.bangumiId,

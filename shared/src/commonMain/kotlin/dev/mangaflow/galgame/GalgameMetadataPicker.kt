@@ -53,25 +53,37 @@ import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.MotionCheckOption
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.platform.PlatformNotices
 
 @Composable
-internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnlineGame) -> Unit) {
+internal fun GalMetadataPicker(
+    draft: GalEditor, sources: List<GalSource>, lookup: GalGameLibrary.DiscoveryLookup,
+    canApply: () -> Boolean, onSelect: (GalOnlineGame, Boolean) -> Unit,
+) {
+    val gameId = draft.game.id
+    val title = draft.title
+    val providers = remember(sources) { sources.filter { it.kind == GalSourceKind.METADATA } }
+    if (providers.isEmpty()) {
+        Text("请先在来源设置中启用资料来源。", style = MaterialTheme.typography.bodySmall)
+        return
+    }
     val context = LocalMangaContext.current
     val keyboard = LocalSoftwareKeyboardController.current
     val colors = MaterialTheme.colorScheme
     var expanded by remember(gameId) { mutableStateOf(false) }
     var query by remember(gameId) { mutableStateOf(title) }
     var edited by remember(gameId) { mutableStateOf(false) }
-    var source by remember(gameId) { mutableStateOf(GalSource.BANGUMI) }
-    var attempt by remember(gameId) { mutableIntStateOf(0) }
-    var submitted by remember(gameId) { mutableStateOf("") }
+    var source by remember(gameId, providers) { mutableStateOf(GalSource.BANGUMI.takeIf { it in providers } ?: providers.first()) }
+    var attempt by remember(gameId, providers) { mutableIntStateOf(0) }
+    var submitted by remember(gameId, providers) { mutableStateOf("") }
     // Only the latest submitted keyword is retained, and only for this open editor.
-    var results by remember(gameId) { mutableStateOf(emptyMap<GalSource, GalSourceResults>()) }
-    var pending by remember(gameId) { mutableStateOf(false) }
+    var results by remember(gameId, providers) { mutableStateOf(emptyMap<GalSource, GalSourceResults>()) }
+    var pending by remember(gameId, providers) { mutableStateOf(false) }
     fun search(provider: GalSource = source, refresh: Boolean = true) {
+        if (provider !in providers || !canApply()) return
         keyboard?.hide()
         val keyword = query.trim()
         if (submitted != keyword) results = emptyMap()
@@ -82,7 +94,7 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
     }
 
     val applicable = expanded && submitted.isNotBlank() && submitted == query.trim()
-    LaunchedEffect(gameId, applicable, source, attempt, submitted) {
+    LaunchedEffect(gameId, applicable, providers, source, attempt, submitted) {
         if (!applicable || !pending) return@LaunchedEffect
         val request = attempt
         val provider = source
@@ -90,7 +102,9 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
         val response = browseGalSource(context, provider, keyword)
         currentCoroutineContext().ensureActive()
         if (request == attempt && pending && expanded && provider == source && keyword == submitted && keyword == query.trim()) {
-            val visible = if (response.error == null) response
+            val visible = if (response.error == null) response.copy(games = response.games.filter {
+                it.source == provider && it.matchesCatalogPage()
+            })
                 else response.copy(games = results[provider]?.games.orEmpty())
             results = results + (provider to visible)
             pending = false
@@ -108,7 +122,7 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
     if (!expanded) return
     key(gameId) {
         GalChoiceMenu("资料来源 · ${source.title}") {
-            for (provider in GalSource.entries) if (provider.kind == GalSourceKind.METADATA) {
+            for (provider in providers) {
                 add(ActionMenuEntry(provider.title, selected = provider == source) { search(provider, refresh = provider == source) })
             }
         }
@@ -148,19 +162,28 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
         current.games.isEmpty() -> if (current.error == null && !pending)
             Text("没有匹配条目，可改用别名或切换资料来源。", style = MaterialTheme.typography.bodySmall)
         else -> {
-            var choice by remember(gameId, attempt) { mutableStateOf<String?>(null) }
+            var choice by remember(gameId, attempt, current) { mutableStateOf<String?>(null) }
+            val owner = attempt
+            val base = draft.game.copy(vndbId = draft.vndbId, bangumiId = draft.bangumiId)
             var limit by remember(gameId, provider, keyword) { mutableIntStateOf(4) }
             Text("${current.games.size} 个条目 · 选择后核对资料", style = MaterialTheme.typography.labelMedium,
                 color = colors.onSurfaceVariant)
             // This is already inside the editor's scroll column. Only request artwork for revealed rows.
             current.games.take(limit).forEach { candidate ->
-                key(candidate.stageId) {
-                    GalMatchRow(candidate, choice == candidate.stageId, onChoose = {
+                key(candidate.stageId, draft.game.catalogReference, draft.bangumiId, draft.vndbId) {
+                    val chosen = choice == candidate.stageId
+                    val conflict = base.hasOnlineIdConflict(candidate)
+                    val related = remember(chosen, candidate, lookup, sources, gameId) {
+                        if (!chosen) 0 else lookup.visibleEditions(listOf(candidate))
+                            .count { it.id != gameId && it.sourcesAvailable(sources) }
+                    }
+                    GalMatchRow(candidate, chosen, conflict, related, !pending && current.error == null, onChoose = {
                         choice = if (choice == candidate.stageId) null else candidate.stageId
                     }, onApply = {
-                        if (query.trim() != keyword || submitted != keyword || source != provider ||
+                        if (!canApply() || choice != candidate.stageId || pending || attempt != owner || current.error != null ||
+                            query.trim() != keyword || submitted != keyword || source != provider ||
                             results[provider] !== current || !expanded) return@GalMatchRow
-                        onSelect(candidate)
+                        onSelect(candidate, conflict)
                         PlatformNotices.show("已填入作品草稿，保存后生效。")
                         submitted = ""
                         results = emptyMap()
@@ -179,7 +202,10 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GalMatchRow(candidate: GalOnlineGame, chosen: Boolean, onChoose: () -> Unit, onApply: () -> Unit) {
+private fun GalMatchRow(
+    candidate: GalOnlineGame, chosen: Boolean, conflict: Boolean, related: Int, applicable: Boolean,
+    onChoose: () -> Unit, onApply: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(12.dp)
@@ -201,10 +227,18 @@ private fun GalMatchRow(candidate: GalOnlineGame, chosen: Boolean, onChoose: () 
         }
         if (chosen) {
             val origin = galProviderPage(candidate.source, candidate.pageUrl)
+            var replace by remember(candidate, conflict) { mutableStateOf(false) }
+            val links = listOfNotNull(candidate.vndbId?.let { "VNDB $it" }, candidate.bangumiId?.let { "Bangumi $it" })
+            if (links.isNotEmpty()) Text(links.joinToString(" · "), Modifier.padding(horizontal = 10.dp),
+                style = MaterialTheme.typography.labelMedium)
+            if (related > 0) Text("另有 $related 条库记录关联该作品。各版本的时长、收藏和存档仍单独保留。",
+                Modifier.padding(horizontal = 10.dp), style = MaterialTheme.typography.bodySmall)
+            if (conflict) MotionCheckOption("替换冲突的资料关联，清除新条目未提供的旧编号", replace, applicable) { replace = it }
             if (candidate.synopsis.isNotBlank()) Text(candidate.synopsis, Modifier.padding(horizontal = 10.dp),
                 style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
             FlowRow(Modifier.padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                MotionButton(onClick = onApply, enabled = origin != null) { Text("填入草稿") }
+                MotionButton(onClick = { if (applicable && (!conflict || replace)) onApply() },
+                    enabled = applicable && origin != null && (!conflict || replace)) { Text("填入草稿") }
                 if (origin != null) MotionTextButton(onClick = {
                     if (!openWebsite(origin, candidate.title)) PlatformNotices.show("无法打开作品原页。")
                 }) { Text("核对原条目") }

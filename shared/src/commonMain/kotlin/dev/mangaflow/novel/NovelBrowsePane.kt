@@ -817,7 +817,7 @@ internal fun NovelBrowsePane(
                 returnFocus = key
             },
             onSource = { choice -> rememberResult(primary, choice); onOpen(choice, editionGroup) },
-            onResumeEdition = { point -> rememberResult(primary, point.book); resumeFrom.resume(primary.key, point) },
+            onResumeEdition = { point, _ -> rememberResult(primary, point.book); resumeFrom.resume(primary.key, point) },
         )
     }
 }

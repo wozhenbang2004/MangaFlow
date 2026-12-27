@@ -6,6 +6,9 @@ import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.anime.AnimeController
 import dev.mangaflow.anime.canonicalBangumiId
+import dev.mangaflow.anime.canonicalDoubanId
+import dev.mangaflow.anime.AnimeWatchProgress
+import dev.mangaflow.novel.NovelCheckpoint
 import dev.mangaflow.anime.ui.AnimeMiniPlaybackHost
 import dev.mangaflow.anime.ui.AnimeWorkspace
 import androidx.compose.material.icons.outlined.AutoStories
@@ -436,20 +439,26 @@ private val TodayKind.module: ContentModule get() = when (this) {
 /** In-memory, single-use requests. Work IDs never become saved route or query history. */
 private sealed class TodayVisit(val module: ContentModule) {
     class Comic(val book: Manga, val point: ReadingProgress?) : TodayVisit(ContentModule.MANGA)
-    class Novel(val key: String, val resume: Boolean) : TodayVisit(ContentModule.NOVEL)
-    class Anime(val id: String, val resume: Boolean) : TodayVisit(ContentModule.ANIME)
-    class Game(val id: String) : TodayVisit(ContentModule.GALGAME)
+    class Novel(val key: String, val resume: Boolean, val point: NovelCheckpoint?) : TodayVisit(ContentModule.NOVEL)
+    class Anime(val id: String, val resume: Boolean, val point: AnimeWatchProgress?, val nextId: String?) :
+        TodayVisit(ContentModule.ANIME)
+    class Game(val id: String, val addedAt: Long) : TodayVisit(ContentModule.GALGAME)
     class Online(val work: OnlineWork) : TodayVisit(work.kind.module)
     class Downloads(val kind: TodayKind, val gameStorage: Boolean) : TodayVisit(kind.module)
 }
 
+private class WorkVisit(val module: ContentModule, val results: WorkCenterReturn) {
+    var entered = false
+}
+
 // Cross-zone search has a narrower set of public sources than the personal library.
 // A route retains the typed result, never the display label or a title-based lookup.
-private fun OnlineWork.canVisit(model: MangaViewModel, context: PlatformContext): Boolean = when (this) {
+internal fun OnlineWork.canVisit(model: MangaViewModel, context: PlatformContext): Boolean = when (this) {
     is OnlineWork.Comic -> manga.sourceId in onlineComicSources &&
         model.repository.sourceRequestAllowed(manga.sourceId, adult = false) &&
         manga.todayVisible(model.bodySources.entries.value, emptyList())
-    is OnlineWork.Show -> subject.canonicalBangumiId() != null && title.isNotBlank()
+    is OnlineWork.Show -> title.isNotBlank() &&
+        (subject.canonicalBangumiId() != null || subject.canonicalDoubanId() != null)
     is OnlineWork.Book -> model.services.novels.canOpenOnlineBook(book)
     is OnlineWork.Game -> {
         val hidden = preferences(context, "galgame_discovery_v1").getStringSet("hidden", emptySet()).orEmpty()
@@ -1247,6 +1256,8 @@ private fun MangaFlowContent(
     var drawerAction by remember { mutableStateOf<DrawerAction?>(null) }
     var todayOpen by remember(contentProfile, section) { mutableStateOf(false) }
     var todayVisit by remember { mutableStateOf<TodayVisit?>(null) }
+    var workVisit by remember { mutableStateOf<WorkVisit?>(null) }
+    var workResults by remember { mutableStateOf<WorkCenterReturn?>(null) }
     var novelReturnPage by remember { mutableStateOf<RootPage?>(null) }
     fun openContentModule(module: ContentModule) {
         copyExploreOpen = false
@@ -1344,6 +1355,8 @@ private fun MangaFlowContent(
     var animeNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
     var animeNestedContent by remember(section, contentProfile) { mutableStateOf(false) }
     var novelNestedContent by remember(section, contentProfile) { mutableStateOf(false) }
+    var gameWorkOpen by remember(section, contentProfile) { mutableStateOf(false) }
+    var animeWorkOpen by remember(section, contentProfile) { mutableStateOf(false) }
     var novelNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
     var galNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
     var novelBackRequest by remember { mutableIntStateOf(0) }
@@ -1480,6 +1493,10 @@ private fun MangaFlowContent(
             if (action.destination != null || action.profile != null || action.target == DrawerValue.Open || action.openToday) {
                 todayOpen = false
                 todayVisit = null
+                if (action.todayVisit == null) {
+                    workVisit = null
+                    workResults = null
+                }
             }
             val destination = action.destination
             val destinationProfile = action.profile ?: contentProfile
@@ -1941,6 +1958,8 @@ private fun MangaFlowContent(
     val openWorkspaceSearch: () -> Unit = search@{
         if (section == Section.GALGAME && !galNavigation.canSearch) return@search
         todayVisit = null
+        workVisit = null
+        workResults = null
         rootTrail.cancelReplay()
         if (galMode) {
             if (section != Section.GALGAME) changeSection(Section.GALGAME)
@@ -2186,20 +2205,53 @@ private fun MangaFlowContent(
     }
     if (!todayOpen && agendaTicket != 0) SideEffect { agendaTicket = 0 }
     if (todayOpen && !todayAvailable) SideEffect { todayOpen = false }
+    val returningWork = workVisit
+    if (returningWork != null) {
+        val nested = when (returningWork.module) {
+            ContentModule.MANGA -> detail != null || reading != null
+            ContentModule.ANIME -> animeWorkOpen || animeImmersive
+            ContentModule.NOVEL -> novelNestedContent
+            ContentModule.GALGAME -> gameWorkOpen
+            ContentModule.ADULT -> false
+        }
+        val ready = drawerAction == null && !rootHandoff && !drawerVisible && todayVisit == null
+        val blocked = restrictedMode || restoringAnimeVideo || localVideoPath != null || todayOpen
+        LaunchedEffect(returningWork, ready, nested, blocked, rootPage.module, todayAvailable, shellOverlayOpen) {
+            if (blocked || ready && returningWork.module != rootPage.module) {
+                if (workVisit === returningWork) workVisit = null
+            } else if (ready && nested) {
+                returningWork.entered = true
+            } else if (ready && returningWork.entered && todayAvailable && !shellOverlayOpen) {
+                // A committed return to the root must outlive the frame between a reader and its directory.
+                withFrameNanos { }
+                if (workVisit === returningWork && drawerAction == null && todayVisit == null &&
+                    model.detail.value == null && model.reading.value == null) {
+                    workResults = returningWork.results
+                    workVisit = null
+                    todayOpen = true
+                }
+            }
+        }
+    }
     if (todayOpen && todayAvailable) {
         val visit: (TodayVisit) -> Unit = open@{ target ->
             if (!todayOpen) return@open
             todayOpen = false
+            val results = workResults
+            workResults = null
             if (drawerAction != null || restrictedMode || target.module !in zones ||
                 model.detail.value != null || model.reading.value != null) return@open
             if (target is TodayVisit.Online && !target.work.canVisit(model, wallpaperContext)) {
                 PlatformNotices.show("作品或来源已变化，请重新搜索。")
                 return@open
             }
-            if (target is TodayVisit.Game && galLibrary.value.items.orEmpty().none { it.id == target.id && !it.hidden }) {
-                PlatformNotices.show("这款游戏已从列表移除。")
+            if (target is TodayVisit.Game && galLibrary.value.items.orEmpty().none {
+                    it.id == target.id && it.addedAt == target.addedAt && !it.hidden
+                }) {
+                PlatformNotices.show("游戏库记录已变化，请重新选择。")
                 return@open
             }
+            workVisit = results?.takeUnless { target is TodayVisit.Downloads }?.let { WorkVisit(target.module, it) }
             rootTrail.cancelReplay()
             copyExploreOpen = false
             copyExploreReturnManga = null
@@ -2240,7 +2292,7 @@ private fun MangaFlowContent(
                 }
             } else target.module.section
             novelReturnPage = rootPage.takeIf {
-                target is TodayVisit.Novel && target.resume && it.section != Section.NOVEL
+                results == null && target is TodayVisit.Novel && target.resume && it.section != Section.NOVEL
             }
             drawerAction = DrawerAction(DrawerValue.Closed, destination, target.module.profile,
                 animeDestination = AnimeWorkspaceDestination.HOME.takeIf { target.module == ContentModule.ANIME },
@@ -2248,11 +2300,13 @@ private fun MangaFlowContent(
         }
         TodayHub(model, ordinaryFavorites, ordinaryHistory, drawerBackdrop,
             agendaTicket = agendaTicket,
-            onDismiss = { todayOpen = false },
+            returning = workResults,
+            onLeaveWorks = { workResults = it },
+            onDismiss = { todayOpen = false; workResults = null },
             onManga = { book, point -> visit(TodayVisit.Comic(book, point)) },
-            onNovel = { id, resume -> visit(TodayVisit.Novel(id, resume)) },
-            onAnime = { id, resume -> visit(TodayVisit.Anime(id, resume)) },
-            onGame = { id -> visit(TodayVisit.Game(id)) },
+            onNovel = { id, resume, point -> visit(TodayVisit.Novel(id, resume, point)) },
+            onAnime = { id, resume, point, next -> visit(TodayVisit.Anime(id, resume, point, next)) },
+            onGame = { id, addedAt -> visit(TodayVisit.Game(id, addedAt)) },
             onLocal = { kind, gameStorage -> visit(TodayVisit.Downloads(kind, gameStorage)) },
             onOnline = { work -> visit(TodayVisit.Online(work)) })
     }
@@ -2262,16 +2316,28 @@ private fun MangaFlowContent(
     fun finishVisit() {
         if (todayVisit === pendingVisit) todayVisit = null
     }
+    fun rejectWorkVisit() {
+        if (returningWork != null && workVisit === returningWork && pendingVisit?.module == returningWork.module) {
+            workVisit = null
+            if (todayAvailable && !restrictedMode && drawerAction == null && !shellOverlayOpen) {
+                workResults = returningWork.results
+                todayOpen = true
+            }
+        }
+    }
     if (pendingVisit != null) LaunchedEffect(pendingVisit, frame.key, rootHandoff, drawerAction, restoringAnimeVideo) {
         if (rootHandoff || drawerAction != null || todayVisit !== pendingVisit) return@LaunchedEffect
         if (restrictedMode || frame !is Frame.Root || pendingVisit.module != rootPage.module || restoringAnimeVideo ||
             model.detail.value != null || model.reading.value != null) {
+            if (workVisit === returningWork) workVisit = null
             finishVisit()
         } else if (pendingVisit is TodayVisit.Comic) {
+            returningWork?.entered = true
             finishVisit()
             pendingVisit.open(model)
         } else if (pendingVisit is TodayVisit.Online) {
             val work = pendingVisit.work as? OnlineWork.Comic ?: return@LaunchedEffect
+            returningWork?.entered = true
             finishVisit()
             if (work.canVisit(model, wallpaperContext)) model.openMangaDirectory(work.manga)
             else PlatformNotices.show("漫画来源已变化，请重新搜索。")
@@ -3363,9 +3429,12 @@ private fun MangaFlowContent(
                                         onOpenCopyAccount = { changeSection(Section.ACCOUNT) },
                                         active = workspaceInputActive,
                                         homeResumeBookKey = (visit as? TodayVisit.Novel)?.key,
+                                        homeResumePosition = (visit as? TodayVisit.Novel)?.point,
                                         homeOnlineBook = (online as? OnlineWork.Book)?.book,
+                                        homeOnlineEditions = (online as? OnlineWork.Book)?.editions.orEmpty(),
                                         resumeFromHome = (visit as? TodayVisit.Novel)?.resume == true,
                                         onHomeResumeConsumed = { finishVisit() },
+                                        onHomeOpenRejected = { rejectWorkVisit() },
                                         onExitHomeResume = {
                                             val source = novelReturnPage
                                             novelReturnPage = null
@@ -3391,9 +3460,12 @@ private fun MangaFlowContent(
                                     Section.GALGAME -> GalgameWorkspace(
                                         library = galLibrary.value,
                                         homeGameId = (visit as? TodayVisit.Game)?.id,
+                                        homeGameAddedAt = (visit as? TodayVisit.Game)?.addedAt,
                                         homeDownloads = visit is TodayVisit.Downloads,
                                         homeOnlineGame = (online as? OnlineWork.Game)?.game,
                                         onHomeGameConsumed = { finishVisit() },
+                                        onHomeOpenRejected = { rejectWorkVisit() },
+                                        onNestedContentChange = { if (workspaceInputActive) gameWorkOpen = it },
                                         onNavigate = { drawerAction = DrawerAction(DrawerValue.Open) },
                                         navigation = galNavigation, searchRequest = galSearchRequest, active = workspaceInputActive,
                                         modifier = Modifier.fillMaxSize(),
@@ -3412,8 +3484,12 @@ private fun MangaFlowContent(
                                         controller = model.services.anime,
                                         homeResumeId = (visit as? TodayVisit.Anime)?.id,
                                         homeOnlineSubject = (online as? OnlineWork.Show)?.subject,
+                                        homeResumeProgress = (visit as? TodayVisit.Anime)?.point,
+                                        homeContinuationId = (visit as? TodayVisit.Anime)?.nextId,
+                                        returningToWorks = returningWork?.module == ContentModule.ANIME,
                                         resumeFromHome = (visit as? TodayVisit.Anime)?.resume == true,
                                         onHomeResumeConsumed = { finishVisit() },
+                                        onHomeOpenRejected = { rejectWorkVisit() },
                                         backdrop = searchBackdrop, navigation = navigation, active = workspaceInputActive,
                                         navigationVisible = !desktopNavigationVisible,
                                         searchRequest = animeSearchRequest, backRequest = animeBackRequest,
@@ -3431,7 +3507,10 @@ private fun MangaFlowContent(
                                             }
                                         },
                                         onNestedBackChange = { animeNestedBack = it },
-                                        onNestedContentChange = { animeNestedContent = it },
+                                        onNestedContentChange = {
+                                            animeNestedContent = it
+                                            if (workspaceInputActive) animeWorkOpen = it
+                                        },
                                         onPlaybackVisibility = { animeImmersive = it },
                                         onFullscreenOrientationChange = { animeFullscreen = it },
                                         onOpenMangaDownloads = {

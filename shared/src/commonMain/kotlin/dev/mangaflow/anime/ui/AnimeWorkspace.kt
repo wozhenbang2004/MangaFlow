@@ -187,6 +187,13 @@ private sealed interface AnimeRecentChoice {
     data object FullHistory : AnimeRecentChoice
 }
 
+/** The live player may checkpoint during the closing animation. Keep the selected edition. */
+private fun AnimeWatchProgress.sameHomeEdition(subjectId: String, shown: AnimeWatchProgress): Boolean =
+    belongsToWatchHistory(subjectId) && shown.belongsToWatchHistory(subjectId) &&
+        episodeId == shown.episodeId && sourceId == shown.sourceId && assetId == shown.assetId &&
+        localDownloadId == shown.localDownloadId && resumeLineKey == shown.resumeLineKey &&
+        completed == shown.completed && updatedAt >= shown.updatedAt
+
 /** The root owns one controller/player. Pane identity never follows the player's ticking position. */
 @Composable
 internal fun AnimeWorkspace(
@@ -212,6 +219,10 @@ internal fun AnimeWorkspace(
     onNestedContentChange: (Boolean) -> Unit = {},
     resumeFromHome: Boolean = true,
     homeOnlineSubject: AnimeSubject? = null,
+    homeResumeProgress: AnimeWatchProgress? = null,
+    homeContinuationId: String? = null,
+    onHomeOpenRejected: () -> Unit = {},
+    returningToWorks: Boolean = false,
 ) {
     // Keep a running document scan mounted across search -> detail -> playback.
     // The catalog composes no WebView until the index actually requests a read.
@@ -227,7 +238,7 @@ internal fun AnimeWorkspace(
             searchRequest, backRequest, browseRequest, onBrowseRequestConsumed, onPlaybackVisibility,
             requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange,
             homeResumeId, onHomeResumeConsumed, onFullscreenOrientationChange, onNestedContentChange,
-            resumeFromHome, homeOnlineSubject)
+            resumeFromHome, homeOnlineSubject, homeResumeProgress, homeContinuationId, onHomeOpenRejected, returningToWorks)
     }
 }
 
@@ -256,6 +267,10 @@ private fun AnimeWorkspaceContent(
     onNestedContentChange: (Boolean) -> Unit = {},
     resumeFromHome: Boolean = true,
     homeOnlineSubject: AnimeSubject? = null,
+    homeResumeProgress: AnimeWatchProgress? = null,
+    homeContinuationId: String? = null,
+    onHomeOpenRejected: () -> Unit = {},
+    returningToWorks: Boolean = false,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val desktopSectionNavigation = platformKind == PlatformKind.DESKTOP && !navigationVisible
@@ -306,7 +321,7 @@ private fun AnimeWorkspaceContent(
     }
     val directoryDetailOpen = directoryOpen && sourceBrowseState.selectedTitle != null
     val detailState = rememberSaveableStateHolder()
-    val detailHistory = remember(controller) { mutableStateListOf<AnimeDetailVisit>() }
+    val detailHistory = remember(controller, state.libraryRestoreEpoch) { mutableStateListOf<AnimeDetailVisit>() }
     val recentDetailIds = rememberSaveable { arrayListOf<String>() }
     LaunchedEffect(state.detail?.subject?.id, detailHistory.size) {
         val currentId = state.detail?.subject?.id
@@ -749,12 +764,17 @@ private fun AnimeWorkspaceContent(
         openingSubject = subject
         controller.open(subject)
     }
-    fun openRelated(subject: AnimeSubject) {
+    fun openRelated(subject: AnimeSubject, checkpoint: AnimeWatchProgress?) {
         val latest = controller.state.value
         val current = latest.detail ?: return
-        if (current.subject.id == subject.id) return
+        if (!active || current.subject.id == subject.id || latest.related.items.none { it.subject == subject }) return
         detailHistory += AnimeDetailVisit(current, latest.related, latest.groupSourceCandidates, latest.detailScores)
-        open(subject)
+        if (checkpoint == null) open(subject) else {
+            pendingAssociation = null
+            beginDetailNavigation(subjectId = subject.id)
+            openingSubject = subject
+            controller.resumeEpisode(subject.id, checkpoint.episodeId)
+        }
     }
     fun openSourceRelated(request: AnimeRelatedSourceRequest, title: AnimeSourceTitle) {
         if (!active || !controller.canOpenDetailSourceRelated(request, title)) return
@@ -769,6 +789,10 @@ private fun AnimeWorkspaceContent(
     }
     fun returnFromDetail() {
         pendingAssociation = null
+        // A cancelled offline open can leave its parent visible. Never push that same page back onto itself.
+        while (detailHistory.lastOrNull()?.let {
+                it.tagQuery == null && it.detail.subject.id == controller.state.value.detail?.subject?.id
+            } == true) detailHistory.removeAt(detailHistory.lastIndex)
         if (detailHistory.isNotEmpty()) {
             val previous = detailHistory.removeAt(detailHistory.lastIndex)
             openingSubject = previous.detail.subject
@@ -818,6 +842,8 @@ private fun AnimeWorkspaceContent(
         browseCandidate = null
         beginDetailNavigation()
         openingSubject = entry.subject
+        if (controller.restoreCompactCheckpoint(entry.subject.id, progress)) return
+        if (progress.localDownloadId == null) controller.restoreFullPlayback()
         controller.resumeEpisode(entry.subject.id, progress.episodeId)
     }
     fun performWorkAction(subject: AnimeSubject, action: AnimeWorkAction) {
@@ -1213,7 +1239,20 @@ private fun AnimeWorkspaceContent(
         searchRequest == consumedSearchRequest && backRequest == consumedBackRequest
     val homeContext = LocalMangaContext.current
     val consumeHomeResume by rememberUpdatedState(onHomeResumeConsumed)
-    LaunchedEffect(controller, homeContext, navigationRequest, homeResumeId, homeOnlineSubject, homeResumeReady, resumeFromHome) {
+    val rejectHomeOpen by rememberUpdatedState(onHomeOpenRejected)
+    // A minimized player keeps its old view while a selected download acquires its lease.
+    // If that fails without opening a page, retire only the matching work-centre return.
+    var pendingCompactOpen by remember(controller, navigationRequest) { mutableStateOf<(() -> Unit)?>(null) }
+    LaunchedEffect(pendingCompactOpen, active, returningToWorks, route.depth, state.resolving) {
+        val reject = pendingCompactOpen ?: return@LaunchedEffect
+        if (active && returningToWorks && route.depth == 0) {
+            if (controller.state.value.resolving) return@LaunchedEffect
+            if (controller.playbackPresentation.value != AnimePlaybackPresentation.FULL) reject()
+        }
+        pendingCompactOpen = null
+    }
+    LaunchedEffect(controller, homeContext, navigationRequest, homeResumeId, homeOnlineSubject, homeResumeReady,
+        resumeFromHome, homeResumeProgress, homeContinuationId) {
         if (homeOnlineSubject == null && homeResumeId == null) return@LaunchedEffect
         if (!homeResumeReady || handledHomeResumeRequest == navigationRequest) return@LaunchedEffect
         handledHomeResumeRequest = navigationRequest
@@ -1223,14 +1262,22 @@ private fun AnimeWorkspaceContent(
         val compact = controller.playbackPresentation.value != AnimePlaybackPresentation.FULL
         if (!compact && (live.detail != null || live.detailLoading || live.detailError != null || live.resolving ||
             live.playbackTarget != null || phase != AnimePlayerPhase.IDLE && phase != AnimePlayerPhase.RELEASED)) {
+            rejectHomeOpen()
             PlatformNotices.show("当前播放状态已变化，请重新选择作品。")
             return@LaunchedEffect
         }
         if (homeOnlineSubject != null) {
-            // A catalogue visit opens just that Bangumi subject, even if there is an
-            // existing checkpoint or a minimized player for the same work.
-            if (homeOnlineSubject.canonicalBangumiId() != null) open(homeOnlineSubject)
-            else PlatformNotices.show("番剧条目已变化，请重新搜索。")
+            // A catalogue visit opens the exact provider edition. Only the separate
+            // local resume action is allowed to start or restore playback.
+            if ((homeOnlineSubject.canonicalBangumiId() != null || homeOnlineSubject.canonicalDoubanId() != null) &&
+                (homeOnlineSubject.title.isNotBlank() || homeOnlineSubject.originalTitle.isNotBlank())) {
+                // A new visit should not reopen a former episode query, comment tab or series filter.
+                detailState.removeState("detail:${homeOnlineSubject.id}")
+                open(homeOnlineSubject)
+            } else {
+                rejectHomeOpen()
+                PlatformNotices.show("番剧条目已变化，请重新搜索。")
+            }
             return@LaunchedEffect
         }
         val subjectId = homeResumeId ?: return@LaunchedEffect
@@ -1242,25 +1289,43 @@ private fun AnimeWorkspaceContent(
         }
         val entry = target?.anime
         if (target == null || entry == null || resumeFromHome && !target.resume) {
-            selectLibrary(history = resumeFromHome)
-            PlatformNotices.show(if (resumeFromHome) "上次观看记录暂不可用，已打开观看历史。" else "作品或片源已变化，请重新选择。")
+            rejectHomeOpen()
+            if (!returningToWorks) selectLibrary(history = resumeFromHome)
+            PlatformNotices.show(if (resumeFromHome && !returningToWorks) "上次观看记录暂不可用，已打开观看历史。"
+                else "作品、记录或片源已变化，请重新选择。")
             return@LaunchedEffect
         }
-        if (resumeFromHome && compact && live.detail?.subject?.id == subjectId &&
-            phase != AnimePlayerPhase.IDLE && phase != AnimePlayerPhase.RELEASED) {
-            controller.restoreFullPlayback()
+        if (!resumeFromHome) {
+            detailState.removeState("detail:$subjectId")
+            open(entry.subject)
             return@LaunchedEffect
         }
         val progress = entry.resume
-        when {
-            !resumeFromHome -> open(entry.subject)
-            progress != null && (!progress.completed ||
-                controller.continuationTarget(subjectId, progress)?.followsCompleted == true) -> resume(entry)
-            else -> {
-                selectLibrary(history = true)
-                PlatformNotices.show("续播剧集已变化，请重新选择。")
-            }
+        if (progress == null || homeResumeProgress == null || !progress.sameHomeEdition(subjectId, homeResumeProgress) ||
+            !controller.historyChoiceCurrent(subjectId, progress, state.libraryRestoreEpoch, latest = true) ||
+            !controller.historyChoiceCurrent(subjectId, progress, state.libraryRestoreEpoch) ||
+            target.animeContinuationId != homeContinuationId || progress.completed && (homeContinuationId == null ||
+                controller.continuationTarget(subjectId, progress)?.takeIf { it.followsCompleted }?.episode?.id != homeContinuationId)) {
+            rejectHomeOpen()
+            if (!returningToWorks) selectLibrary(history = true)
+            PlatformNotices.show("续播剧集或版本已变化，请重新选择。")
+            return@LaunchedEffect
         }
+        if (compact && live.detail?.subject?.id == subjectId) {
+            if (controller.restoreCompactCheckpoint(subjectId, progress)) return@LaunchedEffect
+            if (!progress.completed || live.resolving || live.pendingPlayback != null || live.playbackTarget != null) {
+                rejectHomeOpen()
+                if (!returningToWorks) homeHistoryId = subjectId
+                PlatformNotices.show("小窗播放与续播记录不一致，请核对剧集和版本。")
+                return@LaunchedEffect
+            }
+            if (progress.localDownloadId == null) controller.restoreFullPlayback()
+        }
+        resume(entry)
+        val opened = controller.state.value
+        if (returningToWorks && compact && controller.playbackPresentation.value != AnimePlaybackPresentation.FULL) {
+            if (opened.resolving) pendingCompactOpen = rejectHomeOpen else rejectHomeOpen()
+        } else if (opened.detail == null && !opened.resolving && opened.playbackTarget == null) rejectHomeOpen()
     }
 
     LaunchedEffect(backRequest, active) {
@@ -1347,6 +1412,7 @@ private fun AnimeWorkspaceContent(
                                 shown.relatedDepth > 0 && detailHistory.lastOrNull()?.tagQuery != null -> "返回标签结果"
                                 shown.relatedDepth > 0 -> "返回上一部番剧"
                                 returnToSearch -> "返回搜索结果"
+                                returningToWorks && shown.depth == 1 -> "返回作品中心"
                                 else -> "返回${baseDestination.label}"
                             }
                             AnimeWorkspaceHeader(root = root, title = title, backdrop = backdrop,

@@ -162,20 +162,20 @@ internal fun NovelBookCard(
             if (point != null || action != null || !note.isNullOrBlank()) key(point?.location, action?.label) {
                 val directResume = point?.takeUnless { (error || chooseBeforeResume) && action != null }
                 val primary = when {
-                    directResume != null -> listOfNotNull("续读", resumeSource ?: directResume.chapter.title.takeIf { note != null })
-                        .joinToString(" · ")
+                    directResume != null -> "续读 · " + (resumeSource ?: directResume.paragraphPosition())
                     else -> action?.label
                 }
                 val detail = when {
                     chooseBeforeResume -> resumeSource
-                    point != null && (note == null || resumeSource != null) ->
-                        point.chapter.title.ifBlank { "章内位置 ${point.blockIndex + 1L}" }
+                    directResume != null && resumeSource != null -> directResume.chapterPosition()
+                    directResume != null -> listOfNotNull(note, directResume.chapter.title.takeIf(String::isNotBlank))
+                        .joinToString(" · ")
                     else -> note
                 }
                 val direct = when {
                     !active -> Modifier
                     directResume != null -> Modifier.novelAction("继续阅读${directResume.book.title}，" +
-                        novelChapterLocation(directResume.chapter, directResume.blockIndex)) { onResume(directResume) }
+                        directResume.chapterPosition()) { onResume(directResume) }
                     action != null && action.enabled -> Modifier.novelAction(action.label, action.onClick)
                     else -> Modifier
                 }
@@ -191,7 +191,8 @@ internal fun NovelBookCard(
                     }
                     if (!detail.isNullOrBlank()) Text(searchMatchText(detail, highlight, colors.primary),
                         color = ink, style = MaterialTheme.typography.labelMedium,
-                        maxLines = if (primary == null) 2 else 1, overflow = TextOverflow.Ellipsis)
+                        maxLines = if (primary == null || directResume != null && note != null) 2 else 1,
+                        overflow = TextOverflow.Ellipsis)
                 }
             }
         }

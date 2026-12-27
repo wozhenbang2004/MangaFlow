@@ -208,8 +208,8 @@ internal fun Modifier.novelAction(label: String, onClick: () -> Unit): Modifier 
 internal fun NovelBook.searchFields(source: String, chapter: NovelChapter? = null): String =
     listOfNotNull(title, author, source, chapter?.title).joinToString("\n")
 
-internal fun novelChapterLocation(chapter: NovelChapter, blockIndex: Int): String =
-    if (blockIndex < 0) chapter.title else chapter.title + " · 章内位置 " + (blockIndex + 1L)
+internal fun NovelCheckpoint.chapterPosition(): String =
+    if (chapter.title.isBlank()) paragraphPosition() else chapter.title + " · " + paragraphPosition()
 
 @Composable
 internal fun NovelNoMatches(onClear: () -> Unit) {

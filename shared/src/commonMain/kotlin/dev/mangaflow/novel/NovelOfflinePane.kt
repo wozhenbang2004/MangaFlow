@@ -616,7 +616,7 @@ private fun OfflineWorkHeader(
                     overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
                 Text(work.summary, style = MaterialTheme.typography.labelMedium,
                     color = if (work.failures + work.damaged > 0) colors.error else colors.primary)
-                if (point != null) Text("离线续读 · " + novelChapterLocation(point.chapter, point.blockIndex),
+                if (point != null) Text("离线续读 · " + point.chapterPosition(),
                     style = MaterialTheme.typography.bodySmall, maxLines = 2,
                     overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
             }

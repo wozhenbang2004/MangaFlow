@@ -64,7 +64,7 @@ internal fun GalOnlineGame.galCatalogIdentityConflict(other: GalOnlineGame): Boo
 }
 
 internal fun GalOnlineGame.sameGalWork(other: GalOnlineGame): Boolean {
-    if (stageId == other.stageId) return true
+    if (stageId == other.stageId) return pageUrl == other.pageUrl && !galCatalogIdentityConflict(other)
     val vndb = normalizedGalVndbId(vndbId)
     return !galCatalogIdentityConflict(other) &&
         ((vndb != null && vndb == normalizedGalVndbId(other.vndbId)) || (bangumiId != null && bangumiId == other.bangumiId))
