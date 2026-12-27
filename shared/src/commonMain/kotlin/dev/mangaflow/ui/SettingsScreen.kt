@@ -492,7 +492,7 @@ fun SettingsScreen(
             }
             ApplicationOperationKind.WEBDAV_READ -> operations.result<InspectedReadingBackup?>(operation.id)?.let { result ->
                 result.await()?.let { inspected ->
-                    val pending = PendingLibraryRestore(inspected.payload, inspected.info, remote = true)
+                    val pending = PendingLibraryRestore(inspected.payload, inspected.info, requireNotNull(inspected.webDavRevision))
                     if (showWebDav || webDavPresent) { pendingWebDavRestore = pending; showWebDav = false }
                     else pendingRestore = pending
                     deliver(BackupNotice("已读取远端备份"))
@@ -1082,7 +1082,11 @@ fun SettingsScreen(
                 backupBusy != null || selectedParts.isEmpty() ||
                 (!allProfilesConfirmed && selectedParts.any { it.includesAllProfiles }))
                 return@BackupRestoreDialog
-            val handle = operations.restoreReadingBackup(libraryStore, snapshot, allProfilesConfirmed)
+            if (pending.remote && pending.webDavRevision != webDavStore.connectionRevision.value) {
+                backupNotice = BackupNotice("WebDAV 连接已变化，请关闭预览后重新读取。", PreferenceNoticeKind.ERROR)
+                return@BackupRestoreDialog
+            }
+            val handle = operations.restoreReadingBackup(libraryStore, snapshot, allProfilesConfirmed, pending.webDavRevision)
             if (handle.accepted) {
                 backupNotice = null
                 webDavNotice = null
@@ -1210,8 +1214,10 @@ private fun MobileSettingsSearch(
 private class PendingLibraryRestore(
     val payload: String,
     val info: LibraryBackupInfo,
-    val remote: Boolean = false,
-)
+    val webDavRevision: Long? = null,
+) {
+    val remote get() = webDavRevision != null
+}
 
 private data class BackupNotice(
     val message: String,

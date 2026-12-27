@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.anime.AnimeDetail
 import dev.mangaflow.anime.cloud.*
+import dev.mangaflow.ui.RecoveryHint
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionOutlinedButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -44,11 +45,19 @@ internal class DriveFolder(val account: CloudAccount, val path: String, val pare
 
     fun failed(failure: Exception) {
         val requiresAuthorization = failure is DriveAuthRequired
+        val issue = DriveFolderIssue(failure.driveMessage(), requiresAuthorization)
         if (requiresAuthorization) {
-            contents = null
-            selected = null
+            // Back and path navigation must not reveal an ancestor's private cached
+            // rows once this account has explicitly rejected the credential.
+            for (folder in generateSequence(this) { it.parent }.takeWhile { it.account == account }) {
+                folder.contents = null
+                folder.selected = null
+                folder.filters.clearPrivateState()
+                folder.refresh = false
+                folder.error = issue
+            }
         }
-        error = DriveFolderIssue(failure.driveMessage(), requiresAuthorization)
+        error = issue
     }
 
     fun back(): DriveFolder? = when {
@@ -184,8 +193,19 @@ private fun ColumnScope.DriveFolderContents(
         val name = if (item.parent == null) account.label else item.path.substringAfterLast('/')
         name to { if (allowed() && !busy) navigate(item) }
     }
-    DriveBrowserTools(folder.filters, trail, browserTypes, active && !busy, busy || loading, ::refresh)
+    if (folder.error?.requiresAuthorization != true)
+        DriveBrowserTools(folder.filters, trail, browserTypes, active && !busy, busy || loading, ::refresh)
     val usable = active && !busy && !loading
+    // An error inserted above the first row would be invisible halfway down a
+    // retained directory. Keep its retry beside the tools without moving the list.
+    if (listing != null) folder.error?.let { issue ->
+        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text(issue.message + " · 已保留上次目录", Modifier.weight(1f)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            MotionTextButton(::refresh, enabled = usable) { Text("刷新") }
+        }
+    }
     // Do not attach a one-row placeholder to a remembered list state.
     // That would clamp the return position before filtering completes.
     if (listing != null && rows == null) {
@@ -193,9 +213,9 @@ private fun ColumnScope.DriveFolderContents(
         return
     }
     AnimeScrollableList(Modifier.weight(1f), state = folder.filters.scroll, contentPadding = PaddingValues(bottom = 16.dp)) {
-        folder.error?.let { problem ->
+        if (listing == null) folder.error?.let { problem ->
             item("error") {
-                Text(problem.message + if (listing != null) " · 已保留上次目录" else "",
+                Text(problem.message,
                     Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 if (problem.requiresAuthorization) {
@@ -203,7 +223,10 @@ private fun ColumnScope.DriveFolderContents(
                         if (allowed() && !busy && !folder.refresh && folder.error === problem && folder.selected == null)
                             onAccountSettings()
                     }, enabled = usable) { Text("返回账号设置") }
-                } else MotionTextButton(::refresh, enabled = usable) { Text("重试") }
+                } else {
+                    RecoveryHint(active = active)
+                    MotionTextButton(::refresh, enabled = usable) { Text("重试") }
+                }
             }
         }
         if (listing != null) {
@@ -228,6 +251,12 @@ private fun ColumnScope.DriveFolderContents(
             if (rows?.isEmpty() == true) item("empty") {
                 AnimeQuietLabel(if (listing.files.isEmpty()) "目录为空" else "没有匹配项，可切换类型或清除筛选",
                     Modifier.padding(vertical = 12.dp))
+                if (listing.files.isNotEmpty()) MotionTextButton({
+                    if (allowed() && folder.contents === listing) {
+                        folder.filters.clearSearch()
+                        folder.filters.change(type = DriveFileType.ALL)
+                    }
+                }, enabled = usable && folder.filters.ready) { Text("清除筛选") }
             }
             items(rows.orEmpty(), key = { "file-" + it.item.key }) { entry ->
                 val file = entry.item
@@ -237,19 +266,29 @@ private fun ColumnScope.DriveFolderContents(
                     DriveFileType.SUBTITLE -> Icons.Outlined.Subtitles
                     else -> Icons.Outlined.Description
                 }
-                AnimePaneChoice(entry.name, false, {
+                val previous = folder.filters.lastOpenedKey == file.key
+                AnimePaneChoice(entry.name, previous, {
                     if (allowed() && !busy && !loading && folder.contents === listing && folder.filters.ready) {
-                        if (file.directory) navigate(DriveFolder(account, file.path, folder))
+                        if (file.directory) {
+                            folder.filters.lastOpenedKey = file.key
+                            navigate(DriveFolder(account, file.path, folder))
+                        }
                         else if (detail != null && file.isVideo) submit {
                             val asset = withContext(Dispatchers.Default) {
                                 val files = listing.files.filter { it.isSubtitle || it == file }
                                 DriveMatching(detail).match(files, emptySet()) { true }.singleOrNull()
                             }
-                            if (asset != null && allowed() && folder.contents === listing) onVideo(asset)
-                            else if (allowed()) folder.error = DriveFolderIssue("文件已变化，请刷新目录")
-                        } else folder.selected = file
+                            if (asset != null && allowed() && folder.contents === listing) {
+                                folder.filters.lastOpenedKey = file.key
+                                onVideo(asset)
+                            } else if (allowed()) folder.error = DriveFolderIssue("文件已变化，请刷新目录")
+                        } else {
+                            folder.filters.lastOpenedKey = file.key
+                            folder.selected = file
+                        }
                     }
-                }, icon = icon, detail = if (file.directory) null else listOfNotNull(
+                }, icon = icon, detail = if (file.directory) "上次打开".takeIf { previous } else listOfNotNull(
+                    "上次打开".takeIf { previous },
                     file.name.substringAfterLast('.', "").uppercase().takeIf { it.length in 1..10 },
                     entry.size?.takeIf { it >= 0L }?.let(::animeBytes),
                 ).joinToString(" · ").ifBlank { entry.type.label }, enabled = usable && folder.filters.ready,

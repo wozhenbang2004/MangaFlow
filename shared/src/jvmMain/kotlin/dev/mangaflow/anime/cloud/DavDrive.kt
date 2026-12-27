@@ -1,6 +1,8 @@
 package dev.mangaflow.anime.cloud
 
 import dev.mangaflow.anime.sources.animeMediaUrl
+import dev.mangaflow.net.DownloadRouteSnapshot
+import dev.mangaflow.platform.storage.StorageFile
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRoutingStore
@@ -40,7 +42,7 @@ internal class DavDrive(
     override val capabilities: Set<CloudCapability>,
     private val checkActive: () -> Unit = {},
     private val authorization: () -> String?,
-) : CloudCopyProvider, CloudStreamImportProvider {
+) : CloudCopyProvider, CloudStreamImportProvider, DriveBookProvider {
     private val endpoint = account.endpoint.toHttpUrl()
 
     private fun address(path: String, folder: Boolean): HttpUrl {
@@ -101,6 +103,25 @@ internal class DavDrive(
         val listing = inspect(address(folder, true), folder, includeChildren = true)
         check(listing.item.directory) { "请选择网盘目录。" }
         listing.children
+    }
+
+    override fun currentRegistration(): Boolean = try {
+        checkActive()
+        true
+    } catch (_: DriveAuthRequired) { false }
+
+    override suspend fun readBook(file: CloudFile, route: DownloadRouteSnapshot, target: StorageFile) {
+        checkActive()
+        checkFile(file)
+        val origin = address(file.path, false)
+        val request = DavRequest(account.id, endpoint, authorization(), NetworkClient(
+            route = route, acceptCompression = false, publicMediaOnly = true,
+        ))
+        try {
+            request.transferBook(origin, file, target, checkActive)
+        } finally {
+            request.close()
+        }
     }
 
     override suspend fun subtitle(file: CloudFile): MediaAccessSession = withContext(Dispatchers.IO) {
@@ -189,12 +210,16 @@ internal class DavRequest(
         } catch (cancel: CancellationException) { throw cancel }
         catch (route: DownloadRouteException) { throw route }
         catch (_: Exception) { error("网盘连接失败，请检查网络、HTTPS 证书和地址。") }
+        checkBackoff(response)
+        return response
+    }
+
+    internal fun checkBackoff(response: NetworkResponse) {
         if (response.code == 429 || response.code == 503) {
             val wait = (retryAfterMillis(response.header("Retry-After")) ?: 60_000L).coerceIn(1_000L, 86_400_000L)
             backoff.merge(endpoint.host, monotonicTimeMillis() + wait) { old, next -> maxOf(old, next) }
             fail(response.code)
         }
-        return response
     }
 
     suspend fun inspect(url: HttpUrl, path: String, includeChildren: Boolean = false): DavListing =

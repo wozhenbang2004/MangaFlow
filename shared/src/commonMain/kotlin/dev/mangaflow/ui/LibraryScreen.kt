@@ -31,8 +31,6 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
@@ -151,8 +149,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabContent
 import dev.mangaflow.ui.motion.MotionSwap
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.rememberFeelFeedback
@@ -724,7 +720,7 @@ fun LibraryScreen(
     val historyInset = 16.dp + ((maxWidth - if (desktop) 1040.dp else MangaLayout.ListWidth) / 2f).coerceAtLeast(0.dp)
     // A resize must not attach the sheet's chapter list state to a second viewport underneath it.
     val pinHistoryFilters = historyFilters && maxHeight - headerPadding - bottomInset > 330.dp
-    val rangeHeight = if (pinHistoryFilters) 50.dp else 0.dp
+    val rangeHeight = if (pinHistoryFilters) maxOf(50.dp, with(density) { 14.sp.toDp() * 1.3f } + 22.dp) else 0.dp
     val splitHistory = desktop && chapterHistoryManga == null && maxWidth >= 720.dp * density.fontScale.coerceAtLeast(1f) &&
         maxHeight - headerPadding - rangeHeight - bottomInset > 300.dp && visibleHistory.isNotEmpty()
     managedBook?.let { owner ->
@@ -1457,16 +1453,12 @@ fun LibraryScreen(
             }
         }
         val scopeTabs: @Composable (Modifier, Dp) -> Unit = { modifier, height ->
-            val scrollTabs = shelfLabels.size > 3
-            MotionTabs(selectedShelfIndex, shelfLabels, selectShelf,
-                modifier = modifier.then(if (scrollTabs) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
-                treatment = MotionTabTreatment.Soft, compact = scrollTabs, controlHeight = height,
-                itemContent = if (adultProfile) ({ index, _, color ->
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        val source = siteSources.firstOrNull { it.id == shelfOptions[index].first }
-                        if (source != null) ChapterSourceLogo(source.id, source.name, Modifier.size(16.dp))
-                        Text(shelfLabels[index], color = color, style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+            FittedChoiceTabs(shelfLabels, selectedShelfIndex, selectShelf, active, modifier, height,
+                if (adultProfile) ({ index ->
+                    val source = siteSources.firstOrNull { it.id == shelfOptions[index].first }
+                    if (source != null) {
+                        ChapterSourceLogo(source.id, source.name, Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
                     }
                 }) else null)
         }
@@ -1560,7 +1552,7 @@ fun LibraryScreen(
                         Text(historyTitle, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else LiquidGlassSurface(backdrop, Modifier.width(shelfWidth), cornerRadius = 22.dp,
                         role = GlassSurfaceRole.NAVIGATION, trackPointer = true) {
-                        scopeTabs(Modifier.fillMaxWidth(), 40.dp)
+                        scopeTabs(Modifier.fillMaxWidth(), 44.dp)
                     }
                 }) else null,
                 summary = if (hasLeading) null else ({
@@ -1784,10 +1776,9 @@ private fun SiteShelfControls(
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (shelf.folders.size > 1) Box(Modifier.weight(1f)) {
             val folders = shelf.folders
-            MotionTabs(folders.indexOfFirst { it.id == shelf.folderId }.coerceAtLeast(0), folders.map { it.title },
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                onSelect = { index -> if (canEdit && folders[index].id != shelf.folderId) onFolder(folders[index].id) },
-                compact = true, treatment = MotionTabTreatment.Soft, controlHeight = 48.dp)
+            FittedChoiceTabs(folders.map { it.title }, folders.indexOfFirst { it.id == shelf.folderId }.coerceAtLeast(0),
+                { index -> if (canEdit && folders[index].id != shelf.folderId) onFolder(folders[index].id) },
+                canEdit, Modifier.fillMaxWidth(), 48.dp)
         } else Spacer(Modifier.weight(1f))
         if (onSync != null) MotionIconButton(onClick = onSync, enabled = active,
             modifier = Modifier.size(48.dp), tooltip = if (syncCount > 0) "查看 $syncCount 项${shelf.source.name}收藏差异"

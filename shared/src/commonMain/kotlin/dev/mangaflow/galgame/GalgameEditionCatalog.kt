@@ -1,12 +1,10 @@
 package dev.mangaflow.galgame
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
@@ -21,10 +19,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -99,7 +101,6 @@ internal fun rememberGalEditionCatalog(
     )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalPublisherEditions(game: GalOnlineGame, catalog: GalEditionCatalog, showRecovery: Boolean) {
     val device = currentGalDownloadPlatform ?: return
@@ -107,9 +108,12 @@ internal fun GalPublisherEditions(game: GalOnlineGame, catalog: GalEditionCatalo
     val provider = if (catalog.remote) GalSource.NEXTMOE.title else game.source.title
     Text("${device.title} 发行记录 · $provider", style = MaterialTheme.typography.titleLarge)
     if (catalog.editions.isNotEmpty()) {
-        var language by rememberSaveable(game.stageId) { mutableStateOf<String?>(null) }
-        val languages = catalog.editions.flatMap(GalWorkEdition::languages).distinct().sorted()
-        GalEditionFilters("语言", languages, language) { language = it }
+        var language by rememberSaveable(game.stageId, catalog.remote) { mutableStateOf<String?>(null) }
+        val languages = remember(catalog.editions) {
+            catalog.editions.flatMap { it.languages.distinct() }.filter(String::isNotBlank)
+                .groupingBy { it }.eachCount().entries.sortedBy { it.key }
+        }
+        GalEditionFilters(languages, catalog.editions.size, language) { language = it }
         val selectedLanguage = language
         val matches = remember(catalog.editions, selectedLanguage) {
             catalog.editions.filter { selectedLanguage == null || selectedLanguage in it.languages }
@@ -132,19 +136,41 @@ internal fun GalPublisherEditions(game: GalOnlineGame, catalog: GalEditionCatalo
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GalEditionFilters(label: String, options: List<String>, selected: String?, onSelect: (String?) -> Unit) {
+private fun GalEditionFilters(
+    options: List<Map.Entry<String, Int>>, total: Int, selected: String?, onSelect: (String?) -> Unit,
+) {
     if (options.size < 2 && selected == null) return
-    @Composable
-    fun Fields() {
-        Text(label, style = MaterialTheme.typography.labelMedium)
-        if (selected != null) MotionTextButton(onClick = { onSelect(null) }) { Text("全部") }
-        options.forEach { option ->
-            if (option == selected) MotionButton(onClick = { onSelect(null) }) { Text(option) }
-            else MotionTextButton(onClick = { onSelect(option) }) { Text(option) }
+    val choices: List<Pair<String?, String>> = remember(options, total) {
+        listOf(null to "全部 · $total") + options.map { it.key to "${it.key} · ${it.value}" }
+    }
+    val current = choices.firstOrNull { it.first == selected }?.second
+    val style = MaterialTheme.typography.labelLarge
+    val direct = if (choices.size <= 6 && current != null) {
+        val widths = rememberTabLabelPixels(choices.map { it.second }, style.fontSize,
+            FontWeight.Bold, FontWeight.Medium, style)
+        with(LocalDensity.current) {
+            // Account for the wider selected button regardless of which language is active.
+            widths.fold(48.dp) { width, pixels -> width + maxOf(64.dp, pixels.toDp() + 20.dp) + 4.dp } + 32.dp
+        }
+    } else null
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val useMenu = direct == null || maxWidth < direct
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            if (useMenu) {
+                GalChoiceMenu("语言 · " + (current ?: "$selected · 0")) {
+                    for ((value, label) in choices) add(ActionMenuEntry(label, selected = value == selected) {
+                        onSelect(value)
+                    })
+                }
+                if (selected != null) MotionTextButton(onClick = { onSelect(null) }) { Text("清除筛选") }
+            } else {
+                Text("语言", style = MaterialTheme.typography.labelMedium)
+                for ((value, label) in choices) {
+                    if (value == selected) MotionButton(onClick = { onSelect(null) }) { Text(label) }
+                    else MotionTextButton(onClick = { onSelect(value) }) { Text(label) }
+                }
+            }
         }
     }
-    if (LocalGalCompactDetail.current) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) { Fields() }
-    } else FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) { Fields() }
 }

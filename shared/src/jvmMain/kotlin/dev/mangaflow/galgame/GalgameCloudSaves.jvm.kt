@@ -97,7 +97,7 @@ internal actual suspend fun importGalCloudSave(
         val backups = galCloudLocalSnapshots(context, game.id)
         Files.newInputStream(file).use {
             readGalSaveArchive(it, backups, expectedCloudPairing = pairing, cloudVersionKey = version.localKey,
-                beforePublish = dav::checkConnection)
+                beforePublish = dav::checkConnection).also { dav.published() }
         }
     }
 }
@@ -120,7 +120,9 @@ private suspend fun <T> withGalCloudDav(
     require(normalizedGalCloudPairing(pairing) == pairing) { "存档配对码无效。" }
     val routes = DownloadRoutingStore.get(context)
     val store = WebDavBackupStore.get(context)
-    val snapshot = store.captureTransfer(routes.snapshot(DownloadCategory.WEBDAV))
+    val owner = checkNotNull(currentCoroutineContext()[GalCloudTransfer]) { "请重新确认传输目标。" }
+    check(routes.snapshot(DownloadCategory.WEBDAV) == owner.route) { "WebDAV 线路已更改，请刷新后重试。" }
+    val snapshot = store.captureTransfer(owner.route, owner.revision)
     if (destination != null) check(snapshot.config.endpoint == destination.endpoint &&
         snapshot.config.username == destination.username && snapshot.config.remotePath == destination.remotePath) {
         "WebDAV 连接已更改，请重新读取。"
@@ -136,7 +138,9 @@ private suspend fun <T> withGalCloudDav(
         }
     }
     try {
-        operation(GalCloudDav(store, routes, snapshot, pairing, client))
+        val dav = GalCloudDav(store, routes, snapshot, owner, pairing, client)
+        dav.checkConnection()
+        operation(dav)
     } finally {
         client.close()
     }
@@ -146,6 +150,7 @@ private class GalCloudDav(
     private val store: WebDavBackupStore,
     private val routes: DownloadRoutingStore,
     private val snapshot: WebDavTransferSnapshot,
+    private val owner: GalCloudTransfer,
     private val pairing: String,
     private val client: HttpClient,
 ) {
@@ -171,6 +176,8 @@ private class GalCloudDav(
 
     fun versionKey(name: String): String = sha256("$collectionKey/$name".encodeToByteArray()).galCloudHex()
 
+    fun published() { owner.publication.value = GalCloudPublication.ACCEPTED }
+
     fun checkConnection() {
         store.checkCompanionConnection(snapshot)
         check(routes.snapshot(DownloadCategory.WEBDAV) == snapshot.route) { "WebDAV 线路已更改，请刷新后重试。" }
@@ -195,7 +202,10 @@ private class GalCloudDav(
         val size = Files.size(source)
         check(size in 1..GAL_CLOUD_ARCHIVE_BYTES) { "存档 ZIP 为空或超过同步上限。" }
         request(target(segments + name), HttpMethod.Put, GalCloudArchiveBody(source, size), immutable = true) { response ->
+            if (response.status.value in 300..499 || response.status.value == 507)
+                owner.publication.value = GalCloudPublication.NONE
             requireStatus(response, setOf(200, 201, 204))
+            published()
         }
     }
 
@@ -219,6 +229,7 @@ private class GalCloudDav(
         immutable: Boolean = false, consume: suspend (HttpResponse) -> T,
     ): T {
         checkConnection()
+        if (immutable) owner.publication.value = GalCloudPublication.UNCERTAIN
         val result = try {
             client.prepareRequest(address.toString()) {
                 method = verb
@@ -261,7 +272,7 @@ private fun requireStatus(response: HttpResponse, accepted: Set<Int>) {
         423, 429 -> "云端目录已锁定或请求过多，请稍后再试。"
         507 -> "WebDAV 存档空间不足。"
         else -> "WebDAV 存档请求失败（HTTP $code）。"
-    })
+    }, accessDenied = code == 401 || code == 403)
 }
 
 private val galCloudListBody = object : OutgoingContent.ByteArrayContent() {

@@ -339,7 +339,9 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     // repair may refresh metadata, but must not re-add an off-shelf book.
     suspend fun recordLocalImports(
         books: List<NovelBook>, addToShelf: Boolean, initiallySaved: Set<NovelBookKey>, restoreEpoch: Long,
+        checkOwnership: () -> Unit = {},
     ) = change(restoreEpoch) { before ->
+        checkOwnership()
         require(books.all { it.sourceId == "local_novel" })
         val replacements = books.associateBy(NovelBook::key)
         val existing = before.saved.mapTo(mutableSetOf(), NovelBook::key)

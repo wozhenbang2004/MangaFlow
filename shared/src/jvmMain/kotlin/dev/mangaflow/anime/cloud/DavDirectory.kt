@@ -102,7 +102,12 @@ internal fun davListing(bytes: ByteArray, accountId: String, requested: HttpUrl,
                 current = file
                 available = size("quota-available-bytes")
                 used = size("quota-used-bytes")
-            } else children[name] = file
+            } else {
+                // A single path must not silently acquire a different size or validator
+                // depending on the order of otherwise identical DAV responses.
+                require(children[name]?.let { it == file } != false)
+                children[name] = file
+            }
         }
     })
     return DavListing(requireNotNull(current), CloudDirectory(children.values.toList(), available, used))

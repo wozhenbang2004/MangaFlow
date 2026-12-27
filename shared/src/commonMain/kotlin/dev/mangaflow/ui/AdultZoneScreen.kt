@@ -2,8 +2,6 @@ package dev.mangaflow.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,7 +13,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Tune
@@ -34,7 +31,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.selected
@@ -49,7 +45,6 @@ import dev.mangaflow.data.sources.SourceAccountState
 import dev.mangaflow.data.sources.SourceCapabilities
 import dev.mangaflow.data.sources.SourceFeature
 import dev.mangaflow.ui.motion.MotionTabTreatment
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
@@ -78,7 +73,6 @@ internal fun ContentProfileAccountScreen(
     var busy by remember { mutableStateOf(false) }
     val selected = if (selectedId == null) installed.firstOrNull() else installed.firstOrNull { it.id == selectedId }
     val enabled = active && !busy
-    val densityScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
 
     AccountWorkspace(Modifier.fillMaxSize().padding(top = contentTopPadding).imePadding(),
         mobileWidth = MangaLayout.ListWidth, top = 12.dp, bottom = 12.dp, sideInset = 20.dp,
@@ -107,34 +101,10 @@ internal fun ContentProfileAccountScreen(
                 }
             } else if (installed.size > 1 || selected == null && installed.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    BoxWithConstraints(Modifier.weight(1f)) {
-                        val tabsWidth = maxWidth.coerceAtLeast(78.dp * densityScale * installed.size)
-                        val scroll = rememberScrollState()
-                        val index = installed.indexOfFirst { it.id == selected?.id }
-                        val density = LocalDensity.current
-                        val viewport = with(density) { maxWidth.roundToPx() }
-                        val cell = with(density) { tabsWidth.toPx() / installed.size }
-                        LaunchedEffect(index, viewport, cell, scroll.maxValue) {
-                            if (index < 0 || scroll.maxValue == Int.MAX_VALUE) return@LaunchedEffect
-                            val start = (index * cell).toInt()
-                            val end = ((index + 1) * cell).toInt()
-                            val target = when {
-                                cell >= viewport || start < scroll.value -> start
-                                end > scroll.value + viewport -> end - viewport
-                                else -> scroll.value
-                            }
-                            if (target != scroll.value) scroll.scrollTo(target.coerceIn(0, scroll.maxValue))
-                        }
-                        Box(Modifier.horizontalScroll(scroll, enabled = enabled)) {
-                            MotionTabs(selected = index.coerceAtLeast(0),
-                                labels = installed.map { it.name }, treatment = MotionTabTreatment.Underline,
-                                controlHeight = 48.dp, selectionVisible = selected != null,
-                    modifier = Modifier.width(tabsWidth).motionInputGate(enabled), enabled = enabled, hoverLens = true,
-                                tooltips = installed.map { it.name }, onSelect = { next ->
-                                    if (enabled) selectedId = installed.getOrNull(next)?.id
-                                })
-                        }
-                    }
+                    FittedChoiceTabs(installed.map { it.name }, installed.indexOfFirst { it.id == selected?.id },
+                        { next -> if (enabled) selectedId = installed.getOrNull(next)?.id }, enabled,
+                        Modifier.weight(1f).motionInputGate(enabled), height = 48.dp,
+                        treatment = MotionTabTreatment.Underline, hoverLens = true)
                     MotionIconButton(onClick = onSources, enabled = enabled, tooltip = "管理来源",
                         modifier = Modifier.size(48.dp)) { Icon(Icons.Outlined.Tune, "管理来源", Modifier.size(18.dp)) }
                 }

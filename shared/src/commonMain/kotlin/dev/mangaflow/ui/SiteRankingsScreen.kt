@@ -15,7 +15,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
@@ -157,30 +156,8 @@ internal fun SiteRankingsScreen(
                 Modifier.fillMaxWidth().motionInputGate(enabled))
             return@tabs
         }
-        val density = LocalDensity.current
-        val scroll = rememberScrollState()
-        val minimumCell = with(density) { 13.sp.toDp() * 2 + 24.dp }.coerceAtLeast(44.dp)
-        BoxWithConstraints(Modifier.fillMaxWidth().motionInputGate(enabled)) {
-            val width = maxWidth.coerceAtLeast(minimumCell * 2)
-            LaunchedEffect(awards, width, maxWidth, density, scroll.maxValue) {
-                val cell = with(density) { width.toPx() / 2 }
-                val viewport = with(density) { maxWidth.toPx() }
-                val start = if (awards) cell else 0f
-                val end = start + cell
-                val target = when {
-                    start < scroll.value -> start.toInt()
-                    end > scroll.value + viewport -> (end - viewport).toInt()
-                    else -> scroll.value
-                }.coerceIn(0, scroll.maxValue)
-                scroll.scrollTo(target)
-            }
-            Box(Modifier.horizontalScroll(scroll, enabled = enabled)) {
-                MotionTabs(if (awards) 1 else 0, listOf("榜单", "获奖"), onSelect = {
-                    if (enabled) awards = it == 1
-                }, treatment = MotionTabTreatment.Soft, controlHeight = 44.dp,
-                    modifier = Modifier.width(width), singleAndroidTouchFeedback = true)
-            }
-        }
+        FittedChoiceTabs(listOf("榜单", "获奖"), if (awards) 1 else 0, { if (enabled) awards = it == 1 },
+            enabled, Modifier.fillMaxWidth().motionInputGate(enabled))
     }
     if (awards) {
         positions.SaveableStateProvider("award-catalogue") {
@@ -386,43 +363,15 @@ private fun RankingSourceTabs(
 ) {
     val sites = RankingSite.entries
     val labels = sites.map { if (it == RankingSite.MYANIMELIST) "MAL" else it.title }
-    val density = LocalDensity.current
-    val scale = density.fontScale.coerceAtLeast(1f)
-    val scroll = rememberScrollState()
-    val index = sites.indexOf(selected)
     val desktop = platformKind == PlatformKind.DESKTOP
     val selectionColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (desktop) .085f else .52f)
-    BoxWithConstraints(modifier) {
-        val width = maxWidth.coerceAtLeast(78.dp * scale * sites.size)
-        LaunchedEffect(index, width, maxWidth, density, scroll.maxValue) {
-            val cell = with(density) { width.toPx() / sites.size }
-            val viewport = with(density) { maxWidth.toPx() }
-            val start = index * cell
-            val end = start + cell
-            val target = when {
-                start < scroll.value -> start.toInt()
-                end > scroll.value + viewport -> (end - viewport).toInt()
-                else -> scroll.value
-            }.coerceIn(0, scroll.maxValue)
-            if (target != scroll.value) scroll.scrollTo(target)
-        }
-        Box(Modifier.horizontalScroll(scroll, enabled = enabled)) {
-            MotionTabs(index, labels, onSelect = { if (enabled) onSelect(sites[it]) },
-                modifier = Modifier.width(width).motionInputGate(enabled),
-                treatment = if (desktop) MotionTabTreatment.Soft else MotionTabTreatment.Underline,
-                indicator = selectionColor, controlHeight = 44.dp, fontSize = 12.sp,
-                role = Role.Tab, selectionVisible = selectionVisible, enabled = enabled,
-                tooltips = sites.map { it.title }, singleAndroidTouchFeedback = true,
-                leadingIcon = { index, interaction, _ ->
-                    ReviewSourceMark(sites[index].id, Modifier.desktopGlyphMotion(interaction, enabled), size = 15.dp)
-                },
-                itemContent = { index, chosen, color ->
-                    Text(labels[index], style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
-                        color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                })
-        }
-    }
+    FittedChoiceTabs(labels, if (selectionVisible) sites.indexOf(selected) else -1,
+        { if (enabled) onSelect(sites[it]) }, enabled, modifier.motionInputGate(enabled),
+        symbol = { index ->
+            ReviewSourceMark(sites[index].id, size = 15.dp)
+            Spacer(Modifier.width(6.dp))
+        }, treatment = if (desktop) MotionTabTreatment.Soft else MotionTabTreatment.Underline,
+        indicator = selectionColor, fontSize = 12.sp, captions = sites.map { it.title })
 }
 
 /** Adapt CompactMenuAction's press/material row, with actual single-choice semantics. */

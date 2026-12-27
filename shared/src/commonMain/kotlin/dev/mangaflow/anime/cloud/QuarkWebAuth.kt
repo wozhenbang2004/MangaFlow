@@ -133,8 +133,9 @@ internal class QuarkWebAuth(private val context: PlatformContext) {
             // A public share listing also succeeds without an account. Only existing
             // account-owned media operations can confirm a restored session this way.
             val owner = signedIn.value
-            if (accountProof && current != null && session === current && owner != null &&
-                current.authenticated && sessionId(current) == owner.id) {
+            if (accountProof) {
+                if (current == null || owner == null) throw DriveAuthRequired()
+                requireCurrent(current)
                 login.value = QuarkLoginStatus.Verified(owner.nickname)
             }
             result
@@ -239,6 +240,14 @@ internal class QuarkWebAuth(private val context: PlatformContext) {
     }
 
     private fun sessionId(session: QuarkWebSession): String? = session.uid?.let { animeHash("quark-web:$it") }
+
+    /** Called under useSession's gate. A multi-request operation can receive a
+     * cookie update between its directory read and its account-owned write. */
+    fun requireCurrent(expected: QuarkWebSession) {
+        val owner = signedIn.value
+        if (owner == null || session !== expected || !expected.authenticated || sessionId(expected) != owner.id)
+            throw DriveAuthRequired()
+    }
 
     private fun persist(session: QuarkWebSession, owner: QuarkWebAccount) {
         writeSecret(context, SessionKey, JSONObject().put("cookie", session.header).put("nickname", owner.nickname).toString())

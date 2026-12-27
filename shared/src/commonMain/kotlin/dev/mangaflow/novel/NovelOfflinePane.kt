@@ -395,7 +395,8 @@ internal fun NovelOfflinePane(
                     empty && searching -> NovelNoMatches(clear)
                     empty && filter != OfflineFilter.ALL -> EmptyMessage(
                         "暂无${filter.label}的章节", "可在全部下载中查看其他状态。", "查看全部") { index = 0 }
-                    empty -> EmptyMessage("还没有离线章节", "在作品目录里选择章节下载，或从书架导入 TXT 和 EPUB。")
+                    empty -> EmptyMessage("还没有离线章节", if (platformKind == PlatformKind.IOS)
+                        "可在作品目录里选择章节下载。" else "可在目录里下载章节，或用上方的导入按钮从本机、网盘添加 TXT 和 EPUB。")
                     else -> {
                         val allFolded = remember(works, folded) { works.all { it.key in folded } }
                         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(

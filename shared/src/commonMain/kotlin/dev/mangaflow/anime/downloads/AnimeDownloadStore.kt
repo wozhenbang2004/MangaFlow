@@ -66,6 +66,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.FileSystem
 import okio.SYSTEM
 
@@ -891,9 +892,20 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                         if (provider == null || file.accountId != account || !file.isSubtitle) return@forEachIndexed
                         guard()
                         try {
-                            subtitles += mediaTransfer {
-                                saveDriveSubtitle(provider.subtitle(file), index + 1, transport, folder, ::guard)
+                            val savedTrack = mediaTransfer {
+                                // Only a provider's optional ticket may time out independently.
+                                // Task cancellation, pause and grant checks remain authoritative.
+                                val ticket = try {
+                                    withTimeoutOrNull(8_000L) { provider.subtitle(file) }
+                                } catch (cancel: CancellationException) {
+                                    currentCoroutineContext().ensureActive()
+                                    null
+                                }
+                                if (ticket == null || !ticket.file.isSubtitle || ticket.file.key != file.key)
+                                    return@mediaTransfer null
+                                saveDriveSubtitle(ticket, index + 1, transport, folder, ::guard)
                             }
+                            if (savedTrack != null) subtitles += savedTrack
                         } catch (cancel: CancellationException) { throw cancel }
                         catch (_: Exception) { /* Keep the complete video and report missing tracks below. */ }
                     }

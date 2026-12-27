@@ -50,6 +50,7 @@ import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.account.CopySessionAccess
+import dev.mangaflow.anime.cloud.DriveBook
 import dev.mangaflow.experience.contentCachePreferences
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.LocalMangaContext
@@ -59,6 +60,7 @@ import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.reader.NovelReaderPane
 import dev.mangaflow.ui.ActionPrompt
 import dev.mangaflow.ui.ActionPromptDialog
+import dev.mangaflow.ui.DriveBookPicker
 import dev.mangaflow.ui.storageBytes
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.MangaSnackbarHost
@@ -253,6 +255,8 @@ private enum class NovelPersonalSheet(val parent: NovelPersonalSheet? = null) {
     TOOLS, SOURCES(TOOLS), COPY_CLOUD(TOOLS), WENKU_SHELF(SOURCES), STATISTICS(TOOLS),
     BROWSE_ACCOUNT, BROWSE_WENKU(BROWSE_ACCOUNT),
 }
+
+private class NovelImportChoice(val expectedId: String?, val drive: Boolean)
 
 /** Preserve the source boundary even when two providers use the same ID or an ID contains punctuation. */
 internal fun NovelBookKey.homeResumeKey(): String = "${sourceId.length}:$sourceId$id"
@@ -936,6 +940,12 @@ internal fun NovelWorkspace(
         reading = null
     }
 
+    // A new visit retires unconfirmed choices, including late picker callbacks.
+    // An accepted job is application-owned, but must not navigate a different visit.
+    val importOrigin = remember(pageActive, destinationRequest, tab, visit, readingTarget, personalSheet,
+        personalQuery, query) { Any() }
+    val liveImportOrigin by rememberUpdatedState(importOrigin)
+    var importChoice by remember(importOrigin) { mutableStateOf<NovelImportChoice?>(null) }
     fun goBack() {
         when {
             historyConfirmation != null -> historyConfirmation = null
@@ -943,6 +953,7 @@ internal fun NovelWorkspace(
             turnFailure != null -> turnFailure = null
             problem != null -> problem = null
             imports.reportOpen -> imports.reportOpen = false
+            importChoice != null -> importChoice = null
             discussion != null -> discussion = null
             trackingBook != null -> trackingBook = null
             sourceSheetOwner != null -> sourceSheetOwner = null
@@ -975,7 +986,7 @@ internal fun NovelWorkspace(
     // Observe child-owned layers in composition, including a blank search field and the source sheet.
     val bookOpen = reading != null || selection != null
     val dialogOpen = turnFailure != null || pendingTurn?.review != null || historyConfirmation != null ||
-        saveConfirmation != null || problem != null || imports.reportOpen || discussion != null ||
+        saveConfirmation != null || problem != null || imports.reportOpen || importChoice != null || discussion != null ||
         trackingBook != null || personalSheet != null || sourceSheetOwner != null
     val localSurface = bookOpen || browseBack != null || dialogOpen || query.isNotEmpty() ||
         personalQuery != null || historyBook != null
@@ -1010,6 +1021,7 @@ internal fun NovelWorkspace(
         if (active && searchRequest != consumedSearch) {
             consumedSearch = searchRequest
             imports.reportOpen = false
+            importChoice = null
             personalSheet = null
             bookOriginSheet = null
             discussion = null
@@ -1031,6 +1043,7 @@ internal fun NovelWorkspace(
         pendingTurn = null
         turnFailure = null
         imports.reportOpen = false
+        importChoice = null
         personalSheet = null
         bookOriginSheet = null
         discussion = null
@@ -1127,17 +1140,23 @@ internal fun NovelWorkspace(
 
     val importPicker = rememberMultipleDocumentPicker { imports.selected(it, repair = false) }
     val repairPicker = rememberOpenDocumentPicker { imports.selected(listOfNotNull(it), repair = true) }
-    // Leaving and returning to the same tab during a batch is a new visit.
-    // Publishing an import is independent of permission to navigate there.
-    val importOrigin = remember(pageActive, destinationRequest, tab, visit, readingTarget, personalSheet,
-        personalQuery, query) { Any() }
-    val liveImportOrigin by rememberUpdatedState(importOrigin)
-    fun chooseLocal(expectedId: String? = null) {
-        if (!activeNow || liveImportOrigin !== importOrigin || imports.busy || !libraryReady || library.readUnavailable) return
-        imports.choose(if (expectedId == null) importPicker else repairPicker, expectedId, failed = { message ->
-            if (activeNow && liveImportOrigin === importOrigin) problem = message
-        }) { book ->
-            if (activeNow && liveImportOrigin === importOrigin && problem == null) {
+    val importReady by rememberUpdatedState(pageActive && resumed && libraryReady && !library.readUnavailable)
+    fun ownsImport() = platformKind != PlatformKind.IOS && importReady && liveImportOrigin === importOrigin &&
+        services.library.state.value.restoreEpoch == restoreEpoch
+    fun chooseImport(expectedId: String? = null, fromDrive: Boolean = false) {
+        if (!ownsImport() || imports.busy || importChoice != null) return
+        imports.reportOpen = false
+        importChoice = NovelImportChoice(expectedId, fromDrive)
+    }
+    fun acceptImport(choice: NovelImportChoice, drive: DriveBook?) {
+        if (importChoice !== choice || choice.drive != (drive != null) || !ownsImport()) return
+        importChoice = null
+        val expectedId = choice.expectedId
+        imports.choose(if (expectedId == null) importPicker else repairPicker, expectedId, drive, restoreEpoch,
+            current = { liveImportOrigin === importOrigin && activeNow },
+            failed = { message -> if (ownsImport() && problem == null) problem = message }) { book ->
+            if (ownsImport() && drive?.isCurrent() != false && problem == null &&
+                importChoice == null && !imports.reportOpen) {
                 if (expectedId == null && tabName == NovelTab.SHELF.name && personalQuery == null &&
                     selection == null && reading == null && personalSheet == null &&
                     services.library.state.value.saved.any { it.key == book.key }) {
@@ -1154,15 +1173,17 @@ internal fun NovelWorkspace(
     fun repairLocal(book: NovelBook) {
         if (liveImportOrigin !== importOrigin || !activeNow || selection?.book?.key != book.key ||
             book.sourceId != services.local.id) return
-        if (recovering == book.id) stopImport?.invoke() else chooseLocal(book.id)
+        if (recovering == book.id) stopImport?.invoke() else chooseImport(book.id)
     }
     fun repairLabel(book: NovelBook): String? = when {
+        imports.repairing == book.id && imports.status?.canStop == false -> null
         imports.repairing == book.id -> "停止恢复"
-        imports.busy || !libraryReady || library.readUnavailable -> null
+        platformKind == PlatformKind.IOS || imports.busy || !libraryReady || library.readUnavailable -> null
         else -> "选择原件恢复"
     }
     fun repairMessage(book: NovelBook) = when {
-        imports.repairing == book.id -> "正在核对原件、章节和阅读位置。"
+        platformKind == PlatformKind.IOS -> "请在 Android 或 Windows 上用原件恢复本地副本。"
+        imports.repairing == book.id -> imports.status?.summary ?: "正在核对原件、章节和阅读位置。"
         imports.busy -> "正在处理其他文件，完成后可重新选择本书原件。"
         library.readUnavailable -> "请先恢复本机阅读记录。"
         else -> "暂时无法核对本机副本。重新选择同一份 TXT 或 EPUB，保留阅读进度和书签。"
@@ -1875,8 +1896,8 @@ internal fun NovelWorkspace(
                     }
                 },
                 localSourceId = services.local.id, sourceLabel = services::label,
-                onImport = { chooseLocal() }, imports = imports,
-                onRepairLocal = { id -> chooseLocal(id) },
+                onImport = { chooseImport() }, imports = imports,
+                onRepairLocal = { id -> chooseImport(id) },
                 onRestoreShelf = { book ->
                     if (activeNow && liveImportOrigin === importOrigin && book.sourceId == services.local.id &&
                         services.library.state.value.saved.none { it.key == book.key }) runWork("无法加入书架") {
@@ -1887,8 +1908,10 @@ internal fun NovelWorkspace(
                     }
                 },
                 onOpenBook = { book ->
-                    val notice = if (tab == NovelTab.SHELF) personalLibrary.followHistory[book.key]?.pendingNotice() else null
-                    openBook(book, notice = notice)
+                    if (activeNow && liveImportOrigin === importOrigin && selection == null && reading == null) {
+                        val notice = if (tab == NovelTab.SHELF) personalLibrary.followHistory[book.key]?.pendingNotice() else null
+                        openBook(book, notice = notice)
+                    }
                 },
                 following = followedUpdates, onCheckFollowing = {
                     if (activeNow && tabName == NovelTab.SHELF.name && selection == null && reading == null)
@@ -1948,7 +1971,7 @@ internal fun NovelWorkspace(
         }
         if (pageActive && currentKey != null && currentKey.sourceId == services.local.id && !imports.running) {
             val receipt = imports.status
-            if (receipt != null && receipt.expectedId == currentKey.id && receipt.failures.isEmpty()) {
+            if (receipt != null && receipt.epoch == restoreEpoch && receipt.installedId == currentKey.id) {
                 val messages = remember(receipt) { SnackbarHostState() }
                 LaunchedEffect(receipt) {
                     messages.showSnackbar(receipt.summary)
@@ -2143,7 +2166,21 @@ internal fun NovelWorkspace(
         }
         null -> Unit
     }
-    if (active && imports.reportOpen) NovelImportReport(imports, ::chooseLocal)
+    if (pageActive && platformKind != PlatformKind.IOS) {
+        if (imports.reportOpen) NovelImportReport(imports, ::chooseImport)
+        importChoice?.let { choice ->
+            fun dismiss() { if (importChoice === choice) importChoice = null }
+            key(choice) {
+                if (choice.drive) DriveBookPicker(novel = true, onDismiss = ::dismiss,
+                    onSelect = { book -> acceptImport(choice, book) })
+                else NovelImportOptions(repair = choice.expectedId != null, onDismiss = ::dismiss,
+                    onDevice = { acceptImport(choice, null) }, onDrive = {
+                        if (importChoice === choice && ownsImport() && !imports.busy)
+                            importChoice = NovelImportChoice(choice.expectedId, drive = true)
+                    })
+            }
+        }
+    }
     discussion?.let { book -> NovelCopyDiscussionSheet(book, services.copyAccount, onDismiss = { discussion = null }) }
     trackingBook?.takeIf { it.key == detail?.book?.key }?.let { book ->
         val resume = library.progress.firstOrNull { it.book.key == book.key }

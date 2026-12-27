@@ -1,5 +1,7 @@
 package dev.mangaflow.storage
 
+import dev.mangaflow.anime.cloud.DriveBook
+import dev.mangaflow.anime.cloud.DriveBookFailure
 import dev.mangaflow.net.writeRelayBinding
 import dev.mangaflow.net.readRelayBinding
 
@@ -430,27 +432,54 @@ class DownloadStore private constructor(context: Context) {
     suspend fun importArchive(uri: String, mangaTitle: String, chapterTitle: String,
         restore: DownloadEntry? = null): DownloadEntry =
         importLocalChapter(mangaTitle, chapterTitle, restore) { staging ->
-            extractArchive(uri, staging)
+            retainReadPermission(uri)
+            extractArchive(staging) { source ->
+                openDocument(context, uri).use { copyLimited(it, source, MAX_IMPORT_BYTES) }
+            }
         }
 
     suspend fun importPdf(uri: String, mangaTitle: String, chapterTitle: String,
         restore: DownloadEntry? = null): DownloadEntry =
         importLocalChapter(mangaTitle, chapterTitle, restore) { staging ->
-            if (!localPdfImportSupported) throw LocalPdfImportException(LocalPdfFailure.UNAVAILABLE)
-            retainReadPermission(uri)
-            val source = File(staging, ".source.pdf")
-            val pages = try {
-                // SAF streams need not be seekable. The same staged copy serves both PDF engines.
+            renderPdfPages(staging) { source ->
+                retainReadPermission(uri)
                 openDocument(context, uri).use { copyLimited(it, source, MAX_IMPORT_BYTES, pdf = true) }
-                renderLocalPdf(source, staging, LocalPdfLimits(MAX_IMPORT_PAGES, MAX_IMPORT_PAGE_BYTES, MAX_IMPORT_BYTES))
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: LocalPdfImportException) { throw failure }
-            catch (failure: IOException) { throw LocalPdfImportException(LocalPdfFailure.STORAGE, failure) }
-            catch (failure: Exception) { throw LocalPdfImportException(LocalPdfFailure.INVALID_DOCUMENT, failure) }
-            finally { source.delete() }
-            if (source.exists()) throw LocalPdfImportException(LocalPdfFailure.STORAGE)
-            pages.map { ImportedPage(it.width, it.height) }
+            }
         }
+
+    internal suspend fun importDriveBook(book: DriveBook, mangaTitle: String, chapterTitle: String,
+        restore: DownloadEntry?): DownloadEntry {
+        val format = book.name.substringAfterLast('.', "").lowercase()
+        if (format !in setOf("cbz", "zip", "pdf")) throw LocalImportFailure("请选择漫画压缩包或 PDF。")
+        val validate: () -> Unit = {
+            if (!book.isCurrent()) throw LocalImportFailure("网盘账号或线路已变化，请重新选择文件。")
+        }
+        return try {
+            importLocalChapter(mangaTitle, chapterTitle, restore, validate) { staging ->
+                if (format == "pdf") renderPdfPages(staging) { source -> book.copyTo(source, MAX_IMPORT_BYTES) }
+                else extractArchive(staging) { source -> book.copyTo(source, MAX_IMPORT_BYTES) }
+            }
+        } catch (failure: DriveBookFailure) {
+            throw LocalImportFailure(failure.reason)
+        }
+    }
+
+    private suspend fun renderPdfPages(staging: File, copy: suspend (File) -> Unit): List<ImportedPage> {
+        if (!localPdfImportSupported) throw LocalPdfImportException(LocalPdfFailure.UNAVAILABLE)
+        val source = File(staging, ".source.pdf")
+        val pages = try {
+            // Both renderers consume the same seekable, bounded staging copy.
+            copy(source)
+            renderLocalPdf(source, staging, LocalPdfLimits(MAX_IMPORT_PAGES, MAX_IMPORT_PAGE_BYTES, MAX_IMPORT_BYTES))
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (failure: DriveBookFailure) { throw failure }
+        catch (failure: LocalPdfImportException) { throw failure }
+        catch (failure: IOException) { throw LocalPdfImportException(LocalPdfFailure.STORAGE, failure) }
+        catch (failure: Exception) { throw LocalPdfImportException(LocalPdfFailure.INVALID_DOCUMENT, failure) }
+        finally { source.delete() }
+        if (source.exists()) throw LocalPdfImportException(LocalPdfFailure.STORAGE)
+        return pages.map { ImportedPage(it.width, it.height) }
+    }
 
     suspend fun importImages(uris: List<String>, mangaTitle: String, chapterTitle: String,
         restore: DownloadEntry? = null): DownloadEntry =
@@ -502,6 +531,7 @@ class DownloadStore private constructor(context: Context) {
         mangaTitle: String,
         chapterTitle: String,
         restore: DownloadEntry?,
+        validate: () -> Unit = {},
         writePages: suspend (File) -> List<ImportedPage>,
     ): DownloadEntry = withContext(Dispatchers.IO) {
         awaitReady()
@@ -527,7 +557,7 @@ class DownloadStore private constructor(context: Context) {
                 // by the platform renderer and can only be hashed after it closes them.
                 page.digest ?: sha256File(File(staging, "${index.toString().padStart(5, '0')}.img").path)
             }
-            if (restore != null) return@withContext recoverLocalChapter(restore, staging, imported, digests)
+            if (restore != null) return@withContext recoverLocalChapter(restore, staging, imported, digests, validate)
 
             val chapterIndex = synchronized(lock) {
                 records.values.asSequence()
@@ -567,6 +597,7 @@ class DownloadStore private constructor(context: Context) {
             currentCoroutineContext().ensureActive()
 
             changeChapter(id) {
+                validate()
                 require(!target.exists()) { "导入目标已存在，请重试" }
                 if (!staging.renameTo(target)) throw IOException("无法保存导入的漫画")
                 synchronized(lock) {
@@ -588,7 +619,7 @@ class DownloadStore private constructor(context: Context) {
     /** All pages have been staged and decoded before this point. Reject any different
      * edition, order, or rendering before touching even the first original page. */
     private suspend fun recoverLocalChapter(expected: DownloadEntry, staging: File,
-        imported: List<ImportedPage>, digests: List<String>): DownloadEntry {
+        imported: List<ImportedPage>, digests: List<String>, validate: () -> Unit): DownloadEntry {
         val id = expected.id
         val owner = currentCoroutineContext()
         fun currentLocked(): DownloadRecord =
@@ -609,6 +640,7 @@ class DownloadStore private constructor(context: Context) {
         // out a delayed removal or another repair committing over the same directory.
         return validationLocks.getOrPut(id) { Mutex() }.withLock {
             changeChapter(id) {
+                validate()
                 val live = synchronized(lock) { currentLocked() }
                 if (live.localDigests != original.localDigests || live.pages != original.pages)
                     throw LocalImportFailure("章节目录已变化，请重新核对。")
@@ -622,6 +654,7 @@ class DownloadStore private constructor(context: Context) {
                     val matching = metadata != null && metadata.size?.let { it > 0L } == true &&
                         sha256File(target.path) == digests[index]
                     if (!matching) {
+                        validate()
                         val fresh = File(staging, "${index.toString().padStart(5, '0')}.img")
                         // Each rename can only restore the exact original bytes. Interruption
                         // leaves confirmed repairs intact and the same manifest valid for retry.
@@ -646,11 +679,10 @@ class DownloadStore private constructor(context: Context) {
         }
     }
 
-    private suspend fun extractArchive(uri: String, staging: File): List<ImportedPage> {
-        retainReadPermission(uri)
+    private suspend fun extractArchive(staging: File, copy: suspend (File) -> Unit): List<ImportedPage> {
         val source = File(staging, ".source.zip")
         try {
-            openDocument(context, uri).use { copyLimited(it, source, MAX_IMPORT_BYTES) }
+            copy(source)
             val raw = mutableListOf<RawImportedPage>()
             var totalBytes = 0L
             FileSystem.SYSTEM.openZip(source.nativePath).useOkio { archive ->
@@ -670,6 +702,8 @@ class DownloadStore private constructor(context: Context) {
                     }
                 }
             }
+            source.delete()
+            if (source.exists()) throw LocalImportFailure("无法清理压缩包临时副本，请检查存储空间。")
             if (raw.isEmpty()) throw LocalImportFailure("压缩包里未找到可读图片，请检查文件格式。")
             return raw.sortedWith(compareByNatural(RawImportedPage::name)).mapIndexed { index, page ->
                 val destination = File(staging, "${index.toString().padStart(5, '0')}.img")

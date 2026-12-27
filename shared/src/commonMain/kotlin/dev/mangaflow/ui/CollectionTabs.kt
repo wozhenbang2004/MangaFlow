@@ -3,8 +3,15 @@ package dev.mangaflow.ui
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material3.Icon
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import dev.mangaflow.ui.motion.MotionTextButton
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -18,6 +25,83 @@ import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.TabMeasurements
 import dev.mangaflow.ui.motion.rememberTabLabelPixels
+
+/** In a constrained header the menu is the only overflow affordance. Keep its
+ * width independent of selection and keep the active item accessible by name. */
+@Composable
+internal fun ChoiceMenu(
+    labels: List<String>, selected: Int, onSelect: (Int) -> Unit, enabled: Boolean,
+    modifier: Modifier = Modifier, captions: List<String> = labels, height: Dp = 44.dp,
+    accent: Color = MaterialTheme.colorScheme.primary, muted: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    prefixCount: Int = 0, symbol: (@Composable (Int) -> Unit)? = null,
+) {
+    if (labels.isEmpty()) return
+    var open by remember(labels, enabled, prefixCount) { mutableStateOf(false) }
+    val current = selected in prefixCount..labels.lastIndex
+    val name = if (current) labels[selected] else if (prefixCount == 0) "选择" else "更多"
+    val ink = if (current) accent else muted
+    val description = if (current) captions.getOrNull(selected) ?: name else "更多选项"
+    Box(modifier, contentAlignment = Alignment.CenterStart) {
+        MotionTextButton({ open = !open }, Modifier.heightIn(min = height).semantics {
+            contentDescription = description
+            stateDescription = if (open) "选项已展开" else "选项已收起"
+        }, enabled = enabled, contentPadding = PaddingValues(horizontal = 6.dp)) {
+            if (current && symbol != null) symbol(selected)
+            Text(name, Modifier.weight(1f, fill = false), color = ink, fontSize = 14.sp,
+                fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp), tint = ink)
+        }
+        val latestLabels by rememberUpdatedState(labels)
+        val currentIndex by rememberUpdatedState(selected)
+        val pick by rememberUpdatedState(onSelect)
+        val available by rememberUpdatedState(enabled)
+        val entries = labels.indices.drop(prefixCount).map { index ->
+            ActionMenuEntry(captions.getOrNull(index) ?: labels[index], selected = index == selected) {
+                if (available && latestLabels == labels && currentIndex != index) pick(index)
+            }
+        }
+        AnchoredActionMenu(open, entries, { open = false }, alignToStart = true)
+    }
+}
+
+/** Measure the two label weights before deciding whether all choices fit. Keep
+ * source marks and a full target on touch, including when text is enlarged. */
+@Composable
+internal fun FittedChoiceTabs(
+    labels: List<String>, selected: Int, choose: (Int) -> Unit, enabled: Boolean, modifier: Modifier,
+    height: Dp = 44.dp, symbol: (@Composable (Int) -> Unit)? = null,
+    treatment: MotionTabTreatment = MotionTabTreatment.Soft, captions: List<String> = labels,
+    fontSize: androidx.compose.ui.unit.TextUnit = 13.sp,
+    indicator: Color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (treatment == MotionTabTreatment.Underline) .68f else .10f),
+    hoverLens: Boolean = false,
+) {
+    if (labels.isEmpty()) return
+    val density = LocalDensity.current
+    BoxWithConstraints(modifier) {
+        val possible = labels.size <= 12 && maxWidth >= 44.dp * labels.size
+        val pixels = if (possible) rememberTabLabelPixels(labels, fontSize, FontWeight.SemiBold, FontWeight.Medium)
+            else emptyList()
+        val cells = pixels.map { width ->
+            maxOf(44.dp, with(density) { width.toDp() } + if (symbol != null) 35.dp else 14.dp)
+        }
+        val minimum = if (hoverLens) (cells.maxOrNull() ?: 0.dp) * labels.size
+            else cells.fold(0.dp) { total, width -> total + width }
+        if (possible && minimum <= maxWidth) {
+            MotionTabs(selected, labels, choose, Modifier.fillMaxWidth(), enabled = enabled, controlHeight = height,
+                treatment = treatment, indicator = indicator, selectedFontWeight = FontWeight.SemiBold, fontSize = fontSize,
+                selectionVisible = selected in labels.indices, singleAndroidTouchFeedback = true, hoverLens = hoverLens,
+                measurements = TabMeasurements(pixels, cells), tooltips = captions, itemContent = { index, current, color ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        symbol?.invoke(index)
+                        Text(labels[index], color = color, fontSize = fontSize, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium)
+                    }
+                })
+        } else ChoiceMenu(labels, selected, choose, enabled, Modifier.fillMaxWidth(), height = height, captions = captions,
+            accent = MaterialTheme.colorScheme.onSurface, symbol = symbol)
+    }
+}
 
 /** One stable selection rail for collection filters. The action slot lives outside the viewport. */
 @Composable
@@ -50,17 +134,33 @@ internal fun CollectionTabs(
     // considering overflow, keeping its accessible name in both layouts.
     val number = 38.dp * scale
     BoxWithConstraints(modifier) {
-        val withCounts = counts != null && maxWidth >= minimum + number * labels.size
+        // Keep a stable prefix only if there is room for the widest remaining
+        // name and a complete arrow button. No tab is cut in two or panned.
+        val overflow = maxWidth < minimum
+        val visible = if (!overflow) labels.size else {
+            var before = 0.dp
+            var count = 0
+            val menu = maxOf(44.dp, (cells.maxOrNull() ?: 44.dp) + 22.dp)
+            for (cell in cells) {
+                if (before + cell + menu > maxWidth) break
+                before += cell
+                count++
+            }
+            count.takeIf { it >= 2 } ?: 0
+        }
+        val withCounts = !overflow && counts != null && maxWidth >= minimum + number * labels.size
         val extra = if (withCounts) number else 0.dp
-        val natural = minimum + extra * labels.size
-        val width = minOf(maxWidth, natural + 18.dp * scale * labels.size)
-        val gap = extra + (width - natural).coerceAtLeast(0.dp) / labels.size
-        val fit = remember(cells, gap, pixels) { TabMeasurements(pixels, cells.map { it + gap }) }
-        SectionTabViewport(selected, labels.size, natural, Modifier.width(width), enabled, cells = fit.cells) { rail ->
-            MotionTabs(selected, labels, onSelect, Modifier.width(rail),
+        val natural = cells.take(visible).fold(0.dp) { sum, cell -> sum + cell + extra }
+        val width = if (overflow) natural else minOf(maxWidth, natural + 18.dp * scale * labels.size)
+        val gap = extra + (width - natural).coerceAtLeast(0.dp) / visible.coerceAtLeast(1)
+        val fit = remember(cells, gap, pixels, visible) {
+            TabMeasurements(pixels.take(visible), cells.take(visible).map { it + gap })
+        }
+        Row(Modifier.width(if (overflow) maxWidth else width), verticalAlignment = Alignment.CenterVertically) {
+            if (visible > 0) MotionTabs(selected, labels.take(visible), onSelect, Modifier.width(width),
                 controlHeight = 44.dp, treatment = MotionTabTreatment.Underline, fontSize = 14.sp,
-                foreground = accent, indicator = accent, muted = muted, selectionVisible = selected in labels.indices,
-                tooltips = captions, enabled = enabled, selectedFontWeight = FontWeight.SemiBold, measurements = fit,
+                foreground = accent, indicator = accent, muted = muted, selectionVisible = selected in 0 until visible,
+                tooltips = captions.take(visible), enabled = enabled, selectedFontWeight = FontWeight.SemiBold, measurements = fit,
                 itemContent = { index, chosen, ink ->
                     Row(Modifier.clearAndSetSemantics { contentDescription = captions[index] },
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -74,6 +174,8 @@ internal fun CollectionTabs(
                         }
                     }
                 })
+            if (overflow) ChoiceMenu(labels, selected, onSelect, enabled, Modifier.weight(1f), captions,
+                accent = accent, muted = muted, prefixCount = visible)
         }
     }
 }

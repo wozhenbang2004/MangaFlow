@@ -105,7 +105,12 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
             val warning = if (game.saveFolderUri != null && !running) galSaveRecoveryWarning(context, game) else null
             if (request != generation) return
             recovery = warning
-            if (fresh.backups.firstOrNull()?.id != inventory?.backups?.firstOrNull()?.id) {
+            val target = reveal?.let { id -> fresh.backups.indexOfFirst { it.id == id } } ?: -1
+            if (target >= 0) {
+                // Imported and pre-restore versions can land on another page after clock changes.
+                filter = 0
+                page = target / 6
+            } else if (fresh.backups.firstOrNull()?.id != inventory?.backups?.firstOrNull()?.id) {
                 if (inventory != null) {
                     filter = 0
                     page = 0
@@ -323,7 +328,7 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         val source = backup.sourceTitle
         val empty = backup.fileCount == 0
         val details = listOfNotNull(
-            "云端导入".takeIf { backup.cloudVersionKey != null },
+            backup.cloudVersionKey?.let { "云端导入 ${galCloudVersionLabel(it)}" },
             "恢复前".takeIf { backup.preRestore },
             if (empty) "空目录" else "${backup.fileCount} 个文件",
             backup.payloadBytes?.let(::galTransferAmount),
@@ -362,20 +367,6 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
                 export.launch("${safeTitle.ifBlank { "galgame" }}-$timestamp.zip")
             }, enabled = canSelect, modifier = Modifier.semantics { contentDescription = "导出 ZIP · $date" }) { Text("导出 ZIP") }
         }
-        val reviewed = inventory
-        if (pending == backup && canSelect && reviewed != null) {
-            val other = reference?.takeUnless { it == backup } ?: latest?.takeUnless { it == backup }
-            GalCompareSaves(library, game, backup, other, other != null && other == reference, latest,
-                allowRestore = selectedFolder != null && recovery == null,
-                onDismiss = { pending = null }, onRestore = restore@{ comparison ->
-                    if (pending != backup || reviewed != inventory || mutating || reading || readFailed) return@restore
-                    pending = null
-                    perform("已恢复所选备份，原目录已另存到「恢复前」。") {
-                        val safety = library.restoreSaveBackup(game, backup, reviewed, comparison)
-                        compareId = safety.id
-                    }
-                })
-        }
     }
     if (pages > 1) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         MotionTextButton(onClick = { page = current - 1 }, enabled = !mutating && current > 0) { Text("上一页") }
@@ -384,7 +375,30 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     }
     GalCloudSaveControls(game, library, enabled = allowed, refreshLocal = ::refresh,
         allowUpload = recovery == null && !reading && !readFailed && inventory != null,
-        backups = backups, canImport = canSelect && inventory != null, showLocalBackup = ::showLocalBackup)
+        backups = backups, canImport = canSelect && inventory != null, showLocalBackup = ::showLocalBackup,
+        reviewLocal = { backup ->
+            if (canSelect && !reading && !readFailed && backup in inventory?.backups.orEmpty()) pending = backup
+        })
+
+    // Imported receipts can point to a different local page or category. All entry points
+    // use the same read-only comparison, explicit confirmation and inventory guard.
+    val reviewed = inventory
+    val backup = pending
+    if (backup != null && canSelect && reviewed != null && backup in reviewed.backups) {
+        val other = reference?.takeUnless { it == backup } ?: latest?.takeUnless { it == backup }
+        GalCompareSaves(library, game, backup, other, other != null && other == reference, latest,
+            allowRestore = selectedFolder != null && recovery == null,
+            onDismiss = { pending = null }, onRestore = restore@{ comparison ->
+                if (pending != backup || reviewed != inventory || mutating || reading || readFailed) return@restore
+                pending = null
+                perform("已恢复所选备份，原目录已另存到「恢复前」。") {
+                    val safety = library.restoreSaveBackup(game, backup, reviewed, comparison)
+                    compareId = safety.id
+                    focusedBackup = safety.id
+                    reveal = safety.id
+                }
+            })
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -444,7 +458,7 @@ private fun GalCompareSaves(
                         Text(label, style = MaterialTheme.typography.labelLarge)
                         Text(formatInstantMillis(item.createdAt, "yyyy-MM-dd HH:mm:ss"), style = MaterialTheme.typography.titleSmall)
                         val kind = when {
-                            item.cloudVersionKey != null -> "云端导入"
+                            item.cloudVersionKey != null -> "云端导入 ${galCloudVersionLabel(item.cloudVersionKey)}"
                             item.sourceTitle != null -> "ZIP 导入"
                             item.preRestore -> "恢复前"
                             else -> "本机备份"

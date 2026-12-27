@@ -360,6 +360,14 @@ internal fun GalOnlinePanel(
     }
     fun stageAction(editionsVisible: Boolean) =
         if (editionsVisible && primaryAction == GalWorkAction.EDITIONS) GalWorkAction.SOURCE else primaryAction
+    fun actionLabel(action: GalWorkAction): String = when {
+        action == GalWorkAction.WAIT -> mode?.label ?: action.title
+        action == GalWorkAction.EDITIONS && needsChoice -> "选择库内版本"
+        action == GalWorkAction.EDITIONS && mode == GalEntryMode.MISSING -> "查看安装"
+        action == GalWorkAction.EDITIONS && records.isEmpty() -> "查看版本与资源"
+        action == GalWorkAction.PLAY && primary != null -> mode?.title(primary) ?: primary.playLabel()
+        else -> action.title
+    }
 
     CompositionLocalProvider(
         LocalMotionKeyboardFocus provides true,
@@ -377,6 +385,7 @@ internal fun GalOnlinePanel(
         GalWorkDetailLayout(game, picture, initial.stageId, initialTab, tab, ::selectTab, ::dismissDetail,
             active && entity == null, detailLoading, state, modifier,
             profileVisible = showProfile && active, onProfile = ::openProfile, stageActivity = activity,
+            primaryLabel = actionLabel(stageAction(tab == GalDetailTab.EDITIONS)),
             profileSheet = { art ->
                 GalProfileDataSheet(game, summary, synopsis, { description = it }, art, picture, onDismiss = { showProfile = false })
             },
@@ -406,15 +415,8 @@ internal fun GalOnlinePanel(
                             else ButtonDefaults.ContentPadding) {
                         Icon(action.icon, null, modifier = Modifier.size(if (compact) 16.dp else 18.dp))
                         Spacer(Modifier.width(6.dp))
-                        val label = when {
-                            action == GalWorkAction.WAIT -> mode?.label ?: action.title
-                            action == GalWorkAction.EDITIONS && needsChoice -> "选择库内版本"
-                            action == GalWorkAction.EDITIONS && mode == GalEntryMode.MISSING -> "查看安装"
-                            action == GalWorkAction.EDITIONS && records.isEmpty() -> "查看版本与资源"
-                            action == GalWorkAction.PLAY && primary != null -> mode?.title(primary) ?: primary.playLabel()
-                            else -> action.title
-                        }
-                        Text(label, maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                        Text(actionLabel(action), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelLarge)
                     }
                 }
             },

@@ -37,6 +37,7 @@ data class WebDavBackupConfig(
 /** In-memory credentials for one accepted transfer; never serialized or included in diagnostics. */
 internal class WebDavTransferSnapshot internal constructor(
     val config: WebDavBackupConfig, internal val password: String, val route: DownloadRouteSnapshot,
+    internal val revision: Long,
 )
 
 internal data class WebDavCompanionDocument(val payload: String?, val etag: String?) {
@@ -49,13 +50,25 @@ class WebDavBackupStore(private val context: PlatformContext) {
     private val _config = MutableStateFlow(readConfig())
     val config: StateFlow<WebDavBackupConfig> = _config.asStateFlow()
 
-    suspend fun saveConfiguration(endpoint: String, username: String, remotePath: String, password: String?): WebDavBackupConfig = withContext(Dispatchers.IO) {
+    // Shared by all wrappers for these preferences. Timestamps are not configuration changes.
+    internal val connectionRevision: StateFlow<Long> = revisions.asStateFlow()
+
+    private fun requireRevision(expected: Long) {
+        if (expected != revisions.value) throw ReadingBackupFailure("WebDAV 连接已更改，请重新读取。")
+    }
+
+    suspend fun saveConfiguration(endpoint: String, username: String, remotePath: String, password: String?): WebDavBackupConfig =
+        saveAtRevision(endpoint, username, remotePath, password, connectionRevision.value).first
+
+    internal suspend fun saveAtRevision(endpoint: String, username: String, remotePath: String, password: String?,
+        expected: Long): Pair<WebDavBackupConfig, Long> = withContext(Dispatchers.IO) {
         require(username.length <= 512) { "WebDAV 用户名过长。" }
         require(password == null || password.length <= 4096) { "WebDAV 密码过长。" }
         val nextUrl = normalizeEndpoint(endpoint)
         val nextUsername = username.trim()
         val nextPath = normalizeRemotePath(remotePath).joinToString("/")
         synchronized(lock) {
+            requireRevision(expected)
             val previous = readConfig()
             val oldUrl = previous.endpoint.toHttpUrlOrNull()
             if (previous.hasPassword && password == null &&
@@ -82,7 +95,8 @@ class WebDavBackupStore(private val context: PlatformContext) {
                 throw failure
             }
             if (password != null && previous.hasPassword) runCatching { deleteSecret(context, oldKey) }
-            readConfig().also { _config.value = it }
+            revisions.value += 1L
+            readConfig().also { _config.value = it } to revisions.value
         }
     }
 
@@ -108,9 +122,13 @@ class WebDavBackupStore(private val context: PlatformContext) {
         throw ReadingBackupFailure("无法写入 WebDAV 配置，请检查本机可用空间后重试。")
     }
 
-    suspend fun clearConfiguration() = withContext(Dispatchers.IO) {
+    suspend fun clearConfiguration() = clearAtRevision(connectionRevision.value)
+
+    internal suspend fun clearAtRevision(expected: Long) = withContext(Dispatchers.IO) {
         synchronized(lock) {
+            requireRevision(expected)
             commitConfiguration(disk.edit().clear())
+            revisions.value += 1L
             _config.value = readConfig()
             val primary = runCatching { deleteSecret(context, SECRET) }
             val alternate = runCatching { deleteSecret(context, ALTERNATE_SECRET) }
@@ -119,9 +137,13 @@ class WebDavBackupStore(private val context: PlatformContext) {
         }
     }
 
-    internal suspend fun captureTransfer(route: DownloadRouteSnapshot): WebDavTransferSnapshot = withContext(Dispatchers.IO) {
-        val credentials = readCredentials()
-        WebDavTransferSnapshot(credentials.first, credentials.second, route)
+    internal suspend fun captureTransfer(route: DownloadRouteSnapshot,
+        expected: Long = connectionRevision.value): WebDavTransferSnapshot = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            requireRevision(expected)
+            val credentials = credentialsLocked()
+            WebDavTransferSnapshot(credentials.first, credentials.second, route, expected)
+        }
     }
 
     /** A read-only collection request; does not create directories, transfer a backup or update timestamps. */
@@ -160,15 +182,18 @@ class WebDavBackupStore(private val context: PlatformContext) {
             val segments = normalizeRemotePath(credentials.first.remotePath)
             checkCompanionConnection(snapshot)
             segments.dropLast(1).indices.forEach { index ->
+                requireRevision(snapshot.revision)
                 val url = buildUrl(base, segments.take(index + 1), collection = true)
                 val response = execute(client, requestBuilder(url, credentials).method("MKCOL", RequestBody(ByteArray(0), null)).build(), "准备 WebDAV 目录")
                 if (response.code != 405) ensureSuccessful(response, "准备 WebDAV 目录")
             }
             val url = buildUrl(base, segments)
             // An explicit read catches existing files even on servers that ignore conditional PUT.
+            requireRevision(snapshot.revision)
             val head = execute(client, requestBuilder(url, credentials).method("HEAD", null).build(), "核对远端备份")
             val remote = if (head.code == 405 || head.code == 501 ||
                 (replaceRemote && head.isSuccessful && strongETag(head) == null)) {
+                requireRevision(snapshot.revision)
                 execute(client, requestBuilder(url, credentials).get().build(), "核对远端备份")
             } else head
             val request = requestBuilder(url, credentials)
@@ -186,7 +211,7 @@ class WebDavBackupStore(private val context: PlatformContext) {
             val response = execute(client, request.build(), "上传阅读备份")
             if (response.code == 412) throw ReadingBackupFailure("另一设备已更改远端备份，请重新预览后再上传。")
             ensureSuccessful(response, "上传阅读备份")
-            rememberTransfer(upload = true, expected = snapshot.config)
+            rememberTransfer(upload = true, snapshot = snapshot)
         } finally { transfer?.close() }
     }
 
@@ -207,13 +232,14 @@ class WebDavBackupStore(private val context: PlatformContext) {
             check(response.bytes.isNotEmpty()) { "远端备份为空。" }
             checkCompanionConnection(snapshot)
             val payload = response.text()
-            rememberTransfer(upload = false, expected = snapshot.config)
+            rememberTransfer(upload = false, snapshot = snapshot)
             payload
         } finally { transfer?.close() }
     }
 
-    internal fun checkCompanionConnection(snapshot: WebDavTransferSnapshot) {
-        val (current, secret) = readCredentials()
+    internal fun checkCompanionConnection(snapshot: WebDavTransferSnapshot) = synchronized(lock) {
+        requireRevision(snapshot.revision)
+        val (current, secret) = credentialsLocked()
         if (current.endpoint != snapshot.config.endpoint || current.username != snapshot.config.username ||
             current.remotePath != snapshot.config.remotePath || secret != snapshot.password)
             throw ReadingBackupFailure("WebDAV 连接已更改，请重新读取。")
@@ -299,13 +325,19 @@ class WebDavBackupStore(private val context: PlatformContext) {
         }
         return builder
     }
-    private fun readCredentials(): Pair<WebDavBackupConfig, String> = synchronized(lock) {
+    private fun readCredentials(): Pair<WebDavBackupConfig, String> = synchronized(lock) { credentialsLocked() }
+    private fun credentialsLocked(): Pair<WebDavBackupConfig, String> {
         val current = readConfig()
         check(current.configured) { "请先填写 WebDAV HTTPS 地址和远端文件。" }
         val password = if (current.hasPassword) readSecret(context, secretKey()) ?: error("已保存的 WebDAV 密码无法读取，请重新输入。") else ""
-        current to password
+        return current to password
     }
-    private fun rememberTransfer(upload: Boolean, expected: WebDavBackupConfig) = synchronized(lock) {
+    private fun rememberTransfer(upload: Boolean, snapshot: WebDavTransferSnapshot) = synchronized(lock) {
+        if (snapshot.revision != revisions.value) {
+            if (upload) throw ReadingBackupFailure("已上传到原连接。WebDAV 配置已变化，请核对远端文件。")
+            throw ReadingBackupFailure("WebDAV 连接已更改，请重新读取。")
+        }
+        val expected = snapshot.config
         val current = readConfig()
         if (current.endpoint == expected.endpoint && current.username == expected.username &&
             current.remotePath == expected.remotePath) {
@@ -359,6 +391,7 @@ class WebDavBackupStore(private val context: PlatformContext) {
         private const val ALTERNATE_SECRET = "webdav.password.alternate"
         // The background network checker can create a separate store for the same preferences.
         private val lock = StorageLock()
+        private val revisions = MutableStateFlow(0L)
         private const val MAX_BACKUP_BYTES = 8 * 1024 * 1024
         private val instanceLock = StorageLock()
         private var instance: WebDavBackupStore? = null

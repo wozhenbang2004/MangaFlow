@@ -3,7 +3,6 @@ package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -148,24 +147,17 @@ internal fun MangaAwardsScreen(
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 val choices = listOf<MangaAward?>(null) + MangaAward.entries
                 val labels = listOf("全部", "漫画大赏", "小学馆", "讲谈社")
-                val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                BoxWithConstraints(Modifier.weight(1f)) {
-                    val tabsWidth = maxWidth.coerceAtLeast(68.dp * fontScale * choices.size)
-                    Box(Modifier.horizontalScroll(rememberScrollState(), enabled = contentReady)) {
-                        MotionTabs(choices.indexOf(award), labels, onSelect = { index ->
-                            if (contentReady) {
-                                val next = choices[index]
-                                awardId = next?.id
-                                val available = MangaAwardsCatalog.years(next)
-                                val selectedYear = year
-                                if (selectedYear != null && selectedYear !in available) year = available.firstOrNull()
-                            }
-                        }, modifier = Modifier.width(tabsWidth).motionInputGate(contentReady),
-                            treatment = if (desktop) MotionTabTreatment.Soft else MotionTabTreatment.Underline,
-                            enabled = contentReady, controlHeight = 44.dp,
-                            fontSize = 12.sp, tooltips = choices.map { it?.title ?: "全部奖项" })
+                FittedChoiceTabs(labels, choices.indexOf(award), { index ->
+                    if (contentReady) {
+                        val next = choices[index]
+                        awardId = next?.id
+                        val available = MangaAwardsCatalog.years(next)
+                        val selectedYear = year
+                        if (selectedYear != null && selectedYear !in available) year = available.firstOrNull()
                     }
-                }
+                }, contentReady, Modifier.weight(1f).motionInputGate(contentReady),
+                    treatment = if (desktop) MotionTabTreatment.Soft else MotionTabTreatment.Underline,
+                    fontSize = 12.sp, captions = choices.map { it?.title ?: "全部奖项" })
                 val calendar = remember { MutableInteractionSource() }
                 MotionTextButton(interactionSource = calendar, onClick = {
                     focus.clearFocus(force = true)
@@ -552,18 +544,12 @@ private fun MangaAwardLookupDialog(
                             }
                             item("lookup-controls") {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    BoxWithConstraints(Modifier.fillMaxWidth()) {
-                                        val width = maxWidth.coerceAtLeast(324.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
-                                        Box(Modifier.horizontalScroll(rememberScrollState())) {
-                                            MotionTabs(site.ordinal, RankingSite.entries.map { it.title }, onSelect = { index ->
-                                                if (open) {
-                                                    focus.clearFocus(force = true)
-                                                    site = RankingSite.entries[index]
-                                                }
-                                            }, modifier = Modifier.width(width).motionInputGate(open),
-                                                treatment = MotionTabTreatment.Capsule, controlHeight = 44.dp, fontSize = 12.sp)
+                                    FittedChoiceTabs(RankingSite.entries.map { it.title }, site.ordinal, { index ->
+                                        if (open) {
+                                            focus.clearFocus(force = true)
+                                            site = RankingSite.entries[index]
                                         }
-                                    }
+                                    }, open, Modifier.fillMaxWidth().motionInputGate(open), fontSize = 12.sp)
                                     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(12.dp))
                                         .background(colors.onSurface.copy(alpha = .045f)).padding(start = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically) {

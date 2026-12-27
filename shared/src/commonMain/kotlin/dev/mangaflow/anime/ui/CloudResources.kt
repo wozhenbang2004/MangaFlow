@@ -2,15 +2,19 @@ package dev.mangaflow.anime.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -18,6 +22,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,7 +38,8 @@ import dev.mangaflow.galgame.WebsiteNavigation
 import dev.mangaflow.galgame.WebsiteMedia
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.openPlatformUrl
-import dev.mangaflow.ui.CatalogueKeywordField
+import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -48,7 +55,8 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
     index: IndexState, accounts: List<CloudAccount>, navigation: CloudNavigation,
     clock: State<Float>?, quarkStatus: QuarkLoginStatus?, active: Boolean,
     quarkSignIn: (ShareHint, CloudShareWebsite) -> Unit, retryShares: () -> Unit, retryDrive: (String) -> Unit,
-    browseDrive: (CloudAccount) -> Unit, editAccount: (CloudAccount) -> Unit, play: (AnimeEpisode, MediaAsset) -> Unit) {
+    browseDrive: (CloudAccount) -> Unit, editAccount: (CloudAccount) -> Unit,
+    fileCurrent: (CloudAccount, MediaAsset) -> Boolean, play: (AnimeEpisode, MediaAsset) -> Unit) {
     val owners = remember(accounts) { accounts.associateBy { it.id } }
     val episodes = detail.episodesById
     val shares = remember(index.rows) { index.rows.mapNotNull { hint -> hint.website?.let { hint to it } } }
@@ -96,11 +104,13 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
                     .joinToString(" · ")
             }
             CloudResourceRow(file.file.name, owner.label.ifBlank { owner.kind.label }, caption,
-                action = "播放或下载", open = { navigation.selected = file },
+                action = "播放或下载", active = active,
+                open = { if (fileCurrent(owner, file)) navigation.select(file, owner) },
                 modifier = Modifier.sceneArrival(clock, 2 + (start + position).coerceAtMost(3)),
                 trailing = if (file.confirmed && episode != null && episode.id == focus?.id) ({
                     val label = "播放已确认的" + animeEpisodeLabel(episode)
-                    MotionIconButton({ play(episode, file) }, Modifier.size(48.dp), tooltip = label) {
+                    MotionIconButton({ if (fileCurrent(owner, file)) play(episode, file) }, Modifier.size(48.dp),
+                        enabled = active, tooltip = label) {
                         Icon(Icons.Outlined.PlayArrow, label, Modifier.size(21.dp), tint = MaterialTheme.colorScheme.primary)
                     }
                 }) else null)
@@ -109,25 +119,43 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
     AnimeScrollableList(Modifier.weight(1f, fill = false), state = navigation.resources,
         contentPadding = PaddingValues(bottom = 16.dp)) {
         if (accounts.isNotEmpty()) item(key = "browse-drives") {
-            LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(accounts, key = { it.id }) { owner ->
-                    MotionTextButton({ browseDrive(owner) }, enabled = active) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val direct = accounts.size == 1 || accounts.size <= 3 && maxWidth >= 186.dp * scale * accounts.size
+                if (direct) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    accounts.forEach { owner ->
+                        MotionTextButton({ browseDrive(owner) }, Modifier.weight(1f, fill = false).heightIn(min = 44.dp),
+                            enabled = active, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                            Icon(Icons.Outlined.FolderOpen, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("浏览 " + owner.label.ifBlank { owner.kind.label }, Modifier.weight(1f, fill = false),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                } else Box {
+                    var expanded by remember(active, accounts) { mutableStateOf(false) }
+                    MotionTextButton({ expanded = true }, Modifier.heightIn(min = 44.dp), enabled = active) {
                         Icon(Icons.Outlined.FolderOpen, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("浏览 " + owner.label.ifBlank { owner.kind.label }, Modifier.widthIn(max = 180.dp),
+                        Text("浏览网盘 · ${accounts.size} 个账号", Modifier.weight(1f, fill = false),
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.Outlined.ExpandMore, "选择网盘账号", Modifier.size(18.dp))
                     }
+                    AnchoredActionMenu(expanded, accounts.map { owner ->
+                        val label = listOf(owner.label, owner.kind.label).filter(String::isNotBlank).distinct().joinToString(" · ")
+                        ActionMenuEntry(label, icon = Icons.Outlined.FolderOpen) { if (active) browseDrive(owner) }
+                    }, { expanded = false }, alignToStart = true)
                 }
             }
         }
         // Keep partial failures visible even when another provider already has results.
         index.error?.let { issue ->
-            item(key = "lookup-error") { CloudSearchIssue(issue, retryShares, enabled = !index.busy) }
+            item(key = "lookup-error") { CloudSearchIssue(issue, retryShares, enabled = active && !index.busy) }
         }
         items(failures, key = { "retry-" + it.first.id }) { (owner, message) ->
             val name = owner.label.ifBlank { owner.kind.label }
             Column {
-                CloudSearchIssue("$name · $message", { retryDrive(owner.id) }, enabled = owner.id !in snapshot.running)
+                CloudSearchIssue("$name · $message", { retryDrive(owner.id) }, enabled = active && owner.id !in snapshot.running)
                 MotionTextButton({ editAccount(owner) }, enabled = active, modifier = Modifier.semantics {
                     contentDescription = "$name 的账号设置"
                 }) { Text("账号设置") }
@@ -150,7 +178,7 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
             itemsIndexed(visibleShares, key = { _, share -> "share-" + animeHash(share.second.identity) },
                 contentType = { _, _ -> "share" }) { position, (hint, website) ->
                 val nativeQuark = remember(hint) { isQuarkShare(hint) }
-                CloudShareRow(hint, website, detail.subject.title, "查看分享", active = true,
+                CloudShareRow(hint, website, detail.subject.title, "查看分享", active = active,
                     single = visibleShares.size == 1, modifier = Modifier.sceneArrival(clock, 2 + (matches.size + position).coerceAtMost(3)),
                     trailing = if (nativeQuark && quarkStatus != null) ({
                         QuarkAccountBadge(quarkStatus, enabled = active) { quarkSignIn(hint, website) }
@@ -171,30 +199,85 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
 
 @Composable
 internal fun ColumnScope.CloudFileActions(detail: AnimeDetail, focus: AnimeEpisode?, item: MediaAsset,
-    owner: CloudAccount, controller: AnimeController, dismiss: () -> Unit, back: () -> Unit) {
-    var selected by remember(item.file.key) { mutableStateOf(item.episodeId ?: focus?.id) }
-    val episode = selected?.let(detail.episodesById::get)
-    AnimeScrollableList(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(bottom = 12.dp)) {
-        item {
-            Text(item.file.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    owner: CloudAccount, controller: AnimeController, dismiss: () -> Unit, back: () -> Unit,
+    active: Boolean, canUse: () -> Boolean) {
+    val tracks = remember(item) { item.matchedSubtitles() }
+    // A conflicting year, season or work may still carry a matching episode number.
+    // Never let that number silently bind a different release to the current work.
+    val conflict = !item.confirmed && item.confidence == Confidence.LOW && item.episodeId != null
+    val suggested = if (conflict) null else item.episodeId ?: focus?.id ?: detail.episodes.singleOrNull()?.id
+    var selected by remember(item.file.key) { mutableStateOf(suggested) }
+    var showTracks by remember(item.file.key) { mutableStateOf(false) }
+    // Null keeps the full automatic match. An empty set explicitly skips every external track.
+    var subtitleKeys by remember(item.file.key, tracks) { mutableStateOf<Set<String>?>(null) }
+    val episode = selected?.let(detail.episodesById::get)?.takeIf { it.subjectId == detail.subject.id }
+    val selectedTracks = subtitleKeys
+    val trackLabel = when {
+        selectedTracks == null -> "全部匹配 · ${tracks.size} 条"
+        selectedTracks.isEmpty() -> "不加载外挂"
+        else -> tracks.firstOrNull { it.key in selectedTracks }?.name ?: "请重新选择"
+    }
+    var submitted by remember(item.file.key) { mutableStateOf(false) }
+    val enabled = active && !submitted
+    val position = rememberLazyListState()
+    fun chooseTracks(keys: Set<String>?) {
+        if (!enabled || !canUse()) return
+        subtitleKeys = keys
+        showTracks = false
+        position.requestScrollToItem(0)
+    }
+    fun submit(download: Boolean) {
+        val current = episode ?: return
+        if (submitted || selected != current.id || subtitleKeys != selectedTracks || !canUse()) return
+        submitted = true
+        if (download) {
+            val chosen = item.copy(subtitles = if (selectedTracks == null) tracks else tracks.filter { it.key in selectedTracks })
+            controller.downloadDrive(detail, listOf(current to chosen))
+            back()
+        } else {
+            dismiss()
+            controller.playDrive(current, item, allowAutomaticCopy = false, subtitleKeys = selectedTracks)
+        }
+    }
+    AnimeScrollableList(Modifier.weight(1f, fill = false), state = position, contentPadding = PaddingValues(bottom = 12.dp)) {
+        item(key = "file") {
+            Text(item.file.name, style = MaterialTheme.typography.titleSmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
             AnimeQuietLabel(listOfNotNull(owner.label.ifBlank { owner.kind.label },
-                item.file.size?.takeIf { it >= 0L }?.let(::animeBytes),
-                item.subtitles.size.takeIf { it > 0 }?.let { "$it 条匹配字幕" }).joinToString(" · "),
-                Modifier.padding(top = 4.dp))
-            CloudEpisodeChooser(detail, selected, { selected = it })
-            CloudVideoActions(episode != null,
-                play = {
-                    episode?.let { current ->
-                        dismiss()
-                        controller.playDrive(current, item, allowAutomaticCopy = false)
+                item.file.size?.takeIf { it >= 0L }?.let(::animeBytes)).joinToString(" · "), Modifier.padding(top = 4.dp))
+            if (conflict && selected == null) AnimeQuietLabel("文件信息与本作可能不符，请手动选择对应集数。")
+            val ready = CloudEpisodeChooser(detail, selected, { selected = it }, enabled)
+            if (episode != null && selected == suggested && !item.confirmed)
+                AnimeQuietLabel(if (item.episodeId == null) "尚未匹配，请核对所选集数" else "根据文件名匹配，请核对集数")
+            CloudVideoActions(enabled && ready && episode != null, { submit(false) }, { submit(true) })
+        }
+        if (tracks.isNotEmpty()) {
+            item(key = "subtitles") {
+                MotionTextButton({ showTracks = !showTracks }, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    enabled = enabled, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    Icon(Icons.Outlined.Subtitles, null, Modifier.size(18.dp))
+                    Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                        Text("本次外挂字幕", style = MaterialTheme.typography.labelLarge)
+                        AnimeQuietLabel(trackLabel)
                     }
-                },
-                download = {
-                    episode?.let { current ->
-                        controller.downloadDrive(detail, listOf(current to item))
-                        back()
-                    }
-                })
+                    Icon(if (showTracks) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        if (showTracks) "收起字幕" else "选择字幕", Modifier.size(18.dp))
+                }
+            }
+            if (showTracks) {
+                item(key = "options") {
+                    AnimePaneChoice("全部匹配", selectedTracks == null, { chooseTracks(null) }, enabled = enabled)
+                    AnimePaneChoice("不加载外挂", selectedTracks?.isEmpty() == true,
+                        { chooseTracks(emptySet()) }, detail = "不影响视频内嵌字幕", enabled = enabled)
+                    AnimeQuietLabel("或只选一条用于本次播放或下载", Modifier.padding(horizontal = 8.dp, vertical = 6.dp))
+                }
+                items(tracks, key = { it.key }) { file ->
+                    val directory = file.path.substringBeforeLast('/').substringAfterLast('/')
+                    val summary = listOfNotNull(directory.takeIf { it.isNotBlank() },
+                        file.size?.takeIf { it >= 0L }?.let(::animeBytes)).joinToString(" · ")
+                    AnimePaneChoice(file.name, selectedTracks?.contains(file.key) == true,
+                        { chooseTracks(setOf(file.key)) }, detail = summary.takeIf { it.isNotBlank() }, enabled = enabled)
+                }
+            }
         }
     }
 }
@@ -262,8 +345,8 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
             item {
                 Text(file.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (matching) AnimeQuietLabel("正在匹配集数…")
-                else CloudEpisodeChooser(detail, selected, { selected = it }, enabled = !busy)
-                CloudVideoActions(!matching && episode != null && !busy, play = { useFile(false) }, download = { useFile(true) })
+                val ready = !matching && CloudEpisodeChooser(detail, selected, { selected = it }, enabled = !busy)
+                CloudVideoActions(ready && episode != null && !busy, play = { useFile(false) }, download = { useFile(true) })
                 if (busy) AnimeQuietLabel("正在准备视频…")
                 actionError?.let { AnimeQuietLabel(it) }
                 MotionTextButton({ video = null }, enabled = !busy) { Text("返回网盘页面") }
@@ -324,56 +407,110 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
 }
 
 @Composable
-internal fun CloudEpisodeChooser(detail: AnimeDetail, selected: String?, onSelect: (String) -> Unit, enabled: Boolean = true) {
+internal fun CloudEpisodeChooser(
+    detail: AnimeDetail, selected: String?, onSelect: (String) -> Unit, enabled: Boolean = true,
+): Boolean {
     val episodes = detail.episodes
-    var editing by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
-    val selectedEpisode = selected?.let(detail.episodesById::get)
-    val showEpisodes = editing || selectedEpisode == null
+    var editing by remember(detail.subject.id) { mutableStateOf(false) }
+    var query by remember(detail.subject.id) { mutableStateOf("") }
+    val selectedEpisode = selected?.let(detail.episodesById::get)?.takeIf { it.subjectId == detail.subject.id }
+    val showEpisodes = editing && episodes.size > 1 || selectedEpisode == null
     if (selectedEpisode != null) Row(verticalAlignment = Alignment.CenterVertically) {
-        AnimeQuietLabel(animeEpisodeLabel(selectedEpisode), Modifier.weight(1f))
+        AnimeQuietLabel(listOfNotNull(animeEpisodeLabel(selectedEpisode), animeEpisodeSubtitle(selectedEpisode))
+            .joinToString(" · "), Modifier.weight(1f))
         if (episodes.size > 1) MotionTextButton({ editing = !editing; query = "" }, enabled = enabled) {
             Text(if (editing) "收起" else "换集")
         }
     }
-    if (showEpisodes) {
-        if (selectedEpisode == null) AnimeQuietLabel(if (episodes.isEmpty()) "剧集列表还在加载" else "选择这个视频对应的集数")
-        if (episodes.size > 12) CatalogueKeywordField(query, { query = it }, "查找集数或标题", enabled)
-        val term = if (episodes.size > 12) query.trim() else ""
-        val choices = remember(episodes, term) {
-            if (term.isBlank()) return@remember episodes
-            val number = term.removePrefix("第").removeSuffix("集").trim().toDoubleOrNull()
-            val exact = number?.let { n -> episodes.filter { it.number == n } }.orEmpty()
-            exact.ifEmpty {
-                episodes.filter { ep ->
-                    animeEpisodeLabel(ep).contains(term, ignoreCase = true) || ep.title.contains(term, ignoreCase = true)
+    if (!showEpisodes) return true
+    if (selectedEpisode == null)
+        AnimeQuietLabel(if (episodes.isEmpty()) "剧集列表还在加载" else "选择这个视频对应的集数")
+    if (episodes.isEmpty()) return false
+    val finder = remember(detail.subject.id) { AnimeSearchInput("", limit = 120) }
+    val focus = LocalFocusManager.current
+    val searchable = episodes.size > 6
+    if (searchable) AnimeSearchField(query, { query = it }, "查找集数或标题",
+        enabled = enabled, input = finder, onSubmit = { focus.clearFocus() },
+        emptyHint = "查找集数或标题", showLabel = false, directory = true)
+    val term = if (searchable) query.trim() else ""
+    // Use the same displayed-number and episode-kind rules as the main catalogue.
+    val lookup = rememberAnimeEpisodeLookup(episodes, enabled && term.isNotEmpty())
+    var result by remember(episodes, term) { mutableStateOf<List<AnimeEpisode>?>(null) }
+    LaunchedEffect(enabled, lookup, term) {
+        if (enabled && term.isNotEmpty() && lookup != null && result == null)
+            result = withContext(Dispatchers.Default) { lookup.find(term) }
+    }
+    val choices = if (term.isEmpty()) episodes else result
+    if (choices.isNullOrEmpty()) {
+        AnimeQuietLabel(if (choices == null) "正在查找剧集…" else "没有符合条件的剧集")
+        return false
+    }
+    var anchor by remember(choices, selected) {
+        mutableIntStateOf(choices.indexOfFirst { it.id == selected }.coerceAtLeast(0))
+    }
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = if (maxWidth >= 460.dp * scale) 2 else 1
+        val capacity = columns * 3
+        val start = anchor / capacity * capacity
+        val end = minOf(start + capacity, choices.size)
+        Column(Modifier.fillMaxWidth()) {
+            if (choices.size > capacity) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                AnimeQuietLabel("${start + 1}–$end / ${choices.size} 集", Modifier.weight(1f))
+                MotionIconButton({ anchor = (start - capacity).coerceAtLeast(0) }, Modifier.size(44.dp),
+                    enabled && start > 0, "上一组剧集") {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "上一组剧集", Modifier.size(18.dp))
+                }
+                MotionIconButton({ anchor = end.coerceAtMost(choices.lastIndex) }, Modifier.size(44.dp),
+                    enabled && end < choices.size, "下一组剧集") {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, "下一组剧集", Modifier.size(18.dp))
                 }
             }
-        }
-        if (choices.isEmpty() && episodes.isNotEmpty()) AnimeQuietLabel("没有符合条件的剧集")
-        key(term) {
-            val start = if (term.isEmpty()) choices.indexOfFirst { it.id == selected }.coerceAtLeast(0) else 0
-            LazyRow(state = rememberLazyListState(start)) {
-                items(choices, key = { it.id }) { ep ->
-                    MotionTextButton({ onSelect(ep.id); editing = false; query = "" }, enabled = enabled) {
-                        Text(animeEpisodeLabel(ep))
+            for (row in start until end step columns) Row(Modifier.fillMaxWidth()) {
+                for (i in row until row + columns) {
+                    if (i >= end) Spacer(Modifier.weight(1f)) else {
+                        val episode = choices[i]
+                        key(episode.id) {
+                            AnimePaneChoice(animeEpisodeLabel(episode), selected == episode.id, {
+                                if (enabled && (if (searchable) query.trim() else "") == term) {
+                                    focus.clearFocus()
+                                    onSelect(episode.id)
+                                    editing = false
+                                    query = ""
+                                }
+                            }, detail = animeEpisodeSubtitle(episode), enabled = enabled && episode.subjectId == detail.subject.id,
+                                modifier = Modifier.weight(1f).animeSearchResults(finder, enabled && searchable))
+                        }
                     }
                 }
             }
         }
     }
+    // Keep the previous target from being submitted while the user is changing it.
+    return false
 }
 
 @Composable
 internal fun CloudVideoActions(enabled: Boolean, play: () -> Unit, download: () -> Unit,
     playLabel: String = "在线播放", downloadLabel: String = "下载") {
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        MotionButton(play, Modifier.weight(1f), enabled) { Text(playLabel) }
-        MotionTextButton(download, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) {
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val secondary: @Composable (Modifier) -> Unit = { modifier ->
+        MotionTextButton(download, enabled = enabled, modifier = modifier.heightIn(min = 44.dp)) {
             Icon(Icons.Outlined.Download, null, Modifier.size(18.dp))
             Spacer(Modifier.width(4.dp))
             Text(downloadLabel)
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+        if (maxWidth < 124.dp + 16.dp * (playLabel.length + downloadLabel.length) * scale) {
+            Column(Modifier.fillMaxWidth()) {
+                MotionButton(play, Modifier.fillMaxWidth().heightIn(min = 44.dp), enabled) { Text(playLabel) }
+                secondary(Modifier.fillMaxWidth())
+            }
+        } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            MotionButton(play, Modifier.weight(1f).heightIn(min = 44.dp), enabled) { Text(playLabel) }
+            secondary(Modifier)
         }
     }
 }

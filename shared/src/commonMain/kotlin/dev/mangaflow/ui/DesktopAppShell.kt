@@ -768,14 +768,18 @@ internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (
     val access = LocalPlatformAccessibilityPreferences.current
     val contrast = access.increaseContrast
     val minimum = minimumWidth ?: desktopTabContentWidth(labels)
-    SectionTabViewport(selected, labels.size, minimum, modifier) { rail ->
-        MotionTabs(selected, labels, onSelect, Modifier.width(rail), treatment = MotionTabTreatment.Soft,
+    val indicator = if (contrast || access.reduceTransparency) colors.primaryContainer else colors.onSurface.copy(alpha = .075f)
+    BoxWithConstraints(modifier) {
+        if (maxWidth < minimum) {
+            FittedChoiceTabs(labels, selected, onSelect, true, Modifier.fillMaxWidth(), height = 36.dp,
+                indicator = indicator)
+        } else MotionTabs(selected, labels, onSelect,
+            Modifier.width(if (constraints.hasBoundedWidth) maxWidth else minimum), treatment = MotionTabTreatment.Soft,
             fullWidthIndicator = false, controlHeight = 34.dp, fontSize = 13.sp,
             track = Color.Transparent,
             foreground = colors.onSurface,
             muted = if (contrast) colors.onSurface else colors.onSurfaceVariant,
-            indicator = if (contrast || access.reduceTransparency) colors.primaryContainer else colors.onSurface.copy(alpha = .075f),
-            selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
+            indicator = indicator, selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
     }
 }
 

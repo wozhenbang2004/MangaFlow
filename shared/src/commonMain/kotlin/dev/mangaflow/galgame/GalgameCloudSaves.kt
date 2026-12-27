@@ -1,9 +1,22 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.secureRandomBytes
 import dev.mangaflow.platform.sha256
+import dev.mangaflow.platform.storage.PreferencesEditor
+import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.storage.WebDavBackupConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 internal data class GalCloudSaveVersion(
     val name: String, val uploadedAt: Long, val size: Long?, val localKey: String,
@@ -11,13 +24,25 @@ internal data class GalCloudSaveVersion(
 
 internal data class GalCloudSaveListing(val versions: List<GalCloudSaveVersion>, val connection: String)
 
+internal enum class GalCloudPublication { NONE, UNCERTAIN, ACCEPTED }
+
+/** One user action owns a route and configuration revision across dispatcher changes. A
+ * terminal receipt survives cancellation between the IO return and the UI continuation. */
+internal class GalCloudTransfer(val revision: Long, val route: DownloadRouteSnapshot) :
+    AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<GalCloudTransfer>
+    val publication = MutableStateFlow(GalCloudPublication.NONE)
+}
+
 /** Only application-authored transport messages may pass through to the UI.
  * Filesystem, server and client failures can contain paths or credentials. */
-internal class GalCloudRequestFailure(message: String) : IllegalStateException(message)
+internal class GalCloudRequestFailure(message: String, val accessDenied: Boolean = false) : IllegalStateException(message)
 
 internal fun galCloudFailure(error: Exception): String {
+    if (error is GalPairingChanged) return "配对已在别处更改，请重新读取配对。"
     if (error is GalCloudRequestFailure) return error.message ?: "云存档传输失败。"
     return when (error.message) {
+        "游戏正在启动或运行，请先退出游戏并等待存档写回。" -> "请先退出游戏并等待结算，再传送存档。"
         "WebDAV 连接已更改，请重新读取。", "WebDAV 线路已更改，请刷新后重试。",
         "WebDAV 连接或配对码已更改，请重新读取云端版本。" -> "连接或配对已更改，请重新读取云端版本。"
         "云端存档校验失败，请换一个版本。", "这份云端存档属于另一组配对，已停止导入。" ->
@@ -45,6 +70,61 @@ internal fun defaultGalCloudPairing(game: GalGame): String {
 }
 
 internal fun newGalCloudPairing(): String = secureRandomBytes(32).galCloudHex()
+
+internal fun galCloudGroup(code: String) = sha256(code.encodeToByteArray()).galCloudHex().take(8).uppercase()
+
+// Display only. Equality, duplicate detection and imports always use the full receipt.
+internal fun galCloudVersionLabel(key: String) = "#" + key.take(8).uppercase()
+
+internal class GalPairingChanged : IllegalStateException()
+internal data class GalPairingCodes(val current: String?, val previous: String?, val claimed: Boolean = true) {
+    val needsPin get() = current == null || !claimed
+    override fun toString() = "GalPairingCodes(redacted)"
+}
+
+/** The storage panel and details can both hold the same pairing. A late read must never
+ * pin its old default over a newer explicit choice, or replace that choice's undo slot. */
+internal class GalCloudPairings(context: PlatformContext, game: GalGame) {
+    private val prefs = preferences(context, "galgame_cloud_saves_v1")
+    private val legacy = sha256(game.id.encodeToByteArray()).galCloudHex()
+    private val addedAt = game.addedAt
+    private val owner = "owner/$legacy"
+    private val key: String get() = if (prefs.getLong(owner, addedAt) == addedAt) legacy else "$legacy/$addedAt"
+
+    private fun readAt(id: String) = GalPairingCodes(
+        normalizedGalCloudPairing(prefs.getString(id)), normalizedGalCloudPairing(prefs.getString("previous/$id")),
+        claimed = id != legacy || prefs.contains(owner),
+    )
+
+    suspend fun read(): GalPairingCodes = withContext(Dispatchers.IO) { lock.withLock { readAt(key) } }
+
+    suspend fun change(expected: GalPairingCodes, next: GalPairingCodes): Unit = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val id = key
+            if (readAt(id) != expected) throw GalPairingChanged()
+            val claim = id == legacy && !prefs.contains(owner)
+            if (expected == next && !claim) return@withLock
+            fun PreferencesEditor.code(name: String, value: String?) =
+                if (value == null) remove(name) else putString(name, value)
+            fun write(codes: GalPairingCodes, rollback: Boolean): Boolean {
+                val edit = prefs.edit().code(id, codes.current).code("previous/$id", codes.previous)
+                // Keep old installations' pairing, but never bind a recreated id to a claimed group.
+                if (claim) {
+                    if (rollback) edit.remove(owner) else edit.putLong(owner, addedAt)
+                }
+                return edit.commit()
+            }
+            currentCoroutineContext().ensureActive()
+            if (!runCatching { write(next, rollback = false) }.getOrDefault(false)) {
+                // Both preference adapters can update memory before reporting a failed commit.
+                runCatching { write(expected, rollback = true) }
+                error("无法保存配对码，请检查本机存储空间。")
+            }
+        }
+    }
+
+    private companion object { val lock = Mutex() }
+}
 
 internal fun ByteArray.galCloudHex(): String = joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
 

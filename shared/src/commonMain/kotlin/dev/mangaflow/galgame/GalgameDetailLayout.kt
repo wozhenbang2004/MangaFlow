@@ -7,7 +7,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -98,6 +97,7 @@ import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
+import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.MediaDetailTitle
 import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.glass.MangaHazeRuntime
@@ -119,7 +119,6 @@ import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.screenFitSceneInsets
 import dev.mangaflow.ui.searchKeyboardVisible
 import dev.mangaflow.ui.useLandscapeDestinationTabs
-import dev.mangaflow.ui.SectionTabViewport
 import dev.mangaflow.ui.motion.rememberTabLabelPixels
 import kotlin.math.roundToInt
 
@@ -166,6 +165,7 @@ internal fun GalWorkDetailLayout(
     onProfile: () -> Unit,
     profileSheet: @Composable (GalDetailArt?) -> Unit,
     stageActivity: String?,
+    primaryLabel: String,
     primary: @Composable (editionsVisible: Boolean, openEditions: () -> Unit) -> Unit,
     secondary: @Composable (asMenu: Boolean, editionsVisible: Boolean) -> Unit,
     body: @Composable () -> Unit,
@@ -332,7 +332,14 @@ internal fun GalWorkDetailLayout(
                             },
                         )
                     } else {
-                        val narrow = usableWidth - edge * 2 < 330.dp * fontScale
+                        val labelStyle = MaterialTheme.typography.labelLarge
+                        val textWidths = rememberTabLabelPixels(listOf(primaryLabel, "加入游戏库", "编辑库记录"),
+                            labelStyle.fontSize, FontWeight.Bold, FontWeight.Medium, labelStyle)
+                        // Reserve both button paddings, icons and the independent source shortcut.
+                        val fullActions = with(LocalDensity.current) {
+                            (textWidths[0] + maxOf(textWidths[1], textWidths[2])).toDp()
+                        } + 174.dp
+                        val narrow = usableWidth - edge * 2 < fullActions
                         val reading = tab != GalDetailTab.OVERVIEW
                         val stageHeight = if (reading) minOf(sceneHeight, 270.dp,
                             maxOf(usableHeight * .29f, minOf(154.dp * fontScale, usableHeight * .4f))) else sceneHeight
@@ -343,7 +350,7 @@ internal fun GalWorkDetailLayout(
                                 Box(Modifier.weight(1f)) {
                                     CompositionLocalProvider(LocalContentColor provides DetailSceneInk) { placeTabs(false, true) }
                                 }
-                                if (narrow) CompositionLocalProvider(LocalContentColor provides DetailSceneInk) {
+                                if (typing) CompositionLocalProvider(LocalContentColor provides DetailSceneInk) {
                                     placeSecondary(true, tab == GalDetailTab.EDITIONS)
                                 }
                             }
@@ -352,9 +359,12 @@ internal fun GalWorkDetailLayout(
                             if (!typing) GalDetailScene(game, artwork, compact, short || narrow || reading,
                                 showMetadata && stageHeight >= 177.dp * fontScale, edge, active && !profileVisible, onProfile,
                                 modifier = Modifier.fillMaxWidth().height(stageHeight).sceneArrival(entrance, 0, 5.dp)) {
-                                Row(Modifier.sceneArrival(entrance, 2, 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    placePrimary(tab == GalDetailTab.EDITIONS, openEditions)
-                                    if (!narrow) placeSecondary(false, tab == GalDetailTab.EDITIONS)
+                                Row(Modifier.fillMaxWidth().sceneArrival(entrance, 2, 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Box(Modifier.weight(1f, fill = false)) {
+                                        placePrimary(tab == GalDetailTab.EDITIONS, openEditions)
+                                    }
+                                    placeSecondary(narrow, tab == GalDetailTab.EDITIONS)
                                 }
                             }
                             Box(Modifier.fillMaxWidth().weight(1f).background(MaterialTheme.colorScheme.surface),
@@ -522,7 +532,7 @@ private fun GalDetailScene(
                             maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                Box(Modifier.heightIn(min = 48.dp).horizontalScroll(rememberScrollState())) {
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                     CompositionLocalProvider(LocalContentColor provides DetailSceneInk) { actions() }
                 }
             }
@@ -669,7 +679,8 @@ private fun GalDetailTabs(
     val compact = LocalGalCompactDetail.current
     val tabSize = if (compact) 11.sp else 12.sp
     val pixels = rememberTabLabelPixels(labels, tabSize, FontWeight.Bold, FontWeight.Medium)
-    val width = maxOf(36.dp, with(LocalDensity.current) { pixels.max().toDp() } + 8.dp) * tabs.size
+    val cell = maxOf(36.dp, with(LocalDensity.current) { pixels.max().toDp() } + 8.dp)
+    val width = cell * tabs.size
     val preferIcons = landscape || useLandscapeDestinationTabs()
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // A side pane often fits all eight text labels but not eight icon + text cells.
@@ -677,13 +688,31 @@ private fun GalDetailTabs(
             GalgameIconRail(selected, labels, remember { tabs.map(GalDetailTab::icon) }, { onSelectTab(tabs[it]) },
                 enabled = active, foreground = ink, muted = ink.copy(alpha = .70f))
         } else {
-            SectionTabViewport(selected, tabs.size, width, Modifier.fillMaxWidth(), enabled = active) { rail ->
-                MotionTabs(selected, labels, { onSelectTab(tabs[it]) }, enabled = active,
-                    modifier = Modifier.width(rail), foreground = ink,
-                    muted = ink.copy(alpha = if (highContrast) .94f else .70f),
-                    treatment = MotionTabTreatment.Underline, indicator = ink,
-                    selectedFontWeight = FontWeight.Bold, fontSize = tabSize,
-                    controlHeight = if (compact) 44.dp else 48.dp)
+            val overflow = maxWidth < width
+            val slots = if (overflow) ((maxWidth - 48.dp) / cell).toInt().coerceAtLeast(0) else tabs.size
+            // Keep the active destination visible even when the side panel only fits a few tabs.
+            val visible = remember(slots, selected) {
+                when {
+                    slots < 2 -> emptyList()
+                    selected < slots -> tabs.take(slots)
+                    else -> tabs.take(slots - 1) + tab
+                }
+            }
+            Row(Modifier.fillMaxWidth().focusGroup(), verticalAlignment = Alignment.CenterVertically) {
+                if (visible.isNotEmpty()) {
+                    MotionTabs(visible.indexOf(tab), visible.map(GalDetailTab::title), { i -> visible.getOrNull(i)?.let(onSelectTab) },
+                        enabled = active, modifier = Modifier.weight(1f), foreground = ink,
+                        muted = ink.copy(alpha = if (highContrast) .94f else .70f),
+                        treatment = MotionTabTreatment.Underline, indicator = ink,
+                        selectedFontWeight = FontWeight.Bold, fontSize = tabSize,
+                        controlHeight = if (compact) 44.dp else 48.dp)
+                }
+                if (overflow) GalChoiceMenu(if (visible.isEmpty()) tab.title else "全部作品栏目",
+                    enabled = active, overflowGlyph = if (visible.isEmpty()) null else 20.dp) {
+                    for (item in tabs) add(ActionMenuEntry(item.title, icon = item.icon, selected = item == tab) {
+                        onSelectTab(item)
+                    })
+                }
             }
         }
     }
@@ -718,7 +747,7 @@ private fun GalDetailSceneFooter(
             overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
         if (activity != null) Text(activity, color = DetailSceneInk, maxLines = 1,
             overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
-        Box(Modifier.heightIn(min = 48.dp).horizontalScroll(rememberScrollState())) {
+        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             CompositionLocalProvider(LocalContentColor provides DetailSceneInk) { actions() }
         }
     }

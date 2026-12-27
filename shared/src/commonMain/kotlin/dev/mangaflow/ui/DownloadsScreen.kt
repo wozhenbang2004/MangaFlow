@@ -62,6 +62,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Search
@@ -190,8 +191,6 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTabContent
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
@@ -1346,6 +1345,10 @@ fun DownloadsScreen(
             return
         }
         if (importBusy) return
+        if (pending.source is LocalImportSource.Drive && !pending.source.book.isCurrent()) {
+            importError = "网盘账号或线路已变化，请重新选择文件。"
+            return
+        }
         val folder = pending.source as? LocalImportSource.Folder
         if (folder != null && (reviewed == null || reviewed.plan.uri != folder.uri || reviewed.count <= 0)) return
         val original = pending.repair
@@ -2211,11 +2214,10 @@ fun DownloadsScreen(
             DesktopManagementToolbar("下载", Modifier.align(Alignment.TopCenter)
                 .onSizeChanged { headerHeightPx = it.height },
                 navigation = navigation, minimumToolsWidth = 840.dp, horizontalInset = if (desktopSplit) 24.dp else contentInset) {
-                MotionTabs(filter.ordinal, DownloadFilter.entries.map { it.label }, { index ->
+                FittedChoiceTabs(DownloadFilter.entries.map { it.label }, filter.ordinal, { index ->
                     selectFilter(DownloadFilter.entries[index])
-                }, modifier = if (stackedTools) Modifier.width(410.dp * density.fontScale.coerceAtLeast(1f))
-                    else Modifier.widthIn(max = 420.dp).weight(1f, fill = false),
-                    treatment = MotionTabTreatment.Soft, controlHeight = 36.dp)
+                }, active, if (stackedTools) Modifier.width(410.dp * density.fontScale.coerceAtLeast(1f))
+                    else Modifier.widthIn(max = 420.dp).weight(1f, fill = false), height = 36.dp)
                 if (!stackedTools) Spacer(Modifier.weight(1f))
                 if (!managing) TextButton(enabled = currentEntries.isNotEmpty(),
                     onClick = { managing = true; selectedTasks = emptyMap() }) { Text("选择") }
@@ -2918,7 +2920,17 @@ private fun LocalComicPicker(visible: Boolean, allowed: Boolean, desktop: Boolea
         picked(uris.takeIf { it.isNotEmpty() }?.let { LocalImportSource.Images(it.distinct()) })
     }
     val folderPicker = rememberFolderPicker { uri -> picked(uri?.let { LocalImportSource.Folder(it) }) }
-    MotionDialog(visible = visible,
+    var browsing by remember(visible, scopeKey, originalChapter, allowed) { mutableStateOf(false) }
+    if (browsing) DriveBookPicker(novel = false, onDismiss = { browsing = false }) { book ->
+        if (browsing && visible && allowed && request == null) {
+            browsing = false
+            onDismiss()
+            val initial = book.name.substringBeforeLast('.').trim().take(120).ifBlank { "本地漫画" }
+            onPicked(PendingLocalImport(LocalImportSource.Drive(book), originalChapter?.manga?.title ?: initial,
+                originalChapter?.chapter?.title ?: "第 1 话", repair = originalChapter))
+        }
+    }
+    MotionDialog(visible = visible && !browsing,
         onDismissRequest = onDismiss, maximumWidth = if (desktop) 416.dp else MangaLayout.PanelWidth) {
         FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
             var showFormats by remember { mutableStateOf(false) }
@@ -2954,6 +2966,10 @@ private fun LocalComicPicker(visible: Boolean, allowed: Boolean, desktop: Boolea
                 LocalImportChoice(Icons.Outlined.FolderOpen, "文件夹", if (originalChapter == null) "合并或按目录分话" else "原章节图片目录", enabled = visible && request == null) {
                     if (!begin()) return@LocalImportChoice
                     folderPicker.launch(null)
+                }
+                if (platformKind != PlatformKind.IOS) LocalImportChoice(Icons.Outlined.CloudQueue,
+                    "网盘原件", "WebDAV · OpenList", enabled = visible && allowed && request == null && !browsing) {
+                    if (visible && allowed && request == null) browsing = true
                 }
                 TextButton(onClick = { showFormats = !showFormats }) {
                     Icon(Icons.Outlined.Info, null, Modifier.size(16.dp), tint = secondary)
@@ -3022,12 +3038,14 @@ private fun LocalImportDetailsDialog(
         "第 $number 话"
     }
     val sourceIcon = when (displayed.source) {
+        is LocalImportSource.Drive -> Icons.Outlined.CloudQueue
         is LocalImportSource.Archive -> Icons.Outlined.Inventory2
         is LocalImportSource.Pdf -> Icons.Outlined.PictureAsPdf
         is LocalImportSource.Images -> Icons.Outlined.Collections
         is LocalImportSource.Folder -> Icons.Outlined.FolderOpen
     }
     val sourceLabel = when (displayed.source) {
+        is LocalImportSource.Drive -> "网盘 · ${displayed.source.book.name} · ${downloadBytes(displayed.source.book.size)}"
         is LocalImportSource.Archive -> "CBZ / ZIP"
         is LocalImportSource.Pdf -> "PDF · 按原页序"
         is LocalImportSource.Images -> "${displayed.source.uris.size} 张图片"
@@ -3114,7 +3132,8 @@ private fun LocalImportDetailsDialog(
                         }, scaleContent = false) { Text(it) }
                     }
                 }
-                if (showStorageNote) Text(if (displayed.source is LocalImportSource.Pdf)
+                if (showStorageNote) Text(if (displayed.source is LocalImportSource.Pdf ||
+                    displayed.source is LocalImportSource.Drive && displayed.source.book.name.endsWith(".pdf", true))
                     "PDF 按原页序保存为图片，大页面会按比例缩放。原文件保留，移动或删除原文件不影响已导入内容。"
                     else "保存为离线章节，原文件保留。移动或删除原文件不影响已导入内容。",
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)

@@ -109,10 +109,12 @@ internal fun NovelShelf(
     val order = NovelShelfOrder.valueOf(sort)
     if (library.saved.isEmpty()) {
         Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
-            CatalogueState("书架还没有轻小说", "从发现页把喜欢的版本加入书架，或从本机导入 EPUB、TXT。",
+            val supported = platformKind != PlatformKind.IOS
+            CatalogueState("书架还没有轻小说", if (supported) "从发现页加入喜欢的版本，或从本机、网盘导入 TXT 和 EPUB。"
+                else "从发现页把喜欢的版本加入书架。",
                 Modifier.widthIn(max = 560.dp).padding(horizontal = inset)) {
                 MotionButton(onDiscover, enabled = active) { Text("去发现") }
-                MotionTextButton(onImport, enabled = canImport) { Text("导入小说") }
+                if (supported) MotionTextButton(onImport, enabled = canImport) { Text("导入小说") }
             }
         }
         return
@@ -282,10 +284,12 @@ internal fun NovelShelf(
                     ShelfSection.WAITING -> "这里收录书架中尚无阅读记录的作品。"
                     ShelfSection.FOLLOWED -> "在作品详情里开启追更。"
                     ShelfSection.BOOKMARKS -> "在阅读器添加段落书签，即可从作品目录直接跳转。"
-                    ShelfSection.LOCAL -> "可多选 EPUB 或 TXT。移出书架的副本可在下载页重新加入。"
+                    ShelfSection.LOCAL -> if (platformKind == PlatformKind.IOS) "当前设备不支持本地小说导入。"
+                        else "本机文件可多选，网盘每次导入一本。移出书架的副本可在下载页重新加入。"
                     ShelfSection.UPDATED -> "在作品详情里开启追更后，点击书架上方的刷新按钮检查更新。"
                     ShelfSection.FAILED -> "重试中的作品可在追更里查看。"
-                    else -> "导入本地文件，或在目录中下载章节。"
+                    else -> if (platformKind == PlatformKind.IOS) "可在目录中下载章节。"
+                        else "从本机或网盘导入文件，或在目录中下载章节。"
                 }, when {
                     filter == ShelfSection.FAILED -> "查看追更"
                     filter == ShelfSection.LOCAL && terms.isEmpty() && canImport -> "导入小说"

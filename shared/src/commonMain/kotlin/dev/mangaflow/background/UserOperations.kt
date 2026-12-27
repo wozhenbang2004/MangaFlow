@@ -33,11 +33,13 @@ internal object UserOperationKeys {
 }
 
 internal sealed interface LocalImportInput {
+    class Drive(val book: dev.mangaflow.anime.cloud.DriveBook) : LocalImportInput
     data class Archive(val uri: String) : LocalImportInput
     data class Pdf(val uri: String) : LocalImportInput
     data class Images(val uris: List<String>) : LocalImportInput
     data class Folder(val uri: String) : LocalImportInput
     fun documents(): List<String> = when (this) {
+        is Drive -> emptyList()
         is Archive -> listOf(uri)
         is Pdf -> listOf(uri)
         is Images -> uris
@@ -45,7 +47,9 @@ internal sealed interface LocalImportInput {
     }
 }
 
-internal class InspectedReadingBackup(val payload: String, val info: LibraryBackupInfo)
+internal class InspectedReadingBackup(
+    val payload: String, val info: LibraryBackupInfo, val webDavRevision: Long? = null,
+)
 internal class ExportedReadingBackup(val payload: String, val partial: Boolean)
 internal data class WebDavOperationDraft(
     val endpoint: String, val username: String, val password: String, val remotePath: String,
@@ -64,6 +68,7 @@ internal fun ApplicationOperations.importLocal(
         if (restore == null) "导入本地漫画" else "修复本地章节",
         onTerminal = { releasePickedDocuments(acceptedInput.documents()) }) {
         when (acceptedInput) {
+            is LocalImportInput.Drive -> store.importDriveBook(acceptedInput.book, mangaTitle, chapterTitle, restore)
             is LocalImportInput.Archive -> store.importArchive(acceptedInput.uri, mangaTitle, chapterTitle, restore)
             is LocalImportInput.Pdf -> store.importPdf(acceptedInput.uri, mangaTitle, chapterTitle, restore)
             is LocalImportInput.Images -> store.importImages(acceptedInput.uris, mangaTitle, chapterTitle, restore)
@@ -142,11 +147,12 @@ internal fun ApplicationOperations.inspectReadingBackup(
 
 internal fun ApplicationOperations.restoreReadingBackup(
     library: LibraryStore, review: ReadingBackupReview, allProfilesConfirmed: Boolean,
+    webDavRevision: Long? = null,
 ): ApplicationOperationHandle<String> {
     val accepted = review.selected
     require(accepted.isNotEmpty() && (allProfilesConfirmed || accepted.none { it.includesAllProfiles }))
     return submit(UserOperationKeys.BACKUP, ApplicationOperationKind.BACKUP_RESTORE,
-        "恢复阅读记录") { library.restoreBackup(review) }
+        "恢复阅读记录") { library.restoreBackup(review, webDavRevision) }
 }
 
 /** Configuration and route intent are fixed for this explicit operation, never silently replayed. */
@@ -155,6 +161,7 @@ internal fun ApplicationOperations.webDav(
     action: String, draft: WebDavOperationDraft?, route: DownloadRouteSnapshot,
     replaceRemote: Boolean, confirmed: Boolean, selected: Set<ReadingBackupPart>,
 ): ApplicationOperationHandle<InspectedReadingBackup?> {
+    val revision = store.connectionRevision.value
     val selectedParts = selected.toSet()
     require(action != "upload" || (confirmed && selectedParts.isNotEmpty()))
     val kind = when (action) {
@@ -165,18 +172,18 @@ internal fun ApplicationOperations.webDav(
     val title = when (action) { "upload" -> "上传阅读备份"; "download" -> "读取远端备份"; else -> "保存备份连接" }
     return submit(UserOperationKeys.BACKUP, kind, title) {
         if (action == "clear") {
-            store.clearConfiguration()
+            store.clearAtRevision(revision)
             return@submit null
         }
         val accepted = requireNotNull(draft)
-        store.saveConfiguration(accepted.endpoint, accepted.username, accepted.remotePath,
-            accepted.password.takeIf { it.isNotEmpty() })
+        val saved = store.saveAtRevision(accepted.endpoint, accepted.username, accepted.remotePath,
+            accepted.password.takeIf { it.isNotEmpty() }, revision)
         if (action == "save") return@submit null
-        val snapshot = store.captureTransfer(route)
+        val snapshot = store.captureTransfer(route, saved.second)
         when (action) {
             "upload" -> { store.upload(library.exportBackup(selectedParts), snapshot, replaceRemote); null }
             "download" -> store.download(snapshot).let { payload ->
-                InspectedReadingBackup(payload, library.inspectBackup(payload))
+                InspectedReadingBackup(payload, library.inspectBackup(payload), snapshot.revision)
             }
             else -> error("未知 WebDAV 操作")
         }

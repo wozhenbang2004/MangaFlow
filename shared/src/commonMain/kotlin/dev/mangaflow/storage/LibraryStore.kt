@@ -565,7 +565,7 @@ class LibraryStore(context: Context) {
         }
     }
 
-    internal suspend fun restoreBackup(review: ReadingBackupReview): String = withContext(Dispatchers.IO) {
+    internal suspend fun restoreBackup(review: ReadingBackupReview, webDavRevision: Long? = null): String = withContext(Dispatchers.IO) {
         backupLock.withLock {
             val selected = review.selected
             val decoded = decodeBackup(review.payload, selected)
@@ -576,6 +576,8 @@ class LibraryStore(context: Context) {
             }
             if (decoded.novelLibrary != null) NovelLibraryStore.get(application).awaitRestoreReady()
             review.verifyAll()
+            if (webDavRevision != null && WebDavBackupStore.get(application).connectionRevision.value != webDavRevision)
+                throw ReadingBackupFailure("WebDAV 连接已变化，请关闭预览后重新读取。")
             currentCoroutineContext().ensureActive()
             // Validate all selected sections first. The stores commit independently, so a failure
             // receipt names the actual completed sections rather than claiming a global rollback.

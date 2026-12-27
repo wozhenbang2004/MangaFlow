@@ -11,12 +11,17 @@ import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.storage.StorageLock
 import dev.mangaflow.platform.applicationContext
+import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 internal const val CLOUD_SOURCE = "anime-cloud"
+private const val SUBTITLE_TICKET_BUDGET_MS = 2_500L
+private const val SUBTITLE_TICKET_MS = 1_700L
+private const val SUBTITLE_READERS = 3
+
 internal class CloudPlayback(
     val account: CloudAccount, val option: AnimeEpisodeOption, val asset: AnimePlaybackAsset,
     val missingSubtitles: Int,
@@ -29,6 +34,47 @@ internal fun MediaAsset.option(account: CloudAccount, episode: AnimeEpisode, edi
     val source = AnimeSourceEpisode(key, file.name, "cloud:$key", episode.number, episode.kind,
         group = account.label, edition = edition)
     return AnimeEpisodeOption(CLOUD_SOURCE, account.label, title, source, confirmed = true)
+}
+
+internal fun MediaAsset.matchedSubtitles(): List<CloudFile> =
+    subtitles.filter { it.accountId == file.accountId && it.isSubtitle }.distinctBy { it.key }
+
+/** The first supported subtitle is the player's default. Preserve the match order
+ * even if a later language resolves first. A slow ticket must not hold every lane. */
+private suspend fun CloudDriveProvider.subtitleTickets(
+    files: List<CloudFile>, videoUrl: String, current: () -> Boolean,
+): List<AnimeSubtitle> {
+    if (files.isEmpty() || CloudCapability.SUBTITLE !in capabilities) return emptyList()
+    val tickets = arrayOfNulls<AnimeSubtitle>(files.size)
+    val cursor = atomic(0)
+    withTimeoutOrNull(SUBTITLE_TICKET_BUDGET_MS) {
+        repeat(minOf(SUBTITLE_READERS, files.size)) {
+            launch {
+                while (isActive) {
+                    val index = cursor.getAndIncrement()
+                    if (index >= files.size || !current()) break
+                    val file = files[index]
+                    val resolved = try {
+                        withTimeoutOrNull(SUBTITLE_TICKET_MS) lookup@{
+                            val ticket = subtitle(file)
+                            if (!ticket.file.isSubtitle || ticket.file.key != file.key) return@lookup null
+                            val url = animeMediaUrl(ticket.url).toString()
+                            if (url == videoUrl) return@lookup null
+                            AnimeSubtitle(file.key, url, file.name, mimeType = file.subtitleMime, headers = ticket.headers)
+                        }
+                    } catch (_: Exception) {
+                        // A provider can cancel its own ticket. Propagate cancellation of the playback visit.
+                        currentCoroutineContext().ensureActive()
+                        null
+                    }
+                    currentCoroutineContext().ensureActive()
+                    tickets[index] = resolved
+                }
+            }
+        }
+    }
+    currentCoroutineContext().ensureActive()
+    return tickets.filterNotNull().distinctBy { it.url }
 }
 
 internal class CloudMedia private constructor(private val context: PlatformContext, val accounts: DriveAccounts) {
@@ -60,24 +106,18 @@ internal class CloudMedia private constructor(private val context: PlatformConte
         if (!download && !transcode && !access.seekable) error("网盘未支持随机读取，请选择完整下载后播放")
         val edition = if (transcode) "网盘转码 " + access.label else "原文件"
         val option = item.option(account, episode, edition.trim())
-        val sidecars = if (download) emptyList() else item.subtitles.mapNotNull { file ->
-            if (file.accountId != account.id || !file.isSubtitle) return@mapNotNull null
-            try {
-                val ticket = driver.subtitle(file)
-                if (ticket.file.key != file.key) return@mapNotNull null
-                AnimeSubtitle(file.key, animeMediaUrl(ticket.url).toString(), file.name, mimeType = file.subtitleMime,
-                    headers = ticket.headers)
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) { null }
-        }
-        check(this@CloudMedia.account(account.id) == account && route == this@CloudMedia.route()) { "网盘账号或网络路线已变化，请重新选择" }
+        val videoUrl = animeMediaUrl(access.url).toString()
+        val files = item.matchedSubtitles()
+        fun current() = this@CloudMedia.account(account.id) == account && route == this@CloudMedia.route()
+        val sidecars = if (download) emptyList() else driver.subtitleTickets(files, videoUrl, ::current)
+        check(current()) { "网盘账号或网络路线已变化，请重新选择" }
         val media = AnimePlaybackAsset(
             id = access.assetId, sourceId = CLOUD_SOURCE, sourceEpisodeId = item.file.key,
-            url = animeMediaUrl(access.url).toString(), route = route, episodeId = episode.id,
+            url = videoUrl, route = route, episodeId = episode.id,
             title = detail.subject.title + " · " + episode.title, headers = access.headers,
             edition = option.episode.edition, subtitles = sidecars, sourceRevision = account.id,
             subjectId = detail.subject.id, subjectTitle = detail.subject.title, episodeTitle = episode.title,
-            driveFile = item.file, driveSubtitles = item.subtitles,
+            driveFile = item.file, driveSubtitles = files,
             driveSeriesFolderKey = copies.seriesFolder(item.file),
             driveTranscoded = transcode, driveCanTranscode = canTranscode,
             mimeType = access.mimeType ?: when (item.file.name.substringAfterLast('.').lowercase()) {
@@ -87,7 +127,7 @@ internal class CloudMedia private constructor(private val context: PlatformConte
                 "webm" -> "video/webm"
                 else -> null
             })
-        CloudPlayback(account, option, media, if (download) 0 else item.subtitles.size - sidecars.size)
+        CloudPlayback(account, option, media, if (download) 0 else files.size - sidecars.size)
     }
 
     companion object {

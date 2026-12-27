@@ -4,7 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
@@ -81,6 +81,7 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 
 /** Desktop page tools share one baseline rather than a separate floating phone capsule. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun DesktopManagementToolbar(
     title: String,
@@ -103,10 +104,12 @@ internal fun DesktopManagementToolbar(
                     navigation()
                     DesktopPageHeading(title)
                 }
-                // Only the real tools scroll; the navigation and page title keep their anchor.
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp), content = content)
+                // A narrower desktop still has a keyboard and a pointer. Keep every
+                // tool on a complete line, with the heading and navigation anchored.
+                FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    content()
+                }
             }
         } else Row(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,

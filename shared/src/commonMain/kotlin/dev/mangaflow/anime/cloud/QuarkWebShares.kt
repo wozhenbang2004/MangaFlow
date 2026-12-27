@@ -7,7 +7,9 @@ import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.wallTimeMillis
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 
 private const val PageSize = 50
 private const val ImportPath = "/漫流"
@@ -30,10 +32,12 @@ internal class QuarkWebShares(context: PlatformContext) {
         directory(link, share, parent, page, session)
     }
 
-    suspend fun video(link: QuarkLink, entry: QuarkShareEntry, onStep: suspend (String) -> Unit): SharedVideo =
+    suspend fun video(link: QuarkLink, entry: QuarkShareEntry, expectedAccountId: String,
+        onStep: suspend (String) -> Unit): SharedVideo =
         auth.useSession(accountProof = true) { session ->
             val owner = auth.account.value ?: throw DriveAuthRequired()
             if (session == null) throw DriveAuthRequired()
+            check(owner.id == expectedAccountId) { "夸克账号已变化，请核对账号后重新选择" }
             check(entry.video) { "请选择视频文件" }
             val key = animeHash(listOf(owner.id, link.id, entry.id, entry.stamp, entry.size).joinToString("\u0000"))
             val record = copies.getString(key)
@@ -53,6 +57,8 @@ internal class QuarkWebShares(context: PlatformContext) {
                         .put("fid_token_list", JSONArray(listOf(selected.shareKey))).put("to_pdir_fid", target)
                         .put("pwd_id", link.id).put("stoken", share).put("pdir_fid", "0")
                         .put("pdir_save_all", false).put("exclude_fids", JSONArray()).put("scene", "link")
+                    currentCoroutineContext().ensureActive()
+                    auth.requireCurrent(session)
                     rememberCopy(key, "submitting")
                     val saved = api("share/sharepage/save", session, body = body, base = QuarkShareApi)
                     // An explicit error can be retried. A lost acknowledgement cannot safely replay the write.
@@ -164,8 +170,12 @@ internal class QuarkWebShares(context: PlatformContext) {
 
     private suspend fun api(path: String, session: QuarkWebSession?, query: Map<String, String> = emptyMap(),
         body: JSONObject? = null, base: String = QuarkWebApi,
-    ) = auth.call("$base/$path", mapOf("pr" to "ucpro", "fr" to "pc", "uc_param_str" to "",
-        "__t" to wallTimeMillis().toString()) + query, body, session)
+    ): QuarkWebReply {
+        currentCoroutineContext().ensureActive()
+        if (session != null) auth.requireCurrent(session)
+        return auth.call("$base/$path", mapOf("pr" to "ucpro", "fr" to "pc", "uc_param_str" to "",
+            "__t" to wallTimeMillis().toString()) + query, body, session)
+    }
 
     private fun rememberCopy(key: String, value: String) {
         check(copies.edit().putString(key, value).commit()) { "无法保存本机的夸克转存记录" }

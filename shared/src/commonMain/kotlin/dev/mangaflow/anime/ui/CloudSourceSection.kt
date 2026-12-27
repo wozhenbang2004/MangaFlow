@@ -25,6 +25,9 @@ import dev.mangaflow.ui.motion.*
 internal class CloudNavigation {
     var provider by mutableStateOf<String?>(null)
     var selected by mutableStateOf<MediaAsset?>(null)
+        private set
+    var selectedOwner by mutableStateOf<CloudAccount?>(null)
+        private set
     var website by mutableStateOf<CloudShareWebsite?>(null)
     var hint by mutableStateOf<ShareHint?>(null)
     var quark by mutableStateOf<QuarkShareVisit?>(null)
@@ -38,6 +41,12 @@ internal class CloudNavigation {
     val resources = LazyListState()
 
     val atRoot get() = accountSettings == null && selected == null && folder == null && transfer == null && website == null
+
+    fun select(item: MediaAsset, owner: CloudAccount) {
+        if (selected != null || !owner.enabled || item.file.accountId != owner.id) return
+        selectedOwner = owner
+        selected = item
+    }
 
     fun editAccount(account: CloudAccount, origin: DriveFolder? = null) {
         if (origin == null) {
@@ -94,7 +103,10 @@ internal class CloudNavigation {
             return true
         }
         when {
-            selected != null -> selected = null
+            selected != null -> {
+                selected = null
+                selectedOwner = null
+            }
             folder != null -> folder = folder?.back()
             transfer != null -> transfer = null
             website != null -> {
@@ -145,8 +157,7 @@ internal fun CloudSourceSheet(controller: AnimeController, detail: AnimeDetail, 
         val frame = if (navigation.atRoot || navigation.selected != null)
             Modifier.heightIn(max = minOf(640.dp, window.panelHeight))
             else Modifier.height(window.panelHeight)
-        Column(Modifier.fillMaxWidth().then(if (navigation.accountSettings != null) Modifier.imePadding() else Modifier)
-            .then(frame).animeSourceBackKeys(::goBack)) {
+        Column(Modifier.fillMaxWidth().imePadding().then(frame).animeSourceBackKeys(::goBack)) {
             CloudSourceBrowser(controller, detail, focus, media, navigation, visible = true,
                 back = ::goBack, dismiss = dismiss, direct = true,
                 isPickerCurrent = isPickerCurrent, close = close,
@@ -267,9 +278,12 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
         when {
             selected != null -> {
                 val owner = enabled.firstOrNull { it.id == selected.file.accountId }
-                if (owner == null || folder != null && owner != folder.account)
+                if (owner == null || owner != navigation.selectedOwner || folder != null && owner != folder.account)
                     AnimeMessage("此文件暂时不可用", action = "返回资源", onAction = back)
-                else CloudFileActions(detail, focus, selected, owner, controller, dismiss, back)
+                else CloudFileActions(detail, focus, selected, owner, controller, dismiss, back, visible) {
+                    canUseCurrentPicker() && navigation.selected === selected &&
+                        navigation.selectedOwner == owner && media.account(owner.id) == owner
+                }
             }
             folder != null -> DriveBrowser(media, folder, visible, canUse = {
                 canUseCurrentPicker() && navigation.folder === folder && navigation.selected == null &&
@@ -279,24 +293,38 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                     if (canUseCurrentPicker() && media.account(folder.account.id) == folder.account)
                         navigation.editAccount(folder.account, origin = folder)
                 },
-                onVideo = { navigation.selected = it }, onMatched = ::showMatches)
+                onVideo = { navigation.select(it, folder.account) }, onMatched = ::showMatches)
             transfer != null -> ShareTransferPane(media, detail, focus, transfer, enabled, navigation, visible,
-                select = { navigation.selected = it }, showMatches = ::showMatches,
+                select = { item ->
+                    if (canUseCurrentPicker() && navigation.transfer === transfer)
+                        enabled.firstOrNull { it.id == item.file.accountId && media.account(it.id) == it }
+                            ?.let { navigation.select(item, it) }
+                }, showMatches = ::showMatches,
                 play = { episode, file ->
-                    dismiss()
-                    controller.playDrive(episode, file)
+                    if (canUseCurrentPicker() && navigation.transfer === transfer &&
+                        enabled.any { it.id == file.file.accountId && media.account(it.id) == it }) {
+                        dismiss()
+                        controller.playDrive(episode, file)
+                    }
                 })
             quark != null && website != null -> QuarkSharePane(controller, detail, focus, media.quarkShares,
                 quark, website, visible, dismiss,
                 isCurrentVisit = { currentVisible && isPickerCurrent() &&
                     navigation.quark === quark && navigation.website === website },
                 hostAcceptsCallbacks = hostAcceptsCallbacks,
+                onSignedOut = { if (navigation.quark === quark) navigation.closeShare() },
                 onSignedIn = { navigation.completeQuarkSignIn(quark) })
             website != null -> CloudSharePane(controller, detail, focus, website, back, dismiss,
                 onTransfer = hint?.takeIf { it.transferAccounts(enabled).isNotEmpty() }?.let { source ->
                     { navigation.transfer = source }
                 })
             else -> CloudResources(detail, focus, snapshot, index, enabled, navigation, resultsClock,
+                fileCurrent = { owner, file ->
+                    canUseCurrentPicker() && navigation.atRoot && media.account(owner.id) == owner &&
+                        controller.driveResults.value?.let { (subject, latest) ->
+                            subject == detail.subject.id && file in latest.items
+                        } == true
+                },
                 browseDrive = { owner ->
                     if (canUseCurrentPicker() && navigation.atRoot && media.account(owner.id) == owner)
                         navigation.folder = DriveFolder(owner, owner.root)

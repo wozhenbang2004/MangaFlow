@@ -25,6 +25,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.rememberHazeState
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.dismissSearchKeyboardOnScroll
 import dev.mangaflow.ui.EmptyMessage
@@ -98,7 +100,8 @@ internal fun NovelPersonalPane(
     val terms = remember(query) { readingTerms(query.orEmpty()) }
     val hasUpdates = remember(library.following, localSourceId) { library.following.any { it.sourceId != localSourceId } }
     val checking = remember(following, library.following) { following.any { it.key in library.following && it.value.checking } }
-    val canImport = active && !imports.busy && libraryReady && !library.readUnavailable
+    val importVisible = platformKind != PlatformKind.IOS && (tab == NovelTab.SHELF || tab == NovelTab.DOWNLOADS)
+    val canImport = importVisible && active && !imports.busy && libraryReady && !library.readUnavailable
     val clear = { onQuery(null) }
     KeepSearchSceneStable(active && query != null)
     Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitSceneInsets()).imePadding()
@@ -106,22 +109,23 @@ internal fun NovelPersonalPane(
         horizontalAlignment = Alignment.CenterHorizontally) {
         NovelWorkspaceHeader(tab, onTab, navigation, navigationVisible = navigationVisible,
             modifier = Modifier.motionInputGate(active),
-            toolsWidth = when {
+            toolsWidth = (if (importVisible) 44.dp else 0.dp) + when {
                 tab != NovelTab.SHELF -> 0.dp
-                !hasUpdates -> 88.dp
-                else -> 132.dp
+                !hasUpdates -> 44.dp
+                else -> 88.dp
             },
             backdrop = backdrop, actions = {
-                MotionIconButton(onClick = onImport, enabled = canImport, modifier = Modifier.size(44.dp),
-                    tooltip = "导入 EPUB 或 TXT，可多选") {
-                    Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT，可多选")
+                if (importVisible) MotionIconButton(onClick = onImport, enabled = canImport, modifier = Modifier.size(44.dp),
+                    tooltip = "从本机或网盘导入小说") {
+                    Icon(Icons.Outlined.FileOpen, "从本机或网盘导入 TXT、EPUB")
                 }
-                if (hasUpdates) MotionIconButton(onClick = onCheckFollowing,
+                if (tab == NovelTab.SHELF && hasUpdates) MotionIconButton(onClick = onCheckFollowing,
                     enabled = active && !checking && libraryReady && !library.readUnavailable,
                     modifier = Modifier.size(44.dp), tooltip = "联网检查全部追更", glyphMotion = GlyphMotion.Rotate) {
                     Icon(Icons.Outlined.Refresh, if (checking) "正在检查追更" else "联网检查全部追更")
                 }
-                MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp), tooltip = "轻小说书架工具") {
+                if (tab == NovelTab.SHELF) MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp),
+                    enabled = active, tooltip = "轻小说书架工具") {
                     Icon(Icons.Outlined.MoreVert, "轻小说书架工具")
                 }
             }, searchAction = {
@@ -153,7 +157,8 @@ internal fun NovelPersonalPane(
                 requester, Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset), active)
         }
         if (tab == NovelTab.SHELF || tab == NovelTab.DOWNLOADS) {
-            NovelImportStrip(imports, active, Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset))
+            NovelImportStrip(imports, active, library, onOpenBook,
+                Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset))
         }
         Box(Modifier.weight(1f).widthIn(max = contentLimit).fillMaxWidth().mangaHazeSource(backdrop)
             .sceneArrival(arrival, 2), contentAlignment = Alignment.Center) {

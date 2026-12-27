@@ -38,6 +38,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     )
     val websiteAccounts = NovelWebsiteAccounts.get(context)
     val local = LocalNovelSource(context)
+    val importWorker by lazy { NovelImportWorker(this, scope) }
     val online: List<NovelSource> = listOf(
         copy,
         LightNovelSource(), WenkuNovelSource(websiteAccounts), LinovelSource(), SfNovelSource(),

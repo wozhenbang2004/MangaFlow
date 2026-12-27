@@ -1,5 +1,7 @@
 package dev.mangaflow.novel
 
+import dev.mangaflow.anime.cloud.DriveBook
+import dev.mangaflow.anime.cloud.DriveBookFailure
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.PlatformContext
@@ -12,9 +14,12 @@ import dev.mangaflow.platform.storage.filesDir
 import dev.mangaflow.storage.documentDisplayName
 import dev.mangaflow.storage.documentMimeType
 import dev.mangaflow.storage.openDocument
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -50,6 +55,18 @@ internal data class LocalNovelCopy(
 )
 
 internal data class LocalNovelImport(val book: NovelBook, val reused: Boolean, val repaired: Boolean)
+
+/** Temporary input grants. Neither the picker URI nor the provider registration is
+ * part of a library record, a retry receipt or the identity of an imported copy. */
+internal sealed interface NovelOriginal {
+    class Document(val uri: String) : NovelOriginal
+    class Drive(val book: DriveBook) : NovelOriginal
+
+    fun requireCurrent() {
+        if (this is Drive && !book.isCurrent())
+            throw DriveBookFailure("网盘账号或线路已变化，请重新选择原件。")
+    }
+}
 
 // Version 1 stored cN as both id and locator. Carry the layout with cursors
 // through portable backups, where the book index itself is intentionally absent.
@@ -112,55 +129,111 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
 
     override suspend fun search(query: String, page: Int): NovelPage = NovelPage()
 
-    suspend fun displayName(uri: String): String = withContext(Dispatchers.IO) {
-        documentDisplayName(app, uri).substringAfterLast('/').substringAfterLast('\\')
+    suspend fun displayName(input: NovelOriginal): String = withContext(Dispatchers.IO) {
+        when (input) {
+            is NovelOriginal.Document -> documentDisplayName(app, input.uri).substringAfterLast('/').substringAfterLast('\\')
+            is NovelOriginal.Drive -> {
+                input.requireCurrent()
+                val name = input.book.name
+                if (name.isBlank() || name.length > 512 || name.any {
+                    it == '/' || it == '\\' || it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069'
+                }) throw DriveBookFailure("网盘文件名异常，请重命名后重新选择。")
+                name
+            }
+        }
     }
 
     suspend fun importDocument(
-        uri: String, name: String, expectedId: String?, imported: Set<String>, snapshot: () -> NovelLibraryState,
-    ): LocalNovelImport? = withContext(Dispatchers.IO) {
+        input: NovelOriginal, name: String, expectedId: String?, imported: Set<String>,
+        snapshot: () -> NovelLibraryState, onPublished: (LocalNovelImport?) -> Unit, onDriveCopied: suspend () -> Unit,
+    ): Unit = withContext(Dispatchers.IO) {
         val extension = when (name.substringAfterLast('.', "").lowercase()) {
             "epub" -> "epub"
             "txt" -> "txt"
-            else -> when (documentMimeType(app, uri).substringBefore(';').lowercase()) {
-                "application/epub+zip" -> "epub"
-                "text/plain" -> "txt"
-                else -> error("请选择 TXT 或 EPUB 小说。")
-            }
-        }
-        check(root.novelDirectoryExists() || root.mkdirs() && root.novelDirectoryExists()) { "无法建立本地小说目录。" }
-        val staging = StorageFile(root, ".import-${randomUuid()}")
-        check(!staging.exists() && staging.mkdir() && staging.novelDirectoryExists()) { "无法准备本地小说导入。" }
-        try {
-            val original = StorageFile(staging, "original.$extension")
-            val limit = if (extension == "txt") 16L * 1024 * 1024 else 80L * 1024 * 1024
-            val buffer = ByteArray(64 * 1024)
-            var copied = 0L
-            openDocument(app, uri).use { input ->
-                original.outputStream().use { output ->
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        copied += count
-                        require(copied <= limit) { "${extension.uppercase()} 文件超过 ${limit / 1024 / 1024} MB。" }
-                        output.write(buffer, length = count)
-                    }
+            else -> {
+                if (input !is NovelOriginal.Document) throw DriveBookFailure("请选择 TXT 或 EPUB 小说。")
+                when (documentMimeType(app, input.uri).substringBefore(';').lowercase()) {
+                    "application/epub+zip" -> "epub"
+                    "text/plain" -> "txt"
+                    else -> error("请选择 TXT 或 EPUB 小说。")
                 }
             }
-            require(copied > 0) { "所选小说没有内容。" }
+        }
+        val limit = if (extension == "txt") 16L * 1024 * 1024 else 80L * 1024 * 1024
+        if (input is NovelOriginal.Drive && input.book.size !in 1L..limit)
+            throw DriveBookFailure("${extension.uppercase()} 文件须有内容且不能超过 ${limit / 1024 / 1024} MB。")
+        check(root.novelDirectoryExists() || root.mkdirs() && root.novelDirectoryExists()) { "无法建立本地小说目录。" }
+        val staging = StorageFile(root, ".import-${randomUuid()}")
+        check(!staging.exists() && staging.mkdir()) { "无法准备本地小说导入。" }
+        try {
+            check(staging.novelDirectoryExists()) { "无法准备本地小说导入。" }
+            val original = StorageFile(staging, "original.$extension")
+            when (input) {
+                is NovelOriginal.Document -> copyDocument(input.uri, original, extension, limit)
+                is NovelOriginal.Drive -> {
+                    // The selected provider writes here directly. Its URL never becomes
+                    // a platform document and there is no second full-size copy.
+                    val space = staging.usableSpace
+                    if (space in 1L until input.book.size)
+                        throw DriveBookFailure("本机空间不足以保存原件，请清理后重新选择。")
+                    val copied = try {
+                        input.book.copyTo(original, limit)
+                    } catch (cancelled: CancellationException) {
+                        // A provider timeout need not mean the user cancelled this import.
+                        currentCoroutineContext().ensureActive()
+                        input.requireCurrent()
+                        throw DriveBookFailure("网盘传输中断，请检查连接后重新选择。")
+                    }
+                    currentCoroutineContext().ensureActive()
+                    input.requireCurrent()
+                    if (copied != input.book.size || original.localFileSize() != copied)
+                        throw DriveBookFailure("网盘原件未完整传入，请重新选择。")
+                    onDriveCopied()
+                }
+            }
+            currentCoroutineContext().ensureActive()
             val bookId = sha256File(original.path)
-            require(expectedId == null || expectedId == bookId) { "文件内容与原书不一致。请重新选择导入这本书时的原件。" }
-            if (bookId in imported) return@withContext null
+            currentCoroutineContext().ensureActive()
+            if (expectedId != null && expectedId != bookId) {
+                val message = "文件内容与原书不一致。请重新选择导入这本书时的原件。"
+                if (input is NovelOriginal.Drive) throw DriveBookFailure(message)
+                error(message)
+            }
+            if (bookId in imported) return@withContext onPublished(null)
             val destination = directory(bookId)
             val fallbackTitle = name.substringBeforeLast('.', name).trim().ifBlank { "本地小说" }
-            localPublication.withLock {
+            val result = localPublication.withLock {
                 currentCoroutineContext().ensureActive()
                 publish(bookId, destination, staging, original, extension, fallbackTitle, expectedId != null, snapshot)
             }
+            // Record the local commit on this dispatcher. A cancellation on the
+            // return trip to the window must not lose an already published file.
+            onPublished(result)
         } finally {
-            staging.retireNovelGeneration()
+            if (!staging.retireNovelGeneration()) withContext(NonCancellable) {
+                // A cancelled transport may still be releasing its Windows file handle.
+                delay(200L)
+                staging.retireNovelGeneration()
+            }
         }
+    }
+
+    private suspend fun copyDocument(uri: String, original: StorageFile, extension: String, limit: Long) {
+        val buffer = ByteArray(64 * 1024)
+        var copied = 0L
+        openDocument(app, uri).use { input ->
+            original.outputStream().use { output ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    copied += count
+                    require(copied <= limit) { "${extension.uppercase()} 文件超过 ${limit / 1024 / 1024} MB。" }
+                    output.write(buffer, length = count)
+                }
+            }
+        }
+        require(copied > 0) { "所选小说没有内容。" }
     }
 
     private suspend fun publish(
@@ -182,6 +255,7 @@ internal class LocalNovelSource(context: PlatformContext) : NovelSource {
                 ordinal < titles.length() && chapter.locator == chapterLocator(chapter.id, 2) &&
                     chapter.title == titles.getString(ordinal) && block < counts.getString(ordinal).toInt()
             }
+            currentCoroutineContext().ensureActive()
             return LocalNovelImport(readBook(bookId, destination, oldIndex), reused = true, repaired = false)
         }
         val previousBook = saved.saved.firstOrNull { it.key == key }

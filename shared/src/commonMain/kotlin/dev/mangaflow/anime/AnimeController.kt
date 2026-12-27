@@ -840,7 +840,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     // Keep only the file selection and playback mode. A retry cannot replay a remote copy.
     private data class DriveAttempt(val episode: AnimeEpisode, val item: MediaAsset?, val account: CloudAccount?,
         val cache: Boolean, val transcode: Boolean, val restorePosition: Long? = null, val restorePlaying: Boolean? = null,
-        val restoreRequest: HandoffRequest? = null)
+        val restoreRequest: HandoffRequest? = null, val subtitleKeys: Set<String>? = null)
     private var pendingDriveAttempt: DriveAttempt? = null
 
     private fun observeDrives(media: CloudMedia) {
@@ -922,8 +922,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             automaticPlaybackLines(episode.id, screen).isNotEmpty()
 
     internal fun playDrive(requested: AnimeEpisode, selected: MediaAsset? = null, checkpoint: AnimeWatchProgress? = null,
-        cache: Boolean = state.value.driveCacheRequested, transcode: Boolean = false, allowAutomaticCopy: Boolean = true) {
-        val request = DriveAttempt(requested, selected, selected?.let { cloud?.account(it.file.accountId) }, cache, transcode)
+        cache: Boolean = state.value.driveCacheRequested, transcode: Boolean = false, allowAutomaticCopy: Boolean = true,
+        subtitleKeys: Set<String>? = null) {
+        val request = DriveAttempt(requested, selected, selected?.let { cloud?.account(it.file.accountId) }, cache, transcode,
+            subtitleKeys = subtitleKeys?.toSet()?.takeIf { selected != null })
         openDrive(request, checkpoint = checkpoint, allowAutomaticCopy = allowAutomaticCopy)
     }
 
@@ -1001,13 +1003,22 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 val chosen = if (copied.file != item.file) copied.copy(confirmed = false) else copied
                 pendingDriveAttempt = request.copy(item = chosen, account = account)
                 check(media.account(account.id) == account) { "网盘账号已变化，请重新选择本集文件" }
-                val opened = media.resolve(detail, episode, chosen, transcode = transcode)
+                // A one-off subtitle choice follows this file's retries and mode changes only.
+                // Confirm the full match below so subsequent visits keep every discovered track.
+                val forPlayback = request.subtitleKeys?.let { ids ->
+                    chosen.copy(subtitles = chosen.subtitles.filter { it.key in ids })
+                } ?: chosen
+                val opened = media.resolve(detail, episode, forPlayback, transcode = transcode)
                 if (!current()) return@launch
-                check(opened.account == account) { "网盘账号已变化，请重新选择本集文件" }
+                fun checkTicket() = check(opened.account == account && media.account(account.id) == account &&
+                    opened.asset.route == media.route()) { "网盘账号或网络路线已变化，请重新选择本集文件" }
+                checkTicket()
                 if (!chosen.confirmed || chosen.episodeId != episode.id)
                     media.discovery.confirm(detail, episode.id, chosen)
                 if (!current()) return@launch
-                val drive = DriveAttempt(episode, chosen.copy(episodeId = episode.id, confirmed = true), account, cache, transcode)
+                checkTicket()
+                val drive = DriveAttempt(episode, chosen.copy(episodeId = episode.id, confirmed = true), account, cache,
+                    transcode, subtitleKeys = request.subtitleKeys)
                 val previous = active?.takeIf { it.detail.subject.id == episode.subjectId }
                 val live = previous?.takeIf { it.episode.id == episode.id }?.let { old ->
                     playerInstance?.state?.value?.takeIf { belongsTo(old, it) && !it.ended }
@@ -1025,7 +1036,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     explicitEnhancementPolicy = previousPolicy)
                 if (!current()) return@launch
                 if (restoring) rollback = null
-                if (opened.missingSubtitles > 0) notice("部分外挂字幕无法读取，可继续观看")
+                if (opened.missingSubtitles > 0) notice(if (opened.asset.subtitles.isEmpty())
+                    "外挂字幕暂未就绪，已先播放正片。" else "有 ${opened.missingSubtitles} 条外挂字幕未就绪，其余可用。")
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 if (!current()) return@launch
@@ -1137,6 +1149,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal fun downloadDrive(detail: AnimeDetail, entries: List<Pair<AnimeEpisode, MediaAsset>>) {
         val media = cloud ?: return
         if (detail.isLocalVideo || state.value.detail?.subject?.id != detail.subject.id || entries.isEmpty()) return
+        val owners = media.accounts.accounts.value.filter { it.enabled }.associateBy { it.id }
         scope.launch {
             enhancements
             var accepted = 0
@@ -1144,7 +1157,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             for ((episode, item) in entries.distinctBy { it.first.id }) {
                 if (episode.subjectId != detail.subject.id || episode !in detail.episodes) continue
                 try {
+                    val owner = owners[item.file.accountId] ?: throw DriveAuthRequired()
+                    check(media.account(owner.id) == owner) { "网盘账号已变化，请重新选择文件" }
                     val opened = media.resolve(detail, episode, item, download = true)
+                    check(opened.account == owner && media.account(owner.id) == owner &&
+                        opened.asset.route == media.route()) { "网盘账号或网络路线已变化，请重新选择文件" }
                     downloads.enqueue(detail.subject, episode, opened.asset, opened.account.label)
                     accepted++
                 } catch (cancel: CancellationException) { throw cancel }

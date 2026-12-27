@@ -1,10 +1,8 @@
 package dev.mangaflow.ui
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -461,18 +459,16 @@ internal fun MangaTrackingSheet(
                                 val statuses = MangaTrackingStatus.entries.filter {
                                     provider != MangaTrackingProvider.BANGUMI || it != MangaTrackingStatus.REPEATING
                                 }
-                                val statusChoices: @Composable () -> Unit = {
+                                FlowRow(Modifier.fillMaxWidth().padding(top = 4.dp)) {
                                     statuses.forEach { status ->
                                         MotionTextButton(onClick = { chosenStatus = status }, enabled = enabled,
-                                            modifier = Modifier.semantics { selected = chosenStatus == status },
+                                            modifier = Modifier.heightIn(min = 44.dp).semantics { selected = chosenStatus == status },
                                             colors = ButtonDefaults.textButtonColors(
                                                 contentColor = if (chosenStatus == status) colors.primary else colors.onSurfaceVariant)) {
                                             Text(status.label, fontWeight = if (chosenStatus == status) FontWeight.SemiBold else FontWeight.Normal)
                                         }
                                     }
                                 }
-                                if (desktop) FlowRow(Modifier.fillMaxWidth().padding(top = 4.dp)) { statusChoices() }
-                                else Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 4.dp)) { statusChoices() }
                             }
                             item {
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
