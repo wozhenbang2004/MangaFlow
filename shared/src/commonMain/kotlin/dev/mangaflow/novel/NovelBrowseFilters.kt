@@ -4,8 +4,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -18,7 +18,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -26,9 +28,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
-import dev.mangaflow.ui.ActionMenuEntry
-import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.CatalogueKeywordField
+import dev.mangaflow.ui.ChoiceMenu
 import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.motion.MotionBottomSheet
@@ -123,7 +124,7 @@ private class NovelFilterWindow(val ticket: Any, val visible: List<List<NovelBoo
  * complete choices in a keyboard-accessible menu instead of clipping a tab. */
 @Composable
 internal fun NovelDiscoveryTabs(
-    labels: List<String>, index: Int, backdrop: HazeState, modifier: Modifier = Modifier,
+    labels: List<String>, index: Int, modifier: Modifier = Modifier,
     enabled: Boolean = true, short: List<String> = labels, counts: List<Int?>? = null, choose: (Int) -> Unit,
 ) {
     val density = LocalDensity.current
@@ -139,18 +140,10 @@ internal fun NovelDiscoveryTabs(
             CollectionTabs(if (maxWidth >= regular) labels else short, index, choose, enabled = enabled,
                 counts = counts, unit = "本", descriptions = labels)
         } else {
-            var expanded by remember(enabled) { mutableStateOf(false) }
-            Box {
-                MotionTextButton({ expanded = true }, enabled = enabled, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                    Text(short[index], Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
-                }
-                AnchoredActionMenu(expanded && enabled, labels.mapIndexed { i, name ->
-                    val label = counts?.getOrNull(i)?.let { "$name · $it 本" } ?: name
-                    ActionMenuEntry(label, selected = i == index) { if (enabled && index != i) choose(i) }
-                }, onDismiss = { expanded = false }, backdrop = backdrop, alignToStart = true, maximumWidth = 224.dp)
+            val captions = remember(labels, counts) {
+                labels.mapIndexed { i, name -> counts?.getOrNull(i)?.let { "$name · $it 本" } ?: name }
             }
+            ChoiceMenu(short, index, choose, enabled, Modifier.fillMaxWidth(), captions)
         }
     }
 }
@@ -195,16 +188,18 @@ internal fun rememberNovelBrowseView(
 }
 
 @Composable
-internal fun NovelFilterControl(view: NovelBrowseView, enabled: Boolean, onOpen: () -> Unit, labelled: Boolean = false) {
+internal fun NovelFilterControl(view: NovelBrowseView, enabled: Boolean, onOpen: () -> Unit,
+                               labelled: Boolean = false, modifier: Modifier = Modifier) {
     val selected = view.filter.applied
     val label = if (selected) "修改分类筛选 · ${view.filter.summary}" else "分类筛选已载入作品"
     val available = enabled && (selected || view.loaded > 0)
     if (labelled) MotionTextButton(onOpen, enabled = available,
-        modifier = Modifier.semantics { contentDescription = label }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+        modifier = modifier.heightIn(min = 44.dp).semantics { contentDescription = label },
+        contentPadding = PaddingValues(horizontal = 6.dp)) {
         Icon(Icons.Outlined.FilterList, null, Modifier.size(17.dp))
-        Text("分类", Modifier.padding(start = 4.dp), maxLines = 1)
-    } else MotionIconButton(onOpen, Modifier.size(44.dp), enabled = available, tooltip = label) {
-        Icon(Icons.Outlined.FilterList, label, Modifier.size(20.dp),
+        Text(if (selected) "已筛" else "分类", Modifier.padding(start = 4.dp), maxLines = 1)
+    } else MotionIconButton(onOpen, modifier.size(44.dp), enabled = available, tooltip = label) {
+        Icon(if (selected) Icons.Filled.FilterAlt else Icons.Outlined.FilterList, label, Modifier.size(20.dp),
             tint = if (selected) MaterialTheme.colorScheme.primary else LocalContentColor.current)
     }
 }
@@ -220,20 +215,67 @@ internal fun NovelFilterSummary(
         else -> "${view.state.groups.size} / ${view.loaded} 本"
     }
     BoxWithConstraints(modifier) {
-        val showCount = maxWidth >= 220.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            MotionTextButton(onOpen, enabled = enabled, modifier = Modifier.weight(1f, fill = false)
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val showCount = maxWidth >= 246.dp * scale
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            MotionTextButton(onOpen, enabled = enabled, modifier = Modifier.weight(1f).heightIn(min = 44.dp)
                 .semantics { contentDescription = "修改筛选，${view.filter.summary}，$count" },
                 contentPadding = PaddingValues(horizontal = 4.dp)) {
                 if (showIcon) Icon(Icons.Outlined.FilterList, null, Modifier.size(16.dp))
-                Text(view.filter.summary, modifier = Modifier.weight(1f, fill = false).padding(start = 4.dp),
+                Text(view.filter.summary, modifier = Modifier.weight(1f).padding(start = 4.dp),
                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
-                if (showCount) Text(count, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                if (showCount) Box(Modifier.width(94.dp * scale).padding(start = 6.dp),
+                    contentAlignment = Alignment.CenterEnd) {
+                    Text(count, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             MotionIconButton(onClear, enabled = enabled, modifier = Modifier.size(44.dp), tooltip = "清空本机筛选") {
                 Icon(Icons.Outlined.Close, "清空本机筛选", Modifier.size(18.dp))
             }
+        }
+    }
+}
+
+/** Keep the two fixed choices above any source-dependent facets. A short
+ * window can use one line per choice without reducing the target height. */
+@Composable
+private fun NovelFilterChoice(
+    name: String, labels: List<String>, selected: Int, enabled: Boolean, inline: Boolean,
+    labelWidth: Dp, choose: (Int) -> Unit,
+) {
+    val nameContent: @Composable (Modifier) -> Unit = { bounds ->
+        Text(name, bounds.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface)
+    }
+    if (inline) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            nameContent(Modifier.width(labelWidth))
+            NovelDiscoveryTabs(labels, selected, Modifier.weight(1f), enabled, choose = choose)
+        }
+    } else {
+        nameContent(Modifier.fillMaxWidth())
+        NovelDiscoveryTabs(labels, selected, Modifier.fillMaxWidth(), enabled, choose = choose)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NovelFilterFields(draft: NovelBrowseFilter, onTitle: (String) -> Unit, onAuthor: (String) -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val gap = 8.dp
+        val paired = maxWidth >= 436.dp * scale
+        val left = if (paired) (maxWidth - gap) * .58f else maxWidth
+        // FlowRow keeps each field in one composition when a window resizes.
+        // Reserve a pixel of slack so rounding cannot unexpectedly wrap the second.
+        val right = if (paired) maxWidth - gap - left - 1.dp else maxWidth
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap),
+            verticalArrangement = Arrangement.spacedBy(gap)) {
+            CatalogueKeywordField(draft.title, { if (it.length <= 120) onTitle(it) },
+                "书名、别名或卷次", enabled = true, modifier = Modifier.width(left))
+            CatalogueKeywordField(draft.author, { if (it.length <= 80) onAuthor(it) },
+                "作者", enabled = true, modifier = Modifier.width(right))
         }
     }
 }
@@ -243,50 +285,60 @@ internal fun NovelFilterSummary(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NovelTopicChoices(rows: List<List<NovelBook>>, value: String, onSelect: (String) -> Unit) {
-    val initial = remember(rows) {
-        rows.asSequence().take(48).flatten().flatMap { it.topics.asSequence() }
-            .filter(String::isNotBlank).distinctBy { it.lowercase() }.toList()
+    var limit by rememberSaveable { mutableIntStateOf(8) }
+    var shown by remember { mutableStateOf(emptyList<String>()) }
+    val previous = remember(rows) { shown }
+    // An arriving source may change the representative of an edition group.
+    // Preserve visible labels in their existing order, but keep only names
+    // actually present in the new snapshot. Sort large sets off the UI thread.
+    fun collect(maximum: Int, worker: kotlin.coroutines.CoroutineContext? = null): List<String> {
+        val labels = linkedMapOf<String, String>()
+        for (index in 0 until minOf(maximum, rows.size)) {
+            if (index % 64 == 0) worker?.ensureActive()
+            for (book in rows[index]) for (label in book.topics) {
+                if (label.isNotBlank()) labels.getOrPut(label.lowercase()) { label }
+            }
+        }
+        return buildList {
+            for (topic in previous) labels.remove(topic.lowercase())?.let { add(it) }
+            addAll(labels.values)
+        }
     }
+    val initial = remember(rows) { collect(48) }
     var choices by remember(rows) { mutableStateOf(initial.takeIf { rows.size <= 48 }) }
     if (choices == null) LaunchedEffect(rows) {
-        choices = withContext(Dispatchers.Default) {
-            val labels = linkedMapOf<String, String>()
-            rows.forEachIndexed { index, group ->
-                if (index % 64 == 0) ensureActive()
-                for (book in group) for (label in book.topics) {
-                    if (label.isNotBlank()) labels.getOrPut(label.lowercase()) { label }
-                }
-            }
-            labels.values.toList()
-        }
+        choices = withContext(Dispatchers.Default) { collect(rows.size, coroutineContext) }
     }
     val topics = choices ?: initial
     if (topics.isEmpty() && value.isEmpty()) return
-    var limit by rememberSaveable { mutableIntStateOf(8) }
-    val displayed = remember(topics, value, limit) {
-        val shown = topics.take(limit)
-        if (value.isEmpty() || shown.any { it.equals(value, true) }) shown else listOf(value) + shown
+    val visible = remember(topics, limit) { topics.take(limit) }
+    if (choices != null && shown != visible) SideEffect { shown = visible }
+    val displayed = remember(visible, value) {
+        if (value.isEmpty() || visible.any { it.equals(value, true) }) visible else visible + value
     }
     val colors = MaterialTheme.colorScheme
     val missing = remember(choices, value) {
         value.isNotEmpty() && choices?.none { it.equals(value, ignoreCase = true) } == true
     }
-    Text("题材", style = MaterialTheme.typography.titleSmall)
+    Text("题材", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         for (topic in listOf("") + displayed) key(topic) {
             val chosen = topic.equals(value, ignoreCase = true)
-            MotionTextButton({ onSelect(if (chosen) "" else topic) }, Modifier.semantics { selected = chosen },
+            MotionTextButton({ onSelect(if (chosen) "" else topic) }, Modifier.heightIn(min = 44.dp).semantics {
+                selected = chosen
+            },
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 colors = ButtonDefaults.textButtonColors(
                     containerColor = colors.primary.copy(alpha = if (chosen) .10f else 0f),
                     contentColor = if (chosen) colors.primary else colors.onSurfaceVariant)) {
                 Text(if (missing && chosen) "$topic · 当前未载入" else topic.ifEmpty { "不限" },
                     style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1,
+                    fontWeight = FontWeight.Medium, maxLines = 1,
                     overflow = TextOverflow.Ellipsis)
             }
         }
         if (topics.size > limit) MotionTextButton({ limit += 12 }) { Text("更多题材") }
+        if (limit > 8) MotionTextButton({ limit = 8 }) { Text("收起题材") }
     }
 }
 
@@ -296,6 +348,11 @@ internal fun NovelBrowseFilterSheet(
     onApply: (NovelBrowseFilter) -> Unit, onDismiss: () -> Unit,
 ) {
     var draft by rememberNovelBrowseFilter(initial)
+    // A provider reply may add rows while a setting is under the pointer.
+    // Decide the initial number of topic lines once, not on every count update.
+    val topicRoom = remember { initial.topic.isNotBlank() || rows.asSequence().take(48).any { group ->
+        group.any { it.topics.isNotEmpty() }
+    } }
     val choice = remember(draft) { draft.copy(author = draft.author.trim(), title = draft.title.trim()) }
     val reading = if (choice.needsLibrary) LocalNovelBrowseReading.current else null
     val eligible = choice.eligible(reading)
@@ -314,43 +371,65 @@ internal fun NovelBrowseFilterSheet(
     }
     MotionBottomSheet(onDismissRequest = onDismiss, backdrop = backdrop) { dismiss ->
         NovelSheetHeading("分类筛选", dismiss)
-        Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight * .8f)
-            .imePadding().navigationBarsPadding().padding(horizontal = 20.dp)) {
-            val colors = MaterialTheme.colorScheme
-            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
-                .padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("仅筛选已载入的 ${rows.size} 本，同一版本需同时符合条件。下一页沿用筛选。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant)
-                CatalogueKeywordField(draft.title, { if (it.length <= 120) draft = draft.copy(title = it) },
-                    "书名、别名或标题中的卷次", enabled = true)
-                CatalogueKeywordField(draft.author, { if (it.length <= 80) draft = draft.copy(author = it) },
-                    "作者名或其中几个字", enabled = true)
-                NovelTopicChoices(rows, draft.topic) { draft = draft.copy(topic = it) }
-                Text("阅读状态", style = MaterialTheme.typography.titleSmall)
-                if (recordsReady) NovelDiscoveryTabs(NovelLibraryChoice.entries.map { it.label }, draft.library.ordinal,
-                    backdrop, Modifier.fillMaxWidth()) { draft = draft.copy(library = NovelLibraryChoice.entries[it]) }
-                else {
-                    Text("本机记录暂不可用，仍可选择其他条件。",
-                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                    if (draft.needsLibrary) MotionTextButton({ draft = draft.copy(library = NovelLibraryChoice.ANY) }) {
-                        Text("清除阅读状态")
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val colors = MaterialTheme.colorScheme
+        val window = LocalMangaWindow.current
+        BoxWithConstraints(Modifier.fillMaxWidth().imePadding().navigationBarsPadding()
+            .padding(horizontal = if (window.width < 380.dp * scale) 12.dp else 20.dp)
+            .heightIn(max = minOf(448.dp * scale, window.panelHeight * .85f))) {
+            val inline = maxWidth >= 264.dp * scale + 22.dp
+            val showTotal = maxWidth >= 310.dp * scale
+            val available = maxWidth
+            val commands = if (inline) 100.dp else 100.dp + 58.dp * scale
+            val fields = if (available >= 436.dp * scale) 54.dp else 106.dp
+            val desired = commands + fields + 64.dp + 48.dp * scale + if (topicRoom) 116.dp else 0.dp
+            val height = minOf(maxHeight, desired)
+            Column(Modifier.fillMaxWidth().height(height)) {
+                // Fixed filters and keyboard fields precede the expandable labels.
+                // Late topic replies cannot move the controls the user is editing.
+                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
+                    .padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    NovelFilterChoice("阅读状态", NovelLibraryChoice.entries.map { it.label },
+                        draft.library.ordinal, recordsReady, inline, 72.dp * scale) {
+                        draft = draft.copy(library = NovelLibraryChoice.entries[it])
                     }
+                    NovelFilterChoice("来源数量", NovelSourceCount.entries.map { it.label },
+                        draft.sources.ordinal, true, inline, 72.dp * scale) {
+                        draft = draft.copy(sources = NovelSourceCount.entries[it])
+                    }
+                    NovelFilterFields(draft, onTitle = { draft = draft.copy(title = it) },
+                        onAuthor = { draft = draft.copy(author = it) })
+                    if (!recordsReady) {
+                        Text("本机记录暂不可用，仍可选择其他条件。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        if (draft.needsLibrary) MotionTextButton({ draft = draft.copy(library = NovelLibraryChoice.ANY) }) {
+                            Text("清除阅读状态")
+                        }
+                    }
+                    Text("仅筛选已载入的 ${rows.size} 本。各条件须在同一版本中满足，翻页后继续生效。",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    NovelTopicChoices(rows, draft.topic) { draft = draft.copy(topic = it) }
                 }
-                Text("来源数量", style = MaterialTheme.typography.titleSmall)
-                NovelDiscoveryTabs(NovelSourceCount.entries.map { it.label }, draft.sources.ordinal,
-                    backdrop, Modifier.fillMaxWidth()) { draft = draft.copy(sources = NovelSourceCount.entries[it]) }
-            }
-            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MotionTextButton({ draft = NovelBrowseFilter() }, enabled = draft.applied,
-                    contentPadding = PaddingValues(horizontal = 6.dp)) { Text("重置") }
-                Text(count?.let { "$it 本" }.orEmpty(), Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                MotionButton({ onApply(choice); dismiss() }, enabled = valid,
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)) {
-                    Text("应用", maxLines = 1)
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MotionTextButton({ draft = NovelBrowseFilter() }, enabled = draft.applied ||
+                        draft.author.isNotEmpty() || draft.title.isNotEmpty(),
+                        modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text("重置", maxLines = 1)
+                    }
+                    val matches = when {
+                        !valid -> "记录不可用"
+                        count == null -> "筛选中"
+                        showTotal -> "符合 $count / ${rows.size} 本"
+                        else -> "$count 本"
+                    }
+                    Text(matches, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        color = colors.onSurfaceVariant)
+                    MotionButton({ onApply(choice); dismiss() }, enabled = valid,
+                        modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = "应用筛选，$matches" },
+                        contentPadding = PaddingValues(horizontal = if (available < 244.dp * scale) 10.dp else 18.dp,
+                            vertical = 8.dp)) { Text("应用", maxLines = 1) }
                 }
             }
         }

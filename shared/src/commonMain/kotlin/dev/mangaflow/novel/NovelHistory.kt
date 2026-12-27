@@ -44,7 +44,8 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
-import dev.mangaflow.ui.AnchoredActionMenu
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.EmptyMessage
@@ -504,12 +505,13 @@ private fun HistoryTimeline.RecordCommands(
     DesktopContextMenuArea(if (desktop) actions else emptyList(), backdrop, enabled = active && !anchored,
         onMenuOpened = { capture(false) }, onMenuPresenceChange = { if (!it && !anchored) captured = null }) {
         content({ capture(true) }) {
-            Box {
+            val trigger = remember(point) { FocusRequester() }
+            Box(Modifier.focusRequester(trigger)) {
                 MotionIconButton({ if (anchored) dismiss() else capture(true) },
                     Modifier.size(44.dp), enabled = active, tooltip = "更多阅读操作") {
                     Icon(Icons.Outlined.MoreHoriz, "更多阅读操作", Modifier.size(19.dp))
                 }
-                AnchoredActionMenu(anchored && active, actions, onDismiss = dismiss, backdrop = backdrop)
+                NovelActionMenu(trigger, anchored, active, actions, onDismiss = dismiss, backdrop = backdrop)
             }
         }
     }

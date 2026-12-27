@@ -20,6 +20,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -30,7 +32,6 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ActionMenuEntry
-import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.ArtworkMoreButton
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.ResumeSpotlight
@@ -112,14 +113,15 @@ internal fun NovelBookCommands(
         })
     }
     val more: @Composable () -> Unit = {
-        Box {
+        val trigger = remember(book.key) { FocusRequester() }
+        Box(Modifier.focusRequester(trigger)) {
             if (showButton || expanded && artwork && save != null) {
                 if (artwork) ArtworkMoreButton(label, expanded, active, manage)
                 else MotionIconButton(manage, Modifier.size(44.dp), enabled = active, tooltip = label) {
                     Icon(Icons.Outlined.MoreHoriz, label, Modifier.size(18.dp))
                 }
             }
-            AnchoredActionMenu(expanded && active, choices, { expanded = false })
+            NovelActionMenu(trigger, expanded, active, choices, { expanded = false })
         }
     }
     DesktopContextMenuArea(if (desktop) choices else emptyList(), enabled = active && !expanded) {

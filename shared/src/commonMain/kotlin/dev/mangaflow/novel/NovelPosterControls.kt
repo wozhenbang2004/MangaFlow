@@ -38,6 +38,7 @@ internal fun NovelPosterHeading(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val roomy = maxWidth >= 460.dp * scale
+        val iconOnly = maxWidth < 212.dp * scale
         val showTopic = topic != null && (reason == null || roomy && !reason.contains(topic, ignoreCase = true))
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -61,8 +62,11 @@ internal fun NovelPosterHeading(
             if (pages > 1) {
                 if (roomy) Text("${page + 1} / $pages", color = colors.onSurfaceVariant,
                     style = mangaMetricValueStyle(12.sp, 16.sp), maxLines = 1)
-                MotionTextButton(onNext, enabled = active, contentPadding = PaddingValues(horizontal = 4.dp),
-                    modifier = Modifier.semantics { contentDescription = "换一批，当前第 ${page + 1} 批，共 $pages 批" }) {
+                val next = "换一批，当前第 ${page + 1} 批，共 $pages 批"
+                if (iconOnly) MotionIconButton(onNext, Modifier.size(44.dp), enabled = active, tooltip = next) {
+                    Icon(Icons.Outlined.Refresh, next, Modifier.size(18.dp))
+                } else MotionTextButton(onNext, enabled = active, contentPadding = PaddingValues(horizontal = 4.dp),
+                    modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = next }) {
                     Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
                     Text("换一批", Modifier.padding(start = 5.dp), maxLines = 1)
                 }
@@ -93,6 +97,7 @@ internal fun NovelPosterActions(
         val labels = maxWidth >= 230.dp * scale
         val details = point != null && maxWidth >= 310.dp * scale
         val buttonWidth = if (full) 28.dp + 64.dp * scale else 22.dp + 32.dp * scale
+        val fitsShortcut = maxWidth >= buttonWidth + 50.dp
         val caption = when {
             full -> action
             point == null -> "详情"
@@ -116,7 +121,7 @@ internal fun NovelPosterActions(
                 if (details) MotionTextButton(onOpen, enabled = active, contentPadding = PaddingValues(horizontal = 4.dp)) {
                     Text("详情", maxLines = 1)
                 }
-                if (shortcut != null) key(shortcut.label, shortcut.enabled) {
+                if (shortcut != null && fitsShortcut) key(shortcut.label, shortcut.enabled) {
                     val icon = when {
                         editionAction != null -> Icons.Outlined.Layers
                         shortcut.enabled -> Icons.Outlined.BookmarkAdd

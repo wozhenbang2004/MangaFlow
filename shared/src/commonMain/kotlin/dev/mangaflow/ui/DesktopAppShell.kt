@@ -368,6 +368,13 @@ internal fun DesktopProfileNavigation(
     var visible by remember { mutableStateOf(false) }
     var suppressed by remember { mutableStateOf(false) }
     var restore by remember { mutableStateOf(false) }
+    var present by remember { mutableStateOf(false) }
+    fun pin() {
+        restore = false
+        suppressed = false
+        locked = true
+        visible = true
+    }
     fun dismiss() {
         locked = false
         visible = false
@@ -379,17 +386,15 @@ internal fun DesktopProfileNavigation(
     LaunchedEffect(keyboardRequest, keyboardRequest.value) {
         if (keyboardRequest.value) {
             keyboardRequest.value = false
-            if (enabled) {
-                locked = true
-                visible = true
-                suppressed = false
-            }
+            if (enabled) pin()
         }
     }
-    if (restore) LaunchedEffect(Unit) {
-        withFrameNanos { }
-        if (enabled && !visible) trigger.requestFocus()
-        restore = false
+    LaunchedEffect(restore, enabled, present, visible) {
+        if (restore && !visible && !present) {
+            withFrameNanos { }
+            trigger.requestSearchFocus { enabled && !visible && restore }
+            restore = false
+        }
     }
     // Hover previews never move keyboard focus out of the current workspace.
     LaunchedEffect(overTrigger, overPanel, locked, enabled, access.touchExploration) {
@@ -412,12 +417,15 @@ internal fun DesktopProfileNavigation(
         if (motion) tween(MangaMotion.Quick) else snap(), label = "zone-picker-chevron")
     Box {
         MotionTextButton(onClick = {
-            if (locked) dismiss() else {
-                suppressed = false
-                locked = true
-                visible = true
+            if (locked) dismiss() else pin()
+        }, modifier = Modifier.width(width).height(44.dp).focusRequester(trigger)
+            .onPreviewKeyEvent { event ->
+                if (enabled && event.key == Key.DirectionDown && event.isAltPressed && !event.isCtrlPressed &&
+                    !event.isMetaPressed && !event.isShiftPressed) {
+                    if (event.type == KeyEventType.KeyDown) pin()
+                    true
+                } else false
             }
-        }, modifier = Modifier.width(width).height(42.dp).focusRequester(trigger)
             .hoverable(triggerSource, enabled = enabled).semantics {
                 contentDescription = "Kayo，当前$title，切换专区 · Alt+N"
                 stateDescription = if (visible) "已展开" else "已收起"
@@ -446,6 +454,7 @@ internal fun DesktopProfileNavigation(
             DesktopMenuAction(zone.title, icon = zone.icon, selected = zone.selected, onClick = zone.onOpen)
         }, ::dismiss, backdrop = backdrop, alignToStart = true, takeFocus = locked,
             panelModifier = Modifier.hoverable(panelSource), glassRole = GlassSurfaceRole.NAVIGATION,
+            onPresenceChange = { present = it },
             onKeyboardDismiss = { dismiss(); restore = true })
     }
 }

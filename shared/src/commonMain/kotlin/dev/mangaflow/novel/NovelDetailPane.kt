@@ -111,7 +111,6 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.CatalogueKeywordField
 import dev.mangaflow.ui.ActionMenuEntry
-import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.ChapterOrderControl
 import dev.mangaflow.ui.ChapterSearchField
 import dev.mangaflow.ui.ChapterSourceLogo
@@ -308,15 +307,24 @@ internal fun NovelDetailPane(
     }
     val matching = rememberMatchingChapters(searchable, query)
     var reversed by rememberSaveable(owner) { mutableStateOf(false) }
-    val canFilter = !localEdition && !offlineDirectory && localCount > 0
-    val known = remember(ordinals, chapterPositions) { chapterPositions.keys.count { it in ordinals } }
-    val marked = remember(ordinals, volumeMarks) { volumeMarks.keys.count { it in ordinals } }
+    fun recorded(row: NovelChapter) = !row.ambiguous && chapterPositions[row.id]?.chapter?.locator == row.locator
+    fun bookmarked(row: NovelChapter) = !row.ambiguous &&
+        volumeMarks[row.id]?.any { it.chapter.locator == row.locator } == true
+    val known = remember(chapters, chapterPositions) {
+        chapterPositions.keys.count { id -> ordinals[id]?.let { recorded(chapters[it - 1]) } == true }
+    }
+    val marked = remember(chapters, volumeMarks) {
+        volumeMarks.keys.count { id -> ordinals[id]?.let { bookmarked(chapters[it - 1]) } == true }
+    }
+    val canFilter = !localEdition && !offlineDirectory
     val filterOptions = remember(chapters.size, known, marked, canFilter, localCount) {
+        // Membership of a tab may change as the shelf and queue finish reading.
+        // Keep the same options and a meaningful empty selection until cleared.
         buildList {
             add(NovelChapterFilter.ALL to chapters.size)
-            if (known > 0) add(NovelChapterFilter.STARTED to known)
-            if (known in 1 until chapters.size) add(NovelChapterFilter.NEW to chapters.size - known)
-            if (marked > 0) add(NovelChapterFilter.MARKED to marked)
+            add(NovelChapterFilter.STARTED to known)
+            add(NovelChapterFilter.NEW to chapters.size - known)
+            add(NovelChapterFilter.MARKED to marked)
             if (canFilter) add(NovelChapterFilter.SAVED to localCount)
         }
     }
@@ -327,11 +335,12 @@ internal fun NovelDetailPane(
     val matches = if (query.isBlank()) chapters else remember(matching, chapters) {
         matching.orEmpty().map { chapters[it.index] }
     }
-    val subset = when (filter) {
+    val waitingForRecords = records == null && filtered && filter != NovelChapterFilter.SAVED
+    val subset = if (waitingForRecords) emptyList() else when (filter) {
         NovelChapterFilter.ALL -> matches
-        NovelChapterFilter.STARTED -> remember(matches, chapterPositions) { matches.filter { it.id in chapterPositions } }
-        NovelChapterFilter.NEW -> remember(matches, chapterPositions) { matches.filterNot { it.id in chapterPositions } }
-        NovelChapterFilter.MARKED -> remember(matches, volumeMarks) { matches.filter { it.id in volumeMarks } }
+        NovelChapterFilter.STARTED -> remember(matches, chapterPositions) { matches.filter(::recorded) }
+        NovelChapterFilter.NEW -> remember(matches, chapterPositions) { matches.filterNot(::recorded) }
+        NovelChapterFilter.MARKED -> remember(matches, volumeMarks) { matches.filter(::bookmarked) }
         NovelChapterFilter.SAVED -> remember(matches, downloaded) { matches.filter { it.id in downloaded } }
     }
     // Native ordering still owns chapter numbers, downloads and reader adjacency.
@@ -596,7 +605,8 @@ internal fun NovelDetailPane(
             localEdition && chapters.isNotEmpty() && chapterError == null && refreshError == null && retryLabel != null
         }
         val compactHeader = maxWidth < 530.dp * scale && (canFollow || onOpenTracking != null || onOpenComments != null)
-        val focusedSearch = short && searchOpen && query.isNotBlank()
+        val focusedSearch = short && searchOpen && directoryChapter == null
+        val toolbarLimit = maxHeight * .46f
         LaunchedEffect(compactHeader) { if (!compactHeader) more = false }
         val identityWidth = ((if (split) sideWidth else minOf(maxWidth, pageWidth)) - inset * 2).coerceAtLeast(1.dp)
         val compact = short || identityWidth < 410.dp * scale
@@ -697,12 +707,12 @@ internal fun NovelDetailPane(
                 Text(activeVolume.title, Modifier.padding(vertical = 6.dp), color = DetailSecondary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
             }
-            if (filterOptions.size > 1) {
+            if (chapters.isNotEmpty()) {
                 NovelCollectionBar(filterOptions.map { it.first.label }, filterIndex, { index ->
                     jump = null
                     filterName = filterOptions[index].first.name
                     feedback.perform(FeelEvent.Selection)
-                }, 0.dp, filterOptions.map { it.second }, active, unit = "章")
+                }, 0.dp, filterOptions.map { it.second }.takeIf { records != null }, active, unit = "章")
             }
             if (checkpoint != null && checkpoint.volumeId == openVolume && !chapterLoading && !directoryRefreshPending &&
                 chapterError == null && checkpoint.chapter.id !in ordinals) {
@@ -740,16 +750,22 @@ internal fun NovelDetailPane(
             if (searchOpen && directoryChapter == null) {
                 val single = visible.singleOrNull()?.takeIf { chapter ->
                     query.isNotBlank() && openVolume != null && records != null && !chapterLoading && !directoryRefreshPending &&
-                        chapterError == null && refreshError == null && matching != null && (!chapter.locked || chapter.id in downloaded)
+                        chapterError == null && refreshError == null && matching != null && !chapter.ambiguous &&
+                        (!chapter.locked || chapter.id in downloaded)
                 }
-                ChapterSearchField(query, { query = it }, searchFocus, active = active && !more,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 4.dp),
-                    openMatchKey = single?.let { listOf(owner, openVolume, it, chapterPositions[it.id], checkpoint) },
-                    acceptNumpadEnter = desktop,
-                    placeholder = "本卷章名或章号，如 12-20、23",
-                    onOpenMatch = single?.let { target -> { openChapter(target, "find") } },
-                    submitSingleMatch = single != null && sheet == null,
-                    showKeyboardOnOpen = !desktop, showFindShortcut = desktop)
+                Row(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = if (focusedSearch) 2.dp else 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (focusedSearch) DetailAction(Icons.AutoMirrored.Outlined.ArrowBack, "关闭卷内查找",
+                        enabled = active, onClick = chooseSearch)
+                    ChapterSearchField(query, { query = it }, searchFocus, active = active && !more,
+                        modifier = Modifier.weight(1f),
+                        openMatchKey = single?.let { listOf(owner, openVolume, it, chapterPositions[it.id], checkpoint) },
+                        acceptNumpadEnter = desktop,
+                        placeholder = if (focusedSearch) "本卷章名或章号" else "本卷章名或章号，如 12-20、23",
+                        onOpenMatch = single?.let { target -> { openChapter(target, "find") } },
+                        submitSingleMatch = single != null && sheet == null,
+                        showKeyboardOnOpen = !desktop, showFindShortcut = desktop && !focusedSearch)
+                }
             }
         }
         val readingDock: @Composable () -> Unit = {
@@ -824,7 +840,7 @@ internal fun NovelDetailPane(
             }
         }
         Column(Modifier.widthIn(max = pageWidth).fillMaxSize()) {
-            PageTitleHeader(
+            if (!focusedSearch) PageTitleHeader(
                 title = book.title,
                 backdrop = backdrop,
                 modifier = Modifier.padding(horizontal = inset, vertical = 6.dp).sceneArrival(arrival),
@@ -857,8 +873,11 @@ internal fun NovelDetailPane(
                         if (saved) "移出书架" else "加入书架", selected = saved, enabled = active, onClick = onSave,
                     )
                     if (compactHeader) Box {
-                        DetailAction(Icons.Outlined.MoreHoriz, "更多作品操作", selected = more, enabled = active) { more = !more }
-                        AnchoredActionMenu(more, if (!more) emptyList() else buildList {
+                        val trigger = remember(owner) { FocusRequester() }
+                        Box(Modifier.focusRequester(trigger)) {
+                            DetailAction(Icons.Outlined.MoreHoriz, "更多作品操作", selected = more, enabled = active) { more = !more }
+                        }
+                        NovelActionMenu(trigger, more, active, if (!more) emptyList() else buildList {
                             if (onOpenSources != null && showHeaderTitle) add(ActionMenuEntry(
                                 "切换版本 · $sourceCount", icon = Icons.Outlined.ExpandMore, onClick = onOpenSources))
                             if (canFollow) add(ActionMenuEntry(if (following) "取消追更" else "追更",
@@ -897,7 +916,10 @@ internal fun NovelDetailPane(
                 }
                 Column(Modifier.weight(1f).fillMaxHeight().mangaHazeSource(backdrop)) {
                     searchField()
-                    if (split) Column(Modifier.padding(horizontal = inset)) { tools() }
+                    // A verbose offline error or large font cannot take the full
+                    // directory column. Keep retry reachable above the chapter grid.
+                    if (split) Column(Modifier.fillMaxWidth().heightIn(max = toolbarLimit)
+                        .verticalScroll(rememberScrollState()).padding(horizontal = inset)) { tools() }
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(if (paired) 2 else 1),
@@ -909,14 +931,18 @@ internal fun NovelDetailPane(
                         ) {
                             item("summary", span = { GridItemSpan(maxLineSpan) }) {
                                 // The same list anchor survives a window crossing the split threshold.
-                                if (split) Spacer(Modifier.height(1.dp)) else summary()
+                                if (split || focusedSearch) Spacer(Modifier.height(1.dp)) else summary()
                             }
                             item("catalogue", span = { GridItemSpan(maxLineSpan) }) {
                                 if (split) Spacer(Modifier.height(1.dp))
                                 else if (focusedSearch) {
-                                    val status = if (matching == null || chapterLoading) "查找中"
-                                        else "匹配 ${visible.size} 章"
-                                    Text(listOf(status, activeVolume?.title.orEmpty()).filter(String::isNotBlank).joinToString(" · "),
+                                    val status = when {
+                                        matching == null || chapterLoading || waitingForRecords -> "查找中"
+                                        query.isBlank() -> "${visible.size} 章"
+                                        else -> "匹配 ${visible.size} 章"
+                                    }
+                                    Text(listOfNotNull(filter.label.takeIf { filtered }, status, activeVolume?.title)
+                                        .filter(String::isNotBlank).joinToString(" · "),
                                         Modifier.padding(vertical = 4.dp), color = DetailSecondary,
                                         style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 } else {
@@ -941,9 +967,11 @@ internal fun NovelDetailPane(
                                         }
                                         archiveMode && chapters.isEmpty() -> EmptyMessage("没有可读的下载",
                                             "本机副本已变化，可返回完整目录查看。")
+                                        waitingForRecords -> QuietLoading("正在整理本卷记录")
                                         matching == null -> QuietLoading("正在查找本卷章节")
                                         filtered -> EmptyMessage("“" + filter.label + "”中没有匹配的章节",
-                                            "保留当前关键词，查找整卷。", "查看全部章节") {
+                                            if (query.isBlank()) "可查看本卷的其他章节。" else "保留当前关键词，查找整卷。",
+                                            "查看全部章节") {
                                                 filterName = NovelChapterFilter.ALL.name
                                             }
                                         query.isNotBlank() -> EmptyMessage("本卷没有匹配的章节", "试试章名、章号或其他关键词。",
@@ -1643,12 +1671,15 @@ private fun NovelChapterRow(
             var page by remember(menu) { mutableIntStateOf(0) }
             val direct = marks.size == 1 && !restart && separate == null
             val label = if (direct) "打开第 " + (marks.first().blockIndex + 1L) + " 段书签" else "选择本章记录、书签或起点"
-            DetailAction(if (marks.isEmpty()) Icons.Outlined.MoreHoriz else Icons.Filled.Bookmark, label,
-                enabled = active, selected = marks.isNotEmpty()) {
-                if (direct) onOpenMark(marks.first()) else menu = !menu
+            val trigger = remember(chapter) { FocusRequester() }
+            Box(Modifier.focusRequester(trigger)) {
+                DetailAction(if (marks.isEmpty()) Icons.Outlined.MoreHoriz else Icons.Filled.Bookmark, label,
+                    enabled = active, selected = marks.isNotEmpty()) {
+                    if (direct) onOpenMark(marks.first()) else menu = !menu
+                }
             }
             val ordered = if (menu) remember(marks) { marks.sortedBy { it.blockIndex } } else emptyList()
-            AnchoredActionMenu(menu, if (!menu) emptyList() else buildList {
+            NovelActionMenu(trigger, menu, active, if (!menu) emptyList() else buildList {
                 if (separate != null) add(ActionMenuEntry("本章记录 · ${separate.paragraphPosition()}",
                     icon = Icons.Outlined.MyLocation, onClick = onRead))
                 if (restart) add(ActionMenuEntry("从本章开头读", icon = Icons.Outlined.RestartAlt, onClick = onRestart))

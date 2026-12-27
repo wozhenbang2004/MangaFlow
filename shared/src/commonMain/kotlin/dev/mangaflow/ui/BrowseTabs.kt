@@ -5,6 +5,9 @@ import dev.mangaflow.ui.platform.*
 import dev.mangaflow.platform.*
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
@@ -43,21 +46,59 @@ internal fun rememberBrowseTabInk(labels: List<String>, fontSize: TextUnit = Bro
     return cells
 }
 
-/** Keep the compact toolbar geometry while sharing interruptible, draw-time tab motion. */
+internal data class BrowseRail(
+    val width: Dp = 0.dp, val height: Dp = 44.dp, val stacked: Boolean = false, val menu: Boolean = false,
+)
+
+/** Reserve the search and recent-history slots before history hydrates. Measure
+ * regular and selected labels on the same baseline, including scaled fonts. */
 @Composable
-internal fun BrowseTabs(selected: Int, labels: List<String>, backdrop: HazeState, modifier: Modifier = Modifier,
-    onSelect: (Int) -> Unit) {
+internal fun rememberBrowseRail(width: Dp, ink: HeaderInkCells, tools: Dp): BrowseRail {
+    val insets = screenFitContentInsets()
+    val density = LocalDensity.current
+    val direction = LocalLayoutDirection.current
+    val sides = with(density) { (insets.getLeft(density, direction) + insets.getRight(density, direction)).toDp() }
+    return remember(width, sides, ink, tools, density) {
+        val area = (width - sides - 16.dp).coerceAtLeast(1.dp)
+        val line = area - 44.dp - 12.dp - tools
+        val text = ink.ink.maxOfOrNull { it.width } ?: 0.dp
+        val height = maxOf(44.dp, (ink.ink.maxOfOrNull { it.height } ?: 0.dp) + 12.dp,
+            with(density) { BrowseTabSize.toDp() * 1.3f + 16.dp })
+        val required = maxOf(44.dp, text + 12.dp) * ink.ink.size + ink.inset * 2
+        val natural = maxOf(52.dp, text + 24.dp) * ink.ink.size + ink.inset * 2
+        val trigger = maxOf(72.dp, text + 40.dp)
+        val stacked = line < minOf(trigger, required)
+        val room = if (stacked) area else line
+        val menu = room < required
+        // A stacked row must still exceed the header's single-row threshold.
+        BrowseRail(if (stacked) area else minOf(room, if (menu) trigger + 12.dp else natural), height, stacked, menu)
+    }
+}
+
+@Composable
+internal fun BrowseTabs(selected: Int, labels: List<String>, backdrop: HazeState,
+    rail: BrowseRail, enabled: Boolean, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
+    if (rail.menu) {
+        ChoiceMenu(labels, selected, onSelect, enabled, modifier, height = rail.height,
+            accent = MaterialTheme.colorScheme.onSurface)
+        return
+    }
     MotionTabs(
         selected = selected,
         labels = labels,
         onSelect = onSelect,
         modifier = modifier,
         foreground = MaterialTheme.colorScheme.onSurface,
-        controlHeight = 44.dp,
+        controlHeight = rail.height,
+        enabled = enabled,
         treatment = MotionTabTreatment.Soft,
         selectionBackdrop = backdrop,
         fontSize = BrowseTabSize,
         selectedFontWeight = FontWeight.SemiBold,
         unselectedFontWeight = FontWeight.Normal,
+        itemContent = { index, chosen, ink ->
+            Text(labels[index], color = ink, fontSize = BrowseTabSize, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
+        },
     )
 }

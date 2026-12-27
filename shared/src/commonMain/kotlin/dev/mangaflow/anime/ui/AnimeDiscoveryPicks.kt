@@ -25,6 +25,7 @@ import dev.mangaflow.anime.downloads.AnimeDownloadEntry
 import dev.mangaflow.anime.sources.lanerc.LanercSourceListing
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.wallTimeMillis
+import dev.mangaflow.ui.ChoiceMenu
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -209,7 +210,7 @@ internal fun AnimeDiscoveryPicks(
         homeNavigation = {
             Column(Modifier.fillMaxWidth()) {
                 navigation(active)
-                PickControls(basis, page, batches, active, backdrop, ::select)
+                PickControls(basis, page, batches, active, ::select)
                 val message = picks?.message ?: "当前目录暂无番剧".takeIf {
                     source != null && source.items.isEmpty() && source.page > 0 && !source.loading && source.error == null
                 }
@@ -222,7 +223,7 @@ internal fun AnimeDiscoveryPicks(
 }
 
 @Composable
-private fun PickControls(basis: AnimePickBasis, batch: Int, count: Int, active: Boolean, backdrop: HazeState,
+private fun PickControls(basis: AnimePickBasis, batch: Int, count: Int, active: Boolean,
     onSelect: (AnimePickBasis, Int) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -248,8 +249,8 @@ private fun PickControls(basis: AnimePickBasis, batch: Int, count: Int, active: 
         }
         Column(Modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                AnimeHomeChoice(basis.title, AnimePickBasis.entries.map { it.title }, basis.ordinal,
-                    active, backdrop, Modifier.weight(1f)) { onSelect(AnimePickBasis.entries[it], 0) }
+                ChoiceMenu(AnimePickBasis.entries.map { it.title }, basis.ordinal,
+                    { onSelect(AnimePickBasis.entries[it], 0) }, active, Modifier.weight(1f))
                 if (!compact) buttons()
             }
             if (compact && count > 1) Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {

@@ -237,7 +237,7 @@ private class ExteriorNavigationController(val owner: Window, private val fontSc
         visible = next != null
         focusWithinOwner = focusInFamily
         ownerAcceptsActions = owner.isEnabled && !owner.hasShowingModal()
-        if (!canActivate || focus !== owner) navigationKeyDown = false
+        if (!canActivate || focus !== owner && !satelliteFocused) navigationKeyDown = false
         if (!visible || changedEdge) {
             closeAndClearFocusTarget(immediately = true)
             hoverSuppressed = false
@@ -280,23 +280,30 @@ private class ExteriorNavigationController(val owner: Window, private val fontSc
         val window = satellite ?: return false
         val focused = keyboard.focusedWindow
         if (!acceptActionsNow() || !window.isShowing) return false
-        if (navigationKeyDown && focused === owner) {
+        val keyboardTarget = focused === owner || pinned && focused === window
+        if (navigationKeyDown && keyboardTarget) {
             if (event.id == KeyEvent.KEY_TYPED && event.keyChar.equals('n', ignoreCase = true)) return true
             if (event.keyCode == KeyEvent.VK_N) {
                 if (event.id == KeyEvent.KEY_RELEASED) {
                     navigationKeyDown = false
-                    pin()
+                    if (pinned) dismiss() else pin()
                 }
                 return true
             }
         }
         if (event.keyCode == KeyEvent.VK_ESCAPE && event.modifiersEx == 0 &&
-            open && (focused === owner || focused === window)) {
+            open && keyboardTarget) {
+            // Hover is only a preview. Closing it must not eat Escape from
+            // a search field, a selection mode or another owner command.
+            if (!pinned) {
+                dismiss()
+                return false
+            }
             if (event.id == KeyEvent.KEY_RELEASED) dismiss()
             return event.id == KeyEvent.KEY_PRESSED || event.id == KeyEvent.KEY_RELEASED
         }
         if (event.keyCode == KeyEvent.VK_N && event.modifiersEx == InputEvent.ALT_DOWN_MASK &&
-            focused === owner && owner.isActive && event.id == KeyEvent.KEY_PRESSED) {
+            keyboardTarget && (owner.isActive || focused === window) && event.id == KeyEvent.KEY_PRESSED) {
             // Keep the original editor focused until its whole key sequence has been consumed.
             navigationKeyDown = true
             return true

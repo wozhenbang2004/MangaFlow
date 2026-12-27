@@ -63,14 +63,18 @@ object MangaLayout {
     }
 }
 
-/** Only the touch discovery header uses measured width to choose one or two rows. */
+/** The touch header and its content inset share the same constrained width.
+ * Desktop and non-catalogue routes keep a plain box with no width observer. */
 @Composable
-internal fun CatalogueViewport(modifier: Modifier, stackHeaderBelow: Dp?,
-    content: @Composable BoxScope.(Boolean) -> Unit) {
-    if (stackHeaderBelow == null) {
-        Box(modifier) { content(false) }
+internal fun CatalogueViewport(modifier: Modifier, ink: HeaderInkCells?, tools: Dp,
+    content: @Composable BoxScope.(BrowseRail) -> Unit) {
+    if (ink == null) {
+        Box(modifier) { content(BrowseRail()) }
     } else {
-        BoxWithConstraints(modifier) { content(maxWidth < stackHeaderBelow) }
+        BoxWithConstraints(modifier) {
+            val rail = rememberBrowseRail(maxWidth, ink, tools)
+            content(rail)
+        }
     }
 }
 

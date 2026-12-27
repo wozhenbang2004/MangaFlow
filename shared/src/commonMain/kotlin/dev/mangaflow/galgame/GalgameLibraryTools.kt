@@ -376,9 +376,10 @@ internal fun GalLibraryTools(
     onDismiss: () -> Unit,
     onDownloads: () -> Unit,
     onStorage: () -> Unit,
+    filtersFirst: Boolean,
     onManage: (GalGame, Boolean) -> Unit,
 ) {
-    var tab by rememberSaveable(view) { mutableStateOf(0) }
+    var tab by rememberSaveable(view) { mutableStateOf(if (filtersFirst) 1 else 0) }
     val busy = remember(library) { mutableStateOf(false) }
     GalPanel("游戏库管理", onDismiss, dismissEnabled = !busy.value) {
         val pages = remember { listOf("管理", "筛选", "备份", "统计") }

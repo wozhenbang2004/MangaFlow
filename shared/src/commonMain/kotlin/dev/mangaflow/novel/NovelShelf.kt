@@ -26,6 +26,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,7 +41,6 @@ import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.ActionMenuEntry
-import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.CatalogueState
 import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.CompactSearchResumeButton
@@ -464,8 +465,10 @@ private fun NovelShelfControls(
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = inset)) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val retry = "重试 $retries 本检查失败的作品".takeIf { retries > 0 }
-        val retryButton = maxWidth >= 88.dp + 112.dp * scale
-        val layoutButton = maxWidth >= 320.dp * scale + (if (retry != null && retryButton) 44.dp else 0.dp)
+        // A retry can complete while the pointer is over this row. The active
+        // section owns its slot, not the current number of failures.
+        val retryButton = selected == ShelfSection.FAILED && maxWidth >= 88.dp + 112.dp * scale
+        val layoutButton = maxWidth >= 320.dp * scale + if (retryButton) 44.dp else 0.dp
         val orderLabel = maxWidth >= 680.dp * scale
         val labels = remember(sections) { sections.map { it.label } }
         var sorting by remember(active, layoutButton, retryButton) { mutableStateOf(false) }
@@ -476,21 +479,25 @@ private fun NovelShelfControls(
             // replaces a different quick tab under the pointer.
             CollectionTabs(labels, sections.indexOf(selected), { onFilter(sections[it]) }, Modifier.weight(1f),
                 counts = counts, unit = "本", enabled = active && !sorting)
-            if (retryButton && retry != null) {
-                MotionIconButton(onRetry, Modifier.size(44.dp), enabled = active, tooltip = retry) {
-                    Icon(Icons.Outlined.Refresh, retry, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.error)
+            if (retryButton) {
+                val label = retry ?: "当前没有可重试的作品"
+                MotionIconButton(onRetry, Modifier.size(44.dp), enabled = active && retry != null, tooltip = label) {
+                    Icon(Icons.Outlined.Refresh, label, Modifier.size(19.dp),
+                        tint = if (retry != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline)
                 }
             }
             if (layoutButton) MotionIconButton(onLayout, Modifier.size(44.dp), enabled = active, tooltip = layoutLabel) {
                 Icon(layoutIcon, layoutLabel, Modifier.size(20.dp))
             }
-            Box {
+            val trigger = remember { FocusRequester() }
+            Box(Modifier.focusRequester(trigger)) {
                 val description = when {
                     retry != null && !retryButton -> "重试、排序和布局 · ${order.label}"
                     layoutButton -> "书架排序 · ${order.label}"
                     else -> "排序和布局 · ${order.label}"
                 }
                 if (orderLabel) MotionTextButton({ sorting = true }, enabled = active,
+                    modifier = Modifier.width(40.dp + 74.dp * scale).heightIn(min = 44.dp),
                     contentPadding = PaddingValues(horizontal = 6.dp)) {
                     Icon(Icons.AutoMirrored.Outlined.Sort, null, Modifier.size(18.dp))
                     Text(order.label, Modifier.padding(start = 6.dp), maxLines = 1)
@@ -498,13 +505,13 @@ private fun NovelShelfControls(
                     tooltip = description) {
                     Icon(Icons.AutoMirrored.Outlined.Sort, description, Modifier.size(20.dp))
                 }
-                AnchoredActionMenu(sorting, if (sorting) buildList {
-                    if (retry != null && !retryButton)
-                        add(ActionMenuEntry(retry, icon = Icons.Outlined.Refresh, onClick = onRetry))
+                NovelActionMenu(trigger, sorting, active, if (sorting) buildList {
                     for (option in NovelShelfOrder.entries) {
                         add(ActionMenuEntry(option.label, selected = option == order) { onOrder(option) })
                     }
                     if (!layoutButton) add(ActionMenuEntry(layoutLabel, icon = layoutIcon, onClick = onLayout))
+                    if (retry != null && !retryButton)
+                        add(ActionMenuEntry(retry, icon = Icons.Outlined.Refresh, onClick = onRetry))
                 } else emptyList(), onDismiss = { sorting = false }, backdrop = backdrop)
             }
         }

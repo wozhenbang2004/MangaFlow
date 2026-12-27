@@ -473,6 +473,7 @@ internal class GalCatalogControls(
     val connectionIssue: Boolean,
     val onLocalGames: () -> Unit,
     val range: GalCatalogScope,
+    val deck: GalDiscoveryDeck,
     val catalogueName: String,
     val position: GalSearchPosition,
     val searching: Boolean,
@@ -496,6 +497,18 @@ internal fun galCollectionTabsWidth(names: List<String>): Dp {
     return with(LocalDensity.current) { pixels.fold(0.dp) { sum, px -> sum + maxOf(44.dp, px.toDp() + 12.dp) } }
 }
 
+internal fun galScopeLabel(key: String, name: String): String = when (key) {
+    GalSourceKind.RESOURCE.name -> "资源"
+    GalSourceKind.RELEASE.name -> "发行"
+    GalSourceKind.METADATA.name -> "资料"
+    GalSource.KUNGAL.name -> "鲲站"
+    GalSource.NEXTMOE.name -> "未萌"
+    GalSource.SHIONLIB.name -> "书音"
+    GalSource.SAKUGAL.name -> "樱之歌"
+    GalSource.YMGAL.name -> "月幕"
+    else -> name
+}
+
 @Composable
 internal fun GalCatalogueRail(
     controls: GalCatalogControls, count: Int, status: String?, onStatus: () -> Unit,
@@ -506,19 +519,7 @@ internal fun GalCatalogueRail(
     val range = controls.range
     val choices = range.choices
     val labels = remember(range) { choices.map { it.second } }
-    val compactLabels = remember(range) {
-        choices.map { (key, name) -> when (key) {
-            GalSourceKind.RESOURCE.name -> "资源"
-            GalSourceKind.RELEASE.name -> "发行"
-            GalSourceKind.METADATA.name -> "资料"
-            GalSource.KUNGAL.name -> "鲲站"
-            GalSource.NEXTMOE.name -> "未萌"
-            GalSource.SHIONLIB.name -> "书音"
-            GalSource.SAKUGAL.name -> "樱之歌"
-            GalSource.YMGAL.name -> "月幕"
-            else -> name
-        } }
-    }
+    val compactLabels = remember(range) { choices.map { (key, name) -> galScopeLabel(key, name) } }
     val full = galCollectionTabsWidth(labels)
     val minimum = galCollectionTabsWidth(compactLabels)
     val selected = choices.indexOfFirst { it.first == range.name }.coerceAtLeast(0)
@@ -549,7 +550,7 @@ internal fun GalCatalogueRail(
         val visibleLabels = if (tabRoom >= full) labels else compactLabels
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (menu) Box(Modifier.weight(1f)) {
-                GalChoiceMenu(range.title, enabled) {
+                GalChoiceMenu(range.title, enabled, restoreSelection = true) {
                     for ((key, title) in choices) add(ActionMenuEntry(
                         if (key == "all") "全部来源" else title, selected = key == range.name,
                     ) { if (enabled && key != range.name) controls.onChoose(key) })

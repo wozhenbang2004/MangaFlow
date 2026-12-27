@@ -549,7 +549,7 @@ internal fun AnimeLibrary(
                                 action = "去发现", onAction = onDiscover)
                         }
                         if (showWatchTime && entries.isNotEmpty()) item(key = "watch-footprints") {
-                            AnimeWatchFootprints(footprintVisit, entries, recordedWatchMillis, today, backdrop,
+                            AnimeWatchFootprints(footprintVisit, entries, recordedWatchMillis, today,
                                 active = contentActive, visible = artwork.shows("watch-footprints")) { shown ->
                                 val id = shown.subject.id
                                 val live = controller.state.value

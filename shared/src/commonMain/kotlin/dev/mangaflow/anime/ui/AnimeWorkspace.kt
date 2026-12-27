@@ -1186,6 +1186,9 @@ private fun AnimeWorkspaceContent(
     }
     fun openToday() {
         if (controller.state.value.discoveryTab != AnimeDiscoveryTab.HOME) return
+        // The calendar is also reachable from the private home shelves. Apply
+        // the same leave rule as selecting 放送 before switching the feed.
+        discoveryScrolls.watchingEpoch = null
         lastBroadcastTab = AnimeDiscoveryTab.CALENDAR.name
         directoryOpen = false
         tab = 0
@@ -2089,13 +2092,22 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
         val ink = rememberBrowseTabInk(animePrimaryLabels).let {
             if (quietDiscoveryInk) it.copy(compactGuardInset = DpSize(1.25.dp, 4.dp)) else it
         }
-        val minimum = maxOf(44.dp, ink.ink.maxOf { it.width } + 8.dp) * animePrimaryLabels.size + ink.inset * 2
+        val labelWidth = ink.ink.maxOf { it.width }
+        val minimum = maxOf(44.dp, labelWidth + 8.dp) * animePrimaryLabels.size + ink.inset * 2
         BoxWithConstraints(headerModifier.fillMaxWidth().semantics { paneTitle = title }) {
-            val room = maxWidth - actionsWidth - 56.dp
-            val rail = room.coerceIn(minimum, maxOf(minimum, 240.dp))
-            val centered = !useQuietLandscapeHeader() && maxWidth >= rail + (actionsWidth + 8.dp) * 2
+            val quiet = useQuietLandscapeHeader()
+            val leading = if (quiet && navigation === EdgeHostedNavigation) 6.dp else 56.dp
+            val room = maxWidth - actionsWidth - leading
+            // Fit a complete label and chevron between the fixed navigation and search
+            // targets before asking the shared header to move the controls to row two.
+            val trigger = maxOf(64.dp, labelWidth + 34.dp)
+            val collapse = room < minimum && room >= trigger
+            val rail = if (collapse) trigger else room.coerceIn(minimum, maxOf(minimum, 240.dp))
+            val guard = if (collapse || maxWidth < minimum) ink.copy(inset = 0.dp,
+                ink = listOf(DpSize(labelWidth + 18.dp, ink.ink.maxOf { it.height }))) else ink
+            val centered = !quiet && maxWidth >= rail + (actionsWidth + 8.dp) * 2
             SegmentedGlassHeader(backdrop, navigation, controlsWidth = rail, actionsWidth = actionsWidth,
-                controlsAlpha = controlsAlpha, quietShadow = true, actions = actions, tabInk = ink,
+                controlsAlpha = controlsAlpha, quietShadow = true, actions = actions, tabInk = guard,
                 centeredTabs = centered) {
                 val tabs: @Composable () -> Unit = {
                     SectionTabViewport(selectedTab, animePrimaryLabels, minimum,
@@ -2105,7 +2117,7 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
                     }
                 }
                 // Centered controls have no shared glass group. Keep their labels readable on artwork.
-                if (centered) HeaderGlassSurface(backdrop, Modifier.fillMaxWidth(), quietShadow = true, ink = ink) { tabs() }
+                if (centered) HeaderGlassSurface(backdrop, Modifier.fillMaxWidth(), quietShadow = true, ink = guard) { tabs() }
                 else tabs()
             }
         }

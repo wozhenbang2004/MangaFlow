@@ -94,7 +94,7 @@ internal fun AnchoredActionMenu(
     val access = LocalPlatformAccessibilityPreferences.current
     val desktop = platformKind == PlatformKind.DESKTOP
     val scale = LocalDensity.current.fontScale.coerceIn(1f, 1.5f)
-    val zoneMenu = desktop && glassRole == GlassSurfaceRole.NAVIGATION
+    val zoneMenu = glassRole == GlassSurfaceRole.NAVIGATION
     CompactGlassPopover(open, backdrop, onDismiss, onPresenceChange = { present ->
         if (present != mounted) {
             mounted = present
@@ -109,14 +109,14 @@ internal fun AnchoredActionMenu(
         val enabled = entries.indices.filter { entries[it].enabled }
         val requesters = remember(entries.size) { List(entries.size) { FocusRequester() } }
         var focused by remember { mutableIntStateOf(-1) }
-        var showFocus by remember(open) { mutableStateOf(pointerAnchor == null && keyboard()) }
+        var showFocus by remember(open, takeFocus) { mutableStateOf(pointerAnchor == null && keyboard()) }
         var activated by remember(open) { mutableStateOf(false) }
         LaunchedEffect(open, takeFocus, enabled, requesters, access.touchExploration) {
             if (!open || !takeFocus || enabled.isEmpty() || access.touchExploration) return@LaunchedEffect
             withFrameNanos { }
             if (focused !in enabled) {
                 val first = enabled.firstOrNull { entries[it].selected == true } ?: enabled.first()
-                requesters[first].requestFocus()
+                requesters[first].requestSearchFocus { !activated && (focused < 0 || focused == first) }
             }
         }
         fun activate(action: ActionMenuEntry) {
@@ -156,7 +156,7 @@ internal fun AnchoredActionMenu(
                                 Key.DirectionUp -> if (current <= 0) enabled.lastIndex else current - 1
                                 else -> if (current == enabled.lastIndex) 0 else current + 1
                             }
-                            requesters[enabled[next]].requestFocus()
+                            requesters[enabled[next]].tryAttachedFocus()
                         }
                         true
                     }
@@ -172,7 +172,7 @@ internal fun AnchoredActionMenu(
                 val target = Modifier.focusRequester(requesters[index]).onFocusChanged {
                     if (it.isFocused) focused = index else if (focused == index) focused = -1
                 }
-                if (zoneMenu) ZoneMenuRow(action, target, showFocus, takeFocus && open) { activate(action) }
+                if (zoneMenu) ZoneMenuRow(action, target, showFocus, takeFocus && open && (desktop || showFocus)) { activate(action) }
                 else ActionMenuRow(action, modifier = target, reserveIcon = reserveIcon, reserveCheck = reserveCheck,
                     showKeyboardFocus = showFocus) { activate(action) }
             }

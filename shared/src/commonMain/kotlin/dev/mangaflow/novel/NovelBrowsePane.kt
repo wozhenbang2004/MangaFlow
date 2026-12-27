@@ -288,6 +288,7 @@ internal fun NovelWorkspaceHeader(
     actions: @Composable () -> Unit,
     searchAction: (@Composable () -> Unit)? = null,
     backdrop: HazeState = rememberHazeState(),
+    pageDetail: String? = null,
 ) {
     val title = when (tab) {
         NovelTab.DISCOVER -> "发现轻小说"
@@ -329,7 +330,16 @@ internal fun NovelWorkspaceHeader(
             Row(Modifier.fillMaxWidth().padding(horizontal = inset).heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                if (room >= actionsWidth + 110.dp * scale) DesktopPageHeading(title, Modifier.weight(1f))
+                if (room >= actionsWidth + 126.dp * scale) {
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        DesktopPageHeading(title)
+                        if (pageDetail != null && room >= actionsWidth + 226.dp * scale)
+                            Text(pageDetail, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 Box(Modifier.width(minOf(room, actionsWidth))) { controls() }
             }
             return@BoxWithConstraints
@@ -337,14 +347,24 @@ internal fun NovelWorkspaceHeader(
         val labels = remember { NovelTab.entries.map { it.label } }
         val tabInk = rememberBrowseTabInk(labels)
         val minimum = maxOf(44.dp, tabInk.ink.maxOf { it.width } + 8.dp) * labels.size + tabInk.inset * 2
-        val reserve = maxOf(actionsWidth, if (showNovelSourceName(maxWidth, scale)) 308.dp else 220.dp)
+        // In short windows a wrapped rail can take more room than the first
+        // result. Keep all six destinations if possible; only then use the
+        // current destination and its keyboard-accessible menu.
+        val short = maxHeight < 456.dp * scale
+        val reserve = if (short) actionsWidth else
+            maxOf(actionsWidth, if (showNovelSourceName(maxWidth, scale)) 308.dp else 220.dp)
         val available = maxWidth - reserve - 56.dp
-        val rail = if (available >= minimum) minOf(available, maxOf(480.dp, minimum)) else maxWidth
+        val menuWidth = tabInk.ink.maxOf { it.width } + 38.dp
+        val rail = when {
+            available >= minimum -> minOf(available, maxOf(480.dp, minimum))
+            short && available >= menuWidth -> minOf(available, menuWidth + 16.dp)
+            else -> maxWidth
+        }
         val actionRoom = (maxWidth - 50.dp).coerceAtLeast(44.dp + searchInset)
         SegmentedGlassHeader(
             backdrop, onNavigation, controlsWidth = rail,
             actionsWidth = minOf(actionRoom, actionsWidth), actionsReserve = reserve,
-            quietShadow = true, tabInk = tabInk, centeredTabs = true, actions = controls,
+            quietShadow = true, tabInk = tabInk.takeIf { rail >= minimum }, centeredTabs = true, actions = controls,
         ) {
             SectionTabViewport(tab.ordinal, labels, minimum, Modifier.fillMaxWidth(),
                 choose = { onTab(NovelTab.entries[it]) }) { width ->
@@ -448,6 +468,16 @@ internal fun NovelBrowsePane(
     var searchFilter by key(navigationRequest, term) { rememberNovelBrowseFilter(searchPositions.filterFor(term)) }
     var filterOpen by remember(navigationRequest, tab, term, readingShelf) { mutableStateOf(false) }
     var restoreEditor by remember(navigationRequest, active, editing, term) { mutableStateOf(false) }
+    val keyboardInput = rememberKeyboardNavigation()
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val sourceTrigger = remember { FocusRequester() }
+    val filterTrigger = remember { FocusRequester() }
+    val editorSourceTrigger = remember { FocusRequester() }
+    val editorFilterTrigger = remember { FocusRequester() }
+    val editorToolsTrigger = remember { FocusRequester() }
+    var restoreTrigger by remember(navigationRequest, tab, active, editing, term) {
+        mutableStateOf<FocusRequester?>(null)
+    }
     val filter = when {
         searchActive -> searchFilter
         readingShelf -> NovelBrowseFilter()
@@ -488,13 +518,20 @@ internal fun NovelBrowsePane(
         }
     }
     val blocked = sourcesOpen || filterOpen || editionGroup != null
-    LaunchedEffect(blocked, restoreEditor) {
-        if (!blocked && restoreEditor) {
+    LaunchedEffect(blocked, restoreEditor, restoreTrigger, windowFocused, active) {
+        if (blocked || !windowFocused || !active) return@LaunchedEffect
+        if (restoreEditor) {
             restoreEditor = false
-            if (active && editing) {
+            restoreTrigger = null
+            if (editing) {
                 focusInput = true
                 editorFocus++
             }
+        } else {
+            val trigger = restoreTrigger ?: return@LaunchedEffect
+            withFrameNanos { }
+            if (keyboardInput() && !trigger.tryAttachedFocus() && editing) editorToolsTrigger.tryAttachedFocus()
+            restoreTrigger = null
         }
     }
     LaunchedEffect(active) { if (!active) filterOpen = false }
@@ -576,11 +613,13 @@ internal fun NovelBrowsePane(
     }
     fun openFilter() {
         if (!active || blocked || term != resultQuery.trim()) return
+        if (keyboardInput()) restoreTrigger = if (editing) editorFilterTrigger else filterTrigger
         if (editing && !desktop) releaseInput()
         filterOpen = true
     }
     fun openSources() {
         if (!active || blocked) return
+        if (keyboardInput()) restoreTrigger = if (editing) editorSourceTrigger else sourceTrigger
         if (editing && !desktop) releaseInput()
         sourcesOpen = true
     }
@@ -676,6 +715,7 @@ internal fun NovelBrowsePane(
         }) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val width = maxWidth
+        val shortWindow = maxHeight < 456.dp * scale
         val preferred = when {
             scene.readingShelf -> readingLayout
             tab == NovelTab.LATEST -> updatesLayout
@@ -693,6 +733,7 @@ internal fun NovelBrowsePane(
         val sourceRoom = headerRoom - otherTools - (if (navigationVisible) 100.dp else 118.dp * scale)
         val sourceWidth = when {
             scene.readingShelf -> 0.dp
+            shortWindow && navigationVisible && headerRoom < 674.dp * scale -> 44.dp
             showNovelSourceName(headerRoom, scale) -> 132.dp
             scene.sources.isNotEmpty() && sourceRoom >= 132.dp -> 132.dp
             scene.sources.isNotEmpty() && sourceRoom >= 88.dp && scale <= 1.1f -> 88.dp
@@ -704,7 +745,12 @@ internal fun NovelBrowsePane(
             maxOf(MangaLayout.sidePadding(width), (width - limit) / 2)
         } else novelGridInset(width, columns, scale)
         val shelfWidth = width - shelfSide * 2
-        val inlineFilter = hasShelves && scene.view.filter.applied && shelfWidth >= 526.dp * scale
+        val inlineFilter = hasShelves && scene.view.filter.applied &&
+            (shelfWidth >= 526.dp * scale || shortWindow && shelfWidth >= 304.dp * scale)
+        val headerOwnsFeed = !navigationVisible && !scene.searching && !scene.readingShelf && !hasShelves &&
+            headerRoom >= sourceWidth + otherTools + 126.dp * scale
+        val feedDetail = if (headerOwnsFeed) rememberNovelFeedDetail(scene.state, names,
+            tab == NovelTab.POPULAR && !scene.view.filter.applied) else null
         Column(Modifier.fillMaxSize()) {
             NovelWorkspaceHeader(
                 navigationVisible = navigationVisible,
@@ -716,11 +762,12 @@ internal fun NovelBrowsePane(
                     .graphicsLayer { alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
                     .motionInputGate(browseActive),
                 toolsWidth = sourceWidth + otherTools,
+                pageDetail = feedDetail,
                 actions = {
-                    if (!scene.readingShelf) NovelSourceControl(activeSources, state, sourceWidth, selectedSources.isNotEmpty()) {
-                        openSources()
-                    }
-                    if (filterInHeader) NovelFilterControl(scene.view, browseActive, ::openFilter)
+                    if (!scene.readingShelf) NovelSourceControl(activeSources, state, sourceWidth,
+                        selectedSources.isNotEmpty(), Modifier.focusRequester(sourceTrigger), browseActive, ::openSources)
+                    if (filterInHeader) NovelFilterControl(scene.view, browseActive, ::openFilter,
+                        modifier = Modifier.focusRequester(filterTrigger))
                     if (showLayout) DiscoveryLayoutControl(
                         columns = layout, actualColumns = columns, backdrop = backdrop,
                         enabled = browseActive && !searchActive,
@@ -750,14 +797,16 @@ internal fun NovelBrowsePane(
                     val recentCount = resumeFrom?.positions?.size?.coerceAtMost(NovelRecentLimit)?.takeIf { libraryReady && !readUnavailable }
                     val usable = shelfWidth
                     val front = if (feedFilter.applied || scene.sources.isNotEmpty()) "目录" else "推荐"
-                    NovelDiscoveryTabs(listOf(front, "继续阅读"), if (history) 1 else 0, backdrop, Modifier.weight(1f),
+                    NovelDiscoveryTabs(listOf(front, "继续阅读"), if (history) 1 else 0, Modifier.weight(1f),
                         enabled = browseActive, short = listOf(front, "续读"), counts = listOf(null, recentCount)) {
                         onReadingShelf(it == 1)
                     }
                     if (inlineFilter) NovelFilterSummary(scene.view, browseActive, ::openFilter,
-                        { applyFilter(NovelBrowseFilter()) }, Modifier.widthIn(max = minOf(448.dp * scale, usable * .48f)),
+                        { applyFilter(NovelBrowseFilter()) }, Modifier.focusRequester(filterTrigger)
+                            .widthIn(max = minOf(448.dp * scale, usable * .48f)),
                         showIcon = true)
-                    else if (!history) NovelFilterControl(scene.view, browseActive, ::openFilter, labelled = usable >= 236.dp * scale)
+                    else if (!history) NovelFilterControl(scene.view, browseActive, ::openFilter, labelled = usable >= 236.dp * scale,
+                        modifier = Modifier.focusRequester(filterTrigger))
                     val label = if (history) "阅读历史" else "我的书架"
                     val symbol = if (history) Icons.Outlined.History else Icons.AutoMirrored.Outlined.MenuBook
                     val open = { onTab(if (history) NovelTab.HISTORY else NovelTab.SHELF) }
@@ -778,13 +827,17 @@ internal fun NovelBrowsePane(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(scene.term, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                Text(scene.term, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                MotionIconButton({ onQuery("") }, Modifier.size(36.dp), tooltip = "清空搜索") {
+                MotionIconButton({ onQuery("") }, Modifier.size(44.dp), enabled = browseActive, tooltip = "清空搜索") {
                     Icon(Icons.Outlined.Close, "清空搜索", Modifier.size(17.dp))
                 }
+                if (scene.view.filter.applied && shortWindow && headerRoom >= 342.dp * scale) NovelFilterSummary(
+                    scene.view, browseActive, ::openFilter, { applyFilter(NovelBrowseFilter()) },
+                    Modifier.widthIn(max = headerRoom * .48f), showIcon = true)
             }
-            if (scene.view.filter.applied && !inlineFilter) NovelFilterSummary(scene.view, browseActive, ::openFilter,
+            if (scene.view.filter.applied && !inlineFilter && !shortWindow)
+                NovelFilterSummary(scene.view, browseActive, ::openFilter,
                 { applyFilter(NovelBrowseFilter()) }, Modifier.padding(horizontal = if (hasShelves) shelfSide else maxOf(12.dp, headerPadding))
                     .graphicsLayer { alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
                     .motionInputGate(browseActive))
@@ -807,7 +860,7 @@ internal fun NovelBrowsePane(
                             actionLabel = "刷新轻小说",
                         ) {
                             NovelBrowseResults(scene.view, names, scene.searching, !scene.searching && tab == NovelTab.POPULAR, columns,
-                                returned = returned,
+                                returned = returned, headerOwnsFeed = headerOwnsFeed,
                                 panelActive = browseActive, readingShelf = scene.readingShelf,
                                 searchAnchor = anchor.takeIf { scene.searching && !editing },
                                 onChooseEdition = { if (browseActive) chooseEdition(it) },
@@ -854,8 +907,8 @@ internal fun NovelBrowsePane(
             onSearch = { text -> submit(text) }, showEmptyResults = true, focusInputOnExpand = focusInput,
             modifier = Modifier.fillMaxSize().padding(top = 2.dp),
             focusRequest = editorFocus, placeholder = "搜索轻小说", collapsedLabel = "搜索轻小说",
-        ) { maxHeight, active ->
-            if (maxHeight <= 0.dp) return@ExpandingSearchBar
+        ) { resultsHeight, active ->
+            if (resultsHeight <= 0.dp) return@ExpandingSearchBar
             val ready = active && editorReady
             val draftFocus = LocalDesktopSearchFocus.current
             // Opening a sheet from the input must not steal focus from a result
@@ -868,18 +921,26 @@ internal fun NovelBrowsePane(
                 restoreEditor = desktop && draftFocus?.editing == true
                 openFilter()
             }
-            val short = maxHeight < (if (desktop) 110.dp else 48.dp + 86.dp * scale)
-            val bodyHeight = if (short) maxHeight else maxHeight - 48.dp
-            Row(Modifier.fillMaxWidth().heightIn(max = maxHeight).motionInputGate(ready)) {
+            val controlsHeight = maxOf(48.dp, 24.dp * scale + 16.dp)
+            val short = resultsHeight < controlsHeight + 104.dp * scale
+            val bodyHeight = if (short) resultsHeight else resultsHeight - controlsHeight
+            Row(Modifier.fillMaxWidth().heightIn(max = resultsHeight).motionInputGate(ready)) {
                 Column(Modifier.weight(1f)) {
-                    if (!short) Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        NovelSourceStatus(editingSources, searchState, term, ready && showingResults,
-                            onOpen = editorSources, onRetry = onRetry, modifier = Modifier.weight(1f))
-                        if (showingResults) NovelFilterControl(view, ready, editorFilters)
+                    if (!short) BoxWithConstraints(Modifier.fillMaxWidth().height(controlsHeight).padding(horizontal = 12.dp)) {
+                        val inline = showingResults && view.filter.applied && maxWidth >= 296.dp * scale
+                        val summaryWidth = minOf(330.dp * scale, maxWidth * .52f)
+                        val statusRoom = maxWidth - if (inline) summaryWidth else 44.dp
+                        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                            NovelSourceStatus(editingSources, searchState, term, ready, editorSources, onRetry,
+                                modifier = Modifier.weight(1f), trigger = editorSourceTrigger,
+                                allowRetry = statusRoom >= 254.dp * scale)
+                            if (inline) NovelFilterSummary(view, ready, editorFilters, { applyFilter(NovelBrowseFilter()) },
+                                Modifier.width(summaryWidth).focusRequester(editorFilterTrigger), showIcon = true)
+                            else if (showingResults) NovelFilterControl(view, ready, editorFilters,
+                                modifier = Modifier.focusRequester(editorFilterTrigger))
+                            else Spacer(Modifier.width(44.dp))
+                        }
                     }
-                    if (!short && showingResults && view.filter.applied) NovelFilterSummary(view, ready,
-                        editorFilters, { applyFilter(NovelBrowseFilter()) }, Modifier.padding(horizontal = 12.dp))
                     // Keep suggestions and the submit target mounted during debounce and
                     // initial network waits. The source row already reports real progress.
                     if (!showingResults || state.groups.isEmpty() && (state.pending.isNotEmpty() || state.grouping)) {
@@ -920,10 +981,15 @@ internal fun NovelBrowsePane(
                         }
                     }
                 }
-                // In short landscape windows keep a source affordance without spending a row.
-                if (short) Column(Modifier.verticalScroll(rememberScrollState())) {
-                    NovelSourceControl(editingSources, searchState, 44.dp, searchSources.isNotEmpty()) { editorSources() }
-                    if (showingResults) NovelFilterControl(view, ready, editorFilters)
+                // Never consume a results row or show half a second button under the keyboard.
+                if (short && resultsHeight < 88.dp) {
+                    NovelShortSearchMenu(editorToolsTrigger, ready, editingSources.size, searchState, backdrop,
+                        view.takeIf { showingResults }, editorSources, editorFilters, { applyFilter(NovelBrowseFilter()) })
+                } else if (short) Column {
+                    NovelSourceControl(editingSources, searchState, 44.dp, searchSources.isNotEmpty(),
+                        Modifier.focusRequester(editorSourceTrigger), ready, editorSources)
+                    if (showingResults) NovelFilterControl(view, ready, editorFilters,
+                        modifier = Modifier.focusRequester(editorFilterTrigger))
                 }
             }
         }
@@ -939,7 +1005,11 @@ internal fun NovelBrowsePane(
             if (searching) searchOptions else sourceOptions,
             if (searching) searchSources else selectedSources,
             if (searching) searchState else state, backdrop,
-            if (searching) onApplySearchSources else onApplySources, onRetry, onSourceAccount,
+            if (searching) onApplySearchSources else onApplySources, onRetry, {
+                restoreTrigger = null
+                restoreEditor = false
+                onSourceAccount()
+            },
         ) { sourcesOpen = false }
     } else if (active && editionGroup != null && resumeFrom != null) {
         val primary = editionGroup.first()
@@ -964,10 +1034,47 @@ internal fun NovelBrowsePane(
     }
 }
 
+/** A single fixed-size control for the space left above a landscape IME. */
+@Composable
+private fun NovelShortSearchMenu(
+    trigger: FocusRequester, active: Boolean, sourceCount: Int, state: NovelBrowseState, backdrop: HazeState,
+    view: NovelBrowseView?, onSources: () -> Unit, onFilters: () -> Unit, onClear: () -> Unit,
+) {
+    var expanded by remember(active) { mutableStateOf(false) }
+    val failures = state.errors.keys.count { it !in state.pending }
+    val label = "搜索来源与分类" + if (failures == 0) "" else "，$failures 个来源异常"
+    Box(Modifier.focusRequester(trigger)) {
+        MotionIconButton({ expanded = !expanded }, Modifier.size(44.dp).semantics {
+            stateDescription = if (expanded) "已展开" else "已收起"
+        }, enabled = active, tooltip = label) {
+            Icon(Icons.Outlined.Tune, label, Modifier.size(19.dp), tint = when {
+                failures > 0 -> MaterialTheme.colorScheme.error
+                view?.filter?.applied == true -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurface
+            })
+        }
+        NovelActionMenu(trigger, expanded, active, if (!expanded) emptyList() else buildList {
+            val status = when {
+                failures > 0 -> "$failures 个异常"
+                state.pending.isNotEmpty() -> "正在查询"
+                else -> "$sourceCount 站"
+            }
+            add(ActionMenuEntry("选择来源 · $status", onClick = onSources))
+            if (view != null) {
+                val caption = if (view.filter.applied) view.filter.summary else "已载入 ${view.loaded} 本"
+                add(ActionMenuEntry("分类筛选 · $caption", enabled = view.filter.applied || view.loaded > 0,
+                    onClick = onFilters))
+                if (view.filter.applied) add(ActionMenuEntry("清空本机筛选", onClick = onClear))
+            }
+        }, onDismiss = { expanded = false }, backdrop = backdrop)
+    }
+}
+
 /** Keep failures discoverable without placing source diagnostics above every book. */
 @Composable
 private fun NovelSourceControl(
-    sources: List<NovelSourceOption>, state: NovelBrowseState, width: Dp, filtered: Boolean, onOpen: () -> Unit,
+    sources: List<NovelSourceOption>, state: NovelBrowseState, width: Dp, filtered: Boolean,
+    modifier: Modifier, enabled: Boolean, onOpen: () -> Unit,
 ) {
     val waiting = sources.count { it.id in state.pending }
     val failures = sources.count { it.id !in state.pending && it.id in state.errors }
@@ -991,9 +1098,9 @@ private fun NovelSourceControl(
     val colors = MaterialTheme.colorScheme
     val tint = if (filtered) colors.primary else colors.onSurface
     val interaction = remember { MutableInteractionSource() }
-    Row(Modifier.heightIn(min = 44.dp).width(width)
-        .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onOpen)
-        .motionPress(interaction).semantics { contentDescription = description }
+    Row(modifier.heightIn(min = 44.dp).width(width)
+        .clickable(interactionSource = interaction, indication = null, role = Role.Button, enabled = enabled, onClick = onOpen)
+        .motionPress(interaction, enabled = enabled).semantics { contentDescription = description }
         .padding(horizontal = if (width == 88.dp) 4.dp else 10.dp),
         horizontalArrangement = Arrangement.spacedBy(if (width == 88.dp) 4.dp else 6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically) {
@@ -1019,6 +1126,8 @@ private fun NovelSourceStatus(
     onOpen: () -> Unit,
     onRetry: (String) -> Unit,
     modifier: Modifier,
+    trigger: FocusRequester,
+    allowRetry: Boolean,
 ) {
     val waiting = sources.count { it.id in state.pending }
     val failed = sources.filter { it.id !in state.pending && it.id in state.errors }
@@ -1026,7 +1135,7 @@ private fun NovelSourceStatus(
     val busy = waiting > 0 || state.grouping
     val spinner = rememberDelayedBusy(busy)
     val receipt = rememberSearchReceipt(term to sources,
-        if (busy) null else state.groups.size to failed.size, active)
+        if (busy) null else state.groups.size to failed.size, active && term.isNotBlank())
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val progress = animateFloatAsState(completed.toFloat() / sources.size.coerceAtLeast(1),
@@ -1044,14 +1153,17 @@ private fun NovelSourceStatus(
         else -> "${sources.size} 个来源"
     }
     val matches = when {
+        !allowRetry && failed.isNotEmpty() && busy -> "${failed.size} 个来源异常 · $status"
+        !allowRetry && failed.isNotEmpty() -> status + if (state.groups.isEmpty()) "" else " · ${state.groups.size} 本"
         state.groups.isEmpty() -> status
         state.partialTerms.isNotEmpty() -> "${state.groups.size} 本 · 含分词匹配 · $status"
         else -> "${state.groups.size} 本 · $status"
     }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).heightIn(min = 44.dp).searchReceipt(receipt).clickable(
+        Row(Modifier.weight(1f).heightIn(min = 44.dp).focusRequester(trigger).searchReceipt(receipt).clickable(
             interactionSource = interaction, indication = null, role = Role.Button,
-            onClickLabel = "查看和选择小说来源", onClick = onOpen).motionPress(interaction, pressedScale = .985f),
+            onClickLabel = "查看和选择小说来源", enabled = active, onClick = onOpen)
+            .motionPress(interaction, enabled = active, pressedScale = .985f),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             MotionSwap(spinner) { spinning ->
                 if (spinning) MotionBusyIndicator(progress = { progress.value }, modifier = Modifier.size(16.dp),
@@ -1059,9 +1171,10 @@ private fun NovelSourceStatus(
                 else Icon(Icons.Outlined.Tune, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
             Text(matches, style = MaterialTheme.typography.labelMedium, maxLines = 1,
-                overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
+                overflow = TextOverflow.Ellipsis, color = if (!allowRetry && failed.isNotEmpty()) colors.error
+                    else colors.onSurfaceVariant)
         }
-        if (failed.isNotEmpty()) {
+        if (failed.isNotEmpty() && allowRetry) {
             val retryable = failed.filter { state.errors[it.id]?.automatic == true }
             val label = when {
                 failed.all { state.errors[it.id]?.account == true } -> "检查来源账号"
@@ -1070,6 +1183,7 @@ private fun NovelSourceStatus(
                 else -> "重试 ${retryable.size} 个来源"
             }
             MotionTextButton({ if (retryable.isEmpty()) onOpen() else retryable.forEach { onRetry(it.id) } },
+                enabled = active,
                 modifier = Modifier.widthIn(max = 126.dp),
                 contentPadding = PaddingValues(horizontal = 4.dp)) {
                 Text(label, style = MaterialTheme.typography.labelMedium, color = colors.error,
@@ -1204,21 +1318,17 @@ private fun RestoreNovelPosition(
 }
 
 @Composable
-private fun NovelFeedHeading(
-    title: String, state: NovelBrowseState, names: Map<String, String>, ranked: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    val detail = remember(state.sourceCounts, state.groups.size, ranked, names) {
-        val count = state.groups.size
-        val sources = state.sourceCounts.filterValues { it > 0 }.keys
-        when {
-            count == 0 -> null
-            ranked && sources.size > 1 -> "${sources.size} 站汇集 · $count 本"
-            ranked && sources.size == 1 -> "${names[sources.first()] ?: sources.first()} · $count 本"
-            else -> "$count 本"
-        }
+private fun rememberNovelFeedDetail(
+    state: NovelBrowseState, names: Map<String, String>, ranked: Boolean,
+): String? = remember(state.sourceCounts, state.groups.size, ranked, names) {
+    val count = state.groups.size
+    val sources = state.sourceCounts.filterValues { it > 0 }.keys
+    when {
+        count == 0 -> null
+        ranked && sources.size > 1 -> "${sources.size} 站汇集 · $count 本"
+        ranked && sources.size == 1 -> "${names[sources.first()] ?: sources.first()} · $count 本"
+        else -> "$count 本"
     }
-    DiscoveryHeading(title, modifier, detail)
 }
 
 @Composable
@@ -1244,6 +1354,7 @@ private fun NovelBrowseResults(
     onChooseEdition: (NovelBook) -> Unit = {},
     searchAnchor: NovelSearchAnchor? = null,
     latest: Boolean = false,
+    headerOwnsFeed: Boolean = false,
     selectedResult: String? = null,
     focusRequest: Int = 0,
     onFocusHandled: (Int) -> Unit = {},
@@ -1353,7 +1464,7 @@ private fun NovelBrowseResults(
         val covers = remember(list) { NovelCoverWindow(list) }
         val phoneSearch = searching && platformKind == PlatformKind.ANDROID
         val heading = when {
-            searching || readingShelf -> null
+            searching || readingShelf || headerOwnsFeed -> null
             ranked -> "人气榜"
             latest -> "最近更新"
             else -> null
@@ -1467,7 +1578,8 @@ private fun NovelBrowseResults(
                 verticalArrangement = Arrangement.spacedBy(if (roomy) 14.dp else 8.dp),
             ) {
                 if (heading != null) item(key = "novel-heading", span = { GridItemSpan(maxLineSpan) }) {
-                    NovelFeedHeading(heading, state, names, ranked && !view.filter.applied)
+                    DiscoveryHeading(heading,
+                        detail = rememberNovelFeedDetail(state, names, ranked && !view.filter.applied))
                 }
                 if (initialLoad) item(span = { GridItemSpan(maxLineSpan) }) { QuietLoading("正在查询小说来源") }
                 gridItemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }, span = leadSpan,
@@ -1625,7 +1737,7 @@ private fun NovelBrowseResults(
         val stageGroups = remember(groups, stageIndices) { stageIndices.map { groups[it] } }
         val wall = remember(groups, stageIndices) { groups.withoutPosters(stageIndices) }
         val heading = when {
-            latest -> "最近更新"
+            latest && !headerOwnsFeed -> "最近更新"
             showStage -> "书源目录"
             else -> null
         }
@@ -1970,6 +2082,25 @@ private fun NovelDiscoverArtwork(
         else -> null
     }
     val leading = if (compact) 5.dp else 8.dp
+    // Budget title and progress before optional copy. A short title, missing
+    // synopsis or a late checkpoint must not move the primary action.
+    val titleLine = (frame.titleSize.value * 1.26f).dp * scale
+    val informationLine = 18.dp * scale
+    val buttonRoom = if (narrow) 0.dp else maxOf(48.dp, 20.dp * scale + 16.dp) + leading
+    val floor = titleLine * 2 + informationLine * 2 + leading * 2 + buttonRoom
+    val paneHeight = maxOf(artworkHeight, floor)
+    val titleLines = if (narrow && paneHeight >= floor + titleLine) 3 else 2
+    val extra = paneHeight - floor - titleLine * (titleLines - 2)
+    val statusLines = if ((frame.sideIndex || narrow) && extra >= informationLine) 2 else 1
+    val textBudget = extra + if (status == null) informationLine + leading else
+        -informationLine * (statusLines - 1)
+    val copyLine = (if (compact) 17.dp else 21.dp) * scale
+    val synopsisLines = when {
+        frame.sideIndex && status == null && textBudget >= copyLine * 3 + leading -> 3
+        textBudget >= copyLine * 2 + leading -> 2
+        textBudget >= copyLine + leading -> 1
+        else -> 0
+    }
     val change = if (current.size > 1) ActionMenuEntry("选择版本 · ${current.size}", icon = Icons.Outlined.ExpandMore) {
         onChooseEdition(book)
     } else null
@@ -2013,29 +2144,24 @@ private fun NovelDiscoverArtwork(
                     }
                     Box(Modifier.align(Alignment.TopEnd)) { more() }
                 }
-                Column(Modifier.weight(1f).heightIn(min = artworkHeight).then(coverGesture),
+                Column(Modifier.weight(1f).heightIn(min = paneHeight).then(coverGesture),
                     verticalArrangement = Arrangement.SpaceBetween) {
                     Column(Modifier.fillMaxWidth().then(arrows)
                         .novelWorkClick(titleTouch, active, "查看${book.title}详情", open, manage),
                         verticalArrangement = Arrangement.spacedBy(leading)) {
-                        Text(byline, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.labelMedium)
                         Text(book.title, Modifier.semantics { heading() },
                             style = browseTitleStyle(frame.titleSize, (frame.titleSize.value * 1.26f).sp),
                             color = if (titleHovered || titleFocused) colors.primary else colors.onSurface,
-                            maxLines = if (narrow && scale <= 1.35f) 3 else 2, overflow = TextOverflow.Ellipsis)
-                        val summaryFits = when {
-                            status != null -> !compact && artworkHeight >= 260.dp * scale
-                            narrow -> artworkHeight >= 124.dp * scale
-                            else -> !compact || artworkHeight >= 180.dp * scale
-                        }
-                        val summary = if (summaryFits) book.summaryPreview() else ""
+                            maxLines = titleLines, overflow = TextOverflow.Ellipsis)
+                        Text(byline, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium)
+                        val summary = if (synopsisLines > 0) book.summaryPreview() else ""
                         if (summary.isNotBlank() && summary != book.title) Text(summary, Modifier.widthIn(max = 540.dp),
                             style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurfaceVariant, maxLines = if (frame.sideIndex && status == null) 3 else 2,
+                            color = colors.onSurfaceVariant, maxLines = synopsisLines,
                             overflow = TextOverflow.Ellipsis)
                         if (status != null) Text(status, style = MaterialTheme.typography.labelMedium,
-                            color = colors.onSurfaceVariant, maxLines = if (frame.sideIndex || narrow) 2 else 1,
+                            color = if (point == null) colors.onSurfaceVariant else colors.primary, maxLines = statusLines,
                             overflow = TextOverflow.Ellipsis)
                     }
                     if (!narrow) actions(Modifier.fillMaxWidth().padding(top = leading))
@@ -2336,29 +2462,19 @@ private fun NovelSourceSheet(
         applied.filterTo(linkedSetOf()) { (state.sourceCounts[it] ?: 0) > 0 }
     }
     val selectedNow = remember(draft, available) { draft.intersect(available) }
-    val compact = LocalMangaWindow.current.width < 340.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
     var openAccount by remember { mutableStateOf(false) }
     MotionBottomSheet(onDismissRequest = {
         onDismiss()
         if (openAccount) onSourceAccount()
     }, backdrop = backdrop) { dismiss ->
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val compact = LocalMangaWindow.current.width < 340.dp * scale
         NovelSheetHeading("${section}来源", dismiss)
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = LocalMangaWindow.current.panelHeight * .72f),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            val canNarrow = withBooks.isNotEmpty() && withBooks.size < available.size
-            if (canNarrow || failed.size > 1) item("actions") {
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (canNarrow) MotionTextButton({ draft = withBooks }, enabled = selectedNow != withBooks) {
-                        Text("仅选有结果的 ${withBooks.size} 站")
-                    }
-                    if (failed.size > 1) MotionTextButton({ failed.forEach(onRetry) }) {
-                        Text("重试 ${failed.size} 个失败来源")
-                    }
-                }
-            }
             items(options, key = { it.id }) { source ->
                 val id = source.id
                 val chosen = id in selectedNow
@@ -2434,6 +2550,18 @@ private fun NovelSourceSheet(
                             dismiss()
                         }, modifier = Modifier.semantics { contentDescription = "只看${source.label}" },
                             contentPadding = PaddingValues(horizontal = 8.dp)) { Text("只看", maxLines = 1) }
+                    }
+                }
+            }
+            // Late status actions must never insert themselves above a checkbox.
+            val canNarrow = withBooks.isNotEmpty() && withBooks.size < available.size
+            if (canNarrow || failed.size > 1) item("actions") {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (canNarrow) MotionTextButton({ draft = withBooks }, enabled = selectedNow != withBooks) {
+                        Text("仅选有结果的 ${withBooks.size} 站")
+                    }
+                    if (failed.size > 1) MotionTextButton({ failed.forEach(onRetry) }) {
+                        Text("重试 ${failed.size} 个失败来源")
                     }
                 }
             }

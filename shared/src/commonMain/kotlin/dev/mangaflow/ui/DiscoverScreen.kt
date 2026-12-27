@@ -1349,7 +1349,9 @@ private fun DiscoveryPane(
     onArtworkVisibility: (Boolean) -> Unit,
 ) {
     val paneKey = browseContentKey(state)
-    var layoutPresent by remember(paneKey) { mutableStateOf(false) }
+    var layoutPopup by remember(paneKey) { mutableStateOf(false) }
+    var cachePopup by remember(paneKey) { mutableStateOf(false) }
+    val layoutPresent = layoutPopup || cachePopup
     val returningToPane = remember(positions, paneKey) { paneKey in positions }
     val place = remember(positions, paneKey) {
         val saved = positions.remove(paneKey) ?: MangaBrowsePosition()
@@ -1357,20 +1359,7 @@ private fun DiscoveryPane(
         while (positions.size > 24) positions.remove(positions.keys.first())
         saved
     }
-    val retainedGrid = remember(place) { LazyGridState(place.index, place.offset) }
-    DisposableEffect(place, retainedGrid) {
-        place.visible = retainedGrid
-        onDispose { place.detach(retainedGrid) }
-    }
-    val loadingGrid = remember(paneKey) { LazyGridState() }
-    // Hydrate disk snapshots before a short loading layout can clamp the saved position.
     val initialLoad = state.loading && state.items.isEmpty()
-    val grid = if (initialLoad) loadingGrid else retainedGrid
-    LaunchedEffect(active, grid) { if (!active) grid.stopScroll() }
-    val heroVisible by remember(grid, adultProfile) {
-        val key = if (adultProfile) "section" else "hero"
-        derivedStateOf { grid.layoutInfo.visibleItemsInfo.any { it.key == key } }
-    }
     val ranking = state.mode == DiscoveryMode.RANKING
     val recommended = state.mode == DiscoveryMode.RECOMMENDED
     val aggregateAdult = adultProfile && state.sourceScope.startsWith("scoped:*:")
@@ -1391,7 +1380,7 @@ private fun DiscoveryPane(
         }
     }
     val motion = LocalMotionEnabled.current
-    val firstEntranceIndex = remember(paneKey) { retainedGrid.firstVisibleItemIndex }
+    val firstEntranceIndex = remember(place) { place.index }
     // Returning through a shared cover or restoring a tab keeps its original geometry.
     // The ranking already follows the selected tab's transition.
     val paneClock = rememberSceneArrival(paneKey, active && !returningToPane && !ranking && !initialLoad)
@@ -1456,14 +1445,6 @@ private fun DiscoveryPane(
     val androidManga = platformKind == PlatformKind.ANDROID && !adultProfile
     val coverPlaceholders = !ranking && columns != 1 && (androidManga || adultProfile || desktop)
     val rankGutter = if (ranking) browseRankGutter(state.items, booksBySource) else 0.dp
-    val pull = rememberBottomPullLoadState(
-        key = paneKey,
-        enabled = !desktop && active && state.items.isNotEmpty() && state.hasMore && !state.loading &&
-            !state.refreshing && state.error == null,
-        loading = state.loadingMore,
-        canScrollForward = { grid.canScrollForward },
-        onLoadMore = onMore,
-    )
     dev.mangaflow.ui.motion.MotionRefreshBox(
         enabled = active && !state.loading && !state.loadingMore, refreshing = state.refreshing,
         onRefresh = onRefresh, indicatorTop = topPadding + 4.dp,
@@ -1545,6 +1526,51 @@ private fun DiscoveryPane(
             displayedBooks.filterNot { (it.sourceId to it.id) in promoted }
         }
     }
+    // Do not feed placeholder or error rows into a returning catalogue's state.
+    // Build its initial position from this layout, without scrolling through new
+    // rows or telling the prefetcher a user requested the following page.
+    val hasRefreshNotice = state.items.isNotEmpty() && state.error != null && state.failedPage == 0
+    val grid = if (state.items.isEmpty()) remember(place) { LazyGridState() } else {
+        val retained = remember(place) {
+            val head = (if (sourceHeader != null) 1 else 0) + (if (showShelf) 1 else 0) +
+                (if (!ranking || indexed) 1 else 0) + (if (hasRefreshNotice) 1 else 0)
+            val restored = place.book?.let { book ->
+                if (adultProfile && ranking) {
+                    var preceding = 0
+                    var result: Int? = null
+                    for (group in booksBySource.values) {
+                        if (aggregateAdult) preceding++
+                        val index = group.indexOfFirst { it.id == book }
+                        if (index >= 0) {
+                            result = head + preceding + index
+                            break
+                        }
+                        preceding += group.size
+                    }
+                    result
+                } else catalogue.indexOfFirst { it.id == book }.takeIf { it >= 0 }?.plus(head)
+            }
+            LazyGridState(restored ?: place.index, place.offset)
+        }
+        DisposableEffect(place, retained) {
+            place.visible = retained
+            onDispose { place.detach(retained) }
+        }
+        retained
+    }
+    LaunchedEffect(active, grid) { if (!active) grid.stopScroll() }
+    val heroVisible by remember(grid, adultProfile) {
+        val key = if (adultProfile) "section" else "hero"
+        derivedStateOf { grid.layoutInfo.visibleItemsInfo.any { it.key == key } }
+    }
+    val pull = rememberBottomPullLoadState(
+        key = paneKey,
+        enabled = !desktop && active && state.items.isNotEmpty() && state.hasMore && !state.loading &&
+            !state.refreshing && state.error == null,
+        loading = state.loadingMore,
+        canScrollForward = { grid.canScrollForward },
+        onLoadMore = onMore,
+    )
     BrowseCoverWarmup(catalogue, repository, active && !layoutPresent && !adultProfile, grid, visibleColumns)
     val preferredWidth = when {
         indexed -> maxWidth
@@ -1608,7 +1634,11 @@ private fun DiscoveryPane(
     val wideCards = desktop && !ranking && columns != 1 && cellWidth >= maxOf(292.dp, 112.dp + 122.dp * fontScale)
     val decodeSize = if (desktop && !ranking && columns != 1) LocalDensity.current.coverDecodeSize(
         if (wideCards) 96.dp else cellWidth, if (wideCards) 96f / 140f else 2f / 3f) else null
-    val showCategoryLabel = indexed || androidManga && sectionWidth >= 330.dp && fontScale <= 1.3f
+    // The two utility triggers keep the same width as cache state changes.
+    // Pull-to-refresh remains available throughout the compact touch layout.
+    val combineRefresh = !indexed && sectionWidth < 196.dp + 138.dp * fontScale
+    val showCategoryLabel = indexed || androidManga &&
+        sectionWidth >= (if (combineRefresh) 134.dp else 178.dp) + 126.dp * fontScale
     // Put the larger gap below each book's caption, keeping the section heading close to its first row.
     val afterCover = when {
         ranking || columns == 1 -> 0.dp
@@ -1620,9 +1650,6 @@ private fun DiscoveryPane(
     val sectionControls: @Composable () -> Unit = {
         val colors = MaterialTheme.colorScheme
         val access = LocalPlatformAccessibilityPreferences.current
-        val toolsBackground = if (access.reduceTransparency || access.increaseContrast)
-            lerp(colors.surface, colors.onSurface, if (access.increaseContrast) .10f else .055f)
-        else colors.onSurface.copy(alpha = if (colors.surface.luminance() > .5f) .047f else .085f)
         val title = when {
             state.mode == DiscoveryMode.LATEST -> "最近更新"
             adultProfile -> if (mixedSources) "多站作品" else "作品"
@@ -1654,10 +1681,10 @@ private fun DiscoveryPane(
                     Icon(Icons.Outlined.Explore, null, Modifier.size(16.dp))
                     Text("分类与专题", Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium)
                 }
-                DiscoveryLayoutControl(columns, visibleColumns, backdrop, active, onColumnsChange,
-                    showFullChoice = true, onPresenceChange = { layoutPresent = it })
-                BrowseCacheStatus(state, backdrop, active)
-                DiscoveryRefresh(state, onRefresh, active)
+                DiscoveryLayoutControl(columns, visibleColumns, backdrop, active && !cachePopup, onColumnsChange,
+                    showFullChoice = true, onPresenceChange = { layoutPopup = it })
+                BrowseCacheStatus(state, backdrop, active && !layoutPopup, onPresenceChange = { cachePopup = it })
+                DiscoveryRefresh(state, onRefresh, active && !layoutPresent)
             }
         } else Layout(modifier = Modifier.fillMaxWidth().sceneArrival(controlsClock, sectionOrder, 8.dp), content = {
             Column(Modifier.semantics(mergeDescendants = true) { heading() }) {
@@ -1676,25 +1703,18 @@ private fun DiscoveryPane(
                         Text("分类", style = MaterialTheme.typography.labelMedium)
                     }
                 } else MotionIconButton(onClick = onExplore, enabled = active,
-                    modifier = Modifier.size(if (androidManga) 48.dp else 36.dp), tooltip = "分类与专题") {
+                    modifier = Modifier.size(if (androidManga) 48.dp else 44.dp), tooltip = "分类与专题") {
                     Icon(Icons.Outlined.Explore, "分类与专题", Modifier.size(18.dp),
                         tint = if (access.increaseContrast) colors.onSurface else colors.primary)
                 }
             }
-            // A low strip of ink groups the three utility glyphs. Their touch targets stay full height.
-            FlowRow(Modifier.drawBehind {
-                    if (!desktop && size.height <= 48.dp.toPx()) {
-                        val h = minOf(size.height, 32.dp.toPx())
-                        val insetX = minOf(size.width / 2f, 2.dp.toPx())
-                        drawRoundRect(toolsBackground, Offset(insetX, (size.height - h) / 2f),
-                            Size(size.width - insetX * 2f, h), CornerRadius(h / 2f))
-                    }
-                },
-                itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
-                BrowseCacheStatus(state, backdrop, active)
-                DiscoveryLayoutControl(columns, visibleColumns, backdrop, active, onColumnsChange,
-                    onPresenceChange = { layoutPresent = it })
-                DiscoveryRefresh(state, onRefresh, active)
+            FlowRow(Modifier, itemVerticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End) {
+                DiscoveryLayoutControl(columns, visibleColumns, backdrop, active && !cachePopup, onColumnsChange,
+                    onPresenceChange = { layoutPopup = it })
+                BrowseCacheStatus(state, backdrop, active && !layoutPopup,
+                    onRefresh = onRefresh.takeIf { combineRefresh }, onPresenceChange = { cachePopup = it })
+                if (!combineRefresh) DiscoveryRefresh(state, onRefresh, active && !layoutPresent)
             }
         }) { children, bounds ->
             val loose = bounds.copy(minWidth = 0, minHeight = 0)
@@ -1835,7 +1855,7 @@ private fun DiscoveryPane(
                 DesktopIndexLabels("最新章节", if (adultProfile) null else "热度与评分", rankGutter.coerceAtLeast(44.dp))
             }
         }
-        if (state.items.isNotEmpty() && state.error != null && state.failedPage == 0) {
+        if (hasRefreshNotice && state.error != null) {
             item(span = { GridItemSpan(maxLineSpan) }, key = "refresh-error") {
                 var expanded by remember(paneKey, state.error) { mutableStateOf(false) }
                 val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -3347,6 +3367,9 @@ private class MangaBrowsePosition(
     pickedId: String? = null, readingId: String? = null, pickPage: Int = 0,
 ) {
     var visible: LazyGridState? = null
+    // Never write the observed book anchor to a bundle or to disk.
+    var book: String? = null
+        private set
     val index get() = visible?.firstVisibleItemIndex ?: savedIndex
     val offset get() = visible?.firstVisibleItemScrollOffset ?: savedOffset
     val shelf = mutableStateOf(initialShelf)
@@ -3359,6 +3382,11 @@ private class MangaBrowsePosition(
         if (grid !== visible) return
         savedIndex = grid.firstVisibleItemIndex
         savedOffset = grid.firstVisibleItemScrollOffset
+        val first = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.index == savedIndex }
+        book = when (first?.contentType) {
+            "browse-book", "ranking-book", "source-ranking-book" -> (first.key as? String)?.takeIf { it.length <= 512 }
+            else -> null
+        }
         visible = null
     }
 }

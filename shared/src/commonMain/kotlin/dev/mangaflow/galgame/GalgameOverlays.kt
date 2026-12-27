@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -45,6 +46,7 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 
 /** Build the current choices only while open. The shared menu owns dismissal, focus and exit. */
 @Composable
@@ -52,13 +54,18 @@ internal fun GalChoiceMenu(
     label: String,
     enabled: Boolean = true,
     overflowGlyph: Dp? = null,
+    modifier: Modifier = Modifier,
+    restoreSelection: Boolean = false,
     items: MutableList<ActionMenuEntry>.() -> Unit,
 ) {
     var open by remember(enabled) { mutableStateOf(false) }
     val trigger = remember { FocusRequester() }
     var restore by remember(enabled) { mutableStateOf(false) }
-    if (restore && !open && enabled) LaunchedEffect(Unit) {
-        trigger.requestFocus()
+    var present by remember { mutableStateOf(false) }
+    val usingKeys = rememberKeyboardNavigation()
+    if (restore && !open && !present && enabled) LaunchedEffect(Unit) {
+        withFrameNanos { }
+        if (usingKeys()) trigger.requestFocus()
         restore = false
     }
     val state = Modifier.focusRequester(trigger).semantics { stateDescription = if (open) "已展开" else "已收起" }
@@ -69,7 +76,7 @@ internal fun GalChoiceMenu(
         if (overflowGlyph == null) {
             // Selecting a longer value in a FlowRow must not move an open multi-select under the pointer.
             val anchorLabel = if (open) remember { label } else label
-            MotionTextButton(onClick = { open = true }, enabled = enabled, modifier = state,
+            MotionTextButton(onClick = { open = true }, enabled = enabled, modifier = modifier.then(state),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
                 Text(anchorLabel, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Icon(Icons.Outlined.ExpandMore, null, Modifier.padding(start = 3.dp).size(16.dp)
@@ -77,13 +84,21 @@ internal fun GalChoiceMenu(
             }
         } else {
             val target = if (platformKind == PlatformKind.DESKTOP) 34.dp else 48.dp
-            MotionIconButton(onClick = { open = true }, enabled = enabled, modifier = state.size(target),
+            MotionIconButton(onClick = { open = true }, enabled = enabled, modifier = modifier.then(state).size(target),
                 tooltip = label.takeUnless { open }) {
                 Icon(Icons.Outlined.MoreHoriz, label, Modifier.size(overflowGlyph).graphicsLayer { rotationZ = 90f * angle.value })
             }
         }
-        AnchoredActionMenu(visible = open, actions = if (open) buildList(items) else emptyList(),
+        val actions = if (open) buildList(items) else emptyList()
+        val choices = if (!restoreSelection) actions else actions.map { item ->
+            if (item.keepOpen || item.selected == null) item else item.copy(onClick = {
+                restore = true
+                item.onClick()
+            })
+        }
+        AnchoredActionMenu(visible = open, actions = choices,
             onDismiss = { open = false }, alignToStart = overflowGlyph == null,
+            onPresenceChange = { present = it },
             onKeyboardDismiss = { open = false; restore = true })
     }
 }

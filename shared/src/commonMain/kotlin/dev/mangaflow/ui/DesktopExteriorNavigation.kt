@@ -164,7 +164,8 @@ internal fun DesktopExteriorNavigation(
     val current = zones.getOrNull(index)
     val title = current?.title ?: "Kayo"
     val pinned = LocalDesktopExteriorNavigationPinned.current
-    val tabs = remember(zones.size) { List(zones.size) { FocusRequester() } }
+    val icons = zones.map { it.icon }
+    val tabs = remember(icons) { List(zones.size) { FocusRequester() } }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val anchor = exteriorTriggerWidth(scale).dp - 12.dp
     val towardWindow = if (LocalDesktopExteriorNavigationAbove.current) 2.dp else (-2).dp
@@ -184,9 +185,20 @@ internal fun DesktopExteriorNavigation(
         if (!interactive || access.touchExploration ||
             tabs.getOrNull(index.coerceAtLeast(0))?.tryAttachedFocus() != true) strip.tryAttachedFocus()
     }
-    val targets = remember(zones.size) { mutableMapOf<Int, Rect>() }
-    var dragged by remember { mutableStateOf<Int?>(null) }
+    val targets = remember(icons) { mutableStateMapOf<Int, Rect>() }
+    val pointerInStrip = remember(tabs) { mutableStateOf<Offset?>(null) }
+    val feedback = remember(tabs) { ExteriorFeedback() }
+    // A stationary pointer can become eligible as the fold finishes. Do not
+    // require a second move, and never infer a target from the release alone.
+    val dragged by remember(tabs, targets) {
+        derivedStateOf {
+            val at = pointerInStrip.value
+            if (at == null || !ready.value) null else targets.entries.firstOrNull { it.value.contains(at) }?.key
+        }
+    }
+    val highlighted = rememberUpdatedState(dragged)
     val isOpen = rememberUpdatedState(open)
+    val pinnedNow = rememberUpdatedState(pinned)
     val pin = rememberUpdatedState(toggle)
     val close = rememberUpdatedState(dismiss)
     val select = rememberUpdatedState<(Int) -> Unit> { item ->
@@ -213,36 +225,43 @@ internal fun DesktopExteriorNavigation(
     // Drag from the mark to a visible destination. Use actual positions after
     // title compaction, font scaling and per-monitor density changes.
     val anchorOrigin = remember { mutableStateOf(Offset.Zero) }
-    val gesture = if (access.touchExploration) Modifier else Modifier.pointerInput(targets) {
+    val gesture = if (access.touchExploration) Modifier else Modifier.pointerInput(tabs, scale) {
         awaitEachGesture {
             val start = awaitFirstDown(false, PointerEventPass.Initial)
             if (!currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
             var tracing = false
+            var activated = false
+            val origin = anchorOrigin.value
             try {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     val point = event.changes.firstOrNull { it.id == start.id } ?: break
-                    if (point.isConsumed || event.changes.size != 1) break
+                    if (point.isConsumed || event.changes.size != 1 || origin != anchorOrigin.value ||
+                        point.pressed && !event.buttons.isPrimaryPressed) break
                     val delta = point.position - start.position
                     if (!tracing && point.pressed && delta.x > viewConfiguration.touchSlop &&
                         delta.x > kotlin.math.abs(delta.y)) {
                         tracing = true
-                        if (!isOpen.value) pin.value()
+                        if (!pinnedNow.value) pin.value()
                     }
                     if (tracing) {
                         point.consume()
-                        val p = anchorOrigin.value + point.position
-                        dragged = if (ready.value) targets.entries.firstOrNull { it.value.contains(p) }?.key else null
-                    }
-                    if (!point.pressed) {
-                        if (tracing && point.previousPressed && isOpen.value && ready.value) {
-                            dragged?.let(select.value) ?: close.value()
+                        val location = origin + point.position
+                        if (point.pressed) pointerInStrip.value = location
+                        else {
+                            val hit = highlighted.value
+                            if (point.previousPressed && event.type == PointerEventType.Release &&
+                                hit != null && isOpen.value && ready.value && targets[hit]?.contains(location) == true) {
+                                activated = true
+                                select.value(hit)
+                            }
                         }
-                        break
                     }
+                    if (!point.pressed) break
                 }
             } finally {
-                dragged = null
+                pointerInStrip.value = null
+                if (tracing && !activated) close.value()
             }
         }
     }
@@ -261,7 +280,7 @@ internal fun DesktopExteriorNavigation(
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(Modifier.fillMaxWidth().offset(y = towardWindow).padding(horizontal = 6.dp)
             .height(46.dp).semantics { paneTitle = "专区导航" }
-            .zoneShortcuts(open && pinned, zones.map { it.icon }) { select.value(it) }
+            .zoneShortcuts(open && pinned, icons) { select.value(it) }
             .focusRequester(strip).focusable(open && pinned)
             .onPreviewKeyEvent { event ->
                 if (!interactive || !pinned || tabs.isEmpty() || event.isAltPressed || event.isShiftPressed ||
@@ -271,7 +290,7 @@ internal fun DesktopExteriorNavigation(
                     Key.MoveEnd -> tabs.last()
                     else -> return@onPreviewKeyEvent false
                 }
-                if (event.type == KeyEventType.KeyDown) target.requestFocus()
+                if (event.type == KeyEventType.KeyDown) target.tryAttachedFocus()
                 true
             }
             .drawWithCache {
@@ -310,9 +329,7 @@ internal fun DesktopExteriorNavigation(
                     Text(title, Modifier.graphicsLayer { alpha = (1f - travel.value * 2f).coerceIn(0f, 1f) },
                         color = colors.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (painted) Text("Kayo", Modifier.graphicsLayer { alpha = (travel.value * 2f - 1f).coerceIn(0f, 1f) },
-                        color = colors.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (painted) ExteriorPreview(zones, feedback, dragged, pinned, travel)
                 }
                 Box(Modifier.size(16.dp).drawWithContent {
                     drawContent()
@@ -367,7 +384,7 @@ internal fun DesktopExteriorNavigation(
                                 full -> (longCells[i] + extra).value
                                 else -> (shortCells[i] + extra).value
                             }
-                            ExteriorDestination(zone, interactive, motion, dragged == i,
+                            ExteriorDestination(zone, interactive, motion, dragged == i, feedback, i,
                                 Modifier.weight(width).focusRequester(tabs[i]).then(reveal).onGloballyPositioned {
                                     targets[i] = it.boundsInRoot()
                                 }, glyph = full || iconsOnly, caption = when {
@@ -383,13 +400,13 @@ internal fun DesktopExteriorNavigation(
                     val slot = zones.size + 1
                     if (update == null) Spacer(Modifier.width(44.dp)) else {
                         DisposableEffect(targets, slot) { onDispose { targets.remove(slot) } }
-                        ExteriorDestination(null, interactive, motion, dragged == slot,
+                        ExteriorDestination(null, interactive, motion, dragged == slot, feedback, slot,
                             Modifier.width(44.dp).then(visible).onGloballyPositioned {
                                 targets[slot] = it.boundsInRoot()
                             }, update = update) { select.value(slot) }
                     }
                 }
-                ExteriorDestination(null, interactive, motion, dragged == zones.size,
+                ExteriorDestination(null, interactive, motion, dragged == zones.size, feedback, zones.size,
                     Modifier.padding(horizontal = 4.dp).width(44.dp).then(visible).onGloballyPositioned {
                         targets[zones.size] = it.boundsInRoot()
                     }) { select.value(zones.size) }
@@ -404,14 +421,48 @@ private fun DesktopZone.shortTitle(): String = when (zoneNumber(icon)) {
     else -> if (title == "成人漫画") "成人" else title
 }
 
+private class ExteriorFeedback {
+    var pointer by mutableStateOf<Int?>(null)
+    var keyboard by mutableStateOf<Int?>(null)
+
+    fun report(slot: Int, hover: Boolean, focus: Boolean) {
+        if (hover) pointer = slot else if (pointer == slot) pointer = null
+        if (focus) keyboard = slot else if (keyboard == slot) keyboard = null
+    }
+}
+
+/** The fixed K label previews an icon-only destination or a shortcut, without
+ * translating any button, altering its accessible name or selecting a route. */
+@Composable
+private fun ExteriorPreview(
+    zones: List<DesktopZone>, feedback: ExteriorFeedback, dragged: Int?, pinned: Boolean, travel: State<Float>,
+) {
+    val slot = dragged ?: feedback.pointer ?: feedback.keyboard
+    val zone = slot?.let(zones::getOrNull)
+    val shortcut = zoneNumber(zone?.icon).takeIf { pinned }
+    val label = when {
+        zone != null && shortcut != null -> "$shortcut · ${zone.shortTitle()}"
+        zone != null -> zone.title
+        slot == zones.size -> "设置"
+        slot == zones.size + 1 -> "更新"
+        else -> "Kayo"
+    }
+    Text(label, Modifier.graphicsLayer { alpha = (travel.value * 2f - 1f).coerceIn(0f, 1f) },
+        color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold,
+        fontSize = if (slot == null) 14.sp else 13.sp,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
 @Composable
 private fun ExteriorDestination(zone: DesktopZone?, enabled: Boolean, motion: Boolean, dragged: Boolean,
-    modifier: Modifier, update: UpdateShortcut? = null, glyph: Boolean = true, caption: String? = null,
+    feedback: ExteriorFeedback, slot: Int, modifier: Modifier, update: UpdateShortcut? = null, glyph: Boolean = true, caption: String? = null,
     onOpen: () -> Unit,
 ) {
     val source = remember { MutableInteractionSource() }
     val hovered by source.collectIsHoveredAsState()
     val focus = motionFocusVisible(source.collectIsFocusedAsState().value)
+    SideEffect { feedback.report(slot, enabled && hovered, enabled && focus) }
+    DisposableEffect(feedback, slot) { onDispose { feedback.report(slot, hover = false, focus = false) } }
     val active = dragged || enabled && (hovered || focus)
     val chosen = zone?.selected == true
     val shortcuts = LocalDesktopExteriorNavigationPinned.current

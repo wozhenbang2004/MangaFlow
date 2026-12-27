@@ -21,7 +21,9 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
@@ -42,6 +44,7 @@ import dev.mangaflow.ui.motion.GlyphMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.readingTerms
 import dev.mangaflow.ui.screenFitSceneInsets
@@ -106,11 +109,22 @@ internal fun NovelPersonalPane(
     val importVisible = platformKind != PlatformKind.IOS && (tab == NovelTab.SHELF || tab == NovelTab.DOWNLOADS)
     val canImport = importVisible && active && !imports.busy && libraryReady && !library.readUnavailable
     val clear = { onQuery(null) }
+    val findButton = remember(tab, historyBook) { FocusRequester() }
+    val keyboard = rememberKeyboardNavigation()
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    var wasFinding by remember(active, tab, historyBook) { mutableStateOf(false) }
+    LaunchedEffect(active, query != null, windowFocused, findButton) {
+        if (!active || !windowFocused) return@LaunchedEffect
+        if (query != null) wasFinding = true
+        else if (wasFinding) {
+            wasFinding = false
+            withFrameNanos { }
+            if (keyboard()) findButton.tryAttachedFocus()
+        }
+    }
     KeepSearchSceneStable(active && query != null)
-    Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitSceneInsets()).imePadding()
-        .dismissSearchKeyboardOnScroll(active && query != null),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        NovelWorkspaceHeader(tab, onTab, navigation, navigationVisible = navigationVisible,
+    NovelPersonalLayout(active, query != null) { compactFind ->
+        if (!compactFind) NovelWorkspaceHeader(tab, onTab, navigation, navigationVisible = navigationVisible,
             modifier = Modifier.motionInputGate(active),
             toolsWidth = (if (importVisible) 44.dp else 0.dp) + when {
                 tab != NovelTab.SHELF -> 0.dp
@@ -134,7 +148,7 @@ internal fun NovelPersonalPane(
             }, searchAction = {
                 val searchLabel = if (query == null) "查找${tab.label}" else "关闭查找"
                 MotionIconButton(onClick = { if (query == null) onFind() else clear() },
-                    modifier = Modifier.size(44.dp), tooltip = searchLabel,
+                    modifier = Modifier.size(44.dp).focusRequester(findButton), tooltip = searchLabel,
                     glyphMotion = if (query == null) GlyphMotion.Search else GlyphMotion.Lift) {
                     Icon(if (query == null) Icons.Outlined.Search else Icons.Outlined.Close, searchLabel)
                 }
@@ -155,14 +169,22 @@ internal fun NovelPersonalPane(
                     }
                 }
             }
-            ReadingQueryField(query, { onQuery(it) }, when {
-                tab == NovelTab.SHELF -> "查找书名、别名、作者或续读章节"
-                historyBook != null -> "查找本书的章节或书签"
-                else -> "查找书名、别名、作者、来源或章节"
-            },
-                requester, Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset), active)
+            // Do not remount the IME field as the available height changes.
+            // In landscape the close action replaces the two navigation rows.
+            Row(Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset),
+                verticalAlignment = Alignment.CenterVertically) {
+                ReadingQueryField(query, { onQuery(it) }, when {
+                    historyBook != null -> "查找本书的章节或书签"
+                    compactFind -> "查找${tab.label}中的作品"
+                    tab == NovelTab.SHELF -> "查找书名、别名、作者或续读章节"
+                    else -> "查找书名、别名、作者、来源或章节"
+                }, requester, Modifier.weight(1f), active)
+                if (compactFind) MotionIconButton(clear, Modifier.size(44.dp), enabled = active, tooltip = "关闭查找") {
+                    Icon(Icons.Outlined.Close, "关闭查找")
+                }
+            }
         }
-        if (tab == NovelTab.SHELF || tab == NovelTab.DOWNLOADS) {
+        if ((tab == NovelTab.SHELF || tab == NovelTab.DOWNLOADS) && (!compactFind || imports.busy)) {
             NovelImportStrip(imports, active, library, onOpenBook,
                 Modifier.widthIn(max = contentLimit).fillMaxWidth().padding(horizontal = inset))
         }
@@ -189,6 +211,17 @@ internal fun NovelPersonalPane(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NovelPersonalLayout(
+    active: Boolean, finding: Boolean, content: @Composable ColumnScope.(compact: Boolean) -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(screenFitSceneInsets()).imePadding()
+        .dismissSearchKeyboardOnScroll(active && finding)) {
+        val compact = finding && maxHeight < 408.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) { content(compact) }
     }
 }
 

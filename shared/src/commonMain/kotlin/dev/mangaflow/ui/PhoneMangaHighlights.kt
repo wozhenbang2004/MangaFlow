@@ -97,9 +97,15 @@ private fun PhoneDiscoveryPages(
     val scale = window.fontScale.coerceAtLeast(1f)
     val frame = discoveryFrame(width, window.height - chromeClearance, scale)
     val railHeight = if (short) 50.dp else 58.dp
-    val gutter = frame.gap
-    val stack = width < 100.dp + 125.dp * scale
-    val posterWidth = if (stack) minOf(110.dp, width) else {
+    // A short split window and a narrow window at large type both need room
+    // below the artwork for the catalogue. Keep one readable spread and move
+    // the chooser and primary action out of the pager onto a fixed baseline.
+    val narrow = width < 100.dp + 125.dp * scale
+    val compact = window.height - chromeClearance < maxOf(320.dp, 265.dp * scale) ||
+        narrow && window.height - chromeClearance < 460.dp * scale
+    val gutter = if (compact) 12.dp else frame.gap
+    val stack = narrow && !compact
+    val posterWidth = if (compact) minOf(74.dp, width * .29f, 62.dp * scale) else if (stack) minOf(110.dp, width) else {
         minOf(frame.jacketHeight * (2f / 3f), width * .41f, width - gutter - 134.dp * scale)
             .coerceAtLeast(minOf(78.dp, width * .35f))
     }
@@ -108,7 +114,7 @@ private fun PhoneDiscoveryPages(
     val compactCaption = captionWidth < 168.dp * scale
     val titleSize = if (compactCaption || short) 18.sp else frame.titleSize
     // Leave the primary action inside the stable title block, including when a record has no author.
-    val captionHeight = 64.dp + (if (short) 90.dp else 122.dp) * scale
+    val captionHeight = if (compact) 90.dp * scale else 64.dp + (if (short) 90.dp else 122.dp) * scale
     val bodyHeight = if (stack) posterHeight + 10.dp + captionHeight else maxOf(posterHeight, captionHeight)
     val ids = remember(works) { works.map(Manga::id) }
     val count = ids.size.coerceAtLeast(1)
@@ -128,7 +134,7 @@ private fun PhoneDiscoveryPages(
                     for (length in listOf(.32f, .88f, .62f)) {
                         Spacer(Modifier.fillMaxWidth(length).height(12.dp).background(quiet, RoundedCornerShape(5.dp)))
                     }
-                    Spacer(Modifier.width(80.dp).height(34.dp).background(quiet, RoundedCornerShape(20.dp)))
+                    if (!compact) Spacer(Modifier.width(80.dp).height(34.dp).background(quiet, RoundedCornerShape(20.dp)))
                 }
             }
             if (stack) {
@@ -137,12 +143,16 @@ private fun PhoneDiscoveryPages(
                 caption()
             } else Row(Modifier.fillMaxWidth().height(bodyHeight), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(gutter)) { jacket(); caption() }
-            val capacity = ((width + 6.dp) / (slot + 6.dp)).toInt().coerceIn(1, 4)
-            val spacing = ((width - slot * capacity) / (capacity - 1).coerceAtLeast(1)).coerceIn(6.dp, 18.dp)
-            Row(Modifier.fillMaxWidth().padding(top = 12.dp).height(railHeight + 3.dp),
-                horizontalArrangement = Arrangement.spacedBy(spacing, Alignment.CenterHorizontally)) {
-                repeat(capacity) {
-                    Spacer(Modifier.width(slot).height(railHeight - 6.dp).background(quiet, RoundedCornerShape(5.dp)))
+            if (compact) {
+                Spacer(Modifier.height(54.dp))
+            } else {
+                val capacity = ((width + 6.dp) / (slot + 6.dp)).toInt().coerceIn(1, 4)
+                val spacing = ((width - slot * capacity) / (capacity - 1).coerceAtLeast(1)).coerceIn(6.dp, 18.dp)
+                Row(Modifier.fillMaxWidth().padding(top = 12.dp).height(railHeight + 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(spacing, Alignment.CenterHorizontally)) {
+                    repeat(capacity) {
+                        Spacer(Modifier.width(slot).height(railHeight - 6.dp).background(quiet, RoundedCornerShape(5.dp)))
+                    }
                 }
             }
         }
@@ -160,6 +170,17 @@ private fun PhoneDiscoveryPages(
     val canAct = eligible && !pager.isScrollInProgress
     LaunchedEffect(settled.id, active) {
         if (active && settled.id != selected.id) onSelect(settled.id)
+    }
+    val choosePage: (String) -> Unit = { id ->
+        val next = ids.indexOf(id)
+        if (next >= 0 && eligible) {
+            selecting?.cancel()
+            selecting = scope.launch {
+                if (motion && abs(next - pager.settledPage) == 1) pager.animateScrollToPage(next,
+                    animationSpec = tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
+                else pager.scrollToPage(next)
+            }
+        }
     }
     val request = allowSelectedArtwork(settled.id, eligible)
     val pigments = remember(ids) { mutableStateMapOf<String, Color>() }
@@ -196,7 +217,9 @@ private fun PhoneDiscoveryPages(
                 val work = works[index]
                 val current = work.id == settled.id
                 val pageClock = scene?.takeIf { work.id == entryId && current && !pager.isScrollInProgress }
-                val record = history[work.sourceId to work.id]?.takeIf { onContinue != null && it.chapterId.isNotBlank() }
+                val record = history[work.sourceId to work.id]?.takeIf {
+                    onContinue != null && it.chapterId.isNotBlank() && work.sameTodayEdition(it.manga)
+                }
                 val interaction = remember(work.sourceId, work.id) { MutableInteractionSource() }
                 // Consume pager offsets in drawing only. The poster and text settle before a shared flight starts.
                 val trackDrag = motion && eligible && onRatings != null && !stack && !short &&
@@ -274,7 +297,7 @@ private fun PhoneDiscoveryPages(
                             Row(Modifier.fillMaxWidth().sceneArrival(pageClock, 0, 6.dp),
                                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 MangaBrowseSource(work, Modifier.weight(1f), foreground = noteInk)
-                                if (works.size > 1) Text(mangaNumberText("${index + 1} / ${works.size}"),
+                                if (!compact && works.size > 1) Text(mangaNumberText("${index + 1} / ${works.size}"),
                                     style = mangaMetricValueStyle(12.sp, 16.sp), color = noteInk, maxLines = 1,
                                     modifier = Modifier.clearAndSetSemantics {
                                         contentDescription = "推荐第 ${index + 1} 部，共 ${works.size} 部"
@@ -284,7 +307,7 @@ private fun PhoneDiscoveryPages(
                                 style = browseTitleStyle(titleSize, (titleSize.value * 1.23f).sp, FontWeight.Bold)
                                     .copy(letterSpacing = (-.32f).sp), color = colors.onSurface,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (author != null && (!short || note.isEmpty()))
+                            if (!compact && author != null && (!short || note.isEmpty()))
                                 Text(author, Modifier.sceneArrival(pageClock, 1), color = noteInk,
                                     style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -297,7 +320,7 @@ private fun PhoneDiscoveryPages(
                                     color = if (record == null || access.increaseContrast) noteInk else colors.primary,
                                     style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            actions(Modifier.fillMaxWidth())
+                            if (!compact) actions(Modifier.fillMaxWidth())
                         }
                     }
                 }
@@ -312,20 +335,40 @@ private fun PhoneDiscoveryPages(
                 else Row(action, verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(gutter)) { poster(); caption() }
             }
-            if (works.size > 1) {
+            if (compact) {
+                val point = history[settled.sourceId to settled.id]?.takeIf {
+                    onContinue != null && it.chapterId.isNotBlank() && settled.sameTodayEdition(it.manga)
+                }
+                Row(Modifier.widthIn(max = 420.dp * scale).fillMaxWidth().padding(top = 6.dp).heightIn(min = 48.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (works.size > 1) key(ids) {
+                        val pages = remember(ids) { ids.indices.map { "${it + 1} / ${ids.size}" } }
+                        ChoiceMenu(pages, ids.indexOf(settled.id), { choosePage(ids[it]) }, canAct,
+                            Modifier.weight(1f), captions = works.map { it.title })
+                    }
+                    if (onRatings != null) MotionIconButton(onClick = { if (canAct) onRatings(settled) },
+                        enabled = canAct, modifier = Modifier.size(44.dp), tooltip = "各站评分") {
+                        Icon(Icons.Outlined.StarOutline, "各站评分", Modifier.size(20.dp), tint = noteInk)
+                    }
+                    key(settled.sourceId, settled.id, point) {
+                        val action = if (point != null) "续读" else "详情"
+                        MotionButton(onClick = {
+                            if (canAct && point != null && onContinue != null) {
+                                transition?.select?.invoke(null)
+                                onContinue(point)
+                            } else if (canAct) openWork(settled)
+                        }, enabled = canAct, modifier = Modifier.weight(1f).heightIn(min = 44.dp)
+                            .semantics { contentDescription = action + " · " + settled.title },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
+                            Text(action, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            } else if (works.size > 1) {
                 Spacer(Modifier.height(8.dp))
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     DiscoverArtworkStrip(works, settled.id, repository, railHeight, eligible,
-                        onSelect = { id ->
-                            val next = ids.indexOf(id)
-                            if (next < 0 || !eligible) return@DiscoverArtworkStrip
-                            selecting?.cancel()
-                            selecting = scope.launch {
-                                if (motion && abs(next - pager.settledPage) == 1) pager.animateScrollToPage(next,
-                                    animationSpec = tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
-                                else pager.scrollToPage(next)
-                            }
-                        }, onOpen = openWork, desktopActions = { emptyList() }, onArtwork = false, gap = gap, scene = scene)
+                        onSelect = choosePage, onOpen = openWork, desktopActions = { emptyList() }, onArtwork = false, gap = gap, scene = scene)
                 }
             }
         }

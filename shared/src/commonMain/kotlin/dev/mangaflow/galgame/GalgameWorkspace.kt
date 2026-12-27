@@ -375,6 +375,7 @@ internal fun GalgameWorkspace(
     var discoveryTool by session.discoveryTool
     val discoveryToolState = rememberSaveableStateHolder()
     var libraryToolsOpen by session.libraryTools
+    var libraryFiltersFirst by remember(view) { mutableStateOf(false) }
     var downloadQueueOpen by session.queueOpen
     val downloadQueueState = rememberSaveableStateHolder()
     fun dismissDownloads() {
@@ -1123,6 +1124,8 @@ internal fun GalgameWorkspace(
         catalogCards.select(discoveryFilter)
     }
     val discoverySelection = if (queryText.isEmpty()) selectedDiscoverId else selectedSearchId
+    val deck = remember(catalogueScope, enabledSources, catalogueName) { GalDiscoveryDeck() }
+    val firstOrigin = deck.first.takeIf { discover && !searching && discoveryFilter == GalDiscoveryFilter.ALL }
     val groupsByOrigin: Map<String, GalCatalogGroup> = if (visit == null && discoverySelection == null) emptyMap() else remember(groups) {
         buildMap {
             for (group in groups) for (origin in group.origins) {
@@ -1141,7 +1144,14 @@ internal fun GalgameWorkspace(
             stageItems.firstOrNull { it.hasDiscoveryArt } ?: stageItems.firstOrNull()
         else stageItems.firstOrNull()
     }
-    val selected = activeSelection?.let(stageRows::get) ?: initial
+    // The ordinary first poster needs a single match near the front of the catalogue,
+    // not the full source index used by explicit picks and online details.
+    val selected = activeSelection?.let(stageRows::get) ?: remember(firstOrigin, groups, stageRows) {
+        val group = if (firstOrigin == null) null else groups.firstOrNull { row ->
+            row.origins.any { it.stageId == firstOrigin }
+        }
+        group?.id?.let(stageRows::get)?.takeIf { it.hasDiscoveryArt }
+    } ?: initial
     val localSelection = !discover && selectedId != null && selectedId == selected?.id
     val installationChecks = remember(context, lifecycle, active) { GalAppChecks(context) }
     @Composable
@@ -1233,7 +1243,7 @@ internal fun GalgameWorkspace(
                 shelf = GalShelfPage.LOCAL
             }
         },
-        range = range, catalogueName = catalogueKey, searching = searching, position = searchPosition,
+        range = range, deck = deck, catalogueName = catalogueKey, searching = searching, position = searchPosition,
         failed = failedCount, waiting = pending.size, slow = slow.size, sourceCount = sourceList.size,
         selectedOrigin = discoverySelection.takeIf { activeSelection != null }, onChoose = ::chooseScope,
         onSearch = { visible ->
@@ -1522,12 +1532,12 @@ internal fun GalgameWorkspace(
                 }
                 if (summary != null) action.copy(sessionSummary = summary) else action
             },
-            sourceToolsLabel = when {
-                discover -> (if (searching) "搜索来源" else "目录来源") + " · " + range.title
-                libraryFilter != clearFilter -> "游戏库管理 · 筛选已启用"
-                else -> "游戏库管理"
+            onSourceTools = { filtersFirst ->
+                if (discover) sourcePickerOpen = true else {
+                    libraryFiltersFirst = filtersFirst
+                    libraryToolsOpen = true
+                }
             },
-            onSourceTools = { if (discover) sourcePickerOpen = true else libraryToolsOpen = true },
             emptyMessage = if (!discover) {
                 when {
                     library.unreadable -> "暂时无法读取本机游戏库，已有数据未改动。"
@@ -1810,6 +1820,7 @@ internal fun GalgameWorkspace(
         }
         GalLibraryTools(library, libraryFilter, view, recentScope, { recentScopeName = it.name },
             filtered, statsRows, { libraryFilter = it }, enabled = library.loaded && localResults != null && !library.unreadable && !working,
+            filtersFirst = libraryFiltersFirst,
             onDismiss = { libraryToolsOpen = false }, onDownloads = { downloadQueueOpen = true },
             onStorage = {
                 libraryToolsOpen = false

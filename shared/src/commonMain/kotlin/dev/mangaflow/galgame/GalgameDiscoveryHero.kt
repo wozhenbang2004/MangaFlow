@@ -38,6 +38,65 @@ import dev.mangaflow.ui.motion.MangaMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/** The home poster and keyboard actions share the same visible order. Keep only
+ * provider keys within the current source selection, never a card or a decoded image. */
+internal class GalDiscoveryDeck {
+    private var origins = emptyList<String>()
+    var visible = emptyList<String>()
+        private set
+    var hasPoster by mutableStateOf(false)
+        private set
+    val first get() = origins.firstOrNull()
+
+    fun arrange(
+        games: List<GalGame>, current: GalGame, cards: GalCatalogCards?,
+        capacity: Int, atStart: Boolean,
+    ): List<GalGame> {
+        if (capacity <= 0 || cards == null || !current.hasDiscoveryArt) return emptyList()
+        // A late source can merge a card under a different group id. Resolve the
+        // original provider keys against the latest authorised groups only.
+        val retained = if (origins.isEmpty()) emptyList() else {
+            val bySource = buildMap<String, GalGame> {
+                for (game in games) {
+                    for (source in cards.byId[game.id]?.group?.origins.orEmpty()) {
+                        if (source.stageId in origins && game.hasDiscoveryArt) put(source.stageId, game)
+                    }
+                    if (size == origins.size) break
+                }
+            }
+            origins.mapNotNull(bySource::get).distinctBy(GalGame::id)
+        }
+        if (!atStart && (visible.isEmpty() || retained.none { it.id == current.id })) return emptyList()
+        val chosen = retained.take(capacity).toMutableList()
+        if (chosen.none { it.id == current.id }) {
+            if (chosen.size == capacity) chosen.removeAt(chosen.lastIndex)
+            chosen.add(current)
+        }
+        // Never promote a card out of the directory while the reader is in it.
+        if (atStart) for (game in games) {
+            if (chosen.size >= capacity) break
+            if (game.hasDiscoveryArt && chosen.none { it.id == game.id }) chosen.add(game)
+        }
+        return chosen
+    }
+
+    fun presented(games: List<GalGame>, cards: GalCatalogCards?) {
+        hasPoster = games.isNotEmpty()
+        if (games.size == visible.size && games.indices.all { i ->
+                val game = games[i]
+                game.id == visible[i] && cards?.byId?.get(game.id)?.group?.origins?.any {
+                    it.stageId == origins.getOrNull(i)
+                } == true
+            }) return
+        visible = games.map(GalGame::id)
+        if (games.isNotEmpty()) origins = games.mapNotNull { game ->
+            cards?.byId?.get(game.id)?.group?.let { group ->
+                group.origins.firstOrNull { it.stageId in origins }?.stageId ?: group.main.stageId
+            }
+        }
+    }
+}
+
 /** Owned by the visible feature, never entered in a shared URL/filename cache. */
 internal class GalDiscoveryTone {
     var color by mutableStateOf<Color?>(null)

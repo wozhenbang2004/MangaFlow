@@ -1852,6 +1852,9 @@ private fun MangaFlowContent(
         moduleOrder.filter { (it != ContentModule.GALGAME || galPlatformAvailable) &&
                 (it != ContentModule.NOVEL || platformKind != PlatformKind.IOS) }
     }
+    val zoneChoices = remember(zones) { zones.map { zone ->
+        GlassTabChoice(if (zone == ContentModule.ADULT) "成人漫画" else zone.title, zone.icon)
+    } }
     // A zone selects a medium, not simply a storage profile. Both devices can restore
     // a shelf in that medium, but must not reopen another medium or its settings.
     fun selectZone(target: ContentModule) {
@@ -3228,10 +3231,8 @@ private fun MangaFlowContent(
                         var chromeHeightPx by remember(current.section, chromeDensity, chromeTopInset) {
                             mutableIntStateOf(with(chromeDensity) { (48.dp + chromeTopInset).roundToPx() })
                         }
-                        val discoveryTabsWidth = with(chromeDensity) {
-                            val labelSlot = maxOf(52.dp, 14.sp.toDp() * 2 + 24.dp)
-                            labelSlot * discoveryModes.size + 8.dp
-                        }
+                        val discoveryInk = if (!desktop && current.section == Section.DISCOVER)
+                            rememberBrowseTabInk(discoveryLabels).copy(wraps = false) else null
                         var searchForeground by remember { mutableStateOf<State<Float>?>(null) }
                         val chromeReady by remember {
                             derivedStateOf { !searchExpanded && (searchForeground?.value ?: 0f) <= .02f }
@@ -3301,8 +3302,6 @@ private fun MangaFlowContent(
                         }
                         val discoveryToolsReserve = 104.dp
                         val discoveryActionsWidth = if (restrictedMode || ordinaryHistory.isNotEmpty()) discoveryToolsReserve else 60.dp
-                        val stackHeaderBelow = if (desktop || current.section != Section.DISCOVER) null
-                            else 16.dp + 44.dp + 12.dp + discoveryTabsWidth + discoveryToolsReserve
                         CatalogueViewport(Modifier
                             .screenFitViewport()
                             .then(contentBounds).fillMaxSize().align(Alignment.TopCenter).graphicsLayer {
@@ -3310,12 +3309,9 @@ private fun MangaFlowContent(
                             alpha = rootOpacity.value
                             translationY = ((1f - rootOpacity.value) / (1f - MangaMotion.RootEntryAlpha))
                                 .coerceIn(0f, 1f) * 6.dp.toPx()
-                        }.motionInputGate(!rootHandoff), stackHeaderBelow) { discoveryStacked ->
-                            val discoveryTabHeight = with(chromeDensity) {
-                                maxOf(44.dp, 14.sp.toDp() * (if (fontScale > 1.3f) 2.6f else 1.3f) + 16.dp)
-                            }
-                            val discoveryChromeBase = (if (discoveryStacked) 44.dp + 4.dp + discoveryTabHeight
-                                else maxOf(44.dp, discoveryTabHeight)) + 4.dp + chromeTopInset
+                        }.motionInputGate(!rootHandoff), discoveryInk, discoveryToolsReserve) { rail ->
+                            val discoveryChromeBase = (if (rail.stacked) 44.dp + 4.dp + rail.height
+                                else maxOf(44.dp, rail.height)) + 4.dp + chromeTopInset
                             val chromePadding = (if (desktop) with(chromeDensity) { chromeHeightPx.toDp() }
                             else if (current.section == Section.DISCOVER) {
                                 // Recommendation/update content must not follow the old ranking
@@ -3328,7 +3324,17 @@ private fun MangaFlowContent(
                                 if (!desktopNavigationVisible && exteriorNavigationHost == null) Box {
                                     val showUpdate = hasUpdate && current.section != Section.SETTINGS
                                     val description = if (showUpdate) "打开导航，${updateOffer?.description.orEmpty()}" else "打开导航"
-                                    MotionIconButton(modifier = Modifier.size(44.dp).focusRequester(toolsFocus)
+                                    if (platformKind == PlatformKind.ANDROID) {
+                                        KayoZoneTrigger(description, zoneChoices, zones.indexOf(owningModule),
+                                            workspaceInputActive && drawerAction == null && !searchExpanded,
+                                            toolsFocus, navigationFold, searchBackdrop, openNavigation) { index ->
+                                            val zone = zones.getOrNull(index)
+                                            if (zone != null && workspaceInputActive && drawerAction == null && !searchExpanded) {
+                                                if (!animeMode) closeSearch()
+                                                selectZone(zone)
+                                            }
+                                        }
+                                    } else MotionIconButton(modifier = Modifier.size(44.dp).focusRequester(toolsFocus)
                                         .semantics { contentDescription = description },
                                         tooltip = description, onClick = openNavigation) {
                                         KayoMark(LocalPlatformAccessibilityPreferences.current.increaseContrast, navigationFold)
@@ -3839,11 +3845,11 @@ private fun MangaFlowContent(
                                 )
                             } else if (current.section == Section.DISCOVER) {
                                 SegmentedGlassHeader(searchBackdrop, navigation,
-                                    controlsWidth = discoveryTabsWidth,
+                                    controlsWidth = rail.width,
                                     actionsWidth = discoveryActionsWidth,
                                     // Restoring recent history may add a button after the first frame.
                                     actionsReserve = discoveryToolsReserve,
-                                    tabInk = rememberBrowseTabInk(discoveryLabels), actionInset = 8.dp,
+                                    tabInk = discoveryInk.takeUnless { rail.menu }, actionInset = 8.dp,
                                     quietShadow = platformKind == PlatformKind.ANDROID && !restrictedMode,
                                     modifier = Modifier.align(Alignment.TopCenter).onSizeChanged { chromeHeightPx = it.height }
                                         .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
@@ -3879,14 +3885,16 @@ private fun MangaFlowContent(
                                                 active = rootActive && chromeReady && rankingExpanded)
                                         }
                                     }) {
-                                    BrowseTabs(discoveryModes.indexOf(browse.mode).coerceAtLeast(0), discoveryLabels, searchBackdrop,
+                                    BrowseTabs(discoveryModes.indexOf(displayedDiscovery.mode).coerceAtLeast(0),
+                                        discoveryLabels, searchBackdrop, rail, rootActive && chromeReady,
                                         Modifier.fillMaxWidth().padding(horizontal = 4.dp)
                                             .graphicsLayer { alpha = 1f - .24f * (rankingEmphasis?.value ?: 0f) }
                                             .onGloballyPositioned { coordinates ->
                                                 // BrowseTabs uses equal, stationary hit cells; measure the actual middle cell.
                                                 val bounds = coordinates.boundsInRoot()
-                                                val slot = bounds.width / discoveryModes.size
-                                                val left = bounds.left + slot * discoveryModes.indexOf(DiscoveryMode.RANKING).coerceAtLeast(0)
+                                                val slot = if (rail.menu) bounds.width else bounds.width / discoveryModes.size
+                                                val left = if (rail.menu) bounds.left else bounds.left +
+                                                    slot * discoveryModes.indexOf(DiscoveryMode.RANKING).coerceAtLeast(0)
                                                 rankingAnchor = Rect(left, bounds.top, left + slot, bounds.bottom)
                                             }.motionInputGate(rootActive && chromeReady)) { index ->
                                         closeSearch()

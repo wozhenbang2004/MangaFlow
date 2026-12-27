@@ -9,7 +9,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -28,8 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.rememberHazeState
-import dev.mangaflow.ui.ActionMenuEntry
-import dev.mangaflow.ui.AnchoredActionMenu
+import dev.mangaflow.ui.ChoiceMenu
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.ManagementProgressTrack
@@ -198,7 +196,7 @@ internal fun NovelStatsSheet(
                 EmptyMessage("本机记录暂不可读", "恢复读取后会显示真实的统计数据。")
                 return@Column
             }
-            NovelDiscoveryTabs(Metric.entries.map { it.label }, category, backdrop, Modifier.fillMaxWidth(), enabled) {
+            NovelDiscoveryTabs(Metric.entries.map { it.label }, category, Modifier.fillMaxWidth(), enabled) {
                 if (active && it != category && accepts()) {
                     selection = null
                     category = it
@@ -211,20 +209,13 @@ internal fun NovelStatsSheet(
                     Column(Modifier.fillMaxWidth().background(colors.primary.copy(alpha = .07f), RoundedCornerShape(16.dp))
                         .padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (metric.timed) {
-                            var expanded by remember(enabled, filter) { mutableStateOf(false) }
-                            Box {
-                                MotionTextButton({
-                                    if (filter == null) expanded = true else selection = null
-                                }, enabled = enabled, contentPadding = PaddingValues(horizontal = 2.dp)) {
-                                    Text(if (filter == null) period.label else "返回${metric.label}列表",
-                                        Modifier.weight(1f, fill = false))
-                                    if (filter == null) Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
-                                }
-                                AnchoredActionMenu(expanded && enabled, Period.entries.map { option ->
-                                    ActionMenuEntry(option.label, selected = period == option) {
-                                        if (active && accepts()) window = option.ordinal
-                                    }
-                                }, onDismiss = { expanded = false }, backdrop = backdrop, alignToStart = true)
+                            if (filter == null) {
+                                ChoiceMenu(Period.entries.map { it.label }, period.ordinal, {
+                                    if (active && accepts()) window = it
+                                }, enabled, Modifier.fillMaxWidth())
+                            } else MotionTextButton({ selection = null }, enabled = enabled,
+                                contentPadding = PaddingValues(horizontal = 2.dp)) {
+                                Text("返回${metric.label}列表", Modifier.weight(1f, fill = false))
                             }
                         }
                         val headline = when {

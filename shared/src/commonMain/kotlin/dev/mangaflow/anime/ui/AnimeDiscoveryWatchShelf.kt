@@ -19,7 +19,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Bookmarks
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -53,8 +52,7 @@ import dev.mangaflow.anime.downloads.AnimeDownloadEntry
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.CollectionTabs
-import dev.mangaflow.ui.ActionMenuEntry
-import dev.mangaflow.ui.AnchoredActionMenu
+import dev.mangaflow.ui.ChoiceMenu
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopMenuAction
 import dev.mangaflow.ui.DesktopVerticalScrollbar
@@ -79,29 +77,10 @@ internal enum class AnimeWatchSubset(val label: String) {
     ALL("全部进度"), IN_EPISODE("本集未完"), NEXT("有下一集"), OFFLINE("离线进度"),
 }
 
-@Composable
-internal fun AnimeHomeChoice(title: String, labels: List<String>, selected: Int, active: Boolean, backdrop: HazeState,
-    modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
-    var expanded by remember(active) { mutableStateOf(false) }
-    Box(modifier) {
-        MotionTextButton({ expanded = true }, enabled = active, modifier = Modifier.heightIn(min = 44.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp)) {
-            Text(title, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
-        }
-        AnchoredActionMenu(expanded && active, labels.mapIndexed { index, text ->
-            ActionMenuEntry(text, selected = index == selected) {
-                if (active && index != selected) onSelect(index)
-            }
-        }, onDismiss = { expanded = false }, backdrop = backdrop, alignToStart = true, maximumWidth = 224.dp)
-    }
-}
-
 /** The public grid and the private shelves share navigation, never their scroll or data source. */
 @Composable
-internal fun AnimeHomeShelves(shelf: AnimeHomeShelf, picksEnabled: Boolean, active: Boolean, backdrop: HazeState,
-    onSelect: (AnimeHomeShelf) -> Unit, onOpenFollowed: () -> Unit) {
+internal fun AnimeHomeShelves(shelf: AnimeHomeShelf, picksEnabled: Boolean, active: Boolean,
+    onSelect: (AnimeHomeShelf) -> Unit, onOpenFollowed: () -> Unit, shortcuts: (@Composable () -> Unit)?) {
     val shelves = remember(picksEnabled) { AnimeHomeShelf.entries.filter { picksEnabled || it != AnimeHomeShelf.PICKS } }
     val full = remember(shelves) { shelves.map { it.title } }
     val compact = remember(shelves) { shelves.map { if (it == AnimeHomeShelf.WATCH) "续看" else it.title } }
@@ -110,27 +89,51 @@ internal fun AnimeHomeShelves(shelf: AnimeHomeShelf, picksEnabled: Boolean, acti
     val density = LocalDensity.current
     val cells = remember(pixels, density) { with(density) { pixels.map { maxOf(44.dp, it.toDp() + 12.dp) } } }
     val fullWidth = cells.take(full.size).fold(0.dp) { sum, cell -> sum + cell }
-    val compactWidth = cells.drop(full.size).take(compact.size).fold(0.dp) { sum, cell -> sum + cell }
+    val compactCells = cells.drop(full.size).take(compact.size)
+    val compactWidth = compactCells.fold(0.dp) { sum, cell -> sum + cell }
+    val scale = density.fontScale.coerceAtLeast(1f)
     val choose: (Int) -> Unit = { if (active) onSelect(shelves[it]) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val iconOnly = maxWidth < fullWidth + cells.last() + 44.dp
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            BoxWithConstraints(Modifier.weight(1f)) {
-                if (maxWidth < compactWidth)
-                    AnimeHomeChoice(compact[selected], full, selected, active, backdrop, onSelect = choose)
-                else CollectionTabs(if (maxWidth < fullWidth) compact else full, selected, choose,
-                    enabled = active, descriptions = full)
+        // The calendar and bookmark keep their targets even if a retained preview arrives.
+        // Only a width change can collapse a label. Never budget from the active tab alone.
+        val minimumActions = if (shortcuts == null) 50.dp else 94.dp
+        val separate = maxWidth < compactCells.maxOf { it } + 22.dp + 6.dp + minimumActions
+        val calendar = when {
+            shortcuts == null -> 6.dp
+            maxWidth >= fullWidth + 56.dp + 94.dp * scale -> 94.dp * scale + 6.dp
+            maxWidth >= compactWidth + 56.dp + 76.dp * scale -> 76.dp * scale + 6.dp
+            else -> 50.dp
+        }
+        val followLabel = cells.last() + 32.dp
+        val followWidth = if (maxWidth >= fullWidth + calendar + followLabel + 6.dp) followLabel else 44.dp
+        val room = if (separate) maxWidth else maxWidth - calendar - followWidth - 6.dp
+        val long = room >= fullWidth
+        val width = minOf(room, (if (long) fullWidth else compactWidth) + 18.dp * scale * shelves.size)
+        val tabs: @Composable () -> Unit = {
+            CollectionTabs(if (long) full else compact, selected, choose, Modifier.width(width),
+                enabled = active, descriptions = full)
+        }
+        val actions: @Composable RowScope.() -> Unit = {
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                shortcuts?.invoke()
             }
-            if (iconOnly) {
+            if (followWidth == 44.dp) {
                 MotionIconButton(onOpenFollowed, Modifier.size(44.dp), enabled = active, tooltip = "我的追番") {
                     Icon(Icons.Outlined.Bookmarks, "我的追番", Modifier.size(20.dp))
                 }
             } else MotionTextButton(onOpenFollowed, enabled = active,
-                contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.heightIn(min = 44.dp)) {
+                contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.width(followWidth).heightIn(min = 44.dp)) {
                 Icon(Icons.Outlined.Bookmarks, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("我的追番", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+        Column(Modifier.fillMaxWidth()) {
+            if (separate) tabs()
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!separate) tabs()
+                actions()
             }
         }
     }
@@ -235,9 +238,8 @@ internal fun AnimeDiscoveryWatchShelf(
                     navigation(active)
                     if (all.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         val labels = AnimeWatchSubset.entries.map { "${it.label} · ${subsets.getValue(it).size} 部" }
-                        AnimeHomeChoice(labels[selected.ordinal], labels, selected.ordinal, active, backdrop, Modifier.weight(1f)) {
-                            onChooseSubset(AnimeWatchSubset.entries[it])
-                        }
+                        ChoiceMenu(labels, selected.ordinal, { onChooseSubset(AnimeWatchSubset.entries[it]) },
+                            active, Modifier.weight(1f))
                         if (width < 260.dp * scale) MotionIconButton(onOpenHistory, Modifier.size(44.dp),
                             enabled = active, tooltip = "全部观看历史") {
                             Icon(Icons.Outlined.History, "全部观看历史", Modifier.size(19.dp))

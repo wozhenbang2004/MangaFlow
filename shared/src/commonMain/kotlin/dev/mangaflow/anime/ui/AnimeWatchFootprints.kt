@@ -28,7 +28,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.AnimeLibraryEntry
 import dev.mangaflow.anime.canonicalBangumiId
 import dev.mangaflow.anime.canonicalDoubanId
@@ -148,7 +147,7 @@ private suspend fun breakdown(
 
 @Composable
 internal fun AnimeWatchFootprints(
-    visit: AnimeFootprintVisit, entries: List<AnimeLibraryEntry>, total: Long, today: LocalDate, backdrop: HazeState,
+    visit: AnimeFootprintVisit, entries: List<AnimeLibraryEntry>, total: Long, today: LocalDate,
     active: Boolean, visible: Boolean, onHistory: (AnimeLibraryEntry) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -211,11 +210,7 @@ internal fun AnimeWatchFootprints(
         }
         val labels = remember { WatchPeriod.entries.map { it.label } }
         if (current.activeDays == 0) AnimeQuietLabel(current.title, Modifier.padding(start = 4.dp))
-        else BoxWithConstraints(Modifier.fillMaxWidth()) {
-            if (maxWidth < 194.dp * scale)
-                AnimeHomeChoice(current.period.label, labels, current.period.ordinal, active, backdrop, onSelect = choose)
-            else CollectionTabs(labels, current.period.ordinal, choose, enabled = active)
-        }
+        else CollectionTabs(labels, current.period.ordinal, choose, enabled = active)
         if (current.period != WatchPeriod.ALL) {
             val hasPages = current.older != null || current.newer != null
             BoxWithConstraints(Modifier.fillMaxWidth()) {

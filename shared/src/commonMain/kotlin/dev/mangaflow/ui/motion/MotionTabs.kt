@@ -270,7 +270,10 @@ internal fun MotionTabs(
     val cue = rememberPersonaCue()
     val desktop = platformKind == PlatformKind.DESKTOP
     val pageTabs = treatment == MotionTabTreatment.Underline
-    val arrival = if (desktop || !motion || pageTabs || inGlassGroup || !enabled || !selectionVisible) null else {
+    // The ink and the selection lens move independently. Never lift the word
+    // (or a complete compound label) when the selected index changes.
+    val arrival = if (leadingIcon == null || itemContent == null || desktop || !motion ||
+        pageTabs || inGlassGroup || !enabled || !selectionVisible) null else {
         val settle = remember(labels.size) { Animatable(1f) }
         val lastIndex = remember(labels.size) { intArrayOf(index) }
         LaunchedEffect(index, settle) {
@@ -465,7 +468,7 @@ internal fun MotionTabs(
                         onSelect(i)
                     },
                 ).then(if (movingGroupFill) Modifier else Modifier.motionPress(interaction, enabled,
-                    showKeyboardFocus = desktop || !pageTabs, feedbackInk = contactInk)).drawBehind {
+                    pressedScale = 1f, showKeyboardFocus = desktop || !pageTabs, feedbackInk = contactInk)).drawBehind {
                     if (contrastMark && isSelected) {
                         // A high-contrast selection follows the cell shape. Reserve the outer
                         // edge for keyboard focus rather than adding a second horizontal mark.
@@ -511,7 +514,7 @@ internal fun MotionTabs(
                                 Box(response) { leadingIcon(i, interaction, ink) }
                                 itemContent(i, isSelected, ink)
                             }
-                        } else Box(response, contentAlignment = Alignment.Center) {
+                        } else Box(contentAlignment = Alignment.Center) {
                             if (itemContent != null) itemContent(i, isSelected, ink)
                             else Text(label, color = ink, fontSize = fontSize,
                                     modifier = if (controlHeight != null) Modifier.padding(
