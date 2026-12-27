@@ -1,0 +1,140 @@
+package dev.mangaflow.ui
+
+import dev.mangaflow.MangaViewModel
+import dev.mangaflow.anime.canonicalBangumiId
+import dev.mangaflow.anime.sources.AnimeMetadataRepository
+import dev.mangaflow.anime.sources.BANGUMI_PROVIDER
+import dev.mangaflow.data.sourceDisplayName
+import dev.mangaflow.galgame.GalGame
+import dev.mangaflow.galgame.GalOnlineGame
+import dev.mangaflow.galgame.GalSource
+import dev.mangaflow.galgame.GalSourceKind
+import dev.mangaflow.galgame.browseGalSource
+import dev.mangaflow.galgame.galPlatformAvailable
+import dev.mangaflow.galgame.matchesCatalogPage
+import dev.mangaflow.galgame.normalizedGalVndbId
+import dev.mangaflow.galgame.queryHint
+import dev.mangaflow.net.DownloadCategory
+import dev.mangaflow.net.DownloadRouteException
+import dev.mangaflow.net.DownloadRoutingStore
+import dev.mangaflow.novel.novelRouteId
+import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.storage.preferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+// Cross-section discovery is intentionally smaller than each workspace's full search.
+// Only built-in, anonymous catalogues are candidates. Never query user scripts,
+// video resolvers, account shelves or game download providers from this panel.
+internal val onlineComicSources = listOf("copy", "baozi", "manhuagui", "mangabz", "mangadex")
+internal val onlineNovelSources = listOf("copy", "lightnovel", "sfacg", "linovel")
+internal val onlineGameSources = listOf(
+    GalSource.VNDB, GalSource.BANGUMI, GalSource.NEXTMOE, GalSource.YMGAL, GalSource.TWO_D_FAN,
+)
+private const val SOURCE_LIMIT = 2
+
+internal fun GalOnlineGame.onlineVisible(items: List<GalGame>?, hidden: Set<String>): Boolean {
+    if (items == null || title.isBlank() || source.kind != GalSourceKind.METADATA ||
+        source !in onlineGameSources || source.name in hidden || !matchesCatalogPage()) return false
+    val vndb = normalizedGalVndbId(vndbId)
+    return items.none { game ->
+        game.hidden && (game.id == stageId || game.onlinePage == pageUrl || game.catalogReference?.page == pageUrl ||
+            vndb != null && normalizedGalVndbId(game.vndbId) == vndb ||
+            bangumiId != null && bangumiId == game.bangumiId)
+    }
+}
+
+internal class OnlineProvider(
+    val id: String,
+    val label: String,
+    private val category: DownloadCategory? = null,
+    private val allowed: () -> Boolean = { true },
+    val read: suspend () -> List<OnlineWork>,
+) {
+    // A broken proxy for one provider should not block its neighbours. A null
+    // snapshot never permits a request, including the default system route.
+    private fun snapshot() = try {
+        DownloadRoutingStore.activeSourceSnapshot(id, category)
+    } catch (_: DownloadRouteException) { null }
+
+    val route = snapshot()
+    fun current() = allowed() && snapshot() == route
+}
+
+private fun MangaViewModel.canSearchComic(id: String): Boolean =
+    repository.sourceRequestAllowed(id, adult = false) && bodySources.entries.value.any {
+        it.source.id == id && it.isInstalled && it.enabled && !it.removed && !it.adult && !it.source.adult
+    }
+
+private fun PlatformContext.hiddenGameSources(): Set<String> =
+    preferences(this, "galgame_discovery_v1").getStringSet("hidden", emptySet()).orEmpty().toSet()
+
+private val gameRoutes = mapOf(
+    GalSource.VNDB to "galgame-vndb", GalSource.BANGUMI to "galgame-bangumi",
+    GalSource.NEXTMOE to "galgame-nextmoe", GalSource.YMGAL to "galgame-ymgal",
+    GalSource.TWO_D_FAN to "galgame-2dfan",
+)
+
+private fun <T> List<T>.verified(matches: (T) -> Boolean): List<T> {
+    val valid = filter(matches)
+    check(isEmpty() || valid.isNotEmpty()) { "目录条目无法解析" }
+    return valid
+}
+
+/** Called only on explicit submission or retry, on the IO dispatcher. */
+internal suspend fun onlineProviders(
+    kind: TodayKind, context: PlatformContext, model: MangaViewModel, query: String, retry: Boolean,
+): List<OnlineProvider> = when (kind) {
+    TodayKind.MANGA -> onlineComicSources.filter { model.canSearchComic(it) }.take(SOURCE_LIMIT).map { id ->
+        val label = sourceDisplayName(id)
+        OnlineProvider(id, label, allowed = { model.canSearchComic(id) }) {
+            val page = model.repository.searchSource(id, query, page = 0, forceRefresh = retry, adult = false)
+            val sources = model.bodySources.entries.value.filter { it.source.id == id }
+            page.items.verified { it.sourceId == id && it.todayVisible(sources, emptyList()) }
+                .map { OnlineWork.Comic(it, label) }
+        }
+    }
+    TodayKind.ANIME -> listOf(OnlineProvider(BANGUMI_PROVIDER, "Bangumi", DownloadCategory.ANIME) {
+        val metadata = AnimeMetadataRepository(context)
+        val generation = metadata.cacheGeneration
+        val page = metadata.browse(query = query, page = 1, forceRefresh = retry)
+        check(generation == metadata.cacheGeneration && page.error.isNullOrBlank())
+        page.items.verified { it.canonicalBangumiId() != null && (it.title.isNotBlank() || it.originalTitle.isNotBlank()) }
+            .map { OnlineWork.Show(it, "Bangumi") }
+    })
+    TodayKind.NOVEL -> if (platformKind == PlatformKind.IOS) emptyList() else {
+        val sources = model.services.novels.online.filter { it.canSearch }.associateBy { it.id }
+        onlineNovelSources.mapNotNull { sources[it] }.take(SOURCE_LIMIT).map { source ->
+            OnlineProvider(novelRouteId(source.id), source.label) {
+                source.search(query, page = 0).books.verified {
+                    it.sourceId == source.id && it.id.isNotBlank() && it.title.isNotBlank()
+                }
+                    .map { OnlineWork.Book(it, source.label) }
+            }
+        }
+    }
+    TodayKind.GAME -> if (!galPlatformAvailable) emptyList() else {
+        val hidden = context.hiddenGameSources()
+        val library = model.galLibrary.value
+        withContext(Dispatchers.Main) { library.load() }
+        val rows = checkNotNull(library.items)
+        val privateRows = rows.filter { it.hidden }
+        onlineGameSources.filter { it.name !in hidden && it.queryHint(query) == null }.take(SOURCE_LIMIT).map { source ->
+            OnlineProvider(gameRoutes.getValue(source), source.title, allowed = {
+                val current = library.items
+                current === rows || current?.filter { it.hidden } == privateRows
+            }) {
+                check(source.name !in context.hiddenGameSources())
+                val page = browseGalSource(context, source, query, refresh = retry)
+                check(page.error == null && !page.needsAuthorization && page.hint == null) {
+                    page.error.orEmpty()
+                }
+                check(source.name !in context.hiddenGameSources())
+                page.games.filter { it.source == source && it.onlineVisible(privateRows, hidden) }
+                    .map { OnlineWork.Game(it, source.title) }
+            }
+        }
+    }
+}

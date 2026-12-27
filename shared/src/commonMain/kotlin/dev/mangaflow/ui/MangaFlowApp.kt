@@ -5,6 +5,7 @@ import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.anime.AnimeController
+import dev.mangaflow.anime.canonicalBangumiId
 import dev.mangaflow.anime.ui.AnimeMiniPlaybackHost
 import dev.mangaflow.anime.ui.AnimeWorkspace
 import androidx.compose.material.icons.outlined.AutoStories
@@ -13,6 +14,7 @@ import dev.mangaflow.galgame.galPlatformAvailable
 import dev.mangaflow.anime.ui.AnimeWorkspaceDestination
 import dev.mangaflow.novel.NovelWorkspace
 import dev.mangaflow.novel.NovelTab
+import dev.mangaflow.novel.canOpenOnlineBook
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
@@ -179,6 +181,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import dev.mangaflow.platform.LocalMangaContext as LocalContext
 import dev.mangaflow.platform.*
 import dev.mangaflow.platform.storage.applicationContext
+import dev.mangaflow.platform.storage.preferences
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -430,6 +433,26 @@ private sealed class TodayVisit(val module: ContentModule) {
     class Novel(val key: String, val resume: Boolean) : TodayVisit(ContentModule.NOVEL)
     class Anime(val id: String, val resume: Boolean) : TodayVisit(ContentModule.ANIME)
     class Game(val id: String) : TodayVisit(ContentModule.GALGAME)
+    class Online(val work: OnlineWork) : TodayVisit(when (work) {
+        is OnlineWork.Comic -> ContentModule.MANGA
+        is OnlineWork.Show -> ContentModule.ANIME
+        is OnlineWork.Book -> ContentModule.NOVEL
+        is OnlineWork.Game -> ContentModule.GALGAME
+    })
+}
+
+// Cross-zone search has a narrower set of public sources than the personal library.
+// A route retains the typed result, never the display label or a title-based lookup.
+private fun OnlineWork.canVisit(model: MangaViewModel, context: PlatformContext): Boolean = when (this) {
+    is OnlineWork.Comic -> manga.sourceId in onlineComicSources &&
+        model.repository.sourceRequestAllowed(manga.sourceId, adult = false) &&
+        manga.todayVisible(model.bodySources.entries.value, emptyList())
+    is OnlineWork.Show -> subject.canonicalBangumiId() != null && title.isNotBlank()
+    is OnlineWork.Book -> model.services.novels.canOpenOnlineBook(book)
+    is OnlineWork.Game -> {
+        val hidden = preferences(context, "galgame_discovery_v1").getStringSet("hidden", emptySet()).orEmpty()
+        game.onlineVisible(model.galLibrary.value.items, hidden)
+    }
 }
 
 private fun TodayVisit.Comic.open(model: MangaViewModel) {
@@ -444,7 +467,7 @@ private fun TodayVisit.Comic.open(model: MangaViewModel) {
         return
     }
     if (point == null) {
-        model.openManga(work)
+        model.openMangaDirectory(work)
         return
     }
     if (current == null || current.chapterId.isBlank() || current != point) {
@@ -1452,7 +1475,7 @@ private fun MangaFlowContent(
             return@LaunchedEffect
         }
         try {
-            if (action.destination != null || action.profile != null || action.target == DrawerValue.Open) {
+            if (action.destination != null || action.profile != null || action.target == DrawerValue.Open || action.openToday) {
                 todayOpen = false
                 todayVisit = null
             }
@@ -2139,11 +2162,17 @@ private fun MangaFlowContent(
             todayOpen = false
             if (drawerAction != null || restrictedMode || target.module !in zones ||
                 model.detail.value != null || model.reading.value != null) return@open
+            if (target is TodayVisit.Online && !target.work.canVisit(model, wallpaperContext)) {
+                PlatformNotices.show("作品或来源已变化，请重新搜索。")
+                return@open
+            }
             if (target is TodayVisit.Game && galLibrary.value.items.orEmpty().none { it.id == target.id && !it.hidden }) {
                 PlatformNotices.show("这款游戏已从列表移除。")
                 return@open
             }
             rootTrail.cancelReplay()
+            copyExploreOpen = false
+            copyExploreReturnManga = null
             model.cancelLibraryReading()
             selectedCover = null
             focus.clearFocus(force = true)
@@ -2152,20 +2181,24 @@ private fun MangaFlowContent(
                 val anime = model.services.anime
                 if (!anime.minimizePlayback()) anime.closeDetail()
             }
-            // A manga detail covers the original manga page. Cross-zone entries return to
-            // a real shelf, never the previously active private profile or a stale search.
-            val destination = if (target is TodayVisit.Comic) {
+            // Keep a same-zone page on Back. For a cross-zone comic, return to Discover
+            // for an online match or the library for a personal entry.
+            val destination = if (target.module == ContentModule.MANGA) {
                 if (searchExpanded) {
                     searchExpanded = false
                     browseActions.suspendBrowseSearch()
                 }
-                if (rootPage.module == ContentModule.MANGA) section else Section.LIBRARY
+                when {
+                    rootPage.module == ContentModule.MANGA -> section
+                    target is TodayVisit.Online -> Section.DISCOVER
+                    else -> Section.LIBRARY
+                }
             } else target.module.section
             novelReturnPage = rootPage.takeIf {
                 target is TodayVisit.Novel && target.resume && it.section != Section.NOVEL
             }
             drawerAction = DrawerAction(DrawerValue.Closed, destination, target.module.profile,
-                animeDestination = AnimeWorkspaceDestination.HOME.takeIf { target is TodayVisit.Anime },
+                animeDestination = AnimeWorkspaceDestination.HOME.takeIf { target.module == ContentModule.ANIME },
                 todayVisit = target)
         }
         TodayHub(model, ordinaryFavorites, ordinaryHistory, drawerBackdrop,
@@ -2173,7 +2206,8 @@ private fun MangaFlowContent(
             onManga = { book, point -> visit(TodayVisit.Comic(book, point)) },
             onNovel = { id, resume -> visit(TodayVisit.Novel(id, resume)) },
             onAnime = { id, resume -> visit(TodayVisit.Anime(id, resume)) },
-            onGame = { id -> visit(TodayVisit.Game(id)) })
+            onGame = { id -> visit(TodayVisit.Game(id)) },
+            onOnline = { work -> visit(TodayVisit.Online(work)) })
     }
     // The retiring page can remain composed during the transition. Only the new root can
     // consume this instance, and a delayed callback cannot consume a subsequent request.
@@ -2183,11 +2217,17 @@ private fun MangaFlowContent(
     }
     if (pendingVisit != null) LaunchedEffect(pendingVisit, frame.key, rootHandoff, drawerAction, restoringAnimeVideo) {
         if (rootHandoff || drawerAction != null || todayVisit !== pendingVisit) return@LaunchedEffect
-        if (restrictedMode || frame !is Frame.Root || pendingVisit.module != rootPage.module || restoringAnimeVideo) {
+        if (restrictedMode || frame !is Frame.Root || pendingVisit.module != rootPage.module || restoringAnimeVideo ||
+            model.detail.value != null || model.reading.value != null) {
             finishVisit()
         } else if (pendingVisit is TodayVisit.Comic) {
             finishVisit()
             pendingVisit.open(model)
+        } else if (pendingVisit is TodayVisit.Online) {
+            val work = pendingVisit.work as? OnlineWork.Comic ?: return@LaunchedEffect
+            finishVisit()
+            if (work.canVisit(model, wallpaperContext)) model.openMangaDirectory(work.manga)
+            else PlatformNotices.show("漫画来源已变化，请重新搜索。")
         }
     }
     val desktopBack: () -> Unit = {
@@ -3076,8 +3116,9 @@ private fun MangaFlowContent(
                             !lanReadingSyncOpen && !mangaTrackingOpen &&
                             !currentBack.gesturing && !currentBack.completed
                         val workspaceInputActive = rootActive && !shellOverlayOpen
-                        val visit = pendingVisit?.takeIf { current.key == frame.key && !restrictedMode &&
+                        val visit = pendingVisit?.takeIf { current.key == frame.key && !restrictedMode && !restoringAnimeVideo &&
                             current.section == it.module.section && drawerAction == null }
+                        val online = (visit as? TodayVisit.Online)?.work
                         val closeSearch: () -> Unit = {
                             keyboard?.hide()
                             focus.clearFocus(force = true)
@@ -3270,6 +3311,7 @@ private fun MangaFlowContent(
                                         onOpenCopyAccount = { changeSection(Section.ACCOUNT) },
                                         active = workspaceInputActive,
                                         homeResumeBookKey = (visit as? TodayVisit.Novel)?.key,
+                                        homeOnlineBook = (online as? OnlineWork.Book)?.book,
                                         resumeFromHome = (visit as? TodayVisit.Novel)?.resume == true,
                                         onHomeResumeConsumed = { finishVisit() },
                                         onExitHomeResume = {
@@ -3297,6 +3339,7 @@ private fun MangaFlowContent(
                                     Section.GALGAME -> GalgameWorkspace(
                                         library = galLibrary.value,
                                         homeGameId = (visit as? TodayVisit.Game)?.id,
+                                        homeOnlineGame = (online as? OnlineWork.Game)?.game,
                                         onHomeGameConsumed = { finishVisit() },
                                         onNavigate = { drawerAction = DrawerAction(DrawerValue.Open) },
                                         navigation = galNavigation, searchRequest = galSearchRequest, active = workspaceInputActive,
@@ -3312,6 +3355,7 @@ private fun MangaFlowContent(
                                     Section.ANIME -> AnimeWorkspace(
                                         controller = model.services.anime,
                                         homeResumeId = (visit as? TodayVisit.Anime)?.id,
+                                        homeOnlineSubject = (online as? OnlineWork.Show)?.subject,
                                         resumeFromHome = (visit as? TodayVisit.Anime)?.resume == true,
                                         onHomeResumeConsumed = { finishVisit() },
                                         backdrop = searchBackdrop, navigation = navigation, active = workspaceInputActive,

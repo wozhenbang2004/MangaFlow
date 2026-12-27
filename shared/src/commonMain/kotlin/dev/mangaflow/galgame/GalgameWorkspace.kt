@@ -64,6 +64,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.ui.isCompactLandscapeViewport
+import dev.mangaflow.ui.onlineVisible
 import dev.mangaflow.ui.todayVisible
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionButton
@@ -150,6 +151,22 @@ private fun GalEditor.hasChanges(original: GalGame): Boolean =
 internal data class GalDetailVisit(val game: GalOnlineGame, val openingTab: GalDetailTab, val serial: Int,
     val state: GalWorkVisitState = GalWorkVisitState(), val returnToDownloads: Boolean = false,
     val preferredGameId: String? = null)
+
+/** The metadata adapters use the key for state and the page for detail lookups.
+ * Refuse a result whose two identities disagree, even when both are well formed. */
+internal fun GalOnlineGame.matchesCatalogPage(): Boolean {
+    val page = galProviderPage(source, pageUrl) ?: return false
+    if ('?' in page || '#' in page || page != pageUrl) return false
+    val id = page.substringAfterLast('/').takeIf { it.isNotBlank() } ?: return false
+    return when (source) {
+        GalSource.VNDB -> key == "vndb:$id" && vndbId == id && normalizedGalVndbId(id) == id
+        GalSource.BANGUMI -> key == "bangumi:$id" && bangumiId?.toString() == id
+        GalSource.NEXTMOE -> key == "nextmoe:$id"
+        GalSource.YMGAL -> key == "ymgal:${id.removePrefix("GA")}"
+        GalSource.TWO_D_FAN -> key == "2dfan:$id"
+        else -> false
+    }
+}
 
 private fun GalDetailVisit.forReentry(): GalDetailVisit {
     // A direct download can carry a web session, an archive password or a signed URL.
@@ -281,6 +298,7 @@ internal fun GalgameWorkspace(
     onBrowseRoutesVisible: (Boolean) -> Unit = {},
     desktopProfileNavigation: (@Composable () -> Unit)? = null,
     navigation: GalNavigationState? = null,
+    homeOnlineGame: GalOnlineGame? = null,
 ) {
     val rootNavigation = navigation ?: remember(library) { GalNavigationState() }
     val session = remember(rootNavigation, library) {
@@ -360,7 +378,7 @@ internal fun GalgameWorkspace(
     var recentScopeName by rememberSaveable { mutableStateOf(GalRecentScope.ALL.name) }
     val recentScope = GalRecentScope.entries.firstOrNull { it.name == recentScopeName } ?: GalRecentScope.ALL
     var detailHistory by session.history
-    var nextDetailSerial by rememberSaveable { mutableStateOf(0) }
+    var nextDetailSerial by rememberSaveable { mutableStateOf((detailHistory.maxOfOrNull { it.serial } ?: -1) + 1) }
     val visit = detailHistory.lastOrNull()
     val selectedOnlineDetail = visit?.game
     val routeArrival = galPaneArrival(visit?.serial, detailHistory.size, 14.dp, active)
@@ -491,9 +509,10 @@ internal fun GalgameWorkspace(
         if (playingId == displayed && library.runningGame(displayed) == null) playingId = null
     }
     val storageOpen = rootNavigation.storageRequested
-    val baseAvailable = gameSurface == null && !importing && batchReview == null && editor == null && launchIssue == null && windowsEntryChoice == null &&
+    val canOpenDetail = gameSurface == null && !importing && batchReview == null && editor == null && launchIssue == null && windowsEntryChoice == null &&
         !sourcePickerOpen && discoveryTool == null && !runtimePanelOpen && !appPickerOpen && !libraryToolsOpen &&
-        !downloadQueueOpen && website == null && selectedOnlineDetail == null
+        !downloadQueueOpen && website == null
+    val baseAvailable = canOpenDetail && selectedOnlineDetail == null
     val stageVisible = baseAvailable && !storageOpen
     LaunchedEffect(storageOpen, active, gameSurface != null) {
         if (storageOpen && active && gameSurface != null) {
@@ -534,10 +553,24 @@ internal fun GalgameWorkspace(
     BackHandler(acceptsStageInput && !stageBack && previousViews.isNotEmpty(), onBack = ::previousView)
     val consumeHomeGame by rememberUpdatedState(onHomeGameConsumed)
 
-    LaunchedEffect(library, homeGameId, active, stageVisible, working, library.loaded,
+    LaunchedEffect(library, homeGameId, homeOnlineGame, active, stageVisible, working, library.loaded,
         touchGalLoaded, touchGalReadFailed, touchGalConfigured, hiddenSources) {
-        val id = homeGameId ?: return@LaunchedEffect
         if (!active || !library.loaded) return@LaunchedEffect
+        if (homeOnlineGame != null) {
+            consumeHomeGame()
+            when {
+                working || storageOpen || !canOpenDetail || visit?.state?.record?.saving == true ->
+                    PlatformNotices.show("请先完成当前游戏操作，再重新选择作品。")
+                homeOnlineGame.source !in enabledSources || !homeOnlineGame.onlineVisible(library.items, hiddenSources) ->
+                    PlatformNotices.show("游戏或来源已变化，请重新选择作品。")
+                // A previously visited detail can own an unsaved draft. Keep it on Back.
+                selectedOnlineDetail != null -> detailHistory = detailHistory +
+                    GalDetailVisit(homeOnlineGame, GalDetailTab.OVERVIEW, nextDetailSerial++)
+                else -> openDetail(homeOnlineGame)
+            }
+            return@LaunchedEffect
+        }
+        val id = homeGameId ?: return@LaunchedEffect
         val game = library.items?.firstOrNull { it.id == id }
         val needsAccount = game?.onlineSource == GalSource.TOUCHGAL || game?.catalogReference?.source == GalSource.TOUCHGAL
         if (needsAccount && !touchGalLoaded && !touchGalReadFailed) return@LaunchedEffect

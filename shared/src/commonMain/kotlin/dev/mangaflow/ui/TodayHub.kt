@@ -23,6 +23,9 @@ import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.MangaViewModel
 import dev.mangaflow.data.Manga
+import dev.mangaflow.galgame.galPlatformAvailable
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.storage.ReadingProgress
@@ -45,6 +48,7 @@ internal fun TodayHub(
     onNovel: (String, Boolean) -> Unit,
     onAnime: (String, Boolean) -> Unit,
     onGame: (String) -> Unit,
+    onOnline: (OnlineWork) -> Unit,
 ) {
     var refresh by remember { mutableIntStateOf(0) }
     val catalog = rememberTodayCatalog(model, favorites, history, refresh)
@@ -52,9 +56,22 @@ internal fun TodayHub(
     var page by remember { mutableStateOf(TodayPage.NOW) }
     var query by remember { mutableStateOf("") }
     var scope by remember { mutableIntStateOf(0) }
+    val kinds = remember {
+        TodayKind.entries.filter {
+            (it != TodayKind.GAME || galPlatformAvailable) &&
+                (it != TodayKind.NOVEL || platformKind != PlatformKind.IOS)
+        }
+    }
+    var ticket by remember { mutableIntStateOf(0) }
+    var request by remember { mutableStateOf<OnlineQuery?>(null) }
+    val search = request?.takeIf { page == TodayPage.WORKS && it.query == query.trim() }
+    val online = search?.let { session -> key(session) { rememberOnlineCatalog(model, session) } }
+    val latestOnline by rememberUpdatedState(online)
+    var selectedOnline by remember { mutableStateOf<OnlineWork?>(null) }
+    val active = selectedOnline == null && pending == null
     var focusTicket by remember { mutableIntStateOf(0) }
     val todayPosition = rememberLazyGridState()
-    val workPosition = key(scope, query.trim()) { rememberLazyGridState() }
+    val workPosition = key(scope, query.trim(), search?.id) { rememberLazyGridState() }
     val requester = remember { FocusRequester() }
     // Retain the current rows while a newly available source joins the catalogue.
     // A row replaced or removed during sorting loses its click authority immediately.
@@ -79,7 +96,16 @@ internal fun TodayHub(
             val live = target?.let { id -> current.firstOrNull {
                 it.key == id.key && it.resume == id.resume && it.eligible
             } }
-            if (live == null) onDismiss() else live.open(onManga, onNovel, onAnime, onGame)
+            val remote = selectedOnline?.let { selected ->
+                latestOnline?.groups?.firstOrNull { it.kind == selected.kind }?.rows
+                    ?.firstOrNull { it == selected }
+            }
+            selectedOnline = null
+            when {
+                live != null -> live.open(onManga, onNovel, onAnime, onGame)
+                remote != null -> onOnline(remote)
+                else -> onDismiss()
+            }
         },
         backdrop = backdrop, desktopWidth = 1000.dp,
         containerColor = MaterialTheme.colorScheme.background,
@@ -88,32 +114,62 @@ internal fun TodayHub(
         val focus = LocalFocusManager.current
         val accepting = LocalMotionSheetAcceptsCallbacks.current
         val navigate: (TodayPage) -> Unit = { next ->
-            if (accepting() && pending == null && next != page) {
+            if (accepting() && active && next != page) {
+                request = null
                 focus.clearFocus(force = true)
                 keyboard?.hide()
                 page = next
             }
         }
         val open: (TodayEntry) -> Unit = { entry ->
-            if (entry.eligible && pending == null && accepting()) {
+            if (entry.eligible && pending == null && selectedOnline == null && accepting()) {
                 pending = TodaySelection(entry.key, entry.resume)
                 keyboard?.hide()
                 dismiss()
+            }
+        }
+        val remoteOpen: (OnlineWork) -> Unit = { work ->
+            if (pending == null && selectedOnline == null && accepting() && request == search &&
+                online?.groups?.any { it.kind == work.kind && work in it.rows } == true) {
+                selectedOnline = work
+                keyboard?.hide()
+                dismiss()
+            }
+        }
+        val submit: () -> Unit = {
+            val term = query.trim()
+            if (active && accepting() && term.length in 1..120) {
+                focus.clearFocus(force = true)
+                keyboard?.hide()
+                val chosen = kinds.getOrNull(scope - 1)
+                val wanted = if (chosen == null) kinds.toSet() else setOf(chosen)
+                if (request?.query != term || request?.kinds != wanted || online?.groups?.none { it.loading } == true) {
+                    ticket++
+                    request = OnlineQuery(ticket, term, wanted)
+                }
             }
         }
         val find: () -> Unit = {
             navigate(TodayPage.WORKS)
             focusTicket++
         }
-        SearchLayerBackHandler(page != TodayPage.NOW && pending == null) {
-            if (page == TodayPage.WORKS && query.isNotEmpty()) query = "" else navigate(TodayPage.NOW)
+        SearchLayerBackHandler(page != TodayPage.NOW && active) {
+            when {
+                request != null -> request = null
+                page == TodayPage.WORKS && query.isNotEmpty() -> query = ""
+                else -> navigate(TodayPage.NOW)
+            }
         }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).imePadding().semantics {
             paneTitle = "我的今天"
         }.onPreviewKeyEvent { event ->
             if (event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed &&
-                event.key == Key.F && pending == null) {
+                event.key == Key.F && active) {
                 if (event.type == KeyEventType.KeyUp) find()
+                true
+            } else if (page == TodayPage.WORKS && event.isCtrlPressed &&
+                event.key == Key.Enter && !event.isAltPressed && !event.isShiftPressed) {
+                if (event.type == KeyEventType.KeyUp) submit()
                 true
             } else false
         }) {
@@ -130,7 +186,7 @@ internal fun TodayHub(
                         Spacer(Modifier.width(24.dp))
                     }
                     CollectionTabs(TodayPage.entries.map { it.label }, page.ordinal,
-                        { navigate(TodayPage.entries[it]) }, Modifier.weight(1f), enabled = pending == null)
+                        { navigate(TodayPage.entries[it]) }, Modifier.weight(1f), enabled = active)
                     Box(Modifier.width(if (wide) 84.dp else 24.dp), contentAlignment = Alignment.Center) {
                         if (rememberDelayedBusy(loading)) {
                             MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
@@ -140,7 +196,7 @@ internal fun TodayHub(
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    if (wide) {
+                    if (wide && page != TodayPage.WORKS) {
                         MotionIconButton(onClick = { find() }, tooltip = "查找作品", modifier = Modifier.size(44.dp)) {
                             Icon(Icons.Outlined.Search, "查找作品", Modifier.size(20.dp))
                         }
@@ -167,8 +223,21 @@ internal fun TodayHub(
                     }
                     TodayPage.WORKS -> {
                         Spacer(Modifier.height(6.dp))
-                        ReadingQueryField(query, { query = it.take(160) }, "搜收藏与历史 · 书名、作者、拼音",
-                            requester, Modifier.padding(horizontal = gutter), active = pending == null)
+                        Row(Modifier.fillMaxWidth().padding(horizontal = gutter),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ReadingQueryField(query, {
+                                if (it != query) request = null
+                                query = it.take(160)
+                            }, if (wide) "搜本机收藏与历史 · 书名、作者、拼音" else "搜本机作品",
+                                requester, Modifier.weight(1f), active = active)
+                            if (online == null) {
+                                MotionButton(onClick = submit, enabled = active && query.trim().length in 1..120,
+                                    contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.widthIn(min = 84.dp).heightIn(min = 44.dp)) {
+                                    Text("联网搜")
+                                }
+                            } else MotionTextButton(onClick = { request = null }, enabled = active,
+                                modifier = Modifier.widthIn(min = 84.dp).heightIn(min = 44.dp)) { Text("仅本机") }
+                        }
                         LaunchedEffect(focusTicket) {
                             if (focusTicket != 0 && pending == null && accepting()) {
                                 requester.requestFocus()
@@ -179,19 +248,21 @@ internal fun TodayHub(
                         val terms = remember(query) { readingTerms(query) }
                         val matches = rememberReadingMatches(entries, terms, keepPrevious = false) { it.terms }
                         val results = matches.orEmpty()
-                        val tabs = remember { listOf("全部") + TodayKind.entries.map { it.label } }
-                        val counts = remember(results) {
-                            val totals = IntArray(tabs.size)
-                            results.forEach { totals[it.kind.ordinal + 1]++ }
-                            totals[0] = results.size
-                            totals.toList()
+                        val tabs = remember(kinds) { listOf("全部") + kinds.map { it.label } }
+                        val kind = kinds.getOrNull(scope - 1)
+                        val filtered = remember(results, kind) {
+                            if (kind == null) results else results.filter { it.kind == kind }
                         }
-                        val filtered = remember(results, scope) {
-                            if (scope == 0) results else results.filter { it.kind.ordinal + 1 == scope }
-                        }
-                        if (!short || scope != 0) CollectionTabs(tabs, scope, { scope = it },
-                            Modifier.fillMaxWidth().padding(horizontal = gutter), counts = counts.takeIf { matches != null })
-                        TodayWorks(filtered, workPosition, wide, loading || matches == null, terms.isNotEmpty(), open)
+                        if (!short || scope != 0 || online != null) CollectionTabs(tabs, scope, {
+                            if (scope != it) {
+                                if (search?.kinds?.size == 1) request = null
+                                scope = it
+                            }
+                        }, Modifier.fillMaxWidth().padding(horizontal = gutter), enabled = active)
+                        if (query.trim().length > 120) Text("联网查询最多 120 字", Modifier.padding(horizontal = gutter),
+                            style = MaterialTheme.typography.bodySmall, color = colors.error)
+                        WorkCenter(model, filtered, entries, workPosition, wide, loading || matches == null,
+                            query.trim(), kind, online, open, remoteOpen)
                     }
                 }
             }

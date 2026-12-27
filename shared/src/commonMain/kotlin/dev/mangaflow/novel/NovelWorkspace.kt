@@ -54,6 +54,7 @@ import dev.mangaflow.ui.storageBytes
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.MangaSnackbarHost
 import dev.mangaflow.ui.PageTitleHeader
+import dev.mangaflow.ui.onlineNovelSources
 import dev.mangaflow.ui.platform.showPlatformMessage
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -122,6 +123,10 @@ private enum class NovelPersonalSheet(val parent: NovelPersonalSheet? = null) {
 /** Preserve the source boundary even when two providers use the same ID or an ID contains punctuation. */
 internal fun NovelBookKey.homeResumeKey(): String = "${sourceId.length}:$sourceId$id"
 
+internal fun NovelServices.canOpenOnlineBook(book: NovelBook): Boolean =
+    book.id.isNotBlank() && book.title.isNotBlank() && book.sourceId in onlineNovelSources &&
+        online.any { it.id == book.sourceId && it.canSearch }
+
 internal fun NovelServices.homeResumeCheckpoints(snapshot: NovelLibraryState): List<NovelCheckpoint> =
     readableCheckpoints(snapshot, snapshot.progress)
 
@@ -184,6 +189,7 @@ internal fun NovelWorkspace(
     onDestinationChange: (NovelTab) -> Unit = {},
     onNestedContentChange: (Boolean) -> Unit = {},
     resumeFromHome: Boolean = true,
+    homeOnlineBook: NovelBook? = null,
 ) {
     val scope = rememberCoroutineScope()
     val saveable = rememberSaveableStateHolder()
@@ -673,7 +679,30 @@ internal fun NovelWorkspace(
     val homeResumeKeyNow by rememberUpdatedState(homeResumeBookKey)
     val consumeHomeResume by rememberUpdatedState(onHomeResumeConsumed)
     var handledHomeResume by remember(services) { mutableStateOf<String?>(null) }
-    LaunchedEffect(services, active, homeResumeBookKey, resumeFromHome, destinationReady) {
+    fun clearBookOverlays() {
+        imports.reportOpen = false
+        personalSheet = null
+        bookOriginSheet = null
+        discussion = null
+        trackingBook = null
+        sourceSheetOwner = null
+        historyConfirmation = null
+        saveConfirmation = null
+        problem = null
+    }
+    LaunchedEffect(services, active, homeResumeBookKey, homeOnlineBook, resumeFromHome, destinationReady) {
+        if (homeOnlineBook != null) {
+            if (!active || !destinationReady) return@LaunchedEffect
+            consumeHomeResume()
+            if (!services.canOpenOnlineBook(homeOnlineBook)) {
+                problem = "这部轻小说的书源已变化，请重新搜索。"
+                return@LaunchedEffect
+            }
+            clearBookOverlays()
+            // This search only selected a single edition. Do not merge a previous search's sources.
+            openBook(homeOnlineBook, listOf(homeOnlineBook))
+            return@LaunchedEffect
+        }
         val requested = homeResumeBookKey
         if (requested == null) {
             handledHomeResume = null
@@ -692,12 +721,7 @@ internal fun NovelWorkspace(
         } else if (resumeFromHome && (point == null || services.readableCheckpoints(snapshot, listOf(point)).isEmpty())) {
             problem = "这部轻小说的上次阅读位置已不可用。"
         } else {
-            personalSheet = null
-            bookOriginSheet = null
-            discussion = null
-            trackingBook = null
-            sourceSheetOwner = null
-            problem = null
+            clearBookOverlays()
             if (resumeFromHome && point != null) {
                 read(point.book, point.volumeId, point.chapter, point.blockIndex, origin = NovelReaderOrigin.HOME)
             } else openBook(book)
@@ -769,17 +793,9 @@ internal fun NovelWorkspace(
     LaunchedEffect(destinationRequest, requestedDestination, active) {
         if (!active || !pendingDestination || requestedDestination == null) return@LaunchedEffect
         consumedDestination = destinationRequest
-        imports.reportOpen = false
-        personalSheet = null
-        bookOriginSheet = null
-        discussion = null
-        trackingBook = null
-        sourceSheetOwner = null
+        clearBookOverlays()
         reading = null
         selection = null
-        historyConfirmation = null
-        saveConfirmation = null
-        problem = null
         selectTab(requestedDestination)
     }
     val launchAdjacent: (Int) -> Unit = adjacent@ { direction ->

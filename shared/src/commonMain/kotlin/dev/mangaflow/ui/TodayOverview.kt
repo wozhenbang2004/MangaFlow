@@ -93,21 +93,6 @@ internal fun TodayOverview(
     }
 }
 
-@Composable
-internal fun TodayWorks(
-    entries: List<TodayEntry>, position: LazyGridState, wide: Boolean,
-    loading: Boolean, searching: Boolean, open: (TodayEntry) -> Unit,
-) {
-    if (entries.isEmpty()) {
-        if (!loading) TodayEmpty(if (searching) "没找到匹配的作品" else "这个范围还没有作品",
-            if (searching) "试试更短的标题、作者名或拼音首字母。" else "这里汇集你的本机收藏和使用记录。")
-        return
-    }
-    TodayGrid(wide, position) {
-        items(entries, key = { it.key }, contentType = { "work" }) { TodayLine(it, null, open) }
-    }
-}
-
 private fun LazyGridScope.section(label: String, onAll: (() -> Unit)? = null) {
     item(label, span = { GridItemSpan(maxLineSpan) }, contentType = "label") {
         Row(Modifier.fillMaxWidth().padding(top = 10.dp).heightIn(min = 44.dp),
@@ -120,7 +105,7 @@ private fun LazyGridScope.section(label: String, onAll: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun TodayGrid(wide: Boolean, position: LazyGridState, content: LazyGridScope.() -> Unit) {
+internal fun TodayGrid(wide: Boolean, position: LazyGridState, content: LazyGridScope.() -> Unit) {
     Box(Modifier.fillMaxSize()) {
         val side = if (wide) 28.dp else 16.dp
         LazyVerticalGrid(
@@ -134,7 +119,7 @@ private fun TodayGrid(wide: Boolean, position: LazyGridState, content: LazyGridS
 }
 
 @Composable
-private fun TodayEmpty(title: String, message: String) {
+internal fun TodayEmpty(title: String, message: String) {
     Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
         Text(title, style = MaterialTheme.typography.titleMedium)
@@ -191,7 +176,7 @@ private fun TodayLead(entry: TodayEntry, wide: Boolean, open: (TodayEntry) -> Un
 }
 
 @Composable
-private fun TodayLine(entry: TodayEntry, reason: String?, open: (TodayEntry) -> Unit) {
+internal fun TodayLine(entry: TodayEntry, reason: String?, open: (TodayEntry) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val detail = when {
         !entry.eligible -> entry.action
