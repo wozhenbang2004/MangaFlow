@@ -337,6 +337,7 @@ internal fun AnimeLibrary(
             followedStatus != null -> rows.filter { it.status == followedStatus }
             !showingHistory || historyMode == 1 -> rows
             historyMode == 2 -> rows.filter { it.resume?.localDownloadId != null }
+            historyMode == 3 -> rows.filter { it.resume?.isHandoff == true }
             else -> rows.distinctBy { it.subject.id }
         }
     }
@@ -472,8 +473,9 @@ internal fun AnimeLibrary(
             }
             if (showingHistory) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                CollectionTabs(listOf("按番剧", "逐集", "离线"), historyMode, { viewState.historyMode = it },
-                    Modifier.weight(1f), enabled = contentActive, descriptions = listOf("每部最近观看", "全部分集记录", "离线观看记录"))
+                CollectionTabs(listOf("按番剧", "逐集", "离线", "接力"), historyMode, { viewState.historyMode = it },
+                    Modifier.weight(1f), enabled = contentActive,
+                    descriptions = listOf("每部最近观看", "全部分集记录", "离线观看记录", "从其他设备同步的分集记录"))
                 if (historyFiltered) {
                     val filters = listOfNotNull(rangeLabels[viewState.historyRange].takeIf { viewState.historyRange != 0 },
                         "未看完".takeIf { viewState.historyUnfinished }, "已追番".takeIf { viewState.historyFollowed })
@@ -558,6 +560,7 @@ internal fun AnimeLibrary(
                                 term.isNotEmpty() -> "没有匹配的番剧"
                                 historyFiltered -> "没有符合筛选条件的记录"
                                 historyMode == 2 -> "还没有离线观看记录"
+                                historyMode == 3 -> "暂无接力记录"
                                 folder != null -> "这个文件夹里暂时没有番剧"
                                 filter == 2 -> "还没有观看记录"
                                 filter == 1 -> "还没有追番"
@@ -568,6 +571,7 @@ internal fun AnimeLibrary(
                                 term.isNotEmpty() -> "可以组合输入片名、拼音、文件夹或年份。"
                                 historyFiltered -> "试试更长的时间范围，或清除观看状态筛选。"
                                 historyMode == 2 -> "这里显示从已下载视频播放过的剧集。"
+                                historyMode == 3 -> "其他设备同步的剧集会显示在这里。本机接着看并保存后，可在逐集记录中找到。"
                                 folder != null -> null
                                 filter == 2 -> "看过的番剧和进度会出现在这里。"
                                 else -> "在番剧详情页点追番，把想看的作品收进来。"

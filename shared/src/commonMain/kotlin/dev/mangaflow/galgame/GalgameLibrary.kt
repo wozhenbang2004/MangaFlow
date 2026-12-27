@@ -577,10 +577,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     fun canChangeLaunchTarget(stored: GalGame, update: GalGame): Boolean =
         (!isStarting(stored.id) && stored.id !in activeSessions && stored.id != activeSaveGame && !hasLiveGalHost(stored.id)) ||
-            (update.folderUri == stored.folderUri && update.executable == stored.executable &&
-                update.runner == stored.runner && update.localeLauncherUri == stored.localeLauncherUri &&
-                update.preferEmbeddedWindow == stored.preferEmbeddedWindow && update.steamId == stored.steamId &&
-                update.androidPackageName == stored.androidPackageName && update.pspDocumentUri == stored.pspDocumentUri)
+            update.sameLaunchSettings(stored)
 
     suspend fun save(game: GalGame, expected: GalGame? = null, inserting: Boolean = false,
         inspected: Boolean = false) = mutate { current ->
@@ -817,6 +814,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 val entry = if (canAddDetails && online != null) shortcut.withOnlineDetails(online) else shortcut
                 registered = entry.copy(androidSigningKey = signingKey, androidVersionCode =
                     listOfNotNull(entry.androidVersionCode, app.versionCode).maxOrNull())
+                check(canChangeLaunchTarget(shortcut, registered)) { "请先退出游戏并等待存档处理完成，再更换应用版本。" }
                 return@mutate current.map { if (it.id == shortcut.id) registered else it }
             }
             val original = online?.let { current.filterNot { it.hasLocalLaunchTarget }.findOnline(it) }
@@ -997,9 +995,17 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     private val settlement = mutableMapOf<String, Job>()
     fun isStarting(id: String) = id in starting
 
-    // The OS can create the game even as navigation cancels the waiting screen.
-    // Register the process before crossing that cancellation boundary.
-    suspend fun startWindowsGame(game: GalGame, route: GalRunner): GalLaunchResult {
+    private fun requireIdleSaveTree(game: GalGame) {
+        if (game.saveFolderUri == null) return
+        check(items.orEmpty().none { peer ->
+            peer.id != game.id && peer.saveFolderUri != null && game.sharesSaveTree(peer) &&
+                (isStarting(peer.id) || peer.id in activeSessions || peer.id == activeSaveGame || hasLiveGalHost(peer.id))
+        }) { "另一个版本正在使用相同或嵌套的存档目录。请等它退出并完成存档。" }
+    }
+
+    // Reserve the edition and its save tree before the first suspend point, including
+    // Android's handover snapshot. Recheck foreground ownership before invoking the OS.
+    suspend fun startGame(game: GalGame, route: GalRunner, canLaunch: suspend () -> Boolean): GalLaunchResult? {
         check(game.id !in activeSessions && game.id != activeSaveGame && !isStarting(game.id)) {
             "游戏正在启动、运行或处理存档。"
         }
@@ -1009,16 +1015,27 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             // Wait out a removal or edit that began before the launch reservation.
             writeLock.withLock {
                 val stored = items.orEmpty().firstOrNull { it.id == game.id }
-                check(stored != null && stored.folderUri == game.folderUri && stored.executable == game.executable &&
-                    stored.localeLauncherUri == game.localeLauncherUri && stored.preferEmbeddedWindow == game.preferEmbeddedWindow) {
+                check(stored != null && stored.sameLaunchSettings(game) && stored.addedAt == game.addedAt &&
+                    stored.saveFolderUri == game.saveFolderUri && stored.hidden == game.hidden) {
                     "游戏位置或启动选项已变化，请重新选择作品。"
                 }
+                requireIdleSaveTree(stored)
             }
-            return withContext(NonCancellable) {
+            if (game.saveFolderUri != null) galSaveRecoveryWarning(context, game)?.let { error(it) }
+            if (!canLaunch()) return null
+            if (platformKind == PlatformKind.ANDROID) {
+                syncHostHistory(game.id)
+                val prior = game.requestedRunner?.takeIf { it.inKayo } ?: resolveGalRunner(game)
+                if (prior.inKayo && prior != route) protectGalCoreSwitch(context, game.copy(runner = prior))
+                if (!canLaunch()) return null
+            }
+            suspend fun start(): GalLaunchResult {
                 val result = launchGalGame(context, game, route)
                 if (result.status == GalLaunchStatus.STARTED) trackSession(game.id, result.session)
-                result
+                return result
             }
+            // Register a real Windows process even if navigation cancels the waiting screen.
+            return if (route == GalRunner.WINDOWS) withContext(NonCancellable) { start() } else start()
         } finally {
             starting.remove(game.id)
             registered.complete(Unit)
@@ -1193,16 +1210,21 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         job.start()
     }
 
-    suspend fun setSaveFolder(id: String, uri: String?) = withSaveOperation(id) { game ->
+    suspend fun setSaveFolder(expected: GalGame, uri: String?) = withSaveOperation(expected) { game ->
+        val id = game.id
         val folder = uri?.let { prepareGalSaveFolder(context, game, it) }
-        mutate { current -> current.map { entry ->
-            if (entry.id != id) entry else entry.copy(saveFolderUri = folder,
-                autoSnapshotOnExit = entry.autoSnapshotOnExit && folder != null)
-        } }
+        mutate { current ->
+            requireIdleSaveTree(game.copy(saveFolderUri = folder))
+            current.map { entry ->
+                if (entry.id != id) entry else entry.copy(saveFolderUri = folder,
+                    autoSnapshotOnExit = entry.autoSnapshotOnExit && folder != null)
+            }
+        }
         autoSnapshotFailures = autoSnapshotFailures - id
     }
 
-    suspend fun setAutoSnapshotOnExit(id: String, enabled: Boolean) = withSaveOperation(id) { game ->
+    suspend fun setAutoSnapshotOnExit(expected: GalGame, enabled: Boolean) = withSaveOperation(expected) { game ->
+        val id = game.id
         check(platformKind == PlatformKind.DESKTOP && galSaveBackupsAvailable) { "此设备暂不支持退出时自动备份。" }
         if (enabled) {
             val folder = checkNotNull(game.saveFolderUri) { "请先选择专用存档目录。" }
@@ -1221,6 +1243,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
         runSaveOperation(game.id) {
             try {
+                requireIdleSaveTree(game)
                 createGalSaveBackup(context, game)
                 autoSnapshotFailures = autoSnapshotFailures - game.id
                 true
@@ -1242,29 +1265,40 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         readGalSaveBackups(context, gameId)
     }
 
-    suspend fun createSaveBackup(gameId: String): GalSaveBackup =
-        withSaveOperation(gameId) { createGalSaveBackup(context, it) }
+    suspend fun createSaveBackup(game: GalGame): GalSaveBackup =
+        withSaveOperation(game) { createGalSaveBackup(context, it) }
 
-    suspend fun restoreSaveBackup(confirmedGame: GalGame, confirmed: GalSaveBackup): GalSaveBackup =
-        withSaveOperation(confirmedGame.id) { current ->
+    suspend fun restoreSaveBackup(
+        confirmedGame: GalGame, confirmed: GalSaveBackup, reviewed: GalSaveInventory,
+    ): GalSaveBackup =
+        withSaveOperation(confirmedGame) { current ->
             check(current.saveFolderUri != null && current == confirmedGame) {
                 "游戏版本或存档目录已变化，请重新确认恢复位置。"
+            }
+            check(confirmed in reviewed.backups && readGalSaveBackups(context, current.id) == reviewed) {
+                "备份列表已变化，请重新比较后再恢复。"
             }
             restoreGalSaveBackup(context, current, confirmed)
         }
 
-    suspend fun exportSaveBackup(gameId: String, backupId: String, uri: String) =
-        withSaveOperation(gameId) { exportGalSaveBackup(context, it, backupId, uri) }
+    suspend fun exportSaveBackup(game: GalGame, backupId: String, uri: String) =
+        withSaveOperation(game) { exportGalSaveBackup(context, it, backupId, uri) }
 
-    suspend fun importSaveBackup(gameId: String, uri: String): GalSaveBackup =
-        withSaveOperation(gameId) { importGalSaveBackup(context, it, uri) }
+    suspend fun importSaveBackup(game: GalGame, uri: String): GalSaveBackup =
+        withSaveOperation(game) { importGalSaveBackup(context, it, uri) }
 
-    internal suspend fun <T> withSaveOperation(id: String, operation: suspend (GalGame) -> T): T = saveLock.withLock {
+    internal suspend fun <T> withSaveOperation(expected: GalGame, operation: suspend (GalGame) -> T): T = saveLock.withLock {
+        val id = expected.id
         val game = writeLock.withLock {
             check(!isStarting(id) && id !in activeSessions && !hasLiveGalHost(id)) {
                 "游戏正在启动或运行，请先退出游戏并等待存档写回。"
             }
-            checkNotNull(items.orEmpty().firstOrNull { it.id == id }) { "找不到此游戏。" }
+            val current = checkNotNull(items.orEmpty().firstOrNull { it.id == id }) { "找不到此游戏。" }
+            check(current.sameEditorFields(expected) && current.saveFolderUri == expected.saveFolderUri) {
+                "游戏版本或存档目录已变化，请重新确认恢复位置。"
+            }
+            requireIdleSaveTree(current)
+            current
         }
         runSaveOperation(id) { operation(game) }
     }

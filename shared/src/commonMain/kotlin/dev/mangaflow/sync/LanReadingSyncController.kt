@@ -31,10 +31,23 @@ internal data class LanReadingChoice(
     val id: String, val device: String, val position: String, val details: String,
     val temporary: Boolean, val deleted: Boolean,
 )
-internal data class LanReadingConflict(val key: String, val title: String, val kind: String, val choices: List<LanReadingChoice>) {
-    val versionIds: Set<String> = choices.mapTo(mutableSetOf()) { it.id }
+internal enum class LanReviewArea(val label: String) { MANGA("漫画"), ANIME("番剧"), NOVEL("小说") }
+
+internal data class LanReadingConflict(
+    val record: LanReadingRecord, val title: String, val kind: String, val choices: List<LanReadingChoice>,
+) {
+    val key get() = record.key
+    val area = when {
+        record.identity.kind.anime -> LanReviewArea.ANIME
+        record.identity.kind.novel -> LanReviewArea.NOVEL
+        else -> LanReviewArea.MANGA
+    }
+    val work get() = area to record.identity.workId
+    val hasDeletion = choices.any { it.deleted }
 }
-private data class LanConflictSelection(val key: String, val version: String, val reviewed: Set<String>, val generation: Long)
+private data class LanConflictSelection(val reviewed: LanReadingRecord, val version: String, val generation: Long) {
+    val key get() = reviewed.key
+}
 internal data class LanReadingSyncState(
     val supported: Boolean = true,
     val enabled: Boolean = false,
@@ -76,6 +89,7 @@ internal class LanReadingSyncController(
         animeEnabled = disk.getBoolean("animeEnabled", false)))
     val state: StateFlow<LanReadingSyncState> = _state.asStateFlow()
     private val generation = atomic(0L)
+    private val reviewSources = atomic<Set<String>?>(null)
     private val lifecycle = Mutex()
     private val transactions = Mutex()
     private val ready = atomic(false)
@@ -132,13 +146,10 @@ internal class LanReadingSyncController(
                 updateLifecycle()
                 // A startup snapshot must never replace a newer review published by a sync.
                 if (transport.supported) transactions.withLock {
-                    val sources = currentSources()
-                    library.captureLanReading(sources).ledger?.let {
-                        publishConflicts(LanReadingCodec.decode(it, ownId, local = true), currentSources())
-                    }
+                    readMangaConflicts()
                     val novelSources = currentNovelSources()
                     novels.awaitLoaded()
-                    if (!novels.state.value.readUnavailable) novels.captureLanReading(novelSources).ledger?.let {
+                    if (!novels.state.value.readUnavailable) novels.lanReadingJournal()?.let {
                         publishConflicts(LanReadingCodec.decode(it, ownId, local = true, novel = true), novelSources, novel = true)
                     }
                     if (_state.value.animeEnabled) readAnimeConflicts()
@@ -181,9 +192,16 @@ internal class LanReadingSyncController(
         }
     }
 
+    private suspend fun readMangaConflicts() {
+        val sources = currentSources()
+        val journal = library.lanReadingJournal()
+        val ledger = journal?.let { LanReadingCodec.decode(it, ownId, local = true) } ?: LanReadingLedger(ownId)
+        publishConflicts(ledger, sources)
+    }
+
     private suspend fun readAnimeConflicts() {
         anime.awaitLoaded()
-        if (!anime.state.value.readUnavailable) anime.captureLanReading().ledger?.let {
+        if (!anime.state.value.readUnavailable) anime.lanReadingJournal()?.let {
             if (_state.value.animeEnabled) publishConflicts(
                 LanReadingCodec.decode(it, ownId, local = true, anime = true), animeLanSources, anime = true)
         }
@@ -246,7 +264,20 @@ internal class LanReadingSyncController(
 
     fun refreshSourceScope() {
         generation.incrementAndGet()
-        _state.update { it.copy(novelSyncedDevices = emptySet()) }
+        val sources = currentSources()
+        val changed = reviewSources.getAndSet(sources) != sources
+        // A source may have moved into the private profile. Drop its review immediately,
+        // including when sync is off and no peer will trigger another transaction.
+        _state.update { state ->
+            state.copy(novelSyncedDevices = emptySet(), conflicts = if (changed)
+                state.conflicts.filterNot { it.area == LanReviewArea.MANGA } else state.conflicts)
+        }
+        if (changed && ready.value && transport.supported) scope.launch(Dispatchers.IO) {
+            try {
+                transactions.withLock { if (sources == currentSources()) readMangaConflicts() }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) { fail(failure) }
+        }
         if (_state.value.active) transport.synchronize()
     }
 
@@ -318,14 +349,14 @@ internal class LanReadingSyncController(
 
     fun chooseConflict(conflict: LanReadingConflict, version: String) {
         val key = conflict.key
-        val selection = LanConflictSelection(key, version, conflict.versionIds, generation.value)
-        if (version !in selection.reviewed) return
+        val selection = LanConflictSelection(conflict.record, version, generation.value)
+        if (selection.reviewed.versions.none { it.id == version }) return
         // Reserve synchronously, before another key event or pointer up can submit the same review.
         while (true) {
             val before = _state.value
             if (before.resolvingKey != null) return
             val displayed = before.conflicts.firstOrNull { it.key == key }
-            if (displayed?.versionIds != selection.reviewed) {
+            if (displayed?.record != selection.reviewed) {
                 val message = if (displayed == null) "这条记录已移出待确认列表。" else "候选已更新，请重新选择。"
                 if (_state.compareAndSet(before, before.copy(conflictNotice = message))) return
                 continue
@@ -548,7 +579,7 @@ internal class LanReadingSyncController(
                 // each writer retry, including a third branch that arrived while waiting.
                 val record = ledger.records[selection.key]
                 selectionChanged = record == null || !record.allowed(ledger.books, sources) || !record.conflicting() ||
-                    record.versions.size != selection.reviewed.size || record.versions.any { it.id !in selection.reviewed }
+                    record != selection.reviewed
                 if (!selectionChanged) ledger = ledger.choose(selection.key, selection.version, wallTimeMillis())
             }
             val suspended = ledger.records.filterValues { it.conflicting() && !it.allowed(ledger.books, sources) }.keys
@@ -593,7 +624,7 @@ internal class LanReadingSyncController(
                 val winner = record.winner().id
                 val book = ledger.books.getValue(record.identity.mangaId)
                 val layouts = record.versions.mapNotNull { it.item?.panelLayout?.takeIf(String::isNotBlank) }.distinct().sorted()
-                LanReadingConflict(record.key, book.title,
+                LanReadingConflict(record, book.title,
                     kindName(record.identity.kind), record.versions.map { version ->
                         val layout = version.item?.panelLayout.orEmpty()
                         val layoutLabel = if (layouts.size > 1 && layout.isNotBlank())
@@ -605,9 +636,12 @@ internal class LanReadingSyncController(
                     })
             }.sortedBy { it.title }
         _state.update { state ->
-            if (anime && !state.animeEnabled) state else state.copy(conflicts = (state.conflicts.filterNot {
+            if (anime && !state.animeEnabled || novel && sources != currentNovelSources() ||
+                !anime && !novel && sources != currentSources()) state
+            else state.copy(conflicts = (state.conflicts.filterNot {
                 it.key.startsWith("NOVEL_") == novel && it.key.startsWith("ANIME_") == anime
-            } + conflicts).sortedBy { it.title })
+            } + conflicts).sortedWith(compareBy<LanReadingConflict> { it.title }.thenBy { it.area }
+                .thenBy { it.record.identity.workId }.thenByDescending { it.record.identity.kind.recent }.thenBy { it.key }))
         }
     }
 

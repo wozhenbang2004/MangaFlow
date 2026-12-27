@@ -6,8 +6,11 @@ import dev.mangaflow.novel.NovelDocument
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.ui.platform.showPlatformMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal fun interface NovelVoice {
     suspend fun speak(text: String, onStarted: () -> Unit)
@@ -39,21 +42,25 @@ internal class NovelVoiceUnavailable(val reason: String) : Exception(reason)
 
 private class NarrationRequest(val revision: Int, val block: Int, val offset: Int)
 
+// Both platform backends release native resources asynchronously on cancellation.
+// A speed change or a quick chapter switch must wait for that release.
+private val novelVoiceGate = Mutex()
+
 internal class NovelSpeech {
+    private var sessionJob: Job? = null
     private var request by mutableStateOf<NarrationRequest?>(null)
     private var position: NarrationRequest? = null
     var speed by mutableIntStateOf(0)
         private set
     val playing get() = request != null
     val rateLabel get() = when (speed) { 1 -> "1.25×"; 2 -> "1.5×"; -1 -> "0.8×"; else -> "1×" }
-    val action get() = if (playing) "暂停朗读" else "从当前段朗读"
+    val action get() = if (playing) "暂停朗读" else "从当前位置朗读"
     var highlighted by mutableIntStateOf(-1)
         private set
 
-    fun toggle(block: Int, revision: Int) {
+    fun toggle(block: Int, revision: Int, offset: Int) {
         if (playing) pause()
-        else request = position?.takeIf { it.block == block && it.revision == revision }
-            ?: NarrationRequest(revision, block, 0)
+        else request = NarrationRequest(revision, block, offset)
     }
 
     fun changeRate() {
@@ -66,13 +73,19 @@ internal class NovelSpeech {
 
     fun pause() {
         request = null
+        position = null
         highlighted = -1
+        // ON_PAUSE may be the final callback before composition is suspended.
+        // Release the voice without waiting for another frame.
+        sessionJob?.cancel()
+        sessionJob = null
     }
 
     @Composable
     fun Bind(context: PlatformContext, document: NovelDocument, available: Boolean, revision: Int,
-        onParagraph: (Int) -> Unit) {
-        val follow by rememberUpdatedState(onParagraph)
+        owns: (Int) -> Boolean, onSentence: (Int, Int) -> Unit) {
+        val follow by rememberUpdatedState(onSentence)
+        val owner by rememberUpdatedState(owns)
         val current = request ?: return
         LaunchedEffect(current, available, revision, speed) {
             if (request !== current) return@LaunchedEffect
@@ -80,28 +93,36 @@ internal class NovelSpeech {
                 pause()
                 return@LaunchedEffect
             }
+            fun checkOwner() {
+                if (request !== current || !owner(revision)) throw CancellationException()
+            }
+            val job = currentCoroutineContext()[Job]
+            sessionJob = job
             try {
-                withNovelVoice(context, speed, novelVoiceLanguage(document, current.block)) { voice ->
-                    for (index in current.block..document.blocks.lastIndex) {
-                        val text = (document.blocks[index] as? NovelBlock.Text)?.text ?: continue
-                        var start = if (index == current.block) current.offset else 0
-                        while (start < text.length) {
-                            currentCoroutineContext().ensureActive()
-                            if (request !== current) return@withNovelVoice
-                            val end = sentenceEnd(text, start)
-                            val line = text.substring(start, end).trim()
-                            if (line.isNotEmpty()) {
-                                voice.speak(line) {
-                                    if (request === current) {
-                                        position = NarrationRequest(revision, index, start)
-                                        if (highlighted != index) {
-                                            highlighted = index
-                                            follow(index)
-                                        }
+                novelVoiceGate.withLock {
+                    checkOwner()
+                    withNovelVoice(context, speed, novelVoiceLanguage(document, current.block)) { voice ->
+                        for (index in current.block..document.blocks.lastIndex) {
+                            val text = (document.blocks[index] as? NovelBlock.Text)?.text ?: continue
+                            var start = if (index == current.block) current.offset else 0
+                            while (start < text.length) {
+                                currentCoroutineContext().ensureActive()
+                                checkOwner()
+                                val end = sentenceEnd(text, start)
+                                val line = text.substring(start, end).trim()
+                                if (line.isNotEmpty()) {
+                                    val sentence = start
+                                    voice.speak(line) {
+                                        checkOwner()
+                                        position = NarrationRequest(revision, index, sentence)
+                                        highlighted = index
+                                        // Only the platform's acknowledgement advances progress. An
+                                        // interrupted sentence is replayed from this same point.
+                                        follow(index, sentence)
                                     }
                                 }
+                                start = end
                             }
-                            start = end
                         }
                     }
                 }
@@ -116,6 +137,7 @@ internal class NovelSpeech {
                 if (request === current) showPlatformMessage(context,
                     (failure as? NovelVoiceUnavailable)?.reason ?: "朗读中断，请检查系统语音包")
             } finally {
+                if (sessionJob === job) sessionJob = null
                 if (request === current) pause()
             }
         }

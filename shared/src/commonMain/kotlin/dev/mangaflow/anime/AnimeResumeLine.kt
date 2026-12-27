@@ -1,5 +1,6 @@
 package dev.mangaflow.anime
 
+import dev.mangaflow.anime.cloud.CLOUD_SOURCE
 import dev.mangaflow.anime.sources.animeContentIdentity
 import dev.mangaflow.anime.sources.animeHash
 
@@ -29,4 +30,15 @@ internal data class AnimeResumeOffer(
     val sessionGeneration: Long,
     val timelineGeneration: Long,
     val positionMs: Long,
+)
+
+/** LAN positions intentionally carry no playable URL, source line or local download identity. */
+internal val AnimeWatchProgress.isHandoff: Boolean
+    get() = assetId.isEmpty() && localDownloadId == null && subjectId.isNotBlank() &&
+        (sourceId.isEmpty() || sourceId == CLOUD_SOURCE)
+
+/** A remote write during an already open session must not move its playhead by itself. */
+internal data class AnimeHandoffOffer(
+    val subjectId: String, val episodeId: String, val assetId: String, val session: Long,
+    val version: Long, val positionMs: Long?,
 )

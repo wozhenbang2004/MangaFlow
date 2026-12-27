@@ -37,6 +37,7 @@ internal suspend fun writeGalSaveArchive(
     val (backup, source) = backups.payload(backupId)
     val manifest = JSONObject().put("format", SaveFormat).put("title", backup.sourceTitle ?: gameTitle)
         .put("createdAt", backup.createdAt).put("fileCount", backup.fileCount).put("preRestore", backup.preRestore)
+        .putSaveInfo(backup)
     if (cloudPairing != null) manifest.put("cloudPairing", cloudPairing)
     val job = currentCoroutineContext()
     val limit = GalSaveCopyLimit()
@@ -65,11 +66,11 @@ internal suspend fun writeGalSaveArchive(
                 zip.putNextEntry(ZipEntry("${SaveFiles}$name").apply { time = attrs.lastModifiedTime().toMillis() })
                 Files.newInputStream(file, NOFOLLOW_LINKS).use { input -> transferGalSaveArchiveBytes(input, zip, limit, job) }
                 zip.closeEntry()
-                limit.addFile()
+                limit.addFile(name)
                 return FileVisitResult.CONTINUE
             }
         })
-        check(limit.matches(backup)) { "备份中的文件数量或大小已变化，无法导出。" }
+        check(limit.matches(backup)) { "备份内容校验失败，无法导出。" }
         zip.putNextEntry(ZipEntry(SaveComplete))
         zip.closeEntry()
     }
@@ -78,6 +79,7 @@ internal suspend fun writeGalSaveArchive(
 internal suspend fun readGalSaveArchive(
     source: InputStream, backups: GalSaveSnapshots, expectedCloudPairing: String? = null,
     cloudVersionKey: String? = null,
+    beforePublish: () -> Unit = {},
 ): GalSaveBackup {
     val job = currentCoroutineContext()
     return ZipInputStream(source.buffered()).use { zip ->
@@ -90,8 +92,10 @@ internal suspend fun readGalSaveArchive(
         val createdAt = manifest.optLong("createdAt")
         val expectedFiles = manifest.optInt("fileCount", -1)
         val protection = manifest.optBoolean("preRestore")
+        val fingerprint = manifest.saveFingerprint()
         check(createdAt > 0 && expectedFiles in 0..20_000) { "备份时间或文件数量无效。" }
-        backups.create(protection, title, createdAt, cloudVersionKey) { destination ->
+        backups.create(protection, title, createdAt, cloudVersionKey, edition = manifest.saveEdition(),
+            beforePublish = beforePublish) { destination ->
             val limit = GalSaveCopyLimit()
             val names = hashSetOf<String>()
             while (true) {
@@ -119,11 +123,12 @@ internal suspend fun readGalSaveArchive(
                         transferGalSaveArchiveBytes(zip, output, limit, job)
                     }
                     if (entry.time >= 0) Files.setLastModifiedTime(target, FileTime.fromMillis(entry.time))
-                    limit.addFile()
+                    limit.addFile(rawName)
                 }
                 zip.closeEntry()
             }
             check(limit.files == expectedFiles) { "备份中的文件数量不符。" }
+            check(fingerprint == null || fingerprint == limit.fingerprint()) { "备份内容校验失败，未导入。" }
             limit
         }
     }
@@ -179,7 +184,7 @@ private fun transferGalSaveArchiveBytes(
         job.ensureActive()
         val count = input.read(buffer)
         if (count == -1) break
-        limit.addBytes(count.toLong())
+        limit.addBytes(buffer, count)
         output.write(buffer, 0, count)
     }
 }

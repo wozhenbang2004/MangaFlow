@@ -43,6 +43,7 @@ internal data class NovelCheckpoint(
     val chapter: NovelChapter,
     val blockIndex: Int,
     val updatedAt: Long,
+    val anchor: NovelTextAnchor? = null,
 )
 
 internal data class NovelDownload(
@@ -217,6 +218,9 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
+    // The review panel needs only the journal, never a full export of every chapter.
+    internal suspend fun lanReadingJournal(): String? = writer.withLock { lanLedger }
+
     internal suspend fun captureLanReading(sources: Set<String>): LanLibrarySnapshot = withContext(Dispatchers.IO) {
         awaitRestoreReady()
         writer.withLock { captureNovelReading(mutableState.value, lanRevision, lanLedger, sources) }
@@ -316,8 +320,12 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
-    suspend fun saveProgress(point: NovelCheckpoint) = change { before ->
+    suspend fun saveProgress(point: NovelCheckpoint, expected: NovelReadingBaseline) = change { before ->
         require(point.blockIndex >= 0)
+        // LAN projection, restore and deletion all take this lock. A delayed reading
+        // event must not overwrite a newly chosen branch, or resurrect a deletion.
+        val current = before.baseline(point.location)
+        if (!current.unchanged(expected)) throw NovelPositionChanged(current)
         before.checkLocalWrite(point.book, point.chapter)
         val chapters = listOf(point) + before.chapterProgress.filterNot {
             it.book.key == point.book.key && it.volumeId == point.volumeId && it.chapter.id == point.chapter.id
@@ -574,18 +582,20 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
+    private fun checkpointRow(point: NovelCheckpoint, portable: Boolean): JSONObject =
+        chapterRow(point.book, point.volumeId, point.chapter, portable)
+            .put("block", point.blockIndex).put("at", point.updatedAt).apply {
+                if (!portable && point.anchor != null) put("textAnchor", point.anchor.encode())
+            }
+
     private fun encodeReading(next: NovelLibraryState, portable: Boolean = false): JSONObject =
         JSONObject().put("format", FORMAT)
             .put("saved", JSONArray(next.saved.map { encodeBook(it, portable) }))
             .put("following", JSONArray(next.following.map {
                 JSONObject().put("source", it.sourceId).put("id", it.id)
             }))
-            .put("progress", JSONArray(next.chapterProgress.map {
-                chapterRow(it.book, it.volumeId, it.chapter, portable).put("block", it.blockIndex).put("at", it.updatedAt)
-            }))
-            .put("recent", JSONArray(next.progress.map {
-                chapterRow(it.book, it.volumeId, it.chapter, portable).put("block", it.blockIndex).put("at", it.updatedAt)
-            }))
+            .put("progress", JSONArray(next.chapterProgress.map { checkpointRow(it, portable) }))
+            .put("recent", JSONArray(next.progress.map { checkpointRow(it, portable) }))
             .put("bookmarks", JSONArray(next.bookmarks.map {
                 chapterRow(it.book, it.volumeId, it.chapter, portable).put("block", it.blockIndex).put("at", it.savedAt)
             }))
@@ -598,7 +608,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             .filterTo(mutableSetOf()) { it in savedKeys }
         fun checkpoint(it: JSONObject): NovelCheckpoint =
             NovelCheckpoint(decodeBook(it.getJSONObject("book"), portable), it.getString("volume"),
-                decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"))
+                decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"),
+                if (portable) null else NovelTextAnchor.decode(it.optJSONObject("textAnchor")))
         val progress = rows(document, "progress").map(::checkpoint)
             .sortedByDescending(NovelCheckpoint::updatedAt).distinctBy { it.location }
         // The v1 document derived the recent chapter from each chapter's history. A selected

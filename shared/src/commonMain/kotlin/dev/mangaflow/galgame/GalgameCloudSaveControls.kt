@@ -43,6 +43,7 @@ internal fun GalCloudSaveControls(
     game: GalGame,
     library: GalGameLibrary,
     enabled: Boolean,
+    allowUpload: Boolean,
     refreshLocal: suspend () -> Unit,
     backups: List<GalSaveBackup>,
     canImport: Boolean,
@@ -58,6 +59,7 @@ internal fun GalCloudSaveControls(
     val context = LocalMangaContext.current
     val webdav = remember(context) { WebDavBackupStore.get(context) }
     val config by webdav.config.collectAsState()
+    val destination = config
     if (!config.configured) {
         Text("在设置的 WebDAV 备份中配置服务器后，即可在安卓和 Windows 间传输存档。",
             style = MaterialTheme.typography.bodySmall)
@@ -118,7 +120,7 @@ internal fun GalCloudSaveControls(
         storedCode = value
     }
 
-    fun runCloud(label: String, operation: suspend () -> String) {
+    fun runCloud(label: String, writing: Boolean = false, operation: suspend () -> String) {
         if (!loaded || !enabled || busy != null) return
         busy = label
         status = ""
@@ -127,7 +129,8 @@ internal fun GalCloudSaveControls(
             try {
                 status = operation()
             } catch (cancelled: CancellationException) {
-                status = "已取消当前操作。"
+                status = if (writing) "已停止等待。请先刷新本机和云端列表，核对是否已写入。" else "已取消当前操作。"
+                if (writing) scope.launch { refreshLocal() }
                 throw cancelled
             } catch (error: Exception) {
                 failed = true
@@ -149,13 +152,12 @@ internal fun GalCloudSaveControls(
     if (game.saveFolderUri == null) Text("上传或恢复前，请先选择专用存档目录。", style = MaterialTheme.typography.bodySmall)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         MotionButton(onClick = {
-            runCloud("正在打包并上传当前存档…") {
+            runCloud("正在打包并上传当前存档…", writing = true) {
                 // Keep the first used namespace addressable after metadata changes.
                 if (storedCode == null) savePairing(pairing)
                 try {
-                    library.withSaveOperation(game.id) { current ->
-                        val backup = createGalSaveBackup(context, current)
-                        uploadGalCloudSave(context, current, backup.id, pairing)
+                    library.withSaveOperation(game) { current ->
+                        uploadGalCloudSave(context, current, destination, pairing)
                     }
                     listing = null
                     "已上传新的云端版本。"
@@ -163,7 +165,7 @@ internal fun GalCloudSaveControls(
                     refreshLocal()
                 }
             }
-        }, enabled = canAct && game.saveFolderUri != null) { Text("上传当前存档") }
+        }, enabled = canAct && allowUpload && game.saveFolderUri != null) { Text("上传当前存档") }
         MotionTextButton(onClick = {
             runCloud("正在读取云端版本…") {
                 val result = listGalCloudSaves(context, pairing)
@@ -248,9 +250,9 @@ internal fun GalCloudSaveControls(
                 if (!canImport) return
                 val confirmed = if (confirmCopy) imported?.id else null
                 confirmCopy = false
-                runCloud("正在下载并校验云存档…") {
+                runCloud("正在下载并校验云存档…", writing = true) {
                     var reused = false
-                    val item = library.withSaveOperation(game.id) { entry ->
+                    val item = library.withSaveOperation(game) { entry ->
                         // Recheck under the same lock as publishing the snapshot. This also
                         // handles cancellation after the atomic move but before UI refresh.
                         val existing = readGalSaveBackups(context, game.id).backups
@@ -262,7 +264,7 @@ internal fun GalCloudSaveControls(
                     }
                     refreshLocal()
                     val result = if (reused) "本机已有这份备份。" else "已导入本机。"
-                    result + if (showLocalBackup(item.id)) "确认版本后可选择「恢复」。" else "请刷新本机备份查看。"
+                    result + if (showLocalBackup(item.id)) "选择「比较与恢复」可核对版本。" else "请刷新本机备份查看。"
                 }
             }
             Column(Modifier.fillMaxWidth()) {

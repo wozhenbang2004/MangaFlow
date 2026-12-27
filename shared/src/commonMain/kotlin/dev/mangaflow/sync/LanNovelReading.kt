@@ -5,6 +5,8 @@ import dev.mangaflow.novel.NovelBookmark
 import dev.mangaflow.novel.NovelChapter
 import dev.mangaflow.novel.NovelCheckpoint
 import dev.mangaflow.novel.NovelLibraryState
+import dev.mangaflow.novel.NovelReadingLocation
+import dev.mangaflow.novel.location
 
 internal val supportedNovelLanSources = setOf(
     "copy", "lightnovel", "wenku8", "linovel", "sfacg", "esjzone", "bilinovel", "novelia",
@@ -96,15 +98,39 @@ internal fun projectNovelReading(
         update?.novelFollowed ?: (item.key in state.following)
     }.mapTo(mutableSetOf()) { it.key }
 
+    // The wire only has a shortened title and no local access flags. A sync must
+    // not turn a locked entry into an unlocked one or discard a local text anchor.
+    val heldChapters by lazy {
+        buildMap<NovelReadingLocation, NovelChapter> {
+            fun retain(location: NovelReadingLocation, chapter: NovelChapter) {
+                if (location !in this || chapter.locked) put(location, chapter)
+            }
+            state.progress.forEach { retain(it.location, it.chapter) }
+            state.chapterProgress.forEach { retain(it.location, it.chapter) }
+            state.bookmarks.forEach { retain(it.location, it.chapter) }
+            state.downloads.forEach { retain(it.location, it.chapter) }
+        }
+    }
+    fun chapter(value: LanReadingItem, position: LanNovelPosition): NovelChapter {
+        val prior = heldChapters[NovelReadingLocation(book(value.workId).key, position.volume, value.chapterId)]
+        val title = prior?.title?.takeIf { it.take(160) == value.chapterTitle } ?: value.chapterTitle
+        return NovelChapter(value.chapterId, title, position.locator, locked = prior?.locked == true)
+    }
     fun checkpoint(value: LanReadingItem): NovelCheckpoint {
         val position = requireNotNull(value.novelPosition)
-        return NovelCheckpoint(book(value.workId), position.volume,
-            NovelChapter(value.chapterId, value.chapterTitle, position.locator), position.block, value.at)
+        return NovelCheckpoint(book(value.workId), position.volume, chapter(value, position), position.block, value.at)
     }
 
-    val progress = (state.progress.filterNot {
-        key(LanReadingKind.NOVEL_RECENT, it.book, it.chapter, it.blockIndex) in managed
-    } + next.values.filter { it.kind == LanReadingKind.NOVEL_RECENT }.map(::checkpoint)).sortedByDescending { it.updatedAt }
+    val recent = next.values.filter { it.kind == LanReadingKind.NOVEL_RECENT }.associateBy { it.key }.toMutableMap()
+    val progress = (state.progress.mapNotNull { point ->
+        val id = key(LanReadingKind.NOVEL_RECENT, point.book, point.chapter, point.blockIndex)
+        val value = recent.remove(id) ?: return@mapNotNull point.takeUnless { id in managed }
+        when {
+            !value.sameContent(previous.items[id]) -> checkpoint(value)
+            value.at != point.updatedAt -> point.copy(updatedAt = value.at)
+            else -> point
+        }
+    } + recent.values.map(::checkpoint)).sortedByDescending { it.updatedAt }
 
     // A peer may name a different volume for the same legacy chapter key.
     // Update only the incoming volume. A deletion can retire only the volume
@@ -125,8 +151,7 @@ internal fun projectNovelReading(
 
     val bookmarks = (changes(LanReadingKind.NOVEL_BOOKMARK).map { value ->
         val position = requireNotNull(value.novelPosition)
-        NovelBookmark(book(value.workId), position.volume,
-            NovelChapter(value.chapterId, value.chapterTitle, position.locator), position.block, value.at)
+        NovelBookmark(book(value.workId), position.volume, chapter(value, position), position.block, value.at)
     } + state.bookmarks.filterNot {
         replaced(key(LanReadingKind.NOVEL_BOOKMARK, it.book, it.chapter, it.blockIndex), it.volumeId)
     }).sortedByDescending { it.savedAt }

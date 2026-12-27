@@ -271,6 +271,8 @@ data class AnimePlaybackChoice(
     val option: AnimeEpisodeOption,
     val previousPositionMs: Long,
     val previousSourceId: String,
+    val handoff: Boolean = false,
+    val previousDurationMs: Long = 0L,
 )
 
 data class AnimePlaybackTarget(

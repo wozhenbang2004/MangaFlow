@@ -3,6 +3,7 @@ package dev.mangaflow.galgame
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.secureRandomBytes
 import dev.mangaflow.platform.sha256
+import dev.mangaflow.storage.WebDavBackupConfig
 
 internal data class GalCloudSaveVersion(
     val name: String, val uploadedAt: Long, val size: Long?, val localKey: String,
@@ -24,6 +25,9 @@ internal fun galCloudFailure(error: Exception): String {
         "该存档目录还没有文件。" -> "存档目录为空，请先在游戏中保存并退出。"
         "存档目录超过 2 GB，请选择更具体的目录。" -> "存档超过 2 GB，请选择更具体的目录。"
         "无法保存配对码，请检查本机存储空间。" -> "配对保存失败，请检查本机存储空间。"
+        "游戏版本或存档目录已变化，请重新确认恢复位置。" -> "版本或存档目录已变化，请重新打开作品。"
+        "备份内容校验失败，未导入。", "备份内容校验失败，无法导出。" -> "存档校验未通过，已停止传输。"
+        "另一个版本正在使用相同或嵌套的存档目录。请等它退出并完成存档。" -> "其他版本正在使用此存档目录，请等它退出并完成存档。"
         else -> "云存档操作失败，请检查 WebDAV 配置、存档目录权限及本机剩余空间后重试。"
     }
 }
@@ -47,7 +51,7 @@ internal fun ByteArray.galCloudHex(): String = joinToString("") { it.toUByte().t
 internal expect suspend fun listGalCloudSaves(context: PlatformContext, pairing: String): GalCloudSaveListing
 
 internal expect suspend fun uploadGalCloudSave(
-    context: PlatformContext, game: GalGame, backupId: String, pairing: String,
+    context: PlatformContext, game: GalGame, destination: WebDavBackupConfig, pairing: String,
 )
 
 internal expect suspend fun importGalCloudSave(

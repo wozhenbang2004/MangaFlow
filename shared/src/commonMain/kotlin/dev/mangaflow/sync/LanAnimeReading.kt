@@ -188,6 +188,11 @@ internal fun projectAnimeReading(
     val positions = state.progress.toMutableMap()
     val mappings = state.confirmedCloudMappings.toMutableMap()
     val cleared = state.clearedHistoryAt.toMutableMap()
+    val handoffs = state.handoffVersions.toMutableMap()
+    fun invalidate(subject: String, episode: String) {
+        val key = subject to episode
+        handoffs[key] = (handoffs[key] ?: 0L) + 1L
+    }
     var preference = state.cloudPreference
     var undo = state.undo
     val modified = changed.groupBy { (next[it] ?: previous.items.getValue(it)).workId }
@@ -203,6 +208,8 @@ internal fun projectAnimeReading(
         var followed = entry.followed
         var status = entry.status
         var recent = entry.resume?.episodeId
+        var recentTime: Long? = null
+        val removedEpisodes = mutableSetOf<String>()
         var updated = entry.updatedAt
         val watched = entry.completedEpisodeIds.toMutableSet()
         val confirmed = mappings[id].orEmpty().toMutableMap()
@@ -218,16 +225,30 @@ internal fun projectAnimeReading(
                     status = value?.status ?: AnimeWatchStatus.WATCHING
                 }
                 LanReadingKind.ANIME_WATCHED -> if (incoming == null) watched.remove(episode) else watched.add(episode)
-                LanReadingKind.ANIME_RECENT -> recent = incoming?.chapterId
+                LanReadingKind.ANIME_RECENT -> {
+                    recent = incoming?.chapterId
+                    recentTime = incoming?.at
+                }
                 LanReadingKind.ANIME_POSITION -> {
                     val old = positions[episode]
                     require(old == null || old.subjectId == id) { "两部番的剧集身份冲突，请核对来源。" }
+                    // A translated title alone is not a new playhead. Retain this device's
+                    // verified stream or offline file, without sending that identity to a peer.
+                    if (old != null && incoming != null && incoming.animeValue == previous.items[key]?.animeValue) {
+                        positions[episode] = old.copy(episodeTitle = incoming.chapterTitle)
+                        continue
+                    }
+                    invalidate(id, episode)
                     if (incoming == null) {
+                        removedEpisodes += episode
                         positions.remove(episode)
                     } else {
                         val data = incoming.animeValue as LanAnimeValue.Position
                         val timestamp = incoming.at
-                        if (timestamp <= (cleared[id] ?: -1L)) cleared.remove(id)
+                        if (timestamp <= (cleared[id] ?: -1L)) {
+                            cleared.remove(id)
+                            invalidate(id, "")
+                        }
                         positions[episode] = AnimeWatchProgress(episodeId = episode, assetId = "",
                             sourceId = if (data.cloud) CLOUD_SOURCE else "", positionMs = data.position,
                             durationMs = data.duration, updatedAt = timestamp, completed = data.completed,
@@ -241,11 +262,20 @@ internal fun projectAnimeReading(
             }
         }
         if (confirmed.isEmpty()) mappings.remove(id) else mappings[id] = confirmed
-        val resume = recent?.let { episode ->
+        val linked = recent?.let { episode ->
             positions[episode]?.also { require(it.subjectId == id || it.subjectId.isBlank() && entry.resume?.episodeId == episode) {
                 "续播位置与番剧不符。"
-            } } ?: entry.resume?.takeIf { it.episodeId == episode && episode !in state.progress }
+            } } ?: entry.resume?.takeIf { it.episodeId == episode && episode !in state.progress &&
+                episode !in removedEpisodes }
         }
+        // POSITION ignores a timestamp-only change. RECENT owns ordering, so a stationary pause
+        // on another device must not be published back as a new local edit on the next exchange.
+        val stamp = recentTime
+        val resume = if (linked != null && stamp != null && stamp > linked.updatedAt) {
+            linked.copy(updatedAt = stamp).also { if (it.episodeId in positions) positions[it.episodeId] = it }
+        } else linked
+        if (resume?.episodeId != entry.resume?.episodeId || resume?.updatedAt != entry.resume?.updatedAt)
+            invalidate(id, "")
         val semanticChange = followed != entry.followed || status != entry.status || watched != entry.completedEpisodeIds
         if (semanticChange && undo?.subjectId == id) undo = null
         val initialCatalog = if (entry.catalogDetail == null && confirmed.isNotEmpty() &&
@@ -254,7 +284,14 @@ internal fun projectAnimeReading(
             catalogDetail = initialCatalog, updatedAt = updated, revision = if (semanticChange) entry.revision + 1L else entry.revision)
     }
     return state.copy(entries = entries, progress = positions, cloudPreference = preference, undo = undo,
-        clearedHistoryAt = cleared, confirmedCloudMappings = mappings)
+        clearedHistoryAt = cleared, confirmedCloudMappings = mappings, handoffVersions = handoffs)
+}
+
+private fun animeClock(milliseconds: Long): String {
+    val total = milliseconds / 1_000L
+    val minutes = total / 60L
+    val hours = if (minutes >= 60L) "${minutes / 60L}:" else ""
+    return hours + (minutes % 60L).toString().padStart(2, '0') + ":" + (total % 60L).toString().padStart(2, '0')
 }
 
 internal fun animePositionName(value: LanReadingItem): String {
@@ -267,8 +304,16 @@ internal fun animePositionName(value: LanReadingItem): String {
             AnimeWatchStatus.ON_HOLD -> "搁置"
             AnimeWatchStatus.DROPPED -> "弃番"
         }
-        is LanAnimeValue.Position -> "$title · ${data.position / 60000} 分 ${data.position / 1000 % 60} 秒" +
-            if (data.completed) " · 已看完" else ""
+        is LanAnimeValue.Position -> {
+            val episode = data.number?.takeIf { it > 0.0 && data.kind == AnimeEpisodeKind.MAIN }?.let { number ->
+                val printed = if (number % 1.0 == 0.0) number.toLong().toString() else number.toString()
+                "第 $printed 集"
+            }
+            val label = value.chapterTitle.ifBlank { episode ?: title }
+            val duration = if (data.duration > 0L) " / " + animeClock(data.duration) else ""
+            listOfNotNull(label, animeClock(data.position) + duration, "已看完".takeIf { data.completed },
+                "网盘".takeIf { data.cloud }).joinToString(" · ")
+        }
         is LanAnimeValue.Mapping -> "$title · 文件 ${data.digest.take(8)}"
         is LanAnimeValue.Preference -> listOf(data.settings.release, data.settings.codec, data.settings.subtitle,
             if (data.settings.fast) "快速播放" else "画质优先").filter(String::isNotBlank).joinToString(" · ")

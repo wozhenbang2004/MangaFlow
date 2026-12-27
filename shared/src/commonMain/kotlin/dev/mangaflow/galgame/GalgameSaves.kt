@@ -7,7 +7,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.sha256
 import dev.mangaflow.platform.wallTimeMillis
+import io.ktor.http.decodeURLPart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -51,7 +53,51 @@ internal data class GalSaveBackup(
     val addedAt: Long = createdAt,
     // Local receipt only. Never carry this into ZIP exports or accept it from their manifests.
     val cloudVersionKey: String? = null,
+    val payloadSha256: String? = null,
+    val edition: GalSaveEdition? = null,
+    // Like the cloud receipt, this binding stays in the local version record only.
+    val localBinding: String? = null,
 )
+
+/** A portable hint for comparing saves, never a launch instruction or proof of compatibility.
+ * Exclude executable paths, account data, package signatures and local game ids. */
+internal data class GalSaveEdition(
+    val engine: GalEngine, val runner: GalRunner, val androidVersion: Long?,
+) {
+    val label: String get() = listOfNotNull(
+        engine.takeUnless { it == GalEngine.UNKNOWN }?.title,
+        runner.takeUnless { it == GalRunner.AUTO }?.title,
+        androidVersion?.let { "版本号 $it" },
+    ).joinToString(" · ").ifBlank { "未记录版本" }
+
+    fun differsFrom(local: GalSaveEdition): Boolean =
+        engine != GalEngine.UNKNOWN && local.engine != GalEngine.UNKNOWN && engine != local.engine ||
+            runner != GalRunner.AUTO && local.runner != GalRunner.AUTO && runner != local.runner ||
+            androidVersion != null && local.androidVersion != null && androidVersion != local.androidVersion
+}
+
+internal fun GalGame.saveEdition() = GalSaveEdition(engine, resolveGalRunner(this), androidVersionCode?.takeIf { it > 0 })
+
+/** The library id survives relocation and changing an EXE. Detect those edits even when two
+ * editions share a title and engine. Never put this device-specific value into an archive. */
+internal fun GalGame.saveBinding(): String = sha256(listOf(
+    id, addedAt.toString(), folderUri, executable, androidPackageName, androidSigningKey,
+    androidVersionCode?.toString(), pspDocumentUri, saveFolderUri,
+).joinToString("") { value -> if (value == null) "-1:" else "${value.length}:$value" }.encodeToByteArray()).galCloudHex()
+
+/** Comparison only. Two editions can point to the same tree, or one can contain the other. */
+internal fun GalGame.sharesSaveTree(other: GalGame): Boolean {
+    fun key(value: String): String {
+        if (!value.startsWith("content://")) return value.galFolderKey()
+        return runCatching { value.substringBefore("/document/").decodeURLPart() }.getOrDefault(value)
+            .trimEnd('/').lowercase()
+    }
+    val root = saveFolderUri ?: return false
+    val peer = other.saveFolderUri ?: return false
+    val a = key(root)
+    val b = key(peer)
+    return a == b || a.startsWith("$b/") || b.startsWith("$a/")
+}
 
 internal data class GalSaveInventory(val backups: List<GalSaveBackup>, val unreadable: Int)
 
@@ -68,6 +114,7 @@ internal expect fun rememberGalBackupExportPicker(onResult: (String?) -> Unit): 
 internal expect fun rememberGalBackupImportPicker(onResult: (String?) -> Unit): GalBackupExportLauncher
 
 internal expect suspend fun prepareGalSaveFolder(context: PlatformContext, game: GalGame, uri: String): String
+internal expect suspend fun galSaveRecoveryWarning(context: PlatformContext, game: GalGame): String?
 internal expect suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): GalSaveInventory
 internal expect suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup
 internal expect suspend fun restoreGalSaveBackup(context: PlatformContext, game: GalGame, confirmed: GalSaveBackup): GalSaveBackup

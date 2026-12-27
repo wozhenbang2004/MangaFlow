@@ -1,0 +1,181 @@
+package dev.mangaflow.reader
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.mangaflow.novel.NovelSaveIssue
+import dev.mangaflow.novel.novelParagraphPosition
+import dev.mangaflow.novel.paragraphPosition
+import dev.mangaflow.ui.ReviewComparison
+import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionTextButton
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.roundToInt
+
+private data class NovelCursorValue(val block: Int, val offset: Int)
+private class NovelReveal(val point: NovelCursorValue, val revision: Int, val follow: Boolean)
+
+/** The paragraph being read can differ from the first lazy item, e.g. at the chapter end.
+ * Only actual reading input and started utterances move the logical cursor. */
+internal class NovelReadingCursor(block: Int, offset: Int) {
+    private var point by mutableStateOf(NovelCursorValue(block, offset))
+    private var reveal by mutableStateOf(if (offset > 0) NovelReveal(point, 0, false) else null)
+    private var moved by mutableStateOf(false)
+    private var reported: NovelCursorValue? = null
+    private val layouts = mutableStateMapOf<Int, TextLayoutResult>()
+    var headingHeight by mutableIntStateOf(0)
+    val block get() = point.block
+    val offset get() = point.offset
+
+    fun measured(index: Int, layout: TextLayoutResult) { layouts[index] = layout }
+    fun forget(index: Int) { layouts.remove(index) }
+
+    fun move(index: Int, offset: Int = 0) {
+        val next = NovelCursorValue(index, offset)
+        reveal = null
+        if (next != point) {
+            moved = true
+            point = next
+        }
+    }
+
+    fun viewport(list: LazyListState, index: Int) {
+        val layout = layouts[index]
+        val y = list.firstVisibleItemScrollOffset - if (index == 0) headingHeight else 0
+        val start = if (y <= 0 || layout == null || layout.lineCount <= 1) 0
+            else layout.getLineStart(layout.getLineForVerticalPosition(y.toFloat()))
+        move(index, start)
+    }
+
+    fun align(revision: Int, follow: Boolean = false) {
+        if (offset > 0) reveal = NovelReveal(point, revision, follow)
+    }
+
+    fun report(send: (Int, Int, NovelSaveIssue?) -> Boolean, confirm: Boolean = false, retry: NovelSaveIssue? = null) {
+        if (retry == null && (!moved && !confirm || point == reported)) return
+        if (send(block, offset, retry)) reported = point
+    }
+
+    @Composable
+    fun Observe(
+        list: LazyListState, revision: () -> Int, eligible: Boolean, allowEntrySave: Boolean,
+        onPosition: (Int, Int, NovelSaveIssue?) -> Boolean, onPause: () -> Unit,
+    ) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        val sender by rememberUpdatedState(onPosition)
+        val pause by rememberUpdatedState(onPause)
+        DisposableEffect(lifecycle, list) {
+            val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) pause() }
+            lifecycle.addObserver(observer)
+            onDispose {
+                lifecycle.removeObserver(observer)
+                pause()
+            }
+        }
+        LaunchedEffect(list, eligible) {
+            if (!eligible) return@LaunchedEffect
+            snapshotFlow {
+                point.takeIf { list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.isScrollInProgress &&
+                    (moved || allowEntrySave) }
+            }.collectLatest { observed ->
+                if (observed == null) return@collectLatest
+                val initial = !moved
+                // Match manga's foreground confirmation window. Exiting a preview
+                // or receiving a chapter while backgrounded is not reading.
+                delay(if (initial) 3_000L else 160L)
+                if (observed == point && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                    report(sender, confirm = initial)
+            }
+        }
+        val pending = reveal
+        LaunchedEffect(pending) {
+            val request = pending ?: return@LaunchedEffect
+            try {
+                if (request.revision != revision()) return@LaunchedEffect
+                val index = request.point.block
+                // Wait only for this text's own layout. Never retain offscreen paragraphs.
+                val layout = withTimeoutOrNull(1_500L) {
+                    snapshotFlow { layouts[index] }.filterNotNull().first()
+                } ?: return@LaunchedEffect
+                withFrameNanos { }
+                if (reveal !== request || request.revision != revision() || list.isScrollInProgress) return@LaunchedEffect
+                val current = layouts[index] ?: layout
+                val line = current.getLineForOffset(request.point.offset)
+                val dy = current.getLineTop(line).roundToInt() + if (index == 0) headingHeight else 0
+                if (request.follow) {
+                    val view = list.layoutInfo
+                    val item = view.visibleItemsInfo.firstOrNull { it.index == index }
+                    val height = (current.getLineBottom(line) - current.getLineTop(line)).roundToInt()
+                    if (item != null && item.offset + dy >= 0 &&
+                        item.offset + dy + height <= view.viewportEndOffset - view.afterContentPadding) return@LaunchedEffect
+                }
+                list.scrollToItem(index, dy)
+            } finally {
+                if (reveal === request) reveal = null
+            }
+        }
+    }
+}
+
+@Composable
+internal fun NovelSavePanel(
+    issue: NovelSaveIssue?, chapter: String, block: Int, offset: Int, length: Int, onRetry: (NovelSaveIssue) -> Unit,
+    onDirectory: () -> Unit, onClose: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val changed = issue?.changed
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(issue?.message ?: "阅读进度已保存", Modifier.semantics { heading() },
+            style = MaterialTheme.typography.titleMedium)
+        if (issue != null) key(issue, block, offset) {
+            val label = novelParagraphPosition(block, offset, length)
+            if (changed != null) {
+                val recent = changed.recent
+                val saved = changed.chapter
+                ReviewComparison(left = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("已保存", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+                        Text(recent?.let { it.chapter.title + " · " + it.paragraphPosition() } ?: "暂无续读记录",
+                            style = MaterialTheme.typography.bodyMedium)
+                        if (saved != recent) Text("本章 · " + (saved?.paragraphPosition() ?: "无记录"),
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    }
+                }, right = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("本次阅读", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+                        Text("$chapter · $label", style = MaterialTheme.typography.bodyMedium)
+                    }
+                })
+                Text("自动保存已暂停。保存当前页面会更新最近阅读与本章进度。返回目录可保留现有记录。",
+                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text("$chapter · $label", style = MaterialTheme.typography.bodyMedium)
+                Text("自动保存已暂停，请检查设备存储空间后重试。", color = colors.onSurfaceVariant)
+            }
+            MotionButton(onClick = { onRetry(issue) }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (changed != null) "保存当前页面" else "重试保存")
+            }
+            if (changed != null) MotionTextButton(onClick = onDirectory, modifier = Modifier.fillMaxWidth()) {
+                Text("保留现有记录，返回目录")
+            }
+        }
+        MotionTextButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
+    }
+}

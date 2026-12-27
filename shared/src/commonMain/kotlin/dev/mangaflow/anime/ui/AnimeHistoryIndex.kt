@@ -10,6 +10,8 @@ import dev.mangaflow.anime.AnimeController
 import dev.mangaflow.anime.AnimeLibraryEntry
 import dev.mangaflow.anime.AnimeScreenState
 import dev.mangaflow.anime.AnimeWatchProgress
+import dev.mangaflow.anime.isHandoff
+import dev.mangaflow.anime.cloud.CLOUD_SOURCE
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.ui.platform.localToday
 import dev.mangaflow.ui.platform.minusDays
@@ -115,6 +117,7 @@ internal data class AnimeHistoryQueue(
     fun generation(id: String, row: AnimeWatchProgress) = file(id, row)?.generation
 
     fun source(id: String, row: AnimeWatchProgress, state: AnimeScreenState): String {
+        if (row.isHandoff) return if (row.sourceId == CLOUD_SOURCE) "跨端接力 · 网盘" else "跨端接力"
         val file = file(id, row)
         val name = file?.name?.takeIf { it.isNotBlank() } ?: animeSourceName(row.sourceId, state)
         if (row.localDownloadId == null) return name

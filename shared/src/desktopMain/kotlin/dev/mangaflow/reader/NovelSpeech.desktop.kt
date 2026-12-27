@@ -8,6 +8,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 
 // One SAPI session per playback. The program is constant, book text is only ever UTF-8 data
 // through stdin. Never put titles, chapters or a file containing private text on the command line.
@@ -71,6 +72,14 @@ internal actual suspend fun withNovelVoice(context: PlatformContext, speed: Int,
             exchange(null, "done", 150_000L)
         })
     } finally {
-        withContext(NonCancellable + Dispatchers.IO) { process?.destroyForcibly() }
+        withContext(NonCancellable + Dispatchers.IO) {
+            process?.let { child ->
+                runCatching { child.destroyForcibly() }
+                runCatching { child.outputStream.close() }
+                runCatching { child.inputStream.close() }
+                runCatching { child.errorStream.close() }
+                runCatching { child.waitFor(2L, TimeUnit.SECONDS) }
+            }
+        }
     }
 }

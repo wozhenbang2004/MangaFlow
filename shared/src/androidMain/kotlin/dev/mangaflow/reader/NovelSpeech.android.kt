@@ -13,6 +13,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal actual suspend fun withNovelVoice(context: PlatformContext, speed: Int, language: String, session: suspend (NovelVoice) -> Unit) {
     val app = context.applicationContext
@@ -21,17 +22,22 @@ internal actual suspend fun withNovelVoice(context: PlatformContext, speed: Int,
     val attributes = AudioAttributes.Builder().setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .setUsage(AudioAttributes.USAGE_MEDIA).build()
     val initialized = CompletableDeferred<Int>()
-    val events = Channel<Pair<String?, Boolean?>>(Channel.UNLIMITED)
-    val tts = TextToSpeech(app) { initialized.complete(it) }
+    val events = Channel<Pair<String?, Boolean?>>(capacity = 16)
+    val interrupted = AtomicBoolean(false)
+    fun checkFocus() {
+        if (interrupted.get()) throw NovelVoiceUnavailable("音频已被占用，朗读已暂停")
+    }
     val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(attributes).setWillPauseWhenDucked(true)
         .setOnAudioFocusChangeListener { change ->
-            if (change < 0) {
+            if (change < 0 && interrupted.compareAndSet(false, true)) {
+                // Wake the suspended reader. Never call the TTS binder on the focus callback
+                // thread, or let a queued completion start another sentence after a loss.
                 events.close(NovelVoiceUnavailable("音频已被占用，朗读已暂停"))
-                tts.stop()
             }
         }.build()
     var acquired = false
+    val tts = TextToSpeech(app) { initialized.complete(it) }
     try {
         if (withTimeoutOrNull(12_000L) { initialized.await() } != TextToSpeech.SUCCESS)
             throw NovelVoiceUnavailable("无法启动朗读，请检查系统文字转语音服务")
@@ -43,37 +49,48 @@ internal actual suspend fun withNovelVoice(context: PlatformContext, speed: Int,
             }
             if (preferred == null || tts.setVoice(preferred) != TextToSpeech.SUCCESS)
                 throw NovelVoiceUnavailable("请先在系统文字转语音设置中安装离线语音包")
-            tts.setAudioAttributes(attributes)
-            tts.setSpeechRate(when (speed) { -1 -> .8f; 1 -> 1.25f; 2 -> 1.5f; else -> 1f })
+            check(tts.setAudioAttributes(attributes) == TextToSpeech.SUCCESS)
+            check(tts.setSpeechRate(when (speed) { -1 -> .8f; 1 -> 1.25f; 2 -> 1.5f; else -> 1f }) == TextToSpeech.SUCCESS)
+        }
+        fun emit(id: String?, value: Boolean?) {
+            if (!interrupted.get() && events.trySend(id to value).isFailure)
+                events.close(NovelVoiceUnavailable("系统语音响应异常，朗读已暂停"))
         }
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) { events.trySend(utteranceId to null) }
-            override fun onDone(utteranceId: String?) { events.trySend(utteranceId to true) }
+            override fun onStart(utteranceId: String?) { emit(utteranceId, null) }
+            override fun onDone(utteranceId: String?) { emit(utteranceId, true) }
             @Deprecated("Required by UtteranceProgressListener")
-            override fun onError(utteranceId: String?) { events.trySend(utteranceId to false) }
-            override fun onStop(utteranceId: String?, interrupted: Boolean) { events.trySend(utteranceId to false) }
+            override fun onError(utteranceId: String?) { emit(utteranceId, false) }
+            override fun onStop(utteranceId: String?, interrupted: Boolean) { emit(utteranceId, false) }
         })
         acquired = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         if (!acquired) throw NovelVoiceUnavailable("音频正被占用，请稍后再试")
         var sequence = 0
         session(NovelVoice { line, onStarted ->
             val id = (++sequence).toString()
-            withContext(Dispatchers.IO) { check(tts.speak(line, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.SUCCESS) }
+            withContext(Dispatchers.IO) {
+                checkFocus()
+                check(tts.speak(line, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.SUCCESS)
+            }
             val ok = withTimeoutOrNull(150_000L) {
                 var response = events.receive()
                 while (response.first != id || response.second == null) {
+                    checkFocus()
                     if (response.first == id) onStarted()
                     response = events.receive()
                 }
+                checkFocus()
                 response.second
             }
             check(ok == true)
         })
     } finally {
-        if (acquired) audio.abandonAudioFocusRequest(focus)
-        events.close()
+        interrupted.set(true)
+        events.cancel()
         withContext(NonCancellable + Dispatchers.IO) {
-            try { tts.stop() } finally { tts.shutdown() }
+            runCatching { tts.stop() }
+            if (acquired) runCatching { audio.abandonAudioFocusRequest(focus) }
+            runCatching { tts.shutdown() }
         }
     }
 }

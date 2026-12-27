@@ -319,6 +319,7 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -398,6 +399,7 @@ fun ReaderScreen(
     sourceLoading: Boolean = false,
     sourceError: String? = null,
     initialPageIndex: Int? = null,
+    resumeRecent: Boolean = false,
     sourceResumePolicy: String = "ask",
     onSourceResumePolicy: (String) -> Unit = {},
     sourceStandbys: List<ReaderSourceStandby> = emptyList(),
@@ -472,6 +474,7 @@ fun ReaderScreen(
     var sourcePagePending by rememberSaveable(manga.id, initialChapterId, initialPageIndex, initialCollection?.key) {
         mutableStateOf(initialPageIndex != null && initialCollection == null)
     }
+    var recentPending by rememberSaveable(manga.id, initialChapterId, resumeRecent) { mutableStateOf(resumeRecent) }
     LaunchedEffect(chapterId) {
         if (initialCollection?.chapter?.id != chapterId) collectionPresentation = false
     }
@@ -511,6 +514,8 @@ fun ReaderScreen(
     val chapterLoadAttempt = remember(manga.id, chapterId, chapter.sourceId, chapter.sourceMangaId,
         retry, initialCollection?.key, initialPageIndex, chapterRead, lostExactDownload) { ReaderLoadAttempt() }
     val latestChapterLoadAttempt by rememberUpdatedState(chapterLoadAttempt)
+    val progressGuard = remember(chapterLoadAttempt, libraryStore) { ReaderProgressGuard(libraryStore, manga, chapter) }
+    SideEffect { progressGuard.refreshMetadata(manga, chapter) }
     var chapterLoadStage by remember(chapterLoadAttempt) { mutableStateOf("检查本机章节") }
     var chapterSlowLoading by remember(chapterLoadAttempt) { mutableStateOf(false) }
     var chapterWaitClock by remember(chapterLoadAttempt) { mutableStateOf<TimeMark?>(null) }
@@ -989,7 +994,8 @@ fun ReaderScreen(
     val chapterPageCount = pages.size
 
     val clock = rememberReaderClock(readerToolsVisible && readerForeground && !leavingReader)
-    val readingEligible = active && !leavingReader && !loading && error == null && imageVisible && pages.isNotEmpty() &&
+    val readingEligible = readerForeground && !leavingReader && !progressGuard.pending &&
+        !loading && error == null && imageVisible && pages.isNotEmpty() &&
         !panelBlocksReading && !showPanelModels && !showComments && !showSpreadAdjustment && !pageNavigatorBlocking &&
         !showReaderActions && !readerActionsPresent && !sourcePickerBlocking && !readerStatusInspecting &&
         repairState.selection == null
@@ -1007,7 +1013,7 @@ fun ReaderScreen(
                 modeHandoff.settledPage?.invoke() ?: return@RecordReaderActivity
             } else pageIndex
             if (savedPage !in pages.indices) return@RecordReaderActivity
-            libraryStore.saveProgress(manga, chapter, savedPage, chapterPageCount, if (paged) 0 else cursor.scrollOffset,
+            progressGuard.save(savedPage, chapterPageCount, if (paged) 0 else cursor.scrollOffset,
                 scrollViewportWidth = if (paged) 0 else cursor.viewportWidth,
                 panelIndex = if (preferences.panelEngine != PanelEngine.OFF) cursor.panelIndex else -1,
                 panelLayout = if (preferences.panelEngine != PanelEngine.OFF) preferences.panelLayoutKey else "")
@@ -1314,6 +1320,15 @@ fun ReaderScreen(
         loading = true
         error = null
         try {
+            // Observe both independently stored positions before the manifest request. An
+            // explicit restart or a page handed in by the source can also race a LAN update.
+            val checkpoint = async(Dispatchers.IO) {
+                try {
+                    libraryStore.awaitReady()
+                    libraryStore.readerCheckpoint(requestedManga.id, requestedChapterId)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { null }
+            }
             val loaded = if (chapterRead != null) {
                 // A new exact download view cannot substitute a remote manifest or a replacement generation.
                 downloadStore.chapterManifestForOfflineRead(chapterRead.owner)
@@ -1332,29 +1347,23 @@ fun ReaderScreen(
                 !requestedAttempt.acceptsResult) return@LaunchedEffect
             if (loaded.isEmpty()) throw IllegalStateException("这一章还没有可读取的图片")
             chapterLoadStage = "恢复阅读位置"
+            val opened = checkpoint.await()
             val sourcePage = initialPageIndex?.takeIf {
                 sourcePagePending && requestedChapterId == initialChapterId && initialCollection == null
             }
             val restarting = restartPending && chapterId == initialChapterId && initialCollection == null && sourcePage == null
-            val saved = if (restarting || sourcePage != null) null else withContext(Dispatchers.IO) {
-                libraryStore.progressFor(requestedManga.id, requestedChapterId)
-            }
+            val saved = if (restarting || sourcePage != null) null else opened?.location(
+                preferRecent = recentPending && requestedChapterId == initialChapterId && initialCollection == null)
             val collection = initialCollection?.takeIf { collectionPresentation && !collectionPositionApplied && it.chapter.id == chapterId }
             val loadedPage = (sourcePage ?: collection?.firstPage ?: saved?.pageIndex ?: 0).coerceIn(0, loaded.lastIndex)
             // A shorter manifest can move a saved page onto its new last page.
             // The discarded page's within-page coordinates do not belong to that fallback.
             val savedLocation = saved?.takeIf { sourcePage == null && collection == null && it.pageIndex == loadedPage }
-            val restartSaved = !restarting || withContext(Dispatchers.IO) {
-                try {
-                    libraryStore.saveProgress(requestedManga, requestedChapter, 0, loaded.size,
-                        clearLegacyLongImagePosition = true)
-                    true
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { false }
-            }
             currentCoroutineContext().ensureActive()
             if (chapterId != requestedChapterId || latestChapterLoadAttempt !== requestedAttempt ||
                 !requestedAttempt.acceptsResult) return@LaunchedEffect
+            progressGuard.begin(opened)
+            if (restarting) progressGuard.save(0, loaded.size, clearLegacyLongImagePosition = true)
             // A retry, source switch or timeout can supersede a suspended progress read.
             // Install the complete cursor only after the owning attempt has been rechecked.
             pageIndex = loadedPage
@@ -1368,9 +1377,10 @@ fun ReaderScreen(
                 preferences.mode != ReadingMode.VERTICAL && preferences.doublePage &&
                 preferences.panelEngine == PanelEngine.OFF }?.let { ReaderSpreadResume(it.pageIndex) }
             pages = loaded
+            recentPending = false
             if (sourcePage != null) sourcePagePending = false
             restartPending = false
-            if (!restartSaved) actionReceipt = ReaderCommandReceipt(ReaderCommandKind.ISSUE, "阅读位置暂未保存，可继续阅读")
+            if (opened == null) actionReceipt = ReaderCommandReceipt(ReaderCommandKind.ISSUE, "无法读取进度，本话暂不保存")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -1460,7 +1470,7 @@ fun ReaderScreen(
         if (owned) targetLocation = null
         owned
     }
-    val canvasReady = readerForeground && !leavingReader && !panelBlocksReading &&
+    val canvasReady = readerForeground && !leavingReader && !panelBlocksReading && !progressGuard.pending &&
         !showPanelModels && !showEnhancement && !compareEnhancement && !showComments && !showSpreadAdjustment &&
         !pageNavigatorBlocking && !showReaderActions && !readerActionsPresent && !sourcePickerBlocking &&
         !readerStatusOpen && !readerStatusInspecting && !progressInteracting && repairState.selection == null
@@ -1675,7 +1685,7 @@ fun ReaderScreen(
                         targetPage = targetPage,
                         onTargetConsumed = { consumeRequestedPage() },
                         onLocation = { index, panel -> pageIndex = index; cursor.panelIndex = panel; cursor.scrollOffset = 0 },
-                        onSave = { index, panel -> libraryStore.saveProgress(manga, chapter, index, chapterPageCount,
+                        onSave = { index, panel -> progressGuard.save(index, chapterPageCount,
                             updateRecent = recentConfirmed && chapterId == chapter.id && active && !leavingReader,
                             panelIndex = panel, panelLayout = preferences.panelLayoutKey) },
                         onReadingNavigation = { if (chapterId == chapter.id && readingEligible) recentConfirmed = true },
@@ -1777,7 +1787,7 @@ fun ReaderScreen(
                         },
                         onSave = { at, manifest ->
                             if (manifest == null || manifest === pages) {
-                                libraryStore.saveProgress(manga, chapter, at.pageIndex, chapterPageCount, at.scrollOffset,
+                                progressGuard.save(at.pageIndex, chapterPageCount, at.scrollOffset,
                                     scrollViewportWidth = at.viewportWidth,
                                     clearLegacyLongImagePosition = preferences.mode == ReadingMode.VERTICAL,
                                     updateRecent = recentConfirmed && chapterId == chapter.id && active && !leavingReader)
@@ -2541,6 +2551,13 @@ fun ReaderScreen(
     if (!dockedPanels) pagePanel(false)
     }
     if (!dockedPanels) settingsPanel(false)
+    progressGuard.ReviewDialog(
+        visible = chapterWaitVisible && !loading && error == null && !chapterChangeRequested &&
+            repairState.selection == null && !showEnhancement && !compareEnhancement && !readerActionsPresent,
+        backdrop = readerBackdrop,
+        current = { chapterLoadAttempt === latestChapterLoadAttempt && chapterLoadAttempt.acceptsResult &&
+            !leavingReader && chapterId == chapter.id && !chapterChangeRequested },
+    )
     EnhancementCenterPanel(
         visible = showEnhancement, backdrop = readerBackdrop, initialContent = enhancementContent,
         sessionKey = enhancement.sessionKey, onDismiss = { showEnhancement = false },

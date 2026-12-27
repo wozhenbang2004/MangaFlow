@@ -466,9 +466,18 @@ private fun AnimeReviewItem(review: AnimeTrackingReview, enabled: Boolean, onRec
 private fun animeNumbers(numbers: Set<Double>): String =
     if (numbers.isEmpty()) "没有已完成集" else numbers.sorted().joinToString("、", transform = ::animeEpisodeNumber)
 
+private fun AnimePlaybackChoice.previousLocation(): String {
+    val origin = if (handoff) "其他设备" else animeSourceName(previousSourceId).ifBlank { "上次观看" }
+    val duration = previousDurationMs.takeIf { it > 0L }?.let { " / " + animeTime(it) }.orEmpty()
+    return "$origin · ${animeTime(previousPositionMs)}$duration"
+}
+
+private fun AnimePlaybackChoice.targetVersion() =
+    listOf(option.sourceName, option.episode.edition).filter(String::isNotBlank).distinct().joinToString(" · ")
+
 @Composable
 internal fun AnimeResumePanel(choice: AnimePlaybackChoice?, backdrop: HazeState,
-    onChoose: (Boolean) -> Unit, onDismiss: () -> Unit) {
+    onChoose: (AnimePlaybackChoice, Boolean) -> Unit, onDismiss: () -> Unit) {
     var retained by remember { mutableStateOf<AnimePlaybackChoice?>(null) }
     SideEffect { if (choice != null) retained = choice }
     MotionDialog(choice != null, onDismissRequest = onDismiss, maximumWidth = animePanelWidth(424.dp, 480.dp),
@@ -476,23 +485,26 @@ internal fun AnimeResumePanel(choice: AnimePlaybackChoice?, backdrop: HazeState,
         val shown = choice ?: retained
         if (shown != null) AnimePanelSurface(backdrop) {
             if (platformKind == PlatformKind.DESKTOP) key(shown) {
-                DesktopResumeChoice(shown, choice != null, onChoose, onDismiss)
-            } else Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                DesktopResumeChoice(shown, choice != null, { onChoose(shown, it) }, onDismiss)
+            } else Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 val position = animeTime(shown.previousPositionMs)
-                Text("从哪里继续？", style = MaterialTheme.typography.titleLarge)
+                Text(if (shown.handoff) "从其他设备接着看？" else "从哪里继续？", style = MaterialTheme.typography.titleLarge)
                 Text(animeEpisodeLabel(shown.episode), style = MaterialTheme.typography.titleSmall)
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
                     .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .045f)).padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AnimeQuietLabel("上次看到 $position · ${animeSourceName(shown.previousSourceId)}")
-                    Text("切换至 ${shown.option.sourceName}", style = MaterialTheme.typography.bodyMedium)
+                    AnimeQuietLabel(shown.previousLocation())
+                    Text("本机 · ${shown.targetVersion()}", style = MaterialTheme.typography.bodyMedium)
                 }
                 Text("不同线路的片头或剪辑可能有差异，原时间点可能偏移。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                MotionButton(onClick = { onChoose(true) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                MotionButton(onClick = { onChoose(shown, true) }, enabled = choice != null,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                     Text("从 $position 继续")
                 }
-                MotionTextButton(onClick = { onChoose(false) }, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+                MotionTextButton(onClick = { onChoose(shown, false) }, enabled = choice != null,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
                     Text("从头播放")
                 }
                 MotionTextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) { Text("取消") }
@@ -519,7 +531,8 @@ private fun DesktopResumeChoice(choice: AnimePlaybackChoice, active: Boolean, on
         Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(start = 18.dp, end = 14.dp, top = 10.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("从哪里继续？", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                Text(if (choice.handoff) "从其他设备接着看？" else "从哪里继续？",
+                    Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                 MotionIconButton(onDismiss, Modifier.size(34.dp), enabled = active, tooltip = "取消") {
                     Icon(Icons.Outlined.Close, "取消", Modifier.size(17.dp))
                 }
@@ -527,7 +540,7 @@ private fun DesktopResumeChoice(choice: AnimePlaybackChoice, active: Boolean, on
             Text(animeEpisodeLabel(choice.episode), style = MaterialTheme.typography.titleSmall)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 Icon(Icons.Outlined.SwapHoriz, null, Modifier.size(17.dp), tint = colors.primary)
-                Text("从 ${animeSourceName(choice.previousSourceId)} 切换到 ${choice.option.sourceName}",
+                Text(choice.previousLocation() + "\n本机 · " + choice.targetVersion(),
                     style = MaterialTheme.typography.bodyMedium)
             }
             Text("不同线路的片头和剪辑可能不同，续播位置可能偏移。",

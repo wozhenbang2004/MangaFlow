@@ -18,6 +18,7 @@ import dev.mangaflow.platform.storage.cacheDirectory
 import dev.mangaflow.platform.storage.dataDirectory
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.storage.WebDavBackupStore
+import dev.mangaflow.storage.WebDavBackupConfig
 import dev.mangaflow.storage.WebDavTransferSnapshot
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
@@ -61,13 +62,17 @@ internal actual suspend fun listGalCloudSaves(context: PlatformContext, pairing:
     }
 
 internal actual suspend fun uploadGalCloudSave(
-    context: PlatformContext, game: GalGame, backupId: String, pairing: String,
-) = withGalCloudDav(context, pairing) { dav ->
+    context: PlatformContext, game: GalGame, destination: WebDavBackupConfig, pairing: String,
+) = withGalCloudDav(context, pairing, destination) { dav ->
+    // Bind credentials and routing before the potentially long local copy. Never capture a
+    // replacement account after packing the user's files.
+    val backup = createGalSaveBackup(context, game)
+    dav.checkConnection()
     withGalCloudTemp(context) { file ->
         val digest = MessageDigest.getInstance("SHA-256")
         val backups = galCloudLocalSnapshots(context, game.id)
         val output = BoundedGalCloudOutput(DigestOutputStream(Files.newOutputStream(file), digest))
-        output.use { writeGalSaveArchive(it, backups, backupId, game.title, cloudPairing = pairing) }
+        output.use { writeGalSaveArchive(it, backups, backup.id, game.title, cloudPairing = pairing) }
         val version = "${wallTimeMillis()}-${randomUuid().replace("-", "").lowercase()}-${digest.digest().galCloudHex()}.zip"
         check(galCloudVersionPattern.matches(version)) { "无法生成存档版本。" }
         dav.uploadVersion(version, file)
@@ -91,7 +96,8 @@ internal actual suspend fun importGalCloudSave(
         dav.checkConnection()
         val backups = galCloudLocalSnapshots(context, game.id)
         Files.newInputStream(file).use {
-            readGalSaveArchive(it, backups, expectedCloudPairing = pairing, cloudVersionKey = version.localKey)
+            readGalSaveArchive(it, backups, expectedCloudPairing = pairing, cloudVersionKey = version.localKey,
+                beforePublish = dav::checkConnection)
         }
     }
 }
@@ -109,12 +115,16 @@ private suspend fun <T> withGalCloudTemp(context: PlatformContext, operation: su
 }
 
 private suspend fun <T> withGalCloudDav(
-    context: PlatformContext, pairing: String, operation: suspend (GalCloudDav) -> T,
+    context: PlatformContext, pairing: String, destination: WebDavBackupConfig? = null, operation: suspend (GalCloudDav) -> T,
 ): T = withContext(Dispatchers.IO) {
     require(normalizedGalCloudPairing(pairing) == pairing) { "存档配对码无效。" }
     val routes = DownloadRoutingStore.get(context)
     val store = WebDavBackupStore.get(context)
     val snapshot = store.captureTransfer(routes.snapshot(DownloadCategory.WEBDAV))
+    if (destination != null) check(snapshot.config.endpoint == destination.endpoint &&
+        snapshot.config.username == destination.username && snapshot.config.remotePath == destination.remotePath) {
+        "WebDAV 连接已更改，请重新读取。"
+    }
     val client = platformHttpClient(http1Only = false, route = snapshot.route.checkedActive(), observeRelayTraffic = true,
         publicMediaOnly = false) {
         expectSuccess = false

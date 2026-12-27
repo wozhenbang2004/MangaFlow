@@ -74,6 +74,25 @@ data class ChapterProgress(
     val scrollViewportWidth: Int = 0,
 )
 
+/** Both entries can move independently during sync or a selective restore. */
+internal data class ReaderCheckpoint(
+    val mangaId: String, val chapterId: String, val chapter: ChapterProgress?, val recent: ReadingProgress?,
+) {
+    // A LAN review can legitimately choose different chapter and continue positions.
+    // Preserve local scaling data only when it describes the exact same location.
+    fun location(preferRecent: Boolean): ChapterProgress? {
+        if (!preferRecent || recent == null || recent.chapterId != chapterId) return chapter
+        return if (chapterMatchesRecent()) chapter else recent.chapterProgress()
+    }
+
+    fun chapterMatchesRecent(): Boolean =
+        recent != null && recent.chapterId == chapterId && chapter != null &&
+            chapter.pageIndex == recent.pageIndex && chapter.scrollOffset == recent.scrollOffset &&
+            chapter.panelIndex == recent.panelIndex && chapter.panelLayout == recent.panelLayout
+}
+
+internal data class ReaderCommit(val saved: Boolean, val checkpoint: ReaderCheckpoint)
+
 enum class ShelfState { NORMAL, FOLLOWING, HOARDING, PAUSED }
 
 data class ReaderBookmark(
@@ -766,6 +785,12 @@ class LibraryStore(context: Context) {
 
     fun progressFor(mangaId: String): ReadingProgress? = _history.value.firstOrNull { it.manga.id == mangaId }
 
+    /** Reopening the review queue needs only its journal, not every chapter and bookmark. */
+    internal suspend fun lanReadingJournal(): String? = withContext(Dispatchers.IO) {
+        awaitReady()
+        synchronized(lock) { readQueuedString(LAN_READING_LEDGER_KEY) }
+    }
+
     /** A narrow, source-checked view; whole-library backups are never a LAN payload. */
     internal suspend fun captureLanReading(sources: Set<String>): LanLibrarySnapshot = withContext(Dispatchers.IO) {
         awaitReady()
@@ -1226,18 +1251,26 @@ class LibraryStore(context: Context) {
         return runCatching { disk.getFloat(key, 0f) }.getOrNull()?.takeIf { it.isFinite() && it > 0f }?.coerceAtMost(1f)
     }
 
-    fun saveProgress(
+    internal fun readerCheckpoint(mangaId: String, chapterId: String): ReaderCheckpoint? = synchronized(lock) {
+        if (!stateRestored) null else ReaderCheckpoint(mangaId, chapterId,
+            progressFor(mangaId, chapterId), progressFor(mangaId))
+    }
+
+    /** Called by one measured reader. Check and enqueue under the same writer lock, including
+     * when a pending gesture is flushed by disposal after a remote position was accepted. */
+    internal fun saveProgress(
         manga: Manga, chapter: Chapter, pageIndex: Int, pageCount: Int, scrollOffset: Int = 0,
         clearLegacyLongImagePosition: Boolean = false,
         updateRecent: Boolean = true,
         panelIndex: Int = -1,
         panelLayout: String = "",
         scrollViewportWidth: Int = 0,
-    ) {
-        if (pageCount <= 0) return
-        synchronized(lock) {
-            if (deferUntilReady { saveProgress(manga, chapter, pageIndex, pageCount, scrollOffset,
-                clearLegacyLongImagePosition, updateRecent, panelIndex, panelLayout, scrollViewportWidth) }) return@synchronized
+        expected: ReaderCheckpoint,
+    ): ReaderCommit {
+        return synchronized(lock) {
+            require(pageCount > 0 && expected.mangaId == manga.id && expected.chapterId == chapter.id)
+            val actual = checkNotNull(readerCheckpoint(manga.id, chapter.id))
+            if (actual != expected) return@synchronized ReaderCommit(false, actual)
             val progress = ReadingProgress(
                 manga = manga,
                 chapterId = chapter.id,
@@ -1250,8 +1283,10 @@ class LibraryStore(context: Context) {
             )
             val consumeLegacy = clearLegacyLongImagePosition &&
                 (longImagePositionFor(manga.id, chapter.id, progress.pageIndex) ?: 0f) > 0f
-            val recent = progressFor(manga.id)
-            val replaceRecent = updateRecent || recent == null || recent.chapterId == chapter.id
+            val recent = actual.recent
+            // Passive restoration cannot create a recent entry or collapse two independently
+            // selected chapter and recent positions. Deliberate navigation can promote either.
+            val replaceRecent = updateRecent || actual.chapterMatchesRecent()
             val write = pendingWrite()
             // Retain the 0.1.2 resume point before another chapter replaces it in recent history.
             progressFor(manga.id)?.let { previous ->
@@ -1291,6 +1326,7 @@ class LibraryStore(context: Context) {
             _chapterHistoryRevision.value++
             _lanReadingRevision.value++
             startProgressWriter()
+            ReaderCommit(true, ReaderCheckpoint(manga.id, chapter.id, position, if (replaceRecent) progress else recent))
         }
     }
 

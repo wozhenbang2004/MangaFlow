@@ -2,10 +2,15 @@ package dev.mangaflow.galgame
 
 import dev.mangaflow.ui.motion.MotionCheckOption
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Surface
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.Alignment
@@ -16,6 +21,7 @@ import dev.mangaflow.ui.CollectionTabs
 import dev.mangaflow.ui.DiscoveryHeading
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,6 +35,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -65,6 +72,7 @@ internal fun GalLastPlaySummary(game: GalGame, library: GalGameLibrary, enabled:
 @Composable
 internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Boolean, initiallyExpanded: Boolean = false) {
     if (!galSaveBackupsAvailable) return
+    val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
     val starting = library.isStarting(game.id)
     val running = game.id in library.activeSessions
@@ -72,10 +80,13 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     var mutating by remember(game.id) { mutableStateOf(false) }
     val allowed = enabled && !mutating && !starting && !running && library.activeSaveGame == null
     var backupsExpanded by rememberSaveable(game.id) { mutableStateOf(initiallyExpanded) }
-    var exportId by remember(game.id) { mutableStateOf<String?>(null) }
+    var folderOwner by remember(game.id) { mutableStateOf<GalGame?>(null) }
+    var importOwner by remember(game.id) { mutableStateOf<GalGame?>(null) }
+    var exportOwner by remember(game.id) { mutableStateOf<Pair<GalGame, String>?>(null) }
     var feedback by remember(game.id) { mutableStateOf("") }
     var failed by remember(game.id) { mutableStateOf(false) }
     var inventory by remember(game.id) { mutableStateOf<GalSaveInventory?>(null) }
+    var recovery by remember(game.id, game.saveFolderUri) { mutableStateOf<String?>(null) }
     var reading by remember(game.id) { mutableStateOf(false) }
     var readFailed by remember(game.id) { mutableStateOf(false) }
     var generation by remember(game.id) { mutableStateOf(0) }
@@ -88,7 +99,9 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         reading = true
         try {
             val fresh = library.saveBackups(game.id)
+            val warning = if (game.saveFolderUri != null && !running) galSaveRecoveryWarning(context, game) else null
             if (request != generation) return
+            recovery = warning
             if (fresh.backups.firstOrNull()?.id != inventory?.backups?.firstOrNull()?.id) {
                 if (inventory != null) {
                     filter = 0
@@ -131,19 +144,25 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         }
     }
 
-    LaunchedEffect(game.id, backupsExpanded, running, automaticBackupRunning) {
+    LaunchedEffect(game.id, game.saveFolderUri, backupsExpanded, running, automaticBackupRunning) {
         if (backupsExpanded && !automaticBackupRunning) refresh()
     }
     val folderPicker = rememberFolderPicker { uri ->
-        if (uri != null) perform("已保存存档目录。") { library.setSaveFolder(game.id, uri) }
+        val owner = folderOwner
+        folderOwner = null
+        if (uri != null && owner != null) perform("已保存存档目录。") { library.setSaveFolder(owner, uri) }
     }
     val import = rememberGalBackupImportPicker { uri ->
-        if (uri != null) perform("备份已导入。选择「恢复」才会修改当前存档。") { library.importSaveBackup(game.id, uri) }
+        val owner = importOwner
+        importOwner = null
+        if (uri != null && owner != null) perform("备份已导入。选择「比较与恢复」才会修改当前存档。") {
+            library.importSaveBackup(owner, uri)
+        }
     }
     val export = rememberGalBackupExportPicker { uri ->
-        val id = exportId
-        exportId = null
-        if (uri != null && id != null) perform("备份已导出。") { library.exportSaveBackup(game.id, id, uri) }
+        val owner = exportOwner
+        exportOwner = null
+        if (uri != null && owner != null) perform("备份已导出。") { library.exportSaveBackup(owner.first, owner.second, uri) }
     }
 
     Spacer(Modifier.height(6.dp))
@@ -167,18 +186,22 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     if (!backupsExpanded) return
     val selectedFolder = game.saveFolderUri
     if (selectedFolder != null) Text(selectedFolder, style = MaterialTheme.typography.bodySmall)
+    recovery?.let {
+        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+        MotionTextButton(onClick = { filter = 2; page = 0 }, enabled = !reading && !mutating) { Text("查看恢复前备份") }
+    }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        MotionTextButton(onClick = { folderPicker.launch(null) }, enabled = allowed) {
+        MotionTextButton(onClick = { folderOwner = game; folderPicker.launch(null) }, enabled = allowed) {
             Text(if (selectedFolder == null) "选择专用存档目录" else "更换存档目录")
         }
-        MotionTextButton(onClick = { perform("存档已备份。") { library.createSaveBackup(game.id) } },
-            enabled = allowed && selectedFolder != null) { Text("备份当前存档") }
-        MotionTextButton(onClick = { import.launch() }, enabled = allowed) { Text("导入存档 ZIP") }
+        MotionTextButton(onClick = { perform("存档已备份。") { library.createSaveBackup(game) } },
+            enabled = allowed && selectedFolder != null && recovery == null) { Text("备份当前存档") }
+        MotionTextButton(onClick = { importOwner = game; import.launch() }, enabled = allowed) { Text("导入存档 ZIP") }
     }
     if (platformKind == PlatformKind.DESKTOP) {
         MotionCheckOption("本地进程退出时自动备份", game.autoSnapshotOnExit, enabled = allowed && selectedFolder != null) { enable ->
             perform(if (enable) "已开启退出后自动备份。" else "已关闭退出后自动备份。") {
-                library.setAutoSnapshotOnExit(game.id, enable)
+                library.setAutoSnapshotOnExit(game, enable)
             }
         }
         library.autoSnapshotFailures[game.id]?.let { reason ->
@@ -203,6 +226,9 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     val current = page.coerceIn(0, pages - 1)
     val visible = remember(filtered, current) { filtered.subList(current * 6, minOf((current + 1) * 6, filtered.size)) }
     var pending by remember(game, backupsExpanded, canSelect, filter, current, inventory) { mutableStateOf<GalSaveBackup?>(null) }
+    var compareId by remember(game.id, backupsExpanded) { mutableStateOf<String?>(null) }
+    val reference = remember(backups, compareId) { backups.firstOrNull { it.id == compareId } }
+    val latest = remember(backups) { backups.firstOrNull { it.sourceTitle == null && !it.preRestore } }
 
     fun showLocalBackup(id: String): Boolean {
         val index = inventory?.backups?.indexOfFirst { it.id == id } ?: -1
@@ -235,6 +261,11 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
                 page = 0
             }
         }, Modifier.fillMaxWidth(), enabled = !mutating, counts = counts, unit = "份")
+    }
+    if (reference != null) {
+        MotionTextButton(onClick = { compareId = null }) {
+            Text("取消对照 · ${formatInstantMillis(reference.createdAt, "yyyy-MM-dd HH:mm:ss")}")
+        }
     }
     if (filtered.isEmpty() && inventory != null && !readFailed && !reading) {
         Text(if (filter == 0) "暂无可用备份，可备份当前目录或导入存档 ZIP。" else "此分类下暂无备份。",
@@ -269,32 +300,35 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val label = if (empty) "还原为空目录" else "恢复"
-            MotionTextButton(onClick = { pending = backup }, enabled = canSelect && selectedFolder != null,
+            val label = if (selectedFolder == null || recovery != null) "查看备份" else "比较与恢复"
+            MotionTextButton(onClick = { pending = backup }, enabled = canSelect,
                 modifier = Modifier.semantics { contentDescription = "$label · $date · $details" }) { Text(label) }
+            if (backups.size > 1) MotionTextButton(onClick = {
+                compareId = backup.id.takeUnless { reference == backup }
+            }, enabled = canSelect, modifier = Modifier.semantics { contentDescription = "切换对照 · $date · $details" }) {
+                Text(if (reference == backup) "取消对照" else "设为对照")
+            }
             MotionTextButton(onClick = {
-                exportId = backup.id
+                exportOwner = game to backup.id
                 val safeTitle = game.title.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(60)
                 val timestamp = formatInstantMillis(backup.createdAt, "yyyyMMdd-HHmmss")
                 export.launch("${safeTitle.ifBlank { "galgame" }}-$timestamp.zip")
             }, enabled = canSelect, modifier = Modifier.semantics { contentDescription = "导出 ZIP · $date" }) { Text("导出 ZIP") }
         }
-        if (pending == backup && selectedFolder != null) {
-            Text("请退出游戏和运行器。将《${game.title}》的存档替换为 $date 的备份，当前目录会先另存一份。")
-            Text("目标目录 · $selectedFolder", style = MaterialTheme.typography.bodySmall)
-            if (source != null && !game.title.equals(source, ignoreCase = true))
-                Text("来源作品名与本机记录不同，请核对版本和存档格式。", color = MaterialTheme.colorScheme.error)
-            if (empty) Text("这份备份没有存档文件。恢复后，目标目录中的当前存档将全部移出。",
-                color = MaterialTheme.colorScheme.error)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MotionTextButton(onClick = { pending = null }) { Text("取消") }
-                MotionButton(onClick = {
+        val reviewed = inventory
+        if (pending == backup && canSelect && reviewed != null) {
+            val other = reference?.takeUnless { it == backup } ?: latest?.takeUnless { it == backup }
+            val shared = library.items.orEmpty().any { it.id != game.id && game.sharesSaveTree(it) }
+            GalCompareSaves(game, backup, other, other != null && other == reference, latest, shared,
+                allowRestore = selectedFolder != null && recovery == null,
+                onDismiss = { pending = null }, onRestore = restore@{
+                    if (pending != backup || reviewed != inventory || mutating || reading || readFailed) return@restore
                     pending = null
                     perform("已恢复所选备份，原目录已另存到「恢复前」。") {
-                        library.restoreSaveBackup(game, backup)
+                        val safety = library.restoreSaveBackup(game, backup, reviewed)
+                        compareId = safety.id
                     }
-                }, enabled = canSelect) { Text(if (empty) "确认还原为空目录" else "确认恢复") }
-            }
+                })
         }
     }
     if (pages > 1) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
@@ -303,5 +337,88 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         MotionTextButton(onClick = { page = current + 1 }, enabled = !mutating && current + 1 < pages) { Text("下一页") }
     }
     GalCloudSaveControls(game, library, enabled = allowed, refreshLocal = ::refresh,
+        allowUpload = recovery == null && !reading && !readFailed && inventory != null,
         backups = backups, canImport = canSelect && inventory != null, showLocalBackup = ::showLocalBackup)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GalCompareSaves(
+    game: GalGame, chosen: GalSaveBackup, other: GalSaveBackup?, pinned: Boolean, latest: GalSaveBackup?,
+    shared: Boolean, allowRestore: Boolean, onDismiss: () -> Unit, onRestore: () -> Unit,
+) {
+    val local = remember(game) { game.saveEdition() }
+    val warnings = remember(game, chosen, latest, shared) {
+        buildList {
+            if (chosen.fileCount == 0) add("这份备份为空。恢复后当前目录将清空。")
+            if (shared) add("其他版本也关联了这个目录或其上下级目录，恢复可能影响它们。")
+            if (chosen.sourceTitle != null && !chosen.sourceTitle.equals(game.title, ignoreCase = true))
+                add("来源作品名与本机不同。")
+            if (chosen.localBinding != null && chosen.localBinding != game.saveBinding())
+                add("备份后游戏入口、应用版本或存档目录已变化。")
+            when {
+                chosen.edition?.differsFrom(local) == true -> add("运行器、引擎或应用版本与本机记录不同。")
+                chosen.sourceTitle != null && chosen.edition == null -> add("导入文件没有版本信息，无法核对存档格式。")
+                chosen.sourceTitle != null -> add("导入备份可能来自不同发行版，请确认存档格式兼容。")
+            }
+            if (chosen.payloadSha256 == null) add("旧备份没有内容校验记录，只能核对文件数量和已记录的大小。")
+            if (latest != null && chosen.createdAt < latest.createdAt) add("所选版本早于最近一次本机备份。")
+        }
+    }
+    var accepted by remember(game, chosen, warnings, allowRestore) { mutableStateOf(false) }
+    GalPanel("核对存档", onDismiss, maximumWidth = 720.dp) {
+        Text("《${game.title}》 · ${local.label}", style = MaterialTheme.typography.titleMedium)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val split = other != null && maxWidth >= 492.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val width = if (split) (maxWidth - 10.dp) / 2 else maxWidth
+            @Composable
+            fun Summary(item: GalSaveBackup, label: String, primary: Boolean) {
+                val colors = MaterialTheme.colorScheme
+                Surface(Modifier.width(width), shape = MaterialTheme.shapes.medium,
+                    color = if (primary) colors.primaryContainer else colors.surfaceContainerHigh) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(label, style = MaterialTheme.typography.labelLarge)
+                        Text(formatInstantMillis(item.createdAt, "yyyy-MM-dd HH:mm:ss"), style = MaterialTheme.typography.titleSmall)
+                        val kind = when {
+                            item.cloudVersionKey != null -> "云端导入"
+                            item.sourceTitle != null -> "ZIP 导入"
+                            item.preRestore -> "恢复前"
+                            else -> "本机备份"
+                        }
+                        Text(listOfNotNull(kind, "${item.fileCount} 个文件", item.payloadBytes?.let(::galTransferAmount))
+                            .joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                        item.sourceTitle?.let { Text("来自《$it》", style = MaterialTheme.typography.bodySmall) }
+                        Text(item.edition?.label ?: "未记录版本", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Summary(chosen, "所选备份", true)
+                if (other != null) Summary(other, if (pinned) "指定对照" else "最近本机备份", false)
+            }
+        }
+        if (other != null) {
+            val comparison = when {
+                chosen.payloadSha256 == null || other.payloadSha256 == null -> "缺少内容校验记录，无法判断文件是否相同。"
+                chosen.payloadSha256 == other.payloadSha256 -> "两份备份记录的文件路径和内容相同。"
+                else -> "两份备份记录的文件路径或内容不同。"
+            }
+            Text("$comparison 对照仅涉及备份，当前存档可能另有进度。", style = MaterialTheme.typography.bodySmall)
+        }
+        if (allowRestore) {
+            Text("将替换此目录 · ${game.saveFolderUri}", style = MaterialTheme.typography.bodyMedium)
+            Text("请先退出游戏和运行器。替换前会将当前存档另存到「恢复前」。", style = MaterialTheme.typography.bodySmall)
+            for (warning in warnings) Text(warning, color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall)
+            if (warnings.isNotEmpty()) MotionCheckOption("已核对版本、目标目录和上述风险", accepted, enabled = true) {
+                accepted = it
+            }
+        } else Text("如需恢复，请先选择可用的专用存档目录。", style = MaterialTheme.typography.bodySmall)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MotionTextButton(onClick = onDismiss) { Text(if (allowRestore) "取消" else "关闭") }
+            if (allowRestore) MotionButton(onClick = onRestore, enabled = warnings.isEmpty() || accepted) {
+                Text(if (chosen.fileCount == 0) "确认还原为空目录" else "确认恢复所选备份")
+            }
+        }
+    }
 }

@@ -74,12 +74,19 @@ private data class NovelSelection(
     val book: NovelBook, val alternatives: List<NovelBook>, val landing: NovelEditionLanding? = null,
 )
 private enum class NovelReaderOrigin { LIST, DIRECTORY, HOME, OFFLINE }
-private class NovelOpenedChapter(val document: NovelDocument, val position: Int)
+private class NovelOpenedChapter(
+    val document: NovelDocument, val position: Int, val offset: Int,
+    val session: NovelReadingSession, val allowEntrySave: Boolean,
+)
+private class NovelEntry(
+    val position: Int? = null, val checkpoint: NovelCheckpoint? = null,
+    val observed: NovelReadingBaseline? = null, val restart: Boolean = false,
+)
 private class NovelReadingTarget(
     val book: NovelBook,
     val volumeId: String,
     val chapter: NovelChapter,
-    val position: Int?,
+    val entry: NovelEntry,
     val origin: NovelReaderOrigin,
     val opened: NovelOpenedChapter? = null,
     val archive: NovelDownload? = null,
@@ -534,27 +541,48 @@ internal fun NovelWorkspace(
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val opened = documentResult?.getOrNull()
     val needsRestart = !restartChapter && opened != null && opened.position !in opened.document.blocks.indices
+    val saveFailure by services.lastSaveIssue.collectAsState()
+    LaunchedEffect(saveFailure, active, lifecycleState) {
+        val session = saveFailure ?: return@LaunchedEffect
+        if (!active || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
+        if (services.lastSaveIssue.compareAndSet(session, null) && session !== opened?.session) {
+            session.issue.value?.let { showPlatformMessage(browseContext, it.message) }
+        }
+    }
     suspend fun loadChapter(
-        book: NovelBook, volume: String, chapter: NovelChapter, position: Int?, archive: NovelDownload?,
+        book: NovelBook, volume: String, chapter: NovelChapter, entry: NovelEntry, archive: NovelDownload?,
     ): NovelOpenedChapter {
         // Reading already waits for the offline index. Resolve implicit resumes against that
         // loaded snapshot too, including when an online catalogue won the cold-start race.
+        services.library.awaitLoaded()
+        val location = NovelReadingLocation(book.key, volume, chapter.id)
+        val original = entry.observed ?: services.currentBaseline(location)
         val body = if (offlineReader) {
             checkNotNull(archive) { "离线版本已变化，请返回下载页重新选择。" }
             services.library.downloaded(book.key, chapter.id, volume, expected = archive)
                 ?: error("本章的离线正文或插图不完整。可联网补下，阅读位置会保留。")
         } else services.read(book, chapter, volume)
-        val entry = position ?: services.readingSnapshot().chapterProgress.firstOrNull {
-            it.book.key == book.key && it.volumeId == volume && it.chapter.id == chapter.id
-        }?.blockIndex ?: 0
-        return NovelOpenedChapter(body, entry)
+        val cursor = entry.checkpoint ?: original.chapter.takeIf { entry.position == null }
+        val block = cursor?.blockIndex ?: entry.position ?: 0
+        val offset = if (cursor != null && cursor.location == location && cursor.chapter.locator == chapter.locator)
+            cursor.anchor?.resolve(body.blocks.getOrNull(block)) ?: 0 else 0
+        // A short visit to a bookmark or a separate recent/chapter branch should
+        // not make either cursor silently replace the other, even after a dwell.
+        val matchesEntry = listOfNotNull(original.recent, original.chapter).all { point ->
+            point.location != location || point.blockIndex == block &&
+                (point.anchor?.offset ?: 0) == offset && point.chapter.locator == chapter.locator
+        }
+        val session = NovelReadingSession(location, original)
+        val current = services.currentBaseline(location)
+        if (!original.unchanged(current)) session.issue.value = NovelSaveIssue(current)
+        return NovelOpenedChapter(body, block, offset, session, entry.restart || matchesEntry)
     }
     LaunchedEffect(active, readingTarget, readerRetry) {
         val requested = readingTarget ?: return@LaunchedEffect
         // Returning from another workspace must not replace the open text or reset its scroll position.
         if (active && documentResult?.isSuccess != true) {
             val result = novelResult {
-                loadChapter(requested.book, requested.volumeId, requested.chapter, requested.position, requested.archive)
+                loadChapter(requested.book, requested.volumeId, requested.chapter, requested.entry, requested.archive)
             }
             ensureActive()
             if (reading === requested) documentResult = result
@@ -575,13 +603,22 @@ internal fun NovelWorkspace(
     }
 
     fun read(book: NovelBook, volumeKey: String, chapter: NovelChapter, position: Int? = null,
-             origin: NovelReaderOrigin? = null, archive: NovelDownload? = null) {
+             origin: NovelReaderOrigin? = null, archive: NovelDownload? = null,
+             checkpoint: NovelCheckpoint? = null, restart: Boolean = false) {
+        val location = NovelReadingLocation(book.key, volumeKey, chapter.id)
+        if (checkpoint != null && checkpoint.location != location) return
+        val observed = if (services.library.isLoaded) services.currentBaseline(location) else null
+        if (checkpoint != null && observed != null && checkpoint != observed.recent && checkpoint != observed.chapter) {
+            problem = "阅读位置已变化，请重新选择。"
+            return
+        }
         val source = origin ?: reading?.takeIf { it.book.key == book.key }?.origin
             ?: if (selection?.book?.key == book.key) NovelReaderOrigin.DIRECTORY else NovelReaderOrigin.LIST
         if (selection?.book?.key != book.key) openBook(book)
         chosenVolume = volumeKey
         directoryTarget = null
-        reading = NovelReadingTarget(book, volumeKey, chapter, position, source, archive = archive)
+        reading = NovelReadingTarget(book, volumeKey, chapter, NovelEntry(position, checkpoint, observed, restart),
+            source, archive = archive)
     }
 
     fun resumeBook(key: NovelBookKey, offered: NovelCheckpoint?) {
@@ -591,7 +628,7 @@ internal fun NovelWorkspace(
         } else if (offered != null && (offered.book.key != key || offered.volumeId != latest.volumeId ||
                 offered.chapter.id != latest.chapter.id)) {
             problem = "阅读记录已移至其他章节，请重新选择。"
-        } else read(latest.book, latest.volumeId, latest.chapter, latest.blockIndex)
+        } else read(latest.book, latest.volumeId, latest.chapter, checkpoint = latest)
     }
 
     fun leaveBook() {
@@ -749,7 +786,7 @@ internal fun NovelWorkspace(
         } else {
             clearBookOverlays()
             if (resumeFromHome && point != null) {
-                read(point.book, point.volumeId, point.chapter, point.blockIndex, origin = NovelReaderOrigin.HOME)
+                read(point.book, point.volumeId, point.chapter, origin = NovelReaderOrigin.HOME, checkpoint = point)
             } else openBook(book)
         }
         consumeHomeResume()
@@ -859,8 +896,9 @@ internal fun NovelWorkspace(
             val archive = if (offlineReader) library.downloads.firstOrNull {
                 it.book.key == target.book.key && it.volumeId == nextVolume && it.chapter === chapter
             } else null
-            val ready = loadChapter(target.book, nextVolume, chapter, null, archive)
-            NovelReadingTarget(target.book, nextVolume, chapter, ready.position, target.origin, ready, archive)
+            val entry = NovelEntry()
+            val ready = loadChapter(target.book, nextVolume, chapter, entry, archive)
+            NovelReadingTarget(target.book, nextVolume, chapter, entry, target.origin, ready, archive)
         }
         ensureActive()
         if (reading !== target || pendingTurn !== turn) return@LaunchedEffect
@@ -935,7 +973,7 @@ internal fun NovelWorkspace(
                 val chapterJob = transfers[downloadKey]
                 val readerReady by rememberUpdatedState(pageActive && !dialogOpen && lifecycleState.isAtLeast(Lifecycle.State.RESUMED))
                 fun ownsChapter() = readerReady && reading === target
-                key(target) { NovelReaderPane(
+                key(target, opened.session) { NovelReaderPane(
                     bookTitle = target.book.title, chapterTitle = target.chapter.title, document = opened.document,
                     active = readerReady,
                     sourceId = target.book.sourceId,
@@ -943,8 +981,14 @@ internal fun NovelWorkspace(
                         if (ownsChapter()) tracking.completeChapter(target.book.key, target.volumeId, target.chapter.id)
                     }) else null,
                     position = if (restartChapter) 0 else opened.position,
+                    textOffset = if (restartChapter) 0 else opened.offset,
+                    allowEntrySave = restartChapter || opened.allowEntrySave,
+                    saveIssue = opened.session.issue.collectAsState().value,
                     // The disposal checkpoint still belongs to the outgoing chapter.
-                    onPosition = { services.saveProgress(target.book, target.volumeId, target.chapter, it) },
+                    onPosition = { block, offset, retry ->
+                        val anchor = NovelTextAnchor.capture(opened.document.blocks.getOrNull(block), offset)
+                        services.saveProgress(opened.session, target.book, target.volumeId, target.chapter, block, anchor, retry)
+                    },
                     onBack = { if (ownsChapter()) goBack() }, onDirectory = {
                         if (ownsChapter()) {
                             directoryTarget = target.volumeId to target.chapter.id
@@ -1096,7 +1140,7 @@ internal fun NovelWorkspace(
                     },
                     onResume = { if (ownsDirectory()) resumeBook(detail.book.key, resume) },
                     onRestart = { chapter ->
-                        if (volumeId != null && ownsChapter(chapter)) read(detail.book, volumeId, chapter, position = 0)
+                        if (volumeId != null && ownsChapter(chapter)) read(detail.book, volumeId, chapter, position = 0, restart = true)
                     },
                     directoryChapter = directoryTarget?.takeIf { it.first == volumeId }?.second,
                     matchedChapter = matchedChapter,
@@ -1284,7 +1328,7 @@ internal fun NovelWorkspace(
                     }
                     if (point == null || point != entry || services.readableCheckpoints(latest, listOf(point)).isEmpty()) {
                         problem = "该章节的阅读位置已不可用，可从作品目录重新选择。"
-                    } else read(point.book, point.volumeId, point.chapter, point.blockIndex)
+                    } else read(point.book, point.volumeId, point.chapter, checkpoint = point)
                 },
                 onResume = { resumeBook(it.book.key, it) },
                 onOpenDownload = { entry, position ->
@@ -1295,7 +1339,8 @@ internal fun NovelWorkspace(
                     if (NovelChapterKey(entry.book.key, entry.chapter.id) in services.downloads.value ||
                         latest.downloads.none { it === entry } || latest.readUnavailable || cursor != position) {
                         problem = "离线章节或阅读位置已变化，请重新选择。"
-                    } else read(entry.book, entry.volumeId, entry.chapter, cursor?.blockIndex ?: 0, NovelReaderOrigin.OFFLINE, entry)
+                    } else read(entry.book, entry.volumeId, entry.chapter, origin = NovelReaderOrigin.OFFLINE,
+                        archive = entry, checkpoint = cursor)
                 },
                 onRemoveDownload = {
                     if (activeNow && tabName == NovelTab.DOWNLOADS.name && reading == null && selection == null &&
@@ -1405,7 +1450,7 @@ internal fun NovelWorkspace(
                         problem = "此版本的阅读位置已变化，请重新选择。"
                     } else {
                         switchTo(candidate)
-                        read(point.book, point.volumeId, point.chapter, point.blockIndex, NovelReaderOrigin.DIRECTORY)
+                        read(point.book, point.volumeId, point.chapter, origin = NovelReaderOrigin.DIRECTORY, checkpoint = point)
                     }
                 }
             },

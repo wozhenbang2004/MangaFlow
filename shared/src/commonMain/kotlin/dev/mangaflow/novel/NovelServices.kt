@@ -58,7 +58,9 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     private val mutableFollowing = MutableStateFlow<Map<NovelBookKey, NovelFollowResult>>(emptyMap())
     val following = mutableFollowing.asStateFlow()
     private sealed interface ProgressAction
-    private class Save(val point: NovelCheckpoint) : ProgressAction {
+    private class Save(
+        val point: NovelCheckpoint, val session: NovelReadingSession, val retry: NovelSaveIssue?,
+    ) : ProgressAction {
         val key = point.location
     }
     private class Remove(val target: NovelHistorySelection, val done: CompletableDeferred<Unit>) : ProgressAction
@@ -67,22 +69,30 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         if (action is Remove) action.done.cancel()
     })
     private val pending = MutableStateFlow<List<Save>>(emptyList())
+    val lastSaveIssue = MutableStateFlow<NovelReadingSession?>(null)
 
     init {
         val writer = scope.launch {
             for (action in positions) {
                 when (action) {
                     is Save -> {
-                        // A newer position in this chapter already superseded the queued one.
+                        // Only a newer position from this exact visit can supersede its own write.
                         if (action !in pending.value) continue
                         try {
+                            val session = action.session
+                            if (action.retry !== session.issue.value) continue
                             // Use the timestamp shown while this write was pending, including
                             // when a removal for that exact history is already in the channel.
-                            library.saveProgress(action.point)
+                            library.saveProgress(action.point, action.retry?.changed ?: session.committed)
+                            session.committed = NovelReadingBaseline(action.point, action.point)
+                            session.issue.value = null
+                            lastSaveIssue.compareAndSet(session, null)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
-                        } catch (_: Exception) {
-                            // A failed write falls back to the last durable position.
+                        } catch (failure: Exception) {
+                            val changed = (failure as? NovelPositionChanged)?.current ?: action.retry?.changed
+                            action.session.issue.value = NovelSaveIssue(changed)
+                            lastSaveIssue.value = action.session
                         } finally {
                             pending.update { it - action }
                         }
@@ -118,6 +128,19 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         return mergeRecent(saves.map { it.point }, stored.progress)
     }
 
+    // A turn only needs two cursors. Avoid copying the full chapter history on
+    // the UI thread while the outgoing chapter's checkpoint is being written.
+    fun currentBaseline(location: NovelReadingLocation): NovelReadingBaseline {
+        val saves = pending.value
+        val stored = library.state.value
+        if (saves.isEmpty() || stored.readUnavailable) return stored.baseline(location)
+        return NovelReadingBaseline(
+            saves.firstOrNull { it.key.owner == location.owner }?.point
+                ?: stored.progress.firstOrNull { it.book.key == location.owner },
+            saves.firstOrNull { it.key == location }?.point ?: stored.baseline(location).chapter,
+        )
+    }
+
     private fun mergeRecent(queued: List<NovelCheckpoint>, committed: List<NovelCheckpoint>): List<NovelCheckpoint> {
         val seen = mutableSetOf<NovelBookKey>()
         return buildList {
@@ -130,7 +153,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         val saves = pending.value
         val stored = library.state.value
         if (saves.isEmpty() || stored.readUnavailable) return stored
-        val chapters = saves.map { it.point }
+        val chapters = saves.distinctBy { it.key }.map { it.point }
         val keys = saves.mapTo(mutableSetOf()) { it.key }
         return stored.copy(
             progress = mergeRecent(chapters, stored.progress),
@@ -175,10 +198,22 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
             }
         }
 
-    fun saveProgress(book: NovelBook, volumeId: String, chapter: NovelChapter, position: Int) {
-        val save = Save(NovelCheckpoint(book, volumeId, chapter, position, wallTimeMillis()))
-        pending.update { listOf(save) + it.filterNot { old -> old.key == save.key } }
-        if (positions.trySend(save).isFailure) pending.update { it - save }
+    fun saveProgress(
+        session: NovelReadingSession, book: NovelBook, volumeId: String, chapter: NovelChapter,
+        position: Int, anchor: NovelTextAnchor?, retry: NovelSaveIssue?,
+    ): Boolean {
+        if (session.location != NovelReadingLocation(book.key, volumeId, chapter.id)) return false
+        val issue = session.issue.value
+        if (retry !== issue) return false
+        val save = Save(NovelCheckpoint(book, volumeId, chapter, position, wallTimeMillis(), anchor), session, retry)
+        pending.update { listOf(save) + it.filterNot { old -> old.session === session } }
+        if (positions.trySend(save).isFailure) {
+            pending.update { it - save }
+            session.issue.value = NovelSaveIssue(issue?.changed)
+            lastSaveIssue.value = session
+            return false
+        }
+        return true
     }
 
     suspend fun removeProgress(target: NovelHistorySelection) {

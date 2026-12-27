@@ -286,6 +286,13 @@ internal fun AnimePlayerPane(
         }
     }
     val offeredPosition by controller.resumeOffer.collectAsStateWithLifecycle()
+    val pendingHandoff by controller.handoffOffer.collectAsStateWithLifecycle()
+    val handoff = pendingHandoff?.takeIf { offer ->
+        target == null && !state.resolving && state.pendingPlayback == null && detail?.subject?.id == offer.subjectId &&
+            state.selectedEpisodeId == offer.episodeId && playback.episodeId == offer.episodeId &&
+            playback.assetKey == offer.assetId && playback.sessionGeneration == offer.session &&
+            playback.phase == AnimePlayerPhase.READY
+    }
     val resumeOffer = offeredPosition?.takeIf { offer ->
         target == null && !state.resolving && detail?.subject?.id == offer.subjectId &&
             state.selectedEpisodeId == offer.episodeId && playback.episodeId == offer.episodeId &&
@@ -619,8 +626,8 @@ internal fun AnimePlayerPane(
         }
     }
     val desktopNotice = state.notice.takeIf { desktop }
-    LaunchedEffect(resumeOffer, desktopNotice, hoverEnabled) {
-        if ((resumeOffer != null || desktopNotice != null) && hoverEnabled) interact()
+    LaunchedEffect(resumeOffer, handoff, desktopNotice, hoverEnabled) {
+        if ((resumeOffer != null || handoff != null || desktopNotice != null) && hoverEnabled) interact()
     }
     fun browseBack(): Boolean {
         val visit = browseVisit?.takeIf { active && it.subjectId == subject?.id } ?: return false
@@ -723,6 +730,18 @@ internal fun AnimePlayerPane(
             lastSeek = AnimeSeekReturn(current.positionMs, offer.positionMs, after.timelineGeneration, monotonicTimeMillis())
             interact()
         }
+    }
+    fun chooseHandoff(offer: AnimeHandoffOffer, useSaved: Boolean) {
+        val current = player.state.value
+        if (!ownsSeek(current) || !playback.owns(current) || seekEdit.busy || !showChrome) return
+        controller.chooseHandoff(offer, current, useSaved)
+        val after = player.state.value
+        val targetMs = offer.positionMs
+        if (useSaved && targetMs != null && playback.sameMedia(after) &&
+            after.timelineGeneration == current.timelineGeneration + 1 &&
+            after.lastUserSeekPositionMs == targetMs && after.phase != AnimePlayerPhase.ERROR)
+            lastSeek = AnimeSeekReturn(current.positionMs, targetMs, after.timelineGeneration, monotonicTimeMillis())
+        interact()
     }
     fun returnFromSeek(point: AnimeSeekReturn) {
         val live = player.state.value
@@ -1526,7 +1545,7 @@ internal fun AnimePlayerPane(
                     .padding(horizontal = if (desktop) 20.dp else 8.dp, vertical = if (desktop) 10.dp else 4.dp),
                     contentAlignment = Alignment.BottomCenter) {
                     val hasTimeline = canControl && playback.hasTimeline
-                    val hasNotice = resumeOffer != null || state.notice != null || playback.notice != null
+                    val hasNotice = handoff != null || resumeOffer != null || state.notice != null || playback.notice != null
                     val canOpenSources = episode != null && detail?.isLocalVideo != true && !inlineWatching && (!showStage || compactStage)
                     val canOpenWatching = !inlineWatching && detail != null
                     val dockWidth = when {
@@ -1555,6 +1574,7 @@ internal fun AnimePlayerPane(
                             nextPreparation = state.nextEpisodePreparation,
                             workspaceNotice = state.notice, onDismissNotice = controller::dismissNotice,
                             resumeOffer = resumeOffer, onResume = ::acceptResume,
+                            handoff = handoff, onHandoff = ::chooseHandoff,
                             centralTransport = centralTransport, canControl = canControl, desktop = desktop,
                             sourceName = playbackSource,
                             onSources = if (canOpenSources) ::showSources else null,
@@ -2317,6 +2337,7 @@ private fun AnimePlayerTimeline(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome, observations: State<AnimePlayerState>,
     previous: AnimeEpisode?, next: AnimeEpisode?, onEpisode: (AnimeEpisode) -> Unit,
@@ -2327,6 +2348,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
     seekPreview: AnimeTimelineEdit, timelineInteractive: Boolean,
     workspaceNotice: String?, onDismissNotice: () -> Unit,
     resumeOffer: AnimeResumeOffer?, onResume: (AnimeResumeOffer) -> Unit,
+    handoff: AnimeHandoffOffer?, onHandoff: (AnimeHandoffOffer, Boolean) -> Unit,
     nextPreparation: AnimeNextEpisodePreparation?, centralTransport: Boolean, canControl: Boolean, desktop: Boolean,
     sourceName: String?, onSources: (() -> Unit)?, onSubtitles: (() -> Unit)?,
     fullscreen: Boolean, onFullscreen: () -> Unit, onWatching: (() -> Unit)?, watchingFocus: FocusRequester,
@@ -2397,7 +2419,36 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
             if (!desktop) nextEpisode()
         }
         Column {
-            if (resumeOffer != null && canSeek) Row(Modifier.fillMaxWidth(),
+            if (handoff != null && canControl) {
+                val position = handoff.positionMs
+                val fits by remember(handoff, observations) {
+                    derivedStateOf { position != null && position in 1L until observations.value.durationMs }
+                }
+                val message = when {
+                    position == null -> "接力记录已更新，本机进度暂停保存"
+                    !fits -> "本片无法定位到 ${animeTime(position)}，已保留原进度"
+                    else -> "本机暂停保存，请核对版本后选择进度"
+                }
+                val actions: @Composable () -> Unit = {
+                    FlowRow {
+                        MotionTextButton(onClick = { onHandoff(handoff, false) }, modifier = Modifier.heightIn(min = 44.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp)) {
+                            AnimeGlassLabel("改用本机", style = MaterialTheme.typography.labelMedium)
+                        }
+                        if (position != null && fits) MotionTextButton(onClick = { onHandoff(handoff, true) },
+                            modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 6.dp)) {
+                            AnimeGlassLabel("接回 ${animeTime(position)}", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+                if (wide) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    AnimeGlassLabel(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                    actions()
+                } else {
+                    AnimeGlassLabel(message, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                    actions()
+                }
+            } else if (resumeOffer != null && canSeek) Row(Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically) {
                 AnimeGlassLabel("新片源的时间轴尚未确认", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)

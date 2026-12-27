@@ -39,7 +39,10 @@ internal fun TodayRelay(controller: LanReadingSyncController, manage: (Boolean) 
     val receipt = maxOf(state.lastSyncAt, state.lastPushAt)
     val issue = state.conflicts.isNotEmpty()
     val hint = when {
-        issue -> "${state.conflicts.size} 部作品有不同进度，点此核对"
+        issue -> remember(state.conflicts) {
+            val count = state.conflicts.distinctBy { it.work }.size
+            "$count 部作品 · ${state.conflicts.size} 条记录待核对"
+        }
         !state.enabled -> "在同一局域网接续阅读进度"
         state.pairingOpen || state.pairing != null || state.inviteAttempt != null -> "查看设备配对"
         state.busy -> "正在与设备通信"

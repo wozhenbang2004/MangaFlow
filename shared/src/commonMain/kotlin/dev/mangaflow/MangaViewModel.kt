@@ -285,6 +285,7 @@ data class ReadingSession(
     val startAtBeginning: Boolean = false,
     val initialPageIndex: Int? = null,
     val downloadedRead: DownloadedMangaReadTarget? = null,
+    val resumeRecent: Boolean = false,
 )
 
 data class LibraryOpenState(
@@ -3098,7 +3099,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val chapters = current.detail?.chapters ?: downloadedChapters(current.manga.id)
         // A saved edition outside this catalogue still needs the history recovery path.
         if (findSourceChapter(chapters, progress.chapterId) == null) continueReading(progress)
-        else openCatalogChapter(progress.chapterId)
+        else openCatalogChapter(progress.chapterId, resumeRecent = library.progressFor(progress.manga.id) == progress)
     }
 
     internal fun readCatalogDownload(entry: DownloadEntry, startAtBeginning: Boolean) {
@@ -3112,14 +3113,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         openCatalogChapter(entry.chapter.id, startAtBeginning)
     }
 
-    private fun openCatalogChapter(chapterId: String, startAtBeginning: Boolean = false) {
+    private fun openCatalogChapter(chapterId: String, startAtBeginning: Boolean = false, resumeRecent: Boolean = false) {
         val current = _detail.value ?: return
         val chapters = current.detail?.chapters ?: downloadedChapters(current.manga.id)
         val selected = findSourceChapter(chapters, chapterId) ?: return
         val needsCatalog = current.loading || current.error != null || current.detail == null ||
             current.manga.sourceUrl != LOCAL_SOURCE_URL && !repository.isCatalogFresh(current.manga.id)
         beginReading(ReadingSession(current.manga, selectedChapters(chapters, selected), selected.id,
-            chaptersLoading = needsCatalog, startAtBeginning = startAtBeginning))
+            chaptersLoading = needsCatalog, startAtBeginning = startAtBeginning,
+            resumeRecent = resumeRecent && selected.id == chapterId))
         if (needsCatalog) loadReadingCatalog()
     }
 
@@ -3141,7 +3143,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     }
 
     fun continueReading(progress: ReadingProgress) {
-        openSavedChapter(progress.manga, progress.chapterId, progress.chapterTitle, restoreHistorySource = true)
+        openSavedChapter(progress.manga, progress.chapterId, progress.chapterTitle, restoreHistorySource = true,
+            requestedRecent = progress.takeIf { library.progressFor(it.manga.id) == it })
     }
 
     fun openPageCollection(collection: PageCollection) {
@@ -3288,6 +3291,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         collection: PageCollection? = null, adoptedCopyTarget: SavedResumeTarget? = null,
         restoreHistorySource: Boolean = false,
         downloadedRead: DownloadedMangaReadTarget? = null,
+        requestedRecent: ReadingProgress? = null,
     ) {
         cancelLibraryReading()
         val requestId = libraryOpenRequestId
@@ -3295,7 +3299,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val accountVersion = accountRepository.sessionVersion
         _libraryOpening.value = LibraryOpenState(manga)
         libraryOpenRetry = {
-            openSavedChapter(manga, chapterId, chapterTitle, fallback, collection, adoptedCopyTarget, restoreHistorySource, downloadedRead)
+            openSavedChapter(manga, chapterId, chapterTitle, fallback, collection, adoptedCopyTarget, restoreHistorySource,
+                downloadedRead, requestedRecent)
         }
         val request = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -3380,13 +3385,19 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 val chapters = selectedChapters(prepared?.third ?: retainedChapters(emptyList(), offline), chapter)
                 val hasCurrentCatalog = catalogChapter != null && snapshot?.fresh == true
                 val needsCatalog = if (local) offline.isEmpty() else !hasCurrentCatalog
+                if (requestedRecent != null && library.progressFor(manga.id)?.chapterId != requestedRecent.chapterId) {
+                    cancelLibraryReading()
+                    messages.trySend("续读章节已变化，请重新选择。")
+                    return@launch
+                }
                 // Detach before beginReading cancels previous navigation intents.
                 libraryOpenJob = null
                 _libraryOpening.value = null
                 closeDetail()
                 // Full catalogue and download-store restoration stay independent of the first image request.
                 beginReading(ReadingSession(downloadedRead?.entry?.manga ?: cached?.manga ?: manga, chapters, chapter.id,
-                    chaptersLoading = needsCatalog, collection = collection, downloadedRead = downloadedRead))
+                    chaptersLoading = needsCatalog, collection = collection, downloadedRead = downloadedRead,
+                    resumeRecent = requestedRecent != null && chapter.id == requestedRecent.chapterId))
                 if (needsCatalog) loadReadingCatalog()
             } catch (cancel: CancellationException) {
                 throw cancel

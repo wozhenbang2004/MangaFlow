@@ -38,11 +38,15 @@ import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.sync.LanBackgroundReceiveSetting
 import dev.mangaflow.sync.LanReadingConflict
+import dev.mangaflow.sync.LanReadingChoice
+import dev.mangaflow.sync.LanReadingRecord
+import dev.mangaflow.sync.LanReviewArea
 import dev.mangaflow.sync.LanReadingDirection
 import dev.mangaflow.sync.LanReadingInvitation
 import dev.mangaflow.sync.LanReadingSyncController
 import dev.mangaflow.sync.LanReadingSyncState
 import dev.mangaflow.ui.motion.MotionBottomSheet
+import dev.mangaflow.ui.motion.LocalMotionSheetAcceptsCallbacks
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -129,6 +133,19 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
     val reviewing = showConflicts && state.conflicts.isNotEmpty() && pairing == null
     val list = rememberLazyListState()
     val conflictsList = rememberLazyListState()
+    var area by remember(reviewing) { mutableStateOf<LanReviewArea?>(null) }
+    var query by remember(reviewing) { mutableStateOf("") }
+    var deletionsOnly by remember(reviewing) { mutableStateOf(false) }
+    val visibleConflicts = remember(state.conflicts, reviewing, area, query, deletionsOnly) {
+        if (!reviewing) emptyList() else {
+            val text = query.trim()
+            state.conflicts.filter { conflict ->
+                (area == null || area == conflict.area) && (!deletionsOnly || conflict.hasDeletion) &&
+                    (text.isEmpty() || conflict.title.contains(text, true) || conflict.kind.contains(text, true) ||
+                        conflict.choices.any { it.device.contains(text, true) || it.position.contains(text, true) })
+            }
+        }
+    }
     LaunchedEffect(pairing?.session, state.conflicts.isEmpty()) {
         if (pairing != null || state.conflicts.isEmpty()) showConflicts = false
         if (pairing != null) list.scrollToItem(0)
@@ -136,7 +153,7 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
     var inspecting by remember { mutableStateOf<String?>(null) }
     var removing by remember(inspecting) { mutableStateOf(false) }
     // Keep the draft above lazy item disposal. Leaving the review tab discards it.
-    var expanded by remember(reviewing) { mutableStateOf<String?>(null) }
+    var expanded by remember(reviewing, area, query, deletionsOnly) { mutableStateOf<String?>(null) }
     var draft by remember(expanded) { mutableStateOf<LanReviewDraft?>(null) }
     LaunchedEffect(state.conflicts, expanded) {
         if (expanded != null && state.conflicts.none { it.key == expanded }) expanded = null
@@ -151,8 +168,9 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
 
     // Leaving the sheet closes first-contact admission, while established sync remains enabled.
     DisposableEffect(controller) { onDispose { controller.closePairing() } }
-    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 620.dp) { dismiss ->
+    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 720.dp) { dismiss ->
         val height = LocalMangaWindow.current.height
+        val accepting = LocalMotionSheetAcceptsCallbacks.current
         Column(Modifier.fillMaxWidth()
             .heightIn(max = if (desktop) height.coerceAtMost(720.dp) else (height - 64.dp).coerceAtLeast(200.dp))
             .padding(horizontal = 20.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -294,6 +312,8 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         Text("单向传输不含番剧。账号、播放地址、缓存、离线文件与画质设置只在本机保留。",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        Text("游戏存档在游戏库的存档管理中单独备份和恢复。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         if (state.active && !state.pairingOpen) MotionTextButton(onClick = controller::beginPairing,
                             enabled = canInvite) { Text("与旧版设备配对") }
                     }
@@ -304,27 +324,35 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
                     }
                 }
                 if (reviewing) item(key = "conflicts-title") {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("先选版本，再确认。暂用版本按时间选取，删除优先。",
-                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                        Text("章节位置和续读位置分别处理。时间按本机时区显示。",
-                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                    }
+                    LanReviewTools(state.conflicts, visibleConflicts, area, query, deletionsOnly,
+                        enabled = state.resolvingKey == null, changeArea = { area = it },
+                        changeQuery = { query = it }, toggleDeletions = { deletionsOnly = !deletionsOnly })
                 }
-                if (reviewing) items(state.conflicts, key = { "conflict:${it.key}" }) { conflict ->
+                if (reviewing && visibleConflicts.isEmpty()) item(key = "no-conflicts-matched") {
+                    EmptyMessage("没有符合筛选条件的记录", "可以查看其他专区，或清除当前条件。",
+                        "查看全部") { area = null; query = ""; deletionsOnly = false }
+                }
+                if (reviewing) items(visibleConflicts, key = { "conflict:${it.key}" }) { conflict ->
                     val open = expanded == conflict.key
                     val saving = state.resolvingKey == conflict.key
                     Column(Modifier.fillMaxWidth().accountReviewRow(open), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(conflict.title, style = MaterialTheme.typography.bodyMedium, maxLines = if (open) Int.MAX_VALUE else 2,
-                            overflow = TextOverflow.Ellipsis)
                         MotionTextButton(onClick = { expanded = if (open) null else conflict.key },
-                            enabled = state.resolvingKey == null, modifier = Modifier.heightIn(min = 44.dp)) {
+                            enabled = state.resolvingKey == null, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                            shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(8.dp)) {
                             val action = when {
                                 saving -> "正在确认…"
-                                open -> "收起版本"
-                                else -> "查看 ${conflict.choices.size} 个版本"
+                                open -> "收起"
+                                else -> "比较 ${conflict.choices.size} 项"
                             }
-                            Text("${conflict.kind} · $action", fontSize = 12.sp)
+                            Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(conflict.title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface,
+                                    maxLines = if (open) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+                                Text("${conflict.area.label} · ${conflict.kind}" +
+                                    if (conflict.hasDeletion) " · 含删除" else "",
+                                    color = if (conflict.hasDeletion) colors.error else colors.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                            Text(action, style = MaterialTheme.typography.labelLarge)
                         }
                         if (open) LanConflictReview(conflict, draft, saving, state.conflictNotice == null,
                             onSelect = { selection ->
@@ -332,7 +360,8 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
                                 draft = selection
                             },
                             onConfirm = { selection ->
-                                if (expanded == conflict.key && draft == selection) controller.chooseConflict(conflict, selection.id)
+                                if (accepting() && expanded == conflict.key && draft == selection &&
+                                    conflict.record == selection.reviewed) controller.chooseConflict(conflict, selection.id)
                             }
                         )
                     }
@@ -342,7 +371,38 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, reviewFir
     }
 }
 
-private data class LanReviewDraft(val id: String, val reviewed: Set<String>)
+private data class LanReviewDraft(val id: String, val reviewed: LanReadingRecord)
+
+@Composable
+private fun LanReviewTools(
+    all: List<LanReadingConflict>, shown: List<LanReadingConflict>, area: LanReviewArea?,
+    query: String, deletionsOnly: Boolean, enabled: Boolean,
+    changeArea: (LanReviewArea?) -> Unit, changeQuery: (String) -> Unit, toggleDeletions: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val counts = remember(all) { all.groupingBy { it.area }.eachCount() }
+    val scopes = remember(counts, area) { listOf(null) + LanReviewArea.entries.filter { it in counts || it == area } }
+    val workCount = remember(shown) { shown.distinctBy { it.work }.size }
+    val deletions = remember(all) { all.count { it.hasDeletion } }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (scopes.size > 2 || area != null) CollectionTabs(scopes.map { it?.label ?: "全部" },
+            scopes.indexOf(area), { changeArea(scopes[it]) }, enabled = enabled,
+            counts = scopes.map { if (it == null) all.size else counts[it] ?: 0 }, unit = "条")
+        if (all.size > 4 || query.isNotEmpty()) CatalogueKeywordField(query,
+            { changeQuery(it.take(96).trimEnd { c -> c.isHighSurrogate() }) },
+            "查找作品、设备或进度", enabled)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("$workCount 部作品  ·  ${shown.size} 条记录", Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall)
+            if (deletions > 0 || deletionsOnly) MotionTextButton(toggleDeletions, enabled = enabled,
+                modifier = Modifier.heightIn(min = 44.dp).semantics { selected = deletionsOnly }) {
+                Text(if (deletionsOnly) "取消删除筛选" else "含删除 · $deletions", color = colors.error)
+            }
+        }
+        Text("暂用最新记录，有删除时优先暂用删除。选择并确认后只处理这一条，其他位置需分别核对。",
+            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -351,20 +411,21 @@ private fun LanConflictReview(
     onSelect: (LanReviewDraft?) -> Unit, onConfirm: (LanReviewDraft) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val reviewed = draft?.takeIf { it.reviewed == conflict.versionIds }
+    val reviewed = draft?.takeIf { it.reviewed == conflict.record }
     if (draft != null && reviewed == null && showRefreshHint) {
         Text("候选已更新，请重新选择。", Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             style = MaterialTheme.typography.bodySmall, color = colors.primary)
     }
-    conflict.choices.forEach { choice ->
-        key(choice.id, conflict.versionIds) {
+    val candidate: @Composable (LanReadingChoice) -> Unit = { choice ->
+        key(choice.id, conflict.record) {
             val picked = reviewed?.id == choice.id
             MotionTextButton(
-                onClick = { onSelect(if (picked) null else LanReviewDraft(choice.id, conflict.versionIds)) },
+                onClick = { onSelect(if (picked) null else LanReviewDraft(choice.id, conflict.record)) },
                 enabled = !saving,
                 colors = if (picked) ButtonDefaults.textButtonColors(
                     containerColor = colors.secondaryContainer, contentColor = colors.onSecondaryContainer)
-                    else ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
+                    else ButtonDefaults.textButtonColors(containerColor = colors.surfaceContainer,
+                        contentColor = colors.onSurface),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).semantics { selected = picked },
             ) {
@@ -380,6 +441,9 @@ private fun LanConflictReview(
             }
         }
     }
+    val choices = conflict.choices
+    if (choices.size == 2) ReviewComparison({ candidate(choices[0]) }, { candidate(choices[1]) })
+    else for (choice in choices) candidate(choice)
     if (reviewed == null) return
     val chosen = conflict.choices.firstOrNull { it.id == reviewed.id } ?: return
     val summary = if (chosen.deleted) "将沿用「${chosen.device}」的删除操作，清除这条${conflict.kind}记录。"

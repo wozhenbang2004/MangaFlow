@@ -46,6 +46,9 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
         sourceTitle: String? = null,
         sourceCreatedAt: Long? = null,
         cloudVersionKey: String? = null,
+        edition: GalSaveEdition? = null,
+        localBinding: String? = null,
+        beforePublish: () -> Unit = {},
         copy: suspend (Path) -> GalSaveCopyLimit,
     ): GalSaveBackup {
         Files.createDirectories(directory)
@@ -58,12 +61,15 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
             check(copied.files > 0 || preRestore) { "该存档目录还没有文件。" }
             val now = wallTimeMillis()
             val backup = GalSaveBackup(id, sourceCreatedAt ?: now, copied.files, preRestore, sourceTitle, copied.bytes, now,
-                cloudVersionKey)
+                cloudVersionKey, copied.fingerprint(), edition, localBinding)
             val metadata = JSONObject().put("createdAt", backup.createdAt).put("fileCount", copied.files)
                 .put("preRestore", preRestore).put("sourceTitle", sourceTitle)
-                .put("payloadBytes", copied.bytes).put("addedAt", now)
+                .put("payloadBytes", copied.bytes).put("addedAt", now).putSaveInfo(backup)
             if (cloudVersionKey != null) metadata.put("cloudVersion", cloudVersionKey)
+            if (localBinding != null) metadata.put("localBinding", localBinding)
             Files.write(pending.resolve("version-1"), metadata.toString().encodeToByteArray())
+            currentCoroutineContext().ensureActive()
+            beforePublish()
             Files.move(pending, directory.resolve(id), ATOMIC_MOVE)
             return backup
         } finally {
@@ -89,7 +95,9 @@ internal class GalSaveSnapshots(dataDirectory: Path, gameId: String) {
             check(createdAt > 0 && addedAt > 0 && fileCount in 0..20_000 && (fileCount > 0 || preRestore))
             check(bytes == null || bytes in 0L..(2L * 1024 * 1024 * 1024) && (fileCount > 0 || bytes == 0L))
             GalSaveBackup(id, createdAt, fileCount, preRestore, stored.optString("sourceTitle", null), bytes, addedAt,
-                stored.optString("cloudVersion", null)?.takeIf(galCloudVersionKey::matches))
+                stored.optString("cloudVersion", null)?.takeIf(galCloudVersionKey::matches),
+                stored.saveFingerprint(), stored.saveEdition(),
+                stored.optString("localBinding", null)?.also { check(galCloudVersionKey.matches(it)) })
         }.getOrNull()
     }
 }
@@ -100,6 +108,31 @@ internal fun galBackupDirectoryName(gameId: String): String =
 private val galBackupId = Regex("[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 private val galCloudVersionKey = Regex("[0-9a-f]{64}")
 
+internal fun JSONObject.putSaveInfo(backup: GalSaveBackup): JSONObject = apply {
+    backup.payloadSha256?.let { put("payloadSha256", it) }
+    backup.edition?.let { edition ->
+        put("saveEngine", edition.engine.name)
+        put("saveRunner", edition.runner.name)
+        edition.androidVersion?.let { put("saveAppVersion", it) }
+    }
+}
+
+internal fun JSONObject.saveFingerprint(): String? {
+    if (!has("payloadSha256")) return null
+    return optString("payloadSha256").also {
+        check(galCloudVersionKey.matches(it)) { "存档内容校验记录无效。" }
+    }
+}
+
+internal fun JSONObject.saveEdition(): GalSaveEdition? {
+    if (!has("saveEngine") && !has("saveRunner") && !has("saveAppVersion")) return null
+    return GalSaveEdition(
+        GalEngine.entries.firstOrNull { it.name == optString("saveEngine") } ?: GalEngine.UNKNOWN,
+        GalRunner.entries.firstOrNull { it.name == optString("saveRunner") } ?: GalRunner.AUTO,
+        optLong("saveAppVersion").takeIf { it > 0 },
+    )
+}
+
 internal class GalSaveCopyLimit {
     var files: Int = 0
         private set
@@ -107,20 +140,37 @@ internal class GalSaveCopyLimit {
     var bytes = 0L
         private set
 
-    fun matches(backup: GalSaveBackup) =
-        files == backup.fileCount && (backup.payloadBytes == null || bytes == backup.payloadBytes)
+    // Hash during the existing copy. Sort per-file digests so SAF, ZIP and desktop enumeration
+    // order and timestamp precision cannot alter the result. No filename leaves this object.
+    private val content = MessageDigest.getInstance("SHA-256")
+    private val records = ArrayList<String>()
+
+    fun fingerprint(): String {
+        val tree = MessageDigest.getInstance("SHA-256")
+        records.sort()
+        for (record in records) tree.update(record.encodeToByteArray())
+        return tree.digest().galCloudHex()
+    }
+
+    fun matches(backup: GalSaveBackup) = files == backup.fileCount &&
+        (backup.payloadBytes == null || bytes == backup.payloadBytes) &&
+        (backup.payloadSha256 == null || fingerprint() == backup.payloadSha256)
 
     fun visit() {
         check(++entries <= 20_000) { "存档目录内容过多，请选择该游戏的专用存档目录。" }
     }
 
-    fun addFile() {
+    fun addFile(name: String) {
+        val leaf = MessageDigest.getInstance("SHA-256")
+        leaf.update(name.encodeToByteArray())
+        records.add(leaf.digest(content.digest()).galCloudHex())
         files++
     }
 
-    fun addBytes(count: Long) {
+    fun addBytes(buffer: ByteArray, count: Int) {
         bytes += count
         check(bytes <= 2L * 1024 * 1024 * 1024) { "存档目录超过 2 GB，请选择更具体的目录。" }
+        content.update(buffer, 0, count)
     }
 }
 

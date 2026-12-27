@@ -747,11 +747,6 @@ internal fun GalgameWorkspace(
         launching = game.title to runner
         scope.launch {
             try {
-                if (platformKind == PlatformKind.ANDROID) {
-                    library.syncHostHistory(game.id)
-                    val prior = game.requestedRunner?.takeIf { it.inKayo } ?: resolveGalRunner(game)
-                    if (prior.inKayo && prior != runner) protectGalCoreSwitch(context, game.copy(runner = prior))
-                }
                 var target = game
                 var route = runner
                 if (game.hasWindowsFolder) {
@@ -765,8 +760,10 @@ internal fun GalgameWorkspace(
                 suspend fun startTarget(): GalLaunchResult? {
                     currentCoroutineContext().ensureActive()
                     if (!workspaceActive || platformKind == PlatformKind.ANDROID && lifecycle != Lifecycle.State.RESUMED) return null
-                    return if (route == GalRunner.WINDOWS) library.startWindowsGame(target, route)
-                        else launchGalGame(context, target, route)
+                    return library.startGame(target, route) {
+                        currentCoroutineContext().ensureActive()
+                        workspaceActive && (platformKind != PlatformKind.ANDROID || lifecycle == Lifecycle.State.RESUMED)
+                    }
                 }
                 val result = startTarget() ?: return@launch
                 if (target.hasWindowsFolder && result.status == GalLaunchStatus.INVALID_ENTRY && windowsEntry == null) {
@@ -776,10 +773,7 @@ internal fun GalgameWorkspace(
                 ensureActive()
                 when (result.status) {
                     GalLaunchStatus.STARTED -> {
-                        if (route != GalRunner.WINDOWS) {
-                            library.trackSession(game.id, result.session)
-                            save { library.noteOpened(game.id) }
-                        }
+                        if (route != GalRunner.WINDOWS) save { library.noteOpened(game.id) }
                         if (target.preferEmbeddedWindow && result.session?.display != null) playingId = game.id
                         else notify(result.message)
                     }

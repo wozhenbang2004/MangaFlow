@@ -6,6 +6,8 @@ import dev.mangaflow.platform.PlatformContext
 
 internal actual val galSaveBackupsAvailable: Boolean = false
 
+internal actual suspend fun galSaveRecoveryWarning(context: PlatformContext, game: GalGame): String? = null
+
 @Composable
 internal actual fun rememberGalBackupExportPicker(onResult: (String?) -> Unit): GalBackupExportLauncher =
     remember(onResult) { GalBackupExportLauncher { onResult(null) } }

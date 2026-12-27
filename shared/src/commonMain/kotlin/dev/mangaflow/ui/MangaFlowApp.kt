@@ -2849,6 +2849,7 @@ private fun MangaFlowContent(
                                 initialCollection = current.session.collection,
                                 startAtBeginning = current.session.startAtBeginning,
                                 initialPageIndex = current.session.initialPageIndex,
+                                resumeRecent = current.session.resumeRecent,
                                 downloadedRead = current.session.downloadedRead,
                                 offlineSourceRegistry = model.bodySources,
                                 sourceResumePolicy = sourceResumePolicy,

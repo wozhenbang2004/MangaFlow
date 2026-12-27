@@ -66,7 +66,22 @@ internal data class AnimeLibraryState(
     val cloudPreference: CloudPreference = CloudPreference(),
     /** In-flight handoff writes can arrive after a swipe. Restoring a backup starts a new epoch. */
     val clearedEpisodes: Map<Pair<String, String>, Long> = emptyMap(),
+    /** Process-local only. Sync can replace this episode or the work's recent pointer during playback. */
+    val handoffVersions: Map<Pair<String, String>, Long> = emptyMap(),
 ) {
+    fun handoffVersion(subjectId: String, episodeId: String): Long =
+        if (handoffVersions.isEmpty()) 0L else
+            (handoffVersions[subjectId to ""] ?: 0L) + (handoffVersions[subjectId to episodeId] ?: 0L)
+
+    fun ownedProgress(subjectId: String, episodeId: String): AnimeWatchProgress? {
+        val explicit = progress[episodeId]
+        if (explicit != null) return explicit.takeIf { (it.subjectId == subjectId ||
+            it.subjectId.isBlank() && legacyProgressOwners[episodeId] == subjectId) &&
+            it.updatedAt > (clearedHistoryAt[subjectId] ?: -1L) }
+        if (entries[subjectId]?.resume?.episodeId != episodeId) return null
+        return legacyResumeOffsets[episodeId]?.takeIf { it.subjectId == subjectId }
+    }
+
     // Build the legacy claims once per snapshot, including ambiguous claims. Never choose a
     // work by the order of its entry or remove a shared legacy key on behalf of one work.
     val unassignedEpisodes by lazy { progress.filterValues { it.subjectId.isBlank() }.keys }
@@ -216,6 +231,13 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                 progress.updatedAt <= (before.clearedEpisodes[key] ?: -1L)) return@withLock false
             val entry = before.entries[subject.id] ?: AnimeLibraryEntry(subject)
             val previous = before.progress[progress.episodeId]
+            if (progress.subjectId != subject.id) return@withLock false
+            if (previous != null && previous.subjectId != subject.id) {
+                if (previous.subjectId.isNotBlank()) return@withLock false
+                // A fresh verified playback may fill an unclaimed legacy slot, never a disputed one.
+                val owners = before.legacyProgressOwners
+                if (progress.episodeId in owners && owners[progress.episodeId] != subject.id) return@withLock false
+            }
             if (previous != null && previous.updatedAt > progress.updatedAt) return@withLock false
             val completed = entry.completedEpisodeIds + if (progress.completed) setOf(progress.episodeId) else emptySet()
             val resume = entry.resume?.takeIf {
@@ -270,14 +292,8 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
     fun trackingTarget(subjectId: String, providerId: String, ownerId: String): String? =
         mutableState.value.trackingTargets[trackingKey(subjectId, providerId, ownerId)]
 
-    fun progressFor(subjectId: String, episodeId: String): AnimeWatchProgress? {
-        val before = mutableState.value
-        val explicit = before.progress[episodeId]
-        if (explicit != null) return explicit.takeIf { (it.subjectId.isEmpty() || it.subjectId == subjectId) &&
-            it.updatedAt > (before.clearedHistoryAt[subjectId] ?: -1L) }
-        if (before.entries[subjectId]?.resume?.episodeId != episodeId) return null
-        return before.legacyResumeOffsets[episodeId]?.takeIf { it.subjectId == subjectId }
-    }
+    fun progressFor(subjectId: String, episodeId: String): AnimeWatchProgress? =
+        mutableState.value.ownedProgress(subjectId, episodeId)
 
     suspend fun setCloudPreference(value: CloudPreference) = update { it.copy(cloudPreference = value) }
 
@@ -297,6 +313,8 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             before.entries + (subject.id to AnimeLibraryEntry(subject))
         before.copy(entries = entries, confirmedCloudMappings = before.confirmedCloudMappings + (subject.id to corrected))
     }
+
+    internal suspend fun lanReadingJournal(): String? = writer.withLock { lanLedger }
 
     suspend fun captureLanReading(): LanLibrarySnapshot {
         awaitReady()

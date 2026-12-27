@@ -47,6 +47,7 @@ import dev.mangaflow.anime.AnimeController
 import dev.mangaflow.anime.AnimeEpisode
 import dev.mangaflow.anime.AnimeLibraryEntry
 import dev.mangaflow.anime.AnimeScreenState
+import dev.mangaflow.anime.isHandoff
 import dev.mangaflow.anime.downloads.AnimeDownloadEntry
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
@@ -198,7 +199,11 @@ internal fun AnimeDiscoveryWatchShelf(
                     val progress = entry.resume ?: return@item
                     val title = entry.subject.title.ifBlank { entry.subject.originalTitle.ifBlank { "未命名番剧" } }
                     val whenSeen = remember(progress.updatedAt) { animeWatchRecordTime(progress.updatedAt) }
-                    val source = if (progress.localDownloadId != null) "离线" else animeSourceName(progress.sourceId, state)
+                    val source = when {
+                        progress.isHandoff -> "跨端接力"
+                        progress.localDownloadId != null -> "离线"
+                        else -> animeSourceName(progress.sourceId, state)
+                    }
                     DesktopContextMenuArea(commands(latest), enabled = active) {
                         ResumeSpotlight(title, listOf(whenSeen, source).filter(String::isNotBlank).joinToString(" · "),
                             animeWatchLocation(entry, progress), latest.action, onResume = { choose(latest, onResume) },

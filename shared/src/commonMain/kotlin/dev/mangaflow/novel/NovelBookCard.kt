@@ -42,7 +42,7 @@ import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.searchMatchText
 
 /** One real edition replaces the first row, keeping the same lazy key and focus target.
- * Chapter length is unknown here. The location is a block index, never a percentage. */
+ * A measured in-paragraph percentage is separate from the unknown chapter length. */
 @Composable
 internal fun NovelResumeSpotlight(
     book: NovelBook, point: NovelCheckpoint, source: String, active: Boolean,
@@ -52,7 +52,7 @@ internal fun NovelResumeSpotlight(
         if (point.updatedAt > 0L) formatInstantMillis(point.updatedAt, "MM-dd HH:mm") else null
     }
     val origin = listOfNotNull("上次阅读", source.takeIf(String::isNotBlank), status, time).joinToString(" · ")
-    val location = listOfNotNull("章内位置 ${point.blockIndex + 1L}", point.chapter.title.takeIf(String::isNotBlank))
+    val location = listOfNotNull(point.paragraphPosition(), point.chapter.title.takeIf(String::isNotBlank))
         .joinToString("  ·  ")
     key(point.location) {
         NovelBookCommands(book, active, false, onOpen, point, null, onResume, null, null) { _, _ ->
