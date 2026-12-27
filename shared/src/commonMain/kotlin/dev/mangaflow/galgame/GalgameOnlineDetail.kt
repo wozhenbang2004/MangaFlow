@@ -38,12 +38,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -100,6 +102,10 @@ internal enum class GalEntryMode(val label: String, val playable: Boolean = fals
 internal fun GalGame.isListedGalEdition(device: GalDownloadPlatform?): Boolean =
     (hasGalLaunchTarget() || folderUri != null && device != null) && resolveGalRunner(this) != GalRunner.WINLATOR
 
+internal fun GalGame.sourcesAvailable(sources: List<GalSource>) =
+    (onlineSource == null || onlineSource in sources) &&
+    (catalogReference == null || catalogReference.source in sources)
+
 @Composable
 internal fun galEntryMode(game: GalGame, library: GalGameLibrary, checks: GalAppChecks): GalEntryMode {
     val session = library.runningGame(game.id)
@@ -150,9 +156,9 @@ internal fun GalOnlinePanel(
     onPrepare: (GalOnlineGame, String, String?, String?) -> Unit,
     onApk: suspend (GalOnlineGame, String, GalDownloadedFile) -> Unit,
     onPlayInstalled: (GalGame) -> Unit,
-    onBind: (GalOnlineGame) -> Unit,
+    onBind: (GalOnlineGame, GalGame?) -> Unit,
     onEdit: (GalGame) -> Unit,
-    onSave: (GalOnlineGame) -> Unit,
+    onSave: (GalOnlineGame, List<GalOnlineGame>) -> Unit,
     onArtwork: (GalOnlineGame, GalWorkImage, GalGame?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -161,6 +167,17 @@ internal fun GalOnlinePanel(
     val tab = GalDetailTab.entries.firstOrNull { it.name == tabName } ?: GalDetailTab.OVERVIEW
     var returnToVersions by rememberSaveable(initial.stageId) { mutableStateOf(false) }
     val chosen = visitState.choice ?: initial
+    val account = remember(visitState) { touchGalSessionChanges.value }
+    val currentSources by rememberUpdatedState(enabledSources)
+    val currentActive by rememberUpdatedState(active)
+    if (chosen.source !in enabledSources) {
+        GalPanel("来源暂不可用", onDismiss) {
+            Text("请返回来源设置，检查来源是否已启用和账号授权。", style = MaterialTheme.typography.bodyMedium)
+        }
+        return
+    }
+    fun ownsWork() = account === touchGalSessionChanges.value && chosen.source in currentSources &&
+        (visitState.choice ?: initial).stageId == chosen.stageId
     var detailError by remember(chosen.stageId) { mutableStateOf(false) }
     var detailAttempt by remember(chosen.stageId) { mutableStateOf(0) }
     var detailLoading by remember(chosen.stageId) { mutableStateOf(chosen.source in galDetailSources && chosen.stageId !in visitState.completed) }
@@ -172,7 +189,7 @@ internal fun GalOnlinePanel(
         val refreshing = chosen.stageId in visitState.completed
         fun accepts(result: GalOnlineGame): Boolean =
             result.stageId == chosen.stageId && !result.galCatalogIdentityConflict(chosen) &&
-                (visitState.choice ?: initial).stageId == chosen.stageId
+                ownsWork()
         try {
             val detail = withTimeoutOrNull(24_000L) {
                 loadGalOnlineDetail(context, chosen) { partial ->
@@ -204,15 +221,21 @@ internal fun GalOnlinePanel(
     val preferredId = editingId ?: visitState.selectedBuilds[game.stageId]
         ?: preferredGameId.takeIf { chosen.stageId == initial.stageId }
     val device = currentGalDownloadPlatform
-    val prelinked = remember(anchor, catalogOrigins) {
-        (listOf(anchor) + catalogOrigins.filterNot(anchor::galCatalogIdentityConflict)).distinctBy(GalOnlineGame::stageId)
+    val prelinked = remember(anchor, catalogOrigins, enabledSources) {
+        (listOf(anchor) + catalogOrigins.filterNot(anchor::galCatalogIdentityConflict))
+            .filter { it.source in enabledSources }.distinctBy(GalOnlineGame::stageId)
     }
     val relatedEditions = remember(prelinked, game, chosen.stageId, initial.stageId) {
         prelinked.filter { origin -> game.sameGalWork(origin) ||
             (chosen.stageId == initial.stageId && !game.galCatalogIdentityConflict(origin)) }
     }
-    val records = remember(lookup, game, relatedEditions) {
-        lookup.visibleEditions((listOf(game) + relatedEditions).distinctBy(GalOnlineGame::stageId))
+    val origins = remember(game, relatedEditions) { (listOf(game) + relatedEditions).distinctBy(GalOnlineGame::stageId) }
+    val matches = remember(lookup, origins) { lookup.visibleEditions(origins) }
+    val records = remember(matches, enabledSources) { matches.filter { !it.hidden && it.sourcesAvailable(enabledSources) } }
+    val recordsById = remember(records) { records.associateBy(GalGame::id) }
+    val latestRecords by rememberUpdatedState(recordsById)
+    val canCreate = remember(lookup, origins, matches, preferredId) {
+        preferredId == null && matches.isEmpty() && origins.none { lookup.existingEntry(it) != null }
     }
     val installed = remember(records, device) {
         records.filter { it.isListedGalEdition(device) }.sortedByDescending { it.activityAt(GalRecentScope.ALL) }
@@ -220,21 +243,21 @@ internal fun GalOnlinePanel(
     // The edition chosen in the library or on this visit owns both the launch and the record.
     // A package check finishing earlier or a new most-recent edition must never retarget either.
     val target = if (preferredId != null) installed.firstOrNull { it.id == preferredId }
-        else installed.singleOrNull { library.runningGame(it.id)?.display != null } ?: installed.singleOrNull()
+        else installed.singleOrNull { library.runningGame(it.id)?.display != null }
+            ?: installed.singleOrNull()?.takeIf { records.size == matches.size }
     val mode = target?.let { key(it.id) { galEntryMode(it, library, checks) } }
     val needsChoice = installed.isNotEmpty() && target == null
-    val snapshot = library.items
-    val stored = remember(lookup, snapshot, game, records, target, preferredId, editingId) {
+    val stored = remember(lookup, game, recordsById, target, preferredId) {
         when {
-            editingId != null -> snapshot?.firstOrNull { it.id == editingId && !it.hidden }
             target != null -> target
-            preferredId != null -> records.firstOrNull { it.id == preferredId }
-            else -> lookup.entry(game)?.takeIf { it in records }
+            preferredId != null -> recordsById[preferredId]
+            else -> lookup.entry(game)?.takeIf { recordsById[it.id] == it }
         }
     }
+    val canWrite = canSave && (stored != null || canCreate)
     val imageOwner = if (needsChoice) null else stored?.takeIf { it in records }
-    val images = remember(game, catalogOrigins, imageOwner) {
-        galCoverImages(game, catalogOrigins.filter(game::sameGalWork), imageOwner)
+    val images = remember(game, prelinked, imageOwner) {
+        galCoverImages(game, prelinked.filter(game::sameGalWork), imageOwner)
     }
     val picture = remember(game.stageId, images) { GalCoverState(images, wide = true) }
     val savingRecord = record.saving
@@ -286,11 +309,18 @@ internal fun GalOnlinePanel(
         needsChoice -> "已入库 ${installed.size} 个版本 · 请先选择版本"
         else -> null
     }
+    fun currentVersion(candidate: GalGame): Boolean = ownsWork() && currentActive && !showProfile && recordSettled() &&
+        !candidate.hidden && candidate.sourcesAvailable(currentSources) && latestRecords[candidate.id] == candidate &&
+        library.items?.any { it == candidate } == true
+    fun selectVersion(version: GalGame): Boolean {
+        if (!currentVersion(version)) return false
+        visitState.selectedBuilds[game.stageId] = version.id
+        return true
+    }
     fun stillSelected(candidate: GalGame): Boolean {
         val selectedId = record.draft?.gameId ?: visitState.selectedBuilds[game.stageId]
             ?: preferredGameId.takeIf { chosen.stageId == initial.stageId }
-        return (selectedId == null || selectedId == candidate.id) &&
-            library.items.orEmpty().any { !it.hidden && it.sameLaunchSettings(candidate) }
+        return (selectedId == null || selectedId == candidate.id) && currentVersion(candidate)
     }
     fun openProfile() {
         if (acceptsDetailInput && !leaving && pendingTab == null) showProfile = true
@@ -358,19 +388,44 @@ internal fun GalOnlinePanel(
             secondary = { asMenu, editionsVisible ->
                 val action = stageAction(editionsVisible)
                 key(game.stageId) {
-                    GalDetailTools(asMenu, canOpenWork, canSave, needsChoice, ::openProfile,
+                    GalDetailTools(asMenu, canOpenWork, canWrite, needsChoice, ::openProfile,
                         originLabel = if (action == GalWorkAction.WEB || action == GalWorkAction.SOURCE) null
                             else if (game.browserPlayable) "网页版游玩" else "打开${game.source.title}作品页",
                         onOrigin = { if (recordSettled()) onOpen(game) }, stored = stored != null,
                         onLibrary = {
-                            if (recordSettled()) {
-                                if (stored == null) onSave(game) else onEdit(stored)
+                            if (recordSettled() && ownsWork() && currentActive && canWrite) {
+                                if (stored == null && canCreate) onSave(game, origins)
+                                else stored?.takeIf(::stillSelected)?.let(onEdit)
                             }
                         })
                 }
             }) {
             when (tab) {
                 GalDetailTab.OVERVIEW -> {
+                    if (library.loaded && !library.unreadable && preferredId != null && stored == null && !needsChoice)
+                        Text("原先选择的本机版本已不可用，请重新核对游戏库。", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (stored != null || needsChoice) {
+                        GalEditionSummary(stored.takeIf { showRecord }, mode, installed.size, library, acceptsDetailInput) {
+                            selectTab(GalDetailTab.EDITIONS)
+                        }
+                    }
+                    if (canWrite && canCreate && showRecord) {
+                        GalEditionActions(library, null, canOpenWork, game, origins) {
+                            ownsWork() && currentActive && recordSettled()
+                        }
+                    }
+                    if (stored != null && showRecord) {
+                        if (stored.id in library.failedPlaytimes)
+                            GalLastPlaySummary(stored, library, enabled = canSave && recordSettled())
+                        GalLibraryRecordControls(stored, library, record, canSave && acceptsDetailInput) {
+                            GalEditionActions(library, stored, canWrite && canOpenWork, game, origins, inRow = true) {
+                                stillSelected(stored)
+                            }
+                        }
+                        if (record.changed && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     if (detailError || game.profile.warnings.isNotEmpty()) {
                         if (detailError && chosen.stageId in visitState.details) Text("更新失败，已保留上次读取的资料。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -382,18 +437,9 @@ internal fun GalOnlinePanel(
                             })
                         }
                     }
-                    if (target != null || needsChoice) {
-                        GalEditionSummary(target, mode, installed.size, activity, acceptsDetailInput) {
-                            selectTab(GalDetailTab.EDITIONS)
-                        }
-                    }
                     GalProfileSynopsis(synopsis, summary.descriptions.size, acceptsDetailInput, ::openProfile)
                     GalDetailSourceLink(game, acceptsDetailInput) { selectTab(GalDetailTab.SOURCES) }
                     if (stored != null && showRecord) {
-                        GalLastPlaySummary(stored, library, enabled = canSave && recordSettled())
-                        GalLibraryRecordControls(stored, library, record, canSave && acceptsDetailInput)
-                        if (record.changed && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。",
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (device == GalDownloadPlatform.ANDROID && (stored.requestedRunner != null ||
                             stored.lastHostSession != null || stored.id in library.pendingHostWrites)) {
                             GalLastHostDetails(stored, library)
@@ -404,22 +450,22 @@ internal fun GalOnlinePanel(
                 }
                 GalDetailTab.EDITIONS -> {
                     if (installed.isNotEmpty()) {
-                        Text("本机已入库", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        for (version in installed) key(version.id) {
+                        val ordered = remember(installed, target) {
+                            if (target == null || installed.first() == target) installed
+                            else listOf(target) + installed.filterNot { it.id == target.id }
+                        }
+                        Text("本机已入库 · ${installed.size} 版", style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val shown = rememberSaveable(game.stageId) { mutableStateOf(4) }
+                        for (version in ordered.take(shown.value)) key(version.id) {
                             val entry = if (version.id == target?.id && mode != null) mode else galEntryMode(version, library, checks)
-                            fun selectVersion(): Boolean {
-                                if (!canOpenWork || showProfile || !recordSettled() || (visitState.choice ?: initial).stageId != game.stageId ||
-                                    library.items?.any { it == version && !it.hidden } != true)
-                                    return false
-                                visitState.selectedBuilds[game.stageId] = version.id
-                                return true
-                            }
                             GalEditionOption(version, entry, selected = version.id == target?.id,
                                 canChoose = needsChoice || installed.size > 1, active = canOpenWork, canEdit = canSave,
-                                onSelect = { if (selectVersion()) selectTab(GalDetailTab.OVERVIEW) },
-                                onPlay = { if (selectVersion()) onPlayInstalled(version) },
-                                onEdit = { if (selectVersion()) onEdit(version) })
+                                onSelect = { if (selectVersion(version)) selectTab(GalDetailTab.OVERVIEW) },
+                                onPlay = { if (selectVersion(version)) onPlayInstalled(version) },
+                                onEdit = { if (selectVersion(version)) onEdit(version) })
                         }
+                        GalMoreVersions(shown, ordered.size, "本机版本", canOpenWork)
                         Spacer(Modifier.height(6.dp))
                     }
                     val cnGalEditionsLoaded = game.source == GalSource.CNGAL && (detailLoading || editionCatalog.editions.isNotEmpty())
@@ -429,13 +475,20 @@ internal fun GalOnlinePanel(
                         Text("${device?.title} 下载资源", style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         key(game.stageId) {
-                            GalVersionList(game, library, visitState, checks, canSave, onDownload = { onDownload(game, it) },
-                                onPrepare = { downloadKey, password, destination -> onPrepare(game, downloadKey, password, destination) },
-                                onApk = { downloadKey, file -> onApk(game, downloadKey, file) },
-                                onPlay = onPlayInstalled, onEdit = onEdit, onBind = {
-                                    if (library.onlineEntry(game)?.hidden == true)
-                                        PlatformNotices.show("请先在游戏库中确认作品的可见性。")
-                                    else onBind(game)
+                            GalVersionList(game, library, visitState, checks, recordsById,
+                                canBind = canWrite && canOpenWork && !needsChoice, canInstall = canSave && canOpenWork,
+                                onDownload = { if (ownsWork() && currentActive) onDownload(game, it) },
+                                onPrepare = { downloadKey, password, destination ->
+                                    if (ownsWork() && currentActive) onPrepare(game, downloadKey, password, destination)
+                                },
+                                onApk = { downloadKey, file ->
+                                    if (ownsWork() && currentActive) onApk(game, downloadKey, file)
+                                },
+                                onPlay = { if (selectVersion(it)) onPlayInstalled(it) },
+                                onEdit = { if (selectVersion(it)) onEdit(it) }, onBind = {
+                                    if (canWrite && ownsWork() && currentActive && recordSettled() && !needsChoice &&
+                                        (stored?.let(::stillSelected) ?: canCreate)) onBind(game, stored)
+                                    else PlatformNotices.show("请先核对本机版本和可见性。")
                                 })
                         }
                     }
@@ -465,9 +518,9 @@ internal fun GalOnlinePanel(
                     }
                     // Dismiss an open preview if a newly found local install changes its destination.
                     key(stored?.id) {
-                        GalProfileGallery(game, canSave && canOpenWork && !needsVersion) { image ->
-                            if (canOpenWork && !needsVersion && recordSettled() && !showProfile &&
-                                (visitState.choice ?: initial).stageId == game.stageId && (target == null || stillSelected(target))) {
+                            GalProfileGallery(game, canWrite && canOpenWork && !needsVersion) { image ->
+                            if (canWrite && canOpenWork && !needsVersion && recordSettled() && !showProfile &&
+                                ownsWork() && currentActive && (stored == null || stillSelected(stored))) {
                                 onArtwork(game, image, stored)
                             }
                         }
@@ -772,12 +825,25 @@ internal fun galInstallationState(game: GalGame, checks: GalAppChecks? = null): 
 }
 
 @Composable
+private fun GalMoreVersions(
+    shown: MutableState<Int>, total: Int, label: String, enabled: Boolean = true,
+) {
+    if (shown.value < total) MotionTextButton(onClick = {
+        shown.value = minOf(total, shown.value + 8)
+    }, enabled = enabled) {
+        Text("更多$label · ${shown.value} / $total")
+    }
+}
+
+@Composable
 private fun GalVersionList(
     game: GalOnlineGame,
     library: GalGameLibrary,
     visit: GalWorkVisitState,
     checks: GalAppChecks,
+    recordsById: Map<String, GalGame>,
     canBind: Boolean,
+    canInstall: Boolean,
     onDownload: (GalDirectDownload) -> Unit,
     onPrepare: (String, String?, String?) -> Unit,
     onApk: suspend (String, GalDownloadedFile) -> Unit,
@@ -839,26 +905,29 @@ private fun GalVersionList(
     @Composable
     fun Actions(label: String, downloadKey: String, password: String?, start: () -> Unit) {
         val state = downloads.gameState(downloadKey)
-        val saved = state?.installedGameId?.let { id -> library.items.orEmpty().firstOrNull { it.id == id && !it.hidden } }
-        val installed = saved?.takeIf { it.hasGalLaunchTarget() }
+        // A receipt can outlive a rebind or a visibility change. It never establishes work identity.
+        val saved = state?.installedGameId?.let(recordsById::get)
+        val installed = saved?.takeIf { it.hasGalLaunchTarget() && it.isListedGalEdition(device) }
         val mode = if (installed != null) galEntryMode(installed, library, checks) else null
         val registered = installed?.takeUnless { mode == GalEntryMode.MISSING }
         val configure = saved?.takeIf { it.folderUri != null && registered == null }
         GalFileActions(label, state, registered, mode, onStart = start, onCancel = { downloads.cancel(downloadKey, state) },
-            installer = { file -> GalInstallerButton(downloads, downloadKey, file, canBind, scope) { onApk(downloadKey, file) } },
+            installer = { file -> GalInstallerButton(downloads, downloadKey, file, canInstall, scope) { onApk(downloadKey, file) } },
             recovery = { if (state != null) GalFileRecovery(downloads, downloadKey, state) },
             onBind = onBind, canBind = canBind,
             onPrepare = { entered, destination ->
                 if (downloads.gameState(downloadKey) === state) onPrepare(downloadKey, entered ?: password, destination)
-            }, onPlay = onPlay,
-            onConfigure = configure?.let { entry -> { onEdit(entry) } },
+            }, onPlay = { if (downloads.gameState(downloadKey) === state) onPlay(it) },
+            onConfigure = configure?.let { entry -> { if (downloads.gameState(downloadKey) === state) onEdit(entry) } },
             resolving = resolving == downloadKey, canStart = resolving == null && downloads.restored)
     }
 
-    val direct = game.directFiles.filter(GalDirectDownload::isUsable)
-    for (item in direct) key(item.key) {
+    val direct = remember(game.directFiles) { game.directFiles.filter(GalDirectDownload::isUsable) }
+    val directLimit = rememberSaveable(cacheKey) { mutableStateOf(8) }
+    for (item in direct.take(directLimit.value)) key(item.key) {
         Actions(item.label, item.key, item.archivePassword) { onDownload(item) }
     }
+    GalMoreVersions(directLimit, direct.size, "直连资源")
     if (hasList && releases == null && !releaseFailed) Text("正在读取发行版本…")
     if (releaseFailed) MotionTextButton(onClick = { releaseAttempt++ }) {
         Text(if (releases == null) "发行版本暂时无法读取 · 重试" else "更新失败，保留上次的版本 · 重试")
@@ -866,7 +935,9 @@ private fun GalVersionList(
     if (hasList && releases?.isEmpty() == true && direct.isEmpty()) {
         Text("这个来源暂无已确认的 ${device.title} 资源。", style = MaterialTheme.typography.bodySmall)
     }
-    for (release in releases.orEmpty()) {
+    val rows = releases.orEmpty()
+    val releaseLimit = rememberSaveable(cacheKey) { mutableStateOf(8) }
+    for (release in rows.take(releaseLimit.value)) {
         val resourceId = release.kungalResourceId
         val galzyFile = release.galzyFile
         val downloadKey = resourceId?.let { kungalKey(it, release.kungalKind) } ?: galzyFile?.let(::galzyKey)
@@ -911,6 +982,7 @@ private fun GalVersionList(
         }
         release.edition?.let { GalResourceEditionFacts(it) }
     }
+    GalMoreVersions(releaseLimit, rows.size, "发行版本")
 }
 
 @Composable

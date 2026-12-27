@@ -93,8 +93,10 @@ internal suspend fun NovelServices.compareEdition(
     if (from.book.key != origin.book.key || from.book.sourceId == candidate.sourceId ||
         from.book.sourceId == local.id || candidate.sourceId == local.id) refuse("无法跨版本比对。")
     withContext(Dispatchers.Default) {
+        val row = currentRows.matchingChapter(chapterKey)
         if (from.volumes.matchingVolume(volumeKey).id != volume.id ||
-            currentRows.matchingChapter(chapterKey).id != origin.chapter.id) refuse("原章节已变化，请重新定位。")
+            row.id != origin.chapter.id || row.locator != origin.chapter.locator)
+            refuse("原章节已变化，请重新定位。")
     }
     if (!stillCurrent()) refuse("阅读位置或来源已变化，请重试。")
     val target = detail(candidate)

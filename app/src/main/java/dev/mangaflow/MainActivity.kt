@@ -59,9 +59,13 @@ class MainActivity : ComponentActivity() {
                 CompositionLocalProvider(LocalMangaContext provides this@MainActivity) {
                   MangaFlowTheme {
                     dev.mangaflow.ui.LaunchFailureMessage(report) {
-                        LaunchFailure.retry()
-                        (application as MangaFlowApplication).initializeServices()
-                        recreate()
+                        lifecycleScope.launch {
+                            LaunchFailure.retry(report)
+                            if (!isFinishing && !isDestroyed) {
+                                (application as MangaFlowApplication).initializeServices()
+                                recreate()
+                            }
+                        }
                     }
                   }
                 }

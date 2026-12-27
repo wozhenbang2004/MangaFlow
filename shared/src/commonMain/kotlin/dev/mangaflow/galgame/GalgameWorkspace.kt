@@ -206,7 +206,9 @@ internal class GalWorkspaceSession(val library: GalGameLibrary) {
     val toolMemory = GalToolMemory()
     val catalogueOrigins = mutableStateMapOf<String, String>()
     val queueOpen = mutableStateOf(false)
-    var credentials = touchGalSessionChanges.value
+    var credentials by mutableStateOf(touchGalSessionChanges.value)
+    // An account switch invalidates online visits, not notes drafted for a local edition.
+    val detachedRecords = mutableMapOf<String, GalRecordState>()
     val recents = mutableStateOf<List<String>>(emptyList())
     var positions by mutableStateOf(GalSearchPositions())
 }
@@ -429,14 +431,33 @@ internal fun GalgameWorkspace(
     }
     LaunchedEffect(session, accountRevision) {
         if (session.credentials !== accountRevision) {
-            session.credentials = accountRevision
             recents = emptyList()
             session.positions = GalSearchPositions()
             session.catalogueOrigins.clear()
             session.toolMemory.page = null
-            val boundary = detailHistory.indexOfFirst { it.game.source == GalSource.TOUCHGAL }
-            if (boundary >= 0) discardDetails(boundary)
+            val boundary = detailHistory.indexOfFirst {
+                it.game.source == GalSource.TOUCHGAL || it.state.choice?.source == GalSource.TOUCHGAL
+            }
+            if (boundary >= 0) {
+                for (detail in detailHistory.drop(boundary)) {
+                    val record = detail.state.record
+                    val draft = record.draft ?: continue
+                    if (record.changed || record.saving) session.detachedRecords[draft.gameId] = record
+                }
+                discardDetails(boundary)
+            }
+            for (detail in detailHistory) {
+                val state = detail.state
+                state.details = state.details.filterValues { it.source != GalSource.TOUCHGAL }
+                state.completed = state.completed.intersect(state.details.keys)
+                state.sourceMatches = state.sourceMatches - GalSource.TOUCHGAL
+                state.selectedBuilds.keys.filter { it.startsWith("${GalSource.TOUCHGAL.name}:") }.forEach {
+                    state.selectedBuilds.remove(it)
+                }
+                state.releases.clear()
+            }
             discoverQuery = ""
+            session.credentials = accountRevision
         }
     }
     val searchPositions = session.positions
@@ -1138,8 +1159,12 @@ internal fun GalgameWorkspace(
 
     fun openLocalOrDetail(game: GalGame, launch: Boolean) {
         if (working) return
-        val online = game.storedGalOnlineGame()
+        val online = game.storedGalOnlineGame()?.takeIf { it.source in enabledSources }
         when {
+            !launch && (game.hasGalLaunchTarget() || game.folderUri != null || game.saveFolderUri != null ||
+                game.id in session.detachedRecords) ->
+                editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null,
+                    page = GalEditorPage.OVERVIEW)
             launch && currentGalDownloadPlatform == GalDownloadPlatform.ANDROID && game.androidPackageName != null && online != null -> {
                 working = true
                 scope.launch {
@@ -1162,7 +1187,10 @@ internal fun GalgameWorkspace(
                     if (ready) play(current) else openLocalEditions(online, current.id)
                 }
             }
-            launch && (game.hasGalLaunchTarget() || game.browserPlayable) -> play(game)
+            launch && game.hasGalLaunchTarget() -> play(game)
+            launch && game.onlineSource != null && game.onlineSource !in enabledSources && game.folderUri == null ->
+                notify("此来源暂不可用，请检查来源设置和账号授权。")
+            launch && game.browserPlayable -> play(game)
             launch && game.folderUri != null -> editor = GalEditor(game)
             online != null && (launch || !game.hidden) -> openDetail(online, if (launch) GalDetailTab.EDITIONS else GalDetailTab.OVERVIEW, game.id)
             launch && game.onlinePage != null -> searchTitle(game.title)
@@ -1397,7 +1425,7 @@ internal fun GalgameWorkspace(
             onRetryEmpty = if (discover && retryCount > 0)
                 ({ retryDiscover(failuresOnly = true) }) else null)
 
-        visit?.let { visit ->
+        visit?.takeIf { session.credentials === accountRevision }?.let { visit ->
             val online = visit.game
             val catalogOrigins = groupsByOrigin[online.stageId]?.origins.orEmpty()
             detailUiState.SaveableStateProvider("detail:${visit.serial}") {
@@ -1416,14 +1444,14 @@ internal fun GalgameWorkspace(
                         },
                         onApk = ::addDownloadedApk,
                         onPlayInstalled = { play(it) },
-                        onBind = { owner ->
-                            val game = library.onlineEntry(owner) ?: owner.asGame()
+                        onBind = { owner, selectedBuild ->
+                            val game = selectedBuild ?: owner.asGame()
                             editor = GalEditor(game, steamOnly = false)
                             chooseFolder()
                         },
                         onEdit = { game -> editor = GalEditor(game) },
-                        onSave = { owner -> scope.launch {
-                            if (save { library.addOnline(owner) }) notify("已加入游戏库。")
+                        onSave = { owner, origins -> scope.launch {
+                            if (save { library.addOnline(owner, origins = origins) }) notify("已加入游戏库。")
                         } },
                         onArtwork = { owner, image, edition -> scope.launch {
                             if (save { library.setOnlineArtwork(owner, image, edition) })
@@ -1632,10 +1660,21 @@ internal fun GalgameWorkspace(
             editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null, page = GalEditorPage.OVERVIEW)
         }
         if (current.page == GalEditorPage.OVERVIEW && storedGame != null) {
+            val detached = session.detachedRecords[storedGame.id]
+            LaunchedEffect(current.inputs, storedGame.id, detached?.saving) {
+                val record = detached ?: return@LaunchedEffect
+                val draft = record.draft
+                if (draft == null) session.detachedRecords.remove(storedGame.id)
+                else if (draft.original.addedAt == storedGame.addedAt && current.inputs.record.draft == null && !record.saving) {
+                    current.inputs.record.draft = draft
+                    session.detachedRecords.remove(storedGame.id)
+                }
+            }
             val mode = galEntryMode(storedGame, library, installationChecks)
             CompositionLocalProvider(LocalGalWebsiteOpener provides ::openWebsite) {
                 GalLocalOverview(storedGame, library, mode, working || library.activeSaveGame == storedGame.id,
                     current.inputs.record,
+                    onlineEnabled = storedGame.sourcesAvailable(enabledSources),
                     onDismiss = { editor = null },
                     onEdit = { editor = GalEditor(storedGame, steamOnly = current.steamOnly, page = GalEditorPage.EDIT_FROM_OVERVIEW) },
                     onRelocate = {
@@ -1648,7 +1687,7 @@ internal fun GalgameWorkspace(
                     },
                     onFind = {
                         editor = null
-                        val origin = storedGame.storedGalOnlineGame()
+                        val origin = storedGame.storedGalOnlineGame()?.takeIf { it.source in enabledSources }
                         if (origin != null) openLocalEditions(origin, storedGame.id)
                         else searchTitle(storedGame.title)
                     })

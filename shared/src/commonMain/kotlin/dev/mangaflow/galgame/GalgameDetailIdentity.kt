@@ -5,16 +5,21 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Favorite
+import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,9 +38,13 @@ import dev.mangaflow.ui.MediaDetailNames
 import dev.mangaflow.ui.MediaDetailSheet
 import dev.mangaflow.ui.MediaDetailSynopsis
 import dev.mangaflow.ui.MediaDetailTitle
+import dev.mangaflow.ui.MediaDetailTrail
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.localToday
+import dev.mangaflow.ui.platform.PlatformNotices
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun galDetailProgress(game: GalGame): String? {
@@ -56,29 +65,106 @@ private fun GalGame.detailBuild(): String = listOfNotNull(
 
 @Composable
 internal fun GalEditionSummary(
-    version: GalGame?, mode: GalEntryMode?, count: Int, activity: String?, enabled: Boolean, onOpen: () -> Unit,
+    version: GalGame?, mode: GalEntryMode?, count: Int, library: GalGameLibrary,
+    enabled: Boolean, local: Boolean = false, onOpen: (() -> Unit)?,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val identity = remember(version) {
-        version?.let { it.libraryBuildLabel() ?: it.engine.takeUnless { engine -> engine == GalEngine.UNKNOWN }?.title ?: it.title }
+    if (version == null) {
+        MediaDetailTrail(MediaCoverSection.GALGAME, "本机已入库 · $count 版",
+            "选择版本后可查看对应的游玩记录和存档", enabled = enabled, actionLabel = "选择本机版本", onClick = onOpen)
+        return
     }
-    val information = listOfNotNull(
-        version?.let(::resolveGalRunner)?.takeUnless { it == GalRunner.AUTO }?.displayTitle(),
-        mode?.takeUnless { it == GalEntryMode.READY }?.label,
-        activity.takeIf { version != null },
-    ).joinToString(" · ")
-    MotionTextButton(onClick = onOpen, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
-        colors = ButtonDefaults.textButtonColors(containerColor = colors.primary.copy(alpha = .08f), contentColor = colors.onSurface),
-        shape = RoundedCornerShape(14.dp), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)) {
-        Icon(Icons.Outlined.Layers, null, modifier = Modifier.size(18.dp), tint = colors.primary)
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(if (identity == null) "选择本机版本 · $count 个" else "本机 · $identity",
-                style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            val detail = if (version == null) "选择后可查看对应的游玩记录" else information
-            if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    val live = library.runningGame(version.id)
+    val summary = when {
+        live != null -> "本次运行 ${rememberGalElapsed(live.elapsedMillis)}"
+        version.id in library.pendingHostWrites -> "游玩记录待同步"
+        else -> library.lastPlayLabel(version)
+    }
+    val identity = remember(version, count, local, onOpen != null) {
+        val entry = version.executable?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf(String::isNotBlank)
+        val runner = resolveGalRunner(version).takeUnless { it == GalRunner.AUTO }?.title
+        val build = listOfNotNull(runner, version.engine.takeUnless { it == GalEngine.UNKNOWN }?.title,
+            version.androidVersionCode?.let { "版本号 $it" } ?: entry).distinct().joinToString(" · ")
+        val action = when {
+            onOpen == null -> "本机版本 · 来源未启用"
+            local -> "查找版本与资源"
+            count > 1 -> "切换版本 · 共 $count 版"
+            count > 0 -> "本机版本"
+            else -> "查看版本与资源"
         }
-        Icon(Icons.Outlined.ChevronRight, "查看版本与资源", Modifier.size(18.dp), tint = colors.primary)
+        if (build.isBlank()) action else "$action · $build"
+    }
+    val detail = listOfNotNull(
+        mode?.takeIf { it == GalEntryMode.CONFIGURE || it == GalEntryMode.MISSING }?.label,
+        version.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title,
+        galActivityLabel(version, GalRecentScope.ALL, sessionSummary = summary),
+    ).joinToString(" · ").ifBlank { "尚无游玩记录" }
+    key(version.id) {
+        MediaDetailTrail(MediaCoverSection.GALGAME, identity, detail, enabled = enabled,
+            actionLabel = if (local) "查找资源与其他版本" else "查看版本与资源", onClick = onOpen)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun GalEditionActions(
+    library: GalGameLibrary, version: GalGame?, enabled: Boolean,
+    online: GalOnlineGame? = null, origins: List<GalOnlineGame> = emptyList(),
+    inRow: Boolean = false,
+    current: () -> Boolean,
+) {
+    val scope = rememberCoroutineScope()
+    var saving by remember(version?.id, online?.stageId) { mutableStateOf(false) }
+    var saves by remember(version?.id, online?.stageId) { mutableStateOf(false) }
+    val favorite = version?.favorite == true
+    val active = enabled && !saving && !saves
+    @Composable
+    fun Buttons() {
+        key(version?.id, favorite, online?.stageId) {
+            MotionTextButton(onClick = {
+                if (active && !saving && current()) {
+                    saving = true
+                    scope.launch {
+                        try {
+                            if (!current()) return@launch
+                            if (version != null) library.toggleFavorite(version, origins)
+                            else if (online != null) library.addOnline(online, favorite = true, origins = origins)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (conflict: GalLibraryConflict) {
+                            PlatformNotices.show(conflict.message ?: "版本已变化，请重新选择。")
+                        } catch (_: Exception) {
+                            PlatformNotices.show("收藏状态未保存，请检查存储空间后重试。")
+                        } finally { saving = false }
+                    }
+                }
+            }, enabled = active) {
+                Icon(if (favorite) Icons.Outlined.Favorite else Icons.Outlined.FavoriteBorder, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(when {
+                    saving -> "正在保存"
+                    version == null -> "收藏并入库"
+                    favorite -> "取消收藏"
+                    else -> "收藏"
+                })
+            }
+        }
+        if (version != null && galSaveBackupsAvailable) MotionTextButton(onClick = {
+            if (active && current()) saves = true
+        }, enabled = active) {
+            Icon(Icons.Outlined.FolderOpen, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(5.dp))
+            Text("管理存档")
+        }
+    }
+    if (inRow) Buttons() else FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Buttons()
+    }
+    if (saves && version != null) {
+        GalPanel("存档 · ${version.title}", onDismiss = { saves = false },
+            dismissEnabled = library.activeSaveGame != version.id) {
+            version.libraryBuildLabel()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            GalSaveControls(version, library, enabled = enabled, initiallyExpanded = true)
+        }
     }
 }
 
@@ -136,8 +222,9 @@ internal fun GalEditionOption(
 
 @Composable
 internal fun GalLocalIdentity(
-    game: GalGame, mode: GalEntryMode, profileVisible: Boolean, enabled: Boolean,
+    game: GalGame, onlineEnabled: Boolean, profileVisible: Boolean, enabled: Boolean,
     onOpen: () -> Unit, onDismiss: () -> Unit,
+    actions: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val byline = remember(game) {
@@ -162,9 +249,9 @@ internal fun GalLocalIdentity(
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val compact = maxWidth < 352.dp * scale
         val hasCover = !game.cover.isNullOrBlank() || !game.artwork.isNullOrBlank()
-        val showCover = hasCover && maxWidth >= 264.dp * scale
+        val showCover = onlineEnabled && hasCover && maxWidth >= 264.dp * scale
         val width = if (compact) 68.dp else 92.dp
-        val picture = remember(game.id, game.cover, game.artwork) {
+        val picture = remember(game.id, game.cover, game.artwork, onlineEnabled) {
             GalCoverState(GalCoverImages(game.cover, game.artwork), wide = false)
         }
         val art = if (showCover) rememberGalDetailArt(picture, 104.dp, 150.dp) else null
@@ -187,13 +274,9 @@ internal fun GalLocalIdentity(
                     Text(byline, style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                     MediaDetailTitle(game.title, compact = compact, maxLines = if (compact) 2 else 3,
                         enabled = enabled && !profileVisible, onOpen = onOpen)
-                    if (platform.isNotBlank()) Text(platform, style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant)
-                    if (mode == GalEntryMode.MISSING) Text(mode.label, style = MaterialTheme.typography.bodySmall,
-                        color = colors.error)
                 }
             }
-            if (progress != null) Text(progress, style = MaterialTheme.typography.labelLarge, color = colors.primary)
+            actions()
             MediaDetailSynopsis(game.synopsis, lines = if (compact) 2 else 3, enabled = enabled && !profileVisible, onOpen = onOpen)
         }
         if (profileVisible) {

@@ -273,7 +273,9 @@ internal fun CatalogReadingOverview(
     }
 }
 
-private data class ChapterLanding(val index: Int, val chapterId: String, val revision: Int)
+private val Chapter.catalogueKey get() = logicalId.ifBlank { id }
+
+private data class ChapterLanding(val index: Int, val rowKey: String, val revision: Int)
 
 private class ChapterRun(val chapters: List<Chapter>, val volume: Boolean)
 
@@ -305,6 +307,44 @@ private fun chapterRuns(chapters: List<Chapter>): List<ChapterRun> = buildList {
     add(ChapterRun(chapters.subList(start, chapters.size), volume))
 }
 
+/** Build once per catalogue. The incoming and outgoing panes can both need their own
+ * group while animating, and neither should rescan a long directory on every visit. */
+internal class ChapterDirectory(val chapters: List<Chapter>) {
+    private val grouped = linkedMapOf<String, MutableList<Chapter>>()
+    val counts: Map<String, Int>
+    val sourceCount: Int
+
+    init {
+        val sources = mutableSetOf<String>()
+        val first = chapters.firstOrNull()?.group
+        for ((index, chapter) in chapters.withIndex()) {
+            // Most works have a single group. Keep the original list in that case.
+            if (first != null && chapter.group != first && grouped.isEmpty())
+                grouped[first] = chapters.subList(0, index).toMutableList()
+            if (grouped.isNotEmpty()) grouped.getOrPut(chapter.group) { mutableListOf() }.add(chapter)
+            for (variant in chapter.variants) if (variant.sourceId.isNotBlank()) sources.add(variant.sourceId)
+        }
+        counts = if (grouped.isEmpty() && first != null) mapOf(first to chapters.size)
+            else grouped.mapValues { it.value.size }
+        sourceCount = sources.size
+    }
+
+    fun section(group: String?): List<Chapter> = when {
+        group == null -> chapters
+        group !in counts -> emptyList()
+        counts.size == 1 -> chapters
+        else -> grouped[group].orEmpty()
+    }
+
+    // A shared variant can occur in multiple volumes. Never navigate to an arbitrary one.
+    fun destination(chapterId: String, rowKey: String?): Chapter? {
+        if (rowKey != null) return chapters.singleOrNull { it.catalogueKey == rowKey }
+        return chapters.singleOrNull { chapter ->
+            chapter.id == chapterId || chapter.variants.any { it.storageId == chapterId }
+        }
+    }
+}
+
 /**
  * Group panes share one fixed toolbar. Changing download mode never inserts a row
  * or shifts chapters, and each pane owns its grid while a group change animates.
@@ -313,7 +353,7 @@ private fun chapterRuns(chapters: List<Chapter>): List<ChapterRun> = buildList {
 @Composable
 internal fun DetailCatalog(
     mangaId: String,
-    chapters: List<Chapter>,
+    directory: ChapterDirectory,
     downloaded: Map<String, DownloadEntry>,
     progress: ReadingProgress?,
     chapterPositions: Map<String, ReadingProgress>?,
@@ -356,7 +396,8 @@ internal fun DetailCatalog(
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val android = platformKind == PlatformKind.ANDROID
-    val groups = remember(chapters) { chapters.groupingBy(Chapter::group).eachCount() }
+    val chapters = directory.chapters
+    val groups = directory.counts
     val emptyCatalog = chapters.isEmpty()
     val catalogFailure = error?.let(::detailCatalogFailureLabel)
     var reversed by rememberSaveable(mangaId) { mutableStateOf(false) }
@@ -465,16 +506,11 @@ internal fun DetailCatalog(
     }
     val locateChapter = remember(chapters, resumeId, locatePending, preferredResumeRowKey) {
         if (!locatePending || resumeId == null) null
-        else if (preferredResumeRowKey != null)
-            chapters.firstOrNull { it.logicalId.ifBlank { it.id } == preferredResumeRowKey }
-        else chapters.firstOrNull { it.id == resumeId }
-            ?: chapters.firstOrNull { chapter -> chapter.variants.any { it.storageId == resumeId } }
+        else directory.destination(resumeId, preferredResumeRowKey)
     }
     // A temporarily empty directory must not clear a restored group or its scroll position.
     val group = locateChapter?.group ?: chosenGroup?.takeIf { groups.isEmpty() || it in groups }
-    val scope = remember(chapters, group, searching, searchResults) {
-        if (searching) searchResults else if (group == null) chapters else chapters.filter { it.group == group }
-    }
+    val scope = if (searching) searchResults else directory.section(group)
     val canBatch = downloadMode && onBatchDownload != null && (desktop || chapters.size > 1)
     fun openBatch() {
         if (!active || scope.isEmpty()) return
@@ -528,7 +564,7 @@ internal fun DetailCatalog(
                             .onPreviewKeyEvent { event ->
                                 val match = firstMatch
                                 if (event.key == Key.DirectionDown && active && !sourcePresent && match != null) {
-                                    if (event.type == KeyEventType.KeyDown) firstMatchFocus = match.id
+                                    if (event.type == KeyEventType.KeyDown) firstMatchFocus = match.catalogueKey
                                     true
                                 } else false
                             },
@@ -657,7 +693,7 @@ internal fun DetailCatalog(
         }
         if (locatePending && locateChapter == null && !loading && !sourceLoading) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("当前目录没有对应的续读章节", Modifier.weight(1f), color = DetailMuted, fontSize = 12.sp,
+                Text("当前目录无法唯一定位续读章节", Modifier.weight(1f), color = DetailMuted, fontSize = 12.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (!emptyCatalog) {
                     if (onLocateSources != null) DetailAction(Icons.Outlined.Public, "查看可用来源",
@@ -736,15 +772,14 @@ internal fun DetailCatalog(
                 }
             }
             LaunchedEffect(firstMatchFocus, paneActive) {
-                if (paneActive && searching && firstMatchFocus != null && firstMatchFocus == firstMatch?.id)
+                if (paneActive && searching && firstMatchFocus != null && firstMatchFocus == firstMatch?.catalogueKey)
                     grid.scrollToItem(0)
             }
             SideEffect {
                 if (paneActive) onScrollTarget(grid)
             }
             val visibleChapters = remember(chapters, targetGroup, group, searching, scope, reversed) {
-                val native = if (targetGroup == group || searching) scope
-                    else if (targetGroup == null) chapters else chapters.filter { it.group == targetGroup }
+                val native = if (targetGroup == group || searching) scope else directory.section(targetGroup)
                 if (reversed) native.asReversed() else native
             }
             // Comments/reader restoration keeps this visit; even a quick A→B→A is a new visit.
@@ -812,14 +847,14 @@ internal fun DetailCatalog(
                         runs.asSequence().filterNot { it.volume }.flatMap { it.chapters.asSequence() })
                 }
                 val tileHeight = ((if (desktop || longTitles) 60f else 40f) * fontScale + 8f).dp
-                val locateIndex = remember(runs, targetGroup, showGroup, locateChapter?.id) {
+                val locateIndex = remember(runs, targetGroup, showGroup, locateChapter?.catalogueKey) {
                     if (locateChapter == null || targetGroup != locateChapter.group) null else {
                         var itemIndex = 0
                         var found: Int? = null
                         for ((runIndex, block) in runs.withIndex()) {
                             val run = block.chapters
                             if (runIndex > 0 || showGroup && !isDefaultChapterGroup(run.first().group)) itemIndex++
-                            val index = run.indexOfFirst { it.id == locateChapter.id }
+                            val index = run.indexOfFirst { it.catalogueKey == locateChapter.catalogueKey }
                             if (index >= 0) { found = itemIndex + index; break }
                             itemIndex += run.size
                         }
@@ -829,7 +864,7 @@ internal fun DetailCatalog(
                 LaunchedEffect(paneActive, groupVisit, locateRevision, locateIndex, searching) {
                     if (!paneActive || searching) return@LaunchedEffect
                     if (locateIndex != null && locateChapter != null && appliedLocate != locateRevision && ownsLocate()) {
-                        landing = ChapterLanding(locateIndex, locateChapter.id, locateRevision)
+                        landing = ChapterLanding(locateIndex, locateChapter.catalogueKey, locateRevision)
                         chosenGroup = targetGroup
                         appliedVisit = groupVisit
                         appliedLocate = locateRevision
@@ -880,26 +915,26 @@ internal fun DetailCatalog(
                             }
                             if (!showGroup && runIndex > 0) item(key = "run-break:$runIndex",
                                 span = { GridItemSpan(maxLineSpan) }, contentType = "run-break") { Spacer(Modifier.height(4.dp)) }
-                            items(run, key = { it.logicalId.ifBlank { it.id } },
+                            items(run, key = { it.catalogueKey },
                                 span = { GridItemSpan(gridUnits / (if (block.volume) volumeColumns else chapterColumns)) },
                                 contentType = { if (block.volume) "volume" else if (searching) "result" else "chapter" }) { chapter ->
                                 val downloadAnchor = remember(chapter.logicalId, chapter.id) { PopupAnchor() }
-                                val rowKey = chapter.logicalId.ifBlank { chapter.id }
+                                val rowKey = chapter.catalogueKey
                                 val focusTarget = if (restoreKeyboardFocus) remember(chapter.id) { FocusRequester() } else null
                                 val landingFocus = locateFromKeyboard && landing?.revision == locateRevision &&
-                                    landing?.chapterId == chapter.id
+                                    landing?.rowKey == rowKey
                                 val takeFocus = restoreKeyboardFocus && paneActive &&
-                                    (firstMatchFocus == chapter.id || restoredFocus == rowKey || landingFocus)
+                                    (firstMatchFocus == rowKey || restoredFocus == rowKey || landingFocus)
                                 if (takeFocus && focusTarget != null) LaunchedEffect(focusTarget) {
                                     withFrameNanos { }
                                     if (!keyboardInput()) return@LaunchedEffect
                                     focusTarget.requestFocus()
-                                    if (firstMatchFocus == chapter.id) firstMatchFocus = null
+                                    if (firstMatchFocus == rowKey) firstMatchFocus = null
                                     if (restoredFocus == rowKey) restoredFocus = null
                                 }
                                 val downloadAnchorModifier = downloadAnchor.modifier
                                     .then(if (focusTarget != null) Modifier.focusRequester(focusTarget) else Modifier)
-                                    .then(if (landing?.chapterId != chapter.id) Modifier else Modifier.drawWithContent {
+                                    .then(if (landing?.rowKey != rowKey) Modifier else Modifier.drawWithContent {
                                         drawContent()
                                         val inset = 4.dp.toPx()
                                         drawRoundRect(locateInk.copy(alpha = .17f * locateLight.value),

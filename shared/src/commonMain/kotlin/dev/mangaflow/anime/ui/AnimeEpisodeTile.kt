@@ -291,6 +291,8 @@ internal fun AnimeEpisodeTile(
                                     Icon(Icons.Outlined.Refresh, null, Modifier.size(11.dp), tint = colors.error)
                             }
                         }
+                        if (localAvailable == true) Icon(Icons.Outlined.DownloadForOffline, null,
+                            Modifier.align(Alignment.TopStart).size(11.dp), tint = colors.primary)
                         if (hasProgress) AnimeWatchProgressMark(progress, watched,
                             Modifier.align(Alignment.BottomEnd).clearAndSetSemantics { }, size = 11.dp)
                     }

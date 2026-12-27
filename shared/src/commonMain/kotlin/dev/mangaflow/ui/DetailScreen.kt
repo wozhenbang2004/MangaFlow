@@ -309,10 +309,7 @@ fun DetailScreen(
         detail?.chapters ?: downloaded.values.filter { it.status == DownloadStatus.COMPLETED }
             .map(DownloadEntry::chapter).distinctBy(Chapter::id).sortedBy(Chapter::index)
     }
-    val sourceCount = remember(chapters) {
-        chapters.asSequence().flatMap { it.variants.asSequence() }.map { it.sourceId }
-            .filter(String::isNotBlank).distinct().count()
-    }
+    val directory = remember(chapters) { ChapterDirectory(chapters) }
     val resume = progress?.takeIf { it.manga.id == manga.id && it.chapterId.isNotBlank() }
     val preferredChapterId = preferredResumeChapter?.id?.takeIf { onContinuePreferred != null }
     // Keep the actual last read record for history. Only the next action and its locator advance together.
@@ -359,20 +356,24 @@ fun DetailScreen(
             dockTravel[0] = 0f
         }
     }
-    var coverFailed by remember(current.sourceId, current.id, current.coverUrl) { mutableStateOf(false) }
-    var coverRetry by remember(current.sourceId, current.id, current.coverUrl) { mutableIntStateOf(0) }
-    var coverBitmap by remember(current.sourceId, current.id, current.coverUrl) { mutableStateOf<CoilImage?>(null) }
-    var extractedCoverColor by remember(current.coverUrl) {
-        mutableStateOf(FeaturedCoverColors.get(current.coverUrl))
+    val coverIdentity = repository?.let { mangaCoverIdentity(current, it) }
+    val coverKey = coverIdentity?.cacheKey ?: current.coverUrl
+    var coverFailed by remember(current.sourceId, current.id, coverKey) { mutableStateOf(false) }
+    var coverRetry by remember(current.sourceId, current.id, coverKey) { mutableIntStateOf(0) }
+    var coverBitmap by remember(current.sourceId, current.id, coverKey) { mutableStateOf<CoilImage?>(null) }
+    var extractedCoverColor by remember(coverKey, current.id, adultProfile) {
+        mutableStateOf(if (current.sourceUrl == LOCAL_SOURCE_URL || adultProfile) null else FeaturedCoverColors.get(coverKey))
     }
     val context = LocalContext.current
     val appearanceStore = remember(context) { DetailAppearanceStore.get(context) }
     val appearance by appearanceStore.state.collectAsStateWithLifecycle()
     val motion = LocalMotionEnabled.current
-    LaunchedEffect(current.coverUrl, coverBitmap) {
+    LaunchedEffect(coverKey, coverBitmap, current.id, adultProfile) {
         val bitmap = coverBitmap ?: return@LaunchedEffect
-        val color = FeaturedCoverColors.get(current.coverUrl)
-            ?: withContext(Dispatchers.Default) { FeaturedCoverColors.extract(current.coverUrl, bitmap) }
+        val color = withContext(Dispatchers.Default) {
+            if (current.sourceUrl == LOCAL_SOURCE_URL || adultProfile) FeaturedCoverColors.sample(bitmap)
+            else FeaturedCoverColors.extract(coverKey, bitmap)
+        }
         if (color != null) extractedCoverColor = color
     }
     val coverColor = extractedCoverColor ?: DetailSurface
@@ -420,8 +421,6 @@ fun DetailScreen(
     // Round decode requests upward so the existing detail requirement is never reduced.
     val coverDecodeWidth = if (platformKind == PlatformKind.DESKTOP || artworkFirst)
         ((requestedCoverWidth + 127) / 128 * 128).coerceAtMost(1024) else requestedCoverWidth
-    val coverIdentity = repository?.let { mangaCoverIdentity(current, it) }
-    val coverKey = coverIdentity?.cacheKey ?: current.coverUrl
     val coverRequest = remember(context, current.coverUrl, current.sourceUrl, current.id, coverIdentity, coverRetry, coverDecodeWidth) {
         ImageRequest.Builder(imagePlatformContext(context)).data(coverIdentity?.url ?: current.coverUrl)
             .sourceNetwork(dev.mangaflow.data.SourceKeys.decodeManga(current.id).sourceId)
@@ -433,10 +432,10 @@ fun DetailScreen(
             .crossfade(0)
             .diskCacheKey(coverKey)
             .placeholderMemoryCacheKey("manga-cover:" + coverKey)
-            .memoryCacheKey("detail-cover:$coverKey:$coverRetry").build()
+            .memoryCacheKey("detail-cover:$coverKey:$coverRetry:$coverDecodeWidth").build()
     }
     // Fitted cover and any cover-derived environment share one request and one decoded image.
-    val coverPainter = if (current.coverUrl.isBlank()) ColorPainter(DetailSurface) else key(current.sourceId, current.id, coverKey) {
+    val coverPainter = if (current.coverUrl.isBlank()) ColorPainter(DetailSurface) else key(current.sourceId, current.id, coverKey, coverRetry, coverDecodeWidth) {
         rememberAsyncImagePainter(coverRequest, contentScale = ContentScale.Fit,
             onError = { coverFailed = true }, onSuccess = { result ->
                 coverFailed = false
@@ -497,7 +496,7 @@ fun DetailScreen(
                 sourceId = current.sourceId,
                 sourceName = current.sourceName.ifBlank { sourceDisplayName(current.sourceId) },
                 localImport = current.sourceUrl == LOCAL_SOURCE_URL,
-                sourceCount = sourceCount, sourceLoading = sourceLoading,
+                sourceCount = directory.sourceCount, sourceLoading = sourceLoading,
                 sourcesChecking = sourcesChecking, pendingSourceCount = pendingSourceCount,
                 onManageSources = onManageSources,
             )
@@ -516,7 +515,7 @@ fun DetailScreen(
                 sections.SaveableStateProvider(targetSection) {
                     when (targetSection) {
                         0 -> DetailCatalog(
-                            mangaId = current.id, chapters = chapters, downloaded = downloaded, preparations = preparingSources,
+                            mangaId = current.id, directory = directory, downloaded = downloaded, preparations = preparingSources,
                             repository = repository,
                             progress = resume, chapterPositions = chapterPositions,
                             locateRevision = chapterLocateRevision,
@@ -752,13 +751,17 @@ fun DetailScreen(
             dockHidden = false
             if (!fixedDetail && !fromComments) collapseChapterHeader() else contentsJump?.cancel()
         }
-        val bookLocator = remember(chapters.size, preferredChapterId, successor, resume, fixedDetail, activeSection) {
+        val bookLocator = remember(chapters.size, preferredResumeChapter, preferredChapterId, successor, resume, fixedDetail, activeSection) {
             val continuing = preferredChapterId != null || resume != null
             val cursor = if (successor != null) successor.position else resume?.takeIf {
                 (preferredChapterId == null || it.chapterId == preferredChapterId) && it.pageIndex in 0 until it.pageCount
             }
             if (chapters.isEmpty() || fixedDetail && activeSection == 0 && !continuing) null
-            else BookLocator(chapters.size, continuing, successor != null, detailReadingFraction(cursor), detailReadingPercent(cursor))
+            else BookLocator(chapters.size, continuing, successor != null,
+                targetId ?: resume?.chapterId,
+                preferredResumeChapter?.takeIf { preferredChapterId != null }?.title
+                    ?: successor?.chapter?.title ?: resume?.chapterTitle,
+                detailReadingFraction(cursor), detailReadingPercent(cursor))
         }
         val dock: @Composable (Modifier, Boolean) -> Unit = { dockModifier, permanent ->
             DetailReadingDock(mangaId = current.id, backdrop = readingBackdrop,
@@ -790,7 +793,7 @@ fun DetailScreen(
                                 .padding(start = 4.dp, end = 12.dp, bottom = 10.dp),
                                 verticalArrangement = Arrangement.Center) {
                                 HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone, scene,
-                                    locator = bookLocator, openContents = openContents,
+                                    locator = bookLocator, openContents = openContents, coverFailed = coverFailed,
                                     compact = false, artworkHeadroom = 0.dp, desktopSummary = true,
                                     interactive = active,
                                     artworkStageHeight = (availableHeight * .48f).coerceIn(152.dp, 390.dp),
@@ -815,7 +818,7 @@ fun DetailScreen(
             } else if (desktopDetail) {
                 val book: @Composable () -> Unit = {
                     HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone, scene,
-                        locator = bookLocator, openContents = openContents,
+                        locator = bookLocator, openContents = openContents, coverFailed = coverFailed,
                         compact = true, artworkHeadroom = 0.dp, adultProfile = adultProfile, desktopSummary = true,
                         interactive = active,
                         desktopHeroHeight = desktopHeroHeight, desktopReadAction = {
@@ -896,7 +899,7 @@ fun DetailScreen(
                         if (!collapsedHero) {
                             key(current.id, viewportWidth, density) {
                                 HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone, scene,
-                                    locator = bookLocator, openContents = openContents,
+                                    locator = bookLocator, openContents = openContents, coverFailed = coverFailed,
                                     compact = compactHero, artworkHeadroom = artworkHeadroom, adultProfile = adultProfile,
                                     interactive = active,
                                     shortArtwork = shortArtwork,
@@ -1328,6 +1331,7 @@ private fun HeroBookInformation(
     interactive: Boolean = true,
     shortArtwork: Boolean = false,
     desktopSummary: Boolean = false,
+    coverFailed: Boolean,
     desktopHeroHeight: Dp? = null,
     artworkStageHeight: Dp? = null,
     locator: BookLocator?,
@@ -1364,7 +1368,7 @@ private fun HeroBookInformation(
         DesktopBookSummary(manga, cover, posterAspect, informationTone, adultProfile, onPosterHeight,
             onIntroduction, onRatings, onAuthor, onTag, desktopHeroHeight, artworkStageHeight, desktopReadAction,
             interactive = interactive, scene = scene, copyArrival = copyArrival,
-            locator = locator, openContents = openContents)
+            locator = locator, openContents = openContents, coverFailed = coverFailed)
         return
     }
     val ink = DetailForeground
@@ -1377,7 +1381,7 @@ private fun HeroBookInformation(
         phone -> browseTitleStyle(26.sp, 33.sp, FontWeight.Bold)
         else -> browseTitleStyle(27.sp, 34.sp)
     }
-    val contentGap = if (compact || phone) 16.dp else 20.dp
+    val contentGap = if (compact || phone) 14.dp else 20.dp
     val headerGap = if (editorial) 8.dp else 12.dp
     BoxWithConstraints(modifier.fillMaxWidth().wrapContentHeight(unbounded = true)
         .padding(horizontal = 20.dp).padding(top = headerGap + artworkHeadroom, bottom = if (editorial) 6.dp else 2.dp)
@@ -1399,12 +1403,21 @@ private fun HeroBookInformation(
             (contentWidth.roundToPx() - posterWidth.roundToPx() - contentGap.roundToPx()).coerceAtLeast(1).toDp()
         }
         // Text and downloaded artwork arrive independently. Neither should move the catalogue.
-        val stacked = !shortArtwork && infoWidth < 120.dp * density.fontScale.coerceIn(1f, 1.6f)
+        val typeScale = density.fontScale.coerceIn(1f, 1.6f)
+        val stacked = infoWidth < 102.dp * typeScale
+        val titleAbove = !shortArtwork && (stacked || infoWidth < 158.dp * typeScale)
+        val fullWidthLocator = titleAbove || phone || infoWidth < 228.dp * typeScale
         val posterHeight = if (shortArtwork) 94.dp else (posterWidth * 1.5f).coerceAtMost(388.dp)
-        val fittedWidth = minOf(posterWidth - 2.dp, (posterHeight - 2.dp) * posterAspect)
+        val fittedWidth = minOf(posterWidth - 2.dp, (posterHeight - 2.dp) * posterAspect).coerceAtLeast(1.dp)
         // Measure the content independently of the display-height floor so long text
         // can expand through the existing scroll without a size-feedback loop.
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val heading: @Composable () -> Unit = {
+            MediaDetailTitle(manga.title, Modifier.fillMaxWidth(), color = ink, style = titleStyle,
+                maxLines = when { shortArtwork -> 2; phone -> 3; else -> 4 },
+                enabled = infoVisible, onOpen = onIntroduction)
+        }
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (phone) 6.dp else 9.dp)) {
+            if (titleAbove) Box(Modifier.fillMaxWidth().sceneArrival(scene, 1)) { heading() }
             FlowRow(Modifier.fillMaxWidth(), maxItemsInEachRow = if (stacked) 1 else 2,
                 horizontalArrangement = Arrangement.spacedBy(contentGap),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1418,11 +1431,11 @@ private fun HeroBookInformation(
                         role = GlassSurfaceRole.ARTWORK, elevation = 0.dp, softCard = false) {
                         Box(Modifier.fillMaxSize().padding(1.dp).clip(RoundedCornerShape(11.dp)),
                             contentAlignment = Alignment.Center) {
-                            Icon(Icons.AutoMirrored.Outlined.MenuBook, null,
-                                tint = ink.copy(alpha = .16f), modifier = Modifier.size(36.dp))
-                            if (manga.coverUrl.isNotBlank())
-                                Image(cover, contentDescription = null, contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize())
+                            if (manga.coverUrl.isBlank() || coverFailed)
+                                MediaCoverFallback(manga.title, MediaCoverSection.MANGA,
+                                    credit = manga.authors.firstOrNull().orEmpty(), miniature = phone || shortArtwork)
+                            else Image(cover, contentDescription = null, contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize())
                         }
                     }
                 }
@@ -1435,16 +1448,15 @@ private fun HeroBookInformation(
                     }),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (!shortArtwork || adultProfile) MangaBrowseSource(manga, foreground = ink.copy(alpha = .78f))
-                    MediaDetailTitle(manga.title, Modifier.fillMaxWidth(), color = ink, style = titleStyle,
-                        maxLines = when { shortArtwork -> 2; phone -> 3; else -> 4 },
-                        enabled = infoVisible, onOpen = onIntroduction)
+                    if (!titleAbove) heading()
                     if (!shortArtwork) AuthorNames(manga.authors, ink, enabled = infoVisible, onAuthor = onAuthor,
                         maxNames = if (phone) 1 else 2, onMore = onIntroduction)
                     BookPublication(manga, ink, shortArtwork, informationTone = informationTone)
-                    if (!shortArtwork && locator != null) ChapterLocator(locator, ink, infoVisible, openContents)
+                    if (!shortArtwork && !fullWidthLocator && locator != null) ChapterLocator(locator, ink, infoVisible, openContents)
                 }
             }
             if (!shortArtwork) {
+                if (fullWidthLocator && locator != null) ChapterLocator(locator, ink, infoVisible, openContents)
                 MediaDetailSynopsis(manga.description, color = ink, enabled = infoVisible,
                     onOpen = onIntroduction, lines = if (phone && compact) 1 else 2,
                     modifier = Modifier.sceneArrival(scene, 2))
@@ -1491,7 +1503,8 @@ private fun rememberNextChapter(
 }
 
 private data class BookLocator(
-    val count: Int, val resume: Boolean, val next: Boolean, val fraction: Float?, val percent: Int?,
+    val count: Int, val resume: Boolean, val next: Boolean, val chapterId: String?, val chapterTitle: String?,
+    val fraction: Float?, val percent: Int?,
 )
 
 @Composable
@@ -1501,33 +1514,12 @@ private fun ChapterLocator(info: BookLocator, ink: Color, enabled: Boolean, jump
         info.resume -> "定位续读"
         else -> "查看目录"
     }
-    val interaction = remember { MutableInteractionSource() }
-    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val progress = animateFloatAsState(info.fraction ?: 0f,
-        if (LocalMotionEnabled.current) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
-        label = "detail-location")
-    Row(Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp))
-        .background(ink.copy(alpha = if (contrast) .14f else .07f))
-        .clickable(interactionSource = interaction, indication = null, enabled = enabled, role = Role.Button,
-            onClickLabel = action, onClick = jump)
-        .motionPress(interaction, enabled = enabled, pressedScale = .975f)
-        .padding(horizontal = 12.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (info.fraction != null) {
-            androidx.compose.foundation.Canvas(Modifier.size(22.dp)) {
-                val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx(),
-                    cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                drawArc(ink.copy(alpha = .20f), -90f, 360f, false, style = stroke)
-                drawArc(ink, -90f, progress.value.coerceIn(0f, 1f) * 360f, false, style = stroke)
-            }
-        }
-        Column(Modifier.weight(1f, fill = false)) {
-            Text(action, style = MaterialTheme.typography.labelLarge, color = ink)
-            val page = info.percent?.let { " · 本章 $it%" }.orEmpty()
-            Text(mangaNumberText("目录 ${info.count} 章$page"), color = ink.copy(alpha = if (contrast) 1f else .78f),
-                style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        Icon(Icons.Outlined.ChevronRight, null, tint = ink, modifier = Modifier.size(16.dp))
+    val name = info.chapterTitle?.trim()?.takeIf { it.isNotEmpty() }
+    val title = if (name == null) action else "$action · $name"
+    val detail = "目录 ${info.count} 章" + info.percent?.let { "  ·  本话 $it%" }.orEmpty()
+    key(info.chapterId) {
+        MediaDetailTrail(MediaCoverSection.MANGA, title, detail, fraction = info.fraction,
+            ink = ink, enabled = enabled, actionLabel = action, onClick = jump)
     }
 }
 
@@ -1551,7 +1543,7 @@ private fun DesktopBookSummary(
     onIntroduction: () -> Unit, onRatings: (() -> Unit)?, onAuthor: ((String) -> Unit)?, onTag: ((String) -> Unit)?,
     heroHeight: Dp?, artworkStageHeight: Dp?, readAction: @Composable () -> Unit, scene: State<Float>?,
     copyArrival: State<Float>?, interactive: Boolean,
-    locator: BookLocator?, openContents: () -> Unit,
+    locator: BookLocator?, openContents: () -> Unit, coverFailed: Boolean,
 ) {
     val directEntry = scene.takeIf { copyArrival == null }
     val window = LocalMangaWindow.current
@@ -1568,9 +1560,9 @@ private fun DesktopBookSummary(
                 .motionPress(coverInteraction, enabled = interactive, pressedScale = .985f)
                 .mangaCoverCard(8.dp, shadowRadius = 7.dp)
                 .background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
-                Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(32.dp), tint = colors.onSurfaceVariant)
-                if (manga.coverUrl.isNotBlank())
-                    Image(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                if (manga.coverUrl.isBlank() || coverFailed)
+                    MediaCoverFallback(manga.title, MediaCoverSection.MANGA, credit = manga.authors.firstOrNull().orEmpty())
+                else Image(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             }
         }
     }
@@ -1652,11 +1644,21 @@ private fun DesktopBookSummary(
         }
     } else {
         val height = if (window.shortHeight) 143.dp else (window.height * .25f).coerceIn(154.dp, 230.dp)
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            poster(Modifier.fillMaxWidth().height(height))
-            Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                identity()
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+            val scale = LocalDensity.current.fontScale.coerceIn(1f, 1.6f)
+            val inline = maxWidth >= 312.dp * scale
+            val jacketWidth = minOf(maxWidth * .35f, height * .72f)
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (inline) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        poster(Modifier.width(jacketWidth).height(height))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) { identity() }
+                    }
+                } else {
+                    poster(Modifier.fillMaxWidth().height(height))
+                    identity()
+                }
                 details()
             }
         }

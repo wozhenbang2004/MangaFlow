@@ -32,6 +32,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -165,27 +174,71 @@ internal fun MediaDetailSynopsis(
     }
 }
 
+// Keep one bounded piece in the text layout. Prefer a paragraph or sentence end and
+// keep UTF-16 pairs intact, even for provider samples without any line breaks.
+private fun synopsisEnd(text: String, start: Int): Int {
+    if (text.length - start <= 2048) return text.length
+    val end = start + 2048
+    for (index in end - 1 downTo end - 384) if (text[index] == '\n') return index + 1
+    for (index in end - 1 downTo end - 192) if (text[index] in "。！？.!? ") return index + 1
+    return if (text[end].isLowSurrogate()) end - 1 else end
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ProfileSynopsis(text: String, split: Boolean) {
     val colors = MaterialTheme.colorScheme
     var expanded by remember(text) { mutableStateOf(false) }
     var truncated by remember(text, split) { mutableStateOf(false) }
-    // Some catalogues put an entire sample chapter here. Don't lay that out just to reach the tags.
-    val preview = remember(text) { text.take(1024).trimEnd { it.isHighSurrogate() } }
+    val starts = remember(text) { mutableListOf(0) }
+    var page by remember(text) { mutableIntStateOf(0) }
+    val start = starts[page]
+    val end = remember(text, start) { synopsisEnd(text, start) }
+    val piece = remember(text, start, end) { text.substring(start, end) }
+    val preview = remember(text) { text.take(720).trimEnd { it.isHighSurrogate() } }
+    val revealHeading = remember(text) { BringIntoViewRequester() }
+    var reveal by remember(text) { mutableIntStateOf(0) }
+    LaunchedEffect(reveal, revealHeading) {
+        if (reveal > 0) {
+            withFrameNanos { }
+            revealHeading.bringIntoView()
+        }
+    }
+    val more = end < text.length
+    val paged = page > 0 || more
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("简介", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
-            color = colors.primary)
+        Text(if (expanded && paged) "简介 · 第 ${page + 1} 部分" else "简介",
+            Modifier.bringIntoViewRequester(revealHeading).semantics { heading() },
+            style = MaterialTheme.typography.titleSmall, color = colors.primary)
         SelectionContainer {
-            Text((if (expanded) text else preview).ifBlank { "暂无简介" },
+            val displayed = if (expanded) piece else preview
+            Text(displayed.ifBlank { if (text.length > preview.length) "展开查看内容" else "暂无简介" },
                 fontFamily = mangaFontFamily(MangaFontScene.READING), fontSize = 16.sp, lineHeight = 28.sp,
-                color = if (text.isBlank()) colors.onSurfaceVariant else colors.onSurface,
+                color = if (displayed.isBlank()) colors.onSurfaceVariant else colors.onSurface,
                 maxLines = if (expanded) Int.MAX_VALUE else if (split) 12 else 6,
                 overflow = TextOverflow.Ellipsis,
                 onTextLayout = { if (!expanded) truncated = it.hasVisualOverflow })
         }
-        if (truncated || expanded || text.length > preview.length) MotionTextButton(
-            onClick = { expanded = !expanded }, modifier = Modifier.heightIn(min = 44.dp)) {
-            Text(if (expanded) "收起简介" else "展开完整简介")
+        key(page, expanded) {
+            if (expanded && paged) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                MotionTextButton({ if (page > 0) { page--; reveal++ } }, enabled = page > 0,
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp)) { Text("上一部分") }
+                MotionTextButton({
+                    if (more && starts[page] == start) {
+                        if (starts.size == page + 1) starts.add(end)
+                        page++
+                        reveal++
+                    }
+                }, enabled = more, modifier = Modifier.weight(1f).heightIn(min = 44.dp)) { Text("下一部分") }
+            }
+            if (truncated || expanded || text.length > preview.length) MotionTextButton(
+                onClick = {
+                    expanded = !expanded
+                    if (!expanded) page = 0
+                    reveal++
+                }, modifier = Modifier.heightIn(min = 44.dp)) {
+                Text(if (expanded) "收起简介" else if (paged) "分段查看简介" else "展开完整简介")
+            }
         }
     }
 }
@@ -195,9 +248,9 @@ private fun Modifier.profilePaper(pigment: Color?, image: coil3.Image?): Modifie
     val access = LocalPlatformAccessibilityPreferences.current
     if (access.increaseContrast || access.reduceTransparency) return this
     val colors = MaterialTheme.colorScheme
-    val swatch by androidx.compose.runtime.key(image) {
+    val swatch by key(image, pigment == null) {
         produceState<Color?>(null, image) {
-            if (image != null) value = withContext(Dispatchers.Default) { FeaturedCoverColors.sample(image) }
+            if (pigment == null && image != null) value = withContext(Dispatchers.Default) { FeaturedCoverColors.sample(image) }
         }
     }
     val tint = animateColorAsState(pigment ?: swatch ?: colors.primary,
@@ -236,6 +289,8 @@ internal fun MediaDetailSheet(
     MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 920.dp, backdrop = backdrop,
         containerColor = colors.surface, contentColor = colors.onSurface) { dismiss ->
         val scroll = rememberScrollState()
+        val scope = rememberCoroutineScope()
+        val motion = LocalMotionEnabled.current
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = if (desktop) 736.dp else 680.dp)) {
             val split = maxWidth >= 660.dp * scale
@@ -243,7 +298,8 @@ internal fun MediaDetailSheet(
             val showCover = cover != null && maxWidth >= 256.dp * scale
             val stack = showCover && (maxWidth < 350.dp * scale || landscape && !split)
             val inset = if (split) 28.dp else 18.dp
-            val moveAction = headerAction != null && maxWidth < 362.dp * scale
+            val moveAction = headerAction != null && maxWidth < 410.dp * scale
+            val keepCopy = maxWidth >= 288.dp * scale
             val collapsed by remember(scroll) {
                 derivedStateOf { scroll.value > scroll.viewportSize / 3 && scroll.value > 0 }
             }
@@ -253,7 +309,13 @@ internal fun MediaDetailSheet(
                     Text(if (pinHeader && collapsed) title else "${sectionName}资料", Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (!moveAction) headerAction?.invoke(dismiss)
-                    if (title.isNotBlank()) MotionIconButton(onClick = copy, modifier = Modifier.size(48.dp),
+                    if (pinHeader && collapsed) MotionIconButton(onClick = {
+                        scope.launch { if (motion) scroll.animateScrollTo(0) else scroll.scrollTo(0) }
+                    }, modifier = Modifier.size(48.dp), tooltip = "回到资料顶部") {
+                        Icon(Icons.Outlined.KeyboardArrowUp, "回到资料顶部", Modifier.size(22.dp))
+                    }
+                    if (title.isNotBlank() && (keepCopy || !pinHeader || !collapsed))
+                        MotionIconButton(onClick = copy, modifier = Modifier.size(48.dp),
                         tooltip = "复制作品名") {
                         Icon(Icons.Outlined.ContentCopy, "复制作品名", Modifier.size(19.dp))
                     }

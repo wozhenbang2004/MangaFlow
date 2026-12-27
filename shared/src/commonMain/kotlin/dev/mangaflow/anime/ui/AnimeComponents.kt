@@ -85,22 +85,45 @@ private val episodeOrdinalTitle = Regex("""(?:第|EP(?:ISODE)?\.?)?([0-9]+(?:\.[
 
 private val namedEpisodeNumber = Regex("""(?:第|ep(?:isode)?\.?|特别篇|片头|片尾|预告|其他|^#?)([0-9]+(?:\.[0-9]+)?)(?=$|[集话話:·、(-])""")
 
+private val scopedEpisodeNumber = Regex("""^(正片|特别篇|sp|片头|op|片尾|ed|预告|pv|其他)第?([0-9]+(?:\.[0-9]+)?)(?:集|话|話)?(?=$|[:·、(-])""")
+
 /** A numeric lookup uses the displayed number, never the provider's synthetic row index. */
 internal class AnimeEpisodeLookup(episodes: List<AnimeEpisode>) {
-    private class Row(val episode: AnimeEpisode, val text: String, val number: Double?)
+    private class Row(val episode: AnimeEpisode, val text: String, val kind: AnimeEpisodeKind)
     private fun compact(text: String) = normalizeNfkc(text).filterNot(Char::isWhitespace).lowercase()
+    private fun kind(prefix: String) = when (prefix) {
+        "正片" -> AnimeEpisodeKind.MAIN
+        "特别篇", "sp" -> AnimeEpisodeKind.SPECIAL
+        "片头", "op" -> AnimeEpisodeKind.OPENING
+        "片尾", "ed" -> AnimeEpisodeKind.ENDING
+        "预告", "pv" -> AnimeEpisodeKind.TRAILER
+        else -> AnimeEpisodeKind.OTHER
+    }
+    // Built with the text index off the UI thread. Preserve all equal ordinals so Enter
+    // cannot choose a regular episode when the user may have meant a special.
+    private val numbered = mutableMapOf<Double, MutableList<Row>>()
     private val rows = episodes.map { episode ->
         val label = compact(animeEpisodeLabel(episode))
         val title = compact(episode.title)
-        val number = namedEpisodeNumber.find(label)?.groupValues?.get(1)?.toDoubleOrNull()
-        Row(episode, "$label\n$title", number)
+        val scoped = scopedEpisodeNumber.find(label)
+        val number = (scoped?.groupValues?.get(2) ?: namedEpisodeNumber.find(label)?.groupValues?.get(1))
+            ?.toDoubleOrNull()?.takeIf { it.isFinite() }
+        val row = Row(episode, "$label\n$title", scoped?.let { kind(it.groupValues[1]) } ?: episode.kind)
+        if (number != null) numbered.getOrPut(number) { mutableListOf() }.add(row)
+        row
     }
     fun find(query: String): List<AnimeEpisode> {
         val term = compact(query)
-        val number = episodeOrdinalTitle.matchEntire(term)?.groupValues?.get(1)?.toDoubleOrNull()
-        return rows.mapNotNull { row ->
-            row.episode.takeIf { if (number == null) term in row.text else number == row.number }
+        val scoped = scopedEpisodeNumber.matchEntire(term)
+        val number = (scoped?.groupValues?.get(2) ?: episodeOrdinalTitle.matchEntire(term)?.groupValues?.get(1))
+            ?.toDoubleOrNull()
+        if (number != null) {
+            val requested = scoped?.let { kind(it.groupValues[1]) }
+            return numbered[number].orEmpty().mapNotNull { row ->
+                row.episode.takeIf { requested == null || row.kind == requested }
+            }
         }
+        return rows.mapNotNull { row -> row.episode.takeIf { term in row.text } }
     }
 }
 

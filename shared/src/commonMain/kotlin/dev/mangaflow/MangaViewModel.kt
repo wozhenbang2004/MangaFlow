@@ -4297,7 +4297,6 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 cloudHistoryPage = -1
                 if (profile != null) {
                     loadCloudFavorites(refresh = true)
-                    visibleReading?.let { (manga, chapter) -> onChapterVisible(manga, chapter) }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -4553,7 +4552,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         services.readingOutbox.retry()
     }
 
-    /** Called after a visible image succeeds; public reading never awaits this side channel. */
+    /** Visibility is also needed by source selection and prefetch when saving is paused. */
     fun onChapterVisible(manga: Manga, chapter: Chapter) {
         val session = _reading.value?.takeIf { it.manga.id == manga.id } ?: return
         if (visibleReading?.second?.id != chapter.id) {
@@ -4569,9 +4568,13 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
         visibleReading = manga to chapter
         if (readerSourceUndo?.afterChapterId != chapter.id) _readerSourceSwitchUndoAvailable.value = false
+    }
+
+    internal fun onConfirmedCloudChapter(manga: Manga, chapter: Chapter, accountOwner: String) {
+        if (_reading.value?.manga?.id != manga.id || visibleReading?.second?.id != chapter.id ||
+            _account.value.profile?.username != accountOwner || _account.value.busy) return
         if (chapter.sourceId != "copy" || SourceKeys.isEncoded(chapter.id) || manga.sourceId != "copy") return
         if (manga.sourceUrl == LOCAL_SOURCE_URL) return
-        if (_account.value.profile == null || _account.value.busy) return
         services.readingOutbox.submit(manga, chapter)
     }
 

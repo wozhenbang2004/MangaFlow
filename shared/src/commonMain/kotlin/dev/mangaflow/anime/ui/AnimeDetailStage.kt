@@ -188,7 +188,7 @@ internal fun rememberAnimeDetailArt(
 internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, summary: String, scores: List<AnimeSourceScore>,
     backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
     play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, arrival: State<Float>?,
-    art: AnimeDetailArt, onSummary: () -> Unit) {
+    art: AnimeDetailArt, trail: (@Composable () -> Unit)?, onSummary: () -> Unit) {
     val image = art.image
     val painter = art.painter
     val aspect = image?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width.toFloat() / it.height }
@@ -244,13 +244,13 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
         }
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (expectsArtwork) .54f else .82f)
             .padding(start = if (compact) 22.dp else 30.dp, end = 14.dp,
-                top = topInset + if (compact) 8.dp else 22.dp, bottom = if (compact) 13.dp else 23.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 7.dp)) {
+                top = topInset + if (compact) 6.dp else 14.dp, bottom = if (compact) 10.dp else 16.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
             MediaDetailTitle(subject.title.ifBlank { subject.originalTitle }, Modifier.detailEntrance(arrival, DetailBeat.Title),
                 style = animeWorkTitleStyle(large = true).copy(fontSize = if (compact) 27.sp else 33.sp,
                     lineHeight = if (compact) 33.sp else 40.sp),
                 enabled = active && !collapsed, maxLines = 2, onOpen = onSummary)
-            if (!compact && alternate != null) Text(alternate, Modifier.detailEntrance(arrival, DetailBeat.Title), color = colors.onSurfaceVariant,
+            if (!compact && alternate != null && trail == null) Text(alternate, Modifier.detailEntrance(arrival, DetailBeat.Title), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(Modifier.fillMaxWidth().detailEntrance(arrival, DetailBeat.Title), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -266,7 +266,8 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
                 }
                 follow()
             }
-            if (!compact) MediaDetailSynopsis(summary, Modifier.detailEntrance(arrival, DetailBeat.Episodes),
+            if (trail != null) trail()
+            else if (!compact) MediaDetailSynopsis(summary, Modifier.detailEntrance(arrival, DetailBeat.Episodes),
                 enabled = active && !collapsed, onOpen = onSummary)
         }
     }

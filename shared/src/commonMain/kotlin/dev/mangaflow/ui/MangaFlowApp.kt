@@ -2859,6 +2859,8 @@ private fun MangaFlowContent(
                                 reviewRepository = model.reviews,
                                 onBack = model::returnToMangaDetail, onRequestNotificationPermission = onRequestNotifications,
                                 onChapterVisible = model::onChapterVisible,
+                                cloudOwner = account.profile?.username?.takeUnless { account.busy || restrictedMode },
+                                onConfirmedCloudChapter = model::onConfirmedCloudChapter,
                                 onReadingProgress = model::onMangaReadingProgress,
                                 onNearChapterEnd = model::prefetchNextChapter,
                                 chaptersLoading = current.session.chaptersLoading,

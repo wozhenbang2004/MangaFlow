@@ -1043,29 +1043,20 @@ internal fun NovelWorkspace(
                     library.damaged.asSequence().filter { it.book.key == detail.book.key && it.volumeId == volumeId }
                         .associate { it.chapter.id to "离线文件不完整" }
                 }
-                val volumeHistory = remember(detail.book.key, volumeId, library.chapterProgress, recent, library.readUnavailable) {
-                    if (volumeId == null || library.readUnavailable) emptyList() else services.readingSnapshot().chapterProgress
-                        .filter { it.book.key == detail.book.key && it.volumeId == volumeId && it.blockIndex >= 0 }
-                }
-                val chapterPositions = remember(volumeHistory) { volumeHistory.associate { it.chapter.id to it.blockIndex } }
-                val bookMarks = remember(library.bookmarks, detail.book.key) {
-                    library.bookmarks.filter { it.book.key == detail.book.key && it.blockIndex >= 0 }
-                }
-                val volumeMarks = remember(bookMarks, volumeId) {
-                    bookMarks.filter { it.volumeId == volumeId }.groupBy { it.chapter.id }
-                }
+                val records = rememberNovelDetailRecords(detail.book.key, library, recent, services)
+                val offlineCounts = remember(offlineVolumes) { offlineVolumes.associate { it.id to it.chapters.size } }
                 val intent = chosenVolume
                 fun ownsDirectory() = activeNow && selection === current && reading == null &&
                     liveDirectory === directoryToken && chosenVolume == intent
                 val directoryRows = remember(directoryToken) { chapters.associateBy(NovelChapter::id) }
                 val explicitVolume = intent != null && intent == volumeId
-                val volumeResume = if (explicitVolume && resume != null && resume.volumeId != volumeId)
-                    remember(volumeHistory, directoryRows, offline) {
+                val volumeResume = if (volumeId != null && resume?.volumeId != volumeId)
+                    remember(records, volumeId, directoryRows, offline) {
                         // The position queue prepends the newest unsaved cursor. Only
                         // choose a chapter this specific live volume can still open.
-                        volumeHistory.firstOrNull { point ->
+                        records?.byVolume?.get(volumeId)?.values?.firstOrNull { point ->
                             val row = directoryRows[point.chapter.id]
-                            row != null && (!row.locked || row.id in offline)
+                            row != null && row.locator == point.chapter.locator && (!row.locked || row.id in offline)
                         }
                     } else null
                 fun ownsChapter(chapter: NovelChapter) = ownsDirectory() && directoryRows[chapter.id] == chapter
@@ -1100,14 +1091,14 @@ internal fun NovelWorkspace(
                     chapterError = failure?.takeIf { chapters.isEmpty() },
                     refreshError = failure?.takeIf { chapters.isNotEmpty() && !offlineDirectory },
                     retryLabel = retryLabel,
-                    chapterPositions = chapterPositions, bookmarkCount = bookMarks.size,
-                    volumeMarks = volumeMarks, onOpenBookmark = { chapter, mark ->
+                    records = records, offlineCounts = offlineCounts, onOpenBookmark = { chapter, mark ->
                         if (volumeId != null && ownsChapter(chapter)) {
                             val latest = services.library.state.value
                             val available = !chapter.locked || latest.downloads.any {
                                 it.book.key == detail.book.key && it.volumeId == volumeId && it.chapter.id == chapter.id
                             }
                             if (!available || mark !in latest.bookmarks || mark.book.key != detail.book.key ||
+                                chapter.locator != mark.chapter.locator ||
                                 mark.volumeId != volumeId || mark.chapter.id != chapter.id || mark.blockIndex < 0)
                                 problem = "这枚书签已变化或章节暂不可读，请重新选择。"
                             else read(detail.book, volumeId, chapter, mark.blockIndex)
@@ -1135,12 +1126,30 @@ internal fun NovelWorkspace(
                             if (directoryTarget?.first != next) directoryTarget = null
                         }
                     },
-                    onRead = { chapter ->
-                        if (volumeId != null && ownsChapter(chapter)) read(detail.book, volumeId, chapter)
+                    onRead = { chapter, expected ->
+                        if (volumeId != null && ownsChapter(chapter)) {
+                            val location = NovelReadingLocation(detail.book.key, volumeId, chapter.id)
+                            val point = services.currentBaseline(location).chapter
+                            if (point != expected || point != null && point.chapter.locator != chapter.locator) {
+                                problem = "本章记录或正文位置已变化，请重新选择章节或从头阅读。"
+                            } else read(detail.book, volumeId, chapter, checkpoint = point)
+                        }
                     },
-                    onResume = { if (ownsDirectory()) resumeBook(detail.book.key, resume) },
+                    onResume = {
+                        if (ownsDirectory() && resume != null) {
+                            val point = services.currentBaseline(resume.location).recent
+                            if (point != resume) problem = "上次阅读位置已变化，请重新选择。"
+                            else resumeBook(detail.book.key, resume)
+                        }
+                    },
                     onRestart = { chapter ->
-                        if (volumeId != null && ownsChapter(chapter)) read(detail.book, volumeId, chapter, position = 0, restart = true)
+                        if (volumeId != null && records != null && ownsChapter(chapter)) {
+                            val location = NovelReadingLocation(detail.book.key, volumeId, chapter.id)
+                            val point = services.currentBaseline(location).chapter
+                            if (point != records.byVolume[volumeId]?.get(chapter.id))
+                                problem = "本章记录已变化，请重新选择。"
+                            else read(detail.book, volumeId, chapter, position = 0, restart = true)
+                        }
                     },
                     directoryChapter = directoryTarget?.takeIf { it.first == volumeId }?.second,
                     matchedChapter = matchedChapter,

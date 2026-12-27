@@ -1851,12 +1851,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             ?: entry.catalogDetail?.takeIf { it.ownsResumeEpisode(entry.subject.id, episodeId) } ?: current
 
     private fun AnimeDetail.ownsResumeEpisode(subjectId: String, episodeId: String): Boolean =
-        subject.id == subjectId && episodes.singleOrNull { it.id == episodeId }?.subjectId == subjectId
+        subject.id == subjectId && episodesById[episodeId]?.subjectId == subjectId &&
+            (episodesById.size == episodes.size || episodes.singleOrNull { it.id == episodeId } != null)
 
     private fun episodeForCheckpoint(detail: AnimeDetail, checkpoint: AnimeWatchProgress): AnimeEpisode? {
         if (checkpoint.subjectId != detail.subject.id) return null
-        detail.episodes.firstOrNull { it.subjectId == checkpoint.subjectId && it.id == checkpoint.episodeId }
-            ?.let { return it }
+        // Reuse the immutable directory index on source/score updates. A duplicated or foreign
+        // ID is not a missing row and must never fall through to an ordinal remap.
+        detail.episodesById[checkpoint.episodeId]?.let { row ->
+            return row.takeIf { detail.ownsResumeEpisode(checkpoint.subjectId, checkpoint.episodeId) }
+        }
         val number = checkpoint.episodeNumber?.takeIf { it.isFinite() && it > 0.0 } ?: return null
         if (checkpoint.episodeKind != AnimeEpisodeKind.MAIN) return null
         val regular = detail.episodes.filter { it.subjectId == checkpoint.subjectId && it.kind == AnimeEpisodeKind.MAIN }
@@ -5109,12 +5113,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal fun episodeAvailability(episodeId: String,
         snapshot: AnimeScreenState = mutableState.value,
         confirmedDriveEpisodes: Set<String> = driveResults.value?.takeIf { it.first == snapshot.detail?.subject?.id }
-            ?.second?.confirmedEpisodes.orEmpty()): AnimeEpisodeAvailability {
-        if (episodeId in confirmedDriveEpisodes) return AnimeEpisodeAvailability.MATCHED
+            ?.second?.confirmedEpisodes.orEmpty(),
+        fixedSource: String? = null): AnimeEpisodeAvailability {
+        if (fixedSource == null && episodeId in confirmedDriveEpisodes) return AnimeEpisodeAvailability.MATCHED
         // The grid needs existence only. Keep live route and failure checks, but stop at
         // the first usable line instead of constructing the full chooser for each cell.
         var matched = false
         forEachConfirmedLine(episodeId, snapshot) {
+            if (fixedSource != null && it.sourceId != fixedSource) return@forEachConfirmedLine
             matched = true
             if (recentPlaybackLineFailure(episodeId, it, snapshot) == null)
                 return AnimeEpisodeAvailability.MATCHED

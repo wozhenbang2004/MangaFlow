@@ -35,7 +35,7 @@ class CrashReportActivity : Activity() {
         appendLine()
         appendLine("应用异常记录")
         appendLine(LaunchFailure.readSavedReport(this@CrashReportActivity)
-            ?: "尚无已保存的 Java 异常；以下系统退出记录可能仍有线索。")
+            ?: "尚无已保存的 Java 异常，可参考下方系统退出记录。")
         appendLine()
         appendLine("动漫播放错误（最近记录，不代表已确认根因）")
         appendLine(AnimePlaybackDiagnostics.readSavedReport(this@CrashReportActivity)
@@ -63,7 +63,14 @@ class CrashReportActivity : Activity() {
                     else -> "退出原因 ${exit.reason}"
                 }
                 appendLine("${DateFormat.getDateTimeInstance().format(Date(exit.timestamp))}: $reason, status=${exit.status}")
-                appendLine(LaunchFailure.redact(exit.description.orEmpty().take(2048)))
+                // Android's free-form description may include process arguments or paths.
+                if (exit.pss > 0L || exit.rss > 0L) {
+                    val memory = listOfNotNull(
+                        exit.pss.takeIf { it > 0 }?.let { "PSS ${it / 1024} MiB" },
+                        exit.rss.takeIf { it > 0 }?.let { "RSS ${it / 1024} MiB" },
+                    )
+                    appendLine(memory.joinToString(" · "))
+                }
             }
         } else appendLine("当前 Android 版本不提供系统退出记录。")
     }

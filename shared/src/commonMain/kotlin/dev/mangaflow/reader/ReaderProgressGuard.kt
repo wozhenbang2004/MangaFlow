@@ -36,13 +36,21 @@ internal class ReaderProgressGuard(
 ) {
     private var expected: ReaderCheckpoint? = null
     private var keepStored = false
+    private var promoted by mutableStateOf(false)
     private var review by mutableStateOf<Review?>(null)
     val pending get() = review != null
+    val mayReport get() = promoted && !pending && !keepStored
+
+    fun ownsPosition(): Boolean {
+        val last = expected ?: return false
+        return mayReport && library.readerCheckpoint(manga.id, chapter.id) == last
+    }
 
     private class Review(val existing: ReaderCheckpoint, val page: Int, val count: Int, val panel: Int, val offset: Int,
         val repeated: Boolean, val retry: (ReaderCheckpoint) -> Unit)
 
     fun begin(checkpoint: ReaderCheckpoint?) {
+        promoted = false
         expected = checkpoint
     }
 
@@ -69,6 +77,7 @@ internal class ReaderProgressGuard(
                 expected = baseline)
             if (result.saved) {
                 expected = result.checkpoint
+                if (updateRecent || review != null) promoted = true
                 review = null
             } else {
                 // Keep this exact measured proposal until the user answers. Never acknowledge a

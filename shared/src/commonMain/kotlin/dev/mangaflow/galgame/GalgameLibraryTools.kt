@@ -509,6 +509,7 @@ internal class GalRecordDraft(val original: GalGame) {
 @Composable
 internal fun GalLibraryRecordControls(
     game: GalGame, library: GalGameLibrary, record: GalRecordState, enabled: Boolean = true,
+    actions: @Composable () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val form = record.draft
@@ -519,13 +520,16 @@ internal fun GalLibraryRecordControls(
         discard = false
         record.draft = null
     })
-    Spacer(Modifier.height(6.dp))
-    MotionTextButton(onClick = {
-        if (changed) discard = true else record.draft = if (form == null) GalRecordDraft(game) else null
-    }, enabled = allowed) {
-        Text(if (form != null) "收起游玩记录" else "游玩记录 · ${game.playStatus.title}" +
-            (game.personalScore?.let { " · $it/10" } ?: "") + (if (game.hidden) " · 已隐藏" else "") +
-            if (game.manualRequestRunner == null) "" else if (game.requestMinutes > 0) " · 修改时长" else " · 补记时长")
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+        itemVerticalAlignment = Alignment.CenterVertically) {
+        actions()
+        MotionTextButton(onClick = {
+            if (changed) discard = true else record.draft = if (form == null) GalRecordDraft(game) else null
+        }, enabled = allowed) {
+            Text(if (form != null) "收起游玩记录" else "游玩记录" +
+                (game.personalScore?.let { " · $it/10" } ?: "") +
+                if (game.manualRequestRunner == null) "" else if (game.requestMinutes > 0) " · 修改时长" else " · 补记时长")
+        }
     }
     if (form == null || form.gameId != game.id) return
     val stale = !form.matchesRequest(game)

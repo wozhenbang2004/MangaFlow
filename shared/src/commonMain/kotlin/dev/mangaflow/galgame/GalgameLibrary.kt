@@ -704,11 +704,11 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         origins: List<GalOnlineGame> = emptyList()) = mutate { current ->
         val existing = current.findOnline(game)
         existing.requireVisibleOnlineRecord()
-        if (favorite) {
+        if (favorite || origins.isNotEmpty()) {
             val lookup = DiscoveryLookup(current)
             if (existing != null || origins.any { lookup.existingEntry(it) != null } ||
                 lookup.visibleEditions(origins).isNotEmpty())
-                throw GalLibraryConflict("游戏库已变化，请重新选择收藏版本。")
+                throw GalLibraryConflict("游戏库已变化，请重新核对要操作的版本。")
         }
         if (existing == null) current + game.newOnlineEntry(current).copy(favorite = favorite)
         else current.map { entry ->

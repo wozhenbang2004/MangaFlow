@@ -40,6 +40,7 @@ internal fun GalLocalOverview(
     mode: GalEntryMode,
     busy: Boolean,
     record: GalRecordState,
+    onlineEnabled: Boolean,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onRelocate: () -> Unit,
@@ -51,8 +52,9 @@ internal fun GalLocalOverview(
     var confirm by remember(game.id) { mutableStateOf(false) }
     var showProfile by remember(game.id) { mutableStateOf(false) }
     val enabled = !busy && !savingRecord && !recordChanged && !showProfile
-    val retryInstall = mode == GalEntryMode.MISSING && game.storedGalOnlineGame() != null
-    val configure = mode == GalEntryMode.CONFIGURE || mode == GalEntryMode.MISSING && !retryInstall
+    val retryInstall = mode == GalEntryMode.MISSING && onlineEnabled && game.storedGalOnlineGame() != null
+    val configure = mode == GalEntryMode.CONFIGURE || mode == GalEntryMode.MISSING && !retryInstall ||
+        !onlineEnabled && mode == GalEntryMode.READY && !game.hasGalLaunchTarget()
     val launchLabel = when {
         retryInstall -> "查看安装"
         configure -> if (game.folderUri == null) "管理游戏" else "选择运行方式"
@@ -62,12 +64,12 @@ internal fun GalLocalOverview(
     GalPanel("本机作品", onDismiss = { if (record.changed) confirm = true else if (!record.saving) onDismiss() },
         dismissEnabled = !busy && !savingRecord && !showProfile, maximumWidth = 920.dp,
         supportingContent = {
-            Text("游玩与存档", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+            Text("记录与攻略", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
             GalLibraryRecordControls(game, library, record, enabled = !busy && !showProfile)
             if (recordChanged && !savingRecord) Text("保存游玩记录后可继续启动或编辑作品。", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-            GalSaveControls(game, library, enabled = !busy && !savingRecord)
-            GalWalkthroughControls(game.onlineSource, game.onlinePage)
+            if (game.id in library.failedPlaytimes) GalLastPlaySummary(game, library, enabled)
+            if (onlineEnabled) GalWalkthroughControls(game.onlineSource, game.onlinePage)
             GalTrackingControls(game, library, enabled = !busy && !savingRecord)
         },
         footer = {
@@ -99,9 +101,15 @@ internal fun GalLocalOverview(
                 }
             }
         }) {
-        GalLocalIdentity(game, mode, profileVisible = showProfile, enabled = !busy && !confirm && !savingRecord,
+        GalLocalIdentity(game, onlineEnabled, profileVisible = showProfile, enabled = !busy && !confirm && !savingRecord,
             onOpen = { showProfile = true },
-            onDismiss = { showProfile = false })
+            onDismiss = { showProfile = false }) {
+            GalEditionSummary(game, mode, 1, library, enabled, local = true, onOpen = onFind.takeIf { onlineEnabled })
+            GalEditionActions(library, game, enabled && !confirm) {
+                !record.changed && !record.saving && !confirm && !showProfile &&
+                    library.items?.any { it == game } == true
+            }
+        }
         if (game.folderUri != null) {
             Text("启动位置",
                 style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
@@ -114,7 +122,6 @@ internal fun GalLocalOverview(
         }
         if (game.requestedRunner != null || game.lastHostSession != null || game.id in library.pendingHostWrites)
             GalLastHostDetails(game, library)
-        MotionTextButton(onClick = onFind, enabled = enabled) { Text("查找资源与其他版本") }
     }
     if (confirm) GalDiscardChanges("游玩记录", onCancel = { confirm = false }, onDiscard = {
         confirm = false

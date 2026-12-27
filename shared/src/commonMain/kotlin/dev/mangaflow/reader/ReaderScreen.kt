@@ -383,6 +383,8 @@ fun ReaderScreen(
     adultSourceIds: Set<String> = emptySet(),
     onRequestNotificationPermission: () -> Unit = {},
     onChapterVisible: (Manga, Chapter) -> Unit = { _, _ -> },
+    cloudOwner: String? = null,
+    onConfirmedCloudChapter: (Manga, Chapter, String) -> Unit = { _, _, _ -> },
     onReadingProgress: (Manga, Chapter, Int, Int) -> Unit = { _, _, _, _ -> },
     onNearChapterEnd: (Manga, Chapter) -> Unit = { _, _ -> },
     chaptersLoading: Boolean = false,
@@ -665,6 +667,7 @@ fun ReaderScreen(
         }
     }
     val chapterVisible by rememberUpdatedState(onChapterVisible)
+    val confirmedCloudChapter by rememberUpdatedState(onConfirmedCloudChapter)
     val readingProgress by rememberUpdatedState(onReadingProgress)
     val nearChapterEnd by rememberUpdatedState(onNearChapterEnd)
     val prepareSuccessor: () -> Unit = {
@@ -1021,14 +1024,23 @@ fun ReaderScreen(
     }
     // The renderer's end state includes the second page of a spread and the last guided panel.
     // Imported/LAN progress and offscreen prefetches never produce this user-reading event.
-    LaunchedEffect(manga.id, chapterId, chapterPageCount, atChapterEnd, readingEligible, readerForeground, recentConfirmed) {
-        if (!adultProfile && readingEligible && readerForeground && recentConfirmed && atChapterEnd && chapterPageCount > 0) {
+    val canReport = !adultProfile && readingEligible && recentConfirmed && progressGuard.mayReport &&
+        chapterVisibilityReported && chapterId == chapter.id && !chapterChangeRequested
+    LaunchedEffect(progressGuard, canReport, chapterPageCount, atChapterEnd) {
+        if (canReport && atChapterEnd && chapterPageCount > 0) {
             delay(750L)
-            readingProgress(manga, chapter, chapterPageCount - 1, chapterPageCount)
+            if (progressGuard.ownsPosition()) readingProgress(manga, chapter, chapterPageCount - 1, chapterPageCount)
         }
     }
-    // A displayed/preloaded image is not itself a confirmed reading event. The cloud
-    // chapter follows the same deliberate navigation/dwell confirmation as local recent.
+    // Account restoration may finish after the first page. Never replay visibility as a
+    // cloud write: this live reader has to own a confirmed local position first.
+    var cloudReported by remember(progressGuard) { mutableStateOf(false) }
+    LaunchedEffect(progressGuard, cloudOwner, canReport) {
+        if (canReport && !cloudReported && !cloudOwner.isNullOrBlank() && progressGuard.ownsPosition()) {
+            cloudReported = true
+            confirmedCloudChapter(manga, chapter, cloudOwner)
+        }
+    }
     LaunchedEffect(manga.id, chapterId, recentConfirmed, readingEligible, readerForeground) {
         if (recentConfirmed && readingEligible && readerForeground && chapterId == chapter.id && !chapterVisibilityReported) {
             chapterVisibilityReported = true

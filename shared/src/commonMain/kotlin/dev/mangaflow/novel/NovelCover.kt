@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -32,12 +34,17 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.platform.softwareBitmap
 import dev.mangaflow.ui.MediaCoverFallback
+import dev.mangaflow.ui.FeaturedCoverColors
 import dev.mangaflow.ui.MediaCoverLoading
 import dev.mangaflow.ui.MediaCoverRetry
 import dev.mangaflow.ui.MediaCoverSection
 import dev.mangaflow.ui.mediaCoverUsable
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 
 private enum class CoverStatus { LOADING, READY, FAILED }
 
@@ -93,7 +100,7 @@ internal fun NovelCover(
 
 // One bounded painter survives catalogue scrolling and is shared with
 // the overlaid information sheet. Its request never follows window drags.
-internal class NovelDetailCover(val painter: AsyncImagePainter?, val draw: @Composable (Modifier) -> Unit)
+internal class NovelDetailCover(val pigment: State<Color?>, val draw: @Composable (Modifier) -> Unit)
 
 @Composable
 internal fun rememberNovelDetailCover(book: NovelBook): NovelDetailCover {
@@ -103,7 +110,19 @@ internal fun rememberNovelDetailCover(book: NovelBook): NovelDetailCover {
     val painter = if (image == null) null else key(book.key, image, retry) {
         rememberAsyncImagePainter(model = image, contentScale = ContentScale.Fit)
     }
-    return NovelDetailCover(painter) { placement ->
+    val access = LocalGlassAccessibilitySettings.current
+    val sample = !access.increaseContrast && !access.reduceTransparency
+    val hue = remember(book.key, painter, sample) { mutableStateOf<Color?>(null) }
+    if (painter != null && sample) LaunchedEffect(painter, hue) {
+        painter.state.collectLatest { state ->
+            val jacket = (state as? AsyncImagePainter.State.Success)?.result?.image
+            // Sample the existing bounded image once. In particular, never put a
+            // local import's path or its pixels into the shared discovery cache.
+            hue.value = if (jacket == null || !mediaCoverUsable(jacket.width, jacket.height)) null
+                else withContext(Dispatchers.Default) { FeaturedCoverColors.sample(jacket) }
+        }
+    }
+    return NovelDetailCover(hue) { placement ->
         Box(placement.clipToBounds().background(MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 1f)),
             contentAlignment = Alignment.Center) {
             if (painter == null) MissingNovelCover(book, miniature = false)
